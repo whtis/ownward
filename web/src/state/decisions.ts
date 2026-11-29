@@ -56,6 +56,10 @@ export function refreshPending(): Promise<void> {
 export function signoffsFor(sessionId: string): DecisionView[] {
   return pendingDecisions.value.filter((d) => d.kind === "signoff" && (d.sessionId === sessionId || d.taskId === sessionId));
 }
+/** 某件事（会话 id）的全部 pending Decision（含 Runner 审批 / 提问 / 拍板）：供不挂载会话 DTO 的视图（如主助手 TIS.ME）复用请求坞 */
+export function decisionsFor(sessionId: string): DecisionView[] {
+  return pendingDecisions.value.filter((d) => d.sessionId === sessionId || d.taskId === sessionId);
+}
 /** 某件事（会话 id）最早那条 pending Decision；按 requestedAt 升序取第一条 = 卡片顺序 */
 export function firstPendingFor(sessionId: string): DecisionView | null {
   let best: DecisionView | null = null;

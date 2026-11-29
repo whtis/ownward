@@ -236,7 +236,7 @@ class RunnerEventProjector {
 /** 工具入参一行摘要（legacy toolBrief 语义）：给会话视图和审批投影共用。 */
 export function toolBrief(input: any): string {
   if (!input || typeof input !== "object") return "";
-  const v = input.command || input.file_path || input.path || input.pattern || input.prompt || input.description || input.query || input.url || "";
+  const v = input.command || input.file_path || input.path || input.pattern || input.prompt || input.description || input.query || input.url || input.toolSummary || "";
   return String(v).replace(/\s+/g, " ").slice(0, 160);
 }
 /** tool_result 的 content 拍平成纯文本（string 或 [{type:"text",text}]，其余丢弃）。 */

@@ -452,9 +452,10 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 .nx-ask-badge { margin-left: 6px; display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--attention); color: #fff; font: 600 10.5px/16px var(--font-ui); text-align: center; }
 .nx-mode-seg { align-self: flex-start; }
 .nx-mode-seg button:disabled { opacity: .5; cursor: default; }
-.nx-mode-seg button[data-mode="all-access"][data-on="true"] { color: var(--danger); }
 .nx-mode-explain { font-size: 12.5px; line-height: 1.55; color: var(--text-secondary); }
-.nx-mode-explain[data-mode="all-access"] { color: var(--danger); }
+.nx-approval-mode { display: flex; flex-direction: column; gap: 8px; }
+.nx-mode-settings { align-self: flex-start; font-size: 12px; }
+.nx-approval-pop { width: 320px; }
 .nx-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: var(--radius-row); font-size: 12.5px; line-height: 1.55; color: var(--text-primary); }
 .nx-rule-list, .nx-decided-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .nx-rule-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

@@ -16,6 +16,7 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/quietHours": ["notify", "quiet"],
   // 常用 · 审批：ApprovalsSection 自己画控件；预审引擎是「用哪个引擎」，归模型
   "/approval": ["approvals", "policy"],
+  "/dispatch/defaults/permission": ["approvals", "policy"],
   // 常用 · 模型：按功能分块
   "/activeEngine": ["models", "active"],
   "/dispatch/defaults/provider": ["models", "dispatch"], "/dispatch/defaults/model": ["models", "dispatch"], "/dispatch/defaults/effort": ["models", "dispatch"],

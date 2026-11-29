@@ -6,9 +6,11 @@ import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { tasks } from "../state.ts";
+import { refreshPending } from "../state/decisions.ts";
 import { refreshSession } from "../state/session.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
+import type { ApprovalMode } from "../types.ts";
 
 import type { DevThreadsView, PinnedView, TaskFacts } from "./task-types.ts";
 export type { DevThreadsView, PinnedView, TaskFacts };
@@ -45,6 +47,16 @@ export async function adoptTerminal(id: string): Promise<Outcome> {
 export async function setAccess(id: string, full: boolean): Promise<Outcome> {
   const r = await say("/api/dev/set-access", { id, full }, full ? "已解除沙箱" : "已恢复沙箱");
   refreshSession();
+  return r;
+}
+
+/** 切当前会话的审批档位（all-access / ask / never）：走 POST /api/dev/approval-mode，不跳转离开会话 */
+export async function setApprovalMode(id: string, mode: ApprovalMode): Promise<Outcome> {
+  const fallback = mode === "all-access" ? "已切到全部放行" : mode === "never" ? "已切到全部问我" : "已切到策略自动";
+  const r = await say("/api/dev/approval-mode", { id, mode }, fallback);
+  refreshSession();
+  void refreshPending();
+  void refreshWork();
   return r;
 }
 

@@ -11,7 +11,7 @@
 import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
-import { firstPendingFor, phaseOf, resetPhase, signoffsFor, submitDecision } from "../state/decisions.ts";
+import { decisionsFor, firstPendingFor, phaseOf, resetPhase, signoffsFor, submitDecision } from "../state/decisions.ts";
 import { session } from "../state/session.ts";
 import { approvalOneAtATime } from "../state.ts";
 import { ageText, formatTime } from "../time.ts";
@@ -94,19 +94,19 @@ function Foot({ notes, p }: { notes: string[]; p: PendingItem }) {
 }
 
 /** 拍板：标题已在头部；正文只有「为什么问你」（来源的理由），键是选项 +「搁置」 */
-function Signoff({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: number; mobile: boolean }) {
+function Signoff({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
   const ph = phaseOf(id), why = whyText(p, t);
   return (
     <>
       {why && <div class="nx-dock-body"><div class="nx-dock-why"><b>{t("为什么问你：")}</b>{why}</div></div>}
-      <div class="nx-dock-acts">{ph.k === "settled" ? <Settled ph={ph} /> : <DecisionKeys decision={p} hints={!mobile} mobile={mobile} />}</div>
+      <div class="nx-dock-acts">{ph.k === "settled" ? <Settled ph={ph} /> : <DecisionKeys decision={p} hints={!mobile} mobile={mobile} onDone={onDecided} />}</div>
       <ErrLine ph={ph} id={id} />
       <Foot notes={dockFootnote("none", rest, { mobile, kind: "signoff" }, t)} p={p} />
     </>
   );
 }
 
-function Approval({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: number; mobile: boolean }) {
+function Approval({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
   const ph = phaseOf(id), busy = ph.k === "submitting";
   const body = pendingBody(p), long = isLongBody(body);
   const [open, setOpen] = useState(!long), [more, setMore] = useState(false);
@@ -128,7 +128,7 @@ function Approval({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: n
       </div>
       {ph.k === "settled" ? <div class="nx-dock-acts"><Settled ph={ph} /></div> : (
         <div class="nx-dock-acts">
-          <DecisionKeys decision={p} hints={!mobile} mobile={mobile} />
+          <DecisionKeys decision={p} hints={!mobile} mobile={mobile} onDone={onDecided} />
           {!mobile && keys.more.length > 0 && (
             <div class="nx-dock-more" ref={moreRef}>
               <button type="button" class="nx-btn ghost" data-act="more" disabled={busy} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore(!more)}>{t("更多")} ▾</button>
@@ -136,7 +136,7 @@ function Approval({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: n
                 <div class="nx-dock-menu" role="menu" aria-label={t("记住更久")}>
                   {keys.more.map((k) => (
                     <button key={k.act} type="button" role="menuitem" class="nx-dock-menu-item" data-act={k.act} disabled={busy || k.disabled} title={k.why ? t(k.why) : undefined}
-                      onClick={() => { setMore(false); void pressKey(id, k); }}>
+                      onClick={() => { setMore(false); void pressKey(id, k, onDecided); }}>
                       <span>{t(k.label)}</span>{k.why && <span class="nx-dock-menu-why">{t(k.why)}</span>}
                     </button>
                   ))}
@@ -152,12 +152,12 @@ function Approval({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: n
   );
 }
 
-function Question({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: number; mobile: boolean }) {
+function Question({ p, id, rest, mobile, onDecided }: { p: PendingItem; id: string; rest: number; mobile: boolean; onDecided?: () => void }) {
   const ph = phaseOf(id), busy = ph.k === "submitting";
   const q = questionOf(p);
   const [picked, setPicked] = useState<string[]>([]);
   const [text, setText] = useState("");
-  const answer = (a: string) => { if (a.trim()) void submitDecision(id, "answer", { answer: a.trim() }); };
+  const answer = (a: string) => { if (a.trim()) void submitDecision(id, "answer", { answer: a.trim() }).then(() => onDecided?.()); };
   const notes = dockFootnote("none", rest, { mobile, kind: "question" }, t);
   return (
     <>
@@ -187,7 +187,7 @@ function Question({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: n
             onClick={() => text.trim() ? answer(text) : answer(picked.join("、"))}>
             {busy && ph.k === "submitting" && ph.choice === "answer" ? t("提交中…") : t("回答")}{q.multiSelect && picked.length && !text.trim() ? ` (${picked.length})` : ""}{!mobile && <kbd class="nx-kbd" aria-hidden="true">⏎</kbd>}
           </button>
-          <button type="button" class="nx-btn ghost" data-act="deny" disabled={busy} title={t("不回答，告诉 agent 你跳过了这个问题")} onClick={() => void submitDecision(id, "deny", { answer: text })}>{t("跳过")}{!mobile && <kbd class="nx-kbd" aria-hidden="true">esc</kbd>}</button>
+          <button type="button" class="nx-btn ghost" data-act="deny" disabled={busy} title={t("不回答，告诉 agent 你跳过了这个问题")} onClick={() => void submitDecision(id, "deny", { answer: text }).then(() => onDecided?.())}>{t("跳过")}{!mobile && <kbd class="nx-kbd" aria-hidden="true">esc</kbd>}</button>
         </div>
       )}
       <ErrLine ph={ph} id={id} />
@@ -199,22 +199,23 @@ function Question({ p, id, rest, mobile }: { p: PendingItem; id: string; rest: n
 /** 这件事（会话 id）的请求坞：没有待处理的就什么都不画。C 的 Item 把它放在对话与输入框之间。
  *  待处理 = 会话 DTO 的 pending[]（Runner 审批 / 提问）+ 这件事的 pending 拍板（GET /api/decisions）。
  *  oneAtATime（缺省）：按 at 最早的一条画坞、其余只报个数；关掉时全部叠着画、各自带键 */
-export function Dock({ sessionId }: { sessionId: string }) {
+export function Dock({ sessionId, includeDecisions = false, onDecided }: { sessionId: string; includeDecisions?: boolean; onDecided?: () => void }) {
   const sv = session.value;
   const runner: PendingItem[] = sv && sv.id === sessionId && sv.dev ? sv.dev.pending || [] : [];
-  const pending = [...runner, ...signoffsFor(sessionId).filter((d) => !runner.some((p) => p.decisionId === d.id)).map(pendingFromDecision)];
+  const extraSource = includeDecisions ? decisionsFor(sessionId) : signoffsFor(sessionId);
+  const pending = [...runner, ...extraSource.filter((d) => !runner.some((p) => p.decisionId === d.id)).map(pendingFromDecision)];
   const mobile = dockMobile.value;
   if (!approvalOneAtATime() && pending.length > 1) {
     const sorted = [...pending].sort((a, b) => (Date.parse(a.at || "") || 0) - (Date.parse(b.at || "") || 0));
-    return <div class="nx-dock-stack">{sorted.map((p, i) => <DockCard key={p.decisionId || p.requestId || i} p={p} rest={0} mobile={mobile} focus={i === 0} />)}</div>;
+    return <div class="nx-dock-stack">{sorted.map((p, i) => <DockCard key={p.decisionId || p.requestId || i} p={p} rest={0} mobile={mobile} focus={i === 0} onDecided={onDecided} />)}</div>;
   }
   const { current, rest } = dockQueue(pending);
   if (!current) return null;
-  return <DockCard key="one" p={current} rest={rest} mobile={mobile} focus />;
+  return <DockCard key="one" p={current} rest={rest} mobile={mobile} focus onDecided={onDecided} />;
 }
 
 /** 一张坞：一条 Decision 的三段 + 键盘（Enter 允许一次 / Esc 拒绝·跳过·搁置）。focus：出现 / 换到下一条时焦点落到第一个键 */
-function DockCard({ p: current, rest, mobile, focus }: { p: PendingItem; rest: number; mobile: boolean; focus: boolean }) {
+function DockCard({ p: current, rest, mobile, focus, onDecided }: { p: PendingItem; rest: number; mobile: boolean; focus: boolean; onDecided?: () => void }) {
   const id = current.decisionId || "";
   const ph = id ? phaseOf(id) : null;
   const ref = useRef<HTMLElement>(null);
@@ -238,13 +239,13 @@ function DockCard({ p: current, rest, mobile, focus }: { p: PendingItem; rest: n
     if (cur.k === "submitting" || cur.k === "settled") return;
     if (e.key === "Escape") {
       e.preventDefault(); e.stopPropagation();
-      void submitDecision(id, "deny", {});
+      void submitDecision(id, "deny", {}).then(() => onDecided?.());
       return;
     }
     // Enter = 允许一次；输入框里（提问答复）和按钮 / 链接上让浏览器自己来（焦点在「本任务」上按 Enter 是点按，不是快捷键）；拍板没有「允许」
     if (e.key === "Enter" && !inField && tgt.tagName !== "BUTTON" && tgt.tagName !== "A" && kind !== "question" && kind !== "signoff") {
       e.preventDefault(); e.stopPropagation();
-      void submitDecision(id, "allow", {});
+      void submitDecision(id, "allow", {}).then(() => onDecided?.());
     }
   };
   return (
@@ -252,9 +253,9 @@ function DockCard({ p: current, rest, mobile, focus }: { p: PendingItem; rest: n
       aria-label={t(...dockTitle(current))} onKeyDown={onKey}>
       {mobile && <span class="nx-dock-grip" aria-hidden="true" />}
       <Head p={current} mobile={mobile} />
-      {kind === "question" ? <Question key={id} p={current} id={id} rest={rest} mobile={mobile} />
-        : kind === "signoff" ? <Signoff key={id} p={current} id={id} rest={rest} mobile={mobile} />
-        : <Approval key={id} p={current} id={id} rest={rest} mobile={mobile} />}
+      {kind === "question" ? <Question key={id} p={current} id={id} rest={rest} mobile={mobile} onDecided={onDecided} />
+        : kind === "signoff" ? <Signoff key={id} p={current} id={id} rest={rest} mobile={mobile} onDecided={onDecided} />
+        : <Approval key={id} p={current} id={id} rest={rest} mobile={mobile} onDecided={onDecided} />}
     </section>
   );
 }

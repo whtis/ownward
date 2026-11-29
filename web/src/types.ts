@@ -144,7 +144,7 @@ export type AssistantControlRequest =
   | { action: "stop" | "withdraw"; target: string }
   | { action: "resolve"; target: string; confirm: "MARK_UNKNOWN_OUTCOME" };
 export interface AssistantTurnControl {
-  active?: { commandId: string; messageId?: string; waiting: boolean };
+  active?: { commandId: string; messageId?: string; sessionId?: string; waiting: boolean };
   queued: { queueId: string; messageId: string }[];
   stalled?: { commandId: string; messageId?: string };
 }

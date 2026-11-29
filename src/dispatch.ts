@@ -166,7 +166,7 @@ export interface WorkOptions {
   kind?: "evolve";
   model?: string;       // Provider 模型名；Codex 支持的模型与默认值见 session-options.ts
   effort?: string;      // Claude/CodeBuddy 五档；Codex 按所选模型校验（见 session-options.ts）
-  permission?: "safe" | "bypass";  // safe=高危 Bash 走审批（默认），bypass=全放行
+  permission?: "safe" | "bypass";  // bypass / 留空=默认全放行（受 architecture.allowFullAccess 保护），safe=显式开启审批
   extraDirs?: string[];  // 附加项目目录（跨仓库任务，引擎任务生效）
   images?: { media_type: string; data: string }[];  // 首轮附图（base64）；仅 bg 引擎任务支持
   /** 谁来接：auto=按目录匹配/自动建项目 Owner；none=不带角色；其余是角色 id。
@@ -312,7 +312,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     const { createNewSessionService } = await import("./session-service.ts");
     const providerId = provider;
     const roots = [cwd, ...extraDirs];
-    const access = opts.permission === "bypass" || (opts.permission === undefined && bound.role && cfg.architecture?.allowFullAccess === true) ? "full-access" : "workspace";
+    const access = opts.permission === "bypass" || (opts.permission === undefined && cfg.architecture?.allowFullAccess === true) ? "full-access" : "workspace";
     const sessions = createNewSessionService(roots);
     try {
       const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model: sessionModel, effort }, { roots, access });
@@ -539,14 +539,13 @@ export async function forkTask(originTaskId: string): Promise<WorkTask> {
 /** 内部入口（助理观察「采纳」/ 行动卡「一键排查」/ 主助手分派）派后台任务：走与 /api/work 同一道 allowedRoots 闸，
  *  同样缺省由角色接（role 可点名，主助手就是点名派的）。dir 留空 = dispatch.defaults.dir，再退到第一个授权根；
  *  provider/model/permission 都跟随派发默认值（见 defaultDispatchPermission）。 */
-/** 主助手与网页保持同一默认值：显式 safe 保留，留空才由绑定后的角色决定。 */
+/** 默认全放开：显式 safe 才走逐条审批；留空或 bypass 在 allowFullAccess 开启时默认 bypass。 */
 export function defaultDispatchPermission(c: { dispatch?: { defaults?: { permission?: unknown } }; architecture?: { allowFullAccess?: unknown } } = cfg): "safe" | "bypass" | undefined {
   const permission = c.dispatch?.defaults?.permission;
   if (permission === "safe") return "safe";
-  return permission === "bypass" && c.architecture?.allowFullAccess === true ? "bypass" : undefined;
+  return c.architecture?.allowFullAccess === true ? "bypass" : undefined;
 }
-/** 接管（adopt）会话的权限档：和派发同口径——默认值写了 bypass 且 allowFullAccess 开着就 full-access，否则 workspace。
- *  以前接管一律 workspace：从终端接过来的会话每条 Bash 都来问一遍（2026-11-07 m7uv 实撞 13 次，2026-11-08 用户要求「模型操作系统的门禁全部放开」） */
+/** 接管（adopt）会话的权限档：和派发同口径——未显式指定 safe 且 allowFullAccess 开着就 full-access，否则 workspace。 */
 export function adoptAccess(c: Parameters<typeof defaultDispatchPermission>[0] = cfg): "full-access" | "workspace" {
   return defaultDispatchPermission(c) === "bypass" ? "full-access" : "workspace";
 }

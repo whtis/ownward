@@ -50,7 +50,8 @@ function Gates() {
 /** 策略：四个配置键（config.approval，AGENTS.md 配置表）。和其它设置同一条路：改了进草稿 → 校验 → 底部「审阅并应用」→ 批准 → 事务化重启生效。
  *  高危只有两档：只许本任务 / 每次都问——没有比「本任务」更宽的高危档位（红线）。预审引擎是「用哪个引擎」，2026-11-09 起只在「模型」节改，这里一行只读跳转。
  *  每行带 data-field（空格分隔的 pointer）：?field= 定位到这一行 */
-const P = { highRisk: "/approval/highRisk", precheck: "/approval/precheck/enabled", engine: "/approval/precheck/engine", timeout: "/approval/precheck/timeoutSec", quick: "/approval/mobileQuickAllow", one: "/approval/oneAtATime" } as const;
+const P = { defaultPermission: "/dispatch/defaults/permission", highRisk: "/approval/highRisk", precheck: "/approval/precheck/enabled", engine: "/approval/precheck/engine", timeout: "/approval/precheck/timeoutSec", quick: "/approval/mobileQuickAllow", one: "/approval/oneAtATime" } as const;
+const DEFAULT_PERM: [string, string][] = [["", "全部放行（默认）"], ["safe", "需要审批（safe）"]];
 const HIGH_RISK: [string, string][] = [["session", "只许记到本任务"], ["always-ask", "每次都问"]];
 
 function Switch({ pointer, label }: { pointer: string; label: string }) {
@@ -72,10 +73,19 @@ function Policy() {
     if (loadErr.value) return <Failed text={t(loadErr.value)} retry={() => void loadControl(true)} />;
     if (!schema.value || !snap.value) return <Loading text="正在读取设置…" />;
     if (!fields.value.some((f) => f.pointer === P.highRisk)) return <div class="nx-dim">{t("这个 daemon 还没有审批策略配置键，升级后再来改")}</div>;
+    const hasDefaultPerm = fields.value.some((f) => f.pointer === P.defaultPermission);
+    const dp = shownAt(P.defaultPermission) === "safe" ? "safe" : "";
     const hr = shownAt(P.highRisk) === "always-ask" ? "always-ask" : "session";
     const tv = shownAt(P.timeout), timeout = tv == null || tv === "" ? 45 : Number(tv);   // 草稿里填了 0 就显示 0（服务端会拒），不能被 || 换回 45
     return (
       <div class="nx-set-policy">
+        {hasDefaultPerm && (
+          <Row title="新会话默认权限" pointers={[P.defaultPermission]} desc="默认「全部放行」：新建任务、主助手与接管会话不再逐条弹窗审批；切到「需要审批（safe）」后，新会话才启用下方的策略与记住规则">
+            <div class="nx-segctl" role="radiogroup" aria-label={t("新会话默认权限")}>
+              {DEFAULT_PERM.map(([v, l]) => <button key={v || "bypass"} type="button" role="radio" aria-checked={dp === v} data-on={dp === v ? "true" : undefined} data-val={v} disabled={frozen.value} onClick={() => { if (dp !== v) setField(P.defaultPermission, v); }}>{t(l)}</button>)}
+            </div>
+          </Row>
+        )}
         <Row title="高危命令" pointers={[P.highRisk]} desc="rm -rf、force-push、pkill、sudo、curl | sh 之类。「只许记到本任务」：你可以记住到这一件事，没有「2 小时」和「总是」；「每次都问」：连本任务也不能记，每次都来问你">
           <div class="nx-segctl" role="radiogroup" aria-label={t("高危命令")}>
             {HIGH_RISK.map(([v, l]) => <button key={v} type="button" role="radio" aria-checked={hr === v} data-on={hr === v ? "true" : undefined} data-val={v} disabled={frozen.value} onClick={() => { if (hr !== v) setField(P.highRisk, v); }}>{t(l)}</button>)}
@@ -214,7 +224,7 @@ function Audit() {
 
 export function ApprovalsSection() {
   return <>
-    <p class="nx-set-lead">{t("agent 每次要越过权限模式时都会来问你。这里管两件事：哪些「问」已经被你记住、以及永远不能被记住的四道门。会话档位（策略自动 / 全部问我 / 全部放行）在一件事的面板里切。")}</p>
+    <p class="nx-set-lead">{t("默认所有新会话与主助手均为「全部放行」，不再逐条弹窗审批；只在你明确切到「需要审批」时，下方的审批策略与已记住规则才会生效。单个会话可在输入框底栏或右侧「任务」面板随时切换。")}</p>
     <Gates />
     <Policy />
     <Rules />

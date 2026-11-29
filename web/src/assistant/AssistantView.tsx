@@ -16,12 +16,14 @@ import { lang, t } from "../i18n.ts";
 import { formatImportError, toastImportError } from "../lazy.tsx";
 import { ListSkeleton } from "../skeleton.tsx";
 import { navigate } from "../router.ts";
+import { refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
 import type { AskPick, AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
 import { Md, Sq } from "../work/bits.tsx";
 import { Composer } from "../work/Composer.tsx";
+import { Dock } from "../work/Dock.tsx";
 import { JumpLatest, useFollow } from "../work/follow.tsx";
 import { SelectionShare } from "../share/selection-entry.ts";
 import { itemStatus, roleColor } from "../work/list-model.ts";
@@ -324,6 +326,11 @@ export function AssistantView({ itemId }: { itemId: string }) {
     return r.ok;
   };
   const turn = st?.control;
+  const activeSessionId = turn?.active?.sessionId || "";
+  const activeWaiting = turn?.active?.waiting === true;
+  useEffect(() => {
+    if (activeWaiting) void refreshPending();
+  }, [turn?.active?.commandId, activeWaiting]);
   const hasTurn = !!(turn?.active || turn?.queued.length || turn?.stalled);
   const busy = hasTurn || (st?.busy || []).length > 0;
   async function startNew() { if (await newConversation()) { setShowEarlier(false); setFilter("all"); follow.toBottom(); } }
@@ -416,6 +423,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
         <SelectionShare key={`${itemId}|${filter}|${conv.divider?.id || ""}`} scroll={follow.ref} context={() => shareContext([...oldThreads, ...shown].flatMap(({ user, items }) => user ? [user, ...items] : items))} />
       </div>
       {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
+      {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}
       <Composer item={pseudoItem("assistant", assistantName())} target={{ kind: "assistant" }} dev={null} task={null}
         notices={hasTurn && st ? <TurnControls state={st} /> : null} breaker={st?.breaker}
         onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}

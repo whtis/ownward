@@ -228,9 +228,10 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   expect(location.search).toContain("drawer=checks");
   expect(root.querySelector(".nx-checks-top")?.textContent).toBe("这件事没走编码流水线，下面是从会话记录里找到的");   // 没走流水线：不写「还差」
   expect([...root.querySelectorAll(".nx-checks-list dt")].map((x) => x.textContent)).toEqual(["—verify", "—测试", "—评审", "—预发布", "—PR CI"]);
-  // 任务页：审批档位指到设置 · 审批
+  // 任务页：审批档位就地切换，附全局默认链接
   await click(root.querySelector(".nx-ptab[data-tab='task']"));
-  expect(root.querySelector(".nx-kvlist")?.textContent).toContain("策略自动 · 设置 · 审批");
+  expect(root.querySelector('.nx-approval-mode .nx-mode-seg [data-mode="ask"][data-on="true"]')).toBeTruthy();
+  expect(root.querySelector(".nx-approval-mode .nx-mode-settings")?.getAttribute("href")).toBe("/?tab=settings&item=approvals");
   // ✕ → drawer=off，面板关掉
   await click(root.querySelector(".nx-panel-close"));
   expect(location.search).toBe("?tab=work&item=t3&drawer=off");

@@ -200,7 +200,7 @@ export function DispatchForm() {
             <label class="nx-field">{t("思考深度")}<select class="nx-select" value={ch.effort} onChange={(e) => { const v = (e.target as HTMLSelectElement).value; setSel(({ effort: _drop, ...rest }) => rest); setEffort(v); }}>
               <option value="">{t(ch.effortLabel)}</option>{ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>
-              <option value="">{t("默认")}</option><option value="safe">{t("safe（要审批）")}</option>{full && <option value="bypass">bypass</option>}</select></label>
+              <option value="">{t(full && d.permission !== "safe" ? "默认（全部放行）" : "默认（要审批）")}</option>{full && <option value="bypass">{t("全部放行（bypass）")}</option>}<option value="safe">{t("需要审批（safe）")}</option></select></label>
           </div>
           <div class="nx-dim">{t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起 Terminal 窗口")}</div>
           {fail && <div class="nx-alert" data-kind="error" role="alert">{t("没派出去：{0}", fail)}</div>}

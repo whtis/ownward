@@ -15,7 +15,7 @@ export type AssistantControlRequest =
   | { action: "resolve"; target: string; confirm: "MARK_UNKNOWN_OUTCOME" };
 
 export interface AssistantTurnControl {
-  active?: { commandId: string; messageId?: string; waiting: boolean };
+  active?: { commandId: string; messageId?: string; sessionId?: string; waiting: boolean };
   queued: { queueId: string; messageId: string }[];
   stalled?: { commandId: string; messageId?: string };
 }
@@ -54,7 +54,7 @@ export function projectAssistantControl(input: {
     const settled = new Set(own.filter((row) => row.type === "completed" || row.type === "failed").map((row) => row.commandId));
     const approved = new Set(input.receipts?.filter((row) => row.kind === "approval-response" && settled.has(row.commandId)).map((row) => row.approvalRequestId));
     const waiting = own.some((row) => row.type === "approval-requested" && !approved.has(row.approvalRequestId));
-    return { queued, active: { commandId: active.commandId, messageId: assistantMessageId(active.clientMutationId), waiting } };
+    return { queued, active: { commandId: active.commandId, messageId: assistantMessageId(active.clientMutationId), sessionId: active.sessionId, waiting } };
   }
   const stalled = relevant.find((row) => !activeIds.has(row.commandId) && input.now - Date.parse(row.createdAt) >= RECOVER_AFTER_MS);
   return { queued, ...(stalled && { stalled: { commandId: stalled.commandId, messageId: assistantMessageId(stalled.clientMutationId) } }) };

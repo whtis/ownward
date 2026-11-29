@@ -3,7 +3,7 @@
  * 接管输入框位置：高度随内容，最多 240，超出正文内部滚动（头部、键、脚注不滚）。 */
 .nx-dock {
   display: flex; flex-direction: column; flex: none; width: calc(100% - 2 * var(--nx-conversation-gutter, 20px)); max-width: calc(var(--nx-conversation-width, 1440px) - 2 * var(--nx-conversation-gutter, 20px)); margin: 0 auto; max-height: 240px; min-height: 0;
-  border: 1px solid var(--attention); border-radius: var(--radius-panel); background: var(--surface-2); overflow: hidden; scroll-margin: 16px;
+  border: 1px solid var(--attention); border-radius: var(--radius-panel); background: var(--surface-2); overflow: visible; scroll-margin: 16px;
 }
 .nx-dock:focus { outline: none; }
 .nx-dock[data-phase="judging"] { border-style: dashed; }
@@ -11,7 +11,7 @@
 .nx-dock[data-phase="settled"] .nx-dock-head { background: var(--surface-3); }
 .nx-dock[data-phase="settled"] .nx-dock-title, .nx-dock[data-phase="settled"] .nx-dock-ic { color: var(--text-secondary); }
 
-.nx-dock-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 9px 12px; background: var(--attention-soft); border-bottom: 1px solid color-mix(in srgb, var(--attention) 35%, var(--attention-soft)); }
+.nx-dock-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 9px 12px; background: var(--attention-soft); border-bottom: 1px solid color-mix(in srgb, var(--attention) 35%, var(--attention-soft)); border-radius: calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px) 0 0; }
 .nx-dock-ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: var(--attention-ink); }
 .nx-dock-title { font-size: 13px; font-weight: 600; color: var(--attention-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nx-dock-wait { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
@@ -83,7 +83,7 @@
   padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); gap: 10px; background: var(--surface-2); box-shadow: var(--shadow-popover);
 }
 .nx-dock-grip { display: block; width: 36px; height: 4px; margin: 0 auto 2px; border-radius: 2px; background: var(--border-default); flex: none; }
-.nx-dock[data-mobile="true"] .nx-dock-head { padding: 0; background: transparent; border-bottom: 0; }
+.nx-dock[data-mobile="true"] .nx-dock-head { padding: 0; background: transparent; border-bottom: 0; border-radius: 0; }
 .nx-dock[data-mobile="true"] .nx-dock-ic { width: 18px; height: 18px; color: var(--attention); }
 .nx-dock[data-mobile="true"] .nx-dock-title { font-size: 15px; }
 .nx-dock[data-mobile="true"] .nx-dock-body { padding: 0; }

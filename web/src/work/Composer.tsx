@@ -17,10 +17,13 @@ import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
+import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
+import { caps } from "../new/catalog.ts";
 import { control, interrupt, newTaskFrom, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
 import { modeLabel } from "./decision-model.ts";
 import { dockBusy } from "./Dock.tsx";
+import { ApprovalModeSwitch } from "./gaps.tsx";
 import { clearDraft, getDraft, historyList, historyPush, setDraft, slashMatches } from "./drafts.ts";
 import { imageFits, prepareImage, type ComposerImage, type Said } from "./images.ts";
 import type { ComposeTarget } from "./list-model.ts";
@@ -96,8 +99,8 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   const ref = useRef<HTMLTextAreaElement>(null);
   const [images, setImages] = useState<ComposerImage[]>([]);
   const [menu, setMenu] = useState<{ name: string; desc: string }[]>([]), [menuSel, setMenuSel] = useState(0);
-  const [pop, setPop] = useState<"" | "config" | "relay" | "global">(""), [sending, setSending] = useState(false), [savingEng, setSavingEng] = useState(false), [drag, setDrag] = useState(false);
-  const chipRef = useRef<HTMLButtonElement>(null);
+  const [pop, setPop] = useState<"" | "config" | "relay" | "global" | "approval">(""), [sending, setSending] = useState(false), [savingEng, setSavingEng] = useState(false), [drag, setDrag] = useState(false);
+  const chipRef = useRef<HTMLButtonElement>(null), approvalPopRef = useRef<HTMLSpanElement>(null);
   const hist = useRef({ i: -1, stash: "", mute: false });
   const draftKey = item.id;
   const histKey = target.kind === "session" ? `task:${target.sessionId}` : target.kind === "assistant" ? "assistant" : "";
@@ -237,8 +240,17 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   const placeholder = docked ? t("先处理上面的请求，再追问…") : ph ? ph : target.kind === "assistant" ? t("跟 {0} 补一句（它会派给合适的角色）", assistantName())
     : !canInput ? t("只旁观（输入权在其他端，点「接管输入」）")
     : running ? t("agent 正在工作…输入会排队，本轮结束自动发出") : t("追问，或输入 / 看命令（Enter 发送，Shift+Enter 换行，↑ 翻历史）");
+  useEffect(() => {
+    if (pop !== "approval") return;
+    const onDown = (e: MouseEvent) => { if (!approvalPopRef.current?.contains(e.target as Node)) setPop(""); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setPop(""); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [pop]);
   const ctx = dev && target.kind === "session" ? ctxInfo(dev) : null;
-  const mode = dev && target.kind === "session" && (dev.backend || dev.providerId) !== "codex" ? modeLabel(dev.approvalMode || (dev.fullAccess ? "all-access" : "ask")) : "";
+  const approvalMode = dev && target.kind === "session" && (dev.backend || dev.providerId) !== "codex" ? (dev.approvalMode || (dev.fullAccess ? "all-access" : "ask")) : "";
+  const mode = approvalMode ? modeLabel(approvalMode) : "";
   return (
     <div class="nx-composer" data-docked={docked ? "true" : undefined}>
       {above}
@@ -307,54 +319,78 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
           <button type="button" class="nx-btn sm ghost nx-attach" disabled={!usable} title={t("附图（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
           </button>
-          {target.kind === "session" && dev && <>
-            <span class="nx-pop-anchor">
-              <button ref={chipRef} type="button" class="nx-chip mono" disabled={!!blocked} title={t(blocked || "仅修改当前会话的模型与思考深度")} onClick={() => setPop(pop === "config" ? "" : "config")}>
-                {`${t("本会话")} · ${[dev.backend || dev.providerId, dev.model || t("默认模型"), dev.effort].filter(Boolean).join(" · ")}`}
-              </button>
-              {pop === "config" && (
-                <EngineTuplePicker
-                  mode="session"
-                  anchor={chipRef.current}
-                  ariaLabel={t("模型与思考深度")}
-                  scopeLabel={t("仅当前会话")}
-                  value={{ provider: dev.backend || dev.providerId || "claude", model: dev.model || "", effort: dev.effort || "" }}
-                  saving={savingEng}
-                  onRelay={() => setPop("relay")}
-                  onClose={() => setPop("")}
-                  onApply={async (next: EngineTuple) => {
-                    setSavingEng(true);
-                    const ok = await reconfigure(sessionId, { ...(next.model ? { model: next.model } : {}), ...(next.effort ? { effort: next.effort } : {}) });
-                    setSavingEng(false);
-                    if (ok) setPop("");
-                  }}
-                />
+          {target.kind === "session" && dev && (() => {
+            const p = dev.backend || dev.providerId || "claude";
+            const c = caps.value;
+            const mName = dev.model ? (p === "codex" ? c.codexInfo[dev.model]?.displayName : p === "agy" ? c.agyInfo[dev.model]?.displayName : undefined) || dev.model : t("默认模型");
+            const chipText = [ENGINE_SHORT[p] || p, mName, dev.effort].filter(Boolean).join(" · ");
+            return <>
+              <span class="nx-pop-anchor">
+                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip" disabled={!!blocked} title={t(blocked || "仅修改当前会话的模型与思考深度")} onClick={() => setPop(pop === "config" ? "" : "config")}>
+                  <span>{chipText}</span>
+                  <span class="nx-eng-chev" aria-hidden="true">▾</span>
+                </button>
+                {pop === "config" && (
+                  <EngineTuplePicker
+                    mode="session"
+                    anchor={chipRef.current}
+                    ariaLabel={t("模型与思考深度")}
+                    value={{ provider: p, model: dev.model || "", effort: dev.effort || "" }}
+                    saving={savingEng}
+                    onRelay={() => setPop("relay")}
+                    onClose={() => setPop("")}
+                    onApply={async (next: EngineTuple, opts?: { keepOpen?: boolean }) => {
+                      const modelChanged = next.model && next.model !== (dev.model || "");
+                      const effortChanged = next.effort && next.effort !== (dev.effort || "");
+                      if (!modelChanged && !effortChanged) { if (!opts?.keepOpen) setPop(""); return; }
+                      setSavingEng(true);
+                      const ok = await reconfigure(sessionId, { ...(modelChanged ? { model: next.model } : {}), ...(effortChanged ? { effort: next.effort } : {}) });
+                      setSavingEng(false);
+                      if (ok && !opts?.keepOpen) setPop("");
+                    }}
+                  />
+                )}
+                {pop === "relay" && <LazyHandoff sessionId={sessionId} dev={dev} onClose={() => setPop("")} />}
+              </span>
+              {mode && (
+                <span class="nx-pop-anchor" ref={approvalPopRef}>
+                  <button type="button" class="nx-chip" data-mode={approvalMode || undefined} aria-expanded={pop === "approval"} title={t("切换当前会话的审批档位")} onClick={() => setPop(pop === "approval" ? "" : "approval")}>
+                    <span>{t(mode)}</span>
+                    <span class="nx-eng-chev" aria-hidden="true">▾</span>
+                  </button>
+                  {pop === "approval" && (
+                    <div class="nx-pop nx-pop-down nx-approval-pop" role="dialog" aria-label={t("当前会话审批档位")}>
+                      <div class="nx-pop-h"><b>{t("当前会话审批")}</b><span class="nx-dim">{t("仅影响本会话")}</span></div>
+                      <ApprovalModeSwitch dev={dev} sessionId={sessionId} compact onChanged={() => setPop("")} />
+                    </div>
+                  )}
+                </span>
               )}
-              {pop === "relay" && <LazyHandoff sessionId={sessionId} dev={dev} onClose={() => setPop("")} />}
-            </span>
-            <button type="button" class="nx-btn sm ghost nx-relay-btn" disabled={!!blocked} title={t(blocked || "将当前会话接力到另一引擎继续处理")} onClick={() => setPop(pop === "relay" ? "" : "relay")}>{t("接力到…")}</button>
-            {mode && <button type="button" class="nx-chip" data-mode={dev.approvalMode || undefined} title={t("审批档位（在设置 · 审批里改）")} onClick={() => navigate({ tab: "settings", item: "approvals" })}>{t(mode)}</button>}
-          </>}
+            </>;
+          })()}
           {target.kind === "assistant" && (() => {
             const ae = (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
-            const label = ae.provider
-              ? `${t("派发默认")} · ${[ae.provider, ae.model, ae.effort].filter(Boolean).join(" / ")}`
-              : t("派发默认 · 跟随角色");
+            const p = ae.provider || "";
+            const c = caps.value;
+            const mName = p && ae.model ? (p === "codex" ? c.codexInfo[ae.model]?.displayName : p === "agy" ? c.agyInfo[ae.model]?.displayName : undefined) || ae.model : "";
+            const label = p
+              ? [ENGINE_SHORT[p] || p, mName, ae.effort].filter(Boolean).join(" · ")
+              : t("跟随角色");
             return (
               <span class="nx-pop-anchor">
-                <button ref={chipRef} type="button" class="nx-chip mono nx-etp-trigger" title={t("影响新派发的任务；已在跑的会话保持各自引擎（点击切换）")} onClick={() => setPop(pop === "global" ? "" : "global")}>
-                  {label}
+                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" title={t("影响新派发的任务；已在跑的会话保持各自引擎（点击切换）")} onClick={() => setPop(pop === "global" ? "" : "global")}>
+                  <span>{label}</span>
+                  <span class="nx-eng-chev" aria-hidden="true">▾</span>
                 </button>
                 {pop === "global" && (
                   <EngineTuplePicker
                     mode="global"
                     anchor={chipRef.current}
-                    ariaLabel={t("今日主力引擎")}
-                    scopeLabel={t("新派发默认")}
-                    value={{ provider: ae.provider || "", model: ae.model || "", effort: ae.effort || "" }}
+                    ariaLabel={t("派发默认引擎")}
+                    value={{ provider: p, model: ae.model || "", effort: ae.effort || "" }}
                     saving={savingEng}
                     onClose={() => setPop("")}
-                    onApply={async (next: EngineTuple) => {
+                    onApply={async (next: EngineTuple, opts?: { keepOpen?: boolean }) => {
                       setSavingEng(true);
                       try {
                         const res = await postJSON<{ ok?: boolean; activeEngine?: { provider: string; model: string; effort?: string }; msg?: string }>(
@@ -363,8 +399,10 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
                         );
                         if (res?.ok === false) { toast(res.msg || t("切换活跃引擎失败"), "bad"); return; }
                         if (daemonState.value && res?.activeEngine) daemonState.value = { ...daemonState.value, activeEngine: { provider: res.activeEngine.provider, model: res.activeEngine.model, effort: res.activeEngine.effort || "" } };
-                        toast(next.provider ? t("已切换活跃引擎：{0}", [next.provider, next.model, next.effort].filter(Boolean).join(" / ")) : t("已恢复跟随角色默认引擎"));
-                        setPop("");
+                        if (!opts?.keepOpen) {
+                          toast(next.provider ? t("已切换活跃引擎：{0}", [next.provider, next.model, next.effort].filter(Boolean).join(" / ")) : t("已恢复跟随角色默认引擎"));
+                          setPop("");
+                        }
                       } catch (e) {
                         toast(String((e as Error)?.message || t("切换活跃引擎失败")), "bad");
                       } finally {

@@ -129,10 +129,10 @@ export function delegationOutgoing(task: WorkTask, text: string, root = DATA, mu
 }
 
 export async function realDelegationDeps(): Promise<DelegationDeps> {
-  const { loadTasks, startWork } = await import("./dispatch.ts"), { listRoles } = await import("./roles.ts");
+  const { defaultDispatchPermission, loadTasks, startWork } = await import("./dispatch.ts"), { listRoles } = await import("./roles.ts");
   return {
     root: DATA, tasks: loadTasks, roles: () => listRoles(), guard, directory: collaboratorDirectory,
-    start: (role, dir, text, mainRequestId, delegation) => startWork(dir, text, { bg: true, role: role.id, permission: "safe", mainRequestId, modelInput: true, delegation, isolateNonGit: true }),
+    start: (role, dir, text, mainRequestId, delegation) => startWork(dir, text, { bg: true, role: role.id, permission: defaultDispatchPermission(), mainRequestId, modelInput: true, delegation, isolateNonGit: true }),
   };
 }
 

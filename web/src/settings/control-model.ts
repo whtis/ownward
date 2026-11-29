@@ -317,7 +317,7 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   listen: [["local", "仅本机 (127.0.0.1)"], ["all", "局域网可访问 (0.0.0.0)"]],
   engine: [["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["codechat", "CodeChat"]],
   provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"]],
-  permission: [["", "跟随引擎默认"], ["safe", "safe（需要审批）"], ["bypass", "bypass（完整权限）"]],
+  permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
 };
 /** 只能从固定几项里多选的数组字段：一项一个勾选框（按完整 pointer） */

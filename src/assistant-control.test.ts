@@ -24,7 +24,7 @@ test("assistant distinguishes an empty Runner from unavailable ownership and a l
   const approval: RunnerEventRecord = {
     ...command, schemaVersion: 1, eventId: "request", sequence: 1, type: "approval-requested", approvalRequestId: "ask-a", at: new Date(now).toISOString(),
   };
-  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [approval] })).toEqual({ queued: expectedQueue, active: { commandId: "turn-a", messageId: "old", waiting: true } });
+  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [approval] })).toEqual({ queued: expectedQueue, active: { commandId: "turn-a", messageId: "old", sessionId: "org", waiting: true } });
   expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [{ ...approval, type: "completed" }] })).toEqual({ queued: expectedQueue });
 });
 

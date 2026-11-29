@@ -1,7 +1,4 @@
-// 通用：称呼与时区（控制面字段）+ 语言 + 皮肤（旧 web/skin.js 的移植：内置 + 自定义图片皮肤、壁纸强度）。
-// 2026-11-09 重排：原「界面」节（皮肤、语言）与原「运行 → 基础」里的称呼、时区合成这一节，是设置页的默认节。
-// 皮肤是每台设备自己的（localStorage），自定义皮肤库存在 daemon（/api/skins，多设备共享）。
-// 上传：浏览器里缩图重编码（顺带去 EXIF）+ 直方图取色，HEIC 先交给 daemon 用 sips 转 jpeg。
+// 通用：称呼与时区（控制面字段）+ 语言 + 外观模式与皮肤（实色工作台色板 + 跟随系统明暗 + 自定义图片皮肤）。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
@@ -9,25 +6,37 @@ import { toast } from "../state/toast.ts";
 import { askConfirm } from "./Confirm.tsx";
 import { Blocks } from "./ControlFields.tsx";
 import { readLangPref, switchLang, type LangPref } from "./lang.ts";
-import { activeSkinId, applySkin, BUILTIN_SKINS, customToSkin, HEX, INTENSITIES, normIntensity, paletteFromPixels, tuneAccent, wpImage, type Intensity, type Skin } from "./skin-model.ts";
+import {
+  activeSkinId, applySkin, BUILTIN_SKINS, customToSkin, HEX, INTENSITIES, normIntensity,
+  pairedSkins, paletteFromPixels, readAppearanceMode, systemPrefersLight, tuneAccent, wpImage,
+  type AppearanceMode, type Intensity, type Skin,
+} from "./skin-model.ts";
 import type { CustomSkin } from "./types.ts";
 
 const INT_LABEL: Record<Intensity, string> = { subtle: "含蓄", normal: "标准", vivid: "浓郁" };
+const MODE_LABEL: Record<AppearanceMode, string> = { auto: "跟随系统", light: "浅色", dark: "深色" };
 
 function readIntensity(): Intensity { try { return normIntensity(localStorage.getItem("ownward-skin-intensity")); } catch { return "normal"; } }
 
-function SkinCard({ s, on, onPick, onDelete }: { s: Skin; on: boolean; onPick: () => void; onDelete?: () => void }) {
-  const wp = wpImage(s), ink = s.look === "ink", light = s.mode === "light";
-  const canvas = ink ? (light ? "#ffffff" : "#0a0a0a") : light ? "#f1f4f7" : "#090c10";
-  const surface = ink ? (light ? "#f1f4f5" : "#15191b") : light ? "#ffffffd8" : "#111720d8";
+function SkinCard({ s, on, paired, onPick, onDelete }: { s: Skin; on: boolean; paired?: boolean; onPick: () => void; onDelete?: () => void }) {
+  const wp = wpImage(s), light = s.mode === "light";
+  const rail = s.preview?.rail || (light ? "#ece9e2" : "#0c0d0f");
+  const stage = s.preview?.stage || (light ? "#f5f3ee" : "#0f1012");
+  const card = s.preview?.card || (light ? "#ffffff" : "#1a1c20");
   return (
-    <div class="nx-set-skin" data-on={on ? "true" : undefined}>
-      <button type="button" class="nx-set-skin-pick" aria-pressed={on} onClick={onPick} title={s.name}>
-        <span class="nx-set-skin-prev" style={{ background: `${wp ? `linear-gradient(#00000014,#00000014),${wp},` : ""}${canvas}` }}>
-          <span class="nx-set-skin-mock" style={{ background: surface }} />
-          <span class="nx-set-skin-dots"><i style={{ background: HEX.test(s.accent) ? s.accent : "" }} /><i style={{ background: HEX.test(s.accent2) ? s.accent2 : "" }} /></span>
+    <div class="nx-set-skin" data-on={on ? "true" : undefined} data-paired={paired && !on ? "true" : undefined}>
+      <button type="button" class="nx-set-skin-pick" aria-pressed={on} onClick={onPick} title={s.desc ? `${t(s.name)} · ${t(s.desc)}` : t(s.name)}>
+        <span class="nx-set-skin-prev" style={{ background: wp ? `linear-gradient(#00000018,#00000018),${wp},${rail}` : rail }}>
+          <span class="nx-set-skin-stage" style={{ background: wp ? (light ? "#ffffffdf" : "#12161edf") : stage, boxShadow: light ? "0 0 0 1px #00000012" : "0 0 0 1px #ffffff22" }}>
+            <span class="nx-set-skin-card" style={{ background: card, boxShadow: light ? "0 0 0 1px #00000014" : "0 0 0 1px #ffffff24" }} />
+          </span>
+          <span class="nx-set-skin-dots"><i style={{ background: HEX.test(s.accent) ? s.accent : "" }} /></span>
         </span>
-        <span class="nx-set-skin-name">{t(s.name)}</span>
+        <span class="nx-set-skin-meta">
+          <span class="nx-set-skin-name">{t(s.name)}</span>
+          <span class="nx-set-skin-tag">{t(light ? "浅" : "深")}</span>
+        </span>
+        {s.desc && <span class="nx-set-skin-desc">{t(s.desc)}</span>}
       </button>
       {onDelete && <button type="button" class="nx-set-skin-del" title={t("删除")} aria-label={t("删除皮肤 {0}", s.name)} onClick={onDelete}>✕</button>}
     </div>
@@ -49,7 +58,6 @@ async function skinFromFile(file: File): Promise<{ ok: true; skin: CustomSkin } 
     blob = await r.blob();
   }
   const img = await loadImage(blob);
-  // 取色在 64px 宽的缩略图上做；壁纸最长边 1920 重编码（webp 不支持就 jpeg），canvas 重编码顺带剥掉 EXIF / GPS
   const c = document.createElement("canvas"), w = 64, h = Math.max(1, Math.round((img.naturalHeight / img.naturalWidth) * 64) || 64);
   c.width = w; c.height = h;
   const ctx = c.getContext("2d", { willReadFrequently: true });
@@ -74,33 +82,83 @@ async function skinFromFile(file: File): Promise<{ ok: true; skin: CustomSkin } 
 }
 
 function Skins() {
-  const [customs, setCustoms] = useState<Skin[]>([]), [active, setActive] = useState(activeSkinId()), [iv, setIv] = useState<Intensity>(readIntensity());
+  const [customs, setCustoms] = useState<Skin[]>([]);
+  const [active, setActive] = useState(activeSkinId());
+  const [appearance, setAppearance] = useState<AppearanceMode>(readAppearanceMode());
+  const [iv, setIv] = useState<Intensity>(readIntensity());
   const [busy, setBusy] = useState(false), [err, setErr] = useState("");
   const file = useRef<HTMLInputElement>(null);
   const load = () => getJSON<CustomSkin[]>("/api/skins").then((l) => { setCustoms(Array.isArray(l) ? l.map(customToSkin) : []); setErr(""); }, (e) => setErr(t("自定义皮肤没拉到：{0}", (e as Error).message)));
   useEffect(() => { void load(); }, []);
-  const all = [...BUILTIN_SKINS, ...customs], cur = all.find((s) => s.id === active);
-  const pick = (s: Skin, intensity: Intensity = iv) => { applySkin(s, intensity); setActive(s.id); setIv(intensity); };
+
+  const all = [...BUILTIN_SKINS, ...customs];
+  const cur = all.find((s) => s.id === active) || BUILTIN_SKINS[0]!;
+  const pair = !cur.custom ? pairedSkins(cur) : null;
+
+  const pickSkin = (s: Skin, intensity: Intensity = iv) => {
+    let nextApp: AppearanceMode = appearance;
+    if (s.custom) nextApp = s.mode;
+    else if (appearance === "auto") {
+      const sysMode = systemPrefersLight() ? "light" : "dark";
+      if (s.mode !== sysMode) nextApp = s.mode;
+    } else {
+      nextApp = s.mode;
+    }
+    applySkin(s, intensity, undefined, undefined, nextApp);
+    setActive(activeSkinId());
+    setAppearance(nextApp);
+    setIv(intensity);
+  };
+
+  const switchMode = (m: AppearanceMode) => {
+    let base = cur.custom ? BUILTIN_SKINS[0]! : cur;
+    if (m === "light" && base.mode !== "light") base = pairedSkins(base).light;
+    else if (m === "dark" && base.mode !== "dark") base = pairedSkins(base).dark;
+    applySkin(base, iv, undefined, undefined, m);
+    setActive(activeSkinId());
+    setAppearance(m);
+  };
+
   const del = async (s: Skin) => {
     if (!await askConfirm({ title: t("删除皮肤「{0}」？", s.name), body: t("其他设备上选着它的会退回纸墨"), ok: t("删除"), danger: true })) return;
     const r = await postResult<{ msg?: string }>("/api/skins/delete", { id: s.id });
     toast(r.ok ? (r.msg || t("已删除")) : r.msg, r.ok ? "info" : "bad");
     await load();
-    if (active === s.id) pick(BUILTIN_SKINS.find((x) => x.id === "native-light")!);
+    if (active === s.id) pickSkin(BUILTIN_SKINS[0]!);
   };
+
   const upload = async (f: File | undefined) => {
     if (!f) return;
     setBusy(true); toast(t("处理图片中…"));
     try {
       const r = await skinFromFile(f);
       if (!r.ok) { toast(r.msg, "bad"); return; }
-      await load(); pick(customToSkin(r.skin)); toast(t("皮肤「{0}」已生成", r.skin.name));
+      await load(); pickSkin(customToSkin(r.skin)); toast(t("皮肤「{0}」已生成", r.skin.name));
     } catch (e) { toast(t("生成失败：{0}", (e as Error).message || String(e)), "bad"); }
     finally { setBusy(false); }
   };
+
   return <>
+    <div class="nx-set-inline nx-set-mode-bar">
+      <span class="nx-set-mode-lbl">{t("外观模式")}</span>
+      <div class="nx-segctl" role="group" aria-label={t("外观模式")}>
+        {(["auto", "light", "dark"] as const).map((m) => (
+          <button key={m} type="button" data-mode-opt={m} data-on={appearance === m ? "true" : undefined} onClick={() => switchMode(m)}>{t(MODE_LABEL[m])}</button>
+        ))}
+      </div>
+      <span class="nx-dim">{appearance === "auto" ? t("随系统日夜自动切换配对的浅色与深色主题") : t("固定当前明暗，点任意色板可随时切换")}</span>
+    </div>
     <div class="nx-set-skins">
-      {all.map((s) => <SkinCard key={s.id} s={s} on={s.id === active} onPick={() => pick(s)} onDelete={s.custom ? () => void del(s) : undefined} />)}
+      {all.map((s) => (
+        <SkinCard
+          key={s.id}
+          s={s}
+          on={s.id === active}
+          paired={appearance === "auto" && !!pair && (s.id === pair.light.id || s.id === pair.dark.id)}
+          onPick={() => pickSkin(s)}
+          onDelete={s.custom ? () => void del(s) : undefined}
+        />
+      ))}
       <button type="button" class="nx-set-skin-up" disabled={busy} onClick={() => file.current?.click()}>
         <b>{busy ? t("处理中…") : t("上传图片生成皮肤")}</b><span class="nx-dim">{t("自动取色 + 全景壁纸 · JPEG / PNG / WebP / HEIC")}</span>
       </button>
@@ -109,7 +167,7 @@ function Skins() {
     {err && <div class="nx-set-issue">{err}</div>}
     {cur && wpImage(cur) && <div class="nx-set-inline">
       <span>{t("壁纸强度")}</span>
-      <div class="nx-segctl">{INTENSITIES.map((v) => <button key={v} type="button" data-on={iv === v ? "true" : undefined} onClick={() => pick(cur, v)}>{t(INT_LABEL[v])}</button>)}</div>
+      <div class="nx-segctl">{INTENSITIES.map((v) => <button key={v} type="button" data-on={iv === v ? "true" : undefined} onClick={() => pickSkin(cur, v)}>{t(INT_LABEL[v])}</button>)}</div>
       <span class="nx-dim">{t("越浓郁面板越透，可读性优先选含蓄")}</span>
     </div>}
   </>;

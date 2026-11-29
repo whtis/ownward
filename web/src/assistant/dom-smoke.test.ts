@@ -20,8 +20,10 @@ const ST: AssistantState = { messages: [
   { id: "a2", role: "assistant", text: "拿不准交给谁", ts: "2026-11-04T09:00:05Z", replyTo: "u2", ask: { instruction: "改日报编号，交给谁？", options: [{ roleId: "erp", name: "ERP Owner" }] } },
 ] };
 let CUR: AssistantState = ST;
+let DECISIONS: unknown[] = [];
 const reply = (url: string): unknown => {
   if (url === "/api/assistant") return CUR;
+  if (url === "/api/decisions") return DECISIONS;
   if (url.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
   return { ok: true };
 };
@@ -365,11 +367,31 @@ test("主助手就地操作指定轮次与熔断，恢复后保留输入草稿",
     expect(root.querySelector('[data-kind="breaker"]')).toBeNull();
     expect((root.querySelector(".nx-send") as HTMLButtonElement).disabled).toBe(false);
     expect(input.value).toBe("保留的草稿");
-    CUR = { ...CUR, control: { queued: [], active: { commandId: "current-turn", waiting: true } } };
+    CUR = { ...CUR, control: { queued: [], active: { commandId: "current-turn", sessionId: "org-1", waiting: true } } };
+    DECISIONS = [{
+      id: "org-1:1", taskId: "org-1", sessionId: "org-1", requestId: "1", runId: "run-1",
+      kind: "tool", subject: { toolName: "mcp_agy-fast_fast_batch_search", brief: "mcp_agy-fast_fast_batch_search: Code search" },
+      policy: { verdict: "ask", why: "认不出的工具 mcp_agy-fast_fast_batch_search" },
+      state: "pending", requestedAt: new Date().toISOString(), rememberLimit: "none",
+    }];
+    onPost = (url) => {
+      if (url === "/api/decisions/org-1%3A1") {
+        DECISIONS = [];
+        CUR = { ...CUR, control: { queued: [], active: { commandId: "current-turn", sessionId: "org-1", waiting: false } } };
+        return new Response(JSON.stringify({ ok: true, decision: { id: "org-1:1", state: "decided", outcome: { by: "human", choice: "allow", at: new Date().toISOString() } } }), { status: 200 });
+      }
+    };
     await act(async () => { await refreshAssistant(); });
+    await act(async () => { await sleep(20); });
     expect(root.textContent).toContain("本轮等待你决定");
+    const dock = root.querySelector(".nx-dock");
+    expect(dock).not.toBeNull();
+    expect(dock!.textContent).toContain("mcp_agy-fast_fast_batch_search");
+    await act(async () => { (dock!.querySelector('[data-act="allow"]') as HTMLButtonElement).click(); await sleep(20); });
+    expect(posts.some((p) => p.url === "/api/decisions/org-1%3A1" && p.body.choice === "allow")).toBe(true);
+    expect(root.querySelector(".nx-dock")).toBeNull();
     await click("停止本轮");
     expect(posts.at(-1)).toEqual({ url: "/api/assistant/control", body: { action: "stop", target: "current-turn" } });
     expect(button("停止本轮").disabled).toBe(true);
-  } finally { render(null, root); root.remove(); onPost = undefined; CUR = ST; }
+  } finally { render(null, root); root.remove(); onPost = undefined; DECISIONS = []; CUR = ST; }
 });

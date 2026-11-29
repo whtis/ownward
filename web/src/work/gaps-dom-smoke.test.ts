@@ -147,6 +147,47 @@ test("面板任务页（Codex）：沙箱开关，切无沙箱先页内确认 �
   navigate({ item: null, drawer: null });
 });
 
+test("面板任务页（非 Codex）：就地切换当前会话审批档位，不跳转设置页", async () => {
+  const { navigate } = await import("../router.ts");
+  const { conversationModel } = await import("../conversation/view-model.ts");
+  const { Drawer } = await import("./Drawer.tsx");
+  replies["/api/dev/approval-mode"] = { status: 200, body: { ok: true, msg: "已切到「逐条判断（策略能答的自动答）」" } };
+  const dev = { messages: [], turn: "idle", backend: "agy", providerId: "agy", fullAccess: true, approvalMode: "all-access" as const, operability: "active", cwd: "/ws/p" };
+  const model = conversationModel({ messages: [], turn: "idle", pendingCount: 0, thread: null });
+  navigate({ tab: "work", item: "t-agy", drawer: "task" });
+  const root = mount();
+  await act(() => render(h(Drawer, { item: item("t-agy", "running"), model, dev, task: null, sessionId: "t-agy" }), root));
+  calls.length = 0;
+  await click(root.querySelector('.nx-mode-seg [data-mode="ask"]'));
+  expect(posts("/api/dev/approval-mode").map((c) => c.body)).toEqual([{ id: "t-agy", mode: "ask" }]);
+  expect(location.search).not.toContain("tab=settings");
+  render(null, root);
+  navigate({ item: null, drawer: null });
+});
+
+test("输入框底栏审批芯片：点击就地展开浮层切当前会话档位，不跳转设置页", async () => {
+  const { navigate } = await import("../router.ts");
+  const { Composer } = await import("./Composer.tsx");
+  replies["/api/dev/approval-mode"] = { status: 200, body: { ok: true, msg: "已切到全部问我" } };
+  const dev = { messages: [], turn: "idle", backend: "agy", providerId: "agy", fullAccess: true, approvalMode: "all-access" as const, operability: "active", cwd: "/ws/p" };
+  navigate({ tab: "work", item: "t-agy" });
+  const root = mount();
+  await act(() => render(h(Composer, { item: item("t-agy", "running"), target: { kind: "session", sessionId: "t-agy" }, dev, task: null }), root));
+  const chip = root.querySelector('.nx-composer-bar button.nx-chip[data-mode="all-access"]');
+  expect(chip?.textContent).toContain("全部放行");
+  expect(root.querySelector(".nx-approval-pop")).toBeNull();
+  await click(chip);
+  expect(root.querySelector(".nx-approval-pop")).toBeTruthy();
+  expect(location.search).not.toContain("tab=settings");
+  calls.length = 0;
+  await click(root.querySelector('.nx-approval-pop .nx-mode-seg [data-mode="never"]'));
+  expect(posts("/api/dev/approval-mode").map((c) => c.body)).toEqual([{ id: "t-agy", mode: "never" }]);
+  expect(root.querySelector(".nx-approval-pop")).toBeNull();
+  expect(location.search).not.toContain("tab=settings");
+  render(null, root);
+  navigate({ item: null, drawer: null });
+});
+
 test("收件箱行「…」：置顶的行标图钉、顺序不变；取消置顶 POST /api/sessions/pin {kind,ref,pin:false}", async () => {
   const { workItems } = await import("../state/work.ts");
   const { List } = await import("./List.tsx");

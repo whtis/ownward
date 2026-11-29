@@ -224,6 +224,11 @@ export function normalizeAgyToolCall(rawName: unknown, rawArgs: unknown, rawKind
   if (name === "invoke_subagent" || name === "send_message" || name === "manage_subagents" || name === "define_subagent") {
     return { toolName: "Agent", input: args, approvalPayload: { kind: "tool", toolName: "Agent", input: args } };
   }
+  const ownwardMcp = /^mcp_ownward_([a-z][a-z0-9_]{1,63})$/.exec(name);
+  if (ownwardMcp) {
+    const toolName = `mcp__ownward__${ownwardMcp[1]}`;
+    return { toolName, input: args, approvalPayload: { kind: "tool", toolName, input: args } };
+  }
 
   return { toolName: name, input: args, approvalPayload: { kind: "tool", toolName: name, input: args } };
 }

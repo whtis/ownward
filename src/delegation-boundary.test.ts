@@ -60,7 +60,7 @@ test("真实MCP边界：token绑定角色事项；空闲/只读轮不派工，�
     expect(out.consult.body.result).toMatchObject({ isError: true }); expect(JSON.stringify(out.consult)).toContain("只读问题");
     expect(out.controlOnly.body.result).toMatchObject({ isError: true }); expect(out.withOrigin).toBe(403); expect(out.released).toBe(401);
     expect(out.tasks).toBe(2);
-    expect(out.child).toMatchObject({ parent: "task-a", scope: "", modelInput: true, access: "workspace" });
+    expect(out.child).toMatchObject({ parent: "task-a", scope: "", modelInput: true, access: "full-access" });
     expect(out.child.cwd).not.toBe(out.child.projectDir); expect(out.child.tools).toContain("delegate_task");
     expect(out.child.cwd.startsWith(repository)).toBe(false); expect(out.child).toMatchObject({ branch: null, startHead: null, workspaceKind: "scratch" });
     expect(out.git).toMatchObject({ status: "not-a-repo", commits: "" }); expect(out.snapshots.some((s: any) => s.error === "NOT_GIT")).toBe(true);

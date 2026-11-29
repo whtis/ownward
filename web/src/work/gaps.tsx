@@ -2,10 +2,13 @@
 // 动作本身在 task-actions.ts；这里只管画与确认。通用的「…」菜单与页内确认在 ../MoreMenu.tsx（壳也用，随 main.js）。
 import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
+import { navigate } from "../router.ts";
+import { daemonState } from "../state.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { DirPicker } from "../new/DirPicker.tsx";
-import type { DevMessages, WorkItem } from "../types.ts";
-import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome } from "./task-actions.ts";
+import type { ApprovalMode, DevMessages, WorkItem } from "../types.ts";
+import { MODES, modeAvailability } from "./decision-model.ts";
+import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome } from "./task-actions.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { Entries, MoreMenu, type MenuEntry } from "../MoreMenu.tsx";
 
@@ -105,6 +108,53 @@ export function SandboxSwitch({ dev, sessionId }: { dev: DevMessages; sessionId:
         </div>
       )}
       {res && <div class={res.ok ? "nx-dim" : "nx-decision-err"} role="status">{res.ok ? res.msg : t("没切成：{0}", res.msg)}</div>}
+    </div>
+  );
+}
+
+const ORDERED_MODES: readonly (typeof MODES)[number][] = [
+  MODES.find((m) => m.mode === "all-access")!,
+  MODES.find((m) => m.mode === "ask")!,
+  MODES.find((m) => m.mode === "never")!,
+];
+
+/** 当前会话的审批档位就地切换（全部放行 / 策略自动 / 全部问我）：输入框气泡与右侧任务面板共用。 */
+export function ApprovalModeSwitch({ dev, sessionId, compact = false, onChanged }: { dev: DevMessages; sessionId: string; compact?: boolean; onChanged?: () => void }) {
+  const current: ApprovalMode = dev.approvalMode || (dev.fullAccess ? "all-access" : "ask");
+  const av = modeAvailability(dev, daemonState.value?.allowFullAccess !== false);
+  const [busy, setBusy] = useState(false), [res, setRes] = useState<Outcome | null>(null);
+  useEffect(() => { setRes(null); }, [sessionId, current]);
+  const pick = async (mode: ApprovalMode) => {
+    if (mode === current || busy || !av.can) return;
+    if (mode === "all-access" && !av.allAccess) return;
+    setBusy(true);
+    const r = await setApprovalMode(sessionId, mode);
+    setRes(r);
+    setBusy(false);
+    if (r.ok) onChanged?.();
+  };
+  const activeMeta = ORDERED_MODES.find((m) => m.mode === current) || ORDERED_MODES[0]!;
+  return (
+    <div class="nx-approval-mode">
+      {!compact && <div class="nx-pane-sec">{t("当前会话审批")}</div>}
+      <div class="nx-segctl nx-mode-seg" role="radiogroup" aria-label={t("当前会话审批档位")}>
+        {ORDERED_MODES.map((m) => {
+          const disabled = busy || !av.can || (m.mode === "all-access" && !av.allAccess);
+          const why = !av.can ? av.why : m.mode === "all-access" && !av.allAccess ? av.allWhy : m.explain;
+          return (
+            <button key={m.mode} type="button" role="radio" data-mode={m.mode} aria-checked={current === m.mode}
+              data-on={current === m.mode ? "true" : undefined} disabled={disabled} title={t(why)}
+              onClick={() => void pick(m.mode)}>{t(m.label)}</button>
+          );
+        })}
+      </div>
+      <div class="nx-mode-explain" data-mode={current}>{t(!av.can ? av.why : activeMeta.explain)}</div>
+      {!av.allAccess && av.can && av.allWhy && <div class="nx-dim">{t(av.allWhy)}</div>}
+      {res && !res.ok && <div class="nx-decision-err" role="status">{t("没切成：{0}", res.msg)}</div>}
+      <a class="nx-link nx-mode-settings" href="/?tab=settings&item=approvals"
+        onClick={(e) => { e.preventDefault(); onChanged?.(); navigate({ tab: "settings", item: "approvals" }); }}>
+        {t("全局默认与已记住规则 →")}
+      </a>
     </div>
   );
 }

@@ -195,19 +195,26 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
 .nx-set-days label { display: inline-flex; align-items: center; gap: 3px; }
 
 /* 皮肤 */
-.nx-set-skins { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 10px; }
+.nx-set-mode-bar { margin-bottom: 4px; }
+.nx-set-mode-lbl { font-size: 13px; font-weight: 500; color: var(--text-primary); }
+.nx-set-skins { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
 .nx-set-skin { position: relative; }
-.nx-set-skin-pick { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-control); background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; }
+.nx-set-skin-pick { display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 7px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; text-align: left; transition: background-color 120ms ease, border-color 120ms ease; }
 .nx-set-skin-pick:hover { background: var(--surface-hover); }
 .nx-set-skin-pick:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .nx-set-skin[data-on="true"] .nx-set-skin-pick { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.nx-set-skin-prev { position: relative; display: block; height: 64px; border-radius: 4px; background-size: cover !important; overflow: hidden; }
-.nx-set-skin-mock { position: absolute; left: 10px; right: 26px; top: 12px; bottom: 12px; border-radius: 3px; }
-.nx-set-skin-dots { position: absolute; right: 6px; bottom: 6px; display: flex; gap: 3px; }
-.nx-set-skin-dots i { width: 9px; height: 9px; border-radius: 50%; }
-.nx-set-skin-name { font-size: 12px; text-align: left; }
-.nx-set-skin-del { position: absolute; top: 2px; right: 2px; width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--surface-popover); color: var(--text-tertiary); font-size: 10px; cursor: pointer; }
-.nx-set-skin-up { display: flex; flex-direction: column; justify-content: center; gap: 4px; min-height: 96px; padding: 8px; border: 1px dashed var(--border-default); border-radius: var(--radius-control); background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
+.nx-set-skin[data-paired="true"] .nx-set-skin-pick { border-style: dashed; border-color: var(--border-strong); }
+.nx-set-skin-prev { position: relative; display: block; width: 100%; height: 64px; border-radius: 5px; border: 1px solid color-mix(in srgb, var(--border-default) 60%, transparent); background-size: cover !important; overflow: hidden; }
+.nx-set-skin-stage { position: absolute; left: 26px; right: 4px; top: 5px; bottom: 5px; border-radius: 4px; display: flex; align-items: flex-start; padding: 7px; }
+.nx-set-skin-card { width: 68%; height: 22px; border-radius: 3px; box-shadow: 0 0 0 1px #80808024; }
+.nx-set-skin-dots { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 3px; }
+.nx-set-skin-dots i { width: 8px; height: 8px; border-radius: 50%; }
+.nx-set-skin-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+.nx-set-skin-name { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
+.nx-set-skin-tag { font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--surface-3); color: var(--text-tertiary); }
+.nx-set-skin-desc { font-size: 11px; color: var(--text-tertiary); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; }
+.nx-set-skin-del { position: absolute; top: 4px; right: 4px; width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--surface-popover); color: var(--text-tertiary); font-size: 10px; cursor: pointer; }
+.nx-set-skin-up { display: flex; flex-direction: column; justify-content: center; gap: 4px; min-height: 108px; padding: 10px; border: 1px dashed var(--border-default); border-radius: var(--radius-row); background: transparent; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; text-align: left; }
 .nx-set-skin-up:hover:not(:disabled) { background: var(--surface-hover); }
 
 /* 页脚（docs/app-guidelines.md 第 3 节：两行居中，间距 4，下留 16，第二行 60% 不透明度） */

@@ -1,7 +1,7 @@
-// 自适应「派发默认引擎」入口：
-// - 宽栏模式（248px 会话侧栏）：整行显示「● 派发默认 · codex / ... ▾」
-// - 窄轨模式（56px 目录页侧轨）：紧凑显示「引擎 / Codex（或默认）」
-// 点击统一按需加载三元组浮层（挂到 document.body 防裁切）。
+// 低调「派发默认引擎」入口：
+// - 宽栏模式（248px 会话侧栏底栏右侧）：安静短标「AGY ▾ / 自动 ▾」，不单占一整行、不喧宾夺主；
+// - 窄轨模式（56px 目录页侧轨）：紧凑短标「AGY / 自动」；
+// 点击统一按需加载轻量无按钮菜单（挂到 document.body 防裁切）。
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postJSON } from "./api.ts";
@@ -11,7 +11,7 @@ import { toastImportError } from "./lazy.tsx";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
 
-const SHORT_NAME: Record<string, string> = {
+export const ENGINE_SHORT: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
   agy: "AGY",
@@ -37,7 +37,7 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
     return () => { alive = false; };
   }, [open, Picker]);
 
-  async function applyQuick(next: EngineTuple) {
+  async function applyQuick(next: EngineTuple, opts?: { keepOpen?: boolean }) {
     setSaving(true);
     try {
       const res = await postJSON<{ ok?: boolean; activeEngine?: { provider: string; model: string; effort?: string }; msg?: string }>(
@@ -51,8 +51,10 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
       if (daemonState.value && res?.activeEngine) {
         daemonState.value = { ...daemonState.value, activeEngine: { provider: res.activeEngine.provider, model: res.activeEngine.model, effort: res.activeEngine.effort || "" } };
       }
-      toast(next.provider ? t("已切换活跃引擎：{0}", [next.provider, next.model, next.effort].filter(Boolean).join(" / ")) : t("已恢复跟随角色默认引擎"));
-      setOpen(false);
+      if (!opts?.keepOpen) {
+        toast(next.provider ? t("已切换活跃引擎：{0}", [next.provider, next.model, next.effort].filter(Boolean).join(" / ")) : t("已恢复跟随角色默认引擎"));
+        setOpen(false);
+      }
     } catch (e) {
       toast(String((e as Error)?.message || t("切换活跃引擎失败")), "bad");
     } finally {
@@ -60,16 +62,16 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
     }
   }
 
-  const shortLabel = activeProvider ? (SHORT_NAME[activeProvider] || activeProvider.slice(0, 6)) : t("默认");
+  const shortLabel = activeProvider ? (ENGINE_SHORT[activeProvider] || activeProvider.slice(0, 6)) : t("自动");
   const tupleText = activeProvider
-    ? [activeProvider, raw.model, raw.effort].filter(Boolean).join(" / ")
+    ? [ENGINE_SHORT[activeProvider] || activeProvider, raw.model, raw.effort].filter(Boolean).join(" · ")
     : t("跟随角色");
   const title = activeProvider
     ? t("派发默认引擎：{0}（点击切换）", tupleText)
     : t("派发默认引擎：跟随角色（点击切换）");
 
   return (
-    <div class="nx-eng-wrap">
+    <div class="nx-eng-wrap" data-slim={slim ? "true" : undefined}>
       {slim ? (
         <button
           ref={btnRef}
@@ -82,11 +84,8 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
           aria-expanded={open ? "true" : "false"}
           onClick={() => setOpen((v) => !v)}
         >
-          <span class="nx-rail-engine-top">
-            <span class="nx-rail-engine-dot" data-active={activeProvider ? "true" : undefined} aria-hidden="true" />
-            <span>{t("引擎")}</span>
-          </span>
-          <strong class="nx-rail-engine-val">{shortLabel}</strong>
+          <span class="nx-rail-engine-dot" data-active={activeProvider ? "true" : undefined} aria-hidden="true" />
+          <span class="nx-rail-engine-val">{shortLabel}</span>
         </button>
       ) : (
         <button
@@ -96,14 +95,11 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
           data-active={activeProvider ? "true" : undefined}
           data-open={open ? "true" : undefined}
           title={title}
+          aria-label={title}
           aria-expanded={open ? "true" : "false"}
           onClick={() => setOpen((v) => !v)}
         >
-          <span class="nx-sb-engine-l">
-            <span class="nx-sb-engine-dot" data-active={activeProvider ? "true" : undefined} aria-hidden="true" />
-            <span class="nx-sb-engine-k">{t("派发默认")}</span>
-            <span class="nx-sb-engine-v mono">{tupleText}</span>
-          </span>
+          <span class="nx-sb-engine-v">{shortLabel}</span>
           <span class="nx-sb-engine-chev" aria-hidden="true">▾</span>
         </button>
       )}
@@ -113,7 +109,6 @@ export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {
           portal
           anchor={btnRef.current}
           ariaLabel={t("派发默认引擎")}
-          scopeLabel={t("新派发默认")}
           value={{ provider: activeProvider, model: raw.model || "", effort: raw.effort || "" }}
           saving={saving}
           onApply={applyQuick}

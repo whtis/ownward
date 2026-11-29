@@ -95,16 +95,19 @@ test("通用 · 语言：切 English → localStorage ownward-lang=en、POST /ap
   render(null, root);
 });
 
-test("通用 · 皮肤：点「极光」写首屏缓存，格式和 boot 读的一致", async () => {
+test("通用 · 皮肤：点「深海」与「跟随系统」写首屏缓存，格式和 boot 读的一致", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const root = await mount(h(SettingsPage, {}));
   await until(() => root.querySelector(".nx-set-skin-pick"));
-  const card = [...root.querySelectorAll(".nx-set-skin-pick")].find((b) => b.textContent?.includes("极光")) as HTMLElement;
+  const card = [...root.querySelectorAll(".nx-set-skin-pick")].find((b) => b.textContent?.includes("深海")) as HTMLElement;
   await act(async () => { card.click(); await sleep(10); });
   const boot = JSON.parse(localStorage.getItem("ownward-skin-boot") || "null");
-  expect(boot).toEqual({ mode: "dark", accent: "#5fd0a7", accent2: "#63a8ff", wp: expect.stringContaining("linear-gradient"), intensity: "normal", themeColor: "#0f1012", look: "" });
-  expect(localStorage.getItem("ownward-skin")).toBe("aurora");
-  expect(document.documentElement.dataset.wp).toBe("1");
+  expect(boot).toEqual({ mode: "dark", accent: "#58a6ff", accent2: "#38bdf8", wp: "", intensity: "normal", themeColor: "#0d1117", palette: "midnight" });
+  expect(localStorage.getItem("ownward-skin")).toBe("midnight-dark");
+  expect(document.documentElement.dataset.palette).toBe("midnight");
+  const autoBtn = root.querySelector('[data-mode-opt="auto"]') as HTMLElement;
+  await act(async () => { autoBtn.click(); await sleep(10); });
+  expect(localStorage.getItem("ownward-skin-mode")).toBe("auto");
   render(null, root);
 });
 

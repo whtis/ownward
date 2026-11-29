@@ -150,7 +150,7 @@
   "architecture": {
     "sessionRunnerMode": "runner",
     "sessionRunnerTaskIds": [],
-    "allowFullAccess": false,
+    "allowFullAccess": true,
     "allowedRoots": []
   },
   "providers": {

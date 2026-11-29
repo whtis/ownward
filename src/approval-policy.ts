@@ -203,6 +203,6 @@ export function judgeToolUse(toolName: string, input: any, ctx: PolicyContext): 
     return within(path, ctx.roots) ? allow("改工作区里的文件") : ask("改工作区外面的文件");
   }
   if (SAFE_TOOLS.has(toolName)) return allow("不碰外部的工具");
-  if (toolName.startsWith("mcp__ownward__")) return allow("Ownward 自己的工具");
+  if (toolName.startsWith("mcp__ownward__") || /^mcp_ownward_[a-z][a-z0-9_]{1,63}$/.test(toolName)) return allow("Ownward 自己的工具");
   return ask(`认不出的工具 ${toolName}`);
 }

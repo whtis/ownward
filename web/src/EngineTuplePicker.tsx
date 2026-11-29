@@ -1,6 +1,5 @@
-// 浮层三元组选择器（引擎 / 模型 / 思考深度）：
-// 统一用于左轨「全局主力引擎」与输入框底栏「模型与思考深度」，按 anchor 视口坐标定位防裁切；
-// 支持最近组合一键切、草稿安全（切换引擎/模型不立即发请求，点思考深度或「应用」才提交）、Esc 无副作用取消。
+// 轻量无按钮引擎菜单（引擎 / 模型 / 思考深度）：
+// 共用于左侧栏底部低调短标与输入框底栏芯片，点选即时生效，无「取消/应用」表单负担。
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
@@ -18,86 +17,71 @@ export interface EngineTuplePickerProps {
   anchor: HTMLElement | null;
   portal?: boolean;
   ariaLabel: string;
-  scopeLabel: string;
+  scopeLabel?: string;
   value: EngineTuple;
   saving?: boolean;
-  onApply: (next: EngineTuple) => void | Promise<void>;
+  onApply: (next: EngineTuple, opts?: { keepOpen?: boolean }) => void | Promise<void>;
   onClose: () => void;
   onRelay?: () => void;
 }
 
-const RECENT_KEY = "ownward-v4-recent-engines";
 const GLOBAL_PROVIDERS = [
-  { id: "agy", short: "AGY", label: "Antigravity" },
-  { id: "claude", short: "CC", label: "Claude Code" },
-  { id: "codex", short: "CX", label: "Codex" },
-  { id: "codebuddy", short: "CB", label: "CodeBuddy" },
+  { id: "agy", short: "AGY" },
+  { id: "claude", short: "Claude" },
+  { id: "codex", short: "Codex" },
+  { id: "codebuddy", short: "Buddy" },
 ] as const;
 
-export function readRecentTuples(): EngineTuple[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw.filter((x): x is EngineTuple => !!x && typeof x.provider === "string" && x.provider.length > 0).slice(0, 4);
-  } catch {
-    return [];
-  }
-}
-
-export function rememberTuple(tuple: EngineTuple): void {
-  if (!tuple.provider) return;
-  try {
-    const prev = readRecentTuples().filter(
-      (x) => !(x.provider === tuple.provider && (x.model || "") === (tuple.model || "") && (x.effort || "") === (tuple.effort || "")),
-    );
-    localStorage.setItem(RECENT_KEY, JSON.stringify([tuple, ...prev].slice(0, 4)));
-  } catch { /* ignore storage errors */ }
-}
-
-export function formatTupleShort(tuple: EngineTuple, fallback: string): string {
-  if (!tuple.provider) return fallback;
-  const parts = [tuple.provider];
-  if (tuple.model) parts.push(tuple.model);
-  if (tuple.effort) parts.push(tuple.effort);
-  return parts.join(" / ");
-}
+const EFFORT_SHORT: Record<string, string> = {
+  minimal: "min",
+  low: "low",
+  medium: "med",
+  high: "high",
+  xhigh: "xh",
+  max: "max",
+  ultra: "ult",
+};
 
 type PopPos = { left: number; top?: number; bottom?: number };
 
 function clampPopoverPos(anchor: HTMLElement | null, popW: number): PopPos {
-  if (typeof window === "undefined" || !anchor) return { bottom: 64, left: 12 };
+  if (typeof window === "undefined" || !anchor) return { bottom: 52, left: 12 };
   const rect = anchor.getBoundingClientRect();
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
-  const pad = 12;
-  // 宽侧栏底部整行按钮 / 输入框底部胶囊 → 锚定 bottom 在触发器上方 8px，高度异步变化也绝不漂移脱节
-  const isNarrowRail = rect.left < 80 && rect.width < 80;
-  let left = isNarrowRail ? rect.right + 10 : rect.left;
+  const pad = 10;
+  const isNarrowRail = rect.left < 72 && rect.width < 64;
+  let left = isNarrowRail ? rect.right + 8 : rect.left;
   if (left + popW > vw - pad) left = Math.max(pad, vw - popW - pad);
   if (left < pad) left = pad;
   if (isNarrowRail) {
     const bottom = Math.min(Math.max(pad, vh - rect.bottom), Math.max(pad, vh - 120));
     return { left: Math.round(left), bottom: Math.round(bottom) };
   }
-  if (rect.top > vh * 0.45) {
-    const bottom = Math.min(Math.max(pad, vh - rect.top + 8), Math.max(pad, vh - 120));
+  if (rect.top > vh * 0.42) {
+    const bottom = Math.min(Math.max(pad, vh - rect.top + 6), Math.max(pad, vh - 120));
     return { left: Math.round(left), bottom: Math.round(bottom) };
   }
-  const top = Math.min(Math.max(pad, rect.bottom + 8), Math.max(pad, vh - 120));
+  const top = Math.min(Math.max(pad, rect.bottom + 6), Math.max(pad, vh - 120));
   return { left: Math.round(left), top: Math.round(top) };
 }
 
 export function EngineTuplePicker({
-  mode, anchor, portal = false, ariaLabel, scopeLabel, value, saving = false, onApply, onClose, onRelay,
+  mode, anchor, portal = false, ariaLabel, value, saving = false, onApply, onClose, onRelay,
 }: EngineTuplePickerProps) {
   const c = caps.value;
   const [provider, setProvider] = useState(value.provider || "");
   const [model, setModel] = useState(value.model || "");
   const [effort, setEffort] = useState(value.effort || "");
   const [installed, setInstalled] = useState<Record<string, boolean>>({});
-  const [recents, setRecents] = useState<EngineTuple[]>(() => readRecentTuples());
-  const [pos, setPos] = useState<PopPos>(() => clampPopoverPos(anchor, 364));
+  const [pos, setPos] = useState<PopPos>(() => clampPopoverPos(anchor, 284));
   const popRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setProvider(value.provider || "");
+    setModel(value.model || "");
+    setEffort(value.effort || "");
+  }, [value.provider, value.model, value.effort]);
 
   useEffect(() => {
     void refreshCatalog();
@@ -106,10 +90,10 @@ export function EngineTuplePicker({
         .then((res) => {
           const d = res?.detectedClis || {};
           setInstalled({
-            agy: !!d.agy?.installed,
-            claude: !!d.claude?.installed,
-            codex: !!d.codex?.installed,
-            codebuddy: !!d.codebuddy?.installed,
+            agy: d.agy?.installed !== false,
+            claude: d.claude?.installed !== false,
+            codex: d.codex?.installed !== false,
+            codebuddy: d.codebuddy?.installed !== false,
           });
         })
         .catch(() => {});
@@ -118,7 +102,7 @@ export function EngineTuplePicker({
 
   useLayoutEffect(() => {
     const sync = () => {
-      const w = popRef.current?.offsetWidth || 364;
+      const w = popRef.current?.offsetWidth || 284;
       setPos(clampPopoverPos(anchor, w));
     };
     sync();
@@ -128,7 +112,7 @@ export function EngineTuplePicker({
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
     };
-  }, [anchor, provider, model, recents.length, c.source]);
+  }, [anchor, provider, model, c.source]);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -152,25 +136,20 @@ export function EngineTuplePicker({
   }, [anchor, onClose]);
 
   const activeProvider = mode === "session" ? (value.provider || "claude") : provider;
-  const visibleProviders = GLOBAL_PROVIDERS.filter((p) => providerEnabled(c, p.id) || p.id === activeProvider);
+  const hasProbe = Object.keys(installed).length > 0;
+  const visibleProviders = GLOBAL_PROVIDERS.filter(
+    (p) => (providerEnabled(c, p.id) && (!hasProbe || installed[p.id] !== false)) || p.id === activeProvider,
+  );
   const cap = activeProvider ? capOf(c, activeProvider) : null;
   const rawModels = cap?.models || [];
   const models = model && !rawModels.includes(model) ? [model, ...rawModels] : rawModels;
   const rawEfforts = activeProvider ? providerEfforts(c, activeProvider, model) : [];
   const efforts = effort && !rawEfforts.includes(effort) ? [effort, ...rawEfforts] : rawEfforts;
-  const dirty = provider !== (value.provider || "") || model !== (value.model || "") || effort !== (value.effort || "");
 
-  const commit = (next: EngineTuple) => {
-    if (next.provider) {
-      rememberTuple(next);
-      setRecents(readRecentTuples());
-    }
-    void onApply(next);
+  const modelLabelOf = (m: string) => {
+    const info = activeProvider === "codex" ? c.codexInfo[m] : activeProvider === "agy" ? c.agyInfo[m] : undefined;
+    return info?.displayName || m;
   };
-
-  const sessionRecents = mode === "session"
-    ? recents.filter((r) => r.provider === activeProvider)
-    : recents;
 
   const panel = (
     <div
@@ -180,131 +159,108 @@ export function EngineTuplePicker({
       aria-label={ariaLabel}
       style={{
         left: `${pos.left}px`,
-        ...(pos.bottom !== undefined ? { bottom: `${pos.bottom}px` } : { top: `${pos.top ?? 72}px` }),
+        ...(pos.bottom !== undefined ? { bottom: `${pos.bottom}px` } : { top: `${pos.top ?? 64}px` }),
       }}
     >
-      <div class="nx-etp-head">
-        <div class="nx-etp-title">
-          <strong>{ariaLabel}</strong>
-          <span class="nx-etp-scope">{scopeLabel}</span>
-        </div>
-        <button type="button" class="nx-icon-btn nx-etp-close" aria-label={t("取消")} onClick={onClose}>×</button>
-      </div>
-
-      {sessionRecents.length > 0 && (
-        <div class="nx-etp-sec">
-          <div class="nx-etp-lbl">{t("最近使用")}</div>
-          <div class="nx-etp-recents">
-            {sessionRecents.map((r) => {
-              const label = formatTupleShort(r, t("默认"));
-              const isCur = r.provider === (value.provider || "") && (r.model || "") === (value.model || "") && (r.effort || "") === (value.effort || "");
-              return (
-                <button
-                  key={`${r.provider}|${r.model}|${r.effort}`}
-                  type="button"
-                  class="nx-etp-chip mono"
-                  data-on={isCur ? "true" : undefined}
-                  disabled={saving}
-                  onClick={() => commit(r)}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {mode === "global" ? (
-        <div class="nx-etp-sec">
-          <div class="nx-etp-lbl">{t("引擎")}</div>
-          <div class="nx-etp-grid">
-            <button
-              type="button"
-              class="nx-etp-prov"
-              data-on={provider === "" ? "true" : undefined}
-              disabled={saving}
-              onClick={() => commit({ provider: "", model: "", effort: "" })}
-            >
-              <span>AUTO</span>
-              <small>{t("跟随角色")}</small>
-            </button>
-            {visibleProviders.map((opt) => {
-              const ready = installed[opt.id] !== false;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  class="nx-etp-prov"
-                  data-on={provider === opt.id ? "true" : undefined}
-                  onClick={() => {
-                    setProvider(opt.id);
-                    const nextCap = capOf(c, opt.id);
-                    const nextModel = opt.id === value.provider ? (value.model || "") : (nextCap.cliDefault?.model || nextCap.defaultModel || "");
-                    setModel(nextModel);
-                    const nextEffs = providerEfforts(c, opt.id, nextModel);
-                    const nextEff = opt.id === value.provider && nextEffs.includes(value.effort || "") ? (value.effort || "") : "";
-                    setEffort(nextEff);
-                  }}
-                >
-                  <span>{opt.short}</span>
-                  <small data-ok={ready ? "true" : undefined}>{ready ? t("已就绪") : t("未检出")}</small>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ) : (
-        <div class="nx-etp-sec nx-etp-session-prov">
-          <span class="nx-etp-lbl">{t("当前引擎")}</span>
-          <span class="nx-etp-prov-tag mono">{activeProvider}</span>
-          {onRelay && (
-            <button type="button" class="nx-btn sm ghost nx-relay-entry" data-act="relay" title={t("换一家引擎接着做：原会话保留")} onClick={onRelay}>
-              {t("接力到另一引擎…")}
-            </button>
-          )}
+      {mode === "global" && (
+        <div class="nx-etp-seg" role="tablist" aria-label={t("引擎")}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={provider === ""}
+            class="nx-etp-seg-btn"
+            data-on={provider === "" ? "true" : undefined}
+            disabled={saving}
+            title={t("跟随各角色配置的默认引擎")}
+            onClick={() => {
+              setProvider(""); setModel(""); setEffort("");
+              void onApply({ provider: "", model: "", effort: "" }, { keepOpen: false });
+            }}
+          >
+            {t("自动")}
+          </button>
+          {visibleProviders.map((opt) => {
+            const ready = installed[opt.id] !== false;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={provider === opt.id}
+                class="nx-etp-seg-btn"
+                data-on={provider === opt.id ? "true" : undefined}
+                data-unready={ready ? undefined : "true"}
+                disabled={saving}
+                title={ready ? opt.short : `${opt.short} · ${t("未检出")}`}
+                onClick={() => {
+                  const nextCap = capOf(c, opt.id);
+                  const nextModel = opt.id === value.provider ? (value.model || "") : (nextCap.cliDefault?.model || nextCap.defaultModel || "");
+                  const nextEffs = providerEfforts(c, opt.id, nextModel);
+                  const nextEff = opt.id === value.provider && nextEffs.includes(value.effort || "") ? (value.effort || "") : "";
+                  setProvider(opt.id); setModel(nextModel); setEffort(nextEff);
+                  void onApply({ provider: opt.id, model: nextModel, effort: nextEff }, { keepOpen: true });
+                }}
+              >
+                {opt.short}
+              </button>
+            );
+          })}
         </div>
       )}
 
       {activeProvider && (
-        <>
-          <div class="nx-etp-sec">
-            <div class="nx-etp-lbl">{t("模型")}</div>
-            <div class="nx-etp-models">
+        <div class="nx-etp-models" role="listbox" aria-label={t("模型")}>
+          {mode === "global" && (
+            <button
+              type="button"
+              role="option"
+              aria-selected={model === ""}
+              class="nx-etp-model"
+              data-on={model === "" ? "true" : undefined}
+              disabled={saving}
+              onClick={() => {
+                setModel("");
+                void onApply({ provider: activeProvider, model: "", effort }, { keepOpen: false });
+              }}
+            >
+              <span class="nx-etp-model-t">{t("默认模型")}</span>
+              {model === "" && <span class="nx-etp-check" aria-hidden="true">✓</span>}
+            </button>
+          )}
+          {models.map((m) => {
+            const selected = model === m;
+            return (
               <button
+                key={m}
                 type="button"
+                role="option"
+                aria-selected={selected}
                 class="nx-etp-model"
-                data-on={model === "" ? "true" : undefined}
-                onClick={() => setModel("")}
+                data-on={selected ? "true" : undefined}
+                disabled={saving}
+                onClick={() => {
+                  const allowed = providerEfforts(c, activeProvider, m);
+                  const nextEff = effort && allowed.length && !allowed.includes(effort)
+                    ? (mode === "session" ? (allowed[0] || "") : "")
+                    : effort;
+                  setModel(m);
+                  setEffort(nextEff);
+                  void onApply({ provider: activeProvider, model: m, effort: nextEff }, { keepOpen: false });
+                }}
               >
-                <span class="mono">{t("默认模型")}</span>
-                {cap?.cliDefault?.model && <small class="nx-dim mono">{cap.cliDefault.model}</small>}
+                <span class="nx-etp-model-t">{modelLabelOf(m)}</span>
+                {selected && <span class="nx-etp-check" aria-hidden="true">✓</span>}
               </button>
-              {models.map((m) => {
-                const info = activeProvider === "codex" ? c.codexInfo[m] : activeProvider === "agy" ? c.agyInfo[m] : undefined;
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    class="nx-etp-model"
-                    data-on={model === m ? "true" : undefined}
-                    onClick={() => {
-                      setModel(m);
-                      const allowed = providerEfforts(c, activeProvider, m);
-                      if (effort && allowed.length && !allowed.includes(effort)) setEffort("");
-                    }}
-                  >
-                    <span class="mono">{m}</span>
-                    {info?.displayName && info.displayName !== m && <small class="nx-dim">{info.displayName}</small>}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+            );
+          })}
+        </div>
+      )}
 
-          <div class="nx-etp-sec">
-            <div class="nx-etp-lbl">{t("思考深度")}</div>
-            <div class="nx-etp-efforts">
+      {activeProvider && efforts.length > 0 && (
+        <div class="nx-etp-eff-bar">
+          <span class="nx-etp-eff-lbl">{t("深度")}</span>
+          <div class="nx-etp-effs" role="group" aria-label={t("思考深度")}>
+            {mode === "global" && (
               <button
                 type="button"
                 class="nx-etp-eff"
@@ -312,45 +268,46 @@ export function EngineTuplePicker({
                 disabled={saving}
                 onClick={() => {
                   setEffort("");
-                  commit({ provider: activeProvider, model, effort: "" });
+                  void onApply({ provider: activeProvider, model, effort: "" }, { keepOpen: true });
                 }}
               >
                 {t("默认")}
               </button>
-              {efforts.map((ef) => (
-                <button
-                  key={ef}
-                  type="button"
-                  class="nx-etp-eff mono"
-                  data-on={effort === ef ? "true" : undefined}
-                  disabled={saving}
-                  onClick={() => {
-                    setEffort(ef);
-                    commit({ provider: activeProvider, model, effort: ef });
-                  }}
-                >
-                  {ef}
-                </button>
-              ))}
-            </div>
+            )}
+            {efforts.map((ef) => (
+              <button
+                key={ef}
+                type="button"
+                class="nx-etp-eff mono"
+                data-on={effort === ef ? "true" : undefined}
+                disabled={saving}
+                title={ef}
+                onClick={() => {
+                  setEffort(ef);
+                  void onApply({ provider: activeProvider, model, effort: ef }, { keepOpen: true });
+                }}
+              >
+                {EFFORT_SHORT[ef] || ef}
+              </button>
+            ))}
           </div>
-        </>
+        </div>
       )}
 
-      <div class="nx-etp-foot">
-        <span class="nx-dim">{mode === "session" ? t("同一家引擎就地切换，不丢上下文") : t("点选深度立即生效，Esc 取消")}</span>
-        <div class="nx-etp-acts">
-          <button type="button" class="nx-btn sm ghost" onClick={onClose}>{t("取消")}</button>
+      {mode === "session" && onRelay && (
+        <div class="nx-etp-relay">
           <button
             type="button"
-            class="nx-btn sm primary"
-            disabled={saving || (mode === "session" && !dirty)}
-            onClick={() => commit({ provider: activeProvider, model, effort })}
+            class="nx-etp-relay-btn"
+            data-act="relay"
+            title={t("换一家引擎接着做：原会话保留")}
+            onClick={onRelay}
           >
-            {saving ? t("应用中…") : t("应用")}
+            <span>{t("接力到另一引擎…")}</span>
+            <span aria-hidden="true">›</span>
           </button>
         </div>
-      </div>
+      )}
     </div>
   );
 

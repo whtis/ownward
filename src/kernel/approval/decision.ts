@@ -109,7 +109,7 @@ export function parseApprovalMode(v: unknown): ApprovalMode | null { return v ==
 const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
 function toolBrief(input: any): string {
   if (!input || typeof input !== "object") return "";
-  const v = input.command || input.file_path || input.path || input.pattern || input.prompt || input.description || input.query || input.url || "";
+  const v = input.command || input.file_path || input.path || input.pattern || input.prompt || input.description || input.query || input.url || input.toolSummary || "";
   return clip(String(v), 160);
 }
 

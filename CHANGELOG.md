@@ -2,6 +2,20 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.0.1] — 2026-11-29
+
+### Permissions & Approval UX
+
+- **Full-access by default, opt-in approvals**: `config.default.json` now defaults `architecture.allowFullAccess` to `true`; new tasks, main-assistant sessions, delegations, and adopted sessions run in `full-access` unless you explicitly opt into `safe` (`dispatch.defaults.permission: "safe"`) or restrict an individual session. The four human sign-off gates (`evolve`, `routine`, `memory`, and `staged outbound`) and untrusted extension capability bounds remain enforced.
+- **In-place per-session approval switching**: clicking the approval chip in the composer bar or the Task drawer switches that session's approval mode (`Full access` / `Policy auto` / `Ask for everything`) in place via `POST /api/dev/approval-mode` instead of navigating away to Settings.
+- **Clearer Settings → Approvals & dock popover**: surfaced the global **Default permission for new sessions** switch at the top of **Settings → Approvals**, aligned dispatch form labels, and fixed clipping of the `More ▾` menu in the approval request dock.
+
+### Main Assistant, Antigravity (agy) & Workbench UI
+
+- **Antigravity MCP tool approval & assistant dock**: recognized Antigravity's `mcp_ownward_*` tool naming for automatic Ownward MCP tool approval and wired pending main-assistant decisions into the main assistant's inline request dock.
+- **Solid theme palettes & streamlined engine menu**: replaced legacy V1 skins with 6 curated light/dark solid palettes (**Paper / Slate / Sage / Graphite / Midnight / Obsidian**) plus **System** auto light/dark switching, and simplified the sidebar and composer engine pickers with readable model names and instant apply.
+- **Docs & digest fixes**: refreshed V4 README quick-start and workbench screenshots with a prominent `1.x` breaking notice, and made previous-day digest bucket lookup timezone-independent.
+
 ## [4.0.0] — 2026-11-29
 
 Ownward V4 is a clean-architecture release focused on multi-engine agility, lightweight orchestration, and zero-ceremony extensibility. V3 is archived at the `v3-final` tag.

@@ -19,13 +19,18 @@ const RULES = [
 ];
 const leaf = (type: string, d: unknown) => ({ type, tier: "public", default: d, metadata: { editable: true, sensitive: false, restart: "paired-release", risk: "low" } });
 const APPROVAL = { highRisk: "session", precheck: { enabled: false, engine: "codex", timeoutSec: 45 }, mobileQuickAllow: true, oneAtATime: true };
-const SCHEMA = { version: 2, nodes: { approval: { type: "object", tier: "public", default: APPROVAL, children: {
-  highRisk: leaf("string", "session"), mobileQuickAllow: leaf("boolean", true), oneAtATime: leaf("boolean", true),
-  precheck: { type: "object", tier: "public", default: APPROVAL.precheck, children: { enabled: leaf("boolean", false), engine: leaf("string", "codex"), timeoutSec: leaf("number", 45) } },
-} } } };
+const SCHEMA = { version: 2, nodes: {
+  approval: { type: "object", tier: "public", default: APPROVAL, children: {
+    highRisk: leaf("string", "session"), mobileQuickAllow: leaf("boolean", true), oneAtATime: leaf("boolean", true),
+    precheck: { type: "object", tier: "public", default: APPROVAL.precheck, children: { enabled: leaf("boolean", false), engine: leaf("string", "codex"), timeoutSec: leaf("number", 45) } },
+  } },
+  dispatch: { type: "object", tier: "public", default: { defaults: { permission: "" } }, children: {
+    defaults: { type: "object", tier: "public", default: { permission: "" }, children: { permission: leaf("string", "") } },
+  } },
+} };
 const reply = (url: string): unknown => {
   if (url === "/api/settings/schema") return SCHEMA;
-  if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "dg", effective: { approval: APPROVAL }, override: {}, provenance: {} };
+  if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "dg", effective: { approval: APPROVAL, dispatch: { defaults: { permission: "" } } }, override: {}, provenance: {} };
   if (url === "/api/settings/operations/current") return { operation: null };
   if (url === "/api/settings/validate") return { valid: true, issues: [], redactedDiff: [], risk: { level: "low", confirmations: [] } };
   if (url === "/api/approvals") return RULES;
@@ -52,6 +57,9 @@ afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(
 const posts = (u: string) => calls.filter((c) => c.method === "POST" && c.url === u);
 const click = async (el: Element | null | undefined) => { expect(el).toBeTruthy(); await act(async () => { (el as HTMLElement).click(); await sleep(20); }); };
 async function mountApprovals() {
+  const { loadControl, discardDraft } = await import("./control-store.ts");
+  discardDraft();
+  await loadControl(true);
   const { ApprovalsSection } = await import("./ApprovalsSection.tsx");
   const { ConfirmHost } = await import("./Confirm.tsx");
   const root = document.createElement("div"); document.body.appendChild(root);
@@ -67,9 +75,9 @@ test("四道门四格、策略四行是真开关、已记住的授权表：范�
   const root = await mountApprovals();
   expect(root.querySelectorAll(".nx-set-gate").length).toBe(4);
   expect(root.querySelector(".nx-set-gates")?.textContent).toContain("预制草稿外发");
-  expect(root.querySelectorAll(".nx-set-policy-row").length).toBe(4);
+  expect(root.querySelectorAll(".nx-set-policy-row").length).toBe(5);
   expect(root.querySelectorAll(".nx-set-policy-state").length).toBe(0);   // 不再写「固定行为 / 未实现」
-  expect([...root.querySelectorAll(".nx-set-policy [role='radio']")].map((x) => [x.getAttribute("data-val"), x.getAttribute("aria-checked")])).toEqual([["session", "true"], ["always-ask", "false"]]);
+  expect([...root.querySelectorAll(".nx-set-policy [role='radio']")].map((x) => [x.getAttribute("data-val"), x.getAttribute("aria-checked")])).toEqual([["", "true"], ["safe", "false"], ["session", "true"], ["always-ask", "false"]]);
   expect([...root.querySelectorAll<HTMLInputElement>(".nx-set-policy input[type='checkbox']")].map((x) => [x.getAttribute("data-ptr"), x.checked]))
     .toEqual([["/approval/precheck/enabled", false], ["/approval/mobileQuickAllow", true], ["/approval/oneAtATime", true]]);
   expect((root.querySelector(".nx-set-policy input[data-ptr='/approval/precheck/timeoutSec']") as HTMLInputElement).value).toBe("45");
@@ -143,7 +151,10 @@ test("策略：点「每次都问」/ 关掉手机一键放行 → 进草稿、�
   expect(root.querySelector(".nx-set-policy [data-val='always-ask']")?.getAttribute("aria-checked")).toBe("true");
   expect(root.querySelectorAll(".nx-set-policy-row[data-dirty='true']").length).toBe(2);
   expect(posts("/api/settings/validate").at(-1)?.body).toEqual({ sourceDigest: "dg", patches: [{ op: "set", path: "/approval/highRisk", value: "always-ask" }, { op: "set", path: "/approval/mobileQuickAllow", value: false }] });
-  expect(root.querySelectorAll(".nx-set-policy [role='radio']").length).toBe(2);
+  expect(root.querySelectorAll(".nx-set-policy-row[data-field='/approval/highRisk'] [role='radio']").length).toBe(2);
+  // 新会话默认权限：切到「需要审批（safe）」→ 进同一份草稿
+  await click(root.querySelector(".nx-set-policy-row[data-field='/dispatch/defaults/permission'] [data-val='safe']"));
+  expect(draft.value.get("/dispatch/defaults/permission")).toEqual({ op: "set", path: "/dispatch/defaults/permission", value: "safe" });
   // 预审超时：数字输入框，走同一份草稿；解析不了的输入退回当前值、不进草稿
   const sec = root.querySelector<HTMLInputElement>(".nx-set-policy input[data-ptr='/approval/precheck/timeoutSec']")!;
   await act(async () => { sec.value = "abc"; sec.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });

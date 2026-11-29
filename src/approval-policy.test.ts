@@ -85,6 +85,13 @@ describe("非 Bash 工具", () => {
     expect(judgeToolUse("Write", { file_path: "/Users/me/.zshrc" }, ctx()).decision).toBe("ask");
     expect(judgeToolUse("Edit", { file_path: `${W}-evil/a.ts` }, ctx()).decision).toBe("ask");   // 同前缀目录不算里面
   });
+  test("Ownward 自有 MCP 工具（Claude 双下划线与 agy 单下划线）放行，第三方 MCP 与非法前缀问人", () => {
+    expect(judgeToolUse("mcp__ownward__list_roles", {}, ctx()).decision).toBe("allow");
+    expect(judgeToolUse("mcp_ownward_list_roles", { toolSummary: "List active roles" }, ctx()).decision).toBe("allow");
+    expect(judgeToolUse("mcp_ownward_dispatch_task", {}, ctx()).decision).toBe("allow");
+    expect(judgeToolUse("mcp_ownward_", {}, ctx()).decision).toBe("ask");
+    expect(judgeToolUse("mcp_agy-fast_fast_batch_search", {}, ctx()).decision).toBe("ask");
+  });
   test("认不出的工具问人", () => expect(judgeToolUse("SomethingNew", {}, ctx()).decision).toBe("ask"));
 });
 

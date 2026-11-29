@@ -240,7 +240,9 @@ export function notifiedText(n: DecisionNotifiedView | null | undefined, fmt: (i
 /** GET /api/decisions 的一条（拍板不在会话 DTO pending[] 里）→ 坞吃的 PendingItem 形状 */
 export function pendingFromDecision(d: DecisionView): PendingItem {
   return { requestId: d.requestId, toolName: d.subject.toolName, brief: d.subject.brief, at: d.requestedAt, kind: d.kind, decisionId: d.id, policy: d.policy, rememberLimit: d.rememberLimit || "none",
+    ...(d.subject.command !== undefined ? { input: { command: d.subject.command } } : {}),
     ...(d.subject.question !== undefined ? { question: d.subject.question } : {}), ...(d.subject.options ? { options: d.subject.options } : {}),
+    ...(d.subject.multiSelect === true ? { multiSelect: true } : {}),
     ...(d.notified ? { notified: d.notified } : {}), ...(d.precheck ? { precheck: d.precheck } : {}), ...(d.gate ? { gate: d.gate } : {}) };
 }
 

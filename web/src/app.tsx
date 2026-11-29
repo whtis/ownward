@@ -317,10 +317,10 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
       </div>
       <SidebarMatters onNavigate={onClose} />
       <div class="nx-sb-foot">
-        <ActiveEnginePill />
         <div class="nx-sb-btm">
           <WideNavRow tab="settings" onNavigate={onClose} />
           <div class="nx-sb-meta">
+            <ActiveEnginePill />
             <QuotaBars />
             <LiveDot />
           </div>

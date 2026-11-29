@@ -11,7 +11,7 @@
 import { readFileSync } from "fs";
 import { basename, join } from "path";
 import { DATA, ROOT, cfg, fmt, log } from "./util.ts";
-import { addTask, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
+import { addTask, defaultDispatchPermission, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
 import { activeVault } from "./roles.ts";
 import { isArchived } from "./archived-sessions.ts";
 import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/bridge-store.ts";
@@ -80,8 +80,9 @@ const realDeps: OrgMainDeps = {
   sessionOf: (taskId) => { const s = new SessionRepository(DATA).getByTaskId(taskId); return s ? { id: s.id, nativeRef: s.nativeRef ?? null } : null; },
   createSession: async ({ taskId, cwd, model, effort, providerId }) => {
     const { createNewSessionService } = await import("./session-service.ts");
+    const access = defaultDispatchPermission() === "bypass" ? "full-access" : "workspace";
     // providerId 由 ensureOrgMain 经 roleEngineOf 解析后传入；注入的测试 deps 不带就回退到旧缺省值
-    return createNewSessionService([cwd]).create({ taskId, providerId: providerId ?? "claude", cwd, control: "ownward", extraDirs: [], model, ...(effort ? { effort } : {}) }, { roots: [cwd], access: "workspace" });
+    return createNewSessionService([cwd]).create({ taskId, providerId: providerId ?? "claude", cwd, control: "ownward", extraDirs: [], model, ...(effort ? { effort } : {}) }, { roots: [cwd], access });
   },
   grant: async (sessionId) => { await loadAgentTools(); grantAgentTools(sessionId, DATA, true, { kind: "org-main", toolTimeoutMs: orgMainToolTimeoutMs() }); },
   roles: async () => (await import("./assistant.ts")).roleBriefs(),

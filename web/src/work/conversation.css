@@ -16,7 +16,7 @@
 button.nx-chip { cursor: pointer; }
 button.nx-chip:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
 button.nx-chip:disabled { opacity: .55; cursor: default; }
-.nx-chip[data-mode="all-access"] { color: var(--danger); background: var(--danger-soft); }
+.nx-chip[data-mode="never"] { color: var(--attention-ink); background: var(--attention-soft); }
 .nx-sw { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
 .nx-sep { color: var(--text-tertiary); }
 .nx-ds { font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }

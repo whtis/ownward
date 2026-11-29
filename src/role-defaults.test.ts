@@ -50,12 +50,12 @@ test("Codex defaults reach direct role dispatch and new org-main; explicit Claud
   expect(out.org.model).toBeUndefined();
   expect(out.created.find((s: any) => s.taskId === out.org.id)).toMatchObject({ providerId: "codex" });
   expect(out.created.find((s: any) => s.taskId === out.org.id).model).toBeUndefined();
-  expect(out.created.find((s: any) => s.taskId === out.org.id).access).toBe("workspace");
+  expect(out.created.find((s: any) => s.taskId === out.org.id).access).toBe("full-access");
   expect(out.claude).toMatchObject({ mode: "claude-bg", model: "sonnet", effort: "high" });
   expect(out.created.find((s: any) => s.taskId === out.claude.id)).toMatchObject({ providerId: "claude", model: "sonnet", effort: "high" });
 });
 
-for (const allowFullAccess of [false, true]) test(`ordinary role tasks default only when granted (${allowFullAccess}); explicit safe and no role stay workspace`, async () => {
+for (const allowFullAccess of [false, true]) test(`ordinary tasks default to full-access when granted (${allowFullAccess}); explicit safe stays workspace`, async () => {
   const out = await scenario(`
     makeRole("owner-default");
     const base={bg:true,worktree:false,pipeline:"none",role:"owner-default"};
@@ -66,8 +66,8 @@ for (const allowFullAccess of [false, true]) test(`ordinary role tasks default o
     console.log(JSON.stringify({role,safe,none,unbound,created}));
   `, allowFullAccess);
   expect(out.role.roleId).toBe("owner-default");
-  expect(out.created.find((s: any) => s.taskId === out.role.id).access).toBe(allowFullAccess ? "full-access" : "workspace");
-  for (const item of [out.safe, out.none, out.unbound]) expect(out.created.find((s: any) => s.taskId === item.id).access).toBe("workspace");
+  for (const item of [out.role, out.none, out.unbound]) expect(out.created.find((s: any) => s.taskId === item.id).access).toBe(allowFullAccess ? "full-access" : "workspace");
+  expect(out.created.find((s: any) => s.taskId === out.safe.id).access).toBe("workspace");
   expect(out.none.roleId).toBeUndefined();
   expect(out.unbound.roleId).toBeUndefined();
 });

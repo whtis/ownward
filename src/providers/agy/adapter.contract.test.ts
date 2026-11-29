@@ -89,6 +89,18 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
 
     const askQ = normalizeAgyToolCall("ask_question", { questions: [{ question: "选哪个？", options: ["A", "B"] }] });
     expect(askQ.approvalPayload).toEqual({ kind: "question", question: "选哪个？", options: ["A", "B"] });
+
+    // agy ACP 下自有 MCP 工具以单下划线 mcp_ownward_<tool> 出现，归一化为 mcp__ownward__<tool> 后策略自动放行
+    const ownwardTool = normalizeAgyToolCall("mcp_ownward_list_roles", { toolSummary: "List active roles" });
+    expect(ownwardTool.toolName).toBe("mcp__ownward__list_roles");
+    expect(ownwardTool.approvalPayload).toEqual({ kind: "tool", toolName: "mcp__ownward__list_roles", input: { toolSummary: "List active roles" } });
+    expect(judgeToolUse(ownwardTool.toolName, ownwardTool.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("allow");
+
+    // 其他第三方 MCP 工具与空后缀不误判为 Ownward 自有工具
+    const thirdPartyMcp = normalizeAgyToolCall("mcp_agy-fast_fast_batch_search", { toolSummary: "Code search" });
+    expect(thirdPartyMcp.toolName).toBe("mcp_agy-fast_fast_batch_search");
+    expect(judgeToolUse(thirdPartyMcp.toolName, thirdPartyMcp.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
+    expect(normalizeAgyToolCall("mcp_ownward_", {}).toolName).toBe("mcp_ownward_");
   });
 
   test("read-history 剥离 <USER_REQUEST> 包装与角色记忆信封", async () => {

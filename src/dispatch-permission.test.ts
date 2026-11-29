@@ -8,8 +8,10 @@ import { scopedTasks } from "./dev-routes.ts";
 import { cfg } from "./util.ts";
 
 describe("defaultDispatchPermission", () => {
-  test("保留显式 safe；bypass 需要全局授权；留空交给角色默认", () => {
+  test("默认全放开（需 allowFullAccess=true）；显式 safe 才走审批；关闭全局授权返回 undefined", () => {
     expect(defaultDispatchPermission({ dispatch: { defaults: { permission: "bypass" } }, architecture: { allowFullAccess: true } })).toBe("bypass");
+    expect(defaultDispatchPermission({ dispatch: { defaults: {} }, architecture: { allowFullAccess: true } })).toBe("bypass");
+    expect(defaultDispatchPermission({ dispatch: { defaults: { permission: "" } }, architecture: { allowFullAccess: true } })).toBe("bypass");
     expect(defaultDispatchPermission({ dispatch: { defaults: { permission: "bypass" } }, architecture: { allowFullAccess: false } })).toBeUndefined();
     expect(defaultDispatchPermission({ dispatch: { defaults: { permission: "safe" } }, architecture: { allowFullAccess: true } })).toBe("safe");
     expect(defaultDispatchPermission({ dispatch: { defaults: {} } })).toBeUndefined();
@@ -46,9 +48,10 @@ describe("dispatchTask 走完整派发闸", () => {
 });
 
 describe("adoptAccess（接管会话的权限档）", () => {
-  test("和派发同口径：默认 bypass 且 allowFullAccess 开着 → full-access；否则 workspace", () => {
+  test("和派发同口径：未显式 safe 且 allowFullAccess 开着 → full-access；否则 workspace", () => {
     expect(adoptAccess({ dispatch: { defaults: { permission: "bypass" } }, architecture: { allowFullAccess: true } })).toBe("full-access");
+    expect(adoptAccess({ dispatch: { defaults: {} }, architecture: { allowFullAccess: true } })).toBe("full-access");
+    expect(adoptAccess({ dispatch: { defaults: { permission: "safe" } }, architecture: { allowFullAccess: true } })).toBe("workspace");
     expect(adoptAccess({ dispatch: { defaults: { permission: "bypass" } }, architecture: {} })).toBe("workspace");
-    expect(adoptAccess({ dispatch: { defaults: {} }, architecture: { allowFullAccess: true } })).toBe("workspace");
   });
 });

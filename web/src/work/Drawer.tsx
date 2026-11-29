@@ -27,7 +27,7 @@ import { CtxPill, UsagePill } from "./meters.tsx";
 import { ProcessView } from "./ProcessView.tsx";
 import { loadRepo, repoErrorText, repoOf } from "./repo-state.ts";
 import { forkSession, LazyHandoff } from "../new/relay-entry.tsx";
-import { SandboxSwitch, TaskExtras } from "./gaps.tsx";
+import { ApprovalModeSwitch, SandboxSwitch, TaskExtras } from "./gaps.tsx";
 import { openRepo } from "./task-actions.ts";
 import { loadTurnDiff, loadTurns, turnDiffKey, turnDiffOf, turnViewFor, type TurnFile, type TurnSummary } from "./turns.ts";
 // 分享浮层的样式在 web/src/styles.ts（入口带出成 main.css）：懒加载 chunk 里 import 的 CSS 被拆成 chunk-*.css 后没人加载
@@ -68,9 +68,8 @@ function TaskPane({ item, dev, task, roleSkill, sessionId }: { item: WorkItem; d
         {rows.filter(([, v]) => v).map(([k, v, tone]) => <Fragment key={k}><dt>{t(k)}</dt><dd data-st={tone || undefined} class={k === "任务" || k === "分支" || k === "目录" ? "mono" : undefined}>{v}</dd></Fragment>)}
         <dt>{t("上下文")}</dt><dd><CtxPill dev={dev} /></dd>
         <dt>{t("额度")}</dt><dd><UsagePill provider={dev.backend || dev.providerId || ""} /></dd>
-        {!codex && <><dt>{t("审批")}</dt><dd>{t(modeLabel(dev.approvalMode || (dev.fullAccess ? "all-access" : "ask")))} · <a class="nx-link" href="/?tab=settings&item=approvals" onClick={(e) => { e.preventDefault(); navigate({ tab: "settings", item: "approvals" }); }}>{t("设置 · 审批")}</a></dd></>}
       </dl>
-      {codex && <SandboxSwitch dev={dev} sessionId={sessionId} />}
+      {codex ? <SandboxSwitch dev={dev} sessionId={sessionId} /> : <ApprovalModeSwitch dev={dev} sessionId={sessionId} />}
       <div class="nx-pane-sec">{t("操作")}</div>
       <div class="nx-pane-acts">
         {running && <button type="button" class="nx-btn sm danger" onClick={() => void interrupt(sessionId)}>{t("中断本轮")}</button>}
