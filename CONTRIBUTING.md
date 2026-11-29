@@ -5,30 +5,25 @@ Thanks for helping make AI-assisted work more durable and user-controlled.
 ## Where changes belong
 
 Before opening a feature PR, decide whether it belongs in the public base, a
-Connector, an external Vertical, or a private company/personal repository.
-The full boundary and extension checklist is in
-[docs/contributing/extension-contract.md](docs/contributing/extension-contract.md).
+Connector, a file-convention plugin (`~/.ownward/plugins/`), or a private company/personal repository.
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [examples/plugins/oncall-triage](examples/plugins/oncall-triage) for the V4 boundaries.
 
 As a rule of thumb, the public base accepts generic Kernel contracts and
 reusable UI/data mechanisms. Company systems, private MCPs, contacts, raw
-corpora, and domain-specific mappings stay in a private Vertical or Connector.
-If a feature needs a capability that the current Kernel does not expose, submit
-the generic Core Contract first; do not create a side channel from the Vertical.
+corpora, and domain-specific mappings stay in a private plugin or Connector.
 
 ## Before starting
 
 - Open an Issue before a large feature or architecture change.
 - Keep changes focused and avoid committing generated runtime data.
-- Read [the development guide](docs/development.md) before changing the daemon,
-  server, vault paths, approvals, or agent session code.
-- Read [the configuration guide](docs/configuration.md) before changing defaults,
-  providers, connectors, or deployment behavior.
+- Read `SELF.md` before changing the daemon, server, vault paths, approvals, or agent session code.
+- Read `AGENTS.md` for configuration behavior and the project's safety invariants.
 - Do not add company-specific literals, credentials, contacts, vault content, or raw
   runtime data to the public base. Split mixed features into a generic Core Contract
-  change and a private Vertical change.
+  change and a private plugin or Connector change.
 - Maintainers publishing a reviewed public snapshot should follow the
   [public release maintenance guide](docs/public-maintenance.md), including
-  the Ownward version, changelog, and Desk lock checks.
+  the Ownward version and changelog checks.
 
 ## Development setup
 

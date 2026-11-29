@@ -1,0 +1,27 @@
+/* 分享图浮层（share/ShareSheet.tsx）。.nx-overlay 来自 new/new.css */
+.nx-share-ov { place-items: center; padding: 4vh 16px; }
+.nx-share { width: min(1120px, 100%); max-height: 92vh; display: flex; flex-direction: column; border-radius: 14px; background: var(--surface-1, var(--bg)); border: 1px solid var(--border-subtle); box-shadow: 0 20px 60px #0004; overflow: hidden; }
+.nx-share .nx-picker-h { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); }
+.nx-share-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px minmax(0, 1fr) 260px; }
+.nx-share-pick { overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--border-subtle); }
+.nx-share-pick .nx-pane-sec { display: flex; align-items: center; gap: 6px; }
+.nx-share-msg { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 8px 10px; border-radius: var(--radius-row); border: 1px solid var(--border-subtle); background: transparent; color: var(--text-secondary); font-size: 12.5px; line-height: 1.5; cursor: pointer; }
+.nx-share-msg:hover { background: var(--surface-hover); }
+.nx-share-msg[data-picked="true"], .nx-share-msg[data-picked="partial"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text-primary); }
+.nx-share-msg[data-picked="partial"] { border-style: dashed; }
+.nx-share-who { font-size: 11px; color: var(--text-tertiary); }
+.nx-share-msg[data-role="user"] .nx-share-who { color: var(--accent); }
+.nx-share-txt { overflow-wrap: anywhere; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-share-preview { overflow: auto; padding: 16px; display: flex; justify-content: center; align-items: flex-start; background: var(--surface-2); }
+.nx-share-preview img { width: 390px; max-width: 100%; height: auto; border-radius: 6px; box-shadow: 0 6px 24px #0002; }
+.nx-share-preview[data-format="pc"] img { width: 640px; }
+.nx-share-side { overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; border-left: 1px solid var(--border-subtle); }
+.nx-share-themes { display: flex; gap: 6px; }
+.nx-share-theme { width: 40px; height: 32px; border-radius: 8px; border: 1px solid var(--border-subtle); font: 600 13px/1 Georgia, serif; cursor: pointer; }
+.nx-share-theme[data-on="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (max-width: 899px) {
+  .nx-share-body { grid-template-columns: 1fr; overflow: auto; }
+  .nx-share-pick { max-height: 32vh; border-right: 0; border-bottom: 1px solid var(--border-subtle); }
+  .nx-share-side { border-left: 0; border-top: 1px solid var(--border-subtle); }
+  .nx-share-preview img, .nx-share-preview[data-format="pc"] img { width: 100%; }
+}

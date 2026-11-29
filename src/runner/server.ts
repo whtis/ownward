@@ -5,6 +5,7 @@ import { encodeRunnerFrame, parseRunnerRequestBody, RunnerFrameDecoder, RUNNER_A
 import { acquireRunnerInstanceLock, type RunnerInstanceLock } from "./instance-lock.ts";
 import { reconcileRunnerStartup } from "./startup-reconcile.ts";
 import { emitCoreLog } from "../kernel/observability/contracts.ts";
+import { classifyProviderError, isProviderRateLimit, type Breaker } from "../heartbeat-breaker.ts";
 
 export type ProviderEventInput = Parameters<RunnerEventJournal["append"]>[0] & { durability?: "critical" | "best-effort" };
 export interface RunnerProvider {
@@ -13,6 +14,8 @@ export interface RunnerProvider {
   readonly capabilities?: ReadonlySet<string>;
   execute(command: RunnerCommandRecord, input: string): AsyncIterable<ProviderEventInput>;
   readHistory?(input: { nativeRef: string; providerHome?: string; cwd?: string }): Promise<RunnerHistoryMessage[]> | RunnerHistoryMessage[];
+  /** 释放某会话占用的常驻底层进程（供输入权交回终端使用）：空闲即停、运行中则标记本轮结束后停。 */
+  releaseSession?(sessionId: string): Promise<{ released: boolean; deferred: boolean }> | { released: boolean; deferred: boolean };
   /** normalized event 无法 durable 时立即收回 Provider 所有权，不能让未观察到的 turn 继续跑。 */
   abort?(command: RunnerCommandRecord, reason: "event-journal-unavailable" | "no-progress" | "provider-error"): Promise<void> | void;
   shutdown?(): Promise<void> | void;
@@ -27,6 +30,42 @@ export type ProviderHealthDTO = { id:string; version:string; state:"ready"|"degr
 
 const runnerEventId = (label: string, commandId: string) => `${label}:${new Bun.CryptoHasher("sha256").update(commandId).digest("hex").slice(0, 32)}`;
 const terminal = (type: string) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(type);
+/** 会拉起 / 继续 provider 会话的命令。熔断只挡这些；interrupt、approval-response、add-dir 等控制类
+ *  命令要放行——上游挂了也得让人能中断卡住的任务、改配置收拾残局。 */
+const SESSION_KINDS = new Set(["start-run", "resume-run", "send-input", "new-session"]);
+/** 后台任务、普通压缩通知等不能作为上游错误。stderr 的分类只是诊断，在失败后才做兜底判断。 */
+function noticeError(payload: unknown): { text: string; rateLimited: boolean; diagnostic: boolean } | undefined {
+  if (typeof payload !== "string" || !payload) return;
+  try {
+    const p = JSON.parse(payload) as Record<string, unknown> | null;
+    if (!p || !["api_error", "auth_expired", "rate_limited", "compact_failed"].includes(String(p.category))) return;
+    const diagnostic = p.source === "stderr";
+    if (diagnostic) {
+      if (typeof p.tail !== "string" || (p.category !== "auth_expired" && p.category !== "rate_limited")) return;
+      return { text: p.tail, rateLimited: p.category === "rate_limited" && isProviderRateLimit(p.tail), diagnostic };
+    }
+    const nested = p.error && typeof p.error === "object" ? p.error as Record<string, unknown> : undefined;
+    const status = Number(nested?.status ?? nested?.statusCode);
+    const text = [p.message, p.result, p.error, nested?.message, p.category === "auth_expired" ? p.tail : undefined,
+      [401, 403, 429].includes(status) ? String(status) : undefined].filter((x): x is string => typeof x === "string").join("\n");
+    // 明确的 HTTP 401/403 优先于消息里的数字，rate_limited 的退避秒数也不能当状态码。
+    const rateLimited = status === 429 || (status !== 401 && status !== 403 &&
+      (p.category === "rate_limited" || (p.category === "api_error" && isProviderRateLimit(text))));
+    return { text, rateLimited, diagnostic };
+  } catch { return; }
+}
+/** 熔断记录失败不改变已接受命令的真实终态。 */
+function brkFailure(breaker: Breaker | undefined, raw: string, command: RunnerCommandRecord, rateLimited = false): boolean {
+  if (!breaker || (!rateLimited && classifyProviderError(raw) !== "deterministic")) return false;
+  const { sessionId, commandId } = command;
+  try {
+    if (breaker.globalPause()) return false;
+    return !!breaker.noteFailure("runner", rateLimited ? "429 rate limit" : raw, undefined, { sessionId, commandId, acceptedAt: command.acceptedAt }).pausedAt;
+  } catch (error) {
+    emitCoreLog({ event: "runner-breaker-write-failed", moduleType: "runner", moduleId: "session-runner", operation: "breaker", sessionId, runId: command.runId, errorClass: (error as NodeJS.ErrnoException)?.code || "UNKNOWN", msg: "breaker failure could not be persisted" });
+    return false;
+  }
+}
 const BEST_EFFORT_EVENT_TYPES = new Set(["delta", "usage", "provider-notice"]);
 const CRITICAL_EVENT_TYPES = new Set(["started", "message-completed", "session-updated", "approval-requested", "completed", "failed", "interrupted", "unknown-outcome"]);
 function eventDurability(type: string): "critical" | "best-effort" {
@@ -63,7 +102,7 @@ export class RunnerServer {
   private readonly providerObservations = new Map<string,{lastSuccessAt:string|null;lastFailureAt:string|null;errorClass:string|null}>();
   readonly metrics: RunnerMetrics = { eventsAttempted: 0, observationalAppended: 0, observationalDropped: 0, pushDropped: 0, criticalAppendFailures: 0, providerTimeouts: 0, appendLatencyMsTotal: 0, appendLatencyMsMax: 0 };
   private draining = false;
-  constructor(readonly dataRoot: string, private readonly resolveProvider: RunnerProviderResolver, private readonly hooks: { beforeDispatchAppend?: () => void; beforeShutdownUnknownAppend?: () => void; providerNoProgressMs?: number } = {}) {
+  constructor(readonly dataRoot: string, private readonly resolveProvider: RunnerProviderResolver, private readonly hooks: { beforeDispatchAppend?: () => void; beforeShutdownUnknownAppend?: () => void; providerNoProgressMs?: number; breaker?: Breaker } = {}) {
     this.commands = new RunnerCommandJournal(dataRoot); this.events = new RunnerEventJournal(dataRoot);
   }
   registerProvider(provider:RunnerProvider):void{this.providers.add(provider);const id=provider.id??"unknown";if(!this.providerObservations.has(id))this.providerObservations.set(id,{lastSuccessAt:null,lastFailureAt:null,errorClass:null});}
@@ -150,10 +189,56 @@ export class RunnerServer {
       } catch (error: any) { this.write(connection, response(request, "error", { code: error?.code || "RUNNER_HISTORY_UNAVAILABLE", message: error instanceof Error ? error.message : "历史读取失败" })); }
       return;
     }
+    if (request.kind === "release-session") {
+      const query = body as { sessionId: string; providerId: string };
+      try {
+        // 只通知已经活跃注册过的 Provider 实例清理常驻进程，不因释放动作副作用地实例化新 Provider
+        const provider = [...this.providers].find((p) => p.id === query.providerId);
+        const result = provider?.releaseSession ? await provider.releaseSession(query.sessionId) : { released: true, deferred: false };
+        this.write(connection, response(request, "ok", result));
+      } catch (error: any) { this.write(connection, response(request, "error", { code: error?.code || "RUNNER_RELEASE_FAILED", message: error instanceof Error ? error.message : "释放底层会话进程失败" })); }
+      return;
+    }
     const b = body as any;
     if (this.draining) { this.write(connection, response(request, "error", { code: "RUNNER_DRAINING", message: "Runner 正在 drain，拒绝新命令" })); return; }
     const kind = request.kind === "interrupt" ? "interrupt" : request.kind === "approval-response" ? "approval-response" : b.kind;
     if (!["start-run", "resume-run", "send-input", "interrupt", "approval-response", "add-dir", "set-access", "set-options", "new-session"].includes(kind)) { this.write(connection, response(request, "error", { code: "RUNNER_COMMAND_UNSUPPORTED", message: `不支持 ${kind}` })); return; }
+    // 账号级熔断（组织停用 / 认证失效）：Heartbeat、周期草稿、runner 共用一份 breaker.json，
+    // 任何一处撞到确定性错误，这里就不再拉起新的 provider 会话。放在 accept/dispatching 之前，
+    // 拒绝时零 journal 副作用，不留无终态的 dispatching。
+    if (this.hooks.breaker && SESSION_KINDS.has(kind)) {
+      const incident = this.hooks.breaker.incident("runner");
+      if (incident) {
+        // 已送达的同一命令仍可取回原收据。只读旧记录，不能借重试越过暂停闸口。
+        try {
+          const existing = this.commands.find(b.commandId);
+          if (existing) {
+            const matches = existing.kind === kind && existing.runId === b.runId && existing.sessionId === b.sessionId
+              && existing.providerId === b.providerId && this.commands.readInput(existing) === b.input;
+            if (!matches) {
+              this.write(connection, response(request, "error", { code: "RUNNER_COMMAND_CONFLICT", message: "command identity 已被其他内容使用" }));
+              return;
+            }
+            if (this.events.readStrict().some((e) => e.commandId === b.commandId && e.type === "dispatching")) {
+              connection.watches.add(b.commandId);
+              this.write(connection, response(request, "accepted", { commandId: b.commandId, appended: false }));
+              return;
+            }
+          }
+        } catch {
+          this.write(connection, response(request, "error", { code: "RUNNER_COMMAND_JOURNAL_UNAVAILABLE", message: "无法核对已有命令收据" }));
+          return;
+        }
+        this.write(connection, response(request, "error", {
+          code: "RUNNER_BREAKER_PAUSED",
+          message: incident.status === "wait"
+            ? `后台 AI 暂时退避（${incident.reason}），可在 ${incident.retryAt} 后再试`
+            : `后台 AI 已熔断（${incident.reason}），已停止派发新会话；修复后点「恢复后台 AI」`,
+          breaker: incident,
+        }));
+        return;
+      }
+    }
     let provider: RunnerProvider;
     try { provider = this.resolveProvider(b.providerId); this.registerProvider(provider); }
     catch (error) { this.write(connection, response(request, "error", { code: "RUNNER_PROVIDER_UNAVAILABLE", message: error instanceof Error ? error.message : "Provider 未注册" })); return; }
@@ -170,11 +255,36 @@ export class RunnerServer {
   }
   private async execute(provider: RunnerProvider, command: RunnerCommandRecord, input: string): Promise<void> {
     const iterator = provider.execute(command, input)[Symbol.asyncIterator]();
+    const brk = SESSION_KINDS.has(command.kind) ? this.hooks.breaker : undefined;
+    let rateLimited = false;
+    let stderrFault: ReturnType<typeof noticeError>;
+    const recordFailureNotice = (allowStderr: boolean) => {
+      const diagnostic = allowStderr ? stderrFault : undefined;
+      stderrFault = undefined;
+      if (rateLimited || diagnostic?.rateLimited) {
+        rateLimited = false;
+        brkFailure(brk, "", command, true);
+      } else if (diagnostic && brkFailure(brk, diagnostic.text, command)) {
+        emitCoreLog({ event: "runner-breaker-paused", moduleType: "runner", moduleId: "session-runner", operation: "breaker", runId: command.runId, sessionId: command.sessionId, errorClass: "DETERMINISTIC", msg: "失败轮次的 stderr 判定为账号级故障" });
+      }
+    };
     try {
       while (true) {
         const next = await this.nextProviderEvent(iterator, provider, command); if (next.done) break;
         const { durability: declaredDurability, ...event } = next.value, durability = eventDurability(event.type);
         if (declaredDurability && declaredDurability !== durability) throw Object.assign(new Error(`Provider event durability 与 type 冲突: ${event.type}`), { code: "PROVIDER_PROTOCOL_ERROR" });
+        if (brk && event.type === "provider-notice") {
+          const fault = noticeError(event.payload);
+          if (fault?.diagnostic) stderrFault = fault;
+          else if (fault?.rateLimited) rateLimited = true;
+          else if (fault && brkFailure(brk, fault.text, command))
+            emitCoreLog({ event: "runner-breaker-paused", moduleType: "runner", moduleId: "session-runner", operation: "breaker", runId: command.runId, sessionId: command.sessionId, errorClass: "DETERMINISTIC", msg: "provider-notice 判定为账号级故障" });
+        }
+        if (event.type === "failed") recordFailureNotice(event.reason === "provider_exit" || event.reason === "provider_result_error");
+        if (event.type === "completed" && brk) {
+          try { if (brk.state().runner?.resumeAfter) brk.noteSuccess("runner", Date.parse(command.acceptedAt)); }
+          catch (e) { emitCoreLog({ event: "runner-breaker-recovery-write-failed", moduleType: "runner", moduleId: "session-runner", operation: "breaker", sessionId: command.sessionId, runId: command.runId, errorClass: (e as NodeJS.ErrnoException)?.code || "UNKNOWN", msg: "breaker success could not be persisted" }); }
+        }
         this.metrics.eventsAttempted++; const startedAt = performance.now();
         try {
           const saved = this.events.append(event).record, latency = performance.now() - startedAt;
@@ -202,7 +312,10 @@ export class RunnerServer {
         }
       }
       const prior = this.events.readStrict().filter((event) => event.commandId === command.commandId);
-      if (!prior.some((event) => terminal(event.type))) await this.appendTerminalWithRetry(command, "failed", "provider_exit", "provider-eof");
+      if (!prior.some((event) => terminal(event.type))) {
+        recordFailureNotice(true);
+        await this.appendTerminalWithRetry(command, "failed", "provider_exit", "provider-eof");
+      }
     } catch (error) {
       const observed=this.providerObservations.get(provider.id??command.providerId);if(observed){observed.lastFailureAt=new Date().toISOString();observed.errorClass=typeof(error as any)?.code==="string"?(error as any).code:"PROVIDER_RUNTIME_ERROR";}emitCoreLog({event:"provider-command-failed",moduleType:"provider",moduleId:provider.id??command.providerId,operation:"execute",runId:command.runId,sessionId:command.sessionId,eventId:command.commandId,errorClass:observed?.errorClass,msg:"provider command failed"});
       await this.safeAbort(provider, command, (error as any)?.code === "PROVIDER_NO_PROGRESS" ? "no-progress" : "provider-error");
@@ -212,6 +325,8 @@ export class RunnerServer {
         // reason 只能是分类码，provider 自己写的原因（「cwd 不存在」「不支持思考深度 max」）先走 provider-notice，
         // 否则界面只剩一句「这一轮没跑起来：provider_input_invalid」，用户无从下手
         const message = error instanceof Error ? error.message.trim() : "";
+        if (message && brkFailure(brk, message, command)) emitCoreLog({ event: "runner-breaker-paused", moduleType: "runner", moduleId: "session-runner", operation: "breaker", runId: command.runId, sessionId: command.sessionId, errorClass: "DETERMINISTIC", msg: "provider 抛错" });
+        else if (reason !== "provider_no_progress") recordFailureNotice(false);
         if (message) { try { this.push(this.events.append({ eventId: runnerEventId("provider-error-notice", command.commandId), type: "provider-notice", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, payload: JSON.stringify({ category: "run_rejected", reason, message: message.slice(0, 500) }) }).record); } catch { this.metrics.observationalDropped++; } }
         await this.appendTerminalWithRetry(command, reason === "provider_no_progress" ? "unknown-outcome" : "failed", reason, "provider-error");
       }

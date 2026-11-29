@@ -1,0 +1,559 @@
+// 「一件事」的服务端投影（src/work-items.ts）。前三组是 旧 web/board.test.ts 原来那张用例表整体搬过来的（同一张预期表，规则 12）：
+// 哪件事进哪一列、卡上画什么节点、「看过」与 3 天窗口、PR 卡。列名从 wait / run / done 换成 needs-you / running / done，
+// summary 换成 conclusion，其余预期一字不改。后面是 V3 新加的：线程切分、标题规则、老会话不切、看过的清理、SSE 节流。
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import {
+  askText, createThrottle, loadSeenStore, markSeen, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
+  type ConvoMsg, type WorkSourceRow,
+} from "./work-items.ts";
+
+const NOW = Date.parse("2026-11-03T12:00:00Z");
+const H = 3_600_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const nodes = (states: Record<string, string>) => ["triage", "plan", "implement", "test", "review", "fix", "ship", "release"].map((stage) => ({ stage, label: ({ triage: "判断", plan: "方案", implement: "实现", test: "自测", review: "评审", fix: "修改", ship: "推分支 / PR / 合 integration", release: "待上线" } as any)[stage], state: (states[stage] ?? "pending") as any, n: 1 }));
+const row = (o: any): WorkSourceRow => ({ project: "erp", roleName: "ERP", mode: "claude-bg", status: "running", runnerState: { pending: [], turn: "idle" }, msgs: 3, last: "", startedAt: iso(NOW - 5 * H), ...o });
+const RECENT = [
+  row({ id: "run1", title: "Add paging", lastAt: NOW - 1 * H, runnerState: { pending: [], turn: "running" }, pipeline: { status: "running", route: "code", nodes: nodes({ triage: "done", plan: "done", implement: "running" }) } }),
+  row({ id: "ask1", title: "Needs approval", lastAt: NOW - 2 * H, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }),
+  row({ id: "rel1", title: "CORS fix", lastAt: NOW - 3 * H, pipeline: { status: "done", route: "simple", prUrl: "https://github.com/o/r/pull/7", note: "已推分支、开 PR 并合进 integration", nodes: nodes({ triage: "done", plan: "skipped", implement: "done", test: "done", review: "done", fix: "skipped", ship: "done", release: "waiting" }) } }),
+  row({ id: "stop1", title: "Stuck one", lastAt: NOW - 4 * H, pipeline: { status: "waiting", route: "code", note: "评审 3 轮还有意见，停下等你", nodes: nodes({ triage: "done", plan: "done", implement: "done", test: "done", review: "waiting" }) } }),
+  row({ id: "fail1", title: "Broken", lastAt: NOW - 5 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } }),
+  row({ id: "do1", title: "Report", lastAt: NOW - 6 * H, last: "507 条要关单。\n\n依据……", pipeline: { status: "answered", route: "do", nodes: nodes({ triage: "done", implement: "done" }) } }),
+  row({ id: "plain1", title: "Plain idle", lastAt: NOW - 7 * H, last: "做完了" }),
+  row({ id: "shipped1", title: "Shipped", lastAt: NOW - 8 * H, status: "exited", exitCode: 143, runnerState: { pending: [], turn: "" }, pipeline: { status: "done", released: true, route: "simple", nodes: nodes({ triage: "done", implement: "done", test: "done", review: "done", ship: "done", release: "done" }) } }),
+  row({ id: "answered1", title: "Answered", lastAt: NOW - 8 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" }, pipeline: { status: "answered", route: "answer", nodes: nodes({ triage: "done" }) } }),
+  row({ id: "old1", title: "Old done", lastAt: NOW - 100 * H, last: "很早的结论" }),
+  row({ id: "main1", title: "ERP 主会话", kind: "role-main", lastAt: NOW - 1 * H }),
+];
+const ASSISTANT = { busy: ["u3"], orphans: [], resolvedAsks: [], messages: [
+  { id: "u1", role: "user", text: "给客户列表加分页，前端也要改", ts: iso(NOW - 1.5 * H) },
+  { id: "a1", role: "assistant", replyTo: "u1", text: "交给 ERP", ts: iso(NOW - 1.4 * H), dispatch: { taskId: "run1", roleName: "ERP" } },
+  { id: "u2", role: "user", text: "go.mod 的 go 版本是多少", ts: iso(NOW - 2 * H) },
+  { id: "a2", role: "assistant", replyTo: "u2", text: "go 1.23.0，上一条结果里已经有了。", ts: iso(NOW - 2 * H + 60000) },
+  { id: "u3", role: "user", text: "查一下周末的巡检", ts: iso(NOW - 0.1 * H) },
+  { id: "u4", role: "user", text: "改一下日报编号", ts: iso(NOW - 0.5 * H) },
+  { id: "a4", role: "assistant", replyTo: "u4", text: "派给谁？", ts: iso(NOW - 0.5 * H + 1000), ask: { instruction: "改日报编号", options: [{ roleId: "erp", name: "ERP" }] } },
+] };
+const fmtNodes = (x: any) => x.nodes.map((n: any) => n.label + ":" + n.state).join(",");
+
+describe("搬自 旧 web/board.test.ts 的用例表", () => {
+  test("每件事进对的列；角色主会话和 3 天前的结论不上看板；原话替换英文标题", () => {
+    const items = projectWorkItems(RECENT, ASSISTANT, null, { since: NOW - 10 * H, seen: {} }, NOW);
+    const by = Object.fromEntries(items.map((x) => [x.id, x]));
+    expect(Object.keys(by).sort()).toEqual(["answered1", "as:u2", "as:u3", "as:u4", "ask1", "do1", "fail1", "plain1", "rel1", "run1", "shipped1", "stop1"].sort());
+    expect(Object.fromEntries(items.map((x) => [x.id, x.column]))).toEqual({ "as:u3": "running", run1: "running", "as:u4": "needs-you", "as:u2": "done", ask1: "needs-you", rel1: "needs-you", stop1: "needs-you", fail1: "needs-you", do1: "done", plain1: "done", shipped1: "done", answered1: "done" });   // 流水线有结论的不因会话退出码进「等你」
+    expect(by.run1.title).toBe("给客户列表加分页，前端也要改");          // 主助手派的：用原话
+    expect(fmtNodes(by.run1)).toContain("实现:running");
+    expect(by.rel1).toMatchObject({ acts: ["pr", "released"] });
+    expect(by.stop1).toMatchObject({ reason: "评审 3 轮还有意见，停下等你", acts: ["retry", "open"] });
+    expect(fmtNodes(by.do1)).toBe("判断:done,办理:done");                    // 不改代码的活：两个节点
+    expect(fmtNodes(by.plain1)).toBe("判断:done,办理:done");
+    expect(by.do1.conclusion).toBe("507 条要关单。");                       // 结论只露第一段
+    expect(by["as:u2"]).toMatchObject({ column: "done", conclusion: "go 1.23.0，上一条结果里已经有了。", fresh: true });
+    // 搬过来顺带钉住的：待批准的计数、等你选角色的动作、链接
+    expect(by.ask1).toMatchObject({ reason: "待批准", pending: 1, acts: ["open"] });
+    expect(by["as:u4"]).toMatchObject({ kind: "ask", reason: "等你选角色", acts: ["choose"] });
+    expect(by.rel1.links).toEqual({ sessionId: "rel1", prUrl: "https://github.com/o/r/pull/7" });
+  });
+  test("看过：失败的「知道了」挪进有结论并收起；三列计数（等你：待批准、待上线、停下、选角色）", () => {
+    const items = projectWorkItems(RECENT, ASSISTANT, null, { since: NOW - 10 * H, seen: { fail1: NOW - 5 * H, plain1: NOW - 7 * H } }, NOW);
+    expect(items.find((x) => x.id === "fail1")).toMatchObject({ column: "done", seen: true });
+    expect(items.find((x) => x.id === "plain1")).toMatchObject({ column: "done", seen: true });
+    expect(workColumns(items)["needs-you"]).toBe(4);
+    expect(items.filter((x) => x.column === "done" && x.seen).length).toBe(2);
+  });
+  test("PR：请你 review 的、自己的卡住了 / 可以合了进「等你」；流水线自己开的 PR 不重复；等待中的不上", () => {
+    const prs = [
+      { repo: "o/r", number: 207, title: "Allow CORS", author: "xwl", updatedAt: iso(NOW - H), bucket: "review", ignored: false },
+      { repo: "o/r", number: 7, title: "same as task", updatedAt: iso(NOW - H), bucket: "mine", state: "ready" },
+      { repo: "o/r", number: 8, title: "Mine red", updatedAt: iso(NOW - H), bucket: "mine", state: "ci-fail" },
+      { repo: "o/r", number: 9, title: "Mine waiting", updatedAt: iso(NOW - H), bucket: "mine", state: "waiting" },
+      { repo: "o/r", number: 10, title: "Ignored", updatedAt: iso(NOW - H), bucket: "review", ignored: true },
+    ];
+    const items = projectWorkItems(RECENT, null, prs, { since: 0, seen: {} }, NOW).filter((x) => x.kind === "pr");
+    expect(items.map((x) => ({ id: x.id, col: x.column, reason: x.reason }))).toEqual([
+      { id: "pr:o/r#207", col: "needs-you", reason: "请你 Review · xwl" },
+      { id: "pr:o/r#8", col: "needs-you", reason: "我的 PR：CI 没过" },
+    ]);
+    expect(items[0].links).toEqual({ sessionId: "", url: "https://github.com/o/r/pull/207" });
+  });
+});
+
+describe("role proposal board projection", () => {
+  test.each([
+    ["pending", true, "needs-you", "等你确认角色"],
+    ["retry", true, "needs-you", "等你重试交办"],
+    ["retry", false, "needs-you", "等你重试创建"],
+    ["preparing", true, "running", "正在准备角色"],
+    ["unknown", true, "needs-you", "派发结果未知"],
+    ["created", false, "done", ""],
+    ["dismissed", true, "done", ""],
+  ] as const)("%s proposal (dispatch=%s) remains in %s", (status, dispatch, column, reason) => {
+    const state = { messages: [
+      { id: "proposal-user", role: "user", text: "排查设备故障", ts: iso(NOW - H) },
+      { id: "proposal-card", role: "assistant", replyTo: "proposal-user", text: "角色建议：设备运维", ts: iso(NOW - H + 1000), roleProposal: { status, dispatch } },
+      // Unlike ask_user, a later chat message cannot confirm a role proposal.
+      { id: "later-user", role: "user", text: "还有别的事", ts: iso(NOW - H + 2000) },
+    ] };
+    const item = projectWorkItems([], state, null, { since: 0, seen: {} }, NOW).find((x) => x.id === "as:proposal-user");
+    expect(item).toMatchObject({ column, reason, title: "排查设备故障" });
+    expect(workColumns(item ? [item] : [])[column]).toBe(1);
+    if (status === "unknown") expect(item?.failed).toBe(true);
+  });
+});
+
+// ---- W8 A2：「需要你」老化（用户拍板的口径） ----
+describe("需要你的老化", () => {
+  test("失败 / 状态待确认：24h 内没看过 → 需要你；超过 24h → done 列（前端「待看」），reason 与「标记已读」都留着；看过照旧进已完成", () => {
+    const items = projectWorkItems([
+      row({ id: "f-new", title: "新失败", lastAt: NOW - 23 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } }),
+      row({ id: "f-old", title: "演练失败", lastAt: NOW - 50 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } }),
+      row({ id: "u-old", title: "不确定", lastAt: NOW - 30 * H, status: "running", uncertain: true, runnerState: { pending: [], turn: "" } }),
+      row({ id: "f-seen", title: "看过的", lastAt: NOW - 2 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } }),
+    ], null, null, { since: 0, seen: { "f-seen": NOW - 2 * H } }, NOW);
+    const by = Object.fromEntries(items.map((x) => [x.id, x]));
+    expect(by["f-new"]).toMatchObject({ column: "needs-you", reason: "失败", acts: ["open", "seen"], seen: false });
+    expect(by["f-old"]).toMatchObject({ column: "done", reason: "失败", acts: ["open", "seen"], seen: false });
+    expect(by["u-old"]).toMatchObject({ column: "done", reason: "状态待确认", seen: false });
+    expect(by["f-seen"]).toMatchObject({ column: "done", seen: true });
+    expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 2 });
+  });
+  test("主助手出错的问同样按 24h 老化", () => {
+    const st = (h: number) => ({ messages: [{ id: "u", role: "user", text: "查巡检", ts: iso(NOW - h * H) }, { id: "a", role: "assistant", replyTo: "u", text: "出错了", error: true, ts: iso(NOW - h * H) }] });
+    expect(projectWorkItems([], st(2), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "needs-you" });
+    expect(projectWorkItems([], st(30), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "done", seen: false });
+  });
+  test("PR：7 天内有动静才进需要你；更早的 done 列 aged=pr（「PR · n」组，不算待看计数、不被 3 天窗口裁掉）", () => {
+    // 预发布 4519 的样子：10 天到 315 天前的 7 条 PR 都在「需要你」
+    const prs = [
+      { repo: "o/r", number: 1, title: "fresh", updatedAt: iso(NOW - 6 * 24 * H), bucket: "mine", state: "conflict" },
+      { repo: "o/r", number: 2, title: "ten days", updatedAt: iso(NOW - 10 * 24 * H), bucket: "mine", state: "conflict" },
+      { repo: "o/r", number: 3, title: "Enhance error handling", author: "DeeWooo", updatedAt: iso(NOW - 315 * 24 * H), bucket: "review" },
+    ];
+    const items = projectWorkItems([], null, prs, { since: 0, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.column, x.seen, x.aged ?? ""])).toEqual([["pr:o/r#1", "needs-you", false, ""], ["pr:o/r#2", "done", false, "pr"], ["pr:o/r#3", "done", false, "pr"]]);
+    expect(items.every((x) => x.acts.includes("seen") && x.acts.includes("prLink") && !x.fresh && !x.failed)).toBe(true);
+    expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 0 });
+  });
+  test("「不再提醒」（M5）：记 { at, reason }，只有理由变了才重新冒出来；CI 重跑 / 评论 / push（updatedAt 变了、理由没变）不冒", () => {
+    const pr = (o: any = {}) => [{ repo: "o/r", number: 2, title: "ten days", updatedAt: iso(NOW - 10 * 24 * H), bucket: "mine", state: "ci-fail", ...o }];
+    const items = projectWorkItems([], null, pr(), { since: 0, seen: {} }, NOW);
+    const r = markSeen({ since: 0, seen: {} }, items, ["pr:o/r#2"], NOW);
+    expect(r).toMatchObject({ marked: ["pr:o/r#2"], store: { seen: {}, dismissed: { "pr:o/r#2": { at: NOW, reason: "我的 PR：CI 没过" } } } });
+    const at = (o: any) => projectWorkItems([], null, pr(o), r.store, NOW)[0];
+    expect(at({})).toMatchObject({ column: "done", seen: true });
+    expect(at({ updatedAt: iso(NOW - H) })).toMatchObject({ column: "done", seen: true });               // 有新动静、理由没变：不冒
+    expect(at({ updatedAt: iso(NOW - H), state: "conflict" })).toMatchObject({ column: "needs-you", seen: false, reason: "我的 PR：有冲突" });   // 理由变了：冒
+    expect(at({ state: "conflict" })).toMatchObject({ column: "done", seen: false, aged: "pr" });       // 理由变了但 7 天没动静：回 PR 组
+  });
+  test("H3：PR 缓存为空（daemon 刚重启）时别的卡「标记已读」，不会把 PR 的不再提醒 GC 掉", () => {
+    const store = { since: 0, seen: {}, dismissed: { "pr:o/r#7": { at: NOW - 10 * 24 * H, reason: "我的 PR：有冲突" } } };
+    const r = markSeen(store, [], ["t-other"], NOW);
+    expect(r.store.dismissed).toEqual(store.dismissed);
+    const prs = [{ repo: "o/r", number: 7, title: "old", updatedAt: iso(NOW - 10 * 24 * H), bucket: "mine", state: "conflict" }];
+    expect(projectWorkItems([], null, prs, r.store, NOW)[0]).toMatchObject({ column: "done", seen: true });
+  });
+  test("H1：失败带显式 failed / aged，不靠 reason 文案——主助手「没办成」30h 后也一样", () => {
+    const st = { messages: [{ id: "u", role: "user", text: "查巡检", ts: iso(NOW - 30 * H) }, { id: "a", role: "assistant", replyTo: "u", text: "出错了", error: true, ts: iso(NOW - 30 * H) }] };
+    const ask = projectWorkItems([], st, null, { since: 0, seen: {} }, NOW)[0];
+    expect(ask).toMatchObject({ kind: "ask", column: "done", failed: true, aged: "failure" });
+    expect(/失败|没过|待确认/.test(ask.reason)).toBe(false);   // 「没办成 / 出错了」这类文案以前被正则漏掉
+    const fresh = projectWorkItems([row({ id: "f", lastAt: NOW - H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } })], null, null, { since: 0, seen: {} }, NOW)[0];
+    expect(fresh).toMatchObject({ column: "needs-you", failed: true });
+    expect(fresh.aged).toBeUndefined();
+  });
+});
+
+// ---- 线程 ----
+let ord = 0;
+const m = (role: string, text: string, atH: number): ConvoMsg => ({ ord: ord++, role, text, ts: iso(NOW - atH * H) });
+function convoOf(msgs: ConvoMsg[]) { return { asks: msgs.filter((x) => x.role === "user"), msgs: msgs.filter((x) => x.role === "user" || x.role === "assistant") }; }
+
+describe("线程切分", () => {
+  test("角色主会话里人问了几件事：一问一张卡；标题取那一问，结论取那一问的最终答复；只有最后一条跟会话状态走", () => {
+    ord = 0;
+    const msgs = [
+      m("user", "查一下 3 号的订单", 5), m("assistant", "我先看看", 4.9),
+      m("user", "（看门狗）你已经 10 分钟没有任何动作", 4.6), m("assistant", "3 号有 12 单。\n\n明细……", 4.5), // 看门狗不算一问，之后的答复照样算
+      m("user", "/compact", 4.2), m("assistant", "已压缩", 4.1),                         // 斜杠命令不算一问，它的回执也不当结论
+      m("user", "那退款的呢", 3), m("assistant", "退款 2 单。", 2.9),
+      m("user", "📎×1 把截图里的报错修掉", 1), m("assistant", "在改", 0.9),
+    ];
+    const s = row({ id: "t1", kind: "role-main", title: "Order stats", task: "ERP 主会话", startedAt: iso(NOW - 6 * H), lastAt: NOW - 0.5 * H, userMsgs: 5, runnerState: { pending: [], turn: "running" }, convo: convoOf(msgs) });
+    const items = projectWorkItems([s], null, null, { since: NOW - 10 * H, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.kind, x.column, x.title, x.conclusion])).toEqual([
+      ["t1#3", "thread", "running", "把截图里的报错修掉", "在改"],
+      ["t1#2", "thread", "done", "那退款的呢", "退款 2 单。"],
+      ["t1#1", "thread", "done", "查一下 3 号的订单", "3 号有 12 单。"],
+    ]);
+    const last = items[0], first = items[2];
+    expect(last).toMatchObject({ links: { sessionId: "t1", threadIndex: 3 }, lastAt: NOW - 0.5 * H, startedAt: iso(NOW - 1 * H) });
+    expect(first).toMatchObject({ lastAt: NOW - 4.1 * H, fresh: true, acts: ["seen"] });       // 更早的线程：最后一条消息的时间
+    expect(fmtNodes(first)).toBe("判断:done,办理:done");
+  });
+  test("最后一条线程待批准：只有它进「等你」、带 pending；更早的不带", () => {
+    ord = 0;
+    const msgs = [m("user", "第一件", 3), m("assistant", "好了", 2.9), m("user", "第二件", 1)];
+    const s = row({ id: "t2", kind: "role-main", task: "主会话", lastAt: NOW - 0.9 * H, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" }, convo: convoOf(msgs) });
+    const items = projectWorkItems([s], null, null, { since: 0, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.column, x.pending])).toEqual([["t2#2", "needs-you", 1], ["t2#1", "done", 0]]);
+  });
+  test("派出去的任务被追问 / 纠正几轮：还是一张 task 卡——标题留派发原话，结论取最后一问的答复，跟会话状态走（2026-11-06 用户定）", () => {
+    ord = 0;
+    const msgs = [
+      m("user", "看下巡检项目下面有没有未提交的工作区", 5), m("assistant", "有一个 relift 分支。", 4.9),
+      m("user", "chore/relift-20261104 对，就是基于这个来做", 3), m("assistant", "review 完了，结论是 X。", 2.9),
+      m("user", "这个结论不太对，忽略这个 feature", 1), m("assistant", "你说得对，我上一轮把来源说反了。\n\n细节", 0.9),
+      m("user", "B，我们从现在开始不再迭代 voice-bot 的巡检代码", 0.2),
+    ];
+    const s = row({ id: "t6", title: "Check inspection", task: "看下巡检项目下面有没有未提交的工作区", lastAt: NOW - 0.1 * H, runnerState: { pending: [], turn: "running" }, convo: convoOf(msgs) });
+    const items = projectWorkItems([s], null, null, { since: NOW - 10 * H, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.kind, x.column, x.title])).toEqual([["t6", "task", "running", "看下巡检项目下面有没有未提交的工作区"]]);
+    expect(items[0].links).toEqual({ sessionId: "t6" });
+    // 最后一问还没答：结论照旧（不拿上一问的答复冒充）；答了就取它
+    expect(items[0].conclusion).not.toContain("你说得对");
+    const answered = projectWorkItems([{ ...s, convo: convoOf([...msgs, m("assistant", "好，停掉 voice-bot 那边。", 0.1)]) }], null, null, { since: NOW - 10 * H, seen: {} }, NOW);
+    expect(answered[0].conclusion).toBe("好，停掉 voice-bot 那边。");
+    // 待批准：整张卡进「等你」
+    const pending = projectWorkItems([{ ...s, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }], null, null, { since: 0, seen: {} }, NOW);
+    expect(pending.map((x) => [x.id, x.column, x.pending])).toEqual([["t6", "needs-you", 1]]);
+  });
+  test("只问过一件事（其余都是斜杠命令 / 系统代发）：不切，还是一张 task 卡", () => {
+    ord = 0;
+    const msgs = [m("user", "修个 bug", 3), m("assistant", "修好了", 2), m("user", "/compact", 1), m("user", "【PR 上你的新评论】\n改个名", 0.5), m("assistant", "改了", 0.4)];
+    const items = projectWorkItems([row({ id: "t3", task: "修个 bug", lastAt: NOW - 0.4 * H, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.kind])).toEqual([["t3", "task"]]);
+  });
+  test("走流水线的任务不切（每段都发一条 user 消息，那是一件事的几段）", () => {
+    ord = 0;
+    const msgs = [m("user", "方案阶段……", 3), m("assistant", "方案", 2.9), m("user", "实现阶段……", 2), m("assistant", "实现了", 1.9)];
+    const items = projectWorkItems([row({ id: "t4", task: "加个开关", lastAt: NOW - H, pipeline: { status: "running", route: "code", nodes: nodes({ triage: "done", plan: "done", implement: "running" }) }, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.kind, x.title])).toEqual([["t4", "task", "加个开关"]]);
+  });
+  test("角色主会话按问切（哪怕只问过一件）；V3 之前的主会话照旧不上看板", () => {
+    ord = 0;
+    const msgs = [m("user", "【主会话转达】看下线上告警", 2), m("assistant", "告警是磁盘满了", 1.9)];
+    const fresh = row({ id: "main2", kind: "role-main", task: "ERP 主会话", title: "ERP 主会话", startedAt: iso(NOW - 5 * H), lastAt: NOW - 1.9 * H, convo: convoOf(msgs) });
+    expect(projectWorkItems([fresh], null, null, { since: NOW - 10 * H, seen: {} }, NOW).map((x) => [x.id, x.title, x.conclusion])).toEqual([["main2#1", "看下线上告警", "告警是磁盘满了"]]);
+    expect(projectWorkItems([fresh], null, null, { since: NOW - 4 * H, seen: {} }, NOW)).toEqual([]);   // startedAt 早于 since
+    expect(projectWorkItems([{ ...fresh, convo: undefined }], null, null, { since: 0, seen: {} }, NOW)).toEqual([]);   // 没读到消息
+  });
+  test("评审第 11 条：V3 之前 / 没读到消息的角色主会话，待批准和失败照样上「等你」", () => {
+    ord = 0;
+    const msgs = [m("user", "看下线上告警", 2), m("assistant", "要跑个命令", 1.9)];
+    const old = row({ id: "main3", kind: "role-main", task: "ERP 主会话", title: "ERP 主会话", startedAt: iso(NOW - 20 * H), lastAt: NOW - 1 * H, convo: convoOf(msgs) });
+    const since = { since: NOW - 10 * H, seen: {} };
+    const pending = projectWorkItems([{ ...old, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }], null, null, since, NOW);
+    expect(pending.map((x) => [x.id, x.column, x.reason])).toEqual([["main3", "needs-you", "待批准"]]);
+    const failed = projectWorkItems([{ ...old, convo: undefined, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "idle" } }], null, null, since, NOW);
+    expect(failed.map((x) => [x.id, x.column, x.reason])).toEqual([["main3", "needs-you", "失败"]]);
+    // 普通（没卡着）的老主会话照旧不上
+    expect(projectWorkItems([old], null, null, since, NOW)).toEqual([]);
+  });
+  test("V3 之前的多问会话也一样：一会话一卡，标题留派发原话、结论取最后一问的答复", () => {
+    ord = 0;
+    const msgs = [m("user", "第一问", 3), m("assistant", "一答", 2.9), m("user", "第二问", 2), m("assistant", "二答\n\n细节", 1.9)];
+    const s = row({ id: "t5", task: "第一问", title: "First", startedAt: iso(NOW - 20 * H), lastAt: NOW - 1.9 * H, convo: convoOf(msgs) });
+    const items = projectWorkItems([s], null, null, { since: NOW - 10 * H, seen: {} }, NOW);
+    expect(items.map((x) => [x.id, x.kind, x.title, x.conclusion])).toEqual([["t5", "task", "第一问", "二答"]]);
+  });
+  test("尾部之外（读消息预算）的更早线程不出卡，编号仍按全部的问算", () => {
+    ord = 0;
+    const all = [m("user", "很早一问", 30), m("assistant", "早答", 29), m("user", "近一问", 2), m("assistant", "近答", 1.9), m("user", "最新一问", 1)];
+    const convo = { asks: all.filter((x) => x.role === "user"), msgs: all.slice(2) };   // 尾部只到「近一问」
+    expect(splitThreads(convo).map((t) => [t.n, t.ask, t.last])).toEqual([[2, "近一问", false], [3, "最新一问", true]]);
+  });
+  test("askText：斜杠命令、/btw 插话、看门狗、PR 评论转发不算一问；附件前缀和主会话转达的前缀剥掉", () => {
+    expect(["/compact", "/btw 顺便看下日志", "/model opus", "（看门狗）推一把", "【PR 上你的新评论】\nxx", "  ", "📎×2 "].map(askText)).toEqual([null, null, null, null, null, null, null]);
+    expect(askText("📎×1 看这张图")).toBe("看这张图");
+    expect(askText("【主会话转达】 帮我查下")).toBe("帮我查下");
+    expect(askText("/Users/dev/a.log 为什么是空的")).toBe("/Users/dev/a.log 为什么是空的");   // 路径不是命令
+  });
+});
+
+describe("标题规则（workItemTitle）", () => {
+  test("三级回退：派发原话 > 主助手记录的那一问 > 模型 title；单行、≤ 90 字", () => {
+    expect(workItemTitle({ task: "给客户列表\n加分页", title: "Add paging" }, "主助手那一问")).toBe("给客户列表 加分页");
+    expect(workItemTitle({ task: "模型改写的指令", title: "Add paging", modelInput: true }, "人说的那句")).toBe("人说的那句");
+    expect(workItemTitle({ task: "", title: "Add paging" })).toBe("Add paging");
+    expect(workItemTitle({ task: "模型改写的指令", title: "Add paging", modelInput: true })).toBe("Add paging");
+    expect(workItemTitle({ task: "x".repeat(200) }).length).toBe(90);
+    expect(workItemTitle({ task: "ERP 主会话", title: "ERP 主会话", kind: "role-main" }, undefined)).toBe("ERP 主会话");   // 主会话的 task 不是人说的，落到 title
+  });
+  test("投影里卡片标题走同一条规则", () => {
+    const items = projectWorkItems([row({ id: "x1", title: "English title", task: "人写的派发原话", lastAt: NOW - H })], null, null, { since: 0, seen: {} }, NOW);
+    expect(items[0].title).toBe("人写的派发原话");
+  });
+});
+
+describe("看过", () => {
+  test("标看过记下 lastAt；之后又有动静重新算「新」；对不上的 id 报 missing", () => {
+    const store = { since: NOW - 10 * H, seen: {} };
+    const items = projectWorkItems(RECENT, ASSISTANT, null, store, NOW);
+    const r = markSeen(store, items, ["plain1", "nope"], NOW);
+    expect(r).toMatchObject({ marked: ["plain1"], missing: ["nope"] });
+    expect(r.store.seen.plain1).toBe(NOW - 7 * H);
+    expect(projectWorkItems(RECENT, ASSISTANT, null, r.store, NOW).find((x) => x.id === "plain1")).toMatchObject({ seen: true, fresh: false });
+    const moved = RECENT.map((s) => s.id === "plain1" ? { ...s, lastAt: NOW - H } : s);
+    expect(projectWorkItems(moved, ASSISTANT, null, r.store, NOW).find((x) => x.id === "plain1")).toMatchObject({ seen: false, fresh: true });
+  });
+  test("清理：超过 3 天且不在看板上的记录删掉；不在看板上但还没满 3 天的留着（短暂掉出不丢）", () => {
+    const store = { since: 0, seen: { gone_old: NOW - 80 * H, gone_recent: NOW - 10 * H, plain1: NOW - 100 * H } };
+    const items = projectWorkItems(RECENT, null, null, { since: 0, seen: {} }, NOW);
+    const r = markSeen(store, items, ["do1"], NOW);
+    expect(Object.keys(r.store.seen).sort()).toEqual(["do1", "gone_recent", "plain1"]);   // plain1 还在看板上，值旧也不删
+  });
+  test("data/work-items.json：首次读写入 since = 现在；原子写；坏文件重建", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-work-items-"));
+    try {
+      const a = loadSeenStore(root, 123);
+      expect(a).toEqual({ since: 123, seen: {}, dismissed: {} });
+      expect(JSON.parse(readFileSync(join(root, "work-items.json"), "utf8"))).toEqual({ since: 123, seen: {} });
+      saveSeenStore({ since: 123, seen: { x: 5 }, dismissed: { "pr:o/r#1": { at: 9, reason: "我的 PR：有冲突" } } }, root);
+      expect(loadSeenStore(root, 999)).toEqual({ since: 123, seen: { x: 5 }, dismissed: { "pr:o/r#1": { at: 9, reason: "我的 PR：有冲突" } } });   // 已有就不改 since
+      expect(JSON.parse(readFileSync(join(root, "work-items.json"), "utf8"))).toEqual({ since: 123, seen: { x: 5 } });   // 不再提醒另存一份
+      writeFileSync(join(root, "work-items.json"), "{坏");
+      expect(loadSeenStore(root, 777)).toEqual({ since: 777, seen: {}, dismissed: { "pr:o/r#1": { at: 9, reason: "我的 PR：有冲突" } } });   // seen 坏了重建，不再提醒不受牵连
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("SSE work 节流", () => {
+  test("空闲时第一下立刻发；1s 内再来的合并成窗口结束时的一次", () => {
+    let t = 0; const fired: number[] = [], queue: { at: number; fn: () => void }[] = [];
+    const run = (to: number) => { t = to; for (const q of queue.splice(0).sort((a, b) => a.at - b.at)) if (q.at <= to) q.fn(); else queue.push(q); };
+    const go = createThrottle(() => fired.push(t), 1000, { now: () => t, set: (fn, ms) => queue.push({ at: t + ms, fn }) });
+    go(); expect(fired).toEqual([0]);
+    t = 100; go(); t = 500; go(); t = 900; go();
+    expect(fired).toEqual([0]);
+    run(1000); expect(fired).toEqual([0, 1000]);
+    t = 2500; go(); expect(fired).toEqual([0, 1000, 2500]);
+  });
+});
+
+describe("角色色（withRoleColors）", () => {
+  test("先按 roleId、再按角色名；没配 / 不合法的不带 color（前端兜底哈希）；主助手和 PR 卡不染", () => {
+    const items = projectWorkItems([...RECENT.slice(0, 2).map((r, i) => ({ ...r, ...(i === 0 ? { roleId: "erp" } : { roleName: "运维" }) }))], ASSISTANT as any, [], { since: 0, seen: {} }, NOW);
+    const out = withRoleColors(items, [{ id: "erp", name: "ERP", color: "#AB12CD" }, { id: "ops", name: "运维", color: "#00ff00" }, { id: "x", name: "坏色", color: "red;background:url(x)" }]);
+    expect(out.find((x) => x.id === "run1")?.who.color).toBe("#ab12cd");
+    expect(out.find((x) => x.id === "ask1")?.who.color).toBe("#00ff00");
+    for (const it of out.filter((x) => x.kind === "ask" || x.kind === "pr")) expect(it.who.color).toBeUndefined();
+    const plain = withRoleColors(items, [{ id: "x", name: "ERP", color: "red;background:url(x)" }]);
+    expect(plain.every((x) => x.who.color === undefined)).toBe(true);
+  });
+  test("会话列表行（/api/dev/recent 的 roleColor）与看板卡同一算法：同一行在两边拿到同一个色", async () => {
+    const { withRowRoleColors } = await import("./work-items.ts");
+    const roles = [{ id: "erp", name: "ERP", color: "#AB12CD" }, { id: "ops", name: "运维", color: "#00ff00" }, { id: "x", name: "坏色", color: "red;background:url(x)" }];
+    const rows = [{ id: "a", roleId: "erp", roleName: "别名" }, { id: "b", roleName: "运维" }, { id: "c", roleName: "坏色" }, { id: "d" }];
+    const out = withRowRoleColors(rows, roles);
+    expect(out.map((r) => r.roleColor)).toEqual(["#ab12cd", "#00ff00", undefined, undefined]);
+    expect(out.filter((r) => !r.roleColor).every((r) => !("roleColor" in r))).toBe(true);   // 查不到就不带这个键
+    // 与看板 who.color 一致
+    const cards = withRoleColors(projectWorkItems([{ ...RECENT[0], roleId: "erp", roleName: "别名" }], null, [], { since: 0, seen: {} }, NOW), roles);
+    expect(cards[0]?.who.color).toBe(out[0].roleColor);
+    expect(withRowRoleColors(rows, [])).toBe(rows);   // 一个色都没有：原样返回
+  });
+});
+
+afterEach(() => { ord = 0; });
+
+// 评审第 5 条：看板投影成本——便宜签名挡住无变化的 tick、publish 单飞、asks 限条数；顺带量一下 300 个会话的耗时
+describe("看板投影成本", () => {
+  test("便宜签名：输入文件不动就不变，动了就变；30s 时间桶兜底", async () => {
+    const { workInputsSignature } = await import("./work-items.ts");
+    const root = mkdtempSync(join(tmpdir(), "ownward-work-sig-"));
+    try {
+      const a = await workInputsSignature(root, NOW), b = await workInputsSignature(root, NOW + 1_000);
+      expect(b).toBe(a);
+      writeFileSync(join(root, "tasks.json"), "[]");
+      const c = await workInputsSignature(root, NOW);
+      expect(c).not.toBe(a);
+      expect(await workInputsSignature(root, NOW + 31_000)).not.toBe(c);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  test("publish 单飞：并发十次只算一份 + 期间有变化补算一次；tick 签名没变不重算", async () => {
+    const W = await import("./work-items.ts");
+    const root = mkdtempSync(join(tmpdir(), "ownward-work-tick-"));
+    const sent: unknown[] = [];
+    W.resetWorkPublishForTest();
+    W.workTickEnv.root = root; W.workTickEnv.now = () => NOW;
+    W.setWorkBroadcaster((p) => sent.push(p), () => true);
+    try {
+      await Promise.all(Array.from({ length: 10 }, () => W.__workPublish()));
+      expect(W.workPublishStats.maxConcurrent).toBe(1);
+      expect(W.workPublishStats.runs).toBeLessThanOrEqual(2);
+      expect(sent.length).toBe(1);   // 两次算出来一样：只推一次
+      const runs = W.workPublishStats.runs;
+      await W.__workTick(); await W.__workTick();
+      expect(W.workPublishStats.runs).toBe(runs);   // 签名没变：不重算
+      writeFileSync(join(root, "work-items.json"), "{}");
+      await W.__workTick();
+      expect(W.workPublishStats.runs).toBe(runs + 1);
+    } finally { W.setWorkBroadcaster(() => {}, () => false); W.resetWorkPublishForTest(); rmSync(root, { recursive: true, force: true }); }
+  });
+  test("asks 只取最近 50 条 user 消息，线程编号靠 asksBefore 保持稳定；300 个会话的投影耗时", async () => {
+    const { SessionIndexStore, ASKS_LIMIT } = await import("./session-index.ts");
+    const { askCount, splitThreads: split } = await import("./work-items.ts");
+    const root = mkdtempSync(join(tmpdir(), "ownward-work-bench-"));
+    const store = new SessionIndexStore(join(root, "sessions.sqlite"));
+    try {
+      const SESSIONS = 300, PER = 400;   // 每个会话 400 条消息（一半是人的问）
+      const t0 = performance.now();
+      for (let i = 0; i < SESSIONS; i++) {
+        const msgs = Array.from({ length: PER }, (_, j) => ({ role: j % 2 ? "assistant" : "user", text: j % 2 ? `答复 ${j} ${"x".repeat(300)}` : j === 2 ? "/compact" : `第 ${j} 问 ${"y".repeat(300)}`, ts: iso(NOW - (PER - j) * 60_000) }));
+        store.upsert({ key: `runner:s${i}`, kind: "runner", sessionId: `s${i}`, taskId: `t${i}`, providerId: "claude", signature: "x", source: "", msgs: PER, userMsgs: PER / 2, lastText: "", lastRole: "assistant", lastAt: NOW, turn: "", pending: [] }, msgs as any);
+      }
+      const build = performance.now() - t0;
+      const c = store.conversation("runner:s0", 200);
+      expect(c.asks.length).toBe(ASKS_LIMIT);
+      expect(c.asksBefore).toBe(PER / 2 - ASKS_LIMIT - 1);   // 窗口前 150 条 user 里有一条 /compact 不算
+      expect(askCount(c)).toBe(PER / 2 - 1);
+      const th = split(c);
+      expect(th.at(-1)!.n).toBe(PER / 2 - 1);   // 最后一问的编号 = 全部的问数，和不限条数时一样
+      const t1 = performance.now();
+      for (let i = 0; i < 100; i++) store.conversation(`runner:s${i}`, 200);   // 看板一次最多读 100 个会话
+      const convoMs = performance.now() - t1;
+      const rows = Array.from({ length: SESSIONS }, (_, i) => row({ id: `t${i}`, title: `任务 ${i}`, lastAt: NOW - i * 1000, kind: i % 10 ? undefined : "role-main", convo: i < 100 ? store.conversation(`runner:s${i}`, 200) : undefined }));
+      const t2 = performance.now();
+      const items = projectWorkItems(rows, null, null, { since: 0, seen: {} }, NOW);
+      const projectMs = performance.now() - t2;
+      expect(items.length).toBeGreaterThan(0);
+      console.log(`[bench work-items] 300 会话×400 条入库 ${build.toFixed(0)}ms；100 个会话 conversation() ${convoMs.toFixed(1)}ms；projectWorkItems(300 行) ${projectMs.toFixed(1)}ms → ${items.length} 张卡`);
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+});
+
+// ---- W6 信息规则：标题行 headline、家族归并 family（web/DESIGN.md 第 10 节） ----
+describe("标题行（workHeadline）", () => {
+  const one = (o: any, st: any = null) => projectWorkItems([row({ id: "h1", lastAt: NOW - H, ...o })], st, null, { since: 0, seen: {} }, NOW)[0];
+  test("task：模型起的 title 存在且不是原话 → 用它；没有模型 title（/api/dev/recent 拿原话截 80 字顶上）→ 原话第一子句", () => {
+    expect(one({ title: "客户列表分页", task: "给客户列表加分页，前端也要改" })).toMatchObject({ title: "给客户列表加分页，前端也要改", headline: "客户列表分页" });
+    expect(one({ title: "给客户列表加分页，前端也要改", task: "给客户列表加分页，前端也要改" }).headline).toBe("给客户列表加分页");
+    const long = "修复登录页在 Safari 下的闪烁问题。" + "背景：".padEnd(100, "细");
+    expect(one({ title: long.slice(0, 80), task: long }).headline).toBe("修复登录页在 Safari 下的闪烁问题");   // 80 字前缀 = 原话的截断，不算模型 title
+    expect(one({ title: "add paging", task: "Add  paging" }).headline).toBe("Add paging");                   // 只差大小写 / 空白：也是原话本身
+    expect(one({ title: "Order stats", task: "" }).headline).toBe("Order stats");                            // 原话空：title 本身就是模型 title
+  });
+  test("task：主助手派的原话 > 模型 title 判「是不是原话」也按最终 title 比", () => {
+    const st = { messages: [{ id: "u", role: "user", text: "改一下日报编号，别的不动", ts: iso(NOW - H) }, { id: "a", role: "assistant", replyTo: "u", text: "交给", ts: iso(NOW - H), dispatch: { taskId: "h1" } }] };
+    expect(one({ title: "Renumber digest", task: "模型改写的指令", modelInput: true }, st)).toMatchObject({ title: "改一下日报编号，别的不动", headline: "改一下日报编号" });   // 原话中文、模型 title 英文：标题行跟原话同一种语言
+    expect(one({ title: "Renumber digest", task: "renumber the digest ids, nothing else", modelInput: false }, null)).toMatchObject({ headline: "Renumber digest" });   // 原话也是英文才用模型 title
+  });
+  test("24 字截断（按码点）、结尾标点去掉；半角逗号 / 句号只在句尾或后跟空白时断句；纯拉丁按词截到 ≤ 40 字符", () => {
+    const thirty = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+    expect(one({ title: thirty, task: thirty }).headline).toBe(thirty.slice(0, 24));
+    expect(one({ title: "快点改好吧！！！", task: "快点改好吧！！！" }).headline).toBe("快点改好吧");
+    expect(one({ title: "Fix bug, then deploy", task: "Fix bug, then deploy" }).headline).toBe("Fix bug");
+    expect(one({ title: "v1.2 release notes for 1,000 users", task: "v1.2 release notes for 1,000 users" }).headline).toBe("v1.2 release notes for 1,000 users");   // 拉丁 34 字符 ≤ 40，整句
+    expect(one({ title: "Add a multiply function with tests and docs for the sandbox", task: "" }).headline).toBe("Add a multiply function with tests and");   // 拉丁超 40：按词截，不劈开单词
+    expect(one({ title: "🚀".repeat(30), task: "🚀".repeat(30) }).headline).toBe("🚀".repeat(24));
+    expect(one({ title: "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十", task: "" }).headline).toBe("一二三四五六七八九十一二三四五六七八九十一二三四");   // 模型 title 也截 24
+  });
+  test("thread：那一问的第一子句；ask：问题第一子句；pr：PR 标题按语言截（中文 24 字 / 拉丁 40 字符按词）", () => {
+    ord = 0;
+    const msgs = [m("user", "查一下 3 号的订单", 5), m("assistant", "12 单", 4.9), m("user", "那退款的呢，也查一下", 3), m("assistant", "2 单", 2.9)];
+    const th = projectWorkItems([row({ id: "t9", kind: "role-main", title: "Order stats", task: "主会话", lastAt: NOW - 0.5 * H, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
+    expect(th.map((x) => [x.id, x.headline])).toEqual([["t9#2", "那退款的呢"], ["t9#1", "查一下 3 号的订单"]]);   // 第一条线程也不用模型 title
+    // 派出去的任务被追问过：一张卡，headline 留派发原话
+    const one = projectWorkItems([row({ id: "t9b", title: "Order stats", task: "查一下 3 号的订单", lastAt: NOW - 0.5 * H, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
+    expect(one.map((x) => [x.id, x.headline])).toEqual([["t9b", "查一下 3 号的订单"]]);
+    const asks = projectWorkItems([], { messages: [{ id: "u9", role: "user", text: "查一下周末的巡检。顺便看日志", ts: iso(NOW - H) }, { id: "a9", role: "assistant", replyTo: "u9", text: "好", ts: iso(NOW - H) }] }, null, { since: 0, seen: {} }, NOW);
+    expect(asks[0]).toMatchObject({ kind: "ask", title: "查一下周末的巡检。顺便看日志", headline: "查一下周末的巡检" });
+    const prs = projectWorkItems([], null, [{ repo: "o/r", number: 1, title: "Allow CORS for the admin dashboard endpoints", updatedAt: iso(NOW - H), bucket: "review" }], { since: 0, seen: {} }, NOW);
+    expect(prs[0]).toMatchObject({ kind: "pr", headline: "Allow CORS for the admin dashboard" });
+  });
+  test("投影里每张卡都有 headline（必填）", () => {
+    for (const it of projectWorkItems(RECENT, ASSISTANT, null, { since: NOW - 10 * H, seen: {} }, NOW)) expect(typeof it.headline).toBe("string");
+  });
+});
+
+describe("家族归并（withFamilies）", () => {
+  const { normalizeAsk, withFamilies, diffWorkItems } = require("./work-items.ts") as typeof import("./work-items.ts");
+  const dup = (id: string, startH: number, o: any = {}) => row({ id, title: "加分页", task: "给客户列表加分页", startedAt: iso(NOW - startH * H), lastAt: NOW - startH * H + 10 * 60_000, ...o });
+  const famOf = (items: any[]) => Object.fromEntries(items.filter((x) => x.family).map((x) => [x.id, x.family]));
+  test("规范化：去空白、全半角统一、小写", () => {
+    expect(normalizeAsk("给客户列表 加分页。")).toBe(normalizeAsk("给客户列表加分页."));
+    expect(normalizeAsk("Fix，Bug！（urgent）")).toBe("fix,bug!(urgent)");
+    expect(normalizeAsk("「A」 vs “a”")).toBe("\"a\"vs\"a\"");
+  });
+  test("同项目、同原话、startedAt 相差 ≤ 24h 的 task 归一族；超过 24h 另起一族；别的项目不算；单独一条不带 family", () => {
+    const items = projectWorkItems([
+      dup("a", 1, { task: "给客户列表加分页！" }), dup("b", 5, { task: "给客户列表加分页!" }), dup("c", 20, { task: "给客户列表 加 分 页 ！" }),   // 同族（锚在最早的 c：a、b 都在它 24h 内）
+      dup("d", 50, { task: "给客户列表加分页！" }),            // 离 c 30h：单独一条
+      dup("e", 2, { project: "other" }),                   // 别的项目
+      dup("f", 3, { task: "给客户列表加分页并写测试" }),       // 不同原话
+    ], null, null, { since: 0, seen: {} }, NOW);
+    const fam = famOf(items);
+    expect(Object.keys(fam).sort()).toEqual(["a", "b", "c"]);
+    expect(fam.a).toEqual({ key: fam.a.key, count: 3, ids: ["a", "b", "c"], latest: true });   // ids 按 lastAt 倒序；同列（都是 done）取最新的 a 当代表
+    expect(fam.b).toEqual({ ...fam.a, latest: false });
+    expect(fam.c).toEqual({ ...fam.a, latest: false });
+    expect(fam.a.key).toMatch(/^fam:/);
+    for (const id of ["d", "e", "f"]) expect("family" in items.find((x) => x.id === id)!).toBe(false);
+  });
+  test("24h 窗口锚在族首：第一条起 24h 内的都归进来，再往后另起一族（不无限链接）", () => {
+    const items = projectWorkItems([dup("a", 60), dup("b", 40), dup("c", 30), dup("d", 10)], null, null, { since: 0, seen: {} }, NOW);
+    const fam = famOf(items);
+    expect(fam.a.ids).toEqual(["b", "a"]);        // a 起 24h：b（+20h）进、c（+30h）不进——哪怕 c 离 b 只有 10h
+    expect(fam.c.ids).toEqual(["d", "c"]);        // c 另起一族，d（+20h）进
+    expect(fam.a.key).not.toBe(fam.c.key);
+  });
+  test("代表条：列优先 needs-you > running > done，再按 lastAt 最新；columns 只数代表条", () => {
+    const items = projectWorkItems([
+      dup("done-new", 1),                                                                  // done，最新
+      dup("run", 3, { runnerState: { pending: [], turn: "running" } }),                     // running
+      dup("ask", 6, { runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }),  // needs-you，最旧
+      dup("done-old", 9),
+    ], null, null, { since: 0, seen: {} }, NOW);
+    const fam = famOf(items);
+    expect(Object.entries(fam).filter(([, f]) => (f as any).latest).map(([id]) => id)).toEqual(["ask"]);
+    expect(fam.ask.ids).toEqual(["done-new", "run", "ask", "done-old"]);
+    expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 0 });   // 四张卡只算代表那一张
+    // 代表条看过了也不算；非代表条不论看没看过都不算
+    expect(workColumns(items.map((x) => x.id === "ask" ? { ...x, seen: true } : x))).toEqual({ "needs-you": 0, running: 0, done: 0 });
+    // 没有 needs-you 时 running 当代表
+    const items2 = projectWorkItems([dup("done-new", 1), dup("run", 3, { runnerState: { pending: [], turn: "running" } })], null, null, { since: 0, seen: {} }, NOW);
+    expect(famOf(items2).run.latest).toBe(true);
+    expect(workColumns(items2)).toEqual({ "needs-you": 0, running: 1, done: 0 });
+  });
+  test("只有 task 归并：thread / ask / pr 同文也不归；没有 startedAt 的 task 不参与", () => {
+    ord = 0;
+    const msgs = [m("user", "加分页", 5), m("assistant", "好", 4.9), m("user", "加分页", 3), m("assistant", "好", 2.9)];
+    const th = projectWorkItems([row({ id: "t", kind: "role-main", title: "x", task: "主会话", lastAt: NOW - H, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
+    expect(th.map((x) => x.kind)).toEqual(["thread", "thread"]);
+    expect(th.some((x) => x.family)).toBe(false);
+    const asks = projectWorkItems([], { messages: [
+      { id: "u1", role: "user", text: "巡检", ts: iso(NOW - H) }, { id: "a1", role: "assistant", replyTo: "u1", text: "好", ts: iso(NOW - H) },
+      { id: "u2", role: "user", text: "巡检", ts: iso(NOW - 2 * H) }, { id: "a2", role: "assistant", replyTo: "u2", text: "好", ts: iso(NOW - 2 * H) }] }, null, { since: 0, seen: {} }, NOW);
+    expect(asks.length).toBe(2); expect(asks.some((x) => x.family)).toBe(false);
+    const prs = projectWorkItems([], null, [1, 2].map((n) => ({ repo: "o/r", number: n, title: "Same", updatedAt: iso(NOW - H), bucket: "review" })), { since: 0, seen: {} }, NOW);
+    expect(prs.some((x) => x.family)).toBe(false);
+    expect(withFamilies([dup("a", 1), dup("b", 2)].map((r) => ({ ...projectWorkItems([r], null, null, { since: 0, seen: {} }, NOW)[0], startedAt: undefined }))).some((x) => x.family)).toBe(false);
+  });
+  test("增量一致：族里新来一条，老成员的 family 变了（ids / count / latest）就一起重发；掉出窗口时留下的也重发", () => {
+    const first = projectWorkItems([dup("a", 5)], null, null, { since: 0, seen: {} }, NOW);
+    expect("family" in first[0]).toBe(false);
+    const second = projectWorkItems([dup("a", 5), dup("b", 1)], null, null, { since: 0, seen: {} }, NOW);
+    expect(diffWorkItems(first, second).changed.map((x) => x.id).sort()).toEqual(["a", "b"]);   // a 不是新卡，但 family 变了：重发
+    const third = projectWorkItems([dup("a", 5), dup("b", 1), dup("c", 2, { runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } })], null, null, { since: 0, seen: {} }, NOW);
+    const d = diffWorkItems(second, third);
+    expect(d.changed.map((x) => x.id).sort()).toEqual(["a", "b", "c"]);   // 代表从 b 换成 c：b 的 latest 变了，a 的 ids 变了
+    expect(d.changed.find((x) => x.id === "b")!.family!.latest).toBe(false);
+    const back = diffWorkItems(third, second);
+    expect(back).toMatchObject({ removed: ["c"] });
+    expect(back.changed.map((x) => x.id).sort()).toEqual(["a", "b"]);   // c 走了：a、b 的 family 回到两条，重发
+    // 族没变就不重发
+    expect(diffWorkItems(third, third)).toEqual({ changed: [], removed: [] });
+  });
+  test("automated 来源标记原样透传：定时任务带 automated: true，人工派发不带（即使标题含巡检也不误判）", () => {
+    const items = projectWorkItems([
+      row({ id: "human-1", title: "定位Offer巡检失败", task: "排查这条生产错误原因", lastAt: NOW - H }),
+      row({ id: "auto-1", title: "整理每日记忆", task: "【定时职责】每日增量整理", automated: true, lastAt: NOW - 2 * H }),
+    ], null, null, { since: 0, seen: {} }, NOW);
+    expect(items.find((x) => x.id === "human-1")?.automated).toBeUndefined();
+    expect(items.find((x) => x.id === "auto-1")?.automated).toBe(true);
+  });
+});

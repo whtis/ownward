@@ -1,5 +1,12 @@
-import { describe, expect, test } from "bun:test";
-import { isFailoverEligible, reportFailover, runWithFailover, safeProviderReason, shouldNotifyFailover } from "./llm.ts";
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { isFailoverEligible, llmJson, parseJson, providerError, repairJsonLossless, reportFailover, runWithFailover, safeProviderReason, shouldNotifyFailover } from "./llm.ts";
+import { cfg } from "./util.ts";
+
+/** 生产原话（daemon.log，2026-10-20 起 38 次，旧正则一次没认出来、0 次切到 codex） */
+const PROD_5H_LIMIT = "You've hit your 5-hour limit · resets 8:20am (America/Los_Angeles)";
 
 describe("background LLM failover", () => {
   test("Claude quota exhaustion falls back to Codex and reports once", async () => {
@@ -22,7 +29,8 @@ describe("background LLM failover", () => {
   });
 
   test("recognizes provider availability failures", () => {
-    for (const error of ["rate limit 429", "authentication expired", "service unavailable", "quota exceeded", "You've hit your limit · resets tomorrow", "You've hit your weekly limit · resets Aug 26 at 10pm (Asia/Shanghai)", "Please run /login"]) expect(isFailoverEligible(error)).toBe(true);
+    for (const error of ["rate limit 429", "authentication expired", "service unavailable", "quota exceeded", "You've hit your limit · resets tomorrow", "You've hit your weekly limit · resets Aug 26 at 10pm (Asia/Shanghai)", "Please run /login",
+      PROD_5H_LIMIT, "You've hit your daily limit", "You've reached your monthly limit · resets Dec 1", "You've hit your 12-hour limit", "Claude usage limit reached"]) expect(isFailoverEligible(error)).toBe(true);
     expect(isFailoverEligible("invalid JSON response")).toBe(false);
   });
 
@@ -78,6 +86,11 @@ describe("background LLM failover", () => {
     });
     expect(safeProviderReason("quota exceeded token=secret")).toBe("额度已耗尽");
     expect(safeProviderReason("You've hit your weekly limit · resets Aug 26 at 10pm (Asia/Shanghai)")).toBe("额度已耗尽");
+    expect(safeProviderReason(PROD_5H_LIMIT)).toBe("额度已耗尽");
+    expect(safeProviderReason("You've reached your daily limit")).toBe("额度已耗尽");
+    expect(safeProviderReason("hit the rate limit, retry later")).toBe("请求频率受限");
+    expect(safeProviderReason("reached the requests-per-minute limit")).toBe("请求频率受限");
+    expect(isFailoverEligible("reached the requests-per-minute limit")).toBe(true);
     expect(JSON.stringify(stored) + text).not.toContain("SUPER_SECRET");
     expect(text).toContain("额度已耗尽");
   });
@@ -103,4 +116,132 @@ test("codebuddy 作主引擎时同样能降级回 claude", async () => {
   }, async () => {});
   expect(seen).toEqual(["codebuddy", "claude"]);
   expect(value).toEqual({ ok: "claude" });
+});
+
+test("不是额度的 limit 不降级、也不报「额度已耗尽」", () => {
+  for (const error of ["reached the maximum context limit", "hit the output token limit", "reached the max turns limit", "reached the file size limit", "hit the recursion limit"]) {
+    expect(isFailoverEligible(error)).toBe(false);
+    expect(safeProviderReason(error)).not.toBe("额度已耗尽");
+  }
+  expect(safeProviderReason("reached the requests-per-minute limit")).not.toBe("额度已耗尽");
+  expect(safeProviderReason("You've hit your session limit")).toBe("额度已耗尽");
+  expect(safeProviderReason("You've reached your 5-hour usage limit")).toBe("额度已耗尽");
+});
+
+test("providerError 同时带 stdout 与 stderr：stderr 有无关警告时限额原话不丢", () => {
+  const error = providerError({ code: 1, stdout: PROD_5H_LIMIT + "\n", stderr: "Warning: something unrelated\n" });
+  expect(error).toContain(PROD_5H_LIMIT);
+  expect(isFailoverEligible(error)).toBe(true);
+  expect(providerError({ code: 124, stdout: "", stderr: "" })).toBe("timed out");
+});
+
+describe("llmJson：claude -p 撞 5 小时限额 → 切 codex 并通知", () => {
+  let restore = () => {};
+  afterEach(() => { restore(); restore = () => {}; });
+
+  async function runScenario(stream: { stdout?: string; stderr?: string }) {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-llm-failover-"));
+    const fakeClaude = join(dir, "claude"), fakeCodex = join(dir, "codex"), codexCalls = join(dir, "codex-calls.jsonl"), claudeCalls = join(dir, "claude-calls.jsonl");
+    // claude 用 fake-claude.ts 的 -p 失败模式；codex 写一个最小桩：把 JSON 写进 --output-last-message 指定的文件
+    writeFileSync(fakeClaude, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "providers/claude-code/testing/fake-claude.ts")}" "$@"\n`); chmodSync(fakeClaude, 0o755);
+    writeFileSync(fakeCodex, `#!${process.execPath}\nimport {appendFileSync,writeFileSync} from "fs";const a=process.argv.slice(2);appendFileSync(${JSON.stringify(codexCalls)},JSON.stringify(a)+"\\n");writeFileSync(a[a.indexOf("--output-last-message")+1],JSON.stringify({title:"from-codex"}));\n`); chmodSync(fakeCodex, 0o755);
+    const saved = { llm: structuredClone(cfg.llm), env: { ...process.env } };
+    cfg.llm = { ...cfg.llm, engine: "claude", claudeBin: fakeClaude, codexBin: fakeCodex };
+    cfg.llm.fallbackEngine = "codex"; delete cfg.llm.codexModel;
+    Object.assign(process.env, { OWNWARD_CLAUDE_FAKE: "1", FAKE_CLAUDE_PRINT_EXIT: "1", FAKE_CLAUDE_PRINT_STDOUT: stream.stdout ?? "", FAKE_CLAUDE_PRINT_STDERR: stream.stderr ?? "", FAKE_CLAUDE_PRINT_RECORD: claudeCalls });
+    const logs: string[] = [], origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    restore = () => {
+      console.log = origLog; cfg.llm = saved.llm;
+      for (const k of ["OWNWARD_CLAUDE_FAKE", "FAKE_CLAUDE_PRINT_EXIT", "FAKE_CLAUDE_PRINT_STDOUT", "FAKE_CLAUDE_PRINT_STDERR", "FAKE_CLAUDE_PRINT_RECORD"]) { if (saved.env[k] === undefined) delete process.env[k]; else process.env[k] = saved.env[k]; }
+      rmSync(dir, { recursive: true, force: true });
+    };
+    const state: any = {}, sent: { text: string; opts: any }[] = [];
+    const value = await llmJson("triage this", { timeoutMs: 20_000, failoverDeps: {
+      update: (mutate) => mutate(state),
+      send: async (text, opts) => { sent.push({ text, opts }); return true; },
+      now: () => Date.parse("2026-11-04T15:00:00Z"),
+    } });
+    const read = (f: string) => { try { return readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+    return { value, state, sent, logs, claude: read(claudeCalls), codex: read(codexCalls) };
+  }
+
+  test("限额原话在 stdout：codex 被调用、写 llmFailoverNotice、走 notify、日志一行 failover", async () => {
+    const r = await runScenario({ stdout: PROD_5H_LIMIT + "\n" });
+    expect(r.claude).toHaveLength(1);
+    expect(r.codex).toHaveLength(1);
+    expect(r.value).toEqual({ title: "from-codex" });
+    expect(r.state.llmFailoverNotice).toMatchObject({ state: "fallback", primary: "claude", fallback: "codex", detail: "额度已耗尽" });
+    expect(r.state.llmFailoverLastNotifiedAt).toBe("2026-11-04T15:00:00.000Z");
+    expect(r.sent).toHaveLength(1);
+    expect(r.sent[0].text).toContain("从 claude 切换到 codex");
+    expect(r.sent[0].text).toContain("额度已耗尽");
+    expect(r.logs.some((l) => l.includes(`claude -p failed (1): ${PROD_5H_LIMIT}`))).toBe(true);
+    expect(r.logs.some((l) => l.includes("llm failover: claude → codex（额度已耗尽）"))).toBe(true);
+  });
+
+  test("stdout 是原话、stderr 有无关警告：同样切换", async () => {
+    const r = await runScenario({ stdout: PROD_5H_LIMIT, stderr: "(node:1) Warning: unrelated deprecation\n" });
+    expect(r.codex).toHaveLength(1);
+    expect(r.value).toEqual({ title: "from-codex" });
+  });
+
+  test("冷却期内第二次切换：notice 更新但不重复推送", async () => {
+    let stored: any = {}, sends = 0, now = Date.parse("2026-11-04T15:00:00Z");
+    const deps = { update: (m: (s: any) => void) => m(stored), send: async () => { sends++; return true; }, now: () => now };
+    await reportFailover("fallback", "claude", "codex", PROD_5H_LIMIT, deps);
+    now += 3600_000;
+    await reportFailover("fallback", "claude", "codex", PROD_5H_LIMIT, deps);
+    expect(sends).toBe(1);
+    expect(stored.llmFailoverNotice.at).toBe(new Date(now).toISOString());
+  });
+});
+
+describe("llmJson 解析：只做无损修复，截断输出一律 null", () => {
+  const quiet = <T>(fn: () => T) => { const orig = console.log, lines: string[] = []; console.log = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); }; try { return { value: fn(), lines }; } finally { console.log = orig; } };
+
+  test("被截断的数组（生产 \"Expected ']'\" 的形状）：不补括号，返回 null 并记原文前 200 字", () => {
+    const truncated = '{"summary":"两条提醒","items":[{"title":"PR 待 review","level":"act"},{"title":"日历冲突","level":"fyi"}';
+    expect(() => JSON.parse(truncated.slice(0, truncated.lastIndexOf("}") + 1))).toThrow();
+    const r = quiet(() => parseJson(truncated));
+    expect(r.value).toBeNull();
+    const line = r.lines.find((l) => l.includes("llm JSON parse error"))!;
+    expect(line).toContain("原文前 200 字");
+    expect(line).toContain('{\\"summary\\":');
+  });
+
+  test("丢了数据的输出不能被拼成完整结果（下游 triage 靠 null 重排队）", () => {
+    for (const bad of [
+      '{"summary":"long text tr',
+      '{"notifications":[{"text":"x"},{"text":"y',
+      '{"score": 8',
+      '{"n":[1,2,3',
+      '{"items":["a","b","半截的',
+      '{"a":1,"b":',
+      '{"a":1}\n{"log":[1]}',
+      '[{"a":1},{"b":2}]',
+      '{"a":[1,2}',
+    ]) expect(quiet(() => parseJson(bad)).value).toBeNull();
+  });
+
+  test("无损修复：悬空逗号、闭合后的说明文字", () => {
+    const r = quiet(() => parseJson('{"items":[1,2,],"ok":true,}'));
+    expect(r.value).toEqual({ items: [1, 2], ok: true });
+    expect(r.lines.some((l) => l.includes("llm JSON repaired"))).toBe(true);
+    expect(quiet(() => parseJson('{"a":[1,],} 以上是结果')).value).toEqual({ a: [1] });
+    expect(quiet(() => parseJson('{"t":"含 , ] 的字符串",}')).value).toEqual({ t: "含 , ] 的字符串" });
+    expect(repairJsonLossless('{"a":1}')).toBe('{"a":1}');
+    expect(repairJsonLossless('{"a":1')).toBeNull();
+  });
+});
+
+describe("备用引擎缺省", () => {
+  test("没配：默认不隐式跨引擎降级；off / false 关闭；显式配置照用", async () => {
+    const { fallbackEngineOf } = await import("./llm.ts");
+    expect(fallbackEngineOf("claude", undefined)).toBeNull();
+    expect(fallbackEngineOf("codex", undefined)).toBeNull();
+    expect(fallbackEngineOf("claude", "off")).toBeNull();
+    expect(fallbackEngineOf("claude", false)).toBeNull();
+    expect(fallbackEngineOf("claude", "codex")).toBe("codex");
+  });
 });

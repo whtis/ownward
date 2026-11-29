@@ -318,3 +318,47 @@ describe("回填旧账：来源日期与批量丢弃", () => {
     expect(readFileSync(join(dir, "README.md"), "utf8")).toBe("README_ORIGINAL");
   });
 });
+
+const okAny = (r: { ok: boolean }): any => ok(r);   // Result 是联合类型，测试里取成功分支的字段
+
+describe("自动记入决策（自己开发记录里来的，2026-10-25）", () => {
+  test("直接写进 decisions.md、带撤销标记；相似的不重复写；撤销只删那一条", async () => {
+    const { appendProjectDecision, listAutoDecisions, undoAutoDecision } = await import("./project-memory.ts");
+    const root = freshVault();
+    const dir = seedProject(root, "", "acme");
+    writeFileSync(join(dir, "decisions.md"), "# acme · 项目决策\n\n- 手写的老决策：白名单开关存 DB\n  - 来源：人工\n");
+    const a = okAny(appendProjectDecision("acme", "", { text: "驾驶舱灰度表废弃，统一改称「开放状态」，以全量客户台账为主表", evidence: "灰度表废弃", sourceDate: "2026-10-23" }));
+    expect(a.appended).toBe(true);
+    const b = okAny(appendProjectDecision("acme", "", { text: "驾驶舱灰度表废弃，灰度/开发统一改称「开放状态」，以全量客户与驾驶舱台账为主表", sourceDate: "2026-10-24" }));
+    expect(b.appended).toBe(false);   // 第二天的日报又提了一遍同一件事
+    const c = okAny(appendProjectDecision("acme", "", { text: "LLM 费用核算用调用流水账本当真相源", sourceDate: "2026-10-24" }));
+    const listed = okAny(listAutoDecisions("acme", "")).decisions;
+    expect(listed.map((d) => d.id)).toEqual([c.id, a.id]);
+    expect(listed[1].source).toContain("日报 2026-10-23");
+    okAny(undoAutoDecision("acme", "", a.id!));
+    const body = readFileSync(join(dir, "decisions.md"), "utf8");
+    expect(body).not.toContain("灰度表废弃");
+    expect(body).toContain("手写的老决策");      // 手写条目没有标记，碰不到
+    expect(body).toContain("调用流水账本");
+    expect(bad(undoAutoDecision("acme", "", a.id!)).code).toBe("not_found");
+    expect(bad(undoAutoDecision("acme", "", "../x")).code).toBe("invalid");
+  });
+
+  test("批量记入：人勾选的候选写进 decisions.md、候选删掉；与已有决策重复的只清候选", async () => {
+    const { acceptProjectCandidates, countProjectCandidates } = await import("./project-memory.ts");
+    const root = freshVault();
+    const dir = seedProject(root, "", "acme");
+    writeFileSync(join(dir, "decisions.md"), "# acme · 项目决策\n\n- 业务看板同步保留原定时任务，适配新的全量驾驶舱台账表\n");
+    const x = okAny(createProjectCandidate("acme", "", { text: "需求文档 Prompt 采用信息守恒优先", sourceChatId: "digest:2026-10-24" })).candidate;
+    const y = okAny(createProjectCandidate("acme", "", { text: "业务看板同步继续保留原定时任务，并适配新的全量驾驶舱台账表", sourceChatId: "digest:2026-10-23" })).candidate;
+    expect(countProjectCandidates("acme", "")).toBe(2);
+    const r = okAny(acceptProjectCandidates("acme", "", [x.id, y.id]));
+    expect([r.accepted, r.duplicates]).toEqual([1, 1]);
+    expect(countProjectCandidates("acme", "")).toBe(0);
+    const body = readFileSync(join(dir, "decisions.md"), "utf8");
+    expect(body).toContain("信息守恒优先");
+    expect(body).toContain("来源：日报 2026-10-24");
+    expect(body.match(/业务看板同步/g)).toHaveLength(1);
+    expect(bad(acceptProjectCandidates("acme", "", ["../evil"])).code).toBe("invalid");
+  });
+});

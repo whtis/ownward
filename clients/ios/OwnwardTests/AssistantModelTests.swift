@@ -1,0 +1,231 @@
+// 共享预期表：主助手分块与 web/src/assistant/model.test.ts 同一份夹具、同一组期望（服务端 src/work-items.test.ts 的 ASSISTANT 夹具同语义）。
+import Foundation
+import Testing
+@testable import Ownward
+
+private let H: Double = 3_600_000
+private let NOW: Double = 1_793_793_600_000   // 2026-11-04T12:00:00Z
+/// JS toISOString 同形：2026-11-04T10:30:00.000Z
+private func iso(_ ms: Double) -> String {
+    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f.string(from: Date(timeIntervalSince1970: ms / 1000))
+}
+private func m(_ id: String, _ role: String, _ ts: Double, replyTo: String? = nil, error: Bool? = nil, reportFor: String? = nil,
+               dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, askUser: AssistantAskUser? = nil) -> AssistantMsg {
+    AssistantMsg(id: id, role: role, text: id, ts: iso(ts), replyTo: replyTo, error: error, reportFor: reportFor, dispatch: dispatch, ask: ask, report: report, askUser: askUser)
+}
+private func disp(_ taskId: String, roleName: String? = nil) -> AssistantDispatch { AssistantDispatch(taskId: taskId, roleId: nil, roleName: roleName, project: nil, mode: "new") }
+private func rep(_ taskId: String, _ outcome: String) -> AssistantReport { AssistantReport(taskId: taskId, roleName: nil, project: nil, outcome: outcome, truncated: nil) }
+
+private let ST = AssistantState(messages: [
+    m("u1", "user", NOW - 1.5 * H), m("a1", "assistant", NOW - 1.4 * H, replyTo: "u1", dispatch: disp("run1", roleName: "ERP")),
+    m("u2", "user", NOW - 2 * H), m("a2", "assistant", NOW - 2 * H + 60_000, replyTo: "u2"),
+    m("u3", "user", NOW - 0.1 * H),
+    m("u4", "user", NOW - 0.5 * H), m("a4", "assistant", NOW - 0.5 * H + 1000, replyTo: "u4", ask: AssistantAsk(options: [AssistantAskOption(roleId: "erp", name: "ERP", why: nil)], instruction: "改日报编号")),
+    m("u5", "user", NOW - 3 * H),
+    m("a6", "assistant", NOW - 4 * H, replyTo: "gone", dispatch: disp("t6")),
+    m("r6", "assistant", NOW - 0.2 * H, replyTo: "gone", reportFor: "a6", report: rep("t6", "done")),
+], busy: ["u3"], orphans: ["u5"], resolvedAsks: [])
+
+@Suite(.lang(.zh))
+struct AssistantModelTests {
+    @Test func 一问一块_回复按replyTo收进那一问_按最近动静排() {
+        let th = asThreads(ST)
+        #expect(th.map(\.key) == ["u5", "u2", "u1", "u4", "gone", "u3"])
+        #expect(th.first { $0.key == "u1" }!.items.map(\.id) == ["a1"])
+        let gone = th.first { $0.key == "gone" }!
+        #expect(gone.user == nil)
+        #expect(gone.items.map(\.id) == ["a6", "r6"])
+        #expect(gone.lastTs == iso(NOW - 0.2 * H))
+        #expect(asThreads(nil).isEmpty)
+    }
+
+    @Test func 每块的状态() {
+        let lookup: TaskLookup = { $0 == "run1" ? "running" : "" }
+        let by = Dictionary(uniqueKeysWithValues: asThreads(ST).map { g in (g.key, asThreadState(g, ST, task: lookup)) })
+        #expect(by.mapValues { "\($0.key.rawValue):\($0.label)" } == [
+            "u3": "run:正在安排", "u5": "bad:没处理完", "u4": "ask:等你选角色", "u1": "run:在跑", "u2": "done:已回复", "gone": "done:有结论",
+        ])
+        let g1 = asThreads(ST).first { $0.key == "u1" }!
+        #expect(asThreadState(g1, ST, task: { _ in "pending" }) == ThreadState(key: .ask, label: "等你处理"))
+        // 选过角色的卡不再算等你
+        let g4 = asThreads(ST).first { $0.key == "u4" }!
+        var resolved = ST; resolved.resolvedAsks = ["a4"]
+        #expect(asThreadState(g4, resolved).key == .done)
+        // 结论不是 done：照 outcome 说
+        let bad = AssistantThread(key: "x", user: nil, items: [m("d", "assistant", NOW, dispatch: disp("t")), m("r", "assistant", NOW, reportFor: "d", report: rep("t", "interrupted"))], lastTs: "")
+        #expect(asThreadState(bad, ST) == ThreadState(key: .bad, label: "被停掉了"))
+        var err = bad; err.items = [m("e", "assistant", NOW, error: true)]
+        #expect(asThreadState(err, ST) == ThreadState(key: .bad, label: "出错了"))
+    }
+
+    @Test func 派出去的任务怎样_看板那张卡说了算() {
+        func it(_ id: String, _ column: String, pending: Int = 0, sid: String = "") -> WorkItem {
+            WorkItem(id: id, kind: "task", title: id, who: WorkWho(roleId: nil, roleName: "", project: "", color: nil), column: column, reason: "", pending: pending,
+                     nodes: [], conclusion: "", lastAt: 0, startedAt: nil, links: WorkLinks(sessionId: sid.isEmpty ? id : sid, threadIndex: nil, prUrl: nil, url: nil), seen: false, fresh: false)
+        }
+        let look = taskLookup(from: [it("a", "needs-you", pending: 1), it("b", "needs-you"), it("c", "running"), it("d", "done"), it("e#1", "done", sid: "e")])
+        #expect(["a", "b", "c", "d", "e", "zz"].map(look) == ["pending", "failed", "running", "done", "done", ""])
+    }
+
+    @Test func 结论折叠_ask卡id到块key() {
+        #expect(reportFold("第一段\n\n第二段") == ReportFold(short: "第一段", folded: true))
+        #expect(reportFold("只有一段") == ReportFold(short: "只有一段", folded: false))
+        #expect(reportFold(String(repeating: "x", count: 500)).short.count == 401)
+        #expect(askKeyOf("as:u4") == "u4")
+        #expect(askKeyOf("20261104-abcd") == "")
+        #expect(askKeyOf(nil) == "")
+    }
+
+    @Test func 真实回包能解() throws {
+        // dev daemon（bun scripts/dev-web.ts）GET /api/assistant 的原样回包
+        let raw = #"{"messages":[{"id":"mw23gnnd-z3ogz","role":"user","text":"契约快照预置的一问","ts":"2026-11-04T12:29:53.209Z","cid":"contract-fixture"},{"id":"mw23gnwb-ij1cm","role":"assistant","ts":"2026-11-04T12:29:53.531Z","replyTo":"mw23gnnd-z3ogz","text":"分派引擎这次没给出结果，你直接选交给谁：","ask":{"options":[],"instruction":"契约快照预置的一问"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"#
+        let st = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        let th = asThreads(st)
+        #expect(th.map(\.key) == ["mw23gnnd-z3ogz"])
+        #expect(asThreadState(th[0], st) == ThreadState(key: .ask, label: "等你选角色"))
+    }
+
+    @Test func 解出askUser_mode_activity() throws {
+        // 预发布 daemon GET /api/assistant 的原样片段（一张答过的卡 + 一条 consult）；老 daemon 没 mode / activity 时都落空
+        let raw = #"{"messages":[{"id":"u1","role":"user","text":"问","ts":"2026-11-07T06:51:56.424Z"},{"id":"a1","role":"assistant","ts":"2026-11-07T06:52:10.505Z","replyTo":"u1","mode":"simple","text":"兜底正文","askUser":{"id":"ask-1","questions":[{"id":"q1","question":"周期？","header":"周期","options":[{"label":"周五","description":"傍晚出","recommended":true},{"label":"周一","description":"早上出"}]},{"id":"q2","question":"怎么发？","multiSelect":true,"options":[{"label":"飞书","description":"x"}]}],"modelInput":true,"answer":{"msgId":"u2","ts":"2026-11-07T06:52:19.874Z","picks":[{"id":"q1","labels":["周五"]}]}}}],"busy":[],"orphans":[],"resolvedAsks":[],"mode":"session","activity":[{"id":"cons-1","kind":"consult","roleId":"domain-erp","roleName":"ERP","question":"合并怎么做的","state":"answered","startedAt":"2026-11-06T13:43:31.542Z","replyTo":"u1","endedAt":"2026-11-06T13:44:01.696Z","answer":"**结论**","outcome":"done"},{"id":"cons-2","kind":"consult","roleId":"r","roleName":"","question":"q","state":"timeout","startedAt":"2026-11-06T13:43:31.542Z","replyTo":"","late":true,"lateAt":"2026-11-06T14:00:00.000Z","outcome":"failed"}]}"#
+        let st = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        #expect(st.mode == "session")
+        let a1 = try #require(st.messages.first { $0.id == "a1" })
+        #expect(a1.mode == "simple")
+        let card = try #require(a1.askUser)
+        #expect(card.id == "ask-1" && card.modelInput)
+        #expect(card.questions.map(\.id) == ["q1", "q2"])
+        #expect(card.questions[0].header == "周期" && card.questions[0].multiSelect == nil && card.questions[1].multiSelect == true)
+        #expect(card.questions[0].options.map(\.recommended) == [true, nil])
+        #expect(card.answer == AskAnswer(msgId: "u2", ts: "2026-11-07T06:52:19.874Z", picks: [AskPick(id: "q1", labels: ["周五"])]))
+        #expect(st.activity.map(\.id) == ["cons-1", "cons-2"])
+        #expect(st.activity[0].roleName == "ERP" && st.activity[0].state == "answered" && st.activity[0].answer == "**结论**" && st.activity[0].outcome == "done")
+        #expect(st.activity[1].late == true && st.activity[1].lateAt == "2026-11-06T14:00:00.000Z" && st.activity[1].endedAt == nil)
+        let old = try JSONDecoder().decode(AssistantState.self, from: Data(#"{"messages":[],"activity":"x"}"#.utf8))
+        #expect(old.mode == nil && old.activity.isEmpty)
+    }
+
+    // MARK: - ask_user 卡还在不在等你（src/work-items.ts askWaiting、web model.test.ts 同一组用例）
+
+    @Test func 没答之后也没再说话是等你回答_卡上提交过或之后直接打字回了就不再等() {
+        let card = AssistantAskUser(id: "ask-1", questions: [AskUserQuestion(id: "q1", question: "范围？", options: [AskUserOption(label: "a", description: "x"), AskUserOption(label: "b", description: "y")])])
+        func st(_ extra: [AssistantMsg] = []) -> AssistantState {
+            AssistantState(messages: [m("u7", "user", NOW - H), m("a7", "assistant", NOW - H + 5000, replyTo: "u7", askUser: card)] + extra)
+        }
+        let g = asThreads(st()).first { $0.key == "u7" }!
+        #expect(askWaiting(st().messages[1], st().messages))
+        #expect(asThreadState(g, st()) == ThreadState(key: .ask, label: "等你回答"))
+        let typed = st([m("u8", "user", NOW - 0.5 * H)])
+        #expect(!askWaiting(typed.messages[1], typed.messages))
+        var answeredCard = card; answeredCard.answer = AskAnswer(msgId: "u8", ts: iso(NOW), picks: [])
+        let answered = AssistantState(messages: st().messages.map { $0.askUser != nil ? m($0.id, $0.role, NOW - H + 5000, replyTo: "u7", askUser: answeredCard) : $0 })
+        #expect(asThreadState(asThreads(answered).first { $0.key == "u7" }!, answered) == ThreadState(key: .done, label: "已回复"))
+        #expect(!askWaiting(m("a0", "assistant", NOW), []))
+    }
+
+    // MARK: - 了解情况（activity）：与 web/src/assistant/model.test.ts「了解情况」三张表同一份 ACT 夹具
+
+    @Test func 了解情况挂哪块_replyTo是块key_空串和对不上的进其他_都按startedAt正序() {
+        let (byThread, other) = { let r = activityByThread(withAct(ST, ACT), now: NOW); return (r.byThread, r.other) }()
+        #expect(byThread.mapValues { $0.map(\.id) } == ["u1": ["ERP", "ERP2", "late"], "gone": ["old"]])
+        #expect(other.map(\.id) == ["gone2", "orphan"])
+        // 和 busy 无关：那句忙完了（busy 清空），replyTo 空的照样在「其他」里
+        var idle = withAct(ST, ACT); idle.busy = []
+        #expect(activityByThread(idle, now: NOW).other.map(\.id) == ["gone2", "orphan"])
+        var busy = withAct(ST, [act("x", "", 0, state: "running")]); busy.busy = ["u4", "u3"]
+        #expect(activityByThread(busy, now: NOW).byThread.isEmpty)
+        // 老 daemon：没有 activity → 空
+        for s in [ST, nil] as [AssistantState?] {
+            let r = activityByThread(s, now: NOW)
+            #expect(r.byThread.isEmpty && r.other.isEmpty)
+        }
+    }
+
+    @Test func 其他了解情况限时间窗_在跑的都收_已结束的按lateAt或endedAt或startedAt算_按块挂上的不受影响() {
+        #expect(consultOtherWindowMs == 2 * H)
+        let list = [
+            act("fresh", "", -100, state: "answered", endedAt: iso(NOW - 1.5 * H)),
+            act("edge", "nope", -200, state: "failed", endedAt: iso(NOW - 2 * H)),
+            act("stale", "", -200, state: "answered", endedAt: iso(NOW - 2 * H - 60_000)),
+            act("staleStart", "nope", -180, state: "timeout"),
+            act("lateDone", "", -300, state: "timeout", late: true, outcome: "done", endedAt: iso(NOW - 4 * H), lateAt: iso(NOW - 3 * H)),
+            act("lateFresh", "", -240, state: "timeout", late: true, outcome: "done", endedAt: iso(NOW - 3.9 * H), lateAt: iso(NOW - 1.9 * H)),
+            act("longRun", "", -600, state: "running"),
+            act("oldThread", "u1", -600, state: "answered", endedAt: iso(NOW - 9 * H)),
+        ]
+        let r = activityByThread(withAct(ST, list), now: NOW)
+        #expect(r.other.map(\.id) == ["longRun", "lateFresh", "edge", "fresh"])
+        #expect(r.byThread["u1"]?.map(\.id) == ["oldThread"])
+        #expect(activityByThread(withAct(ST, list), now: NOW + 3 * H).other.map(\.id) == ["longRun"])
+    }
+
+    @Test func 状态字_失败没等到是bad_超时不用暖色_超时后迟到的按outcome分() {
+        let table: [(String, Bool?, String?, ConsultTone, String)] = [
+            ("running", nil, nil, .run, "正在问"),
+            ("answered", nil, nil, .done, "已答"),
+            ("answered", true, nil, .done, "超时后已答"),
+            ("answered", true, "done", .done, "超时后已答"),
+            ("timeout", nil, nil, .done, "超时，答复会稍后送到"),
+            ("timeout", true, "done", .done, "超时后已答"),
+            ("timeout", true, "failed", .bad, "没等到"),
+            ("timeout", true, "interrupted", .bad, "没等到"),
+            ("timeout", true, nil, .bad, "没等到"),
+            ("failed", nil, nil, .bad, "失败"),
+            ("failed", true, "failed", .bad, "失败"),
+        ]
+        for (state, late, outcome, tone, label) in table {
+            #expect(consultStatus(act("x", "", 0, state: state, late: late, outcome: outcome)) == ConsultStatus(tone: tone, label: label), "\(state) \(String(describing: late)) \(String(describing: outcome))")
+        }
+        let md: [(String, Bool?, String?, Bool)] = [
+            ("answered", nil, nil, true), ("timeout", true, "done", true), ("timeout", true, "failed", true),
+            ("timeout", nil, nil, false), ("failed", nil, nil, false), ("running", nil, nil, false),
+        ]
+        for (state, late, outcome, yes) in md { #expect(consultAnswerIsMd(act("x", "", 0, state: state, late: late, outcome: outcome)) == yes) }
+        #expect(consultTally([act("a", "", 0, state: "failed"), act("b", "", 0, state: "timeout", late: true, outcome: "failed"), act("c", "", 0, state: "timeout"),
+                              act("d", "", 0, state: "timeout", late: true, outcome: "done"), act("e", "", 0, state: "answered")]) == ConsultTally(bad: 2, timeout: 1))
+    }
+
+    @Test func 计时_running用now减startedAt_结束的用endedAt减startedAt_解析不出给0() {
+        let s = iso(NOW)
+        #expect(consultElapsed(AssistantActivity(id: "x", state: "running", startedAt: s), now: NOW + 80_000) == 80_000)
+        #expect(consultElapsed(AssistantActivity(id: "x", state: "answered", startedAt: s, endedAt: iso(NOW + 5000)), now: NOW + 999_999) == 5000)
+        #expect(consultElapsed(AssistantActivity(id: "x", state: "failed", startedAt: s), now: NOW) == 0)
+        #expect(consultElapsed(AssistantActivity(id: "x", state: "running", startedAt: "坏"), now: NOW) == 0)
+        #expect(consultElapsed(AssistantActivity(id: "x", state: "running", startedAt: iso(NOW + 5000)), now: NOW) == 0)   // 时钟漂移：不出负数
+        let table: [(Double, String)] = [(0, "0 秒"), (59_999, "59 秒"), (60_000, "1 分 0 秒"), (80_000, "1 分 20 秒"), (3_599_000, "59 分 59 秒"), (3_600_000, "1 小时 0 分"), (3_900_000, "1 小时 5 分")]
+        for (ms, text) in table { #expect(elapsedText(ms) == text) }
+    }
+
+    @Test func 问题前一子句_角色名去重_输入框上方正在问() {
+        #expect(questionHead("客户 A 的合同到哪一步了，顺便看下回款") == "客户 A 的合同到哪一步了")
+        #expect(questionHead("web-portal 的登录页谁在改?还有别的吗") == "web-portal 的登录页谁在改")
+        #expect(questionHead("问 ERP：合同状态") == "问 ERP：合同状态")   // 冒号不切
+        #expect(questionHead("，开头就是标点") == "，开头就是标点")
+        #expect(consultRoles([AssistantActivity(id: "1", roleId: "erp", roleName: "ERP", state: "answered", startedAt: ""),
+                              AssistantActivity(id: "2", roleId: "w", roleName: "web-portal", state: "answered", startedAt: ""),
+                              AssistantActivity(id: "3", roleId: "erp", roleName: "ERP", state: "answered", startedAt: ""),
+                              AssistantActivity(id: "4", roleId: "x", roleName: "", state: "answered", startedAt: "")]) == ["ERP", "web-portal", "x"])
+        let run = [act("B", "u1", 5, state: "running"), act("A", "u1", 0, state: "running"), act("C", "u1", 1, state: "answered")]
+        #expect(runningRoles(AssistantState(activity: run)) == ["A", "B"])   // 先问的在前
+        #expect(runningRoles(AssistantState()) == [])
+        #expect(runningRoles(nil) == [])
+    }
+}
+
+// 了解情况的夹具（web model.test.ts 的 act / ACT 原样搬）：roleName = id，问题「问 <id>」，startedAt = NOW + startMin 分钟
+private func act(_ id: String, _ replyTo: String, _ startMin: Double, state: String = "answered", late: Bool? = nil, outcome: String? = nil,
+                 endedAt: String? = nil, lateAt: String? = nil) -> AssistantActivity {
+    AssistantActivity(id: id, roleId: id.lowercased(), roleName: id, question: "问 \(id)", state: state, startedAt: iso(NOW + startMin * 60_000),
+                      endedAt: endedAt, replyTo: replyTo, late: late, lateAt: lateAt, outcome: outcome)
+}
+private let ACT: [AssistantActivity] = [   // 服务端给的顺序：新的在前
+    act("late", "u1", 30, state: "timeout", late: true, outcome: "done"),
+    act("orphan", "", 20, state: "running"),          // replyTo 解不出 → 「其他了解情况」块（不借 busy 的 u3）
+    act("ERP2", "u1", 10, state: "timeout"),
+    act("gone2", "nope", 5, state: "failed"),         // 那一问不在窗口里、也没有回话 → 「其他了解情况」块，失败的也照画
+    act("ERP", "u1", 0, state: "answered"),
+    act("old", "gone", -60),                          // 问题不在窗口里但块在（回话挂着）→ 挂那一块
+]
+private func withAct(_ st: AssistantState, _ a: [AssistantActivity]) -> AssistantState { var s = st; s.activity = a; return s }
+

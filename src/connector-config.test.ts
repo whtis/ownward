@@ -3,28 +3,28 @@ import { canonicalConnectorOverlay, connectorConfig, connectorSourceSnapshot, se
 import { mergeDeep } from "./util.ts";
 
 describe("canonical Connector config", () => {
-  test("connectors always wins over one-release legacy sources fallback", () => {
+  test("connectors always wins over legacy sources fallback", () => {
     const config = {
-      connectors: { lark: { enabled: false, pollMin: 2 }, stock: { enabled: true, watchlist: ["TSLA.US"] } },
-      sources: { lark: { enabled: true, pollMin: 9 }, stock: { enabled: false, watchlist: [] } },
+      connectors: { lark: { enabled: false, pollMin: 2 } },
+      sources: { lark: { enabled: true, pollMin: 9 } },
     };
     expect(connectorConfig(config, "lark")).toEqual({ enabled: false, pollMin: 2 });
-    expect(connectorSourceSnapshot(config)).toEqual({ lark: false, github: false, gmail: false, stock: true });
+    expect(connectorSourceSnapshot(config)).toEqual({ lark: false, github: false });
     expect(connectorConfig({ sources: { github: { enabled: true } } }, "github").enabled).toBeTrue();
   });
 
   test("writes canonical namespace without mutating legacy source", () => {
-    const config: any = { sources: { stock: { enabled: false } } };
-    setConnectorConfig(config, "stock", { enabled: true });
-    expect(config.connectors.stock.enabled).toBeTrue();
-    expect(config.sources.stock.enabled).toBeFalse();
+    const config: any = { sources: { github: { enabled: false } } };
+    setConnectorConfig(config, "github", { enabled: true });
+    expect(config.connectors.github.enabled).toBeTrue();
+    expect(config.sources.github.enabled).toBeFalse();
   });
 
   test("raw local provenance is resolved before defaults merge for all first-party connectors", () => {
-    const defaults: any = { connectors: Object.fromEntries(["lark", "github", "gmail", "stock"].map((id) => [id, { enabled: false, pollMin: 3 }])) };
-    const local: any = { sources: Object.fromEntries(["lark", "github", "gmail", "stock"].map((id) => [id, { enabled: true }])) };
+    const defaults: any = { connectors: Object.fromEntries(["lark", "github"].map((id) => [id, { enabled: false, pollMin: 3 }])) };
+    const local: any = { sources: Object.fromEntries(["lark", "github"].map((id) => [id, { enabled: true }])) };
     const merged = mergeDeep(defaults, canonicalConnectorOverlay(local));
-    for (const id of ["lark", "github", "gmail", "stock"]) {
+    for (const id of ["lark", "github"]) {
       expect(merged.connectors[id]).toEqual({ enabled: true, pollMin: 3 });
     }
   });

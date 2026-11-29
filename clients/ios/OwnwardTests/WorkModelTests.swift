@@ -1,0 +1,209 @@
+// 共享预期表：与 web/src/work/list-model.test.ts（分组 / 一句状态 / 角色色）、web/src/time.ts 的 ageText、
+// android WorkModelTest.kt 一一对应（SELF.md 规则 12）。判列本身是服务端的（src/work-items.test.ts），移动端不重判。
+import Foundation
+import Testing
+@testable import Ownward
+
+private func item(_ id: String, _ column: String, kind: String = "task", reason: String = "", pending: Int = 0, seen: Bool = false,
+                  roleName: String = "api-gateway Owner", project: String = "api-gateway", color: String? = nil, title: String? = nil,
+                  nodes: [WorkNode] = [], conclusion: String = "", links: WorkLinks? = nil, lastAt: Int64 = 1000,
+                  failed: Bool? = nil, aged: String? = nil, automated: Bool = false) -> WorkItem {
+    WorkItem(id: id, kind: kind, title: title ?? "标题 \(id)", who: WorkWho(roleId: nil, roleName: roleName, project: project, color: color),
+             column: column, reason: reason, pending: pending, nodes: nodes, conclusion: conclusion, lastAt: lastAt, startedAt: nil,
+             links: links ?? WorkLinks(sessionId: id, threadIndex: nil, prUrl: nil, url: nil), seen: seen, fresh: false,
+             failed: failed, aged: aged, collaboration: nil, automated: automated)
+}
+private func node(_ label: String, _ state: String, model: String? = nil) -> WorkNode { WorkNode(stage: nil, label: label, state: state, model: model, n: nil) }
+private func links(_ sid: String, thread: Int? = nil, prUrl: String? = nil, url: String? = nil) -> WorkLinks { WorkLinks(sessionId: sid, threadIndex: thread, prUrl: prUrl, url: url) }
+
+@Suite(.lang(.zh))
+struct WorkModelTests {
+    @Test func 协作聚合_只显示父事项_筛选只有子事项时保留子事项() {
+        let collaboration = WorkCollaboration(rootTaskId: "parent", total: 2, running: 1, needsAttention: 0, reported: 0)
+        var parent = item("parent", "running"), child = item("child", "running")
+        parent.collaboration = collaboration; child.collaboration = collaboration
+        #expect(groupWorkItems([parent, child]).flatMap { $0.items + $0.seen }.map(\.id) == ["parent"])
+        #expect(groupWorkItems([parent, child], query: "child").flatMap { $0.items + $0.seen }.map(\.id) == ["child"])
+        #expect(groupWorkItems([child]).flatMap { $0.items + $0.seen }.map(\.id) == ["child"])
+    }
+    let items = [
+        item("a", "needs-you", reason: "待批准", pending: 1), item("b", "running"), item("c", "done"), item("d", "done", seen: true),
+        item("e", "needs-you", reason: "失败", seen: true),
+        item("f", "done", roleName: "docflow Owner", project: "docflow", title: "岗位文档的检查"),
+    ]
+
+    // W8 评审 H1 / H2 / M4：服务端给 failed / aged，三端只认字段（web list-model.test.ts「需要你的老化」同一张表）
+    @Test func 降下来的失败与旧PR_只认failed和aged字段() {
+        let old = item("f", "done", reason: "失败", failed: true, aged: "failure")
+        let ask = item("as:1", "done", kind: "ask", reason: "没办成", failed: true, aged: "failure")
+        #expect(itemStatus(old).tone == "bad")
+        #expect(itemStatus(ask) == ItemStatus(tone: "bad", text: "没办成"))
+        #expect(itemStatus(item("n", "needs-you", kind: "ask", reason: "出错了", failed: true)).tone == "bad")
+        #expect(itemStatus(item("c", "done", reason: "失败")).tone == "done")   // 没有字段就不猜
+        let stale = item("pr:o/r#2", "done", kind: "pr", reason: "我的 PR：有冲突", aged: "pr")
+        let gone = item("pr:o/r#4", "done", kind: "pr", reason: "我的 PR：CI 没过", seen: true)
+        let g = groupWorkItems([old, ask, item("c", "done"), stale, gone])
+        #expect(g.map(\.key) == ["needs-you", "running", "done", "pr"])
+        #expect(g[2].items.map(\.id) == ["f", "as:1", "c"])
+        #expect(g[2].seen.map(\.id) == ["pr:o/r#4"])
+        #expect(g[3].items.map(\.id) == ["pr:o/r#2"])
+        #expect(unseenDone(g[2]) == ["c"])   // 失败不被「全部看过」一键清掉
+        #expect(groupWorkItems([old]).map(\.key) == ["needs-you", "running", "done"])   // 没有旧 PR 不画空的 PR 组
+    }
+
+    @Test func 读屏一行_标题谁状态() {
+        #expect(workRowAccessibilityLabel(item("a", "needs-you", reason: "待批准", pending: 3)) == "标题 a · api-gateway Owner · 待批准（3 条）")
+        #expect(workRowAccessibilityLabel(item("c", "done", conclusion: "改好了")) == "标题 c · api-gateway Owner · 改好了 · 未看")
+        #expect(workRowAccessibilityLabel(item("d", "done", seen: true, conclusion: "改好了")) == "标题 d · api-gateway Owner · 改好了")
+        #expect(workRowAccessibilityLabel(item("b", "running", title: "")) == "b · api-gateway Owner · 在办")
+    }
+
+    @Test(.lang(.en)) func 读屏一行英文() {
+        #expect(workRowAccessibilityLabel(item("b", "running")) == "标题 b · api-gateway Owner · In progress")
+        #expect(workRowAccessibilityLabel(item("a", "needs-you", reason: "待批准", pending: 2)) == "标题 a · api-gateway Owner · 待批准 (2)")
+    }
+
+    @Test func 三组竖排_每件事恰好出现一次() {
+        let g = groupWorkItems(items)
+        #expect(g.map(\.key) == ["needs-you", "running", "done"])
+        #expect(g.map(\.label) == ["等你", "在跑", "有结论"])
+        #expect(g.flatMap { $0.items + $0.seen }.map(\.id).sorted() == items.map(\.id).sorted())
+        #expect(g[0].items.map(\.id) == ["a"])
+        #expect(g[0].seen.map(\.id) == ["e"])
+        #expect(g[2].items.map(\.id) == ["c", "f"])
+        #expect(unseenDone(g[2]) == ["c", "f"])
+    }
+
+    @Test func 搜索与角色筛选() {
+        #expect(groupWorkItems(items, query: "DOCFLOW")[2].items.map(\.id) == ["f"])
+        #expect(groupWorkItems(items, query: "岗位 检查")[2].items.map(\.id) == ["f"])
+        #expect(groupWorkItems(items, query: "岗位 不存在").allSatisfy { $0.items.isEmpty })
+        #expect(groupWorkItems(items, role: "docflow Owner").flatMap(\.items).map(\.id) == ["f"])
+        #expect(matchesQuery(item("x", "done"), "  "))
+    }
+
+    @Test func 一句状态() {
+        #expect(itemStatus(item("a", "needs-you", reason: "待批准", pending: 3)) == ItemStatus(tone: "wait", text: "待批准", count: 3))
+        #expect(itemStatus(item("a", "needs-you", reason: "失败")).tone == "bad")
+        #expect(itemStatus(item("a", "running", nodes: [node("判断", "done"), node("实现", "running", model: "opus"), node("自测", "pending")])).text == "实现 · opus")
+        #expect(itemStatus(item("a", "running")).text == "在办")
+        #expect(itemStatus(item("a", "done", conclusion: "改好了")) == ItemStatus(tone: "done", text: "改好了"))
+        #expect(itemStatus(item("a", "needs-you")) == ItemStatus(tone: "wait", text: "等你处理"))
+        // ask_user 卡没答：服务端判进 needs-you、reason「等你回答」（src/work-items.ts askWaiting），移动端照画、不重判，点进主助手
+        let waitingAsk = item("as:u7", "needs-you", kind: "ask", reason: "等你回答")
+        #expect(itemStatus(waitingAsk) == ItemStatus(tone: "wait", text: "等你回答"))
+        #expect(workTarget(waitingAsk) == .assistant)
+    }
+
+    @Test func 角色色与web哈希一致() {
+        // 期望值是用 bun 跑 web/src/work/list-model.ts roleColor 得到的（含中文与 emoji：按 code point）
+        #expect(roleColor("api-gateway Owner") == "#8B6BC2")
+        #expect(roleColor("proj") == "#B5557A")
+        #expect(roleColor("ownward Owner") == "#B5557A")
+        #expect(roleColor("架构负责人") == "#3F8E9B")
+        #expect(roleColor("🙂x") == "#7A6FBF")
+        #expect(roleColor("", "") == "#6B8E3F")
+        #expect(roleColor("docflow Owner") == "#5B74C9")
+        #expect(roleColor("", "api-gateway") == roleColor("api-gateway"))
+        #expect(itemColor(item("x", "done", roleName: "a", color: "#5b8def")) == "#5b8def")
+        #expect(itemColor(item("x", "done", roleName: "a", color: "red")) == roleColor("a"))
+    }
+
+    @Test func 头像字与谁在办() {
+        #expect(avatarText(item("as:1", "needs-you", kind: "ask")) == "O")
+        #expect(whoName(item("as:1", "needs-you", kind: "ask")) == "Ownward")
+        #expect(avatarText(item("pr:x#1", "needs-you", kind: "pr")) == "PR")
+        #expect(avatarText(item("t", "done")) == "A")
+        #expect(avatarText(item("t", "done", roleName: "架构负责人")) == "架")
+        #expect(avatarText(item("t", "done", roleName: "", project: "proj")) == "P")
+    }
+
+    @Test func 点行去哪() {
+        #expect(workTarget(item("t", "done")) == .session(id: "t", threadIndex: nil))
+        #expect(workTarget(item("t#2", "done", kind: "thread", links: links("t", thread: 2))) == .session(id: "t", threadIndex: 2))
+        #expect(workTarget(item("as:1", "needs-you", kind: "ask", links: links(""))) == .assistant)
+        #expect(workTarget(item("pr:o/r#1", "needs-you", kind: "pr", links: links("", url: "https://github.com/o/r/pull/1"))) == .url("https://github.com/o/r/pull/1"))
+        #expect(workTarget(item("pr:o/r#2", "needs-you", kind: "pr", links: links("", prUrl: "https://github.com/o/r/pull/2"))) == .url("https://github.com/o/r/pull/2"))
+        #expect(workTarget(item("pr:o/r#3", "needs-you", kind: "pr", links: links("", url: "javascript:alert(1)"))) == WorkTarget.none)
+        #expect(workTarget(item("t", "done", links: links(""))) == .session(id: "t", threadIndex: nil))
+    }
+
+    @Test func 时间与web同口径_48小时外按daemon时区() {
+        let now: Int64 = 1_800_000_000_000
+        let cases: [(Int64, String)] = [(0, "0s 前"), (5, "5s 前"), (89, "89s 前"), (90, "2m 前"), (149, "2m 前"), (5399, "90m 前"), (5400, "2h 前"),
+                                        (172_799, "48h 前"), (172_800, "2d 前"), (200_000, "2d 前")]
+        for (s, want) in cases { #expect(ageText(ms: now - s * 1000, now: now) == want, "\(s)s") }
+        #expect(ageText(ms: now + 5000, now: now) == "0s 前")
+        #expect(ageText(ms: 0, now: now) == "")
+        // 2026-11-03T16:30:00Z：上海 11/04 00:30，UTC 11/03 16:30
+        let ms: Int64 = 1_793_723_400_000
+        let later = ms + 3 * 86_400_000
+        #expect(workTimeLabel(ms: ms, now: later, timezone: "Asia/Shanghai") == "11/04 00:30")
+        #expect(workTimeLabel(ms: ms, now: later, timezone: "UTC") == "11/03 16:30")
+        #expect(workTimeLabel(ms: later - 3_600_000, now: later, timezone: "Asia/Shanghai") == "60m 前")
+        #expect(workSubtitle(item("t", "done", lastAt: later - 3 * 3_600_000), now: later, timezone: "UTC") == "api-gateway Owner · 3h 前")
+    }
+
+    @Test func 线程定位() {
+        func m(_ role: String, _ text: String, _ name: String? = nil) -> DevMsg { DevMsg(role: role, text: text, name: name, ts: "", images: nil) }
+        let msgs = [m("user", "第一问"), m("assistant", "a"), m("tool", "1", "Read"), m("tool", "2", "Read"), m("tool", "3", "Read"),
+                    m("user", "第二问"), m("assistant", "b")]
+        let feed = foldToolRuns(msgs).map { $0.shifted(by: 10) }
+        #expect(threadFeedIndex(feed, ord: 10).map { feed[$0].index } == 10)
+        #expect(threadFeedIndex(feed, ord: 15).map { feed[$0].index } == 15)
+        #expect(threadFeedIndex(feed, ord: 13).map { feed[$0].index } == 12)   // 落在工具组里：取组的起点
+        #expect(threadFeedIndex(feed, ord: 3) == nil)
+    }
+
+    @Test func 真实形状能解() throws {
+        let json = #"""
+        {"items":[{"id":"20261104-6jsh#2","kind":"thread","title":"空号那条有没有覆盖 400 开头的号码？","who":{"roleName":"api-gateway Owner","project":"api-gateway","color":"#5b8def"},
+         "pending":0,"nodes":[{"label":"判断","state":"done"},{"label":"办理","state":"done"}],"conclusion":"覆盖了","lastAt":1793791850281,"startedAt":"2026-11-04T11:28:50.281Z",
+         "links":{"sessionId":"20261104-6jsh","threadIndex":2},"column":"done","reason":"","acts":["seen"],"seen":false,"fresh":true}],
+         "columns":{"needs-you":5,"running":2,"done":5},"generatedAt":"2026-11-04T11:51:37.793Z"}
+        """#
+        let p = try JSONDecoder().decode(WorkItemsPayload.self, from: Data(json.utf8))
+        #expect(p.columns?.needsYou == 5)
+        #expect(p.items.count == 1)
+        #expect(workTarget(p.items[0]) == .session(id: "20261104-6jsh", threadIndex: 2))
+    }
+
+    @Test func V4合一事项页_需要你跨来源置顶_零空桶_搜索并入更早会话() {
+        let autoBlocked = item("auto-1", "needs-you", reason: "待批准", pending: 1, automated: true)
+        let autoDone = item("auto-2", "done", conclusion: "巡检正常", automated: true)
+        let humanDone = item("human-1", "done", conclusion: "改好了")
+        let hand = v4WorkSections([autoBlocked, autoDone, humanDone], pendingSessionIds: ["auto-1"], source: .hand)
+        #expect(hand.map(\.key) == ["needs-you", "done"])
+        #expect(hand[0].items.map(\.id) == ["auto-1"])
+        #expect(hand[1].items.map(\.id) == ["human-1"])
+        #expect(needsYouBadgeCount([autoBlocked, item("auto-1#2", "needs-you", links: links("auto-1", thread: 2), automated: true)], pendingSessionIds: ["auto-1"]) == 1)
+
+        #expect(v4WorkSections([autoDone], source: .hand).isEmpty)
+        #expect(v4WorkSections([autoDone], source: .auto).map(\.key) == ["done"])
+
+        let seenOld = item("t1", "done", seen: true)
+        #expect(v4WorkSections([seenOld], source: .hand)[0].items.isEmpty)
+        #expect(v4WorkSections([seenOld], source: .hand)[0].seen.map(\.id) == ["t1"])
+        let progressed = item("t1", "done", seen: false, conclusion: "新进展")
+        #expect(v4WorkSections([progressed], source: .hand)[0].items.map(\.id) == ["t1"])
+
+        let thread = item("s1#2", "done", kind: "thread", title: "定位登录超时", links: links("s1", thread: 2))
+        let recent = [
+            RecentSession(id: "s1", project: "erp", title: "定位登录超时", mode: "claude", status: "done", startedAt: "", lastAt: 900, msgs: 4, userMsgs: 2, last: "好", backend: nil, providerId: nil, roleName: nil, automated: false),
+            RecentSession(id: "older-human", project: "erp", title: "上周重构登录页", mode: "codex", status: "done", startedAt: "", lastAt: 500, msgs: 6, userMsgs: 2, last: "完成", backend: nil, providerId: nil, roleName: nil, automated: false),
+            RecentSession(id: "older-auto", project: "erp", title: "定时登录巡检", mode: "codex", status: "done", startedAt: "", lastAt: 400, msgs: 2, userMsgs: 1, last: "正常", backend: nil, providerId: nil, roleName: nil, automated: true),
+        ]
+        let hits = v4WorkSections([thread], recent: recent, source: .hand, query: "登录").flatMap { $0.items + $0.seen }.map(\.id)
+        #expect(hits == ["s1#2", "older-human"])
+
+        var r1Old = item("a1", "done", title: "[定时] 每日记忆整理", lastAt: 1000, automated: true)
+        r1Old.who.roleId = "mem-work"
+        var r1New = item("a2", "done", title: "[定时] 每日记忆整理", lastAt: 2000, automated: true)
+        r1New.who.roleId = "mem-work"
+        var r2 = item("a3", "done", title: "[定时] 每日记忆整理", lastAt: 1500, automated: true)
+        r2.who.roleId = "mem-priv"
+        let blocked = item("a4", "needs-you", title: "[定时] 异常告警", lastAt: 3000, automated: true)
+        let reports = routineReports([r1Old, r1New, r2, blocked])
+        #expect(reports.map { "\($0.item.id):\($0.count)" } == ["a2:2", "a3:1"])
+    }
+}

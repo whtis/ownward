@@ -5,23 +5,39 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFil
 import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "path";
 import { lookup } from "dns/promises";
 import { listActions, resolveAction, setActionState } from "./actions.ts";
-import { chatBinding, deleteChat, getChat, listChats, providers, renameChat, resolveChatBinding, saveChatCandidate, streamChat } from "./chat.ts";
 import { loadTasks } from "./dispatch.ts";
+import { noticeService, noticeSource, noticeTime, type Notice } from "./kernel/approval/notices.ts";
 import { chatMeta, markRead, touchChat } from "./lark-state.ts";
 import { RESEARCH_DIR, VAULT_ROOT } from "./paths.ts";
-import { gmailInbox, gmailMessageDetail, gmailReply } from "./sources/gmail.ts";
 import { CONFIG_ROOT, DATA, ROOT, SOURCE_ROOT, cfg, expandHome, log, run, tailRead } from "./util.ts";
 import {
   VAULT_LIST_CAP, applyNotePref, buildLinkIndex, findBacklinks, notePrefsView, readNotePrefs, resolveVaultAsset,
   saveVaultNote, scanVault, searchVault, writeNotePrefs, type LinkIndex, type VaultIndex,
+  compactVaultList,
 } from "./vault-notes.ts";
 import { parseSessionMigrationMode, validateSessionRunnerTaskIds } from "./kernel/sessions/contracts.ts";
 import { createNewSessionService, createSessionService, effectiveSessionMode } from "./session-service.ts";
 import { connectorConfig } from "./connector-config.ts";
-import { saveStockConnectorConfig } from "./connector-control.ts";
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+/** Accept-Encoding 里 gzip 的 q 值 > 0 才算收（`gzip;q=0` 是明确拒绝；`*` 同理）。导出给测试 */
+export function acceptsGzip(header: string | null): boolean {
+  let star: boolean | null = null;
+  for (const part of String(header || "").toLowerCase().split(",")) {
+    const [name, ...params] = part.trim().split(";").map((x) => x.trim());
+    const qp = params.find((x) => x.startsWith("q=")), q = qp ? Number(qp.slice(2)) : 1;
+    if (name === "gzip") return Number.isFinite(q) && q > 0;
+    if (name === "*") star = Number.isFinite(q) && q > 0;
+  }
+  return star === true;
+}
+/** 大列表用：请求声明收 gzip 且正文 ≥ 8KB（按 UTF-8 字节数）才压；curl 不带就原样回，verify 第 5 步与契约快照照旧能读 */
+function jsonMaybeGzip(req: Request, data: unknown): Response {
+  const body = Buffer.from(JSON.stringify(data));
+  if (body.byteLength < 8_192 || !acceptsGzip(req.headers.get("accept-encoding"))) return new Response(body, { headers: { "Content-Type": "application/json" } });
+  return new Response(Bun.gzipSync(body), { headers: { "Content-Type": "application/json", "Content-Encoding": "gzip", Vary: "Accept-Encoding" } });
+}
 
 const DOWNLOADS_ROOT = resolve(expandHome("~/Downloads"));
 export function isDownloadsPath(dir: string): boolean {
@@ -38,6 +54,103 @@ export function createAsyncSnapshotCache<T>(ttlMs:number,now:()=>number=Date.now
     return inflight;
   };
 }
+
+/** 最近会话的全部行（未切归档、未截 100）：/api/dev/recent 与工作看板投影（work-items.ts）共用，3s 快照合并多端轮询。
+ *  ik = 会话索引里那一行的 key（读消息切线程用），task / modelInput 是标题规则要的——这三个只给服务端，/api/dev/recent 不下发 */
+export async function recentSessionRows(options: { includeEmpty?: boolean } = {}) {
+  const snapshot = await recentSessionsSnapshot(async()=>{
+    // 读数全部来自派生索引：扫描只重投影签名变了的会话（没事发生时就是几十次 stat），不再把 100 个会话各重放一遍
+    const { sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
+    await sweepSessionIndex({ maxAgeMs: 2_000, roots: cfg.architecture?.allowedRoots ?? [] });
+    const { SessionRepository } = await import("./sessions/repository.ts");
+    // Ownward 主会话（org-main）不是一件事：它的对话就是主助手那条线（/api/assistant），不进最近会话与看板
+    const tasks = loadTasks().filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "org-main");
+    const sessionByTask = new Map<string, string>();
+    try { for (const session of new SessionRepository(DATA).list()) for (const taskId of session.taskIds) sessionByTask.set(taskId, session.id); }
+    catch (e) { log(`recent sessions repository read failed, fallback legacy: ${e}`); }
+    const rows = new Map(sessionIndex().list().map((r) => [r.key, r]));
+    // 会话列表的标题和看板同名（workItemTitle）：人的原话优先，模型起的 title 垫底
+    const { assistantState } = await import("./assistant.ts"), { assistantIndex, workItemTitle } = await import("./work-items.ts");
+    const asks = assistantIndex(assistantState() as any);
+    const { pipelineNodes } = await import("./pipeline.ts");
+    // 工作看板的卡片要画一行节点：只带每段的状态，不带结论正文（详情页另取）
+    const brief = (pl: import("./pipeline.ts").PipelineState) => ({ status: pl.status, ...(pl.route ? { route: pl.route } : {}), ...(pl.note ? { note: pl.note.slice(0, 200) } : {}), ...(pl.released ? { released: true } : {}), ...(pl.prUrl ? { prUrl: pl.prUrl } : {}),
+      nodes: pipelineNodes(pl).map((n) => ({ stage: n.stage, label: n.label, state: n.state, n: n.n, ...(n.model ? { model: n.model } : {}) })) });
+    const shiftTaskIds = new Set<string>();
+    try {
+      const { loadShifts } = await import("./shift/store.ts");
+      for (const j of loadShifts()) for (const r of j.recentRuns) if (r.taskId) shiftTaskIds.add(r.taskId);
+    } catch {}
+    const list = tasks
+      .map((t) => {
+        const sessionId = sessionByTask.get(t.id);
+        const row = (sessionId ? rows.get(`runner:${sessionId}`) : undefined) ?? rows.get(`legacy:${t.id}`) ?? rows.get(`codex:${t.id}`);
+        let lastAt = +new Date(t.endedAt || t.startedAt) || 0, dk = t.id;   // 去重键：同一 codex rollout 被多次接管会生成多个任务，只留最新
+        if (row) { lastAt = row.kind === "legacy" ? (row.lastAt || lastAt) : Math.max(lastAt, row.lastAt); if (row.kind === "runner") dk = sessionId!; else if (row.kind === "codex") dk = sessionByTask.get(t.id) ?? row.sessionId; }
+        // Claude 的 /new 会轮换 native ref，但每个真实 Task 仍须单独展示；仅 Codex 接管副本去重。
+        if (t.mode === "codex-bg") dk = sessionByTask.get(t.id) ?? dk;
+        const provider = row?.kind === "runner" ? row.providerId : (t.mode === "codex-bg" ? "codex" : "claude");
+        const automated = !!(t.automation || t.kind === "routine" || (t as { shiftJobId?: string }).shiftJobId || shiftTaskIds.has(t.id));
+        return { id: t.id, project: t.project, title: t.title || String(t.task || "").slice(0, 80), askTitle: workItemTitle(t, asks.get(t.id)?.ask),
+          ...(t.roleName ? { roleName: t.roleName } : {}),   // 接这个任务的角色（派发时定死，见 dispatch.ts）
+          ...(t.roleId ? { roleId: t.roleId } : {}), ...(t.modelInput ? { modelInput: true as const } : {}), task: String(t.task || ""),
+          ...(t.kind === "role-main" ? { kind: t.kind } : {}),
+          ...(automated ? { automated: true as const } : {}),
+          mode: t.mode, backend: provider, providerId: provider, status: t.status, exitCode: t.exitCode, uncertain: !!t.uncertain,
+          runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key,
+          ...(t.pipeline ? { pipeline: brief(t.pipeline) } : {}) };
+      })
+      .sort((a, b) => b.lastAt - a.lastAt || (+new Date(b.startedAt) || 0) - (+new Date(a.startedAt) || 0) || (a.id < b.id ? 1 : -1));
+    return list;
+  });
+  // 角色工作区按真实 task 展示，连刚建好的空会话也保留；旧最近会话仍按原先的消息/接管副本规则过滤。
+  if (options.includeEmpty) return snapshot.map(({ dk, ...s }) => s);
+  const seenDk = new Set<string>();
+  return snapshot.filter((s) => s.msgs > 0 && !seenDk.has(s.dk) && seenDk.add(s.dk)).map(({ dk, ...s }) => s);
+}
+
+/** 一件事的详情：任务 / 线程 → 结论、各段产物、时间线（work-item.ts）+ 这张卡（work-items.ts）+ 原话全文、结论全文、线程切片。
+ *  主助手的问（as:）和 PR（pr:）没有任务详情，item 为 null，只给卡 */
+export async function workItemDetail(id: string) {
+  const W = await import("./work-items.ts");
+  const extra = id ? await W.workItemExtras(id) : null;
+  if (!extra) return { status: 404, body: { ok: false as const, msg: "没有这件事" } };
+  if (!extra.taskId) return { status: 200, body: { ok: true as const, item: null, card: extra.card, ask: extra.ask, report: extra.report, thread: null, notices: [] as Notice[] } };
+  const task = loadTasks().find((t) => t.id === extra.taskId);
+  if (!task) return { status: 404, body: { ok: false as const, msg: "没有这个任务" } };
+  let finalText = "", pending = 0, turn = "";
+  try {
+    const st: any = await (await sessionService(task.id)).service.state(task.id);
+    pending = (st.pending ?? []).length; turn = st.turn ?? "";
+    // 最终结论 = 会话里最后一条有正文的 agent 回复（直接显示，不经模型转述）
+    const last = [...(st.messages ?? [])].reverse().find((m: any) => m.role === "assistant" && typeof m.text === "string" && m.text.trim());
+    finalText = last?.text ?? "";
+  } catch { /* 会话读不出来就只给任务和流水线 */ }
+  const { workItemView } = await import("./work-item.ts"), P = await import("./pipeline.ts");
+  const item = workItemView(task, { conf: P.pipelineConfig(cfg.pipeline?.coding), finalText: extra.thread ? extra.report : finalText, pending: extra.thread && extra.card?.column === "done" ? 0 : pending, turn });
+  // 人对这件事做过的决定（最近 20 条，含已告诉 agent 的）：consumedAt 为空 = 还在等 agent 下一轮
+  const notices = noticeService().list({ taskId: task.id }).slice(-20);
+  const { collaborationView } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { workItemsSnapshot } = await import("./work-items.ts");
+  const collaboration = collaborationView(task.id, loadTasks(), readLedger(), (await workItemsSnapshot()).items);
+  return { status: 200, body: { ok: true as const, item, card: extra.card, ask: extra.ask, report: extra.report, thread: extra.thread, notices, collaboration } };
+}
+
+/** POST /api/work/items/:id/note：对这件事补一句。只记录、不发送；这件事没有任务（主助手的一问 / PR 卡）就如实 409，不回假 ok */
+export async function workItemNote(id: string, body: { text?: unknown; source?: unknown }): Promise<{ status: number; body: { ok: true; notice: Notice } | { ok: false; msg: string; errorCode?: "WORK_ITEM_NO_TASK" } }> {
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) return { status: 400, body: { ok: false, msg: "text 不能为空" } };
+  if (text.length > 2000) return { status: 400, body: { ok: false, msg: "text 超过 2000 字" } };
+  const m = /^(.+)#(\d+)$/.exec(id), taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id;
+  if (!taskId) return { status: 409, body: { ok: false, errorCode: "WORK_ITEM_NO_TASK", msg: "这件事还没有交给 agent，补的话没处告诉" } };
+  if (!loadTasks().some((t) => t.id === taskId)) return { status: 404, body: { ok: false, msg: "没有这件事" } };
+  const notice = noticeService().record({ taskId, kind: "note", source: noticeSource(body.source), text: `用户在 ${noticeTime(Date.now())} 补充：${text}` });
+  return { status: 200, body: { ok: true, notice } };
+}
+
+// POST /api/actions/choose 的实现搬到 action-choice.ts：拍板类 Decision（kernel/approval/signoff）作答时走同一条路，
+// Kernel 不该反向 import 整个 workbench。这里原名转出，老调用方 / 测试不变
+import { chooseActionOption } from "./action-choice.ts";
+export { chooseActionOption };
 // 最近会话从派生索引读（session-index.ts），已经很便宜；短 TTL 只为把多端同时轮询合并成一次扫描。
 const recentSessionsSnapshot=createAsyncSnapshotCache<any[]>(3_000);
 
@@ -57,8 +170,14 @@ export async function queueRouteResponse(method:string,id:string,state:()=>Promi
   if(!r.removed)return json({ok:false,errorCode:"QUEUE_ITEM_GONE",msg:"这条已经发出，或已不在队列里",queued:r.queued},409);
   return json({ok:true,msg:"已撤回",queued:r.queued});
 }
-function sessionError(error:any):Response{const code=typeof error?.code==="string"?error.code:undefined,unavailable=new Set(["RUNNER_UNAVAILABLE","RUNNER_CONTROL_TIMEOUT","RUNNER_PROVIDER_UNAVAILABLE","RUNNER_PROVIDER_MISSING","RUNNER_PROVIDER_DEGRADED"]),conflict=code==="SESSION_RUNNER_DRAIN_REQUIRED"||!!code?.startsWith("SESSION_HANDOFF_")||!!code?.startsWith("SESSION_RECONFIGURE_")||!!code?.startsWith("SESSION_FORK_"),status=unavailable.has(code??"")?503:conflict?409:400,known:Record<string,string>={RUNNER_UNAVAILABLE:"Runner 不可用，请使用原 commandId 查询结果",RUNNER_CONTROL_TIMEOUT:"Runner 结果未知，请使用原 commandId 查询结果",SESSION_RUNNER_DRAIN_REQUIRED:"Runner 命令尚未收敛，暂不能切回旧链写入"},raw=String(error instanceof Error?error.message:error),safe=/(?:ENOENT|lstat|\/Users\/|\/var\/|\.sock)/.test(raw)?"Session 操作失败":raw.slice(0,240);return json({ok:false,msg:code?(known[code]??safe):safe,...(code?{errorCode:code}:{}),...(typeof error?.commandId==="string"?{commandId:error.commandId}:{}),...(typeof error?.runId==="string"?{runId:error.runId}:{}),...(error?.outcomeUnknown===true?{outcomeUnknown:true}:{})},status);}
+function sessionError(error:any):Response{const code=typeof error?.code==="string"?error.code:undefined,unavailable=new Set(["RUNNER_UNAVAILABLE","RUNNER_CONTROL_TIMEOUT","RUNNER_PROVIDER_UNAVAILABLE","RUNNER_PROVIDER_MISSING","RUNNER_PROVIDER_DEGRADED"]),conflict=code==="SESSION_RUNNER_DRAIN_REQUIRED"||code==="SESSION_EXTERNAL_ACTIVE"||code==="SESSION_CONTROL_BUSY"||!!code?.startsWith("SESSION_HANDOFF_")||!!code?.startsWith("SESSION_RECONFIGURE_")||!!code?.startsWith("SESSION_FORK_"),status=unavailable.has(code??"")?503:conflict?409:400,known:Record<string,string>={RUNNER_UNAVAILABLE:"Runner 不可用，请使用原 commandId 查询结果",RUNNER_CONTROL_TIMEOUT:"Runner 结果未知，请使用原 commandId 查询结果",SESSION_RUNNER_DRAIN_REQUIRED:"Runner 命令尚未收敛，暂不能切回旧链写入"},raw=String(error instanceof Error?error.message:error),safe=/(?:ENOENT|lstat|\/Users\/|\/var\/|\.sock)/.test(raw)?"Session 操作失败":raw.slice(0,240);return json({ok:false,msg:code?(known[code]??safe):safe,...(code?{errorCode:code}:{}),...(typeof error?.commandId==="string"?{commandId:error.commandId}:{}),...(typeof error?.runId==="string"?{runId:error.runId}:{}),...(error?.outcomeUnknown===true?{outcomeUnknown:true}:{})},status);}
 
+/** ApprovalService 的错误带着自己的状态码（409 已收敛 / 400 选项不对 / 404 不存在）；其余（Runner 不可用之类）按会话错误映射 */
+function decisionError(error: any): Response {
+  if (error?.name === "DecisionError" && typeof error.status === "number") return json({ ok: false, msg: String(error.message), errorCode: error.code, ...(error.decision ? { decision: error.decision } : {}) }, error.status);
+  return sessionError(error);
+}
+function decisionVia(v: unknown, fallback: "web" | "mobile"): "web" | "lark" | "mobile" | "api" { return v === "web" || v === "mobile" || v === "api" ? v : fallback; }
 async function sessionService(taskId: string) { const mode=effectiveSessionMode(taskId);return{mode,service:createSessionService(taskId,cfg.architecture?.allowedRoots??[])}; }
 
 async function lark(args: string[]): Promise<any> {
@@ -298,17 +417,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: true, text: "(terminal 模式任务：过程在 Terminal 窗口/Claude transcript 里，结束后运行 own done 收割)" });
   }
 
-  // ---- terminal 任务底层 CC 会话 id（app 内直接旁观该 terminal 任务的 Claude 会话）----
-  const taskCc = p.match(/^\/api\/tasks\/([\w-]+)\/cc-session$/);
-  if (taskCc) {
-    const t = loadTasks().find((x) => x.id === taskCc[1]);
-    if (!t) return json({ ok: false, msg: "任务不存在" }, 404);
-    if (t.mode !== "terminal") return json({ ok: false, msg: "不是 terminal 模式任务" }, 400);
-    const { findTerminalCcSession } = await import("./terminal-tasks.ts");
-    const cc = await findTerminalCcSession(t);
-    return json(cc ? { ok: true, sessionId: cc.id, active: cc.active } : { ok: false, msg: "还没认领到会话" });
-  }
-
   // ---- 按 id 取单个任务（attention 点旧任务时，/api/tasks 只回最近 30 条会漏，这里补全量单查） ----
   const taskById = p.match(/^\/api\/tasks\/([\w-]+)$/);
   if (taskById) {
@@ -317,7 +425,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json(t);
   }
 
-  // ---- 皮肤（自定义皮肤库；内置皮肤在 web/skin.js，资产路由在 server.ts /skin-asset/） ----
+  // ---- 皮肤（自定义皮肤库；内置皮肤在 web/src/settings/skin-model.ts，资产路由在 server.ts /skin-asset/） ----
   if (p === "/api/skins" && req.method === "GET") {
     const { listSkins } = await import("./skins.ts");
     return json(listSkins());
@@ -337,7 +445,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (p === "/api/skins/convert-heic" && req.method === "POST") return heicToJpeg(req);
 
   // ---- 笔记（vault 浏览 / 搜索 / 反链 / 图片 / 最近与收藏） ----
-  if (p === "/api/vault/list") return json(vaultIndex().files.slice(0, VAULT_LIST_CAP));
+  // 紧凑形状（compactVaultList）+ 浏览器声明收 gzip 就压：近 2000 篇的列表原样是 ~100KB 文件名，压完 ~30KB
+  if (p === "/api/vault/list") return jsonMaybeGzip(req, compactVaultList(VAULT_ROOT, vaultIndex().files.slice(0, VAULT_LIST_CAP)));
   if (p === "/api/vault/file") {
     const raw = url.searchParams.get("path") || "";
     const full = normalize(raw);
@@ -542,30 +651,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: true, msg: "已记进今日流水" });
   }
 
-  // ---- Gmail 动作 ----
-  if (req.method === "POST" && p === "/api/gmail/act") {
-    const body = await req.json() as { id: string; action: "archive" | "read" | "unread" | "star" | "unstar"; account?: string };
-    const { gmailModify } = await import("./sources/gmail.ts");
-    const map: Record<string, [string[], string[]]> = {
-      archive: [[], ["INBOX"]], read: [[], ["UNREAD"]], unread: [["UNREAD"], []],
-      star: [["STARRED"], []], unstar: [[], ["STARRED"]],
-    };
-    const [add, remove] = map[body.action] || [[], []];
-    try { await gmailModify(body.id, add, remove, body.account); return json({ ok: true, msg: { archive: "已归档", read: "已标已读", unread: "已标未读", star: "已加星", unstar: "已去星" }[body.action] }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
-  }
-  if (p === "/api/gmail/search") {
-    const { gmailSearch } = await import("./sources/gmail.ts");
-    try { return json(await gmailSearch(url.searchParams.get("q") || "in:inbox", 20, url.searchParams.get("account") || "all")); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
-  }
-  if (req.method === "POST" && p === "/api/gmail/compose") {
-    const body = await req.json() as { to: string; subject: string; text: string; account?: string };
-    const { gmailCompose } = await import("./sources/gmail.ts");
-    try { await gmailCompose(body.to, body.subject, body.text, body.account); return json({ ok: true, msg: "已发送" }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
-  }
-
   // ---- 飞书文档解析（消息里的 doc 链接 → 标题+摘要 / 收藏成 Action） ----
   if (p === "/api/lark/doc") {
     const docUrl = url.searchParams.get("url") || "";
@@ -601,34 +686,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
   }
 
-  // ---- 股票自选 ----
-  if (req.method === "GET" && p === "/api/stock/watchlist") {
-    const stock = connectorConfig(cfg, "stock");
-    return json({ enabled: stock.enabled === true, watchlist: Array.isArray(stock.watchlist) ? stock.watchlist : [] });
-  }
-  if (req.method === "POST" && p === "/api/stock/watchlist") {
-    const body = await req.json() as { enabled?: boolean; watchlist?: string[] };
-    // 持久化 canonical config，并热重启 stock Connector。
-    const confPath = join(SOURCE_ROOT, "config.json");
-    await saveStockConnectorConfig({
-      file: confPath,
-      liveConfig: cfg,
-      patch: body,
-      restart: async (id) => (await import("./connectors.ts")).restartConnector(id),
-    });
-    return json({ ok: true, msg: "已保存并应用" });
-  }
-  if (req.method === "POST" && p === "/api/stock/analyze") {
-    const body = await req.json() as { symbol: string };
-    const sym = (body.symbol || "").trim().toUpperCase();
-    if (!/^[A-Z0-9.]{1,12}$/.test(sym)) return json({ ok: false, msg: "标的代码不合法" }, 400);
-    const r = await run(["python3", expandHome("~/.local/bin/lb-analyze.py"), sym], { timeoutMs: 120_000 });
-    if (r.code !== 0) return json({ ok: false, msg: (r.stderr || "分析失败").slice(0, 200) }, 500);
-    return json({ ok: true, text: r.stdout.slice(-8000) });
-  }
-
-  // ---- 周期性职责（routine：草稿→人审→受控写入飞书文档） ----
-  // 工作台在前台时不重复推送：客户端聚焦时每 30s 报一次，notify 据此降级成 feed-only
   if (req.method === "POST" && p === "/api/presence") {
     const { markPresence, presenceState } = await import("./presence.ts");
     const body = await req.json().catch(() => ({})) as { client?: string };
@@ -636,82 +693,12 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: true, ...presenceState() });
   }
 
-  if (p === "/api/routines") {
-    const { todayRoutines } = await import("./routines.ts");
-    return json(todayRoutines());
-  }
-  // 设置页可编辑的 routine 规则（日报/周报等周期职责的时间/星期/窗口/启用）
-  if (req.method === "GET" && p === "/api/routines/rules") {
-    const { listRoutines } = await import("./routines.ts");
-    return json(listRoutines());
-  }
-  if (req.method === "POST" && p === "/api/routines/rules") {
-    const body = await req.json() as { id: string; patch: any };
-    const { updateRoutineRule } = await import("./routines.ts");
-    try { return json({ ok: true, msg: "规则已更新", rules: updateRoutineRule(body.id, body.patch || {}) }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 400); }
-  }
-  if (req.method === "POST" && p === "/api/routines/archive") {
-    const body = await req.json() as { id: string };
-    const { archiveRoutine } = await import("./routines.ts");
-    try { return json({ ok: true, sources: await archiveRoutine(body.id), msg: "会议材料已归档" }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 400); }
-  }
-  if (req.method === "GET" && p === "/api/routines/archive") {
-    const { routineArchiveStatus } = await import("./routines.ts");
-    try { return json({ ok: true, sources: await routineArchiveStatus(url.searchParams.get("id") || "") }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 400); }
-  }
-  if (req.method === "GET" && p === "/api/routines/draft") {
-    // 必须限定 GET：否则会抢先吃掉下面的 POST 保存请求（读空 query→占坑返回「没有草稿」，
-    // saveDraft 永远调不到）——这正是「编辑草稿不生效」的真凶。
-    const { draftView } = await import("./routines.ts");
-    const v = draftView(url.searchParams.get("id") || "", url.searchParams.get("date") || "");
-    return v ? json({ ok: true, ...v }) : json({ ok: false, msg: "没有草稿" }, 404);
-  }
-  if (req.method === "POST" && p === "/api/routines/draft") {
-    const body = await req.json() as { id: string; date?: string; content: string };
-    const { saveDraft } = await import("./routines.ts");
-    const { fmt } = await import("./util.ts");
-    const date = body.date || fmt(new Date(), "date");
-    try { saveDraft(body.id, date, body.content); return json({ ok: true, msg: "草稿已保存" }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 400); }
-  }
-  if (req.method === "POST" && p === "/api/routines/generate") {
-    const body = await req.json() as { id: string };
-    const { generateDraft } = await import("./routines.ts");
-    try { await generateDraft(body.id); return json({ ok: true, msg: "草稿已生成" }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
-  }
-  if (req.method === "POST" && p === "/api/routines/write") {
-    const body = await req.json() as { id: string; date?: string };
-    const { writeRoutine } = await import("./routines.ts");
-    const { fmt } = await import("./util.ts");
-    const date = body.date || fmt(new Date(), "date");
-    try { return json({ ok: true, msg: "写入任务已派发，任务页可旁观", taskId: await writeRoutine(body.id, date) }); }
-    catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 400); }
-  }
-  if (req.method === "POST" && p === "/api/routines/skip") {
-    const body = await req.json() as { id: string; date?: string };
-    const { skipRoutine } = await import("./routines.ts");
-    const { fmt } = await import("./util.ts");
-    const date = body.date || fmt(new Date(), "date");
-    skipRoutine(body.id, date);
-    return json({ ok: true, msg: "已跳过（今天不再提醒）" });
-  }
-  if (req.method === "POST" && p === "/api/routines/written") {
-    const body = await req.json().catch(() => ({})) as { id?: string; date?: string };
-    if (!body.id) return json({ ok: false, msg: "缺少 id" }, 400);
-    const { markRoutineWritten } = await import("./routines.ts");
-    const { fmt } = await import("./util.ts");
-    const date = body.date || fmt(new Date(), "date");
-    markRoutineWritten(body.id, date);
-    return json({ ok: true, msg: "已标记为已填写" });
-  }
-  if (req.method === "POST" && p === "/api/routines/skip-overdue") {
-    const { skipAllOverdue } = await import("./routines.ts");
-    const count = skipAllOverdue();
-    return json({ ok: true, count, msg: `已跳过 ${count} 项逾期职责` });
+  if (p === "/api/role-automations/calendar" && req.method === "GET") {
+    const { buildShiftCalendarOverview } = await import("./shift/calendar.ts");
+    return json(buildShiftCalendarOverview({
+      from: url.searchParams.get("from") || undefined,
+      days: Number(url.searchParams.get("days")) || 7,
+    }));
   }
 
   // ---- 日报（?date=YYYY-MM-DD 补生成指定日） ----
@@ -755,48 +742,70 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   }
 
   // ---- 项目启动器 ----
-  // 收藏 + 近期任务/会话目录并集：收藏是手动维护的（开源化重置后常年一条），
-  // 派发下拉的真实价值来自「你最近在哪些目录干过活」——从活动数据自动喂
+  // 收藏置顶，其余按「最近一次在这个目录干活」的时间倒序：任务（含已结束的）、会话、CLI 会话
+  // 统一按时间合并，刚用过的目录立刻浮到最前；久不用的自然沉下去
   if (p === "/api/projects") {
     const fav = loadProjects();
-    const seen = new Set<string>();
-    const out: { name: string; dir: string }[] = [];
     const allowedRoots = (cfg.architecture?.allowedRoots ?? []).flatMap((root) => {
       try { const actual = realpathSync(resolve(expandHome(root))); return statSync(actual).isDirectory() ? [actual] : []; }
       catch { return []; }
     });
     let wtRoot = expandHome(cfg.dispatch?.worktreeRoot || "~/.ownward-worktrees");
     try { wtRoot = realpathSync(wtRoot); } catch { /* 尚未创建时沿用展开路径 */ }
-    const push = (dir?: string | null, name?: string) => {
-      if (!dir) return;
-      if (isDownloadsPath(dir)) return;
-      let actual: string;
-      try { actual = realpathSync(resolve(expandHome(dir))); if (!statSync(actual).isDirectory()) return; }
-      catch { return; }
-      if (!allowedRoots.some((root) => isWithin(root, actual)) || seen.has(actual)) return;
-      if (isStrictlyWithin(wtRoot, actual) || /-\d{8}-[a-z0-9]{4}$/.test(actual)) return;  // 任务临时 worktree 不进候选
-      seen.add(actual);
-      out.push({ name: name || basename(actual) || actual, dir: actual });
+    let dataRoot = DATA;
+    try { dataRoot = realpathSync(DATA); } catch { /* 沿用原值 */ }
+    const resolved = new Map<string, string | null>();  // 原始路径 → realpath（同一目录在历史里出现上百次，只 stat 一次）
+    const canon = (dir: string): string | null => {
+      if (resolved.has(dir)) return resolved.get(dir)!;
+      let actual: string | null = null;
+      // Downloads 等受 TCC 保护的路径在 realpath 之前拦掉，免得 macOS 审批阻塞 Bun 主线程
+      if (!isDownloadsPath(dir)) {
+        try { const r = realpathSync(resolve(expandHome(dir))); if (statSync(r).isDirectory()) actual = r; }
+        catch { /* 目录已不存在 */ }
+      }
+      if (actual && (!allowedRoots.some((root) => isWithin(root, actual!))
+        || isStrictlyWithin(wtRoot, actual) || /-\d{8}-[a-z0-9]{4}$/.test(actual)  // 任务临时 worktree
+        || isStrictlyWithin(dataRoot, actual) || /\/data\/(uploads|routines-work)(\/|$)/.test(actual))) actual = null;  // Ownward 自己的附件/routine 工作目录
+      resolved.set(dir, actual);
+      return actual;
     };
-    for (const project of fav) push(project.dir, project.name);
-    for (const t of [...loadTasks()].reverse()) {
-      // 已退出任务的目录可能是临时目录或受 macOS TCC 保护的路径（例如 Downloads）。
-      // 项目启动器只需要可继续工作的活动任务，避免为历史记录触发 realpath/stat。
-      if ((t as any).status === "exited") continue;
-      push((t as any).projectDir);
-      for (const dir of (t as any).extraDirs ?? []) push(dir);
+    const lastUsed = new Map<string, number>();
+    const touch = (dir: unknown, at: unknown) => {
+      if (typeof dir !== "string" || !dir) return;
+      const actual = canon(dir);
+      if (!actual) return;
+      const t = typeof at === "number" ? at : Date.parse(String(at ?? "")) || 0;
+      if (t >= (lastUsed.get(actual) ?? -1)) lastUsed.set(actual, t);
+    };
+    for (const t of loadTasks() as any[]) {
+      const at = t.endedAt || t.startedAt;
+      touch(t.projectDir, at);
+      for (const dir of t.extraDirs ?? []) touch(dir, at);
     }
     try {
       const { SessionRepository } = await import("./sessions/repository.ts");
-      for (const session of new SessionRepository(DATA).list().reverse()) {
-        push(session.cwd);
-        for (const dir of session.extraDirs ?? []) push(dir);
+      for (const session of new SessionRepository(DATA).list()) {
+        touch(session.cwd, session.updatedAt);
+        for (const dir of session.extraDirs ?? []) touch(dir, session.updatedAt);
       }
-    } catch { /* 仓库损坏时仍保留任务与历史会话 fallback */ }
+    } catch { /* 仓库损坏时仍保留任务与 CLI 会话 */ }
     try {
       const { listCcSessions } = await import("./cc-sessions.ts");
-      for (const s of listCcSessions(30)) push((s as any).cwd);
+      for (const s of listCcSessions(30)) touch(s.cwd, s.mtime);
     } catch { /* 会话列表失败不影响收藏部分 */ }
+    const out: { name: string; dir: string }[] = [];
+    const seen = new Set<string>();
+    for (const project of fav) {
+      const actual = canon(project.dir);
+      if (!actual || seen.has(actual)) continue;
+      seen.add(actual);
+      out.push({ name: project.name || basename(actual) || actual, dir: actual });
+    }
+    for (const [dir] of [...lastUsed].sort((a, b) => b[1] - a[1])) {
+      if (seen.has(dir)) continue;
+      seen.add(dir);
+      out.push({ name: basename(dir) || dir, dir });
+    }
     return json(out.slice(0, 30));
   }
   if (req.method === "POST" && p === "/api/projects/add") {
@@ -830,41 +839,32 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   }
 
   // ---- 最近会话：ownward 原生引擎对话（人派的，排除 routine/evolve 代笔与 terminal/旁观） ----
+  // 主会话工具（role-main.ts）。server.ts 的 Host + Origin 校验在这之前；这里再拒带 Origin / cookie 的，身份只认 token
+  if (p === "/mcp/agent") return (await import("./agent-mcp.ts")).handleAgentMcp(req);
+  if (p === "/api/work/role-sessions") {
+    if (req.method !== "GET") return json({ ok: false, msg: "只接受 GET" }, 405);
+    const { queryRoleSessions, RoleSessionsQueryError } = await import("./role-sessions.ts");
+    try {
+      const { isArchived } = await import("./archived-sessions.ts"), W = await import("./work-items.ts");
+      const { approvalService } = await import("./kernel/approval/service.ts");
+      const result = queryRoleSessions({ rows: await recentSessionRows({ includeEmpty: true }), tasks: loadTasks(), params: url.searchParams, isArchived,
+        decisions: approvalService().list() });
+      return json({ ...result, items: W.withRowRoleColors(result.items, await W.roleColors()) });
+    } catch (error) {
+      if (error instanceof RoleSessionsQueryError) return json({ ok: false, msg: error.message, errorCode: error.errorCode }, 400);
+      throw error;
+    }
+  }
   if (p === "/api/dev/recent") {
     // archived=1 取已归档的那半边。切分放在 3s 快照之外：两个视图共用同一份计算，切来切去不重算。
     const wantArchived = url.searchParams.get("archived") === "1";
     const { isArchived } = await import("./archived-sessions.ts");
-    const all = await recentSessionsSnapshot(async()=>{
-    // 读数全部来自派生索引：扫描只重投影签名变了的会话（没事发生时就是几十次 stat），不再把 100 个会话各重放一遍
-    const { sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
-    await sweepSessionIndex({ maxAgeMs: 2_000, roots: cfg.architecture?.allowedRoots ?? [] });
-    const { SessionRepository } = await import("./sessions/repository.ts");
-    const tasks = loadTasks().filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve");
-    const sessionByTask = new Map<string, string>();
-    try { for (const session of new SessionRepository(DATA).list()) for (const taskId of session.taskIds) sessionByTask.set(taskId, session.id); }
-    catch (e) { log(`recent sessions repository read failed, fallback legacy: ${e}`); }
-    const rows = new Map(sessionIndex().list().map((r) => [r.key, r]));
-    const list = tasks
-      .map((t) => {
-        const sessionId = sessionByTask.get(t.id);
-        const row = (sessionId ? rows.get(`runner:${sessionId}`) : undefined) ?? rows.get(`legacy:${t.id}`) ?? rows.get(`codex:${t.id}`);
-        let lastAt = +new Date(t.endedAt || t.startedAt) || 0, dk = t.id;   // 去重键：同一 codex rollout 被多次接管会生成多个任务，只留最新
-        if (row) { lastAt = row.kind === "legacy" ? (row.lastAt || lastAt) : Math.max(lastAt, row.lastAt); if (row.kind === "runner") dk = sessionId!; else if (row.kind === "codex") dk = sessionByTask.get(t.id) ?? row.sessionId; }
-        // Claude 的 /new 会轮换 native ref，但每个真实 Task 仍须单独展示；仅 Codex 接管副本去重。
-        if (t.mode === "codex-bg") dk = sessionByTask.get(t.id) ?? dk;
-        const provider = row?.kind === "runner" ? row.providerId : (t.mode === "codex-bg" ? "codex" : "claude");
-        return { id: t.id, project: t.project, title: t.title || String(t.task || "").slice(0, 80),
-          ...(t.roleName ? { roleName: t.roleName } : {}),   // 接这个任务的角色（派发时定死，见 dispatch.ts）
-          mode: t.mode, backend: provider, providerId: provider, status: t.status, exitCode: t.exitCode, uncertain: !!t.uncertain,
-          runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk };
-      })
-      .filter((s) => s.msgs > 0)   // 两边都没消息的空壳不算「有过对话」
-      .sort((a, b) => b.lastAt - a.lastAt || (+new Date(b.startedAt) || 0) - (+new Date(a.startedAt) || 0) || (a.id < b.id ? 1 : -1));
-    const seenDk = new Set<string>();
-    return list.filter((s) => !seenDk.has(s.dk) && seenDk.add(s.dk)).map(({ dk, ...s }) => s);
-    });
+    const all = await recentSessionRows();
     // 归档判据带 lastAt：归档后又有新活动的会话自动回到「最近」，不需要用户去恢复
-    return json(all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100));
+    const rows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100).map(({ ik, task, modelInput, ...s }) => s);
+    // 角色色与看板 who.color 同一算法（work-items.ts roleColorLookup），移动端 / 旧 web 不改也能用
+    const W = await import("./work-items.ts");
+    return json(W.withRowRoleColors(rows, await W.roleColors()));
   }
 
   // ---- 跨会话全文搜索：读派生索引，不打开任何会话 ----
@@ -931,8 +931,57 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
         const session = new SessionRepository(DATA).getByTaskId(id);
         if (session) { cwd = session.cwd; extraDirs = session.extraDirs ?? []; }
       } catch { /* 旧数据或仓库暂不可读时使用任务快照 */ }
-      return json(tailMessages({ ...state, cwd, extraDirs }, tail));
+      // 主会话：任务结论是显示项，不是命令（不花 token）；按时间并进去
+      let shown = state as any;
+      if (task?.pipeline) { const P = await import("./pipeline.ts"), conf = P.pipelineConfig(cfg.pipeline?.coding); shown = { ...shown, pipeline: { status: task.pipeline.status, note: task.pipeline.note, prUrl: task.pipeline.prUrl, base: task.pipeline.base, integrated: task.pipeline.integrated, roleId: task.roleId, projectDir: task.projectDir, release: { ...P.releaseProgress(task.pipeline, conf), releasedWhen: conf.releasedWhen }, nodes: P.pipelineNodes(task.pipeline, { pendingApproval: (state.pending ?? []).length > 0 }) } }; }
+      if (task?.subscriptions?.length || task?.threadInbox?.length) shown = { ...shown, threads: { keys: task.subscriptions ?? [], inbox: (task.threadInbox ?? []).length } };
+      const breaker = state.control === "ownward" && state.operability !== "read-only"
+        ? (await import("./heartbeat-breaker.ts")).getBreakerIncident()
+        : null;
+      return json(tailMessages({ ...shown, cwd, extraDirs, ...(breaker && { breaker }) }, tail));
     } catch (e) { return sessionError(e); }
+  }
+  // ---- 工作看板：一件事的详情（结论 / 各段产物 / 时间线），只读 ----
+  // ---- 工作看板：「一件事」的服务端投影（src/work-items.ts）。Web / 移动端 / 飞书读同一份 ----
+  if (req.method === "GET" && p === "/api/work/items") {
+    const W = await import("./work-items.ts"), role = url.searchParams.get("role") || "", since = url.searchParams.get("since");
+    if (since !== null) {
+      const delta = await W.workItemsDelta(since, role);
+      return delta ? json(delta) : json({ ok: false, msg: "since 要是上一份的 generatedAt（ISO 时间）", errorCode: "WORK_SINCE_INVALID" }, 400);
+    }
+    const snap = await W.workItemsSnapshot();
+    if (!role) return json(snap);
+    const items = W.filterByRole(snap.items, role);
+    return json({ items, columns: W.workColumns(items), generatedAt: snap.generatedAt });
+  }
+  if (p === "/api/work/items/seen") {
+    if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);
+    const body = await req.json().catch(() => null) as { ids?: unknown } | null;
+    const ids = Array.isArray(body?.ids) ? body!.ids.filter((x): x is string => typeof x === "string" && !!x).slice(0, 500) : [];
+    if (!ids.length) return json({ ok: false, msg: "缺 ids" }, 400);
+    const r = await (await import("./work-items.ts")).markWorkItemsSeen(ids);
+    // 一张都没对上（卡已经不在看板上）要说出来，不回假 ok（规则 9）
+    if (!r.marked.length) return json({ ok: false, errorCode: "WORK_ITEM_GONE", msg: "这些卡已经不在看板上", ...r }, 409);
+    return json({ ok: true, ...r });
+  }
+  // 对这件事补一句（不当作追问发出去）：只记成一条 notice，agent 下一轮开头读到。P2「对这件事补一句」输入框的后端
+  if (req.method === "POST" && p.startsWith("/api/work/items/") && p.endsWith("/note")) {
+    let id = "";
+    try { id = decodeURIComponent(p.slice("/api/work/items/".length, -"/note".length)); } catch { return json({ ok: false, msg: "id 不合法" }, 400); }
+    const body = await req.json().catch(() => null) as { text?: unknown; source?: unknown } | null;
+    const r = await workItemNote(id, body ?? {});
+    return json(r.body, r.status);
+  }
+  if (req.method === "GET" && p.startsWith("/api/work/items/")) {
+    let id = "";
+    try { id = decodeURIComponent(p.slice("/api/work/items/".length)); } catch { return json({ ok: false, msg: "id 不合法" }, 400); }
+    const r = await workItemDetail(id);
+    return json(r.body, r.status);
+  }
+  // 旧接口保留一个版本：转调新接口，只回原来的 { ok, item }
+  if (p === "/api/work/item") {
+    const r = await workItemDetail(url.searchParams.get("id") || "");
+    return json(r.body.ok ? { ok: true, item: r.body.item } : r.body, r.status);
   }
   if (p === "/api/system/session-migration-report") {
     const id = url.searchParams.get("id") || "";
@@ -966,8 +1015,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const body = await req.json() as { id: string; full: boolean };
     try {
       const receipt = (await (await sessionService(body.id)).service.setAccess(body.id, body.full ? "full-access" : "workspace")) || null;
-      // claude/codebuddy 的权限是审批（逐条问 ↔ 全部放行），不是沙箱；轮次里放开时本轮挂着的审批已当场放行，之后的由审批投影收掉
-      const approvals = receipt?.providerId === "claude" || receipt?.providerId === "codebuddy";
+      // claude/codebuddy/agy 的权限是审批（逐条问 ↔ 全部放行），不是沙箱；轮次里放开时本轮挂着的审批已当场放行，之后的由审批投影收掉
+      const approvals = receipt?.providerId === "claude" || receipt?.providerId === "codebuddy" || receipt?.providerId === "agy";
       const msg = !receipt || !approvals ? (body.full ? "已解除沙箱，下一轮对话生效" : "已恢复沙箱，下一轮对话生效")
         : body.full ? (receipt.approved ? `已切到全部放行：${receipt.approved} 个待批请求已放行，之后不再逐条询问` : "已切到全部放行，之后不再逐条询问")
         : receipt.running ? "已恢复逐条审批，最迟下一轮起生效" : "已恢复逐条审批";
@@ -981,9 +1030,13 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     if (declared > MAX_IMAGE_BODY_BYTES) return json({ ok: false, msg: `请求体太大（${(declared / 1048576).toFixed(1)}MB）：少发几张图或先压缩` }, 413);
     const raw = await readLimitedBody(req, MAX_IMAGE_BODY_BYTES);
     if (!raw.ok) return json({ ok: false, msg: "请求体太大：少发几张图或先压缩" }, 413);
-    let body: { id: string; text: string; images?: { media_type: string; data: string }[]; clientMutationId?: string; uploadScope?: string };
+    let body: { id: string; text: string; images?: { media_type: string; data: string }[]; clientMutationId?: string; uploadScope?: string; reopen?: boolean };
     try { body = JSON.parse(raw.bin.toString("utf8")); }
     catch { return json({ ok: false, msg: "请求 JSON 不合法" }, 400); }
+    // 旧主会话曾把 vault 当工作目录，仅保留只读历史
+    if (loadTasks().some((t) => t.id === body?.id && t.kind === "role-main" && t.mainNoRepo)) {
+      return json({ ok: false, msg: "旧无仓库角色主会话仅保留只读历史，请新建对话继续。" }, 409);
+    }
     // 附件：文件不能进 stream-json，只能落盘后把绝对路径写进正文，并确保 agent 有权读那个目录。
     // 目录按 taskId 分且只授权这一层——同一会话后续再传就落进同一个已授权目录，不必反复发 add-dir。
     let uploadTrailerText = "";
@@ -1014,19 +1067,52 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       } catch (e) { return sessionError(e); }
     }
     try {
-      const r = await (await sessionService(body.id)).service.send(body.id, { text: (body.text || "") + uploadTrailerText, images: body.images || [], ...(body.clientMutationId ? { clientMutationId: body.clientMutationId } : {}) });
+      const service = (await sessionService(body.id)).service;
+      let outgoing = (body.text || "") + uploadTrailerText, sent = () => {};
+      // 流水线任务：人说的话是对这个改动的追加（重新入线 / 跑着就记下），不直接发进当前那一段；已上线拒绝。斜杠命令照常。
+      // 查询 / 调研答完了：接着最后那一段的会话聊（enterPipelineChat），人点「按流水线改」（reopen）才重新入线
+      if (!/^\/\S/.test(String(body.text || "").trim()) && loadTasks().some((t) => t.id === body.id && t.pipeline)) {
+        const PR = await import("./pipeline-runner.ts");
+        if (!PR.enterPipelineChat(body.id, body.reopen === true)) {
+          try { const r = PR.pipelineFollowUp(body.id, outgoing); if (r) return json({ ok: true, queued: false, pipeline: r.kind, msg: PR.followUpMessage(r) }); }
+          catch (e) { if (e instanceof PR.PipelineFollowUpError) return json({ ok: false, code: e.code, msg: e.message }, 409); throw e; }
+        }
+      }
+      // 普通任务：人不在时 PR 上攒下的动静（别人的评论、CI），这次说话一起带上，只当上下文
+      const ordinary = loadTasks().find((t) => t.id === body.id && t.engine && t.roleId && !t.kind && !t.pipeline && !t.verticalId);
+      let inboxKeys: string[] = [];
+      if (!/^\/\S/.test(String(body.text || "").trim()) && loadTasks().some((t) => t.id === body.id && t.threadInbox?.length)) {
+        const inbox = await import("./pr-watch-runner.ts");
+        if (ordinary) { const pending = inbox.peekThreadInbox(body.id); outgoing = pending.text + outgoing; inboxKeys = pending.keys; }
+        else outgoing = inbox.takeThreadInbox(body.id) + outgoing;
+      }
+      let collaborationSent = () => {};
+      if (ordinary) {
+        const { SessionRepository } = await import("./sessions/repository.ts"), { grantAgentTools } = await import("./agent-mcp.ts"), { loadAgentTools } = await import("./agent-tool-registry.ts");
+        const session = new SessionRepository(DATA).getByTaskId(ordinary.id);
+        if (session && (session.providerId === "claude" || session.providerId === "agy" || session.providerId === "codex")) { await loadAgentTools(); grantAgentTools(session.id, DATA, false, { kind: "task" }); }
+        const identity = JSON.stringify({ text: body.text, images: body.images ?? [], uploadScope: body.uploadScope ?? "", reopen: !!body.reopen });
+        const out = (await import("./delegation.ts")).delegationOutgoing(ordinary, outgoing, DATA, body.clientMutationId, identity, inboxKeys);
+        outgoing = out.text; collaborationSent = () => { out.commit(); inboxKeys = out.inboxKeys; };
+      }
+      const r = await service.send(body.id, { text: outgoing, images: body.images || [], ...(ordinary ? { solo: true } : {}), ...(body.clientMutationId ? { clientMutationId: body.clientMutationId } : {}) });
+      if (!r?.queued) sent();
+      collaborationSent();
+      if (ordinary) (await import("./pr-watch-runner.ts")).acknowledgeThreadInbox(ordinary.id, inboxKeys);
       return json({ ok: true, queued: r?.queued ?? false, msg: r?.queued ? "已加入队列，本轮结束自动发送" : "已发送", ...(r?.commandId ? { commandId: r.commandId, runId: r.runId } : {}) });
     } catch (e) { return sessionError(e); }
   }
   if(req.method==="POST"&&p==="/api/dev/handoff"){
-    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
-    if(!body.id||!body.providerId||!["claude","codex","codebuddy"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
+    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
+    if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
+    if(body.providerId!=="claude"&&loadTasks().some((t)=>t.id===body.id&&(t.kind==="role-main"||t.kind==="org-main")))return json({ok:false,msg:"主会话试点只支持 Claude：换引擎后就没有开任务的工具了"},400);
     try{const result=await(await sessionService(body.id)).service.handoff(body.id,{providerId:body.providerId,...(body.model?{model:body.model}:{}),...(body.effort?{effort:body.effort}:{}),...(body.reason?{reason:body.reason}:{}),...(body.confirmUnknownOutcome===true?{confirmUnknownOutcome:true}:{})});return json({ok:true,msg:(result as {inPlace?:boolean}).inPlace?`已就地切换${body.model?` 模型 ${body.model}`:""}${body.effort?` 深度 ${body.effort}`:""}，下一轮生效`:`已接力到 ${body.providerId}`,...result});}catch(e){return sessionError(e);}
   }
   // 分叉：带着完整上下文新开一个任务会话，原会话不受影响（不打断、不抢输入权）
   if(req.method==="POST"&&p==="/api/dev/fork"){
     const body=await req.json().catch(()=>({})) as {id?:string};
     if(!body.id)return json({ok:false,msg:"缺 id"},400);
+    if(loadTasks().some((t)=>t.id===body.id&&(t.kind==="role-main"||t.kind==="org-main")))return json({ok:false,msg:"主会话不能分叉，要开新活让它开任务"},400);
     try{const{forkTask}=await import("./dispatch.ts");const task=await forkTask(body.id);return json({ok:true,msg:"已分叉到新会话，原会话不受影响",task});}catch(e){return sessionError(e);}
   }
   // 同 Provider 就地改模型/思考深度（不接力、不重放历史）。/model、/effort 斜杠命令和会话配置弹窗都打这里。
@@ -1048,6 +1134,27 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     }
     catch(e){return sessionError(e);}
   }
+  // 决策卡（外接扩展开的带选项的行动项）：人点了哪个，结掉这张卡，再回调扩展的 /api/verticals/<source>/decision
+  if (req.method === "POST" && p === "/api/actions/choose") {
+    const body = await req.json().catch(() => ({})) as { id?: string; option?: string; source?: string };
+    const r = await chooseActionOption(body);
+    return json(r.body, r.status);
+  }
+  if (req.method === "POST" && p === "/api/tasks/unsubscribe") {
+    const body = await req.json().catch(() => ({})) as { id?: string; key?: string };
+    const ok = (await import("./pr-watch-runner.ts")).unsubscribe(String(body.id || ""), String(body.key || ""));
+    return json({ ok, msg: ok ? "已退订：这个 PR 的动静不再进这个任务" : "没有这条订阅" }, ok ? 200 : 404);
+  }
+  if (req.method === "POST" && p === "/api/pipeline/released") {
+    const body = await req.json().catch(() => ({})) as { id?: string; source?: string };
+    const r = (await import("./pipeline-runner.ts")).markReleased(String(body.id || ""), "user", noticeSource(body.source));
+    return json(r, r.ok ? 200 : 409);
+  }
+  if (req.method === "POST" && p === "/api/pipeline/retry") {
+    const body = await req.json().catch(() => ({})) as { id?: string; reason?: string; source?: string };
+    const r = (await import("./pipeline-runner.ts")).retryPipeline(String(body.id || ""), { reason: typeof body.reason === "string" ? body.reason : "", source: noticeSource(body.source) });
+    return json(r, r.ok ? 200 : 409);
+  }
   if (req.method === "POST" && p === "/api/dev/interrupt") {
     const body = await req.json() as { id: string };
     try {
@@ -1060,20 +1167,151 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     try {
       const result = await (await sessionService(body.id)).service.acquireControl(body.id, body.action === "take" ? "ownward" : "observing");
       const control = result.control;
-      return json({ ok: true, control, msg: control === "ownward" ? "已接管输入权" : "已释放（回到只旁观）" });
+      const msg = control === "ownward"
+        ? "已接管输入权"
+        : result.deferred
+          ? "已释放（本轮结束后将断开后台进程，再在终端恢复）"
+          : "已释放（回到只旁观）";
+      return json({ ok: true, control, ...(result.deferred ? { deferred: true } : {}), msg });
     } catch (e) { return sessionError(e); }
   }
-  if (req.method === "POST" && p === "/api/dev/decision") {
-    // remember: "session" | "global" | null —— 「总是批准」时记忆成自动批准规则
-    const body = await req.json() as { id: string; requestId: string; allow: boolean; message?: string; remember?: "session" | "global" | null };
-    try { const receipt = await (await sessionService(body.id)).service.respondApproval(body.id, body.requestId, { allow: body.allow, ...(body.message ? { message: body.message } : {}), remember: body.remember ?? null }); return json({ ok: true, msg: "已提交", ...(receipt || {}) }); }
-    catch (e) { return sessionError(e); }
+  // ---- 审批（kernel/approval：一条审批一个 Decision，唯一的人工入口是 POST /api/decisions/:id） ----
+  if (req.method === "GET" && p === "/api/decisions") {
+    const { approvalService, parseDecisionsLimit, DECISIONS_LIMIT_MAX } = await import("./kernel/approval/service.ts");
+    const raw = url.searchParams.get("state"), taskId = url.searchParams.get("taskId");
+    const state = raw === "pending" || raw === "decided" || raw === "expired" ? raw : null;
+    if (raw && !state) return json({ ok: false, msg: "state 只能是 pending / decided / expired", errorCode: "DECISION_STATE_INVALID" }, 400);
+    const limit = parseDecisionsLimit(url.searchParams.get("limit"));
+    if (limit === null) return json({ ok: false, msg: `limit 只能是 1–${DECISIONS_LIMIT_MAX} 的整数`, errorCode: "DECISION_LIMIT_INVALID" }, 400);
+    const page = approvalService().listPage({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}), limit });
+    // 截断要可观测（守则 9）：总条数放响应头，响应体仍是数组，旧客户端不受影响
+    const res = json(page.items); res.headers.set("X-Total-Count", String(page.total)); return res;
+  }
+  if (p.startsWith("/api/decisions/")) {
+    const { approvalService } = await import("./kernel/approval/service.ts");
+    let id: string; try { id = decodeURIComponent(p.slice("/api/decisions/".length)); } catch { return json({ ok: false, msg: "id 非法", errorCode: "DECISION_ID_INVALID" }, 400); }
+    if (req.method === "GET") { const d = approvalService().get(id); return d ? json(d) : json({ ok: false, msg: "审批不存在", errorCode: "DECISION_NOT_FOUND" }, 404); }
+    if (req.method === "POST") {
+      const body = await req.json().catch(() => ({})) as { choice?: unknown; answer?: unknown; remember?: unknown; via?: unknown };
+      try { const decision = await approvalService().decide(id, body, decisionVia(body.via, "web")); return json({ ok: true, msg: "已提交", decision }); }
+      catch (e) { return decisionError(e); }
+    }
+  }
+  if (req.method === "POST" && p === "/api/dev/approval-mode") {
+    // 会话审批档位：ask（策略能答的策略答）/ never（每条都问人）/ all-access（= set-access full，要 architecture.allowFullAccess）
+    const body = await req.json().catch(() => ({})) as { id?: unknown; mode?: unknown };
+    const { parseApprovalMode } = await import("./kernel/approval/decision.ts");
+    const mode = parseApprovalMode(body.mode);
+    if (typeof body.id !== "string" || !mode) return json({ ok: false, msg: "缺 id，或 mode 不是 ask / never / all-access", errorCode: "APPROVAL_MODE_INVALID" }, 400);
+    const { approvalService } = await import("./kernel/approval/service.ts");
+    try {
+      const r = await approvalService().setMode(body.id, mode);
+      const label = { ask: "逐条判断（策略能答的自动答）", never: "每条都问我", "all-access": "全部放行" }[mode];
+      return json({ ok: true, msg: `已切到「${label}」${r.approved ? `：${r.approved} 个待批请求已放行` : ""}`, ...r });
+    } catch (e) { return decisionError(e); }
+  }
+
+  // ---- 用量统计（设置页「用量」）：台账 src/usage-stats.ts，从 runner journal 的 turn 级 usage 增量投影 ----
+  if (req.method === "GET" && p === "/api/stats") {
+    const { parseStatsDays, STATS_SWEEP_MAX_AGE_MS, sweepUsage, usageStats } = await import("./usage-stats.ts");
+    await sweepUsage({ maxAgeMs: STATS_SWEEP_MAX_AGE_MS });   // 自己兜错（删库重建 + 日志），不抛
+    try { return json(await usageStats({ days: parseStatsDays(url.searchParams.get("days")) })); }
+    catch (e) { log(`usage stats: 统计失败（${e instanceof Error ? e.message : e}）`); return json({ ok: false, msg: "用量统计暂时算不出来，稍后再试", errorCode: "USAGE_STATS_FAILED" }, 500); }
+  }
+  // ---- 主助手（大总管）：你说一句话，它派给合适的角色（src/assistant.ts） ----
+  if (req.method === "GET" && p === "/api/assistant") {
+    const { assistantState, assistantControlState } = await import("./assistant.ts");
+    const control = await assistantControlState();
+    return json({ ...assistantState(Math.min(500, Math.max(1, parseInt(url.searchParams.get("limit") || "200", 10) || 200))), ...control });
+  }
+  if (req.method === "POST" && p === "/api/assistant/control") {
+    const body = await req.json().catch(() => null) as { action?: unknown; target?: unknown; confirm?: unknown } | null;
+    if (!body || typeof body.target !== "string" || !/^[\w.:-]{1,128}$/.test(body.target)
+        || (body.action !== "stop" && body.action !== "withdraw" && (body.action !== "resolve" || body.confirm !== "MARK_UNKNOWN_OUTCOME"))) {
+      return json({ ok: false, msg: "缺少有效的会话操作、目标或确认" }, 400);
+    }
+    const target = body.target;
+    const { mutateAssistantTurn } = await import("./assistant.ts");
+    try {
+      const r = await mutateAssistantTurn(body.action === "resolve" ? { action: "resolve", target, confirm: "MARK_UNKNOWN_OUTCOME" } : { action: body.action, target });
+      return json(r, r.ok ? 200 : 409);
+    } catch (e) {
+      if ((e as { code?: string })?.code === "SESSION_RUN_CHANGED") return json({ ok: false, errorCode: "SESSION_RUN_CHANGED", msg: "这轮已结束或已切换，请查看最新状态" }, 409);
+      return sessionError(e);
+    }
+  }
+  // 主助手两条发送路都收图（2026-11-05 用户点名：主会话 / 角色直派都发不了图）：先按带图上限读，同 /api/dev/send
+  const readAssistantBody = async (): Promise<Record<string, unknown> | Response> => {
+    const { MAX_IMAGE_BODY_BYTES } = await import("./image-input.ts");
+    const declared = Number(req.headers.get("content-length") || 0);
+    if (declared > MAX_IMAGE_BODY_BYTES) return json({ ok: false, msg: `请求体太大（${(declared / 1048576).toFixed(1)}MB）：少发几张图或先压缩` }, 413);
+    const raw = await readLimitedBody(req, MAX_IMAGE_BODY_BYTES);
+    if (!raw.ok) return json({ ok: false, msg: "请求体太大：少发几张图或先压缩" }, 413);
+    try { const b = JSON.parse(raw.bin.toString("utf8")); return b && typeof b === "object" && !Array.isArray(b) ? b : {}; } catch { return {}; }
+  };
+  if (req.method === "GET" && p === "/api/assistant/image") {
+    const { assistantImageFile } = await import("./assistant.ts");
+    const f = assistantImageFile(url.searchParams.get("msg") || "", Number(url.searchParams.get("i") || -1));
+    if (!f) return new Response("not found", { status: 404 });
+    return new Response(Bun.file(f.path), { headers: { "Content-Type": f.mediaType, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" } });
+  }
+  if (req.method === "POST" && p === "/api/assistant/send") {
+    const got = await readAssistantBody();
+    if (got instanceof Response) return got;
+    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; answers?: unknown };
+    const { assistantImagesOf, assistantNew, assistantSend, isNewConversationCommand, textForSend } = await import("./assistant.ts");
+    // 主助手里打 /new、/clear：开新对话（不发给主会话当普通话——以前它被原样透传给 CLI，界面上看不出重开没有）
+    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length)) { const r = await assistantNew(); return json(r, r.ok ? 200 : 409); }
+    // 重发：正文以线程里那句的原文为准（界面拿到的是截到 PAYLOAD_TEXT 的那份，见 textForSend）
+    const text = textForSend(typeof body.text === "string" ? body.text : "", typeof body.resendOf === "string" ? body.resendOf : undefined);
+    const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
+    // answers：ask_user 卡上点「提交」发的（{ askId, picks }）；同一张卡再交回原来那句，不再发给主会话
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf);
+    return json(r, r.ok ? 200 : 400);
+  }
+  if (req.method === "POST" && p === "/api/assistant/new") {
+    const { assistantNew } = await import("./assistant.ts");
+    const r = await assistantNew();
+    return json(r, r.ok ? 200 : 409);
+  }
+  if (req.method === "POST" && p === "/api/assistant/dispatch-role") {
+    const got = await readAssistantBody();
+    if (got instanceof Response) return got;
+    const body = got as { roleId?: unknown; text?: unknown; images?: unknown };
+    if (typeof body.roleId !== "string" || typeof body.text !== "string") return json({ ok: false, msg: "缺 roleId / text" }, 400);
+    const { dispatchToRole } = await import("./assistant.ts");
+    const r = await dispatchToRole(body.roleId, body.text, body.images);
+    return json(r, r.ok ? 200 : 409);
+  }
+  if (req.method === "POST" && p === "/api/assistant/role-proposal") {
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json({ ok: false, msg: "角色建议请求格式不对" }, 400);
+    const { confirmRoleProposal } = await import("./role-proposals.ts");
+    const r = await confirmRoleProposal(body as Record<string, unknown>);
+    return json(r, r.ok ? 200 : 409);
+  }
+  if (req.method === "POST" && p === "/api/assistant/choose") {
+    const body = await req.json().catch(() => ({})) as { askId?: unknown; roleId?: unknown };
+    if (typeof body.askId !== "string" || typeof body.roleId !== "string") return json({ ok: false, msg: "缺 askId / roleId" }, 400);
+    const { assistantChoose } = await import("./assistant.ts");
+    const r = await assistantChoose(body.askId, body.roleId);
+    return json(r, r.ok ? 200 : 409);
   }
 
   // ---- 自动批准规则（三态审批的「总是批准」记忆管理） ----
   if (p === "/api/approvals") {
-    const { listRules } = await import("./approval.ts");
-    return json(listRules());
+    // hits = 审计里 by=rule 的自动放行次数（老审计按 kind+pattern+作用域对上，见 ruleHitCounts）
+    const { listRules, ruleHitCounts } = await import("./approval.ts");
+    const rules = listRules(), hits = ruleHitCounts(rules);
+    // origin：在哪件事里批的（W6 起记的规则带 taskId）——任务表里还查得到就带上标题 / 角色 / 项目，设置页「批于」列直接显示并链到那件事
+    const { loadTasks } = await import("./dispatch.ts");
+    const tasks = new Map(loadTasks().map((t) => [t.id, t] as const));
+    const origin = (taskId: string | undefined) => {
+      if (!taskId) return {};
+      const t = tasks.get(taskId);
+      return { origin: { taskId, ...(t?.title || t?.task ? { title: (t.title || t.task).slice(0, 80) } : {}), ...(t?.roleName ? { roleName: t.roleName } : {}), ...(t?.project ? { project: t.project } : {}) } };
+    };
+    return json(rules.map((r) => ({ ...r, hits: hits.get(r.id) ?? 0, ...origin(r.taskId) })));
   }
   if (req.method === "POST" && p === "/api/approvals/revoke") {
     const body = await req.json() as { id: string };
@@ -1081,13 +1319,38 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const ok = revokeRule(body.id);
     return json({ ok, msg: ok ? "已撤销" : "规则不存在或已撤销" }, ok ? 200 : 404);
   }
+  if (req.method === "POST" && p === "/api/approvals/revoke-many") {
+    // 设置页「导出旧规则并清空」/「全部撤销」：按 id 批量撤，一次读改写 + 备份 + 一条审计（approval.ts revokeRules）
+    const body = await req.json().catch(() => ({})) as { ids?: unknown };
+    const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string" && !!x) : null;
+    if (!ids || !ids.length) return json({ ok: false, msg: "缺 ids（要撤销的规则 id 列表）", errorCode: "APPROVAL_IDS_REQUIRED" }, 400);
+    const { revokeRules } = await import("./approval.ts");
+    const r = revokeRules(ids, "web");
+    return json({ ok: true, msg: r.revoked ? `已撤销 ${r.revoked} 条` : "没有可撤销的规则（都已撤销）", ...r });
+  }
 
-  // ---- 会话旁观（CC ~/.claude/projects + codex ~/.codex[-alt]/sessions 合并） ----
+  // ---- 会话旁观（CC ~/.claude/projects + codex ~/.codex[-alt]/sessions + agy ~/.gemini/antigravity-cli/brain 合并） ----
   if (p === "/api/cc/sessions") {
     const { listCcSessions } = await import("./cc-sessions.ts");
     const { listCodexSessions } = await import("./codex-sessions.ts");
+    const { listAgySessions } = await import("./agy-sessions.ts");
     const { devObservationDto } = await import("./kernel/sessions/dev-observation.ts");
-    const all = [...listCcSessions(), ...listCodexSessions()].sort((a, b) => b.mtime - a.mtime);
+    let agy = listAgySessions();
+    if (agy.length) {
+      // Ownward 自己派发的 agy-bg 或已接管成任务卡的 agy 会话已有正式任务卡片，不在「旁观外部会话」里重复列出
+      try {
+        const { SessionRepository } = await import("./sessions/repository.ts");
+        const taskIds = new Set(loadTasks().map((t) => t.id));
+        const owned = new Set<string>();
+        for (const s of new SessionRepository(DATA).list()) {
+          if (s.providerId !== "agy" || s.archive || !s.taskIds.some((tid) => taskIds.has(tid))) continue;
+          if (s.nativeRef) owned.add(s.nativeRef);
+          for (const prev of s.previousRefs ?? []) owned.add(prev);
+        }
+        if (owned.size) agy = agy.filter((x) => !owned.has(x.conversationId));
+      } catch { /* 读取失败不挡旁观列表 */ }
+    }
+    const all = [...listCcSessions(), ...listCodexSessions(), ...agy].sort((a, b) => b.mtime - a.mtime);
     return json(all.map((meta: any) => devObservationDto(meta)));
   }
   if (req.method === "POST" && p === "/api/cc/adopt-capability") {
@@ -1103,13 +1366,19 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (p === "/api/cc/session") {
     const id = url.searchParams.get("id") || "";
     const after = parseInt(url.searchParams.get("after") || "0", 10);
+    const revision = url.searchParams.get("revision");
     try {
+      const { readDevObservation } = await import("./kernel/sessions/dev-observation.ts");
       if (id.startsWith("cdx:")) {
         const { codexSessionPath, readCodexMessages } = await import("./codex-sessions.ts");
-        return json(readCodexMessages(codexSessionPath(id), after));
+        return json(readDevObservation(codexSessionPath(id), after, revision, readCodexMessages));
+      }
+      if (id.startsWith("agy:")) {
+        const { agySessionPath, readAgyMessages } = await import("./agy-sessions.ts");
+        return json(readDevObservation(agySessionPath(id), after, revision, readAgyMessages));
       }
       const { ccSessionPath, readCcMessages } = await import("./cc-sessions.ts");
-      return json(readCcMessages(ccSessionPath(id), after));
+      return json(readDevObservation(ccSessionPath(id), after, revision, readCcMessages));
     } catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 404); }
   }
   if (req.method === "POST" && p === "/api/cc/harvest") {
@@ -1195,17 +1464,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const artifact = getStageArtifact(url.searchParams.get("id") || "");
     return artifact ? json(artifact) : json({ ok: false, msg: "未找到该草稿产物" }, 404);
   }
-  if (req.method === "POST" && p === "/api/actions/stage/run") {
-    // 手动「现在就备一份」：跳过 settleMin，日预算照守
-    const body = await req.json().catch(() => null) as { id?: string } | null;
-    if (!body?.id || typeof body.id !== "string") return json({ ok: false, msg: "缺 id" }, 400);
-    const { runStaging } = await import("./staging.ts");
-    const r = await runStaging({ actionId: body.id });
-    const action = listActions(true).find((a) => a.id === body.id);
-    if (!action) return json({ ok: false, msg: "行动项不存在" }, 404);
-    if (r.status !== "staged") return json({ ok: false, status: r.status, msg: r.error || "该行动项当前不能预处理", stage: action.stage }, r.status === "no_candidates" ? 409 : 200);
-    return json({ ok: true, stage: action.stage });
-  }
   if (req.method === "POST" && p === "/api/actions/stage/feedback") {
     const body = await req.json().catch(() => null) as { id?: string; outcome?: string } | null;
     const outcomes = ["sent_as_is", "edited", "discarded"] as const;
@@ -1226,11 +1484,16 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       if (ids.length > 500) return json({ ok: false, msg: "一次最多处理 500 条" }, 400);
       const { setActionStates } = await import("./actions.ts");
       const n = setActionStates(ids, body.state, body.snoozeMin || 120);
+      const { broadcastInbox } = await import("./server.ts");
+      broadcastInbox("actions");
       // 勾选后被别处收掉的按认不到处理：告诉用户实际改了几条，不假装全成功
       return json({ ok: n > 0, changed: n, msg: n === ids.length ? `${label} ${n} 条` : n ? `${label} ${n} 条（另 ${ids.length - n} 条已不在待办中）` : "选中的行动项都已不在待办中" });
     }
     if (!body.id) return json({ ok: false, msg: "缺 id" }, 400);
-    return json({ ok: setActionState(body.id, body.state, body.snoozeMin || 120), msg: label });
+    const ok = setActionState(body.id, body.state, body.snoozeMin || 120);
+    const { broadcastInbox } = await import("./server.ts");
+    broadcastInbox("actions");
+    return json({ ok, msg: label });
   }
   if (req.method === "POST" && p === "/api/actions/investigate") {
     // 一键排查：派一个后台任务查根因，task id 回填到 ref——已经挂着任务的不重复派
@@ -1254,20 +1517,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     patchActionRef(action.id, { task_id: task.id, investigated_at: new Date().toISOString() });
     log(`workbench: investigate ${action.id} → task ${task.id}`);
     return json({ ok: true, taskId: task.id });
-  }
-
-  // ---- 助理货架（心跳的建议/风险/规律观察；采纳=人点了才派任务/开行动项） ----
-  if (req.method === "GET" && p === "/api/shelf") {
-    const { listShelfItems } = await import("./shelf.ts");
-    return json(listShelfItems());
-  }
-  if (req.method === "POST" && (p === "/api/shelf/dismiss" || p === "/api/shelf/adopt")) {
-    const body = await req.json().catch(() => null) as { id?: string } | null;
-    if (!body?.id || typeof body.id !== "string") return json({ ok: false, msg: "缺 id" }, 400);
-    const S = await import("./shelf.ts");
-    if (p === "/api/shelf/dismiss") { S.dismissShelfItem(body.id); return json({ ok: true }); }
-    const r = await S.adoptShelfItem(body.id);
-    return json(r, r.ok ? 200 : 409);
   }
 
   // ---- 本周长效目标（memory/goals.md 的待办；只翻勾选，不改正文） ----
@@ -1296,19 +1545,21 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
 
     const PM = await import("./project-memory.ts");
     if (req.method === "GET" && p === "/api/roles") {
-      const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" });
-      // types/projectTargets 一并下发：前端的类型枚举与晋升目标不许自己写一份平行常量
+      const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" }).map((r: any) =>
+        r.type === "project" && r.primaryProject && !r.conflict && r.status !== "archived"
+          ? { ...r, pendingCandidates: PM.countProjectCandidates(r.primaryProject, r.scope) } : r)
+        .map((r: any) => {
+          if (r.conflict || r.status !== "active") return r;
+          return { ...r, mainSession: false, mainTaskId: "", mainCanDiscard: false };
+        });
       return json({
         ok: true, roles, icons: R.ROLE_ICONS, targets: R.PROMOTE_TARGETS,
         types: R.ROLE_TYPES, projectTargets: PM.PROJECT_PROMOTE_TARGETS,
-        // 客户端能力探测：/api/work 收 role 键（老 daemon 的键白名单会把它整包 400），自动匹配开没开。
-        // 手机端按这两个字段决定画不画「角色」那一节——老 daemon 也有 /api/roles，光看接口在不在分不出来
         dispatchRole: true, autoRole: cfg.dispatch?.autoRole !== false,
       });
     }
     if (req.method === "POST" && p === "/api/roles") {
       const b = await body();
-      // 领域角色只能走 /api/roles/domain（它负责建虚拟项目、避开仓库的 slug）；通用接口不许把角色标成 domain
       if (b && (b as any).origin === "domain") return json({ ok: false, msg: "领域角色请用「新建领域角色」创建" }, 400);
       return b ? out(R.createRole(b)) : json({ ok: false, msg: "请求体不是 JSON" }, 400);
     }
@@ -1392,7 +1643,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
         const since = Date.now() - 90 * 86400_000;
         const byTask = new Map<string, { dirs: Set<string>; at: string }>();
         for (const t of loadTasks()) {
-          if (t.kind === "routine" || t.kind === "evolve" || !(Date.parse(t.startedAt) > since)) continue;
+          if (t.kind === "routine" || t.kind === "evolve" || t.kind === "role-main" || t.kind === "org-main" || !(Date.parse(t.startedAt) > since)) continue;
           byTask.set(t.id, { dirs: new Set([t.projectDir, ...(t.extraDirs ?? [])].filter(Boolean)), at: t.startedAt });
         }
         try {
@@ -1428,6 +1679,12 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
         projectCandidates: pc?.ok ? pc.candidates : [],
         // 项目目录没了（被删/改名）也如实说，不装作"这个项目没有候选"
         projectCandidatesMsg: pc && !pc.ok ? pc.msg : "",
+        // 最近自动记入 decisions.md 的（自己开发记录里来的决策）：给人一个撤销的地方
+        autoDecisions: (() => {
+          if (r.role.type !== "project" || !r.role.primaryProject) return [];
+          const a = PM.listAutoDecisions(r.role.primaryProject, r.role.scope);
+          return a.ok ? a.decisions : [];
+        })(),
       });
     }
     const roleUpdate = p.match(/^\/api\/roles\/([\w-]+)\/update$/);
@@ -1486,13 +1743,21 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
         }));
       }
     }
-    const projCandBatch = p.match(/^\/api\/roles\/([\w-]+)\/project-candidates\/dismiss-batch$/);
+    const projCandBatch = p.match(/^\/api\/roles\/([\w-]+)\/project-candidates\/(dismiss|accept)-batch$/);
     if (req.method === "POST" && projCandBatch) {
       const e = expertOf(projCandBatch[1]);
       if (!e.ok) return out(e);
       const b = await body() as { ids?: unknown } | null;
       if (!b) return json({ ok: false, msg: "请求体不是 JSON" }, 400);
-      return out(PM.dismissProjectCandidates(e.role.primaryProject, e.role.scope, b.ids));
+      return out(projCandBatch[2] === "accept"
+        ? PM.acceptProjectCandidates(e.role.primaryProject, e.role.scope, b.ids)
+        : PM.dismissProjectCandidates(e.role.primaryProject, e.role.scope, b.ids));
+    }
+    const autoUndo = p.match(/^\/api\/roles\/([\w-]+)\/auto-decisions\/([\w-]+)\/undo$/);
+    if (req.method === "POST" && autoUndo) {
+      const e = expertOf(autoUndo[1]);
+      if (!e.ok) return out(e);
+      return out(PM.undoAutoDecision(e.role.primaryProject, e.role.scope, autoUndo[2]));
     }
     const projCandAct = p.match(/^\/api\/roles\/([\w-]+)\/project-candidates\/([\w-]+)\/(promote|dismiss)$/);
     if (req.method === "POST" && projCandAct) {
@@ -1505,115 +1770,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: false, msg: `未知的角色接口：${req.method} ${p}` }, 404);
   }
 
-  // ---- AI 对话 ----
-  // 列表里的 roleId/projectIds 直接来自 chat JSON（旧对话没有这两个键=普通对话）
-  if (p === "/api/chat/list") return json(listChats());
-  if (p === "/api/chat/messages") {
-    const c = getChat(url.searchParams.get("id") || "");
-    // binding 是派生信息（角色名/颜色/真正会注入的项目），角色没了标 missing
-    return c ? json({ ...c, binding: await chatBinding(c) }) : json({ ok: false, msg: "会话不存在" }, 404);
-  }
-  if (p === "/api/chat/providers") return json(providers());
   // 派发 / 会话重配用的 Provider 能力目录：Codex 部分来自 CLI 的官方模型缓存，客户端内置表只是兜底
   if (p === "/api/providers/catalog") return json(await (await import("./provider-catalog.ts")).providerCatalog());
-  // 附件只读接口：id 白名单在 readChatImage 里（必须出现在这个对话的消息中），
-  // 鉴权就是外面这层（localhost Host/Origin 或远程 token），不额外开门
-  if (p === "/api/chat/image" && (req.method === "GET" || req.method === "HEAD")) {
-    const { readChatImage } = await import("./chat-images.ts");
-    const c = getChat(url.searchParams.get("chat_id") || "");
-    if (!c) return json({ ok: false, msg: "会话不存在" }, 404);
-    const a = readChatImage(c, url.searchParams.get("id") || "");
-    if (!a) return json({ ok: false, msg: "图片不存在" }, 404);
-    // 内容按 id 不可变 → 可长缓存；nosniff + 私有缓存，别让浏览器把它当别的类型执行
-    return new Response(a.bin, { headers: {
-      "Content-Type": a.mime,
-      "Content-Disposition": "inline",
-      "X-Content-Type-Options": "nosniff",
-      "Cache-Control": "private, max-age=31536000, immutable",
-    } });
-  }
-  // HEIC 前置转码（与皮肤壁纸同一条实现）：Chromium 解不了 HEIC，前端拿不到预览也编不了 base64
-  if (p === "/api/chat/convert-heic" && req.method === "POST") return heicToJpeg(req);
-  if (req.method === "POST" && p === "/api/chat/send") {
-    // 流式：NDJSON 逐行推送 {type:"delta"|"done"|"error", ...}
-    const { MAX_SEND_BODY_BYTES, validateChatImages } = await import("./chat-images.ts");
-    // 请求体先看 Content-Length：图片 base64 膨胀 4/3，超限的请求不该被 JSON.parse 拉进内存
-    const clen = Number(req.headers.get("content-length") || 0);
-    if (clen > MAX_SEND_BODY_BYTES) {
-      return json({ ok: false, msg: `请求体太大（${(clen / 1048576).toFixed(1)}MB）：少发几张图或先压缩` }, 413);
-    }
-    const raw = await readLimitedBody(req, MAX_SEND_BODY_BYTES);
-    if (!raw.ok) return json({ ok: false, msg: "请求体太大：少发几张图或先压缩" }, 413);
-    let body: {
-      chat_id?: string; text?: string; provider?: string; model?: string;
-      role_id?: string; project_ids?: string[]; images?: { media_type: string; data: string }[];
-    };
-    try { body = JSON.parse(raw.bin.toString("utf8")); }
-    catch { return json({ ok: false, msg: "请求 JSON 不合法" }, 400); }
-    // 图片校验在这里判一次拿干净 4xx（streamChat 内部还会再判一次——那里才是真正落盘的入口）
-    const iv = validateChatImages(body.images) as any;
-    if (!iv.ok) return json(iv, 400);
-    if (!body.text?.trim() && !iv.images.length) return json({ ok: false, msg: "内容为空" }, 400);
-    // 绑定先在这里判一次，非法请求拿到干净的 4xx，而不是流里一行 error（streamChat 内部还会再判一次）
-    const bind = { roleId: body.role_id, projectIds: body.project_ids };
-    const chk = await resolveChatBinding(body.chat_id ? getChat(body.chat_id) : null, bind) as any;
-    // 与 /api/roles 同一套映射：跨 scope 同 id 是 409，不是"参数写错了"的 400
-    if (!chk.ok) return json(chk, chk.code === "not_found" ? 404 : chk.code === "conflict" ? 409 : 400);
-    const gen = streamChat((body.text || "").trim(), body.chat_id, body.provider, body.model, bind, body.images);
-    const stream = new ReadableStream({
-      async start(ctrl) {
-        const enc = new TextEncoder();
-        try {
-          for await (const ev of gen) ctrl.enqueue(enc.encode(JSON.stringify(ev) + "\n"));
-        } catch (e) {
-          ctrl.enqueue(enc.encode(JSON.stringify({ type: "error", msg: String(e).slice(0, 200) }) + "\n"));
-        }
-        ctrl.close();
-      },
-    });
-    return new Response(stream, { headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache" } });
-  }
-  if (req.method === "POST" && p === "/api/chat/rename") {
-    const body = await req.json() as { id: string; title: string };
-    return json({ ok: renameChat(body.id, body.title), msg: "已重命名" });
-  }
-  if (req.method === "POST" && p === "/api/chat/delete") {
-    const body = await req.json() as { id: string };
-    return json({ ok: deleteChat(body.id), msg: "已删除" });
-  }
-  // assistant 消息 → 候选记忆：只写 _candidates，晋升是角色页上另一次人工点击（别在这里加自动晋升）。
-  // target=role（缺省，兼容旧客户端）存进角色；target=project 存进绑定项目专家的主项目。
-  if (req.method === "POST" && p === "/api/chat/save-candidate") {
-    const body = await req.json().catch(() => null) as { chat_id?: string; index?: number; text?: string; target?: string } | null;
-    if (!body?.chat_id) return json({ ok: false, msg: "缺 chat_id" }, 400);
-    const r = await saveChatCandidate(body.chat_id, body.index, body.text, body.target) as any;
-    return json(r, r.ok ? 200 : r.code === "not_found" ? 404 : r.code === "conflict" ? 409 : 400);
-  }
-
-  // ---- 邮件 ----
-  if (p === "/api/gmail/accounts") {
-    const { gmailAccounts } = await import("./sources/gmail.ts");
-    return json(gmailAccounts().map((a) => a.email));
-  }
-  if (p === "/api/gmail/inbox") {
-    try { return json(await gmailInbox(20, url.searchParams.get("account") || "all")); }
-    catch (e) { return json({ ok: false, msg: `Gmail 未授权或出错：先跑 bun scripts/gmail-auth.ts（${String(e).slice(0, 120)}）` }, 500); }
-  }
-  if (p === "/api/gmail/message") {
-    const id = url.searchParams.get("id");
-    if (!id) return json({ ok: false, msg: "缺 id" }, 400);
-    try { return json({ ok: true, ...(await gmailMessageDetail(id, url.searchParams.get("account") || undefined)) }); }
-    catch (e) { return json({ ok: false, msg: String(e) }, 500); }
-  }
-  if (req.method === "POST" && p === "/api/gmail/reply") {
-    const body = await req.json() as { id: string; text: string; account?: string };
-    if (!body.id || !body.text) return json({ ok: false, msg: "缺参数" }, 400);
-    try {
-      await gmailReply(body.id, body.text, body.account);
-      log(`workbench: gmail reply sent (${body.id})`);
-      return json({ ok: true, msg: "已回复" });
-    } catch (e) { return json({ ok: false, msg: String(e) }, 500); }
-  }
 
   return null;
 }

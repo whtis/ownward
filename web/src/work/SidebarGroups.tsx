@@ -1,0 +1,29 @@
+import { useState } from "preact/hooks";
+import { t } from "../i18n.ts";
+import { workError, workItems, workStale } from "../state/work.ts";
+import type { WorkItem } from "../types.ts";
+import { GroupBlock } from "./ListRows.tsx";
+import { sidebarGroups } from "./list-model.ts";
+import { isArchivedNow } from "../role-workspace/store.ts";
+
+export function SidebarGroups({ item, selected, onItem }: {
+  item: WorkItem | null; selected: string | null;
+  onItem: (it: WorkItem) => void;
+}) {
+  const [groups, setGroups] = useState<Record<string, boolean>>({});
+  const board = workItems.value;
+  // 归档只隐藏入口；当前会话由 WorkPage 保留，不能因 selected 的兜底行又回到未归档列表。
+  const visibleItem = (it: WorkItem) => !isArchivedNow(it.links?.sessionId || it.id, it.lastAt);
+  const list = sidebarGroups((board?.items || []).filter(visibleItem), item && visibleItem(item) ? item : null);
+  const toggle = (key: string, open: boolean) => setGroups((prev) => ({ ...prev, [key]: !open }));
+  return <>
+    <div role="status" aria-live="polite">
+      {workStale.value && <div class="nx-rw-notice">{t("列表可能过期，正在重试：{0}", workStale.value)}</div>}
+      {!board && <div class="nx-rw-loading">{workError.value ? t("看板暂时载入不了：{0}", workError.value) : t("正在载入…")}</div>}
+    </div>
+    {(board || item) && list.map((g) => {
+      const open = groups[g.key] ?? (g.key !== "done" && g.key !== "pr");
+      return <GroupBlock key={g.key} g={g} sel={selected} onOpen={onItem} disclosure={{ open, toggle: () => toggle(g.key, open) }} />;
+    })}
+  </>;
+}

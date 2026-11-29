@@ -1,0 +1,189 @@
+/* 「今日」页（DESIGN.md §7 今日页；像素值照 docs/design/v3-workbench/Today.dc.html）。颜色全部取 /style.css 的 token，类名 nx-td- 前缀。
+ * 宽屏：限宽居中 1280，左栏弹性 + 右栏 360，列间 20；< 1100 单列。分区落在磨砂/实底 --surface-1 面板，内部卡片 --surface-2；整屏只有「需要你」用暖色。 */
+.nx-today { padding: 20px 32px 32px; }
+.nx-td-wrap { width: 100%; max-width: 1280px; margin: 0 auto; }
+.nx-today[data-today-view="calendar"] .nx-td-wrap { max-width: 1440px; }
+
+/* ---- 页头：单行收拢日期、倒计时、视图切换与快捷操作 ---- */
+.nx-td-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px;
+  margin-bottom: 20px; padding: 12px 16px;
+  background: var(--surface-1); border: 1px solid var(--border-subtle); border-radius: var(--radius-panel);
+}
+.nx-td-head-main { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.nx-td-date { margin: 0; font-size: 20px; font-weight: 600; line-height: 1.3; letter-spacing: -.01em; color: var(--text-primary); }
+.nx-td-sub { font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.nx-td-head-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.nx-td-view { display: inline-flex; margin: 0; }
+.nx-td-note { display: flex; gap: 6px; align-items: center; }
+.nx-td-note .nx-search { width: min(320px, 52vw); height: 28px; padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); }
+
+/* ---- 跨区单行直达条（工作待处理 / 定时排期状态，不重复铺卡片） ---- */
+.nx-td-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+.nx-td-pill {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 12px;
+  background: var(--surface-1); border: 1px solid var(--border-subtle); border-radius: var(--radius-row);
+  color: var(--text-primary); font: inherit; font-size: 12.5px; cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+button.nx-td-pill:hover { background: var(--surface-hover); border-color: var(--border-default); }
+button.nx-td-pill:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+div.nx-td-pill { cursor: default; }
+.nx-td-pill-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-tertiary); }
+.nx-td-pill[data-tone="attention"] .nx-td-pill-dot { background: var(--attention); }
+.nx-td-pill[data-tone="running"] .nx-td-pill-dot { background: var(--accent); }
+.nx-td-pill[data-tone="bad"] .nx-td-pill-dot { background: var(--danger); }
+.nx-td-pill-k { font-weight: 600; color: var(--text-primary); }
+.nx-td-pill-v { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.nx-td-pill[data-tone="attention"] .nx-td-pill-v { color: var(--attention-ink); }
+.nx-td-pill[data-tone="bad"] .nx-td-pill-v { color: var(--danger); }
+.nx-td-pill-go { color: var(--text-tertiary); margin-left: 2px; }
+
+/* ---- 主布局与统一分区面板 ---- */
+.nx-td-layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; align-items: start; }
+.nx-td-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.nx-td-sec { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.nx-today .nx-td-sec {
+  padding: 16px;
+  background: var(--surface-1); border: 1px solid var(--border-subtle); border-radius: var(--radius-panel);
+}
+.nx-today .nx-td-side .nx-td-sec { padding: 14px 16px; gap: 8px; }
+
+/* 有壁纸时给面板一层柔和毛玻璃与发丝边框，留出页边与缝隙让壁纸透气 */
+html[data-wp] .nx-today .nx-td-head,
+html[data-wp] .nx-today .nx-td-pill,
+html[data-wp] .nx-today .nx-td-sec {
+  backdrop-filter: blur(16px) saturate(125%);
+  -webkit-backdrop-filter: blur(16px) saturate(125%);
+  border-color: color-mix(in srgb, var(--text-primary) 10%, transparent);
+}
+
+/* ---- 分区头：11.5/600 + 2px 竖条 + 计数 ---- */
+.nx-td-h2 { display: flex; align-items: center; gap: 8px; margin: 0; min-height: 24px; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; color: var(--text-secondary); }
+.nx-td-bar { width: 2px; height: 12px; border-radius: 2px; background: var(--border-strong); flex: none; }
+.nx-td-h2[data-attention="true"] .nx-td-bar { background: var(--attention); }
+.nx-td-h2-n { font-weight: 500; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-td-h2[data-attention="true"] .nx-td-h2-n { color: var(--attention-ink); font-weight: 600; }
+.nx-td-h2-note { font-weight: 400; color: var(--text-tertiary); }
+.nx-td-side .nx-td-bar { display: none; }
+
+/* 默认收起的组（7 天没动静的 PR、更早的行动项）：一行组头，展开后卡片照常排；不用暖色——它们不算「需要你」 */
+.nx-td-fold { display: flex; flex-direction: column; gap: 8px; }
+.nx-td-fold-h { display: flex; align-items: center; gap: 6px; min-height: 28px; border-top: 1px solid var(--border-subtle); padding-top: 8px; }
+.nx-td-fold-t { display: inline-flex; align-items: center; gap: 8px; padding: 2px 4px; border: 0; border-radius: var(--radius-control); background: none; color: var(--text-secondary); font: 600 11.5px/1.45 var(--font-ui); letter-spacing: .02em; cursor: pointer; }
+.nx-td-fold-t:hover { background: var(--surface-hover); }
+.nx-td-fold-t:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-td-fold-n { font-weight: 500; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-td-fold-chev { font-weight: 400; color: var(--text-tertiary); }
+
+/* ---- 卡片：字形 · 标题 · 理由 · 动作行（嵌套圆角：外 12，内 8） ---- */
+.nx-td-card {
+  display: flex; gap: 12px; align-items: flex-start; padding: 14px 16px;
+  background: var(--surface-2); border: 1px solid var(--border-subtle); border-radius: var(--radius-row); color: var(--text-primary);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.nx-td-card:hover { border-color: var(--border-default); }
+.nx-td-card[data-picked="true"] { background: var(--surface-active); border-color: var(--border-default); }
+.nx-td-pick { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
+.nx-td-g { width: 18px; height: 18px; flex: none; display: grid; place-items: center; margin-top: 1px; color: var(--text-tertiary); }
+.nx-td-g svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.nx-td-g[data-tone="attention"] { color: var(--attention); }
+.nx-td-g[data-tone="danger"] { color: var(--danger); }
+.nx-td-g[data-tone="ink"] { color: var(--text-primary); }
+.nx-td-body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.nx-td-ti { font-size: 13.5px; font-weight: 500; line-height: 1.45; color: var(--text-primary); overflow-wrap: anywhere; }
+.nx-td-why { margin-top: 3px; font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.nx-td-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.nx-td-acts a.nx-btn { text-decoration: none; display: inline-flex; align-items: center; }
+.nx-td-mono { font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: .01em; }
+code.nx-td-mono { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text-primary); }
+.nx-td-times { display: inline-flex; align-items: center; height: 16px; margin-left: 6px; padding: 0 5px; border-radius: 5px; background: var(--surface-3); color: var(--text-secondary); font-size: 10.5px; font-weight: 500; vertical-align: 2px; font-variant-numeric: tabular-nums; }
+.nx-td-note, .nx-td-settled { margin-top: 6px; font-size: 11.5px; color: var(--text-tertiary); }
+.nx-td-head .nx-td-note { margin-top: 0; }
+.nx-td-settled { color: var(--text-secondary); }
+.nx-td-err { margin-top: 6px; font-size: 12px; color: var(--danger); }
+.nx-td-detail { margin-top: 4px; font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.nx-td-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-td-evidence { white-space: pre-wrap; }
+.nx-td-empty { padding: 10px 2px; font-size: 13px; color: var(--text-tertiary); }
+.nx-td-skeleton { height: 76px; border-radius: var(--radius-row); background: var(--surface-2); border: 1px solid var(--border-subtle); }
+.nx-td-pickbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 10px; border-radius: var(--radius-row); background: var(--surface-2); border: 1px solid var(--border-subtle); font-size: 12px; color: var(--text-secondary); position: sticky; top: 0; z-index: 1; }
+
+/* 预制草稿展开面板 */
+.nx-td-stage-preview { margin-top: 6px; font-size: 12px; color: var(--text-tertiary); border-left: 2px solid var(--border-default); padding-left: 8px; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-td-stage { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 10px; border-radius: var(--radius-row); background: var(--surface-1); border: 1px solid var(--border-subtle); }
+.nx-td-stage .nx-td-acts { margin-top: 2px; }
+.nx-td-stage-text, .nx-td-draft-text {
+  width: 100%; box-sizing: border-box; min-height: 110px; padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--bg-canvas); color: var(--text-primary); font: 13px/1.6 var(--font-ui);
+}
+.nx-td-caveat { margin: 0; padding-left: 16px; font-size: 12px; color: var(--attention-ink); }
+div.nx-td-caveat { padding-left: 0; }
+
+/* 页内确认（ConfirmButton） */
+.nx-confirm { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 2px 4px 2px 8px; border-radius: var(--radius-control); background: var(--attention-soft); }
+.nx-confirm-q { font-size: 12px; color: var(--attention-ink); }
+
+/* 主动开工规则：收在「助理观察」底下的折叠块 */
+.nx-td-pro { padding: 8px 12px; border-radius: var(--radius-row); border: 1px dashed var(--border-default); font-size: 12px; background: var(--surface-2); }
+.nx-td-pro summary { cursor: pointer; color: var(--text-secondary); font-weight: 600; font-size: 11.5px; letter-spacing: .02em; }
+.nx-td-pro-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; }
+.nx-td-pro-modes { margin-left: auto; }
+
+/* ---- 右栏：日程 / 项目 / 今天已收口 的一行 ---- */
+.nx-td-evs { display: flex; flex-direction: column; }
+.nx-td-ev {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: 10px; align-items: center;
+  width: 100%; padding: 9px 0; border-top: 1px solid var(--border-subtle); text-align: left;
+  transition: background-color 120ms ease;
+}
+.nx-td-ev:first-child { border-top: 0; padding-top: 4px; }
+.nx-td-ev:last-child { padding-bottom: 2px; }
+.nx-td-ev-btn { border-left: 0; border-right: 0; border-bottom: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; border-radius: 0; }
+.nx-today .nx-td-ev-btn { width: calc(100% + 16px); margin: 0 -8px; padding: 9px 8px; border-radius: var(--radius-control); }
+.nx-today .nx-td-ev-btn:first-child { padding-top: 6px; }
+.nx-today .nx-td-ev-btn:hover { background: var(--surface-hover); }
+.nx-td-ev-btn:hover { background: var(--surface-hover); }
+.nx-td-ev-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nx-td-ev-t { font-family: var(--font-mono); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-primary); align-self: start; padding-top: 2px; }
+.nx-td-ev-body { min-width: 0; grid-column: 2; }
+.nx-td-ev:not(:has(.nx-td-ev-t)) .nx-td-ev-body { grid-column: 1 / 3; }
+.nx-td-ev-ti { font-size: 13px; line-height: 1.4; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-td-ev-me { margin-top: 2px; font-size: 11.5px; line-height: 1.4; color: var(--text-tertiary); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-td-ev-me a { color: var(--accent); text-decoration: none; font-weight: 500; }
+.nx-td-ev-me a:hover { text-decoration: underline; }
+.nx-td-ev-r { grid-column: 3; color: var(--text-tertiary); font-size: 11px; white-space: nowrap; }
+.nx-today #nx-td-projects .nx-td-ev-r { padding: 2px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-secondary); }
+.nx-td-ev[data-ended="true"] .nx-td-ev-t, .nx-td-ev[data-ended="true"] .nx-td-ev-ti { color: var(--text-tertiary); font-weight: 400; }
+.nx-today .nx-td-ev[data-ended="true"] { opacity: .78; }
+.nx-today .nx-td-ev[data-ended="true"]:hover { opacity: 1; }
+/* 下一场即将开始的会议：整页右栏唯一柔和视觉锚点 */
+.nx-today .nx-td-ev[data-next="true"] {
+  width: calc(100% + 16px); margin: 4px -8px 2px; padding: 10px 10px;
+  background: var(--surface-2); border: 1px solid var(--border-default); border-radius: var(--radius-row);
+}
+.nx-today .nx-td-ev[data-next="true"] + .nx-td-ev { border-top-color: transparent; }
+.nx-today .nx-td-ev[data-next="true"] .nx-td-ev-t { color: var(--accent); }
+.nx-today .nx-td-ev[data-next="true"] .nx-td-ev-ti { font-weight: 500; }
+.nx-td-ev-note { padding: 8px 0; font-size: 12px; color: var(--text-tertiary); }
+.nx-td-more { align-self: flex-start; margin-top: 6px; padding: 4px 0 0; }
+
+/* Routine 草稿审阅弹窗（RoutineDraft.tsx） */
+.nx-td-draft { width: min(860px, calc(100vw - 32px)); }
+.nx-td-draft-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; }
+.nx-td-draft-text { min-height: 46vh; font-family: var(--font-mono); font-size: 12.5px; }
+.nx-td-sources summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
+.nx-td-sources pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 var(--font-mono); color: var(--text-tertiary); }
+.nx-td-draft [data-bad="true"] { color: var(--danger); }
+
+@media (max-width: 1099px) {
+  .nx-td-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .nx-today { padding: 16px 16px 28px; }
+  .nx-today .nx-td-head { padding: 12px 14px; padding-right: 50px; }
+  .nx-td-head-acts { width: 100%; margin-left: 0; }
+  .nx-td-note { flex-wrap: wrap; width: 100%; }
+  .nx-td-note .nx-search { width: 100%; }
+  .nx-td-view > button { min-height: 44px; }
+}

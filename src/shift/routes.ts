@@ -1,0 +1,62 @@
+// Shift HTTP 路由（/api/shifts CRUD + 立即运行，供 Web 设置与日历直接管理）：
+import { shiftService } from "./service.ts";
+import type { ShiftCreateInput, ShiftUpdateInput } from "./types.ts";
+
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+
+export interface ShiftRouteContext {
+  humanWriteDenial?: () => string | null;
+}
+
+export async function routeShifts(req: Request, url: URL, ctx: ShiftRouteContext = {}): Promise<Response | null> {
+  const p = url.pathname;
+  if (p !== "/api/shifts" && !p.startsWith("/api/shifts/")) return null;
+
+  if (req.method === "GET" && p === "/api/shifts") {
+    return json({ ok: true, shifts: shiftService().list() });
+  }
+
+  const deny = ctx.humanWriteDenial?.() ?? null;
+  if (deny) return json({ ok: false, msg: deny, errorCode: "HUMAN_ONLY" }, 403);
+
+  if (req.method === "POST" && p === "/api/shifts") {
+    try {
+      const body = await req.json() as ShiftCreateInput;
+      const job = shiftService().create(body);
+      return json({ ok: true, shift: job });
+    } catch (e) {
+      return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 400);
+    }
+  }
+
+  const runMatch = /^\/api\/shifts\/([A-Za-z0-9_-]{3,40})\/run$/.exec(p);
+  if (req.method === "POST" && runMatch) {
+    try {
+      const job = await shiftService().runNow(runMatch[1]!, { manual: true });
+      return json({ ok: true, shift: job });
+    } catch (e) {
+      return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 400);
+    }
+  }
+
+  const itemMatch = /^\/api\/shifts\/([A-Za-z0-9_-]{3,40})$/.exec(p);
+  if (itemMatch) {
+    const id = itemMatch[1]!;
+    if (req.method === "PATCH" || req.method === "POST") {
+      try {
+        const body = await req.json() as ShiftUpdateInput;
+        const job = shiftService().update(id, body);
+        return json({ ok: true, shift: job });
+      } catch (e) {
+        return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 400);
+      }
+    }
+    if (req.method === "DELETE") {
+      const ok = shiftService().remove(id);
+      return ok ? json({ ok: true }) : json({ ok: false, msg: "找不到该定时任务" }, 404);
+    }
+  }
+
+  return json({ ok: false, msg: "不支持的 Shift 接口" }, 405);
+}

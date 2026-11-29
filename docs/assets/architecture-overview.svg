@@ -35,7 +35,7 @@
       <rect x="95" y="316" width="234" height="84" rx="13" fill="#172f51" stroke="#376aa0"/>
       <rect x="113" y="340" width="36" height="28" rx="5" fill="#4279cd"/><path d="M120 348h22M120 355h15" stroke="#e9f5ff" stroke-width="2" stroke-linecap="round"/>
       <text x="164" y="351" font-size="17" font-weight="750" fill="#edf6ff">Web workbench</text>
-      <text x="164" y="373" font-size="12" fill="#8eadd5">tasks · sessions · notes</text>
+      <text x="164" y="373" font-size="12" fill="#8eadd5">roles · topics · notes</text>
       <rect x="95" y="417" width="234" height="84" rx="13" fill="#172f51" stroke="#376aa0"/>
       <text x="113" y="463" font-size="22" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="#61c6ff">&gt;_</text>
       <text x="164" y="452" font-size="17" font-weight="750" fill="#edf6ff">Terminal</text>
@@ -66,7 +66,7 @@
       <g font-size="14" font-weight="700" fill="#e6f3ff">
         <text x="458" y="368">Tasks</text><text x="604" y="368">Sessions</text>
         <text x="458" y="446">Actions</text><text x="604" y="446">Approvals</text>
-        <text x="458" y="524">Event bus · scheduler · policy · API</text>
+        <text x="458" y="524">Roles · Topics · Shift · Plugins</text>
       </g>
       <g font-size="11" fill="#8eb9e6">
         <text x="458" y="389">goal, status, result</text><text x="604" y="389">resume, interrupt, lease</text>
@@ -90,15 +90,15 @@
       <text x="820" y="311" font-size="13" fill="#c2bde7">the daemon survives a provider restart</text>
       <g>
         <rect x="820" y="345" width="230" height="58" rx="11" fill="#2a2d61" stroke="#6c73c3"/>
-        <circle cx="843" cy="374" r="10" fill="#587cff"/><text x="862" y="370" font-size="15" font-weight="700" fill="#f0efff">Claude Code</text><text x="862" y="388" font-size="11" fill="#b6b5e7">stream · tools · resume</text>
+        <circle cx="843" cy="374" r="10" fill="#587cff"/><text x="862" y="370" font-size="15" font-weight="700" fill="#f0efff">Antigravity (agy)</text><text x="862" y="388" font-size="11" fill="#b6b5e7">stream · MCP · takeover</text>
       </g>
       <g>
         <rect x="820" y="418" width="230" height="58" rx="11" fill="#2a2d61" stroke="#6c73c3"/>
-        <circle cx="843" cy="447" r="10" fill="#59b8ff"/><text x="862" y="443" font-size="15" font-weight="700" fill="#f0efff">Codex</text><text x="862" y="461" font-size="11" fill="#b6b5e7">handoff · scoped access</text>
+        <circle cx="843" cy="447" r="10" fill="#59b8ff"/><text x="862" y="443" font-size="15" font-weight="700" fill="#f0efff">Claude Code</text><text x="862" y="461" font-size="11" fill="#b6b5e7">stream · tools · resume</text>
       </g>
       <g>
         <rect x="820" y="491" width="230" height="58" rx="11" fill="#2a2d61" stroke="#6c73c3"/>
-        <circle cx="843" cy="520" r="10" fill="#9a8aff"/><text x="862" y="516" font-size="15" font-weight="700" fill="#f0efff">CodeBuddy</text><text x="862" y="534" font-size="11" fill="#b6b5e7">same task chain</text>
+        <circle cx="843" cy="520" r="10" fill="#9a8aff"/><text x="862" y="516" font-size="15" font-weight="700" fill="#f0efff">Codex / CodeBuddy</text><text x="862" y="534" font-size="11" fill="#b6b5e7">handoff · same task chain</text>
       </g>
     </g>
 
@@ -114,13 +114,13 @@
       <text x="1152" y="348" font-size="22" font-weight="750" fill="#f1f6ff">Vault</text>
       <text x="1152" y="375" font-size="13" fill="#9bb6db">plain Markdown</text>
       <path d="M1152 413h151M1152 448h151M1152 483h116" stroke="#3d6594" stroke-width="8" stroke-linecap="round"/>
-      <g font-size="12" fill="#a9c4e5"><text x="1152" y="535">inbox</text><text x="1201" y="535">projects/log</text><text x="1152" y="560">flights</text><text x="1201" y="560">memory</text></g>
+      <g font-size="12" fill="#a9c4e5"><text x="1152" y="535">roles</text><text x="1201" y="535">projects/log</text><text x="1152" y="560">flights</text><text x="1201" y="560">memory</text></g>
     </g>
 
     <g transform="translate(72 678)">
       <circle cx="5" cy="-4" r="5" fill="#61c6ff"/><text x="19" y="0" font-size="13" fill="#9bb4d5">Blue arrows = controlled hand-offs</text>
       <circle cx="260" cy="-4" r="5" fill="#a8a0ff"/><text x="274" y="0" font-size="13" fill="#9bb4d5">Purple = provider boundary</text>
-      <text x="1012" y="0" font-size="13" fill="#708eb9">macOS · local-first · zero runtime npm deps</text>
+      <text x="1005" y="0" font-size="13" fill="#708eb9">macOS / Linux · local-first · plain Markdown</text>
     </g>
   </g>
 </svg>

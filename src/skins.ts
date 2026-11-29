@@ -1,5 +1,5 @@
 // 皮肤存储：自定义皮肤 JSON + 壁纸资产（sha 寻址，data/skins/）。
-// 内置皮肤定义在 web/skin.js；daemon 只管自定义皮肤的增删列与资产服务。
+// 内置皮肤定义在 web/src/settings/skin-model.ts（BUILTIN_SKINS）；daemon 只管自定义皮肤的增删列与资产服务。
 // 安全边界：id/资产名严格正则（无路径拼接面）、只收 webp/jpeg/png dataURL、
 // 单图 6MB / 总量 30 个配额；图片是客户端 canvas 重编码过的（EXIF/GPS 已剥）。
 // HEIC 例外：Chromium 前端解不了，先经 convertHeicToJpeg（macOS sips）转成 jpeg

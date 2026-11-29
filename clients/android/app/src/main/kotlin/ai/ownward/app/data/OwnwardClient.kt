@@ -1,0 +1,499 @@
+package ai.ownward.app.data
+
+import ai.ownward.app.ui.tr
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/** body：失败体原文（409 DECISION_ALREADY_SETTLED 带当时那条 decision，调用方按需再解） */
+class ApiException(val code: Int, message: String, val errorCode: String? = null, val body: String = "") : IOException(message)
+
+/** 路径段编码：Decision id 是 `${taskId}:${requestId}`，work item id 带 `#`；URLEncoder 把空格编成 +，路径里得是 %20 */
+internal fun pathSeg(s: String): String = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+/** GET /api/decisions 的路径：state / taskId / limit（limit 服务端目前不认，客户端再截一次） */
+internal fun decisionsPath(state: String, taskId: String? = null, limit: Int? = null): String =
+    "/api/decisions?state=" + pathSeg(state) +
+        (taskId?.takeIf { it.isNotEmpty() }?.let { "&taskId=" + pathSeg(it) } ?: "") +
+        (limit?.let { "&limit=$it" } ?: "")
+
+internal fun fsDirsPath(path: String?): String =
+    "/api/fs/dirs" + (path?.takeIf { it.isNotBlank() }?.let {
+        "?path=" + java.net.URLEncoder.encode(it, "UTF-8")
+    } ?: "")
+
+/**
+ * ownward daemon 客户端。认证约定（src/server.ts）：
+ * - Authorization: Bearer <token>，绝不发 Origin（发了就要过 CSRF 校验）
+ * - 429 = 密码错误次数过多被封 10 分钟，不能拿旧 token 重试
+ * - 错误体统一 {ok:false, msg}，msg 是中文、可直接展示
+ */
+class OwnwardClient(private val baseUrl: String, private val token: String) {
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    // 聊天 NDJSON 流和 SSE：读超时要拉长（LLM 首 token 可能等很久）
+    private val streamHttp = http.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    private fun req(path: String): Request.Builder =
+        Request.Builder()
+            .url(baseUrl.trimEnd('/') + path)
+            .apply { if (token.isNotBlank()) header("Authorization", "Bearer $token") }  // 空 token 不发头：本地直连免鉴权，远程发空 Bearer 只会吃 401+失败限速计数
+            .header("Accept", "application/json")
+
+    private fun jsonBody(obj: JsonObject) =
+        obj.toString().toRequestBody("application/json".toMediaType())
+
+    private fun failMsg(code: Int, body: String): String {
+        val msg = runCatching { AppJson.decodeFromString<OkMsg>(body).msg }.getOrNull()
+        return if (!msg.isNullOrBlank()) msg else when (code) {
+            401 -> tr("token 无效，请检查设置", "Invalid token; check Settings")
+            429 -> tr("尝试次数过多，10 分钟后再试", "Too many attempts. Try again in 10 minutes.")
+            else -> tr("请求失败 HTTP $code", "Request failed: HTTP $code")
+        }
+    }
+
+    private suspend fun exec(rb: Request.Builder): String = withContext(Dispatchers.IO) {
+        http.newCall(rb.build()).execute().use { resp ->
+            val body = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) {
+                val errorCode = runCatching {
+                    AppJson.parseToJsonElement(body).jsonObject["errorCode"]?.jsonPrimitive?.content
+                }.getOrNull()
+                throw ApiException(resp.code, failMsg(resp.code, body), errorCode, body)
+            }
+            body
+        }
+    }
+
+    // 解码也挪出主线程：长会话的 /api/dev/messages 有好几 MB，在调用方（Poller 的主线程协程）上解会掉帧
+    private suspend inline fun <reified T> get(path: String): T {
+        val body = exec(req(path))
+        return withContext(Dispatchers.Default) { AppJson.decodeFromString<T>(body) }
+    }
+
+    private suspend inline fun <reified T> post(path: String, obj: JsonObject): T {
+        val body = exec(req(path).post(jsonBody(obj)))
+        return withContext(Dispatchers.Default) { AppJson.decodeFromString<T>(body) }
+    }
+
+    // ---- 连接检查 ----
+    suspend fun state(): StateSnapshot = get("/api/state")
+
+    // ---- 今日 ----
+    suspend fun actions(): List<Action> = get("/api/actions")
+    suspend fun actionState(id: String, state: String, snoozeMin: Int? = null): OkMsg =
+        post("/api/actions/state", buildJsonObject {
+            put("id", id); put("state", state)
+            if (snoozeMin != null) put("snoozeMin", snoozeMin)
+        })
+
+    /** 行动卡 完成 / 暂缓 / 忽略：web today/store setActionState 同一个请求体（actionStateBody：暂缓一律 120 分钟） */
+    suspend fun setActionState(id: String, state: String): OkMsg =
+        post<OkMsg>("/api/actions/state", ai.ownward.app.ui.actionStateBody(id, state)).requireOk()
+    /** 草稿发完补一刀 resolved：web StagePanel send 原样 {id, state:"resolved"}（不带 snoozeMin） */
+    suspend fun resolveAction(id: String): OkMsg =
+        post<OkMsg>("/api/actions/state", buildJsonObject { put("id", id); put("state", "resolved") }).requireOk()
+    suspend fun goals(): GoalsSummary = get("/api/goals")
+    suspend fun stewards(): StewardsResponse = get("/api/roles/stewards")
+    /** 行动卡的预制草稿正文（web today/ActionCard loadStage 同一路径） */
+    suspend fun actionStage(id: String): StageArtifact = get("/api/actions/stage?id=" + id.urlEnc())
+    /** 草稿发出去之后的质量反馈：sent_as_is | edited | discarded */
+    suspend fun stageFeedback(id: String, outcome: String): OkMsg =
+        post("/api/actions/stage/feedback", buildJsonObject { put("id", id); put("outcome", outcome) })
+    /** 飞书回复：POST /api/lark/send {chat_id, text}（失败抛 ApiException，msg 是服务端原话） */
+    suspend fun larkSend(chatId: String, text: String): OkMsg =
+        post<OkMsg>("/api/lark/send", larkSendBody(chatId, text)).requireOk()
+    /** Gmail 回信：POST /api/gmail/reply {id, text, account?} */
+    suspend fun gmailReply(id: String, text: String, account: String?): OkMsg =
+        post<OkMsg>("/api/gmail/reply", gmailReplyBody(id, text, account)).requireOk()
+
+    // ---- 来源（只读）：源没开 / 出错时服务端回 {ok:false,msg}，折成异常照实说 ----
+    suspend fun larkChats(): List<LarkChat> = list("/api/lark/chats")
+    suspend fun larkMessages(chatId: String): List<LarkMessage> = list("/api/lark/messages?chat_id=" + chatId.urlEnc())
+
+    private suspend inline fun <reified T> list(path: String): List<T> {
+        val body = exec(req(path))
+        return withContext(Dispatchers.Default) {
+            val el = AppJson.parseToJsonElement(body)
+            if (el is kotlinx.serialization.json.JsonArray) AppJson.decodeFromJsonElement<List<T>>(el)
+            else throw ApiException(200, runCatching { AppJson.decodeFromJsonElement<OkMsg>(el).msg }.getOrNull()?.ifBlank { null } ?: tr("接口返回的不是列表", "The API didn't return a list"))
+        }
+    }
+
+    suspend fun attention(): List<AttentionItem> = get("/api/attention")
+    suspend fun calendarToday(): List<Meeting> = get("/api/calendar/today")
+
+    // ---- 任务 / agent 会话 ----
+    suspend fun tasks(): List<WorkTask> = get("/api/tasks")
+    suspend fun recentSessions(): List<RecentSession> = get("/api/dev/recent")
+    /** 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null） */
+    suspend fun usage(): ProvidersUsage = get("/api/usage")
+
+    /** tail = 只要最后几条（服务端回 omitted = 前面省掉的条数）；0 = 只要元数据（审批卡之类）；null = 全量 */
+    suspend fun devMessages(id: String, tail: Int? = null): AgentState =
+        get("/api/dev/messages?id=" + id.urlEnc() + (if (tail != null) "&tail=$tail" else ""))
+
+    suspend fun devSend(id: String, text: String, images: List<OutImage> = emptyList()): OkMsg =
+        post("/api/dev/send", buildJsonObject {
+            put("id", id); put("text", text)
+            if (images.isNotEmpty()) put("images", buildJsonArray {
+                images.forEach { img ->
+                    add(buildJsonObject { put("media_type", img.media_type); put("data", img.data) })
+                }
+            })
+        })
+
+    suspend fun devInterrupt(id: String): OkMsg =
+        post("/api/dev/interrupt", buildJsonObject { put("id", id) })
+
+    suspend fun devHandoff(
+        id: String,
+        providerId: String,
+        confirmUnknownOutcome: Boolean = false,
+        model: String? = null,
+        effort: String? = null,
+        reason: String = "manual",
+    ): OkMsg =
+        post("/api/dev/handoff", buildJsonObject {
+            put("id", id); put("providerId", providerId)
+            if (!model.isNullOrEmpty()) put("model", model)
+            if (!effort.isNullOrEmpty()) put("effort", effort)
+            put("reason", reason)
+            put("confirmUnknownOutcome", confirmUnknownOutcome)
+        })
+
+    /**
+     * 接管租约：take = 取得输入权（ownward），release = 交还只旁观（observing）。
+     * Run 执行中 take 会被拒（SESSION_CONTROL_BUSY），msg 可直接展示。
+     */
+    suspend fun devControl(id: String, action: String): ControlResult =
+        post("/api/dev/control", buildJsonObject { put("id", id); put("action", action) })
+
+    // ---- 外部会话：旁观 + 接管（对齐 web/tasks.js 的 CC 旁观区） ----
+    suspend fun ccSessions(): List<ObservedSession> = get("/api/cc/sessions")
+
+    /** 增量读：after 传上次 offset；首帧传 0。长会话首帧会截断前文（truncated） */
+    suspend fun ccSession(id: String, after: Long): CcPage =
+        get("/api/cc/session?id=" + id.urlEnc() + "&after=" + after)
+
+    /** terminal 任务 → 底层 Claude 会话 id（还没落盘时 ok=false，稍后重试） */
+    suspend fun taskCcSession(taskId: String): TaskCcSession =
+        get("/api/tasks/" + taskId.urlEnc() + "/cc-session")
+
+    /**
+     * 接管外部会话两步走：先签一次性凭证（会话空闲、cwd 还在才签得出），再拿凭证接管成 ownward 任务。
+     * 成功体同 /api/work：{ok, msg, task}，task.id 即新会话，可直接进详情续聊。
+     */
+    suspend fun ccAdoptCapability(id: String): AdoptCapability =
+        post("/api/cc/adopt-capability", buildJsonObject { put("id", id) })
+
+    suspend fun ccAdopt(id: String, adoptToken: String): DispatchResult =
+        post("/api/cc/adopt", buildJsonObject { put("id", id); put("adoptToken", adoptToken) })
+
+    /** terminal 任务一键接管到引擎（Terminal 里的会话必须已空闲，否则 409） */
+    suspend fun adoptTerminal(taskId: String): DispatchResult =
+        post("/api/task/adopt-terminal", buildJsonObject { put("id", taskId) })
+
+    /**
+     * 撤回一条还没发出的排队消息。只能按 queueId 撤、不能按下标——手里的队列是轮询快照，
+     * 下标随时会因为本轮结束、队列合并发出而错位。
+     * 撤不到服务端回 409（"这条已经发出…"）并抛 ApiException 带中文原因——不许当成撤成功。
+     */
+    suspend fun devQueueRemove(id: String, queueId: String): OkMsg =
+        post("/api/dev/queue", buildJsonObject { put("id", id); put("action", "remove"); put("queueId", queueId) })
+
+    /**
+     * 审批唯一的人工入口（src/contract/decisions.ts）：POST /api/decisions/:id。
+     * body 由 decideBody 拼（与 web decision-model.ts 同一张表），这里只补 via=mobile（outcome 上显示「手机」）。
+     * 失败照常抛 ApiException：409 DECISION_ALREADY_SETTLED 不是错误，由 nextPhase 判成「已在别处处理」
+     */
+    suspend fun decide(decisionId: String, body: JsonObject): DecideResult =
+        post("/api/decisions/" + pathSeg(decisionId), JsonObject(body + ("via" to kotlinx.serialization.json.JsonPrimitive("mobile"))))
+
+    suspend fun decisions(state: String = "pending", taskId: String? = null, limit: Int? = null): List<Decision> =
+        get<List<Decision>>(decisionsPath(state, taskId, limit)).let { if (limit != null) it.take(limit) else it }
+
+    /** 自动批准规则（「记住」过的）：GET /api/approvals，调用方按 sessionId 过滤本任务的 */
+    suspend fun approvalRules(): List<ApprovalRuleView> = get("/api/approvals")
+
+    /** 撤销一条记住的规则（不存在 404） */
+    suspend fun approvalRevoke(id: String): OkMsg = post("/api/approvals/revoke", buildJsonObject { put("id", id) })
+
+    // ---- 主助手（src/assistant.ts；body 与 web Draft / AssistantView 同形） ----
+    suspend fun assistant(): AssistantState = get("/api/assistant")
+
+    suspend fun assistantSend(text: String, clientMutationId: String? = null, resendOf: String? = null): AssistantResult =
+        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf))
+
+    /** ask_user 卡上「提交」：text 是「我的选择：…」（服务端按 picks 重新生成正文），answers 带卡 id 与每题选了什么；
+     *  同一张卡没回包重点复用同一个 clientMutationId。卡已经答过了服务端回 ok + msg「这张卡已经答过了」，也算成功 */
+    suspend fun assistantAnswer(text: String, askId: String, picks: List<AskUserPick>, clientMutationId: String): AssistantResult =
+        post("/api/assistant/send", ai.ownward.app.ui.assistantAnswerBody(text, clientMutationId, askId, picks))
+
+    /** 失败 409 带 msg（角色不可用 / 没派出去）：照常抛 ApiException，msg 可直接展示 */
+    suspend fun assistantDispatchRole(roleId: String, text: String): AssistantResult =
+        post("/api/assistant/dispatch-role", ai.ownward.app.ui.assistantDispatchRoleBody(roleId, text))
+
+    suspend fun assistantChoose(askId: String, roleId: String): AssistantResult =
+        post("/api/assistant/choose", ai.ownward.app.ui.assistantChooseBody(askId, roleId))
+
+    /** 会话审批档位：body 以 src/workbench.ts 为准 {id, mode}；mode = ask | never | all-access */
+    suspend fun setApprovalMode(id: String, mode: String): ApprovalModeResult =
+        post("/api/dev/approval-mode", buildJsonObject { put("id", id); put("mode", mode) })
+
+    // ---- 工作（一件事的服务端投影，src/work-items.ts） ----
+    suspend fun workItems(): WorkItemsPayload = get("/api/work/items")
+
+    suspend fun workItemDetail(id: String): WorkItemDetailLite = get("/api/work/items/" + pathSeg(id))
+
+    /** 标看过（多端共享）。一张都没对上服务端回 409 WORK_ITEM_GONE——卡已经不在看板上，调用方当「没得标」处理，不当成功也不当错 */
+    suspend fun workItemsSeen(ids: List<String>): OkMsg =
+        post("/api/work/items/seen", buildJsonObject {
+            put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        })
+
+    fun authHeader(): Pair<String, String>? = if (token.isBlank()) null else "Authorization" to "Bearer $token"
+
+    /** 服务端消息里带的绝对路径（如 /api/agent-image/...）拼成完整 URL */
+    fun absUrl(path: String): String = baseUrl.trimEnd('/') + path
+
+    // ---- 通知流 ----
+    suspend fun feed(limit: Int = 100): List<FeedEntry> = get("/api/feed?limit=$limit")
+
+    /** SSE /api/events：state 每 15s 一发即保活；断线由调用方重连 */
+    fun events(): Flow<Pair<String, String>> = callbackFlow {
+        val request = req("/api/events").header("Accept", "text/event-stream").build()
+        val factory = EventSources.createFactory(streamHttp)
+        val source = factory.newEventSource(request, object : EventSourceListener() {
+            override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {
+                trySend((type ?: "message") to data)
+            }
+
+            override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                close(t ?: IOException("SSE closed: ${response?.code}"))
+            }
+
+            override fun onClosed(eventSource: EventSource) {
+                close()
+            }
+        })
+        awaitClose { source.cancel() }
+    }.flowOn(Dispatchers.IO)
+
+    // ---- 派新任务 ----
+    /**
+     * POST /api/work（契约 src/verticals.ts scopedTasks.startWork：键白名单严格，多一个未知键整包 400）。
+     * 固定 bg=true：手机端没有 terminal 通道。provider 只认 claude/codex/codebuddy；
+     * 成功体 {ok, msg, task}，task 形状随服务端演进，只取 id（taskId()）。
+     */
+    suspend fun dispatchWork(
+        dir: String, task: String, provider: String, worktree: Boolean,
+        model: String?, effort: String? = null, permission: String?, images: List<OutImage> = emptyList(),
+        role: String? = null, extraDirs: List<String> = emptyList(),
+    ): DispatchResult = post("/api/work", buildJsonObject {
+        put("dir", dir); put("task", task); put("bg", true)
+        put("provider", provider); put("worktree", worktree)
+        if (!model.isNullOrBlank()) put("model", model)
+        if (!effort.isNullOrBlank()) put("effort", effort)
+        if (!permission.isNullOrBlank()) put("permission", permission)
+        if (images.isNotEmpty()) put("images", buildJsonArray {
+            images.forEach { img ->
+                add(buildJsonObject { put("media_type", img.media_type); put("data", img.data) })
+            }
+        })
+        // role 只在点名（角色 id / none，或按描述匹配上的领域角色）时才发：缺省 = 服务端自动匹配；
+        // 老 daemon 的白名单不认这个键（见 roleSubmit）
+        if (!role.isNullOrBlank()) put("role", role)
+        if (extraDirs.isNotEmpty()) put("extraDirs", buildJsonArray { extraDirs.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+    })
+
+    // ---- 角色（src/role-auto.ts）：派任务由角色接，项目 Owner 自动生成，跨项目时问要不要建跨项目角色 ----
+    suspend fun roles(): RolesResponse = get("/api/roles")
+
+    /**
+     * 「自动」会落到谁、是不是跨项目：只读预览，服务端不建任何东西。目录要在 allowedRoots 里，不然 403。
+     * task 总是带上（空串也发）：主目录不是仓库时服务端按任务描述匹配领域角色；老 daemon 不认这个键会直接忽略
+     */
+    suspend fun resolveRoles(dir: String, extraDirs: List<String> = emptyList(), task: String = ""): RolePreview =
+        post("/api/roles/resolve", buildJsonObject {
+            put("dir", dir)
+            put("extraDirs", buildJsonArray { extraDirs.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            put("task", task)
+        })
+
+    /** 人点了「建」才调：几个项目已有角色同时管就直接返回它（created=false） */
+    suspend fun createCrossRole(dirs: List<String>): RoleMutation =
+        post("/api/roles/cross", buildJsonObject {
+            put("dirs", buildJsonArray { dirs.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        })
+
+    suspend fun roleSuggestions(): RoleSuggestions = get("/api/roles/suggestions")
+
+    suspend fun dismissRoleSuggestion(key: String): OkMsg =
+        post("/api/roles/suggestions/dismiss", buildJsonObject { put("key", key) })
+
+    suspend fun projects(): List<ProjectDir> = get("/api/projects")
+
+    suspend fun fsDirs(path: String? = null): FsDirListing =
+        get(fsDirsPath(path))
+
+    // ---- 应用自更新 ----
+    /** Public Pages metadata is the primary channel; daemon remains an offline/LAN fallback. */
+    suspend fun appRelease(): AppRelease = withContext(Dispatchers.IO) {
+        runCatching {
+            http.newCall(Request.Builder().url(PUBLIC_RELEASE_URL).header("Accept", "application/json").build())
+                .execute().use { response ->
+                    if (!response.isSuccessful) error("public metadata HTTP ${response.code}")
+                    AppJson.decodeFromString<AppRelease>(response.body?.string() ?: error("empty metadata"))
+                }
+        }.getOrElse { get("/api/app/android") }
+    }
+
+    suspend fun downloadApk(dest: java.io.File, downloadUrl: String? = null) = withContext(Dispatchers.IO) {
+        val request = if (!downloadUrl.isNullOrBlank()) Request.Builder().url(downloadUrl).build()
+            else req("/app/ownward.apk").build()
+        streamHttp.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw ApiException(resp.code, tr("下载失败 HTTP ${resp.code}", "Download failed: HTTP ${resp.code}"))
+            dest.outputStream().use { out ->
+                resp.body!!.byteStream().copyTo(out)
+            }
+        }
+    }
+
+    companion object { private const val PUBLIC_RELEASE_URL = "https://whtis.github.io/ownward/android.json" }
+
+    private fun JsonObject.str(key: String): String =
+        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
+
+    private fun String.urlEnc(): String = java.net.URLEncoder.encode(this, "UTF-8")
+
+    private fun OkMsg.requireOk(): OkMsg {
+        if (!ok) throw ApiException(200, msg.ifBlank { tr("操作失败", "Action failed") })
+        return this
+    }
+
+    // ---- V4 角色主页 / Topic / 笔记库 / 引擎切换 / Shift 排班 ----
+
+    suspend fun roleDetail(id: String): RoleDetailResponse =
+        get("/api/roles/" + id.urlEnc())
+
+    suspend fun roleSessions(role: String, limit: Int = 25): RoleSessionsResponse =
+        get("/api/work/role-sessions?role=" + role.urlEnc() + "&includeArchived=1&limit=$limit")
+
+    suspend fun topics(): TopicsResponse =
+        get("/api/orchestrator/topics")
+
+    suspend fun vaultList(): List<VaultNoteFile> {
+        val obj = get<JsonObject>("/api/vault/list")
+        val rootStr = obj.str("root")
+        val base = if (rootStr == "/") "" else rootStr
+        val dirs = (obj["dirs"] as? kotlinx.serialization.json.JsonArray)
+            ?.map { (it as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty() }
+            .orEmpty()
+        val rows = (obj["files"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+        val out = ArrayList<VaultNoteFile>(rows.size)
+        for (r in rows) {
+            val arr = r as? kotlinx.serialization.json.JsonArray ?: continue
+            if (arr.size < 3) continue
+            val dIdx = (arr[0] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: -1
+            val name = (arr[1] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+            val sec = (arr[2] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toDoubleOrNull()?.toLong() ?: 0L
+            if (name.isEmpty()) continue
+            val dir = if (dIdx in dirs.indices) dirs[dIdx] else ""
+            val path = "$base/${if (dir.isEmpty()) "" else "$dir/"}$name.md"
+            out += VaultNoteFile(path = path, name = name, dir = dir, mtime = sec * 1000L)
+        }
+        return out
+    }
+
+    suspend fun vaultPrefs(): VaultPrefsResponse = get("/api/vault/prefs")
+
+    suspend fun vaultTogglePin(path: String, pin: Boolean): VaultPrefsResponse =
+        post("/api/vault/prefs", buildJsonObject {
+            put("op", if (pin) "pin" else "unpin")
+            put("path", path)
+        })
+
+    suspend fun vaultFile(path: String): VaultFileResponse =
+        get("/api/vault/file?path=" + path.urlEnc())
+
+    suspend fun vaultSearch(query: String): VaultSearchResponse =
+        get("/api/vault/search?q=" + query.urlEnc())
+
+    suspend fun vaultSave(path: String, text: String, baseMtime: Long): VaultSaveResponse =
+        post("/api/vault/save", buildJsonObject {
+            put("path", path)
+            put("text", text)
+            put("mtime", baseMtime)
+        })
+
+    suspend fun activeEngine(): ActiveEngineResponse = get("/api/engine/active")
+
+    suspend fun setActiveEngine(provider: String, model: String, effort: String): ActiveEngineResponse =
+        post("/api/engine/active", buildJsonObject {
+            put("provider", provider)
+            put("model", model)
+            put("effort", effort)
+        })
+
+    suspend fun providerCatalogRaw(): JsonObject = get("/api/providers/catalog")
+
+    suspend fun providerCatalogModels(): Map<String, List<String>> {
+        val root = providerCatalogRaw()
+        val out = LinkedHashMap<String, List<String>>()
+        for (p in listOf("claude", "codebuddy", "agy")) {
+            val sec = root[p] as? JsonObject ?: continue
+            val models = (sec["models"] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf(String::isNotEmpty) }
+                .orEmpty()
+            if (models.isNotEmpty()) out[p] = models
+        }
+        val slugs = ((root["codex"] as? JsonObject)?.get("models") as? kotlinx.serialization.json.JsonArray)
+            ?.mapNotNull { item ->
+                ((item as? JsonObject)?.get("slug") as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf(String::isNotEmpty)
+            }
+            .orEmpty()
+        if (slugs.isNotEmpty()) out["codex"] = slugs
+        return out
+    }
+
+    suspend fun shifts(): ShiftsListResponse = get("/api/shifts")
+
+    suspend fun runShift(id: String): ShiftMutationResponse =
+        post("/api/shifts/" + id.urlEnc() + "/run", buildJsonObject {})
+
+    suspend fun setShiftEnabled(id: String, enabled: Boolean): ShiftMutationResponse =
+        post("/api/shifts/" + id.urlEnc(), buildJsonObject { put("enabled", enabled) })
+}
+
+fun larkSendBody(chatId: String, text: String): JsonObject = buildJsonObject { put("chat_id", chatId); put("text", text) }
+
+fun gmailReplyBody(id: String, text: String, account: String?): JsonObject =
+    buildJsonObject { put("id", id); put("text", text); if (!account.isNullOrEmpty()) put("account", account) }

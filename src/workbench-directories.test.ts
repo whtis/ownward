@@ -32,4 +32,28 @@ describe("workbench multi-directory APIs", () => {
       expect(result.projectsLocked).toEqual([]);
     } finally { rmSync(root, { recursive: true, force: true }); rmSync(unauthorized, { recursive: true, force: true }); }
   });
+
+  test("project candidates are ordered by most recent use, include finished tasks, and skip Ownward's own data dirs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-workbench-recent-")), data = join(root, "data");
+    const old = join(root, "old"), fresh = join(root, "fresh"), mid = join(root, "mid"), upload = join(data, "uploads", "x");
+    try {
+      for (const dir of [data, old, fresh, mid, upload]) mkdirSync(dir, { recursive: true });
+      const at = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString();
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "a", projectDir: fresh, task: "x", mode: "codex-bg", startedAt: at(9), endedAt: at(0), status: "exited" },
+        { id: "b", projectDir: old, task: "x", mode: "codex-bg", startedAt: at(5), status: "running" },
+        { id: "c", projectDir: mid, extraDirs: [upload], task: "x", mode: "codex-bg", startedAt: at(2), endedAt: at(1), status: "exited" },
+      ]));
+      const script = `
+        const {cfg}=await import(${JSON.stringify(join(import.meta.dir, "util.ts"))});cfg.architecture.allowedRoots=[${JSON.stringify(root)}];
+        const {handleWorkbench}=await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        const u=new URL("http://localhost/api/projects"),r=await handleWorkbench(new Request(u),u);
+        console.log(JSON.stringify(await r.json()));`;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const dirs = JSON.parse(out.trim().split("\n").at(-1)!).map((p: any) => p.dir).filter((d: string) => d.startsWith(realpathSync(root)));
+      expect(dirs).toEqual([fresh, mid, old].map((d) => realpathSync(d)));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

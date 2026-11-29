@@ -1,0 +1,467 @@
+{
+  "items": [
+    {
+      "id": "as:contract-ask-u1",
+      "kind": "ask",
+      "title": "契约快照预置：改一下登录页",
+      "headline": "契约快照预置：改一下登录页",
+      "who": {
+        "roleName": "Ownward",
+        "project": ""
+      },
+      "pending": 0,
+      "lastAt": 1793782800000,
+      "startedAt": "2026-11-04T09:00:00.000Z",
+      "conclusion": "开工前有几件事需要你定（可以直接回复）：",
+      "links": {
+        "sessionId": ""
+      },
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "waiting"
+        }
+      ],
+      "column": "needs-you",
+      "reason": "等你回答",
+      "acts": [
+        "assistant"
+      ],
+      "seen": false,
+      "fresh": false
+    },
+    {
+      "id": "as:fixture-1",
+      "kind": "ask",
+      "title": "契约快照预置的一问",
+      "headline": "契约快照预置的一问",
+      "who": {
+        "roleName": "Ownward",
+        "project": ""
+      },
+      "pending": 0,
+      "lastAt": 1793782800000,
+      "startedAt": "2026-11-04T09:00:00.000Z",
+      "conclusion": "分派引擎这次没给出结果，你直接选交给谁：",
+      "links": {
+        "sessionId": ""
+      },
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "waiting"
+        }
+      ],
+      "column": "needs-you",
+      "reason": "等你选角色",
+      "acts": [
+        "choose"
+      ],
+      "seen": false,
+      "fresh": false
+    },
+    {
+      "id": "as:contract-role-domain",
+      "kind": "ask",
+      "title": "契约快照预置：创建契约设备支持",
+      "headline": "契约快照预置：创建契约设备支持",
+      "who": {
+        "roleName": "Ownward",
+        "project": ""
+      },
+      "pending": 0,
+      "lastAt": 1793782791000,
+      "startedAt": "2026-11-04T08:59:50.000Z",
+      "conclusion": "角色建议：契约设备支持。处理契约预置领域的事务",
+      "links": {
+        "sessionId": ""
+      },
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "waiting"
+        }
+      ],
+      "column": "needs-you",
+      "reason": "等你确认角色",
+      "acts": [
+        "assistant"
+      ],
+      "seen": false,
+      "fresh": false
+    },
+    {
+      "id": "as:contract-role-owner",
+      "kind": "ask",
+      "title": "契约快照预置：创建契约项目负责人",
+      "headline": "契约快照预置：创建契约项目负责人",
+      "who": {
+        "roleName": "Ownward",
+        "project": ""
+      },
+      "pending": 0,
+      "lastAt": 1793782791000,
+      "startedAt": "2026-11-04T08:59:50.000Z",
+      "conclusion": "角色建议：契约项目负责人。处理契约预置领域的事务",
+      "links": {
+        "sessionId": ""
+      },
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "waiting"
+        }
+      ],
+      "column": "needs-you",
+      "reason": "等你确认角色",
+      "acts": [
+        "assistant"
+      ],
+      "seen": false,
+      "fresh": false
+    },
+    {
+      "id": "20261104-ctmq#2",
+      "kind": "thread",
+      "title": "契约快照多问会话的第二问",
+      "headline": "契约快照多问会话的第二问",
+      "who": {
+        "roleName": "fixture",
+        "project": "project",
+        "color": "#3a7bd5"
+      },
+      "pending": 0,
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "done"
+        },
+        {
+          "label": "办理",
+          "state": "done"
+        }
+      ],
+      "conclusion": "第 2 问的回答",
+      "lastAt": 1793782780000,
+      "startedAt": "2026-11-04T08:59:25.000Z",
+      "links": {
+        "sessionId": "20261104-ctmq",
+        "threadIndex": 2
+      },
+      "column": "done",
+      "reason": "",
+      "acts": [
+        "seen"
+      ],
+      "seen": false,
+      "fresh": true
+    },
+    {
+      "id": "20261104-ctrt",
+      "kind": "task",
+      "title": "契约快照预置任务",
+      "headline": "契约快照预置任务",
+      "who": {
+        "roleId": "fixture",
+        "roleName": "fixture",
+        "project": "project",
+        "color": "#3a7bd5"
+      },
+      "pending": 0,
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "done"
+        },
+        {
+          "label": "办理",
+          "state": "done"
+        }
+      ],
+      "conclusion": "契约快照预置回答",
+      "lastAt": 1793782770000,
+      "startedAt": "2026-11-04T08:59:00.000Z",
+      "links": {
+        "sessionId": "20261104-ctrt"
+      },
+      "column": "running",
+      "reason": "等待 1 项协作回报",
+      "acts": [
+        "seen"
+      ],
+      "seen": false,
+      "fresh": false,
+      "diffstat": {
+        "files": 1,
+        "add": 1,
+        "del": 0
+      },
+      "collaboration": {
+        "rootTaskId": "20261104-ctrt",
+        "total": 2,
+        "running": 1,
+        "needsAttention": 0,
+        "reported": 0,
+        "ownColumn": "done",
+        "ownFailed": false
+      }
+    },
+    {
+      "id": "20261104-ctmq#1",
+      "kind": "thread",
+      "title": "契约快照多问会话的第一问",
+      "headline": "契约快照多问会话的第一问",
+      "who": {
+        "roleName": "fixture",
+        "project": "project",
+        "color": "#3a7bd5"
+      },
+      "pending": 0,
+      "nodes": [
+        {
+          "label": "判断",
+          "state": "done"
+        },
+        {
+          "label": "办理",
+          "state": "done"
+        }
+      ],
+      "conclusion": "第 1 问的回答",
+      "lastAt": 1793782757000,
+      "startedAt": "2026-11-04T08:59:15.000Z",
+      "links": {
+        "sessionId": "20261104-ctmq",
+        "threadIndex": 1
+      },
+      "column": "done",
+      "reason": "",
+      "acts": [
+        "seen"
+      ],
+      "seen": false,
+      "fresh": true
+    },
+    {
+      "id": "20261104-ctpl",
+      "kind": "task",
+      "title": "契约快照流水线任务",
+      "headline": "契约快照流水线任务",
+      "who": {
+        "roleName": "",
+        "project": "project"
+      },
+      "pending": 0,
+      "nodes": [
+        {
+          "stage": "triage",
+          "label": "判断",
+          "state": "running",
+          "model": "sonnet",
+          "n": 1
+        },
+        {
+          "stage": "plan",
+          "label": "方案",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "planReview",
+          "label": "方案评审",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "implement",
+          "label": "实现",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "test",
+          "label": "自测",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "review",
+          "label": "评审",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "fix",
+          "label": "修改",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "verify",
+          "label": "verify",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "ship",
+          "label": "PR",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "ci",
+          "label": "CI",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "stage",
+          "label": "预发布",
+          "state": "pending",
+          "n": 0
+        },
+        {
+          "stage": "release",
+          "label": "待上线",
+          "state": "pending",
+          "n": 0
+        }
+      ],
+      "conclusion": "契约快照预置回答",
+      "lastAt": 1793782770000,
+      "startedAt": "2026-11-04T08:59:10.000Z",
+      "links": {
+        "sessionId": "20261104-ctpl"
+      },
+      "pipeline": {
+        "status": "running",
+        "nodes": [
+          {
+            "stage": "triage",
+            "label": "判断",
+            "state": "running",
+            "n": 1,
+            "model": "sonnet"
+          },
+          {
+            "stage": "plan",
+            "label": "方案",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "planReview",
+            "label": "方案评审",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "implement",
+            "label": "实现",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "test",
+            "label": "自测",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "review",
+            "label": "评审",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "fix",
+            "label": "修改",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "verify",
+            "label": "verify",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "ship",
+            "label": "推分支 / PR",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "ci",
+            "label": "CI",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "stage",
+            "label": "预发布",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "release",
+            "label": "待上线",
+            "state": "pending",
+            "n": 0
+          }
+        ]
+      },
+      "column": "running",
+      "reason": "",
+      "acts": [],
+      "seen": false,
+      "fresh": false,
+      "diffstat": {
+        "files": 1,
+        "add": 1,
+        "del": 0
+      },
+      "collaboration": {
+        "rootTaskId": "20261104-ctrt",
+        "total": 2,
+        "running": 1,
+        "needsAttention": 0,
+        "reported": 0,
+        "ownColumn": "running",
+        "ownFailed": false
+      }
+    },
+    {
+      "id": "pr:owner/repo#1",
+      "kind": "pr",
+      "column": "needs-you",
+      "title": "fixture",
+      "headline": "fixture",
+      "who": {
+        "roleName": "",
+        "project": "owner/repo"
+      },
+      "pending": 0,
+      "lastAt": 1793750400000,
+      "nodes": [],
+      "reason": "请你 Review · someone",
+      "conclusion": "",
+      "links": {
+        "sessionId": "",
+        "url": "https://github.com/owner/repo/pull/1"
+      },
+      "seen": false,
+      "fresh": false,
+      "acts": [
+        "prLink",
+        "seen"
+      ]
+    }
+  ],
+  "columns": {
+    "needs-you": 5,
+    "running": 1,
+    "done": 2
+  },
+  "generatedAt": "2026-11-04T09:00:00.000Z"
+}

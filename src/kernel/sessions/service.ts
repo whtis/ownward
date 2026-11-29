@@ -1,27 +1,42 @@
-import { appendFileSync, statSync } from "fs";
+import { appendFileSync, existsSync, statSync } from "fs";
 import { join } from "path";
 import { SessionRepository, SessionRepositoryError, type SessionProviderId, type SessionRecord } from "../../sessions/repository.ts";
 import { readRunJournalStrict, reduceRuns } from "../../runs/repository.ts";
 import { parseSessionMigrationMode, type KernelGrantedAccess, type KernelSessionDto, type KernelSessionGrants, type KernelSessionState, type SessionInput, type SessionMutationResult, type SessionService } from "./contracts.ts";
-import { expandCodexHome,inputForRunner, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant, type RunnerCommandReceipt } from "./runner-consumer.ts";
+import { expandCodexHome,inputForRunner, durableRunnerReceipt, matchesRunnerIdentity, runnerCommandEvents, runnerCommandRecord, KernelMutationError, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant, type RunnerCommandReceipt } from "./runner-consumer.ts";
+import { createBreaker } from "../../heartbeat-breaker.ts";
 import { archivedSessionEventsSignature, readArchivedSessionEvents, RunnerCommandJournal, RunnerEventJournal, type RunnerCommandRecord, type RunnerEventRecord } from "../../runner/journals.ts";
-import { SessionRunnerBridgeStore, type BridgeCommand } from "./bridge-store.ts";
+import { bridgeCommandDisposition, SessionRunnerBridgeStore, type BridgeCommand } from "./bridge-store.ts";
 import { mergeQueued, parseQueued, SessionInputQueueStore, type QueuedView } from "./input-queue.ts";
 import { cfg,log } from "../../util.ts";
 import { clearInitialHistory, initialHistorySignature, readInitialHistory, readInitialHistorySnapshot, writeInitialHistory } from "./initial-history.ts";
 import { buildCodexResumeCommand } from "../../sessions/provider-home.ts";
 import { commandSessionImages } from "./session-images.ts";
-import { ROLE_CONTEXT_TAG, roleContextNotice, splitRoleContext } from "../../role-context.ts";
+import { ROLE_CONTEXT_TAG, roleContextNotice, splitEnvelopes, splitRoleContext, stripRoleContext } from "../../role-context.ts";
+import { decisionsNotice } from "../approval/notice-envelope.ts";
+import { takeTurnNotices } from "./turn-notices.ts";
+import { preSnapshot, recordTurnSnapshot } from "../../turn-snapshots.ts";
 import { validateImageInputs } from "../../image-input.ts";
 import { assertProviderOptions, defaultCodexModel } from "../../session-options.ts";
-import { addRule, logDecision } from "../../approval.ts";
-import { approvalRuleToRemember, approveAllGranted, classifyApprovals, logApproveAll } from "./approval-sweep.ts";
+import type { RememberChoice } from "../../approval.ts";
+import { approveAllGranted } from "./approval-sweep.ts";
+import { approvalModeOf } from "../approval/decision.ts";
+import { releaseIdleAgyPresence, type AgyLockReleaseOptions } from "../../agy-sessions.ts";
+// 会话投影的 pending[] 从 Decision 来：按数据根单例，和审批入口共享同一份 DecisionStore（投影路径是同步的，所以静态引入）
+import { approvalService as approvalOverlay } from "../approval/service.ts";
+
+/** 挂起等后台任务汇报的 run（commandId）。只在内存：daemon 重启后不认识就当忙，退回排队，不会更糟 */
+const HELD_COMMANDS = new Set<string>();
+function heldNotice(dataRoot: string, event: RunnerEventRecord): boolean {
+  try { const raw = new RunnerEventJournal(dataRoot).readPayload(event); return !!raw && JSON.parse(raw)?.category === "background_waiting"; } catch { return false; }
+}
 
 export type SessionMigrationMode = "off" | "runner";
 /** 分叉时拷进新会话界面的历史上限：只影响显示，原生上下文由 Provider 完整分叉 */
 const FORK_HISTORY_LIMIT = 2_000;
-export interface SessionServiceOptions { mode?: SessionMigrationMode; roots?: string[]; taskIds?: string[]; }
+export interface SessionServiceOptions { mode?: SessionMigrationMode; roots?: string[]; taskIds?: string[]; agyLockRelease?: AgyLockReleaseOptions; }
 const ACTIVE_SESSION_CONSUMERS = new Map<string, Promise<void>>();
+const ACTIVE_TURN_SUBMISSIONS = new Map<string, Promise<SessionMutationResult>>();
 // consume 循环是 daemon 向 Runner 拉事件的**唯一**节奏源：turn 跑着的整段时间它都在转。
 // 定死 50ms 时，一轮里真正在流字的只占少数——等 API 首字、跑长 Bash、等用户审批这些空窗期
 // 同样按 20 次/秒空拉。改成有事件就贴着 50ms 走、空转则指数退到 500ms：流式手感不变
@@ -56,8 +71,39 @@ export function shellQuote(value: string): string { return `'${value.replaceAll(
 export function resumeFor(s: Pick<SessionRecord, "providerId" | "cwd" | "providerHome">, nativeRef: string): { id: string; tool: string; cmd: string } {
   const cmd = s.providerId === "claude" ? `cd ${shellQuote(s.cwd)} && claude --resume ${shellQuote(nativeRef)}`
     : s.providerId === "codebuddy" ? `cd ${shellQuote(s.cwd)} && codebuddy --resume ${shellQuote(nativeRef)}`
+    : s.providerId === "agy" ? `cd ${shellQuote(s.cwd)} && agy --conversation ${shellQuote(nativeRef)}`
     : buildCodexResumeCommand(s.cwd, nativeRef, s.providerHome || "codex");
   return { id: nativeRef, tool: s.providerId, cmd };
+}
+
+const EXTERNAL_SYNC_NAME = "external-sync";
+function externalSyncKey(m: Pick<import("./types.ts").DevMsg, "role" | "text">): string {
+  if (m.role !== "user" && m.role !== "assistant") return "";
+  const body = stripRoleContext(m.text).replace(/\s+/g, " ").trim().slice(0, 200);
+  return body ? `${m.role}\0${body}` : "";
+}
+/** 增量合并外部终端期间产生的新消息：按当前已投影消息做多重集合扣重，只追加 Ownward 尚没有的条目，
+ *  避免原生全量 transcript 与 Runner journal 重叠产生重复气泡。无新增时返回 null。 */
+export function mergeExternalHistory(
+  existingProjected: readonly import("./types.ts").DevMsg[],
+  existingInitial: readonly import("./types.ts").DevMsg[],
+  nativeHistory: readonly import("./types.ts").DevMsg[],
+): import("./types.ts").DevMsg[] | null {
+  const counts = new Map<string, number>();
+  for (const m of existingProjected) {
+    const key = externalSyncKey(m);
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const added: import("./types.ts").DevMsg[] = [];
+  for (const m of nativeHistory) {
+    const key = externalSyncKey(m);
+    if (!key) continue;
+    const left = counts.get(key) ?? 0;
+    if (left > 0) { counts.set(key, left - 1); continue; }
+    added.push({ ...m, name: EXTERNAL_SYNC_NAME });
+  }
+  if (!added.length) return null;
+  return [...existingInitial, ...added];
 }
 
 export class KernelSessionService implements SessionService {
@@ -68,10 +114,11 @@ export class KernelSessionService implements SessionService {
   private readonly inputCache = new Map<string, string | undefined>();
   private rebuilds = 0;
   private readonly historyMarkers = new Map<string, import("./types.ts").DevMsg>();
+  private readonly agyLockRelease?: AgyLockReleaseOptions;
   readonly mode: SessionMigrationMode; readonly roots: string[]; readonly taskIds: string[];
   constructor(readonly dataRoot: string, options: SessionServiceOptions = {}, runner?: RunnerSessionConsumer) {
     this.repo = new SessionRepository(dataRoot); this.runner = runner ?? new RunnerSessionConsumer(dataRoot); this.bridge = new SessionRunnerBridgeStore(dataRoot); this.queue = new SessionInputQueueStore(dataRoot);
-    this.mode = parseSessionMigrationMode(options.mode); this.roots = options.roots ?? []; this.taskIds = options.taskIds ?? [];
+    this.mode = parseSessionMigrationMode(options.mode); this.roots = options.roots ?? []; this.taskIds = options.taskIds ?? []; this.agyLockRelease = options.agyLockRelease;
   }
   dispose():void { this.stateCache.clear(); this.projections.clear(); this.archiveMemo.clear(); this.inputCache.clear(); this.historyMarkers.clear(); }
   cacheSizeForTest():number{return this.stateCache.size;}
@@ -87,19 +134,17 @@ export class KernelSessionService implements SessionService {
   /** 调用方可能传 taskId 也可能传 Session id。接力后的 Session id（task:handoff:uuid）不在 taskIds 里：以前退回 session.id，
    *  投影层 taskIds.includes 校验必抛 SESSION_PROVIDER_DRIFT——审批投影按 Session id 自动放行因此次次「失败」又弹审批（2026-09-15 实测）。 */
   private taskId(session: SessionRecord, requestedId: string): string { return session.taskIds.includes(requestedId) ? requestedId : (session.taskIds[0] ?? session.id); }
-  private dto(s: SessionRecord): KernelSessionDto { return { id: s.id, providerId: s.providerId, nativeRef: s.nativeRef, cwd: s.cwd, control: s.control, recoverable: s.recoverable, taskIds: [...s.taskIds], ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), operability: s.archive||s.isolated ? "read-only" : "active", ...(s.archive ? { archiveState: s.archive.state } : {}) }; }
-  private async legacy() { return import("../../agent-backend.ts"); }
-  private async rejectLiveLegacyOwner(taskId: string): Promise<void> { try { const legacy = await (await this.legacy()).getAgentState(taskId); if (legacy.alive || legacy.turn === "running") throw new KernelSessionPolicyError("SESSION_LEGACY_OWNED", "legacy Provider 仍持有会话；请先安全 handoff 或新建 Runner 会话"); } catch (error) { if (error instanceof KernelSessionPolicyError) throw error; } }
+  private dto(s: SessionRecord): KernelSessionDto { return { id: s.id, providerId: s.providerId, nativeRef: s.nativeRef, cwd: s.cwd, control: s.control, recoverable: s.recoverable, taskIds: [...s.taskIds], ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), operability: s.archive||s.isolated||s.source==="legacy" ? "read-only" : "active", ...(s.archive ? { archiveState: s.archive.state } : {}) }; }
+  private legacyRemoved(): never { throw new KernelSessionPolicyError("LEGACY_BACKEND_REMOVED", "旧 Agent 引擎已移除；会话一律走 Runner"); }
   private validateAccessGrant(access: KernelGrantedAccess): void { if ((access === "full-access" || access === "bypass") && cfg.architecture?.allowFullAccess !== true) throw new KernelSessionPolicyError("SESSION_ACCESS_NOT_GRANTED", "Kernel 配置未授予 full access"); }
-  private providerHome(providerId:"claude"|"codex"|"codebuddy",value:string|undefined,roots:string[]):string|undefined { if(value===undefined)return undefined;if(providerId!=="codex")throw new KernelSessionPolicyError("SESSION_PROVIDER_HOME_INVALID","仅 Codex 支持 providerHome");return validateDirectoryGrant(expandCodexHome(value),roots); }
-  private providerOptions(providerId:"claude"|"codex"|"codebuddy",model?:string,effort?:string):void{try{assertProviderOptions(providerId,model,effort);}catch(error){throw new KernelSessionPolicyError("PROVIDER_INPUT_INVALID",error instanceof Error?error.message:"options 非法");}}
-  private effectiveOptions(providerId:"claude"|"codex"|"codebuddy",model?:string,effort?:string,previous?:SessionRecord):{model?:string;effort?:string}{const same=previous?.providerId===providerId,effectiveModel=model??(same?previous.model:undefined)??(providerId==="codex"?defaultCodexModel(cfg.llm?.codexModel):undefined),effectiveEffort=effort??(same?previous.effort:undefined);this.providerOptions(providerId,effectiveModel,effectiveEffort);return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};}
+  private providerHome(providerId:SessionProviderId,value:string|undefined,roots:string[]):string|undefined { if(value===undefined)return undefined;if(providerId!=="codex")throw new KernelSessionPolicyError("SESSION_PROVIDER_HOME_INVALID","仅 Codex 支持 providerHome");return validateDirectoryGrant(expandCodexHome(value),roots); }
+  private providerOptions(providerId:SessionProviderId,model?:string,effort?:string):void{try{assertProviderOptions(providerId,model,effort);}catch(error){throw new KernelSessionPolicyError("PROVIDER_INPUT_INVALID",error instanceof Error?error.message:"options 非法");}}
+  private effectiveOptions(providerId:SessionProviderId,model?:string,effort?:string,previous?:SessionRecord):{model?:string;effort?:string}{const same=previous?.providerId===providerId,effectiveModel=model??(same?previous.model:undefined)??(providerId==="codex"?defaultCodexModel(cfg.llm?.codexModel):undefined),effectiveEffort=effort??(same?previous.effort:undefined);this.providerOptions(providerId,effectiveModel,effectiveEffort);return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};}
   private async ensureInitialHistory(s: SessionRecord,force=false): Promise<void> {
     const prior=readInitialHistorySnapshot(this.dataRoot,s.id);if(!s.nativeRef||(prior?.status==="ok"&&prior.nativeRef===s.nativeRef)||s.source==="native")return;if(!force&&prior?.nextRetryAt&&prior.nativeRef===s.nativeRef&&Date.now()<Date.parse(prior.nextRetryAt)){this.historyMarkers.set(s.id,{role:"system",text:"历史会话暂时无法读取；稍后自动重试。",ts:new Date().toISOString()});return;}
     let messages: import("./types.ts").DevMsg[] = [];
     try { messages = await this.runner.readHistory({ providerId: s.providerId, nativeRef: s.nativeRef, ...(s.providerHome ? { providerHome: s.providerHome } : {}), cwd: s.cwd }); }
     catch {
-      try { messages = structuredClone((await (await this.legacy()).getAgentState(s.taskIds[0] ?? s.id)).messages ?? []); } catch { /* explicit marker below */ }
       if (!messages.length) this.historyMarkers.set(s.id, { role: "system", text: "历史会话暂时无法读取；原始 Provider transcript 已保留。", ts: new Date().toISOString() });
     }
     if (!messages.length) { this.historyMarkers.set(s.id, this.historyMarkers.get(s.id) ?? { role: "system", text: "Provider 历史暂时为空；后续读取会继续刷新。", ts: new Date().toISOString() });const attempts=(prior?.attempts??0)+1,delay=Math.min(300_000,1_000*2**Math.min(attempts-1,8)); writeInitialHistory(this.dataRoot, { status: "unavailable", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages: [],attempts,nextRetryAt:new Date(Date.now()+delay).toISOString() }); return; }
@@ -118,60 +163,182 @@ export class KernelSessionService implements SessionService {
       operability: "read-only", archiveState: s.archive!.state };
   }
   private isolatedState(s:SessionRecord):KernelSessionState{const snapshot=readInitialHistorySnapshot(this.dataRoot,s.id);return{messages:snapshot?.messages??[],turn:"idle",alive:false,partial:"",pending:[],backend:s.providerId,providerId:s.providerId,control:s.control,resume:null,...(s.model?{model:s.model}:{}),...(s.effort?{effort:s.effort}:{}),stale:true,errorCode:"SESSION_RECORD_UNOPERABLE",operability:"read-only"};}
-  async create(input: { taskId: string; providerId: "claude" | "codex" | "codebuddy"; cwd: string; control?: "ownward" | "observing" | "external"; providerHome?: string; extraDirs?: string[]; model?: string; effort?: string }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
+  async create(input: { taskId: string; providerId: SessionProviderId; cwd: string; control?: "ownward" | "observing" | "external"; providerHome?: string; extraDirs?: string[]; model?: string; effort?: string }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
     if (this.mode !== "runner") throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED", "新会话必须由 Runner 创建；当前 effective mode 已关闭");
     this.validateAccessGrant(grants.access);const options=this.effectiveOptions(input.providerId,input.model,input.effort),cwd = validateDirectoryGrant(input.cwd, grants.roots), extraDirs = (input.extraDirs ?? []).map((dir) => validateDirectoryGrant(dir, grants.roots)),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);
     const created = this.repo.reserve({ ...input, ...options, ...(providerHome?{providerHome}:{}), cwd, extraDirs, access: grants.access }); return this.dto(this.session(created.id));
   }
-  async adopt(input: { taskId: string; providerId: "claude" | "codex" | "codebuddy"; nativeRef: string; providerHome?: string; cwd: string; control?: "ownward" | "observing" | "external" }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
-    if (this.mode !== "runner") throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED", "会话接管必须由 Runner 完成；当前 effective mode 已关闭"); this.validateAccessGrant(grants.access); await this.rejectLiveLegacyOwner(input.taskId); const cwd = validateDirectoryGrant(input.cwd, grants.roots),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);input={...input,...(providerHome?{providerHome}:{})};
+  async adopt(input: { taskId: string; providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd: string; control?: "ownward" | "observing" | "external" }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
+    if (this.mode !== "runner") throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED", "会话接管必须由 Runner 完成；当前 effective mode 已关闭"); this.validateAccessGrant(grants.access); const cwd = validateDirectoryGrant(input.cwd, grants.roots),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);input={...input,...(providerHome?{providerHome}:{})};
     // SessionStart 的确定性身份是主链；Provider history 只是可重试的 copy-forward。
     const adopted = this.repo.bind({ ...input, cwd, source: "adopted" }); this.repo.updateGrants(adopted.id, { access: grants.access });
     try { await this.ensureInitialHistory(adopted, true); } catch { /* identity is durable; later state/refresh retries history */ }
     return this.dto(this.session(adopted.id));
   }
-  private activeRun(session: SessionRecord): string {
+  private activeRun(session: SessionRecord, expectedActiveId?: string): string {
     const active = reduceRuns(readRunJournalStrict(this.dataRoot)).filter((r) => r.sessionId === session.id && r.providerId === session.providerId && r.status === "running").at(-1);
+    if (expectedActiveId !== undefined && (!active || (active.runId !== expectedActiveId && active.commandId !== expectedActiveId)
+        || runnerCommandEvents(this.dataRoot, active).some((event) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type)))) {
+      throw new KernelSessionPolicyError("SESSION_RUN_CHANGED", "会话的执行轮次已变化，请刷新后重试");
+    }
     if (!active) throw new KernelSessionPolicyError("SESSION_ACTIVE_RUN_REQUIRED", "Session 没有可验证的 active Run");
     return active.runId;
   }
   /** 「总是批准」→ 记成自动批准规则。Runner 模式以前只把 remember 透传给 Provider，规则从没落盘：
    *  点「总是（全局）」等于只批本次，同类命令下一条照弹（2026-09-14 28 号机实测）。尽力而为——记不下来不影响本次已批准。 */
-  private rememberApproval(taskId: string, requested: RunnerEventRecord, scope: "session" | "global"): void { try { const raw = new RunnerEventJournal(this.dataRoot).readPayload(requested), remembered = approvalRuleToRemember(raw ? JSON.parse(raw) : null); if (!remembered) return; const rule = addRule({ scope, sessionId: taskId, kind: remembered.kind, pattern: remembered.pattern }); logDecision({ taskId, requestId: requested.approvalRequestId, toolName: remembered.toolName, kind: remembered.kind, pattern: remembered.pattern, decision: "allow", by: "user", ruleScope: rule.scope, detail: remembered.brief }); } catch (error) { log(`approval remember failed [${taskId}]: ${error instanceof Error ? error.name : "unknown"}`); } }
   private pendingApproval(session: SessionRecord, requestId: string, runId: string): RunnerEventRecord { const commands = new RunnerCommandJournal(this.dataRoot).readStrict(), events = new RunnerEventJournal(this.dataRoot).readStrict(), requested = events.find((e) => e.type === "approval-requested" && e.sessionId === session.id && e.runId === runId && e.approvalRequestId === requestId); if (!requested) throw new KernelSessionPolicyError("SESSION_APPROVAL_NOT_PENDING", "审批请求不存在或不属于当前 Run"); const answered = commands.filter((c) => c.kind === "approval-response" && c.sessionId === session.id && c.runId === runId && c.approvalRequestId === requestId).some((c) => events.some((e) => e.commandId === c.commandId && ["completed", "failed"].includes(e.type))); if (answered) throw new KernelSessionPolicyError("SESSION_APPROVAL_NOT_PENDING", "审批请求已经处理"); return requested; }
-  private async sync(command: BridgeCommand): Promise<boolean> { const events = await this.runner.syncCommand(command.taskId, command.commandId, command.cursor); let cursor = command.cursor, terminal = command.terminal, asked = false; for (const event of events) { cursor = Math.max(cursor, event.sequence); terminal ||= ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type); asked ||= event.type === "approval-requested"; } if (events.length) this.bridge.advance(command.commandId, cursor, terminal); command.cursor = cursor; command.terminal = terminal; if (asked) try { approvalRequestedListener?.(this.dataRoot); } catch { /* 通知失败退回 60s 定时 sweep */ } return terminal; }
+  private async sync(command: BridgeCommand): Promise<boolean> { const events = await this.runner.syncCommand(command.taskId, command.commandId, command.cursor), wasTerminal = command.terminal;
+    if (command.clientMutationId === `dispatch:${command.taskId}` && events.some((e) => e.type === "dispatching" || e.type === "started") && durableRunnerReceipt(this.dataRoot, command)) {
+      try { await this.markTaskAccepted(command.taskId, command, true); } catch { /* Task projection can be retried from the durable journals. */ }
+    } let cursor = command.cursor, terminal = command.terminal, asked = false; for (const event of events) { cursor = Math.max(cursor, event.sequence); terminal ||= ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type); asked ||= event.type === "approval-requested"; if (event.type === "approval-requested") HELD_COMMANDS.delete(command.commandId); else if (event.type === "provider-notice" && heldNotice(this.dataRoot, event)) HELD_COMMANDS.add(command.commandId); } if (terminal) HELD_COMMANDS.delete(command.commandId); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); command.cursor = cursor; command.terminal = terminal; if (terminal && !wasTerminal) void recordTurnSnapshot(this.dataRoot, command.taskId, { commandId: command.commandId, runId: command.runId, phase: "end" }, { requireStart: true }); if (asked) try { approvalRequestedListener?.(this.dataRoot); } catch { /* 通知失败退回 60s 定时 sweep */ } return terminal; }
   private reserveControl(s: SessionRecord, taskId: string, kind: BridgeCommand["kind"], input: unknown, options: { targetRunId?: string; authorizedRoots?: string[]; authorizedAccess?: KernelGrantedAccess } = {}): BridgeCommand { return this.bridge.reserve({ taskId, sessionId: s.id, providerId: s.providerId, kind, serializedInput: JSON.stringify(input), ...options }).command; }
-  private async finishControl(taskId: string, command: BridgeCommand): Promise<void> { try { await this.runner.waitTerminal(taskId, command.commandId, 5_000, command.cursor, command); } finally { const events = new RunnerEventJournal(this.dataRoot).readStrict().filter((e) => e.commandId === command.commandId), cursor = events.reduce((n, e) => Math.max(n, e.sequence), command.cursor), terminal = events.some((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type)); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); } }
-  private async markTaskAccepted(taskId:string,command:BridgeCommand):Promise<void>{const {markTaskRunAccepted}=await import("../task-status.ts");markTaskRunAccepted(this.dataRoot,taskId,command);}
-  private recoverHistoryReset(s:SessionRecord):SessionRecord{const pending=s.pendingHistoryReset;if(!pending)return s;const terminal=new RunnerEventJournal(this.dataRoot).readStrict().filter(event=>event.commandId===pending.commandId&&["completed","failed","interrupted","unknown-outcome"].includes(event.type)).at(-1);if(!terminal)return s;const completed=terminal.type==="completed",settled=this.repo.finishHistoryReset(s.id,pending.commandId,completed);if(completed){clearInitialHistory(this.dataRoot,s.id);this.historyMarkers.delete(s.id);this.stateCache.delete(s.id);}return settled;}
+  private async finishControl(taskId: string, command: BridgeCommand): Promise<void> { try { await this.runner.waitTerminal(taskId, command.commandId, 5_000, command.cursor, command); } finally { const events = runnerCommandEvents(this.dataRoot, command), cursor = events.reduce((n, e) => Math.max(n, e.sequence), command.cursor), terminal = events.some((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type)); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); } }
+  private async markTaskAccepted(taskId: string, command: BridgeCommand, recover = false): Promise<void> {
+    const { markTaskRunAccepted } = await import("../task-status.ts");
+    markTaskRunAccepted(this.dataRoot, taskId, command, recover);
+  }
+  private recoverHistoryReset(s: SessionRecord): SessionRecord {
+    const pending = s.pendingHistoryReset;
+    if (!pending) return s;
+    const bridge = this.bridge.list(s.id).find((entry) => entry.commandId === pending.commandId);
+    const record = new RunnerCommandJournal(this.dataRoot).find(pending.commandId);
+    const terminal = record?.sessionId === s.id && record.providerId === s.providerId && record.kind === "new-session"
+      ? runnerCommandEvents(this.dataRoot, record).find((event) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type)) : undefined;
+    if (!terminal && (!bridge || !bridgeCommandDisposition(bridge) || record)) return s;
+    const completed = terminal?.type === "completed";
+    const settled = this.repo.finishHistoryReset(s.id, pending.commandId, completed);
+    if (completed) {
+      this.queue.clear(s.id);
+      clearInitialHistory(this.dataRoot, s.id);
+      this.historyMarkers.delete(s.id);
+      this.stateCache.delete(s.id);
+    }
+    return settled;
+  }
   private writableSession(id:string):SessionRecord{const s=this.recoverHistoryReset(this.session(id));if(s.pendingHistoryReset)throw new KernelSessionPolicyError("SESSION_HISTORY_RESET_PENDING","新会话切换尚未收敛，拒绝恢复旧 Provider ref");return s;}
   private consume(command: BridgeCommand): Promise<void> {
     const key = `${this.dataRoot}\0${command.commandId}`, existing = ACTIVE_SESSION_CONSUMERS.get(key); if (existing) return existing;
     // 命令收敛（本轮跑完/失败/被中断）就是队列该发下一段的时刻——flush 挂在这儿，不另起定时器
-    const work = (async () => { this.bridge.markError(command.commandId); try { let idle = SYNC_POLL_MIN_MS; while (!command.terminal) { const cursor = command.cursor; if (await this.sync(command)) break; idle = command.cursor > cursor ? SYNC_POLL_MIN_MS : Math.min(idle * 2, SYNC_POLL_MAX_MS); await Bun.sleep(idle); } } catch (error: any) { this.bridge.markError(command.commandId, String(error?.code || error?.name || "RUNNER_BRIDGE_ERROR")); throw error; } })().finally(() => { ACTIVE_SESSION_CONSUMERS.delete(key); if (!this.queue.empty()) void this.drainQueue(command.sessionId); });
+    const work = (async () => {
+      if (!this.bridge.markError(command.commandId)) return;
+      try {
+        let idle = SYNC_POLL_MIN_MS;
+        while (!command.terminal) {
+          const cursor = command.cursor;
+          if (await this.sync(command)) break;
+          // CLI 可以在另一个进程里提交并确认拒收。无 Runner 事件时，看 bridge 是否已在磁盘上收敛。
+          if (command.cursor === 0 && this.bridge.isTerminal(command.commandId)) break;
+          idle = command.cursor > cursor ? SYNC_POLL_MIN_MS : Math.min(idle * 2, SYNC_POLL_MAX_MS);
+          await Bun.sleep(idle);
+        }
+      } catch (error: any) {
+        this.bridge.markError(command.commandId, String(error?.code || error?.name || "RUNNER_BRIDGE_ERROR"));
+        throw error;
+      }
+    })().finally(() => { ACTIVE_SESSION_CONSUMERS.delete(key); if (!this.queue.empty()) void this.drainQueue(command.sessionId); });
     ACTIVE_SESSION_CONSUMERS.set(key, work); return work;
   }
   // 兜底 flush：命令早就终态、consume 那一发已经错过时（daemon 重启、轮询先到），
   // 靠这里把还排着的消息叫出去——队列空时只是一次 existsSync，不进热路径
-  private async reconcile(session: SessionRecord): Promise<void> { if (session.archive) return; for (const command of this.bridge.list(session.id).filter((c) => !c.terminal)) { await this.sync(command); if (!command.terminal) void this.consume(command).catch(() => {}); } if (!this.queue.empty() && this.queue.list(session.id).length) void this.drainQueue(session.id); }
-  async resumePending(): Promise<void> { for (const command of this.bridge.list().filter((c) => { if (c.terminal || !this.taskIds.length) return !c.terminal; try { const s = this.repo.getById(c.sessionId) ?? this.repo.getByTaskId(c.taskId); return !!s && [s.id, ...s.taskIds].some((id) => this.taskIds.includes(id)); } catch { return false; } })) { await this.sync(command); if (!command.terminal) void this.consume(command).catch(() => {}); } for (const sessionId of this.queue.sessions()) void this.drainQueue(sessionId); }
+  private submissionKey(commandId: string): string { return `${this.dataRoot}\0${commandId}`; }
+  private hasTurnSubmission(sessionId: string): boolean {
+    return ACTIVE_TURN_SUBMISSIONS.size > 0 && this.bridge.list(sessionId).some((entry) => !entry.terminal && ACTIVE_TURN_SUBMISSIONS.has(this.submissionKey(entry.commandId)));
+  }
+  private pendingCommands(sessionId?: string): BridgeCommand[] {
+    // 先过滤再 await：正在提交的一轮由 postTurn 在接收后启动消费，提前消费会一直轮询被拒收的命令。
+    return this.bridge.list(sessionId).filter((c) => !c.terminal && !ACTIVE_TURN_SUBMISSIONS.has(this.submissionKey(c.commandId)));
+  }
+  private async reconcile(session: SessionRecord): Promise<void> {
+    if (session.archive) return;
+    for (const command of this.pendingCommands(session.id)) {
+      if (!(await this.sync(command))) void this.consume(command).catch(() => {});
+    }
+    if (!this.queue.empty() && (this.queue.pendingBatch(session.id) || this.queue.list(session.id).length)) void this.drainQueue(session.id);
+  }
+  async resumePending(): Promise<void> {
+    const pending = this.pendingCommands().filter((c) => {
+      if (!this.taskIds.length) return true;
+      try {
+        const s = this.repo.getById(c.sessionId) ?? this.repo.getByTaskId(c.taskId);
+        return !!s && [s.id, ...s.taskIds].some((id) => this.taskIds.includes(id));
+      } catch { return false; }
+    });
+    for (const command of pending) {
+      if (!(await this.sync(command))) void this.consume(command).catch(() => {});
+    }
+    this.resumeQueued();
+  }
+  /** Wake queued inputs on recovery or backoff expiry without polling unresolved Runner commands. */
+  resumeQueued(): void {
+    for (const sessionId of this.queue.sessions()) void this.drainQueue(sessionId);
+  }
   async drainUnknown(input: { sessionId: string; commandId: string; confirm: string }): Promise<{ commandId: string; runId: string; outcome: string }> {
     if (input.confirm !== "MARK_UNKNOWN_OUTCOME") throw new KernelSessionPolicyError("SESSION_DRAIN_CONFIRM_REQUIRED", "必须明确确认 unknown-outcome");
-    const command = this.bridge.list(input.sessionId).find((c) => c.commandId === input.commandId); if (!command || command.terminal) throw new KernelSessionPolicyError("SESSION_DRAIN_NOT_PENDING", "指定 command 不是 pending");
-    const eventJournal = new RunnerEventJournal(this.dataRoot), existing = eventJournal.readStrict().filter((e) => e.commandId === command.commandId), actualTerminal = existing.find((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type));
-    let cursor = actualTerminal?.sequence ?? command.cursor, outcome = actualTerminal?.type ?? "unknown-outcome";
-    if (!actualTerminal) {
-      if (Date.now() - Date.parse(command.createdAt) < 300_000) throw new KernelSessionPolicyError("SESSION_DRAIN_TOO_RECENT", "command 尚未达到安全 drain 等待时间");
-      try { const { RunnerClient } = await import("../../runner/client.ts"); const client = new RunnerClient(this.dataRoot, 1_000); try { const reply = await client.request("ping", {}); if (!Array.isArray(reply.body.activeRuns)) throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "Runner 未返回可验证的 activeRuns"); if (reply.body.activeRuns.includes(command.commandId)) throw new KernelSessionPolicyError("SESSION_DRAIN_ACTIVE", "Runner 仍在执行该 Run，拒绝 drain"); } finally { client.close(); } }
-      catch (error: any) { if (error instanceof KernelSessionPolicyError) throw error; if (!/ENOENT|ECONNREFUSED/.test(String(error?.code || error?.message || error))) throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "无法验证 Runner 是否仍持有该命令"); }
-      const runnerCommand = new RunnerCommandJournal(this.dataRoot).readStrict().find((c) => c.commandId === command.commandId);
-      if (runnerCommand) { const appended = eventJournal.append({ eventId: `drain:${command.commandId}`.slice(0, 128), type: "unknown-outcome", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, reason: "runner_lost_ownership" }).record; projectRunnerEvent(this.dataRoot, command.taskId, appended); cursor = appended.sequence; }
+    const pending = () => this.bridge.list(input.sessionId).find((c) => c.commandId === input.commandId && !c.terminal);
+    const command = pending();
+    if (!command) throw new KernelSessionPolicyError("SESSION_DRAIN_NOT_PENDING", "指定 command 不是 pending");
+    const s = this.session(input.sessionId);
+    this.assertOperable(s);
+    const terminalTypes = ["completed", "failed", "interrupted", "unknown-outcome"];
+    const evidence = () => {
+      const record = new RunnerCommandJournal(this.dataRoot).find(command.commandId);
+      if (record && (!matchesRunnerIdentity(command, record) || record.kind !== command.kind)) throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "Runner 命令身份冲突");
+      const events = record ? runnerCommandEvents(this.dataRoot, record) : [];
+      return { record, events, terminal: events.find((event) => terminalTypes.includes(event.type)) };
+    };
+    let { record, events, terminal } = evidence();
+    if (!terminal) {
+      const age = Date.now() - Date.parse(command.createdAt);
+      if (!Number.isFinite(age) || age < 300_000) throw new KernelSessionPolicyError("SESSION_DRAIN_TOO_RECENT", "command 尚未达到安全 drain 等待时间");
+      if (ACTIVE_TURN_SUBMISSIONS.has(this.submissionKey(command.commandId))) throw new KernelSessionPolicyError("SESSION_DRAIN_ACTIVE", "Kernel 仍在提交该命令，拒绝 drain");
+      try {
+        const { RunnerClient } = await import("../../runner/client.ts");
+        const client = new RunnerClient(this.dataRoot, 1_000);
+        try {
+          const { body } = await client.request("ping", {});
+          if (!Array.isArray(body.activeRuns) || body.activeRuns.some((id) => typeof id !== "string")) throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "Runner 未返回可验证的 activeRuns");
+          if (body.activeRuns.includes(command.commandId) || body.activeRuns.includes(command.runId)) throw new KernelSessionPolicyError("SESSION_DRAIN_ACTIVE", "Runner 仍在执行该 Run，拒绝 drain");
+        } finally { client.close(); }
+      } catch (error: any) {
+        if (error instanceof KernelSessionPolicyError) throw error;
+        // ENOENT alone may mean a starting/shutting-down Runner still holds the lock.
+        if (!/ENOENT|ECONNREFUSED/.test(String(error?.code || error)) || existsSync(join(this.dataRoot, "runner", ".instance-lock"))) {
+          throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "无法验证 Runner 是否仍持有该命令");
+        }
+      }
+      if (!pending()) throw new KernelSessionPolicyError("SESSION_DRAIN_NOT_PENDING", "指定 command 已收敛");
+      const latest = evidence();
+      if (!latest.terminal && ((!record && latest.record) || latest.events.length !== events.length || ACTIVE_TURN_SUBMISSIONS.has(this.submissionKey(command.commandId)))) {
+        throw new KernelSessionPolicyError("SESSION_DRAIN_RUNNER_UNVERIFIED", "Runner 命令状态刚刚变化，请刷新后重试");
+      }
+      ({ record, events, terminal } = latest);
+      if (!terminal && record) {
+        const journal = new RunnerEventJournal(this.dataRoot);
+        try {
+          terminal = journal.append({ eventId: `drain:${new Bun.CryptoHasher("sha256").update(command.commandId).digest("hex")}`, type: "unknown-outcome", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, reason: "runner_lost_ownership" }).record;
+          events.push(terminal);
+        } catch (error) {
+          ({ events, terminal } = evidence());
+          if (!terminal) throw error;
+        }
+      }
     }
-    this.bridge.advance(command.commandId, cursor, true); const audit = join(this.dataRoot, "session-drain-audit.jsonl"); appendFileSync(audit, JSON.stringify({ at: new Date().toISOString(), sessionId: command.sessionId, commandId: command.commandId, runId: command.runId, confirmation: input.confirm, outcome }) + "\n", { mode: 0o600 }); return { commandId: command.commandId, runId: command.runId, outcome };
+    if (terminal) {
+      for (const event of events.filter((item) => item.sequence > command.cursor)) projectRunnerEvent(this.dataRoot, command.taskId, event);
+    }
+    const outcome = terminal?.type ?? "unknown-outcome", batch = this.queue.pendingBatch(s.id);
+    appendFileSync(join(this.dataRoot, "session-drain-audit.jsonl"), JSON.stringify({ at: new Date().toISOString(), sessionId: command.sessionId, commandId: command.commandId, runId: command.runId, confirmation: input.confirm, outcome, evidence: terminal ? "runner-journal" : "kernel-reservation-only", ...(batch?.commandId === command.commandId ? { queueIds: batch.items.map((item) => item.id) } : {}) }) + "\n", { mode: 0o600 });
+    if (terminal && outcome !== "unknown-outcome") this.bridge.advance(command.commandId, terminal.sequence, true);
+    else this.bridge.markUnknown(command.commandId, terminal?.sequence);
+    this.recoverHistoryReset(this.session(s.id));
+    if (batch?.commandId === command.commandId) this.queue.settleBatch(s.id, command.commandId, false);
+    return { commandId: command.commandId, runId: command.runId, outcome };
   }
   /** 某会话在热 journal 里的事件（按 historyReset 截到重置之后）。snapshot 已按会话分桶时直接取桶，不再每次重扫全部事件。 */
   private sessionEvents(s: SessionRecord, allEvents: readonly RunnerEventRecord[], snapshot?: RunnerSnapshot): RunnerEventRecord[] {
-    const mine = snapshot?.bySession?.get(s.id) ?? allEvents.filter((event) => event.sessionId === s.id);
+    // 有分桶就只认分桶：桶里没有 = 这个会话在热 journal 里没有事件（多半已归档）。以前 `?? filter` 把「没桶」当成「没分桶」，
+    // 几百个老会话每轮索引扫描各全量过滤一遍 10 万条事件（2026-11-06 生产数据画像）
+    const mine = snapshot?.bySession ? (snapshot.bySession.get(s.id) ?? []) : allEvents.filter((event) => event.sessionId === s.id);
     if (!s.historyResetCommandId) return mine;
     const resetIndex = mine.findIndex((event) => event.commandId === s.historyResetCommandId && event.type === "completed");
     if (resetIndex >= 0) return mine.slice(resetIndex + 1);
@@ -200,7 +367,13 @@ export class KernelSessionService implements SessionService {
   private sessionSignature(s: SessionRecord, events: readonly RunnerEventRecord[], commands: ReadonlyMap<string, RunnerCommandRecord>): string {
     let count = 0, last = "";
     for (const command of commands.values()) if (command.sessionId === s.id) { count++; last = command.commandId; }
-    return `${events.length}:${events.at(-1)?.eventId ?? ""}|${count}:${last}|${s.updatedAt}|${s.historyResetCommandId ?? ""}|${this.historyKey(s)}|${archivedSessionEventsSignature(this.dataRoot, s.id)}`;
+    return `${events.length}:${events.at(-1)?.eventId ?? ""}|${count}:${last}|${s.updatedAt}|${s.historyResetCommandId ?? ""}|${this.historyKey(s)}|${archivedSessionEventsSignature(this.dataRoot, s.id)}|d:${approvalOverlay(this.dataRoot).revision(s.id)}|g:${this.overdueUnjudged(s, events)}`;
+  }
+  /** 已过宽限、还没判的审批请求数（见 ApprovalService.overdueUnjudged）：跨过 90s 那一刻指纹变、索引重写，待批准才露得出来 */
+  private overdueUnjudged(s: SessionRecord, events: readonly RunnerEventRecord[]): number {
+    const reqs: { requestId: string; at: string }[] = [];
+    for (const e of events as readonly any[]) if (e?.type === "approval-requested" && typeof e.approvalRequestId === "string") reqs.push({ requestId: e.approvalRequestId, at: String(e.at ?? "") });
+    return reqs.length ? approvalOverlay(this.dataRoot).overdueUnjudged(s.id, reqs) : 0;
   }
   private historyKey(s: SessionRecord): string { return `${initialHistorySignature(this.dataRoot, s.id)}|${this.historyMarkers.get(s.id)?.text ?? ""}`; }
   /** 接力时把首条消息里的角色记忆（role-context.ts 的信封）原样带给新 Provider：投影出来的历史已经拆掉了它，
@@ -242,9 +415,11 @@ export class KernelSessionService implements SessionService {
     const s = this.repo.getById(id) ?? this.repo.getByTaskId(id); if (!s) return null;
     if (s.archive) return { signature: `archive|${this.historyKey(s)}|${s.updatedAt}`, state: this.archivedState(s) };
     if (s.isolated) return { signature: `isolated|${this.historyKey(s)}|${s.updatedAt}`, state: this.isolatedState(s) };
-    return this.projectSession(s, snapshot);
+    // 签名里带着这个会话的 Decision 修订号（sessionSignature）：判成问人 / 答掉了，侧栏索引这一行才会重写
+    const projected = this.projectSession(s, snapshot);
+    return { signature: projected.signature, state: this.withDecisions(s, projected.state) };
   }
-  private runnerState(s: SessionRecord, snapshot?: RunnerSnapshot): KernelSessionState { return this.withQueue(s, this.projectSession(s, snapshot).state); }
+  private runnerState(s: SessionRecord, snapshot?: RunnerSnapshot): KernelSessionState { return this.withDecisions(s, this.withQueue(s, this.projectSession(s, snapshot).state)); }
   private projectSession(s: SessionRecord, snapshot?: RunnerSnapshot): { signature: string; state: KernelSessionState } {
     const journal = snapshot?.journal ?? new RunnerEventJournal(this.dataRoot);
     const commands = snapshot?.commands ?? new Map(new RunnerCommandJournal(this.dataRoot).readStrict().map((c) => [c.commandId, c]));
@@ -271,10 +446,11 @@ export class KernelSessionService implements SessionService {
     live!.applied = events.length; live!.lastEventId = events.at(-1)?.eventId ?? "";
     this.projections.set(s.id, live!);
     const state = { ...live!.projector.state(), ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.archive ? { alive: false, turn: "idle", partial: "", pending: [], operability: "read-only" as const, archiveState: s.archive.state } : { operability: "active" as const }) } as KernelSessionState;
-    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=[...commands.values()],resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||command.sessionId!==s.id||!["start-run","resume-run","send-input"].includes(command.kind))continue;const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
-// 角色信封（role-context.ts）：首条消息前面那段记忆只给 Provider 看，会话里换成一行 system 提示——用户说的话保持原样
-const envelope=splitRoleContext(normalized),said=envelope?envelope.rest:normalized;if(!said.trim()&&!images.length)continue;if(envelope)inputs.push({role:"system",name:"role",text:roleContextNotice(envelope.meta),ts:command.acceptedAt});
-inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?`📎×${images.length}${said?` ${said}`:""}`:said,ts:command.acceptedAt,...(images.length?{images}:{})});}state.messages=[...state.messages,...inputs].sort((a,b)=>(Date.parse(a.ts||"")||0)-(Date.parse(b.ts||"")||0));const resume=!s.archive&&s.nativeRef?resumeFor(s,s.nativeRef):null;Object.assign(state,{resume,fullAccess:s.access==="full-access"||s.access==="bypass"});
+    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=[...commands.values()],resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&message.name!==EXTERNAL_SYNC_NAME&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||command.sessionId!==s.id||!["start-run","resume-run","send-input"].includes(command.kind))continue;const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
+// 信封（role-context.ts 角色记忆 / notice-envelope.ts 用户的决定）：只给 Provider 看，会话里各换成一行 system 提示——用户说的话保持原样
+const envelope=splitEnvelopes(normalized),said=envelope.rest;if(!said.trim()&&!images.length)continue;if(envelope.decisions?.length)inputs.push({role:"system",name:"decision",text:decisionsNotice(envelope.decisions),ts:command.acceptedAt});if(envelope.role)inputs.push({role:"system",name:"role",text:roleContextNotice(envelope.role),ts:command.acceptedAt});
+const shown=said;
+inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?`📎×${images.length}${shown?` ${shown}`:""}`:shown,ts:command.acceptedAt,...(images.length?{images}:{})});}state.messages=[...state.messages,...inputs].sort((a,b)=>(Date.parse(a.ts||"")||0)-(Date.parse(b.ts||"")||0));const resume=!s.archive&&s.nativeRef?resumeFor(s,s.nativeRef):null;Object.assign(state,{resume,fullAccess:s.access==="full-access"||s.access==="bypass"});
     this.withRecordLease(s, state);
     this.stateCache.set(s.id, { signature, state: structuredClone(state) });
     return { signature, state };
@@ -288,6 +464,9 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
   }
   /** 排队消息挂在 state 上返回。必须在 stateCache 之外贴：队列变化不进 signature，
    *  写进缓存的话撤回一条要等下一次 runner journal 变动才看得见。 */
+  /** 审批投影与档位：pending[] 从 Decision 来（kernel/approval）——判过要问人的才露、带 decisionId / policy，
+   *  已收敛的不再闪；档位是会话记录的即时投影。和队列一样贴在 stateCache 之外：Decision 变了 journal 不一定变。 */
+  private withDecisions(s:SessionRecord,state:KernelSessionState):KernelSessionState{const svc=approvalOverlay(this.dataRoot);const pending=Array.isArray(state.pending)&&state.pending.length?svc.overlayPending(s.id,state.pending):state.pending;return{...state,pending,approvalMode:approvalModeOf(s)};}
   private withQueue(s:SessionRecord,state:KernelSessionState):KernelSessionState{const queued=this.queue.view(s.id);return queued.length?{...state,queued}:state;}
   private projectHandoffChain(s:SessionRecord,current:KernelSessionState,snapshot?:RunnerSnapshot):KernelSessionState{
     const chain:{session:SessionRecord;state:KernelSessionState}[]=[{session:s,state:current}],seen=new Set([s.id]);let cursor=s,predecessorOmitted=false;
@@ -299,9 +478,34 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     const lineage:import("./contracts.ts").SessionLineageEntry[]=chain.map((item,index)=>{const record=item.session,successor=chain[index+1]?.session;return{sessionId:record.id,providerId:record.providerId,...(record.model?{model:record.model}:{}),...(record.effort?{effort:record.effort}:{}),cwd:record.cwd,nativeRef:record.nativeRef,resume:record.nativeRef?resumeFor(record,record.nativeRef):null,createdAt:record.createdAt,...(successor?{handedOffAt:record.handoff?.successorId?record.handoff.at:successor.createdAt,...(record.handoff?.reason?{reason:record.handoff.reason}:{})}:{}),current:index===chain.length-1,...(record.previousRefs?.length?{previousRefs:record.previousRefs.map((ref)=>({nativeRef:ref,resume:resumeFor(record,ref)}))}:{})};});
     return{...current,messages:projected,lineage,...(s.handoff?.predecessorId?{handoff:{predecessorId:s.handoff.predecessorId,at:s.handoff.at,...(s.handoff.reason?{reason:s.handoff.reason}:{}),currentProviderId:s.providerId}}:{})};
   }
-  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();if(this.mode!=="runner"){for(const id of ids)try{out.set(id,await this.state(id));}catch{}return out;}const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.archivedState(s));continue;}if(s.isolated){out.set(id,this.isolatedState(s));continue;}await this.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(this.taskId(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot));return out;}
-  async state(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);if(this.mode!=="runner")return structuredClone(await(await this.legacy()).getAgentState(id));let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));return this.projectHandoffChain(s,this.runnerState(s));}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);return{...this.projectHandoffChain(s,this.runnerState(s)),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
-  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.ensureInitialHistory(s,true);this.stateCache.delete(s.id);s=this.session(id);return this.projectHandoffChain(s,this.runnerState(s));}
+  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();if(this.mode!=="runner") this.legacyRemoved();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.archivedState(s));continue;}if(s.isolated){out.set(id,this.isolatedState(s));continue;}await this.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(this.taskId(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot));return out;}
+  async state(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);if(this.mode!=="runner") return this.legacyRemoved();let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));return this.projectHandoffChain(s,this.runnerState(s));}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);return{...this.projectHandoffChain(s,this.runnerState(s)),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
+  private async syncExternalHistory(s: SessionRecord): Promise<boolean> {
+    if (!s.nativeRef) return false;
+    const nativeMessages = await this.runner.readHistory({
+      providerId: s.providerId,
+      nativeRef: s.nativeRef,
+      ...(s.providerHome ? { providerHome: s.providerHome } : {}),
+      cwd: s.cwd,
+    });
+    if (!nativeMessages.length) return false;
+    const existingProjected = this.projectSession(s).state.messages;
+    const existingInitial = readInitialHistory(this.dataRoot, s.id);
+    const merged = mergeExternalHistory(existingProjected, existingInitial, nativeMessages);
+    if (!merged) return false;
+    writeInitialHistory(this.dataRoot, {
+      status: "ok",
+      sessionId: s.id,
+      providerId: s.providerId,
+      nativeRef: s.nativeRef,
+      messages: merged,
+    }, { overwrite: true });
+    this.historyMarkers.delete(s.id);
+    this.stateCache.delete(s.id);
+    this.projections.delete(s.id);
+    return true;
+  }
+  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.ensureInitialHistory(s,true);if(s.providerId==="agy"&&s.nativeRef){try{await this.syncExternalHistory(s);}catch(error){log(`session [${s.id}] syncExternalHistory failed: ${error instanceof Error?error.message:String(error)}`);}}this.stateCache.delete(s.id);s=this.session(id);return this.projectHandoffChain(s,this.runnerState(s));}
   /** 入站图片与对话附件同一套判据（image-input.ts：类型白名单 + 魔数嗅探 + 规范 base64 + 大小/张数）。
    *  必须拦在这里：再往下 stageRunnerAttachment 只认 base64 与 blob 上限，声明成 image/png 的
    *  HTML、超限的原图都会一路写进 journal，要到 provider 才炸，而那时错误已经不是人话了。 */
@@ -311,22 +515,22 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
   }
   async send(id: string, input: SessionInput): Promise<SessionMutationResult> {
     this.assertImages(input);
-    if (this.mode !== "runner") { this.legacyGuard(id); return (await this.legacy()).sendToAgent(id, input.text, input.images ?? []); }
+    if (this.mode !== "runner") return this.legacyRemoved();
     const s = this.writableSession(id); this.assertOperable(s); const taskId = this.taskId(s, id);
-    if (!this.bridge.list(s.id).length) await this.rejectLiveLegacyOwner(taskId);
     if (s.control !== "ownward") throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED", "未持有输入权，请先接管");
     if (input.clientMutationId !== undefined && (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.clientMutationId))) throw new KernelSessionPolicyError("SESSION_MUTATION_ID_INVALID", "clientMutationId 非法");
-    // 客户端重试（同 clientMutationId + 同内容、原命令还没收敛）走原路复用 identity，不能当新消息排队——
+    // 客户端重试（同 clientMutationId + 同内容）走原路复用 identity，不能当新消息排队——
     // 排了就等于把同一句话说两遍。判断口径与 bridge.reserve 的复用条件逐字一致。
-    const retry = input.clientMutationId ? this.bridge.find({ taskId, sessionId: s.id, providerId: s.providerId, kind: s.nativeRef ? "resume-run" : "start-run", serializedInput: JSON.stringify({ text: input.text, images: input.images ?? [] }), clientMutationId: input.clientMutationId }) : undefined;
-    // 本轮还在跑就排队，不硬发。硬发的下场是：Runner 照收，adapter 回 PROVIDER_SESSION_BUSY，
-    // 这条 run 直接 failed；而消息因为已经进了 command journal 照样显示在会话里——
-    // 用户看着自己发出去了，agent 从没收到，全程没有一句话提示。宁可排队也不能这么丢。
-    // 已经有队列时新消息一律排到队尾：哪怕这会儿刚好空闲，插队也会把用户说话的顺序打乱。
-    if (!retry && (this.queue.list(s.id).length || await this.busy(s))) { this.queue.push(s.id, parseQueued(input.text, input.images ?? [], input.clientMutationId)); return { queued: true }; }
+    const retry = () => input.clientMutationId && this.bridge.find({ taskId, sessionId: s.id, providerId: s.providerId, kind: s.nativeRef ? "resume-run" : "start-run", serializedInput: JSON.stringify({ text: input.text, images: input.images ?? [] }), clientMutationId: input.clientMutationId });
+    // Recheck identity after busy() yields. A parallel retry may have just reserved the same turn.
+    if (!retry() && (this.queue.pendingBatch(s.id) || this.queue.list(s.id).length || await this.busy(s, input.solo === true)
+      || this.hasTurnSubmission(s.id)) && !retry()) {
+      this.queue.push(s.id, parseQueued(input.text, input.images ?? [], input.clientMutationId, input.solo));
+      return { queued: true };
+    }
     return this.submitTurn(s, taskId, input);
   }
-  async handoff(id:string,input:{providerId:"claude"|"codex"|"codebuddy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean}):Promise<SessionMutationResult & {sessionId:string;providerId:"claude"|"codex"|"codebuddy";inPlace?:true}>{
+  async handoff(id:string,input:{providerId:SessionProviderId;model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;inPlace?:true}>{
     if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话配置接力只支持 Runner Session");
     const old=this.writableSession(id);this.assertOperable(old);const taskId=this.taskId(old,id),options=this.effectiveOptions(input.providerId,input.model,input.effort,old);
     if(old.control!=="ownward")throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED","未持有输入权，不能接力");
@@ -338,7 +542,13 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     if(await this.busy(old))throw new KernelSessionPolicyError("SESSION_HANDOFF_RUNNING","当前轮仍在运行，不能接力");
     if(this.queue.list(old.id).length)throw new KernelSessionPolicyError("SESSION_HANDOFF_QUEUED","存在待发送消息，不能接力");
     const oldState=this.projectHandoffChain(old,this.runnerState(old));if(oldState.pending.length)throw new KernelSessionPolicyError("SESSION_HANDOFF_PENDING","存在待处理审批，不能接力");
-    const latestRun=reduceRuns(readRunJournalStrict(this.dataRoot)).filter(run=>run.sessionId===old.id).sort((a,b)=>b.firstSequence-a.firstSequence)[0],unknown=latestRun?.status==="unknown_outcome"&&old.confirmedUnknownRunId!==latestRun.runId;
+    const journal = new RunnerCommandJournal(this.dataRoot);
+    // Kernel 在 RPC 前写 accepted。若 Runner 没收到这条预留，它不能盖过之前待确认的未知结果。
+    const latestRun = reduceRuns(readRunJournalStrict(this.dataRoot))
+      .filter((run) => run.sessionId === old.id)
+      .sort((a, b) => b.firstSequence - a.firstSequence)
+      .find((run) => run.status !== "accepted" || journal.find(run.commandId));
+    const unknown = latestRun?.status === "unknown_outcome" && old.confirmedUnknownRunId !== latestRun.runId;
     if(unknown&&!input.confirmUnknownOutcome)throw new KernelSessionPolicyError("SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED","最新 Run 结果未知，需明确确认后接力；不会重放旧命令");
     if(unknown&&input.confirmUnknownOutcome)this.repo.confirmHandoffUnknown(old.id,latestRun!.runId);
     const reason=(input.reason||(old.providerId===input.providerId?"用户调整模型配置":"用户主动切换引擎")).slice(0,512),transcript=oldState.messages.slice(-40).map(m=>`${m.role}: ${m.text.slice(0,2000)}`).join("\n").slice(-32_000);
@@ -377,7 +587,7 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
    *  codex exec -m … resume <thread>，2026-09-05 实测 rollout 里逐轮记录的 model 随之切换），所以不走跨 Provider 的
    *  「新建 Session + 重放有界历史」——那条路会丢掉原生上下文（只剩 40 条截断快照）还多花一轮 token。
    *  排队消息不挡：它们是对同一个会话说的，换个模型照样该发；待处理审批要挡：claude 侧要重启 CLI，审批会随进程一起没。 */
-  async reconfigure(id:string,input:{model?:string;effort?:string}):Promise<SessionMutationResult & {sessionId:string;providerId:"claude"|"codex"|"codebuddy";model?:string;effort?:string}>{
+  async reconfigure(id:string,input:{model?:string;effort?:string}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;model?:string;effort?:string}>{
     if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话就地改配置只支持 Runner Session");
     const s=this.writableSession(id);this.assertOperable(s);const taskId=this.taskId(s,id),options=this.effectiveOptions(s.providerId,input.model,input.effort,s);
     if(s.control!=="ownward")throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED","未持有输入权，不能改配置");
@@ -395,23 +605,67 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     return{queued:false,...receipt,sessionId:s.id,providerId:s.providerId,...(options.model?{model:options.model}:{}),...(options.effort?{effort:options.effort}:{})};
   }
   /** 真正下发一轮（不再判忙）：send 的直发路径和队列 flush 共用，两边的 identity/幂等语义必须一致。 */
-  private async submitTurn(s: SessionRecord, taskId: string, input: SessionInput): Promise<SessionMutationResult> {
-    this.runner.require(s.providerId, input.images?.length ? "images" : "stream"); const kind = s.nativeRef ? "resume-run" : "start-run", normalized = inputForRunner(this.dataRoot, s, input), serialized = JSON.stringify({ text: input.text, images: input.images ?? [] }), reserved = this.bridge.reserve({ taskId, sessionId: s.id, providerId: s.providerId, kind, serializedInput: serialized, ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}) }); let providerInput: unknown = normalized;
-    if (reserved.reused) { const journal = new RunnerCommandJournal(this.dataRoot), record = journal.readStrict().find((c) => c.commandId === reserved.command.commandId); if (record) { const original = journal.readInput(record); if (original !== null) providerInput = JSON.parse(original); } }
-    // 重试始终复用同一 identity；Runner journal 负责幂等判定，绝不生成第二个 command/run。
-    await this.runner.submit(taskId, s, reserved.command.kind as "start-run" | "resume-run" | "send-input", providerInput, reserved.command);try{await this.markTaskAccepted(taskId,reserved.command);}catch(error:any){log(`task accepted projection deferred [${taskId}] code=${String(error?.code||error?.name||"TASK_PROJECTION_FAILED")}`);} if (reserved.reused) await this.runner.syncCommand(taskId, reserved.command.commandId, reserved.command.cursor);
+  private async submitTurn(s: SessionRecord, taskId: string, input: SessionInput, identity?: RunnerCommandReceipt): Promise<SessionMutationResult> {
+    this.runner.require(s.providerId, input.images?.length ? "images" : "stream");
+    const kind = s.nativeRef ? "resume-run" : "start-run";
+    const serialized = JSON.stringify({ text: input.text, images: input.images ?? [] });
+    const normalized = inputForRunner(this.dataRoot, s, input);
+    const reserved = this.bridge.reserve({ taskId, sessionId: s.id, providerId: s.providerId, kind, serializedInput: serialized, identity, ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}) });
+    const key = this.submissionKey(reserved.command.commandId);
+    // 同一条客户端重试共享提交，避免一次拒绝作废 bridge 后另一份 IPC 才被接收。
+    const inFlight = ACTIVE_TURN_SUBMISSIONS.get(key);
+    if (inFlight) return inFlight;
+    const submit = Promise.resolve().then(() => this.postTurn(s, taskId, input, normalized, reserved)).finally(() => ACTIVE_TURN_SUBMISSIONS.delete(key));
+    ACTIVE_TURN_SUBMISSIONS.set(key, submit);
+    return submit;
+  }
+  private async postTurn(s: SessionRecord, taskId: string, input: SessionInput, normalized: ReturnType<typeof inputForRunner>, reserved: { command: BridgeCommand; reused: boolean }): Promise<SessionMutationResult> {
+    if (reserved.reused) {
+      if (durableRunnerReceipt(this.dataRoot, reserved.command)) {
+        if (reserved.command.clientMutationId === `dispatch:${taskId}`) {
+          try { await this.markTaskAccepted(taskId, reserved.command, true); } catch { /* Journal evidence stays available for recovery. */ }
+        }
+        if (!reserved.command.terminal) void this.consume(reserved.command).catch(() => {});
+        return { queued: false, commandId: reserved.command.commandId, runId: reserved.command.runId };
+      }
+      throw new KernelMutationError("RUNNER_REQUEST_OUTCOME_UNKNOWN", "原命令的结果仍未知，请按 commandId 查询", reserved.command, true);
+    }
+    let providerInput: unknown = normalized;
+    // Decisions are reserved only for a fresh identity. A repeated mutation above only reads its original receipt.
+    const notices = takeTurnNotices(this.dataRoot, { sessionId: s.id, taskIds: s.taskIds }, input.text, { commandId: reserved.command.commandId, runId: reserved.command.runId });
+    if (notices) providerInput = { ...normalized, text: notices.text };
+    // 学习证据需要 Runner 动手前完成的基线。其余快照保持异步，提交成功才落 start。
+    const initialDispatch = input.clientMutationId === `dispatch:${taskId}`;
+    const skillBaseline = initialDispatch ? preSnapshot(this.dataRoot, taskId, undefined, { roleSkillSourceOnly: true }) : null;
+    if (skillBaseline) await skillBaseline;
+    const preShot = skillBaseline ?? preSnapshot(this.dataRoot, taskId);
+    try { await this.runner.submit(taskId, s, reserved.command.kind as "start-run" | "resume-run" | "send-input", providerInput, reserved.command); if (preShot) void recordTurnSnapshot(this.dataRoot, taskId, { commandId: reserved.command.commandId, runId: reserved.command.runId, phase: "start" }, { pre: preShot }); }
+    catch (error: any) {
+      const rejected = error instanceof KernelMutationError && !error.outcomeUnknown;
+      if (rejected) {
+        try { notices?.release(error.code); }
+        catch { log(`decision notice release deferred [${reserved.command.commandId}]`); }
+        try { this.bridge.abandon(reserved.command.commandId, error.code); }
+        catch { log(`rejection projection failed [${reserved.command.commandId}]`); }
+      }
+      throw error;
+    }
+    try { await this.markTaskAccepted(taskId, reserved.command); }
+    catch (error: any) { log(`task accepted projection deferred [${taskId}] code=${String(error?.code || error?.name || "TASK_PROJECTION_FAILED")}`); }
     void this.consume(reserved.command).catch(() => {}); return { queued: false, commandId: reserved.command.commandId, runId: reserved.command.runId };
   }
   /** 会话是不是还在跑：以 bridge 里未终态的命令为准，并当场向 Runner 同步一次。
+   *  主线程已经答完、只是挂着等后台任务汇报（Runner 发过 background_waiting）的 run 不算忙：新消息直接下发，
+   *  adapter 会把挂起的那轮收尾、在同一个 CLI 里接着跑（后台任务不受影响）。挂着审批卡时仍算忙。
    *  不能只看本地快照——快照过期会把「已经空闲」判成忙（消息白排队）或反过来（撞 provider_busy）。 */
-  private async busy(s: SessionRecord): Promise<boolean> {
-    for (const command of this.bridge.list(s.id).filter((c) => !c.terminal)) if (!(await this.sync(command))) return true;
+  private async busy(s: SessionRecord, heldCounts = false): Promise<boolean> {
+    for (const command of this.bridge.list(s.id).filter((c) => !c.terminal)) if (!(await this.sync(command)) && !this.bridge.isTerminal(command.commandId) && (heldCounts || !HELD_COMMANDS.has(command.commandId))) return true;
     return false;
   }
   /** 撤回一条还没发出的排队消息（按稳定 id）。
    *  撤不到如实回 removed:false——多半是本轮刚结束、这条已经合并发出了，必须让调用方看见（规则 9）。 */
   async removeQueued(id: string, queueId: string): Promise<{ removed: boolean; queued: QueuedView[] }> {
-    if (this.mode !== "runner") { this.legacyGuard(id); return (await this.legacy()).removeFromAgentQueue(id, queueId); }
+    if (this.mode !== "runner") return this.legacyRemoved();
     const s = this.session(id); this.assertOperable(s);
     return { removed: this.queue.remove(s.id, queueId), queued: this.queue.view(s.id) };
   }
@@ -421,41 +675,116 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     const work = this.flushQueue(sessionId).catch((error: any) => log(`session queue [${sessionId}] flush 异常: ${String(error?.code || error?.message || error)}`)).finally(() => ACTIVE_QUEUE_DRAINS.delete(key));
     ACTIVE_QUEUE_DRAINS.set(key, work); return work;
   }
+  private batchOwnerAlive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; }
+    catch (error: any) { return error?.code !== "ESRCH"; }
+  }
   private async flushQueue(sessionId: string): Promise<void> {
     if (this.mode !== "runner") return;
     let s: SessionRecord | null = null; try { s = this.repo.getById(sessionId); } catch { return; }
-    if (!s || s.archive || s.isolated || !this.queue.list(s.id).length) return;
-    // 租约校验：本轮跑着的时候用户把输入权释放了，队列不自动续发——留着等重新接管，
-    // 否则绕过「非 ownward 不许发」的租约（legacy 那边同样的判断，同样的理由）
-    if (s.control !== "ownward") return;
-    // Runner 问不到就当还在忙：消息留在队列里等下次，绝不在不确定的时候硬发
-    try { if (await this.busy(s)) return; } catch { return; }
+    if (!s || s.archive || s.isolated) return;
+    s = this.recoverHistoryReset(s);
+    if (s.pendingHistoryReset) return;
+    const previous = this.queue.pendingBatch(s.id);
+    if (previous) {
+      const command = this.bridge.list(s.id).find((entry) => entry.commandId === previous.commandId);
+      if (command && durableRunnerReceipt(this.dataRoot, command)) this.queue.settleBatch(s.id, previous.commandId, false);
+      else if (!command ? !this.batchOwnerAlive(previous.ownerPid) : bridgeCommandDisposition(command) === "rejected") this.queue.settleBatch(s.id, previous.commandId, true);
+      else if (command?.terminal) this.queue.settleBatch(s.id, previous.commandId, false);
+      else return; // Possibly reached Runner. Do not put these inputs back in the send queue.
+    }
+    if (s.control !== "ownward" || createBreaker(join(this.dataRoot, "heartbeat")).gate("runner") !== "go") return;
+    if (!this.queue.list(s.id).length) return;
+    try { if (await this.busy(s, this.queue.list(s.id)[0]?.solo === true)) return; } catch { return; }
+    // busy() yielded. Reload lease and reset state before claiming input and reserving its command.
+    s = this.repo.getById(sessionId);
+    if (!s || s.control !== "ownward" || s.pendingHistoryReset || this.hasTurnSubmission(s.id)) return;
     const taskId = this.taskId(s, s.taskIds[0] ?? s.id);
     for (;;) {
-      const batch = this.queue.take(s.id); if (!batch.length) return;
+      const identity = { commandId: crypto.randomUUID(), runId: crypto.randomUUID() };
+      const batch = this.queue.beginBatch(s.id, identity.commandId);
+      if (!batch.length) return;
       const { text, images } = mergeQueued(batch);
-      if (!text.trim() && !images.length) continue;   // 整段空白：跳过，接着看下一段
-      try { await this.submitTurn(s, taskId, { text, images }); }
-      catch (error: any) {
-        // 发失败原样放回队首：用户还能在队列里看见它、还能撤——比悄悄丢了强
-        this.queue.unshift(s.id, batch);
+      if (!text.trim() && !images.length) { this.queue.settleBatch(s.id, identity.commandId, false); continue; }
+      const solo = batch.length === 1 && batch[0].solo ? batch[0].clientMutationId : undefined;
+      try {
+        await this.submitTurn(s, taskId, { text, images, ...(solo ? { clientMutationId: solo } : {}) }, identity);
+        this.queue.settleBatch(s.id, identity.commandId, false);
+      } catch (error: any) {
+        const command = this.bridge.list(s.id).find((entry) => entry.commandId === identity.commandId);
+        if (!command || bridgeCommandDisposition(command) === "rejected") this.queue.settleBatch(s.id, identity.commandId, true);
         log(`session queue [${taskId}] flush failed: ${String(error?.code || error?.message || error)}`);
       }
       return;
     }
   }
-  async resume(id: string, input: SessionInput) { if (this.mode !== "runner") return this.send(id, input); const s = this.session(id);this.assertOperable(s);this.runner.require(s.providerId,"resume");if(!s.nativeRef)throw new KernelSessionPolicyError("SESSION_NATIVE_REF_REQUIRED","Session 缺少 Provider ref");return this.send(id,input); }
-  async interrupt(id: string): Promise<SessionMutationResult | void> { if(this.mode==="off"){this.legacyGuard(id);await(await this.legacy()).interruptAgent(id);return;}const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);await this.reconcile(s);const runId=this.activeRun(s),command=this.reserveControl(s,taskId,"interrupt",{runId},{targetRunId:runId}),receipt=await this.runner.interrupt(s,runId,command);await this.finishControl(taskId,command);return{queued:false,...receipt}; }
-  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:"session"|"global"|null}):Promise<SessionMutationResult|void>{if(this.mode!=="runner"){this.legacyGuard(id);const{decidePerm}=await import("../../agent-session.ts");decidePerm(id,requestId,response.allow,response.message,response.remember);return;}const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const command=this.reserveControl(s,taskId,"approval-response",{requestId,response},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,response,command);await this.finishControl(taskId,command);if(response.allow&&response.remember)this.rememberApproval(response.remember === "session" ? (s.taskIds[0] ?? s.id) : taskId,requested,response.remember);return{queued:false,...receipt};}
-  async addDirectory(id:string,dir:string):Promise<SessionMutationResult|void>{if(this.mode==="off"){this.legacyGuard(id);await(await this.legacy()).addAgentDir(id,dir);return;}const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"add-dir");const actual=validateDirectoryGrant(dir,this.roots),command=this.reserveControl(s,taskId,"add-dir",{dir:actual},{authorizedRoots:this.roots}),receipt=await this.runner.submit(taskId,s,"add-dir",{dir:actual},command);await this.finishControl(taskId,command);this.repo.updateGrants(s.id,{addDirectory:actual});this.stateCache.delete(s.id);return{queued:false,...receipt};}
-  async acquireControl(id:string,owner:"ownward"|"observing"):Promise<{sessionId:string;control:"ownward"|"observing"|"external"}>{if(this.mode==="off"){this.legacyGuard(id);const control=await(await this.legacy()).setAgentControl(id,owner==="ownward"?"take":"release");let sessionId=id;try{sessionId=(this.repo.getById(id)??this.repo.getByTaskId(id))?.id??id;}catch{}return{sessionId,control};}const s=this.session(id);this.assertOperable(s);if(owner==="ownward"&&reduceRuns(readRunJournalStrict(this.dataRoot)).some(run=>run.sessionId===s.id&&run.status==="running"))throw new KernelSessionPolicyError("SESSION_CONTROL_BUSY","Run 执行中不能接管输入权");const saved=this.repo.setControl(s.id,owner);
-    // 接管回来 = 队列重新有资格发（释放输入权期间 flush 会一直拒绝，见 flushQueue 的租约校验）
-    if(owner==="ownward"&&!this.queue.empty())void this.drainQueue(saved.id);
-    return{sessionId:saved.id,control:saved.control};}
+  async resume(id: string, input: SessionInput) { if (this.mode !== "runner") return this.legacyRemoved(); const s = this.session(id);this.assertOperable(s);this.runner.require(s.providerId,"resume");if(!s.nativeRef)throw new KernelSessionPolicyError("SESSION_NATIVE_REF_REQUIRED","Session 缺少 Provider ref");return this.send(id,input); }
+  async interrupt(id: string, expectedActiveId?: string): Promise<SessionMutationResult | void> {
+    if (this.mode === "off") this.legacyRemoved();
+    const s = this.session(id);
+    this.assertOperable(s);
+    const taskId = this.taskId(s, id);
+    await this.reconcile(s);
+    const runId = this.activeRun(s, expectedActiveId);
+    const command = this.reserveControl(s, taskId, "interrupt", { runId }, { targetRunId: runId });
+    try {
+      const receipt = await this.runner.interrupt(s, runId, command);
+      await this.finishControl(taskId, command);
+      return { queued: false, ...receipt };
+    } catch (error: any) {
+      if (error instanceof KernelMutationError && !error.outcomeUnknown && !runnerCommandRecord(this.dataRoot, command)) {
+        this.bridge.abandon(command.commandId, error.code);
+      }
+      if (expectedActiveId !== undefined && error?.code === "RUNNER_CONTROL_FAILED" && /run_not_active/.test(error.message)) {
+        throw new KernelSessionPolicyError("SESSION_RUN_CHANGED", "会话的执行轮次已变化，请刷新后重试");
+      }
+      throw error;
+    }
+  }
+  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:RememberChoice|null}):Promise<SessionMutationResult|void>{if(this.mode!=="runner") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const toRunner={...response,remember:response.remember==="window"?null:response.remember},command=this.reserveControl(s,taskId,"approval-response",{requestId,response:toRunner},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,toRunner,command);await this.finishControl(taskId,command);void requested;/* 「记住」的规则由 ApprovalService.decide 写（唯一入口）。remember 透传给 Runner 协议只作记录：Claude adapter 的 control_response 不带 updatedPermissions、Codex 没有审批协议，CLI 侧不会记「总是允许」（protocol.ts claudeApprovalResponse，评审第 12 条） */return{queued:false,...receipt};}
+  async addDirectory(id:string,dir:string):Promise<SessionMutationResult|void>{if(this.mode==="off") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"add-dir");const actual=validateDirectoryGrant(dir,this.roots),command=this.reserveControl(s,taskId,"add-dir",{dir:actual},{authorizedRoots:this.roots}),receipt=await this.runner.submit(taskId,s,"add-dir",{dir:actual},command);await this.finishControl(taskId,command);this.repo.updateGrants(s.id,{addDirectory:actual});this.stateCache.delete(s.id);return{queued:false,...receipt};}
+  async acquireControl(id:string,owner:"ownward"|"observing"):Promise<{sessionId:string;control:"ownward"|"observing"|"external";released?:boolean;deferred?:boolean}>{
+    if(this.mode==="off") this.legacyRemoved();
+    const s=this.session(id);this.assertOperable(s);
+    if(owner==="ownward"){
+      if(reduceRuns(readRunJournalStrict(this.dataRoot)).some(run=>run.sessionId===s.id&&run.status==="running"))throw new KernelSessionPolicyError("SESSION_CONTROL_BUSY","Run 执行中不能接管输入权");
+      if(s.control!=="ownward"&&s.providerId==="agy"&&s.nativeRef){
+        try{
+          await releaseIdleAgyPresence(s.nativeRef,undefined,this.agyLockRelease);
+        }catch(error:any){
+          throw new KernelSessionPolicyError("SESSION_EXTERNAL_ACTIVE",error instanceof Error?error.message:"该 Antigravity 会话仍在其他终端运行，请先退出终端会话后再接管");
+        }
+      }
+      const saved=this.repo.setControl(s.id,"ownward");
+      if(s.control!=="ownward"&&s.providerId==="agy"&&s.nativeRef){
+        try{await this.syncExternalHistory(saved);}catch(error){log(`session [${saved.id}] external history sync skipped: ${error instanceof Error?error.message:String(error)}`);}
+      }
+      // 接管回来 = 队列重新有资格发（释放输入权期间 flush 会一直拒绝，见 flushQueue 的租约校验）
+      if(!this.queue.empty())void this.drainQueue(saved.id);
+      return{sessionId:saved.id,control:saved.control};
+    }
+    const prevControl=s.control;
+    const saved=this.repo.setControl(s.id,"observing");
+    let releaseInfo:{released?:boolean;deferred?:boolean}={};
+    if(typeof this.runner.releaseSession==="function"){
+      try{
+        const r=await this.runner.releaseSession(s);
+        releaseInfo={released:r.released,deferred:r.deferred};
+      }catch(error:any){
+        const code=String(error?.code||""),msg=String(error?.message||error);
+        const runnerAbsent=code==="RUNNER_UNAVAILABLE"||code==="RUNNER_PROVIDER_UNAVAILABLE"||/ENOENT|ECONNREFUSED|connect|未注册/i.test(msg);
+        if(!runnerAbsent){
+          try{this.repo.setControl(s.id,prevControl);}catch{/* 回滚失败留给调用方处理 */}
+          throw error;
+        }
+      }
+    }
+    return{sessionId:saved.id,control:saved.control,...releaseInfo};
+  }
   /** 切会话权限。codex 是沙箱（写盘范围），claude/codebuddy 是审批：放开 = 全部放行，派发时没选 bypass 也能在会话里放开。
    *  轮次里切（人多半正对着一张审批卡）：adapter 不打断这一轮、只改下一轮的启动参数；本轮已经挂着的工具审批这里当场放行，
    *  之后本轮再冒出来的由审批投影按会话授权收掉（approval-sweep.approveAllGranted）。提问（AskUserQuestion）永远等人答。 */
-  async setAccess(id:string,access:KernelGrantedAccess):Promise<(SessionMutationResult&{providerId:SessionProviderId;running:boolean;approved?:number})|void>{if(this.mode==="off"){this.legacyGuard(id);await(await this.legacy()).setAgentAccess(id,access!=="workspace");return;}const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"set-access");if(s.access!=="full-access"&&s.access!=="bypass")this.validateAccessGrant(access);const providerAccess=s.providerId!=="codex"?(access==="workspace"?"standard":"bypass"):(access==="workspace"?"workspace-write":"full-access")/* codebuddy 与 claude 同 access 语义(见 runner-consumer 投影与 inputForRunner)，不能归到 codex 侧，否则 set-access acceptance 校验必抛 CONTROL_GRANT_INVALID */,command=this.reserveControl(s,taskId,"set-access",{access:providerAccess},{authorizedAccess:access});let receipt:RunnerCommandReceipt;
+  async setAccess(id:string,access:KernelGrantedAccess):Promise<(SessionMutationResult&{providerId:SessionProviderId;running:boolean;approved?:number})|void>{if(this.mode==="off") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"set-access");if(s.access!=="full-access"&&s.access!=="bypass")this.validateAccessGrant(access);const providerAccess=s.providerId!=="codex"?(access==="workspace"?"standard":"bypass"):(access==="workspace"?"workspace-write":"full-access")/* codebuddy 与 claude 同 access 语义(见 runner-consumer 投影与 inputForRunner)，不能归到 codex 侧，否则 set-access acceptance 校验必抛 CONTROL_GRANT_INVALID */,command=this.reserveControl(s,taskId,"set-access",{access:providerAccess},{authorizedAccess:access});let receipt:RunnerCommandReceipt;
     // 确定性失败（Runner 拒收/明确失败）把 bridge 上这条控制命令作废，否则它一直算「进行中」把会话卡成 busy（同 reconfigure）
     try{receipt=await this.runner.submit(taskId,s,"set-access",{access:providerAccess},command);await this.finishControl(taskId,command);}
     catch(error:any){if(error?.outcomeUnknown!==true)this.bridge.abandon(command.commandId,String(error?.code||"RUNNER_CONTROL_FAILED"));throw error;}
@@ -464,15 +793,30 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     if(running&&approveAllGranted(access))try{approvalRequestedListener?.(this.dataRoot);}catch{/* 兜底是 60s 定时 sweep */}
     return{queued:false,...receipt,providerId:s.providerId,running,...(approved?{approved}:{})};}
   /** 切到全部放行的那一刻，本轮已经挂着的工具审批当场放行（提问不替人答）。逐条尽力而为：一条放不了不挡切换本身，审批投影还会再收一遍 */
+  /** 切到全部放行那一刻本轮挂着的工具审批：交给 ApprovalService（审批唯一入口）放行、记审计、收敛 Decision */
   private async approvePendingForAccess(s:SessionRecord,taskId:string):Promise<number>{
-    const journal=new RunnerEventJournal(this.dataRoot),events=journal.readStrict().filter(e=>e.sessionId===s.id),commands=new RunnerCommandJournal(this.dataRoot).readStrict().filter(c=>c.sessionId===s.id);let approved=0;
-    for(const p of classifyApprovals(events,commands,Date.now()).pending){
-      let remembered:ReturnType<typeof approvalRuleToRemember>=null;try{const raw=journal.readPayload(p.event as RunnerEventRecord);remembered=approvalRuleToRemember(raw?JSON.parse(raw):null);}catch{/* 载荷读不出来：留给人 */}
-      if(!remembered)continue;
-      try{await this.respondApproval(s.id,p.requestId,{allow:true});logApproveAll(taskId,p.requestId,remembered,this.dataRoot);approved++;}
-      catch(error:any){log(`approve-all [${taskId}] ${p.requestId}: ${String(error?.code||error?.name||"unknown")}`);}
-    }
-    return approved;
+    const { approvalService } = await import("../approval/service.ts");
+    return approvalService(this.dataRoot).settleAllAccess(this,s.id,taskId);
   }
-  async newSession(id:string):Promise<string>{if(this.mode==="off"){this.legacyGuard(id);return(await this.legacy()).newAgentSession(id);}const s=this.writableSession(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"new-session");const command=this.reserveControl(s,taskId,"new-session",{});this.repo.beginHistoryReset(s.id,command.commandId);try{await this.runner.submit(taskId,s,"new-session",{},command);await this.finishControl(taskId,command);}catch(error:any){if(error?.outcomeUnknown!==true)this.repo.finishHistoryReset(s.id,command.commandId,false);throw error;}this.repo.finishHistoryReset(s.id,command.commandId,true);this.queue.clear(s.id);/* /new 是丢上下文重开：还排着的话是对旧上下文说的，跟着一起清（legacy 同）*/clearInitialHistory(this.dataRoot,s.id);this.historyMarkers.delete(s.id);this.stateCache.delete(s.id);return"已开启新会话";}
+  async newSession(id: string): Promise<string> {
+    if (this.mode === "off") this.legacyRemoved();
+    const s = this.writableSession(id);
+    this.assertOperable(s);
+    const taskId = this.taskId(s, id);
+    this.runner.require(s.providerId, "new-session");
+    const command = this.reserveControl(s, taskId, "new-session", {});
+    this.repo.beginHistoryReset(s.id, command.commandId);
+    try {
+      await this.runner.submit(taskId, s, "new-session", {}, command);
+      await this.finishControl(taskId, command);
+    } catch (error: any) {
+      if (error instanceof KernelMutationError && !error.outcomeUnknown && !runnerCommandRecord(this.dataRoot, command)) {
+        this.bridge.abandon(command.commandId, error.code);
+      }
+      this.recoverHistoryReset(this.session(s.id));
+      throw error;
+    }
+    this.recoverHistoryReset(this.session(s.id));
+    return "已开启新会话";
+  }
 }

@@ -9,7 +9,7 @@ const pathFor = (root: string, id: string) => join(root, "session-history", `${e
 function normalizeMessages(raw: unknown): DevMsg[] { if(!Array.isArray(raw))return[];return raw.flatMap((m:any)=>{if(!m||typeof m.text!=="string")return[];const role=["user","assistant","tool","system"].includes(m.role)?m.role:m.role==="thinking"?"assistant":null;if(!role)return[];return[{role,text:m.text,...(typeof m.name==="string"?{name:m.name}:{}),ts:Number.isFinite(Date.parse(m.ts))?m.ts:new Date().toISOString()} as DevMsg];}); }
 function parse(raw: unknown): InitialHistorySnapshot {
   const x: any = raw;
-  if (!x || ![1, 2].includes(x.schemaVersion) || typeof x.sessionId !== "string" || !["claude", "codex", "codebuddy"].includes(x.providerId) || typeof x.nativeRef !== "string" || !Array.isArray(x.messages)) throw new Error("initial history schema 非法");x.messages=normalizeMessages(x.messages);
+  if (!x || ![1, 2].includes(x.schemaVersion) || typeof x.sessionId !== "string" || !["claude", "codex", "codebuddy", "agy"].includes(x.providerId) || typeof x.nativeRef !== "string" || !Array.isArray(x.messages)) throw new Error("initial history schema 非法");x.messages=normalizeMessages(x.messages);
   const markerOnly=x.messages.length>0&&x.messages.every((m:any)=>m.role==="system"&&["history","diagnostic"].includes(String(m.name||"")));
   const status = markerOnly ? "unavailable" : x.schemaVersion === 1 ? "ok" : x.status;
   if(markerOnly)x.messages=[];
@@ -21,11 +21,11 @@ export function readInitialHistorySnapshot(root: string, sessionId: string): Ini
 export function initialHistorySignature(root: string, sessionId: string): string { try { const st = statSync(pathFor(root, sessionId)); return `${st.size}:${st.mtimeMs}`; } catch { return "missing"; } }
 export function readInitialHistory(root: string, sessionId: string): DevMsg[] { return readInitialHistorySnapshot(root, sessionId)?.messages ?? []; }
 export function clearInitialHistory(root:string,sessionId:string):void{rmSync(pathFor(root,sessionId),{force:true});}
-export function writeInitialHistory(root: string, snapshot: { status?: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: Array<Pick<DevMsg,"role"|"text">&Partial<Omit<DevMsg,"role"|"text">>>;attempts?:number;nextRetryAt?:string }): void {
+export function writeInitialHistory(root: string, snapshot: { status?: "ok" | "unavailable"; sessionId: string; providerId: SessionProviderId; nativeRef: string; messages: Array<Pick<DevMsg,"role"|"text">&Partial<Omit<DevMsg,"role"|"text">>>;attempts?:number;nextRetryAt?:string }, options: { overwrite?: boolean } = {}): void {
   const file = pathFor(root, snapshot.sessionId); mkdirSync(dirname(file), { recursive: true });
   const messages=normalizeMessages(snapshot.messages),status = snapshot.status ?? "ok"; if (status === "unavailable" && messages.length) throw new Error("unavailable history 不能包含 marker/messages");
   let replace = false;
-  if (existsSync(file)) { const current=readInitialHistorySnapshot(root,snapshot.sessionId);if(current){if(current.providerId!==snapshot.providerId)throw new Error("initial history 身份冲突");if(current.nativeRef===snapshot.nativeRef&&current.status==="ok")return;}replace=existsSync(file); }
+  if (existsSync(file)) { const current=readInitialHistorySnapshot(root,snapshot.sessionId);if(current){if(current.providerId!==snapshot.providerId)throw new Error("initial history 身份冲突");if(!options.overwrite&&current.nativeRef===snapshot.nativeRef&&current.status==="ok")return;}replace=existsSync(file); }
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`, body = JSON.stringify({ schemaVersion: 2, ...snapshot, messages,status, copiedAt: new Date().toISOString() }, null, 2) + "\n";
   try {
     writeFileSync(tmp, body, { flag: "wx", mode: 0o600 }); const fd = openSync(tmp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }

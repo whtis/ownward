@@ -1,18 +1,16 @@
 // Ownward CLI：手动触发与状态检查。
-// 用法: own <status|test-notify|triage-now|heartbeat-now|logs|work|tasks|done>
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { devCliService } from "./dev-cli-service.ts";
-import { ROOT, run } from "./util.ts";
+import { DATA, fmt } from "./util.ts";
 import { harvestTask } from "./harvest.ts";
 import { runHeartbeat } from "./heartbeat.ts";
 import { notifyLark } from "./notify.ts";
 import { queueSize } from "./spool.ts";
 import { runTriage } from "./triage.ts";
-import { DATA, fmt } from "./util.ts";
 
 const cmd = process.argv[2];
-const { applyEvolve, loadTasks, startEvolve, startWork, updateTask } = devCliService;
+const { loadTasks, startWork, updateTask } = devCliService;
 
 switch (cmd) {
   case "status": {
@@ -46,7 +44,6 @@ switch (cmd) {
     break;
   }
   case "work": {
-    // own work <项目目录> <任务描述> [--bg] [--codex] [--worktree|--no-worktree] [--branch <名>] [--role <角色id>|--no-role]
     const rest = process.argv.slice(3);
     const flags = new Set(rest.filter((a) => a.startsWith("--")));
     const valueOf = (flag: string) => { const i = rest.indexOf(flag); return i >= 0 ? rest[i + 1] : undefined; };
@@ -61,17 +58,15 @@ switch (cmd) {
     }
     const t = await startWork(dir, taskParts.join(" "), {
       bg: flags.has("--bg"),
+      ordinary: true,
       codex: flags.has("--codex"),
       worktree: flags.has("--worktree") ? true : flags.has("--no-worktree") ? false : undefined,
       branch,
-      // 与工作台派发同一套：缺省按目录找项目 Owner（没有就建），--no-role 不带
       role: flags.has("--no-role") ? "none" : roleArg || "auto",
     });
     console.log(`✅ [${t.id}] ${t.mode} @ ${t.cwd}${t.branch ? ` (${t.branch})` : ""}`);
     if (t.roleName) console.log(`   角色: ${t.roleName}（${t.roleId}）`);
-    else if (t.roleNote) console.log(`   没带上角色: ${t.roleNote}`);
-    if (t.mode !== "terminal") console.log(`   日志: ${t.logFile}\n   结束后 daemon 会自动通知并收割`);
-    else console.log(`   结束后跑: own done ${t.id}`);
+    if (t.roleNote) console.log(`   ${t.roleName ? "提示" : "没带上角色"}: ${t.roleNote}`);
     break;
   }
   case "tasks": {
@@ -96,43 +91,13 @@ switch (cmd) {
       if (note) { updateTask(id, { harvested: true }); console.log(`📝 ${note}`); }
       else console.log("(没有可收割的过程数据)");
     }
-    // 结构化飞行记录：terminal 任务不走 daemon reap，收尾时在这条链上补一份（兜底 canonical task）
     try {
       const p = await devCliService.writeFlightRecord({ ...t, status: "done" });
       if (p) console.log(`✈️  飞行记录: ${p}`);
     } catch (e) { console.error(`飞行记录失败: ${e}`); }
-    if (t.branch) console.log(`worktree 留在 ${t.cwd}，合并后可: git -C ${t.projectDir} worktree remove ${t.cwd}`);
-    break;
-  }
-  case "evolve": {
-    // own evolve "<需求>" —— 派 agent 改 Ownward 自己
-    const requirement = process.argv.slice(3).join(" ").trim();
-    if (!requirement) { console.error('用法: own evolve "<需求>"'); process.exit(1); }
-    const t = await startEvolve(requirement);
-    console.log(`🧬 演进任务已派发 [${t.id}] @ ${t.cwd} (${t.branch})`);
-    console.log("   完成后自动跑 verify，通过会通知你审批上线");
-    break;
-  }
-  case "apply": {
-    const id = process.argv[3];
-    if (!id) { console.error("用法: own apply <演进任务id>"); process.exit(1); }
-    try { console.log("🚀 " + await applyEvolve(id)); }
-    catch (e) { console.error(`❌ ${e instanceof Error ? e.message : e}`); process.exit(1); }
-    break;
-  }
-  case "rollback": {
-    try {
-      const { dispatchDeployHelper } = await import("./deploy-helper.ts");
-      const label = await dispatchDeployHelper("rollback", [], `manual-rollback-${Date.now()}`);
-      console.log(`回滚已交给独立 helper：${label}`);
-    } catch (e) {
-      console.error(`❌ ${e instanceof Error ? e.message : e}`);
-      process.exit(1);
-    }
     break;
   }
   case "worktrees": {
-    // own worktrees [clean] [--force] [--include-unmerged] [--keep-branch] [名字…]
     const rest = process.argv.slice(3);
     const sub = rest[0] === "clean" ? "clean" : "list";
     const names = rest.slice(sub === "clean" ? 1 : 0).filter((a) => !a.startsWith("--"));
@@ -141,12 +106,10 @@ switch (cmd) {
     if (sub === "list") {
       const { root, entries, totalKb } = await wt.listWorktrees();
       const days = wt.worktreeRetentionDays();
-      console.log(`worktreeRoot: ${root}（${entries.length} 个，共 ${(totalKb / 1024 / 1024).toFixed(1)}G；自动清理：${days ? `${days} 天没动的「可清理」项` : "关闭，config dispatch.worktreeRetentionDays"}）`);
+      console.log(`worktreeRoot: ${root}（${entries.length} 个，共 ${(totalKb / 1024 / 1024).toFixed(1)}G；自动清理：${days ? `${days} 天没动的「可清理」项` : "关闭"}）`);
       for (const e of entries) {
         console.log(`  ${e.state.padEnd(9)} ${(`${Math.round(e.sizeKb / 1024)}M`).padStart(7)}  ${e.name}${e.branch ? `  [${e.branch}]` : ""}  ${e.reason}`);
       }
-      const clean = entries.filter((e) => e.state === "clean");
-      if (clean.length) console.log(`\n可安全清理 ${clean.length} 个 / ${(clean.reduce((s, e) => s + e.sizeKb, 0) / 1024 / 1024).toFixed(1)}G：own worktrees clean`);
       break;
     }
     const r = await wt.cleanupWorktrees({
@@ -154,26 +117,73 @@ switch (cmd) {
       force, keepBranch,
     });
     for (const item of r.results) console.log(`  ${item.ok ? "✅" : "⏭ "} ${item.name}: ${item.msg}`);
-    const left = Object.entries(r.skipped).map(([s, n]) => `${s} ${n}`).join("、");
-    console.log(`释放 ${(r.freedKb / 1024 / 1024).toFixed(1)}G${left ? `；未动：${left}` : ""}`);
+    console.log(`释放 ${(r.freedKb / 1024 / 1024).toFixed(1)}G`);
     break;
   }
   case "sessions-migrate": {
     const { migrateLegacySessions } = await import("./sessions/repository.ts");
-    const apply = process.argv.includes("--apply");
+    const argv = process.argv.slice(3), flag = (name: string) => argv.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
+    const apply = argv.includes("--apply"), explain = argv.includes("--explain");
+    const resolve = flag("--resolve"), resolveFile = flag("--resolve-file"), limit = Number(flag("--limit") || 0);
     try {
+      if (explain) {
+        const { explainLegacyMigration, formatExplain } = await import("./sessions/migration-resolve.ts");
+        const result = explainLegacyMigration(DATA);
+        console.log(argv.includes("--json") ? JSON.stringify(result, null, 2) : formatExplain(result, { limit }));
+        if (result.report.conflicts.length || result.report.invalidFiles.length) process.exit(2);
+        break;
+      }
+      if (apply && (resolve || resolveFile)) {
+        const { applyResolvedMigration, parseResolveFile } = await import("./sessions/migration-resolve.ts");
+        const result = applyResolvedMigration(DATA, { strategy: (resolve as any) ?? null, file: resolveFile ? parseResolveFile(readFileSync(resolveFile, "utf8")) : undefined });
+        console.log(JSON.stringify(result.report, null, 2));
+        if (result.report.conflicts.length || result.report.invalidFiles.length) process.exit(2);
+        break;
+      }
       const report = migrateLegacySessions(DATA, { dryRun: !apply });
       console.log(JSON.stringify(report, null, 2));
       if (report.conflicts.length || report.invalidFiles.length) process.exit(2);
     } catch (e) { console.error(`❌ ${e instanceof Error ? e.message : e}`); process.exit(1); }
     break;
   }
-  case "stage": {
-    // 预发布：scripts/stage.sh 自己按 git worktree 找生产检出和 ../dev，从哪个检出调都一样
-    const r = Bun.spawnSync(["bash", join(ROOT, "scripts", "stage.sh"), ...process.argv.slice(3)], { stdio: ["inherit", "inherit", "inherit"] });
-    process.exit(r.exitCode ?? 1);
+  case "approvals": {
+    const sub = process.argv[3], { clearRules, exportRules, listRules } = await import("./approval.ts");
+    if (sub === "export") {
+      const { OWNWARD_DIR } = await import("./paths.ts");
+      try { console.log(exportRules(OWNWARD_DIR)); } catch (e) { console.error(`❌ ${e instanceof Error ? e.message : e}`); process.exit(1); }
+      break;
+    }
+    if (sub === "clear") {
+      if (!process.argv.includes("--yes")) { console.error(`将备份并清空 ${listRules().length} 条自动批准规则；确认请加 --yes`); process.exit(2); }
+      const r = clearRules();
+      console.log(r.backup ? `已清空 ${r.cleared} 条，备份：${r.backup}` : "规则表不存在");
+      break;
+    }
+    console.log("usage: own approvals <export|clear --yes>");
+    process.exit(1);
+  }
+  case "skills": {
+    const sub = process.argv[3] || "list", target = process.argv[4];
+    const { scanSkills, syncSkill, unlinkSkill } = await import("./skills/index.ts");
+    if (sub === "list") {
+      const res = scanSkills();
+      for (const s of res.skills) console.log(`  ${s.managed ? "★" : " "} ${s.name.padEnd(28)} [${s.syncedTo.join(",") || "-"}]  ${s.description.slice(0, 60)}`);
+      break;
+    }
+    if (sub === "sync" && target) {
+      const s = syncSkill({ name: target });
+      console.log(`✅ 已同步 ${s.name} → ${s.syncedTo.join(", ")}`);
+      break;
+    }
+    if (sub === "unlink" && target) {
+      unlinkSkill({ name: target });
+      console.log(`✅ 已解除链接 ${target}`);
+      break;
+    }
+    console.error("用法: own skills <list | sync <name> | unlink <name>>");
+    process.exit(1);
   }
   default:
-    console.log("Ownward\nusage: own <status|test-notify [text]|triage-now|heartbeat-now|logs|work|tasks|done <id>|evolve \"<需求>\"|apply <id>|rollback|worktrees [clean [--force] [--include-unmerged] [--keep-branch] [名字…]]|sessions-migrate [--apply]|stage [status|stop|promote|--ref <分支>|--with <vertical>]>");
+    console.log("Ownward V4\nusage: own <status|test-notify [text]|triage-now|heartbeat-now|logs|work|tasks|done <id>|worktrees [clean]|sessions-migrate|approvals <export|clear --yes>|skills <list|sync <name>|unlink <name>>>");
     process.exit(1);
 }

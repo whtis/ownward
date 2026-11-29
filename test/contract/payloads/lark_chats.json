@@ -1,0 +1,24 @@
+[
+  {
+    "chat_id": "oc_p2p1",
+    "name": "张三",
+    "mode": "p2p",
+    "target_type": "user",
+    "last_text": "",
+    "last_ts": 0,
+    "last_sender": "",
+    "unread": 0,
+    "deleted": false
+  },
+  {
+    "chat_id": "oc_grp1",
+    "name": "voice-bot 研发",
+    "mode": "group",
+    "target_type": "group",
+    "last_text": "",
+    "last_ts": 0,
+    "last_sender": "",
+    "unread": 0,
+    "deleted": false
+  }
+]

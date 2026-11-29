@@ -1,0 +1,301 @@
+/* 主区（W6，DESIGN.md §6 / §7）：标题区、汇报卡 / 进行中卡、流水线一行、Linear 式对话、请求坞、输入框。
+ * 颜色只用 /style.css 的变量；层级靠字重、字号、留白和 1px 发丝线；卡片 1px 边、无阴影；数字 tabular-nums。
+ * 面板在 panel.css。像素值照 docs/design/v3-workbench/Main.dc.html / Work-Approval.dc.html。 */
+
+/* ============ 标题区 ============ */
+.nx-head { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 14px 20px 10px; border-bottom: 1px solid var(--border-subtle); min-width: 0; }
+.nx-head-main { flex: 1 1 auto; min-width: 0; }
+.nx-head-title { margin: 0; font-size: 16px; line-height: 1.3; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.nx-head-fam { margin-left: 6px; vertical-align: 2px; font-weight: 500; }
+.nx-head-sub { margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-head-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; min-width: 0; }
+.nx-head-time { font-size: 11px; color: var(--text-tertiary); }
+.nx-head-tools { flex: none; display: flex; align-items: center; gap: 4px; }
+.nx-chip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border: 0; border-radius: 5px; background: var(--surface-3); color: var(--text-secondary); font: inherit; font-size: 11.5px; line-height: 1; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.nx-chip.mono { font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+button.nx-chip { cursor: pointer; }
+button.nx-chip:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+button.nx-chip:disabled { opacity: .55; cursor: default; }
+.nx-chip[data-mode="all-access"] { color: var(--danger); background: var(--danger-soft); }
+.nx-sw { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.nx-sep { color: var(--text-tertiary); }
+.nx-ds { font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.nx-ds .p { color: var(--success); }
+.nx-ds .m { color: var(--danger); }
+
+/* ============ 主区单一滚动 ============ */
+.nx-main { flex: 1 1 auto; min-height: 0; overflow-y: auto; scroll-padding-bottom: 16px; }
+.nx-item > .nx-main { padding: 0; }
+/* 内容、输入框与请求坞共用聊天列内的宽度；侧栏收起后不再留下窄条正文。 */
+.nx-main-col { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: var(--nx-conversation-width, 1440px); margin: 0 auto; padding: 16px var(--nx-conversation-gutter, 20px) 8px; }
+.nx-seg { display: flex; flex-direction: column; gap: 12px; }
+.nx-seg + .nx-seg { border-top: 1px solid var(--border-subtle); padding-top: 14px; }
+.nx-more { display: flex; justify-content: center; }
+.nx-stale { font-size: 12px; color: var(--attention-ink); }
+
+/* ============ 汇报卡 / 进行中卡 ============ */
+.nx-report { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-2); font-size: 12.5px; color: var(--text-secondary); }
+.nx-report-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; font-variant-numeric: tabular-nums; }
+.nx-report-outcome { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: var(--text-primary); }
+.nx-report-outcome[data-glyph="ok"] { color: var(--success); }
+.nx-report-outcome[data-glyph="bad"] { color: var(--danger); }
+.nx-report-outcome[data-glyph="wait"] { color: var(--attention-ink); }
+.nx-report-branch { font-size: 11px; color: var(--text-tertiary); }
+.nx-report-body { font-size: 14px; line-height: 1.65; color: var(--text-primary); max-width: 100%; }
+.nx-report-body.nx-dim { font-size: 13px; }
+.nx-report-full { margin-top: 6px; padding-left: 0; }
+.nx-report-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--text-secondary); }
+.nx-metric b { font-weight: 600; color: var(--text-primary); }
+.nx-metric[data-tone="ok"] b { color: var(--success); }
+.nx-metric[data-tone="bad"] b { color: var(--danger); }
+.nx-metric a { color: inherit; text-decoration: none; }
+.nx-metric a:hover b { text-decoration: underline; text-underline-offset: 3px; }
+.nx-metric .nx-ds { font-size: 12px; color: var(--text-secondary); }
+.nx-report-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.nx-act { display: inline-flex; align-items: center; height: 26px; padding: 0 2px; border: 0; background: transparent; font: inherit; font-size: 12.5px; font-weight: 500; color: var(--accent); cursor: pointer; text-decoration: none; border-radius: 4px; }
+.nx-act:hover { text-decoration: underline; text-underline-offset: 3px; }
+.nx-act:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-report-more > summary { cursor: pointer; font-size: 12px; color: var(--text-tertiary); }
+.nx-report-more[open] > summary { margin-bottom: 8px; }
+.nx-pl-details { display: flex; flex-direction: column; gap: 12px; }
+/* 进行中卡 */
+.nx-run-state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-primary); }
+.nx-run-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-running[data-state="ask"] .nx-run-state { color: var(--attention-ink); }
+.nx-running[data-state="ask"] .nx-run-dot { background: var(--attention); animation: none; }
+.nx-running[data-state="wait"] .nx-run-dot { background: var(--text-tertiary); animation: none; }
+.nx-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: 12.5px; }
+.nx-step { white-space: nowrap; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-step[data-glyph="done"] { color: var(--success); }
+.nx-step[data-glyph="run"] { color: var(--accent); font-weight: 600; }
+.nx-step[data-glyph="wait"] { color: var(--attention-ink); font-weight: 600; }
+.nx-step[data-glyph="bad"] { color: var(--danger); }
+.nx-running-text { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--text-secondary); max-width: 100%; }
+/* 流水线一行 */
+.nx-pl-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 0 2px; margin-top: -4px; font-size: 11.5px; color: var(--text-tertiary); }
+.nx-pl-line > span { display: inline-flex; align-items: center; gap: 6px; }
+.nx-pl-arrow { color: var(--text-disabled); }
+
+/* ============ 对话（Linear 式评论流） ============ */
+.nx-msg { display: flex; gap: 10px; min-width: 0; }
+.nx-chat .nx-msg, .nx-chat .nx-report { scroll-margin-top: 16px; }
+.nx-msg[data-role="image"] { padding-left: 32px; }
+.nx-cv-av { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; font-size: 11px; font-weight: 600; line-height: 1; color: var(--c); background: color-mix(in srgb, var(--c) 16%, var(--surface-2)); }
+.nx-cv-av.me, .nx-cv-av.assistant { color: var(--bg-canvas); background: var(--text-primary); }
+.nx-cv-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.nx-cv-mine { padding: 8px 12px; border-radius: var(--radius-row); background: var(--accent-soft); }
+.nx-cv-who { display: flex; align-items: baseline; gap: 8px; }
+.nx-cv-who b { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.nx-cv-who .mono { font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-msg-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.6; color: var(--text-primary); }
+.nx-doc { min-width: 0; font-size: 14px; line-height: 1.65; color: var(--text-primary); overflow-wrap: anywhere; max-width: 100%; }
+.nx-md .md .md-p { line-height: inherit; margin: 2px 0; }
+.nx-md .md .md-gap { height: 10px; }
+.nx-doc .md .md-h1, .nx-doc .md .md-h2 { font-size: 15px; font-weight: 600; margin: 10px 0 4px; }
+.nx-doc .md .md-h3, .nx-doc .md .md-h4 { font-size: 14px; font-weight: 600; margin: 8px 0 2px; }
+.nx-md .md :first-child { margin-top: 0; }
+.nx-md .md pre.md-code { border: 1px solid var(--border-subtle); background: var(--surface-3); }
+.nx-md .md code { background: var(--surface-3); padding: 1px 4px; border-radius: 4px; }
+.nx-md .md pre.md-code code { background: none; padding: 0; }
+.nx-md .md table { font-size: 13px; }
+.nx-md .md blockquote { border-left-width: 2px; color: var(--text-secondary); }
+.nx-md a { overflow-wrap: anywhere; }
+
+.nx-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.nx-img { display: block; width: 160px; height: 110px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-subtle); background: var(--surface-1); }
+.nx-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.nx-divider { display: flex; align-items: center; gap: 12px; font: 11px var(--font-mono); color: var(--text-tertiary); }
+.nx-divider::before, .nx-divider::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
+.nx-alert { padding: 8px 12px; border-radius: var(--radius-row); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--border-default); color: var(--text-secondary); }
+/* 失败行：危险色淡底 + 1px 危险边，整行可读，带重试 / 开为新任务（规则 9） */
+.nx-fail { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border-subtle)); border-radius: var(--radius-row); background: var(--danger-soft); color: var(--danger); font-size: 12.5px; line-height: 1.5; }
+.nx-fail svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.nx-fail-text { flex: 1 1 200px; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.nx-fail-new { color: var(--danger); }
+.nx-role-report { padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-panel); background: var(--surface-1); font-size: 13.5px; }
+.nx-rr-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 6px; }
+.nx-rr-st { margin-left: auto; font-size: 12px; color: var(--text-tertiary); }
+.nx-role-report[data-outcome="failed"] .nx-rr-st { color: var(--danger); }
+
+/* 过程入口：一行 mono 11，出错数标红常驻 */
+.nx-proc-entry {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; max-width: 100%; min-height: 24px; margin: -6px 0 0 32px; padding: 2px 6px;
+  border: 0; border-radius: var(--radius-control); background: none; color: var(--text-tertiary); font: 11px/1.4 var(--font-mono); cursor: pointer; text-align: left;
+}
+.nx-proc-entry:hover, .nx-proc-entry[data-active="true"] { background: var(--surface-hover); color: var(--text-secondary); }
+.nx-proc-entry[data-active="true"] { box-shadow: inset 2px 0 0 var(--accent); }
+.nx-proc-sum { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.nx-proc-go { color: var(--accent); white-space: nowrap; }
+.nx-proc-entry.nx-live { margin-left: 0; padding: 6px 8px; }
+.nx-live-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-live[data-state="ask"] .nx-live-dot { background: var(--attention); animation: none; }
+.nx-live[data-state="ask"] .nx-proc-sum { color: var(--attention-ink); }
+.nx-live[data-state="wait"] .nx-live-dot { background: var(--text-tertiary); animation: none; }
+.nx-live-partial { flex-basis: 100%; font: 12.5px/1.5 var(--font-ui); color: var(--text-tertiary); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* 旧状态条（主助手视图 assistant/AssistantView.tsx 还在用「正在安排」那一条；一件事的对话已换成 .nx-live 入口） */
+.nx-live-line { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 10px 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-1); color: var(--text-primary); font-size: 13px; }
+.nx-live-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.nx-live-row b { font-weight: 500; white-space: nowrap; }
+.nx-live-now { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-secondary); font-size: 12.5px; }
+
+/* ============ 请求坞（占位：复用审批卡，D 块换成真正的坞） ============ */
+.nx-dock-queue { padding: 4px 2px 0; font-size: 11px; color: var(--text-tertiary); }
+/* 审批卡（坞的占位形态）：1px 暖边 + 3px 左竖条，不铺底色（唯一暖色只给「需要你」）。提问卡：中性边框 + 问号 */
+.nx-decision {
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 12px 16px; border: 1px solid var(--attention);
+  border-radius: var(--radius-panel); background: var(--surface-2); scroll-margin: 24px;
+}
+.nx-decision[data-kind="question"] { border-color: var(--border-default); }
+.nx-decision[data-phase="settled"] { border-color: var(--border-subtle); opacity: .72; }
+.nx-decision[data-phase="judging"] { border-style: dashed; }
+.nx-decision-head { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.nx-decision-k { font-weight: 600; color: var(--attention-ink); }
+.nx-decision[data-kind="question"] .nx-decision-k, .nx-decision[data-phase="settled"] .nx-decision-k { color: var(--text-primary); }
+.nx-decision-tool { font-family: var(--font-mono); font-size: 12px; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-secondary); }
+.nx-decision-brief { font: 12.5px/1.55 var(--font-mono); color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.nx-decision-cmd {
+  margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--bg-canvas); color: var(--text-primary); font: 12.5px/1.55 var(--font-mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.2em; overflow: hidden;
+}
+.nx-decision-cmd[data-open="true"] { max-height: 360px; overflow: auto; }
+.nx-decision-more { align-self: flex-start; margin-top: -4px; }
+.nx-decision-why { font-size: 12.5px; color: var(--text-secondary); }
+.nx-decision-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.nx-decision-remember { height: 28px; }
+.nx-decision-reason {
+  flex: 1 1 160px; min-width: 120px; height: 28px; padding: 0 8px; border: 1px solid var(--border-default); border-radius: var(--radius-control);
+  background: var(--surface-2); color: var(--text-primary); font: inherit; font-size: 12px;
+}
+.nx-decision-reason:focus { outline: 2px solid var(--focus-ring); outline-offset: -1px; border-color: transparent; }
+.nx-decision-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; }
+.nx-decision-note { font-size: 11px; color: var(--text-tertiary); }
+.nx-decision-done { font-size: 12.5px; color: var(--text-secondary); }
+.nx-decision-err { font-size: 12.5px; color: var(--danger); overflow-wrap: anywhere; }
+.nx-q-ic { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--border-strong, var(--border-default)); color: var(--text-secondary); font: 600 11px/1 var(--font-ui); }
+.nx-q-text { font-size: 14px; line-height: 1.55; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.nx-q-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+.nx-q-opt {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; max-width: 100%; padding: 6px 10px; border: 1px solid var(--border-default);
+  border-radius: var(--radius-control); background: var(--surface-2); color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.nx-q-opt:hover:not(:disabled) { background: var(--surface-hover); }
+.nx-q-opt[data-on="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.nx-q-opt:disabled { opacity: .5; cursor: default; }
+.nx-q-opt:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-q-opt:has(.nx-q-box) { flex-direction: row; flex-wrap: wrap; align-items: baseline; column-gap: 6px; }
+.nx-q-d { flex-basis: 100%; font-size: 11.5px; color: var(--text-tertiary); }
+.nx-q-box { color: var(--text-secondary); }
+
+/* ============ 输入框（覆盖 work.css 的旧尺寸：面 2 底 1px 边圆角 10，textarea 13.5） ============ */
+.nx-composer { padding: 8px var(--nx-conversation-gutter, 20px) 14px; }
+.nx-composer-box { border-radius: var(--radius-panel); }
+.nx-composer[data-docked="true"] .nx-composer-box { opacity: .7; background: var(--surface-1); }
+.nx-input { min-height: 52px; padding: 10px 12px 4px; font-size: 13.5px; line-height: 1.5; }
+.nx-composer-bar { gap: 6px; padding: 6px 8px 8px 10px; }
+.nx-attach { width: 28px; padding: 0; }
+.nx-attach svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.nx-ctx { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.nx-ctx[data-tone="warn"] { color: var(--attention-ink); }
+.nx-ctx[data-tone="bad"] { color: var(--danger); }
+.nx-send kbd { font: 10px var(--font-mono); opacity: .8; }
+
+/* ============ 结论（ask / PR 卡与没有会话时的兜底） ============ */
+.nx-concl { display: flex; flex-direction: column; gap: 14px; width: 100%; }
+.nx-final { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-2); }
+.nx-concl-k { font-size: 12px; color: var(--text-tertiary); }
+.nx-concl-title { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.nx-final > .nx-btn { align-self: flex-start; }
+.nx-q { align-self: flex-start; max-width: min(100%, 680px); padding: 8px 12px; border-radius: var(--radius-row); background: var(--accent-soft); display: flex; flex-direction: column; gap: 4px; }
+.nx-q .nx-msg-who { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.nx-q .nx-msg-who .mono { font-weight: 400; font-size: 11px; color: var(--text-tertiary); }
+
+.nx-nodes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.nx-node {
+  display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: var(--radius-row);
+  border: 1px solid var(--border-subtle); background: var(--surface-1); color: var(--text-tertiary); font: inherit; font-size: 12px; white-space: nowrap;
+}
+button.nx-node { cursor: pointer; }
+button.nx-node:disabled { cursor: default; }
+button.nx-node:not(:disabled):hover { background: var(--surface-hover); }
+.nx-node i { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--border-strong); }
+.nx-node[data-state="done"] { color: var(--text-primary); }
+.nx-node[data-state="done"] i { background: var(--success); border-color: var(--success); }
+.nx-node[data-state="running"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border-subtle)); font-weight: 500; }
+.nx-node[data-state="running"] i { background: var(--accent); border-color: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-node[data-state="waiting"] { color: var(--attention-ink); border-color: color-mix(in srgb, var(--attention) 55%, var(--border-subtle)); font-weight: 500; }
+.nx-node[data-state="waiting"] i { background: var(--attention); border-color: var(--attention); }
+.nx-node[data-state="failed"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border-subtle)); }
+.nx-node[data-state="failed"] i { background: var(--danger); border-color: var(--danger); }
+.nx-node[data-on="true"] { background: var(--surface-active); border-color: var(--border-strong); color: var(--text-primary); }
+.nx-node-n { font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-node-arrow { color: var(--text-disabled); font-size: 12px; }
+
+.nx-boxes { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: var(--radius-panel); background: var(--surface-1); overflow: hidden; }
+.nx-box {
+  display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 16px; align-items: baseline; width: 100%; padding: 10px 14px;
+  border: 0; border-top: 1px solid var(--border-subtle); background: transparent; color: var(--text-primary); font: inherit; font-size: 13px; text-align: left;
+  text-decoration: none; cursor: pointer; transition: background-color 120ms ease;
+}
+.nx-box:first-child { border-top: 0; }
+.nx-box[data-static="true"] { cursor: default; }
+button.nx-box:hover, a.nx-box:hover { background: var(--surface-hover); }
+.nx-box-h { font-size: 12px; color: var(--text-tertiary); }
+.nx-box-b { min-width: 0; line-height: 1.55; overflow-wrap: anywhere; }
+.nx-clamp { max-height: 7.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.nx-br { display: inline-block; padding: 1px 8px; border-radius: var(--radius-control); background: var(--surface-3); color: var(--text-tertiary); font-size: 12px; }
+.nx-br[data-on="true"] { background: var(--success-soft); color: var(--success); }
+.nx-sel { display: flex; flex-direction: column; gap: 10px; }
+.nx-sel-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px; }
+.nx-sel-h b { font-weight: 600; }
+.nx-run-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-panel); background: var(--surface-1); font-size: 13px; }
+.nx-run-card-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.nx-run-card[data-outcome="running"] .nx-run-card-h .nx-dim { color: var(--accent); }
+.nx-run-card[data-outcome="failed"] .nx-run-card-h .nx-dim { color: var(--danger); }
+.nx-note { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); padding-left: 8px; border-left: 2px solid var(--border-default); }
+.nx-kv { display: flex; gap: 10px; font-size: 13px; }
+.nx-kv b { flex: none; min-width: 56px; font-weight: 400; font-size: 12px; color: var(--text-tertiary); }
+.nx-kv[data-tone="ok"] span { color: var(--success); }
+.nx-kv[data-tone="bad"] span { color: var(--danger); }
+.nx-kv[data-tone="warn"] span { color: var(--attention-ink); }
+.nx-art-h { font-size: 12px; font-weight: 500; color: var(--text-tertiary); margin-bottom: 4px; }
+.nx-art-list { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.nx-art-list.mono { font-family: var(--font-mono); }
+/* 验收逐条 / 被改回去的已定事项：只给状态字着色，依据保持灰 */
+.nx-art-list li[data-tone="ok"] > b { color: var(--success); }
+.nx-art-list li[data-tone="bad"] > b, .nx-art-list li[data-tone="bad"] { color: var(--danger); }
+.nx-art-list code:empty { display: none; }   /* 被改回去的没写位置 */
+.nx-art-list li[data-tone="warn"] > b { color: var(--attention-ink); }
+.nx-box-b [data-tone="warn"] { color: var(--attention-ink); }
+.nx-box-b [data-tone="ok"] { color: var(--success); }
+.nx-issues { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.5; }
+.nx-issues code { font-family: var(--font-mono); font-size: 12px; }
+.nx-run-sum > summary { cursor: pointer; font-size: 12px; color: var(--text-tertiary); }
+.nx-tl-wrap > summary { cursor: pointer; font-size: 12px; color: var(--text-tertiary); padding: 4px 0; }
+.nx-tl { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; position: relative; font-size: 12.5px; }
+.nx-tl::before { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 1px; background: var(--border-default); }
+.nx-tl li { position: relative; display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; align-items: baseline; padding-left: 16px; }
+.nx-tl li::before { content: ""; position: absolute; left: 0; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--surface-1); border: 1px solid var(--border-strong); }
+.nx-tl li[data-outcome="done"]::before { background: var(--text-tertiary); border-color: var(--text-tertiary); }
+.nx-tl li[data-outcome="running"]::before { background: var(--accent); border-color: var(--accent); }
+.nx-tl li[data-outcome="failed"]::before { background: var(--danger); border-color: var(--danger); }
+.nx-tl-stage { border: 0; background: none; padding: 0; font: inherit; font-weight: 500; color: var(--text-primary); cursor: pointer; }
+.nx-tl-stage:hover { color: var(--accent); }
+
+@media (prefers-reduced-motion: reduce) { .nx-run-dot, .nx-live-dot { animation: none !important; } }
+@media (max-width: 759px) {
+  .nx-item { --nx-conversation-gutter: 12px; }
+  .nx-head { padding: 12px 16px 8px; gap: 8px; }
+  .nx-head-sub { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .nx-main-col { padding: 12px var(--nx-conversation-gutter, 12px) 8px; }
+  .nx-composer { padding: 6px var(--nx-conversation-gutter, 12px) 12px; }
+  .nx-proc-entry { margin-left: 0; }
+  .nx-ctx { display: none; }
+}
+/* W8-F2「↓ 最新」（work/follow.tsx）：滚离底部超过一屏才出现。0 高的 sticky 包层贴住滚动区可视底边，按钮往上提 —— 不占位，也不会压到输入框（输入框在滚动区外）。
+   默认按钮（面 2 底 + 1px --border-default，DESIGN §6），底色用不透明的 --surface-popover，压在正文上也读得清 */
+.nx-jump-wrap { position: sticky; bottom: 0; z-index: 2; height: 0; display: flex; justify-content: center; pointer-events: none; }
+.nx-jump { position: relative; top: -36px; pointer-events: auto; gap: 4px; background: var(--surface-popover); color: var(--text-secondary); }
+.nx-jump:hover { color: var(--text-primary); }
+@media (hover: none) { .nx-jump .nx-kbd { display: none; } }
+@media (max-width: 759px) { .nx-jump { height: 32px; padding: 0 12px; } }

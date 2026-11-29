@@ -6,13 +6,16 @@
 //   <scope>/projects/<slug>/log/YYYY-MM.md   项目知识层（按项目按月）
 // 人不用再记得"结束前写日志"——干完活它自己落。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
-import { basename, dirname, isAbsolute, join } from "path";
+import { basename, dirname, isAbsolute, join, resolve } from "path";
+import { homedir } from "os";
 import { ccSessionPath, listCcSessions } from "./cc-sessions.ts";
 import { isWithinDataDir } from "./internal-path.ts";
 import { llmJson } from "./llm.ts";
-import { ALL_SCOPES, inboxDir, projectDir, SCOPES_ON, scopeForRemote, type Scope } from "./paths.ts";
+import { ALL_SCOPES, inboxDir, projectDir, SCOPES_ON, scopeForRemote, VAULT_ROOT, type Scope } from "./paths.ts";
 import { projectReadmeSkeleton } from "./project-knowledge.ts";
-import { DATA, ensureDir, fmt, log } from "./util.ts";
+import { captureRouteLines, configuredRoutes, pickRoute, routesFor, type ProjectRoute } from "./project-routes.ts";
+import { DATA, cfg, ensureDir, fmt, log, writeFileAtomic } from "./util.ts";
+import { loadTasks } from "./dispatch.ts";
 
 const STATE_FILE = join(DATA, "capture.json");
 
@@ -25,9 +28,9 @@ function loadCapState(): CaptureState {
 
 function saveCapState(s: CaptureState) {
   ensureDir(DATA);
-  // 只留 300 条，老会话不需要追踪
+  // 只留 300 条，老会话不需要追踪；改用原子写避免切换中断损坏状态
   const entries = Object.entries(s).sort((a, b) => b[1].at.localeCompare(a[1].at)).slice(0, 300);
-  writeFileSync(STATE_FILE, JSON.stringify(Object.fromEntries(entries), null, 2));
+  writeFileAtomic(STATE_FILE, JSON.stringify(Object.fromEntries(entries), null, 2));
 }
 
 /** 工作/私人分流：看 git 远程地址是否含 vault.workRemoteMatch（且不含 workRemoteExclude），不看本地路径。
@@ -62,7 +65,7 @@ function gitRemoteText(dir: string): string {
 }
 
 // ---- 会话实际触达了哪些仓库 ----
-// 会话 cwd 只是“在哪开的终端”，不是“改了哪个项目”：在私人项目开起的会话可以整场都在改工作项目。
+// 会话 cwd 只是"在哪开的终端"，不是"改了哪个项目"：在 proxy-tool 开的会话可以整场都在改 voice-bot。
 // 所以除了 cwd，再数 transcript 里工具调用碰过的路径（Edit/Write/Read 的 file_path、Bash 命令里的绝对路径），
 // 归并到各自 git 仓库根，按触达次数定主导仓库 → 决定 scope 与 slug（见 resolveScope）。
 
@@ -136,7 +139,7 @@ export function touchedRepos(paths: string[]): RepoTouch[] {
 
 /** 纯决策：cwd 的 scope/slug + 触达仓库计数 → 最终 scope/slug。
  *  主导仓库要想推翻 cwd 判定，必须触达 ≥3 次且 ≥2× 另一侧的总触达（宁可漏进公司文档，不能错进）；
- *  cwd 不是仓库（~、~/workspace）而主导仓库 ≥3 次时，slug 用主导仓库名而不是 home/workspace。 */
+ *  cwd 不是仓库（~、~/workspace）而主导仓库 ≥3 次时，slug 用主导仓库名而不是 "tis"/"workspace"。 */
 export function resolveScope(cwdScope: Scope, cwdSlug: string, cwdRoot: string | null, repos: RepoTouch[]): { scope: Scope; slug: string; repos: string[] } {
   const names = repos.map((r) => r.name);
   const top = repos[0];
@@ -165,9 +168,14 @@ export async function domainFor(summary: string): Promise<{ slug: string; scope:
   }
 }
 
-/** ownward 内部机器会话不收割（心跳/分流/AI 对话/routine 写入/顾问咨询等） */
-function isInternal(cwd: string, title: string): boolean {
+/** ownward 内部机器会话不收割（心跳/分流/AI 对话/routine 写入/顾问咨询等）。
+ *  cwd 在 vault 里的一律算内部：vault 是 Ownward 自己的记忆，永远不是工作目录——Ownward 主会话（cwd = vault 根）、
+ *  以前给无仓库角色建的主会话（cwd = vault 角色目录）都在这。后者被 retireNoRepoMains 删掉任务之后，modelDriven
+ *  （带 modelInput 任务的 cwd）就不再排除它，只能靠这里拦住，不让模型的话变成第一人称素材（红线 4）。
+ *  vault 根配成家目录或根目录这种「什么都在里面」的路径时不按它判，免得一刀切掉全部会话 */
+export function isInternal(cwd: string, title: string, vaultRoot = VAULT_ROOT): boolean {
   if (isWithinDataDir(cwd, DATA)) return true;
+  if (vaultRoot && !["/", homedir()].includes(resolve(vaultRoot)) && isWithinDataDir(cwd, vaultRoot)) return true;
   if (cwd.startsWith("/private/tmp/") || cwd.startsWith("/tmp/")) return true; // scratchpad 咨询
   if (/^执行 (Heartbeat|Triage) 任务/.test(title)) return true;
   if (/工作总结代笔|写进飞书文档/.test(title.slice(0, 60))) return true;
@@ -229,12 +237,14 @@ export async function sweepCapture() {
     })),
   ];
 
+  // 主会话和它开的任务不进 inbox：模型的话不能混进第一人称素材（红线 4）。任务自己的收割带来源 id，能按 id 排除
+  const modelDriven = new Set(loadTasks().filter((t) => t.modelInput).map((t) => t.cwd));
   for (const s of candidates) {
     if (budget <= 0) break;
     if (s.active || now - s.mtime < 15 * 60_000) continue;  // 还在跑/刚停，等下一轮
     if (now - s.mtime > 48 * 3600_000) continue;            // 太老的不追溯
     if (s.size < 4000) continue;                            // 没聊出东西
-    if (!s.cwd || isInternal(s.cwd, s.title)) continue;
+    if (!s.cwd || isInternal(s.cwd, s.title) || modelDriven.has(s.cwd)) continue;
     const prev = state[s.id];
     if (prev && s.size < prev.size * 1.3) continue;         // 已收割且没大变化
 
@@ -335,6 +345,27 @@ export function appendKnowledge(
   writeEntry(join(projDir, "log", `${date.slice(0, 7)}.md`), entry, opts?.key);
 }
 
+/** 收割提示词。有项目口径时多要一个 project 字段（见 project-routes.ts），没有时与原来逐字相同 */
+export function capturePrompt(conversation: string, routes: ProjectRoute[]): string {
+  return [
+    "把这次开发会话总结成工作日志条目。输出严格 JSON（不要代码块）：",
+    `{"title": "<有辨识度的标题，<=20字>",`,
+    ` "problem": "<要解决什么/做什么>",`,
+    ` "failed": "<失败的尝试和原因，没有则空字符串>",`,
+    ` "solution": "<最终方案和关键实现>",`,
+    ` "files": "<涉及的文件/提交，没有则空字符串>"}`,
+    "只写事实；会话没实质工作就把 title 设为空字符串。",
+    ...captureRouteLines(routes),
+    "",
+    conversation,
+  ].join("\n");
+}
+
+/** 纯决策：模型判出的项目 → 要不要改 slug。只认候选里、且对最终 scope 生效的口径 */
+export function routedSlug(answer: unknown, routes: ProjectRoute[], scope: Scope): string | null {
+  return pickRoute(answer, routesFor(routes, scope))?.project ?? null;
+}
+
 /** 返回根目录会话这次定下的归属（下次重收沿用）；不是根目录会话返回 undefined */
 async function captureOne(
   s: { id: string; cwd: string; project: string; title: string; scope?: Scope; read: () => Transcript },
@@ -343,20 +374,12 @@ async function captureOne(
   const { text: conversation, paths } = s.read();
   if (conversation.length < 500) { log(`capture [${s.project}]: 对话文本不足 500 字，跳过`); return; }
 
-  const res = await llmJson([
-    "把这次开发会话总结成工作日志条目。输出严格 JSON（不要代码块）：",
-    `{"title": "<有辨识度的标题，<=20字>",`,
-    ` "problem": "<要解决什么/做什么>",`,
-    ` "failed": "<失败的尝试和原因，没有则空字符串>",`,
-    ` "solution": "<最终方案和关键实现>",`,
-    ` "files": "<涉及的文件/提交，没有则空字符串>"}`,
-    "只写事实；会话没实质工作就把 title 设为空字符串。",
-    "",
-    conversation,
-  ].join("\n"));
+  // 项目口径给全部 scope 的候选，判完再按最终 scope 筛：模型只管「是什么事」，scope 仍只由 git 远程定
+  const routes = configuredRoutes("");
+  const res = await llmJson(capturePrompt(conversation, routes));
   if (!res?.title) { log(`capture [${s.project}]: 无实质内容，跳过`); return; }
 
-  // 分流/slug：cwd 判定 + 会话实际触达的仓库（在私人终端整场改工作项目 → 归工作项目/work）
+  // 分流/slug：cwd 判定 + 会话实际触达的仓库（在 proxy-tool 开的终端整场改 voice-bot → 归 voice-bot/work）
   const cwdSlug = (s.cwd.split("/").filter(Boolean).pop() || "misc").toLowerCase();
   const cwdScope = s.scope ?? scopeOf(s.cwd);
   const repos = paths.length ? touchedRepos(paths) : [];
@@ -366,7 +389,15 @@ async function captureOne(
   // 目录已经不在了的（清掉的 worktree、搬走的仓库）不算根目录——那是仓库会话，不该拿去猜领域
   // 只记有把握的归属：拿不准的那次不定死（会话还在长，下次重收素材多了再判）
   let decided: { slug: string; scope: Scope } | undefined;
-  if (!cwdRoot && existsSync(s.cwd) && slug === cwdSlug) {
+  // 项目口径：按内容判出的项目优先于「碰了哪个仓库」（巡检拆到巡检平台后，去 voice-bot 库里查数据的巡检活仍归巡检平台）。
+  // 只在同一 scope 里改 slug，绝不因此跨 scope（scope 只由 git 远程定，宁可漏进公司文档，不能错进）
+  const routed = routedSlug(res.project, routes, scope);
+  if (routed && routed !== slug) {
+    log(`capture: 按项目口径把「${String(res.title).slice(0, 30)}」从 ${slug} 改归 ${routed}`);
+    slug = routed;
+    // 根目录会话：定下来就沿用，跟领域角色那条一样，避免重收时一会儿归这、一会儿归那
+    if (!cwdRoot && existsSync(s.cwd)) decided = { slug, scope };
+  } else if (!cwdRoot && existsSync(s.cwd) && slug === cwdSlug) {
     if (prev) { slug = prev.slug; scope = prev.scope; decided = prev; }
     else {
       const d = await domainFor([res.title, res.problem, res.solution].filter(Boolean).join("\n"));
@@ -384,6 +415,6 @@ async function captureOne(
     "", "",
   ].join("\n");
   appendKnowledge(s.cwd, slug, entry, scope);
-  log(`capture [${scope ? `${scope}/` : ""}${slug}] ${res.title}${slug !== cwdSlug ? `（cwd=${cwdSlug}，按${repoNames.includes(slug) ? "触达仓库" : "内容（领域角色）"}归到 ${slug}）` : ""}`);
+  log(`capture [${scope ? `${scope}/` : ""}${slug}] ${res.title}${slug !== cwdSlug ? `（cwd=${cwdSlug}，按${routed === slug ? "项目口径" : repoNames.includes(slug) ? "触达仓库" : "内容（领域角色）"}归到 ${slug}）` : ""}`);
   return decided;
 }

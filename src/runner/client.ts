@@ -42,6 +42,7 @@ export class RunnerClient {
   }
   queryCommand(commandId: string, timeoutMs = this.defaultTimeoutMs, page: { afterSequence?: number; limit?: number } = {}) { return this.request("query-command", { commandId, ...page }, timeoutMs); }
   readHistory(input: { providerId: string; nativeRef: string; providerHome?: string; cwd?: string }, timeoutMs = this.defaultTimeoutMs) { return this.request("read-history", input, timeoutMs); }
+  releaseSession(input: { sessionId: string; providerId: string }, timeoutMs = this.defaultTimeoutMs) { return this.request("release-session", input, timeoutMs); }
   close(): void { this.socket?.close(); this.disconnected(); }
   private receive(frame: RunnerEnvelope): void {
     if (!capabilityMatches(this.capability, frame.capability)) { this.failPending(new RunnerRequestUncertainError("Runner 响应 capability 不匹配")); this.socket?.close(); return; }

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import type { DevMsg, PlanStep } from "./agent-session.ts";
+import type { DevMsg, PlanStep } from "./kernel/sessions/types.ts";
 import type { DecisionAudit } from "./approval.ts";
 import {
   assembleFlightRecord,

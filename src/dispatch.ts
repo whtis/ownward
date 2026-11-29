@@ -1,12 +1,16 @@
 // 编码调度台：派任务给 claude/codex，terminal 可见模式或 bg 后台模式。
 // 任务注册表 data/tasks.json；bg 任务默认 worktree 隔离，由 daemon 看护退出。
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { isWithin } from "./path-within.ts";
+import { roleWorkspaceRoot } from "./role-workspace.ts";
 import { fsyncSync } from "./fs-durable.ts";
 import { basename, join } from "path";
 import { DATA, ROOT, SOURCE_ROOT, cfg, ensureDir, expandHome, fmt, log, run } from "./util.ts";
 import { readRunJournalStrictIndexed, reduceRuns } from "./runs/repository.ts";
 import { openAction } from "./actions.ts";
 import { defaultCodexModel } from "./session-options.ts";
+import { configuredRoleEngine, roleEngineOf, type RoleEngineFields } from "./role-engine.ts";
+import { remoteWorktreeBase, worktreeAddArgs } from "./worktree-base.ts";
 
 export interface WorkTask {
   id: string;
@@ -17,11 +21,11 @@ export interface WorkTask {
   task: string;           // 任务描述（原文）
   title?: string;         // 轻量模型生成的精炼标题（列表展示用，异步补齐）
   extraDirs?: string[];   // 附加项目：agent 也能读写（跨仓库任务）
-  mode: "terminal" | "claude-bg" | "codex-bg" | "codebuddy-bg";
+  mode: "terminal" | "claude-bg" | "codex-bg" | "codebuddy-bg" | "agy-bg";
   engine?: boolean;       // claude-bg 走会话引擎（可追问/审批/中断），false 为旧式单发
   model?: string;
   effort?: string;
-  kind?: "evolve" | "routine" | "adopted" | "forked";  // evolve=自演进（verify+审批上线）；routine=文档写入任务；adopted=接管外部会话（非运行，无退出码）；forked=从另一个会话分叉
+  kind?: "evolve" | "routine" | "adopted" | "forked" | "role-main" | "org-main";  // evolve=自演进（verify+审批上线）；routine=文档写入任务；adopted=接管外部会话（非运行，无退出码）；forked=从另一个会话分叉；role-main=角色主会话（role-main.ts）；org-main=Ownward 主会话（org-main.ts，全局一条）
   forkOf?: string;        // 分叉来源任务 id（kind=forked）
   verify?: "running" | "pass" | "fail";
   applied?: boolean;      // 演进任务已合并上线
@@ -44,6 +48,8 @@ export interface WorkTask {
   exitCode?: number;
   status: "running" | "exited" | "done";
   harvested?: boolean;
+  /** 「任务结束」播过的那一次（task-end-notice.ts）：流水线每段 / 接力每轮收尾都会 reap 一次，同一结果只播一次，重启也不重发 */
+  endNotice?: { at: string; ok: boolean; exitCode?: number };
   harvestedAt?: string;   // 上次收割时刻：日志比它新就说明追问轮又干了活，sweepHarvest 据此重收
   harvestSlug?: string;   // 根目录任务第一次收割定下的归属（领域角色的虚拟项目，或留在原处）：多轮重收不再改判
   harvestScope?: string;  // 同上，归属的 scope
@@ -60,8 +66,35 @@ export interface WorkTask {
   roleId?: string;        // 接这个任务的角色；首条消息前面带着它的记忆
   roleName?: string;      // 绑定当时的角色名（列表展示用，角色后来改名也不影响历史）
   roleProject?: string;   // 收割写日志的项目 slug：项目 Owner 的主项目——记忆写在哪、角色下次就从哪读
-  roleScope?: string;     // roleProject 所在的 scope：领域角色的 scope 是建角色时定的，不跟派发目录（~/workspace 判出来是私人）
+  roleScope?: string;     // 角色或「只做这次」的收割归属
+  roleSkillScope?: Record<string, unknown>; // 历史兼容字段
+  roleSkillVersionId?: string; // 首轮提交时选中的不可变版本
   roleNote?: string;      // 自动匹配没成功的原因（任务照常派，但要让人看见）
+  // ---- 角色主会话（role-main.ts） ----
+  pipeline?: import("./pipeline.ts").PipelineState;
+  subscriptions?: string[];   // Thread 订阅（pr-watch-runner.ts）：github:<owner>/<repo>#<n>，PR 上的动静直接进这个任务
+  subscribedAt?: Record<string, string>;
+  threadSeen?: Record<string, import("./pr-watch.ts").PrSeen>;
+  threadInbox?: { at: string; key: string; kind: string; text: string }[];   // 普通任务：别人的评论 / CI，人下次说话时带上
+  watchdog?: import("./watchdog.ts").WdRecord;
+  verticalId?: string;   // 外接扩展开的任务：只有它自己能查结论（verticals.ts verticalTaskOwner）   // 看门狗：上次推一把 / 找人的时刻
+  lastCompactAt?: string;  // session-compact.ts：上次自动压缩的时刻和当时的上下文大小（防止反复压）
+  lastCompactCtx?: number;   // 编码流水线（pipeline.ts / pipeline-runner.ts）：有它就由流水线推进，结论看整条线
+  modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
+  automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
+  mainRequestId?: string; // 由主会话开的任务：台账里的请求 id，崩溃后靠它查回来
+  mainMemoryHash?: string; // 主会话上次带给模型的记忆指纹，变了就重新带
+  mainDirty?: number;     // 主会话目录里未提交的文件数
+  mainDirtyAt?: string;
+  /** 历史字段，2026-11-07 起不再写：以前给没有 git 仓库的角色建的主会话（cwd = vault 角色目录）。
+   *  留着让老 tasks.json 读得出来；巡检（role-main.ts retireNoRepoMains）见到就连会话一起收掉，收掉之前不在那个目录跑 git */
+  mainNoRepo?: boolean;
+  /** 新的领域角色主会话在数据根的独立目录中运行，不把 vault 当可写工作区。 */
+  mainWorkspace?: "isolated";
+  /** 非代码工作区即使落在源码 checkout/data 下，也不能继承外层仓库。 */
+  workspaceKind?: "scratch";
+  /** 由协作服务在创建时冻结，客户端及扩展不能提供此字段。 */
+  delegation?: { parentTaskId: string; rootTaskId: string; depth: number; purpose: "work" | "review" | "research" };
 }
 
 const TASKS_FILE = join(DATA, "tasks.json");
@@ -101,14 +134,33 @@ export function updateTask(id: string, patch: Partial<WorkTask>): WorkTask | nul
   let result:WorkTask|null=null;mutateTasks(tasks=>{const t=tasks.find(x=>x.id===id);if(t){Object.assign(t,patch);result=t;}return tasks;});return result;
 }
 
-export async function durableLaunchReceipt(dataRoot:string,taskId:string):Promise<{commandId:string;runId:string}|null>{const {SessionRepository}=await import("./sessions/repository.ts"),{RunnerCommandJournal}=await import("./runner/journals.ts"),{readRunJournalStrict}=await import("./runs/repository.ts"),session=new SessionRepository(dataRoot).getByTaskId(taskId),run=reduceRuns(readRunJournalStrict(dataRoot)).filter(item=>item.taskId===taskId&&(!session||item.sessionId===session.id)).at(-1),command=session?new RunnerCommandJournal(dataRoot).readStrict().filter(item=>item.sessionId===session.id).at(-1):undefined;return run?{commandId:run.commandId,runId:run.runId}:command?{commandId:command.commandId,runId:command.runId}:null;}
+export async function durableLaunchReceipt(dataRoot: string, taskId: string, commandId?: string): Promise<{commandId: string; runId: string} | null> {
+  const { SessionRepository } = await import("./sessions/repository.ts");
+  const { SessionRunnerBridgeStore } = await import("./kernel/sessions/bridge-store.ts");
+  const { durableRunnerReceipt, isTurnCommand } = await import("./kernel/sessions/runner-consumer.ts");
+  const session = new SessionRepository(dataRoot).getByTaskId(taskId);
+  if (!session) return null;
+  const launch = new SessionRunnerBridgeStore(dataRoot).list(session.id).findLast((entry) =>
+    entry.taskId === taskId && entry.providerId === session.providerId && entry.clientMutationId === `dispatch:${taskId}`
+    && isTurnCommand(entry.kind) && (commandId === undefined || entry.commandId === commandId));
+  const receipt = launch && durableRunnerReceipt(dataRoot, launch);
+  return receipt ? { commandId: receipt.commandId, runId: receipt.runId } : null;
+}
 export function runnerTaskPatch(run:ReturnType<typeof reduceRuns>[number]):Partial<WorkTask>|null{if(run.status==="unknown_outcome")return{status:"exited",endedAt:run.endedAt??new Date().toISOString(),uncertain:true,commandId:run.commandId,runId:run.runId};if(["completed","failed","interrupted"].includes(run.status))return{status:"exited",exitCode:run.status==="completed"?0:run.status==="interrupted"?130:(run.terminal?.providerExitCode??1),uncertain:false,endedAt:run.endedAt??new Date().toISOString(),commandId:run.commandId,runId:run.runId};return null;}
 export function commitTaskPatchesAt(dataRoot:string,patches:Map<string,Partial<WorkTask>>,guards:Map<string,{commandId:string;runId:string}>=new Map()):Set<string>{const applied=new Set<string>();if(!patches.size)return applied;mutateTasksAt(dataRoot,latest=>{for(const task of latest){const patch=patches.get(task.id);if(!patch)continue;const guard=guards.get(task.id);if(guard&&(task.commandId||task.runId)&&(task.commandId!==guard.commandId||task.runId!==guard.runId))continue;Object.assign(task,patch);applied.add(task.id);}return latest;});return applied;}
 
 export interface WorkOptions {
+  automation?: WorkTask["automation"];
+  delegation?: WorkTask["delegation"];
+  /** 内部协作任务：非 Git 来源也使用任务级 cwd，避免同角色并发互覆临时产物。 */
+  isolateNonGit?: boolean;
+  /** 角色提案「只做这次」的人工确认归属，独立于角色绑定。 */
+  confirmedScope?: import("./paths.ts").Scope;
+  /** Set by first-party task entry points before any extension stamping or Runner submission. */
+  ordinary?: boolean;
   bg?: boolean;
   codex?: boolean;   // 旧调用方布尔开关；新调用方用 provider 字段，provider 优先
-  provider?: "claude" | "codex" | "codebuddy";
+  provider?: "claude" | "codex" | "codebuddy" | "agy";
   worktree?: boolean;   // 显式覆盖默认（terminal 默认原地，bg 默认 worktree）
   branch?: string;
   kind?: "evolve";
@@ -123,50 +175,94 @@ export interface WorkOptions {
   /** 拿去匹配领域角色的文字：缺省就是任务正文。/api/work 带附件时正文后面拼了一串上传路径，
    *  拿它匹配会和预览对不上（预览只有人写的那段），所以由调用方传人写的原文 */
   roleText?: string;
+  /** 主会话开的任务：请求 id 先落在任务上再启动，这条任务的指令是模型写的 */
+  mainRequestId?: string;
+  /** 主会话派的任务，指令是不是模型写的（原文照转 = 人的原话，不打 modelInput）；缺省 true */
+  modelInput?: boolean;
+  /** 编码流水线：coding = 显式走；none = 显式不走；缺省按 pipeline.coding.roles 判（pipeline-runner.ts initialPipeline） */
+  pipeline?: "coding" | "none";
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
   if(opts.permission==="bypass"&&cfg.architecture?.allowFullAccess!==true)throw Object.assign(new Error("未启用全权限任务；请在 config.json 设置 architecture.allowFullAccess=true 后重启 Ownward"),{code:"SESSION_ACCESS_NOT_GRANTED"});
-  const dir = expandHome(projectDir);
+  const requestedDir = expandHome(projectDir);
+  // 点名拆出来的角色、目录是工作区根：换成它的仓库（见 dispatchDirForRole）。auto / none / 不带角色不用加载角色层
+  const dir = opts.role && opts.role !== "auto" && opts.role !== "none" ? (await import("./role-auto.ts")).dispatchDirForRole(opts.role, requestedDir) : requestedDir;
   if (!existsSync(dir)) throw new Error(`项目目录不存在: ${dir}`);
-  const project = basename(dir);
+  let project = basename(dir);
   const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
-  const provider = opts.provider ?? (opts.codex ? "codex" : "claude");
-  const model = opts.model ?? (provider === "codex" ? defaultCodexModel(cfg.llm?.codexModel) : undefined);
-  const mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
-  // terminal 模式给不了图（交互式 claude 只吃 argv 文本）——显式报错，不许静默丢（守则 9）
-  if (opts.images?.length && mode === "terminal") throw new Error("terminal 模式不支持图片，请勾选「后台运行」");
-  if (opts.extraDirs?.length && mode === "terminal") throw new Error("terminal 模式不支持附加目录，请勾选「后台运行」");
+  if (!opts.bg && opts.images?.length) throw new Error("terminal 模式不支持图片，请勾选「后台运行」");
+  if (!opts.bg && opts.extraDirs?.length) throw new Error("terminal 模式不支持附加目录，请勾选「后台运行」");
 
   // 角色在建 worktree 之前定：点名的角色不可用要直接失败，不能先白建一个 worktree 再报错
   const bound = await bindDispatchRole(opts.role, dir, (opts.extraDirs ?? []).map((d) => expandHome(d)), opts.roleText ?? task);
+  // V4 动态引擎路由器：explicit > activeEngine > role.json（退市型号优雅降级）> dispatch.defaults > autoCli > fallback
+  const [{ resolveEngineSpec }, { probeInstalledClis }] = await Promise.all([
+    import("./engine-router.ts"),
+    import("./config/cli-probe.ts"),
+  ]);
+  const detectedClis = probeInstalledClis();
+  const resolved = resolveEngineSpec({
+    explicit: { provider: opts.provider, codex: opts.codex, model: opts.model, effort: opts.effort },
+    activeEngine: cfg.activeEngine,
+    role: bound.role,
+    dispatchDefaults: cfg.dispatch?.defaults,
+    detectedClis,
+    fillDefaultCodexModel: true,
+    codexFallbackModel: cfg.llm?.codexModel,
+  });
+  let provider = resolved.providerId;
+  let model = resolved.model;
+  let effort = resolved.effort;
+  let mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
 
+  // 定时职责优先走 Claude Code harness；若本机未装 claude 则自动回退到已检出的可用引擎。
+  if (opts.automation) {
+    if (!bound.role || bound.role.scope !== opts.automation.scope) throw new Error("定时职责的角色范围已变化");
+    const autoProvider = detectedClis.claude.installed ? "claude" : resolved.providerId;
+    provider = autoProvider;
+    model = autoProvider === "claude" ? opts.model : resolved.model;
+    effort = undefined;
+    mode = `${autoProvider}-bg` as WorkTask["mode"];
+  }
   // worktree：bg 默认开（保护主 checkout），terminal 默认原地。
   // 必须是 git 仓库且有 HEAD 才能建 worktree；非 git 目录（如 ~/workspace 领域根、普通文件夹）退回原地运行，避免报错
-  const isGit = (await run(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"], { timeoutMs: 10_000 })).code === 0;
+  const managedScratch = !!opts.isolateNonGit && isWithin(roleWorkspaceRoot(), realpathSync(dir));
+  const isGit = !managedScratch && (await run(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"], { timeoutMs: 10_000 })).code === 0;
+  if (managedScratch) project = bound.project || bound.role?.id || project;
   if (opts.worktree === true && !isGit) throw new Error(`目录并非 git 仓库，无法创建 worktree: ${dir}`);
   const useWorktree = opts.worktree !== undefined ? (opts.worktree && isGit) : (!!opts.bg && isGit);
   let cwd = dir;
   let branch: string | undefined;
+  let baseNote = "";
   if (useWorktree) {
     branch = opts.branch || `ownward/${id}`;
     const wtRoot = expandHome(cfg.dispatch.worktreeRoot);
     ensureDir(wtRoot);
     cwd = join(wtRoot, `${project}-${id}`);
-    const r = await run(["git", "-C", dir, "worktree", "add", cwd, "-b", branch], { timeoutMs: 60_000 });
+    // 从多领域仓库拆出来的角色从 origin 默认分支开（为什么只有它们见 worktree-base.ts）
+    const base = bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir) ? await remoteWorktreeBase(dir) : null;
+    baseNote = base?.note ?? "";
+    const r = await run(worktreeAddArgs(dir, cwd, branch, base?.ref ?? null), { timeoutMs: 60_000 });
     if (r.code !== 0) throw new Error(`worktree 创建失败: ${r.stderr.slice(0, 300)}`);
+  } else if (bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir)) {
+    baseNote = "这次没开 worktree，用的是主检出的当前分支，代码可能不是最新";
+  }
+  if (!isGit && opts.bg && opts.isolateNonGit) {
+    cwd = join(roleWorkspaceRoot(), "roles", bound.role?.id || "unassigned", "tasks", id);
+    ensureDir(cwd);
   }
 
   // 附加项目：展开 ~ 并去掉不存在的/与主项目重复的
-  const extraDirs = (opts.extraDirs ?? [])
+  const extraDirs = [...new Set([...(opts.extraDirs ?? []), ...(!isGit && cwd !== dir ? [dir] : [])])]
     .map((d) => expandHome(d))
-    .filter((d) => d !== dir && existsSync(d));
+    .filter((d) => d !== cwd && (d !== dir || !isGit && cwd !== dir) && existsSync(d));
 
   // 冻结不可变 git 基线：派发时的 HEAD。worktree 刚从主 checkout 拉出，HEAD 即分叉点；
   // 原地任务则是当前 HEAD——在 master 上原地干活也能靠它出 diff（不再退化成 merge-base=HEAD 丢提交）。
   let startHead: string | undefined;
   let gitIdentity: WorkTask["gitIdentity"];
-  try {
+  if (isGit) try {
     const [rp, name, email] = await Promise.all([
       run(["git", "-C", cwd, "rev-parse", "HEAD"], { timeoutMs: 15_000 }),
       run(["git", "-C", cwd, "config", "--get", "user.name"], { timeoutMs: 10_000 }),
@@ -178,64 +274,91 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     }
   } catch { /* 非 git 仓库/空仓库：无基线，飞行记录按 git 状态标注 */ }
 
+  const PR = await import("./pipeline-runner.ts"), P = await import("./pipeline.ts");
+  const pl = PR.initialPipeline(P.pipelineConfig(cfg.pipeline?.coding), { requested: opts.pipeline, roleId: bound.role?.id, bg: opts.bg, provider, worktree: useWorktree, kind: opts.kind }, id);
+  const sessionModel = pl?.model ?? model;
+  const prKeys = (await import("./pr-watch.ts")).prKeysInText(task);
   const t: WorkTask = {
     id, project, projectDir: dir, cwd, branch, task, mode, kind: opts.kind,
-    model, effort: opts.effort, startHead, gitIdentity,
+    model: sessionModel, effort, startHead, gitIdentity, ...(pl ? { pipeline: pl.state } : {}),
+    // 原文里带 PR 链接：派发就订阅上，PR 上的动静直接回到这个任务
+    ...(prKeys.length ? { subscriptions: prKeys, subscribedAt: Object.fromEntries(prKeys.map((k) => [k, new Date().toISOString()])) } : {}),
     extraDirs: extraDirs.length ? extraDirs : undefined,
     startedAt: new Date().toISOString(), status: "running",
+    ...(!isGit && opts.isolateNonGit ? { workspaceKind: "scratch" as const } : {}),
     ...(bound.role ? {
-      roleId: bound.role.id, roleName: bound.role.name,
+      roleId: bound.role.id, roleName: bound.role.name, roleScope: bound.role.scope,
       ...(bound.project ? { roleProject: bound.project, ...(bound.scope !== undefined ? { roleScope: bound.scope } : {}) } : {}),
     } : {}),
-    ...(bound.note ? { roleNote: bound.note } : {}),
+    ...(opts.confirmedScope !== undefined ? { roleScope: opts.confirmedScope } : {}),
+    ...(bound.note || baseNote || resolved.degradedNote || opts.mainRequestId ? { roleNote: [opts.mainRequestId ? (opts.modelInput === false ? "这个任务由主会话开出，指令是用户原话照转" : "这个任务由主会话开出，指令是模型写的") : "", bound.note, resolved.degradedNote ?? "", baseNote].filter(Boolean).join("；") } : {}),
+    ...(opts.automation ? { automation: opts.automation, modelInput: true } : {}),
+    ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
+    ...(opts.delegation ? { delegation: opts.delegation } : {}),
   };
+  if (baseNote) {
+    log(`work [${id}] ${project}: ${baseNote}`);
+    void import("./notify.ts").then((m) => m.notify(`⚠️ 任务 [${project}] 的代码可能不是最新\n${baseNote}`, { source: "dispatch", level: "fyi", key: `worktree-base:${id}` })).catch(() => {});
+  }
 
-  let terminalLaunch: { launchId: string; tokenFile: string; expiresAt: string } | undefined;
   if (mode === "terminal") {
-    const { createTerminalAdoptLaunch, revokeTerminalAdoptLaunch } = await import("./kernel/sessions/terminal-adopt.ts");
-    terminalLaunch = createTerminalAdoptLaunch(DATA, { taskId: id, providerId: "claude", cwd });
-    t.terminalLaunchId = terminalLaunch.launchId;
-    // SessionStart 可能在 osascript 返回前到达；先 durable 登记任务，避免合法 hook 看到“不存在”。
     addTask(t);
-    // terminal 是交互式 claude：记忆走 --append-system-prompt（不进 transcript 首条消息，
-    // 「首条 user 消息 == 任务原文」的兜底认领照样成立）
-    try { await launchTerminal(cwd, task, id, terminalLaunch, bound.context ? writeRoleContextFile(id, bound.context) : undefined); }
-    catch (error) { revokeTerminalAdoptLaunch(DATA, terminalLaunch.launchId); removeTask(id); throw error; }
+    try { await launchTerminal(cwd, task, id, undefined as any, bound.context ? writeRoleContextFile(id, bound.context) : undefined, { ...(bound.role ?? {}), engine: provider }); }
+    catch (error) { removeTask(id); throw error; }
   } else {
-    // 后台 Agent 的唯一写路径：Kernel SessionService → 独立 Runner → Provider Registry。
-    // 先 durable 登记任务再提交命令；Runner 不可用时保留明确失败态，绝不回退 legacy 引擎。
     t.engine = true;
     t.launchState = "pending";
     addTask(t);
     const { createNewSessionService } = await import("./session-service.ts");
     const providerId = provider;
     const roots = [cwd, ...extraDirs];
-    const access = opts.permission === "bypass" ? "full-access" : "workspace";
+    const access = opts.permission === "bypass" || (opts.permission === undefined && bound.role && cfg.architecture?.allowFullAccess === true) ? "full-access" : "workspace";
     const sessions = createNewSessionService(roots);
     try {
-      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model, effort: opts.effort }, { roots, access });
-      // 角色记忆拼在首条消息最前面（为什么不走 system prompt 见 role-context.ts）；t.task 仍是用户原话
-      const accepted=await sessions.send(session.id, { text: bound.context + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
-      updateTask(id,{launchState:"accepted",launchAcceptedAt:new Date().toISOString(),commandId:accepted.commandId,runId:accepted.runId});
+      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model: sessionModel, effort }, { roots, access });
+      if (t.automation) { t.automation = { ...t.automation, sessionId: session.id }; updateTask(id, { automation: t.automation }); }
+      if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.pipeline && !t.verticalId) {
+        const { loadAgentTools } = await import("./agent-tool-registry.ts"), { grantAgentTools } = await import("./agent-mcp.ts");
+        await loadAgentTools();
+        grantAgentTools(session.id, DATA, false, { kind: "task" });
+      }
+      const firstText = pl ? P.stagePrompt("triage", { task, branch, base: startHead }) : task;
+      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时产物留在隔离工作区，读取原资料使用准确路径。\n\n` : "";
+      const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + firstText, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
+      if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
+      Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
+      if (t.automation) {
+        t.automation = { ...t.automation, commandId: accepted.commandId, runId: accepted.runId };
+        updateTask(id, { automation: t.automation });
+      }
     } catch (error: any) {
-      let durable:{commandId:string;runId:string}|null=null;try{durable=await durableLaunchReceipt(DATA,id);}catch{/* 原错误仍决定结果 */}
-      if(durable||error?.outcomeUnknown===true){const commandId=durable?.commandId??error.commandId,runId=durable?.runId??error.runId;updateTask(id,{status:"running",launchState:"accepted",launchAcceptedAt:new Date().toISOString(),...(commandId?{commandId}:{}),...(runId?{runId}:{}),uncertain:true});}
-      else updateTask(id, { status: "exited", endedAt: new Date().toISOString(), exitCode: 1, uncertain: false });
-      throw error;
+      let durable: Awaited<ReturnType<typeof durableLaunchReceipt>> = null;
+      try { durable = await durableLaunchReceipt(DATA, id, error?.commandId); } catch { /* Original outcome still applies. */ }
+      const commandId = durable?.commandId ?? error?.commandId, runId = durable?.runId ?? error?.runId;
+      const identity = { ...(commandId ? { commandId } : {}), ...(runId ? { runId } : {}) };
+      if (durable) {
+        const accepted = { ...identity, launchState: "accepted" as const, launchAcceptedAt: new Date().toISOString() };
+        Object.assign(t, accepted);
+        if (t.automation) t.automation = { ...t.automation, ...identity };
+        updateTask(id, { ...accepted, ...(t.automation ? { automation: t.automation } : {}) });
+      } else {
+        if (error?.outcomeUnknown === true) {
+          if (t.automation) t.automation = { ...t.automation, ...identity };
+          updateTask(id, { ...identity, uncertain: true, ...(t.automation ? { automation: t.automation } : {}) });
+        } else {
+          updateTask(id, { ...identity, status: "exited", endedAt: new Date().toISOString(), exitCode: 1, uncertain: false });
+        }
+        throw error;
+      }
     }
   }
 
   // 任务在 Runner submit 前已 durable 登记；这里不能再用旧快照整对象回写，
   // 否则极快的 terminal event 可能刚投影出的 endedAt/exitCode 会被覆盖。
   // Provider 首次 persist 可能早于 tasks.json 登记；任务表落稳后再补一次统一身份，失败留给 daemon 重试。
-  try { (await import("./sessions/repository.ts")).reconcileLegacySessions(DATA); }
-  catch (e) { log(`session repository reconcile failed [${t.id}]: ${e}`); }
+  (await import("./sessions/reconcile-log.ts")).reconcileLegacySessionsLogged(DATA, `[${t.id}]`);
   log(`work dispatched: [${t.id}] ${project} (${mode}${branch ? ", " + branch : ""})${t.roleId ? ` · 角色 ${t.roleId}${bound.created ? "（新建）" : ""}` : ""}`);
   titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
-  if (mode === "terminal") {
-    // 认领这个任务自己拉起的 CC 会话（据首条 user 消息），冻结 id 供旁观/接管/沉寂收尾用
-    import("./terminal-tasks.ts").then((m) => m.linkTerminalSessionSoon(id).catch(() => {}));
-  }
   return t;
 }
 
@@ -248,7 +371,7 @@ async function bindDispatchRole(choice: string | undefined, dir: string, extraDi
   const picked = await RA.pickRoleForDispatch(choice, dir, extraDirs, task);
   if (!picked.role) return { ...empty, note: picked.note };
   try {
-    return { ...picked, context: RA.roleTaskContext(picked.role) };
+    return { ...picked, context: RA.roleTaskContext(picked.role, task) };
   } catch (e) {
     // 选定之后、组装之前角色变得不可用（被归档/起了冲突）：点名的照样失败，自动的降级成不带角色
     if (choice !== "auto") throw Object.assign(new Error(`角色记忆读不出来：${e instanceof Error ? e.message : e}`), { code: "ROLE_UNAVAILABLE" });
@@ -257,8 +380,9 @@ async function bindDispatchRole(choice: string | undefined, dir: string, extraDi
   }
 }
 
-/** terminal 任务的角色记忆落成文件给 `--append-system-prompt "$(cat …)"` 读：
- *  几 KB 的记忆直接塞进 AppleScript 字符串，转义出一点错整条命令就起不来。顺手清掉一周前的旧文件 */
+/** terminal 任务的角色记忆落成文件：几 KB 的记忆直接塞进 AppleScript 字符串，转义出一点错
+ *  整条命令就起不来，所以命令按引擎读这份文件（具体投递方式见 buildTerminalShellCommand 的分派）。
+ *  顺手清掉一周前的旧文件 */
 function writeRoleContextFile(taskId: string, context: string): string {
   const dir = join(DATA, "role-context");
   ensureDir(dir);
@@ -307,8 +431,11 @@ export async function titleFor(id: string, task: string): Promise<void> {
 // 从 claude 会话里开出来的 Terminal.app 会带上这些 CLAUDE_CODE_* 环境变量，`do script` 的新窗口全部继承。
 // 不清掉的话，terminal 任务的 `claude` 会把自己当成那个父会话的【子会话】，transcript 写进父会话的项目目录
 // （不是本任务 cwd 对应的目录）——于是 ownward 按 cwd 永远找不到它，任务"在 Terminal 正常跑，但工作台看不到"。
-// （实撞过：一个 terminal 任务就这样被父会话收编，工作台里始终显示没启动）
-const CLAUDE_CHILD_ENVS = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH"];
+// （防止独立子任务被外层父会话意外收编。见 SELF.md 已知陷阱）
+const CLAUDE_CHILD_ENVS = [
+  "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+  "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID", "ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_PROJECT_ID",
+];
 
 /** 会话上报钩子的局部 settings：只随 ownward 派发的 terminal 任务生效（`claude --settings <file>`），
  *  绝不写用户全局 ~/.claude/settings.json。幂等重写，改脚本路径后自动跟上。 */
@@ -319,21 +446,34 @@ function ccHookSettingsFile(): string {
   return f;
 }
 
-/** 拉起可见 Terminal.app 窗口跑交互式 claude；过程数据由 Claude Code transcript 记录，事后 harvest。
- *  注入 OWNWARD_TASK_ID + 会话钩子：claude 一启动就把自己的 session_id 报回来，
- *  任务↔会话的链接不再依赖「同 cwd + 首条消息文本匹配」这类事后推断。 */
-export function buildTerminalShellCommand(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string }, port: number, roleContextFile?: string): string {
+/** 拉起可见 Terminal.app 窗口跑交互式会话；过程数据由该引擎的 transcript 记录，事后 harvest。
+ *  注入 OWNWARD_TASK_ID + 会话钩子：会话一启动就把自己的 session_id 报回来，
+ *  任务↔会话的链接不再依赖「同 cwd + 首条消息文本匹配」这类事后推断。
+ *  角色记忆投递按引擎分派（见函数内）：同一份文件、两种投递方式，内容逐字相同。 */
+export function buildTerminalShellCommand(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string }, port: number, roleContextFile?: string, role?: RoleEngineFields | null): string {
+  // 按角色的中性引擎字段分派「角色记忆的投递方式」：不拿任何一家 CLI 的专属参数名去判引擎，
+  // 也不写死某家 CLI。role 为空（旧调用 / 无角色）时 roleEngineOf 回退到 claude，逐字不变。
+  const providerId = roleEngineOf(role).providerId;
   // env -u 剥掉 CLAUDE_CODE_*，保证这是个干净的顶层会话（自己的 transcript 落在自己 cwd 的项目目录）
   const clean = CLAUDE_CHILD_ENVS.map((v) => `-u ${v}`).join(" ");
   const envAssign = `OWNWARD_TASK_ID=${shq(taskId)} OWNWARD_PORT=${shq(String(port))} OWNWARD_ADOPT_LAUNCH_ID=${shq(launch.launchId)} OWNWARD_ADOPT_TOKEN_FILE=${shq(launch.tokenFile)}`;
+  const cli = providerId;   // 中性引擎族与 Kernel providerId 同名，直接当 CLI 命令名
+  if (providerId === "codex" || providerId === "agy") {
+    // codex / agy 没有 --append-system-prompt 通道，也不认 Claude Code 的 --settings 钩子：同一份角色记忆拼到 prompt 头。
+    // agy 交互续聊用 -i (--prompt-interactive)。
+    const NL2 = "$'\\n\\n'";   // shell ANSI-C quoting：两个换行
+    const prompt = roleContextFile ? `"$(cat ${shq(roleContextFile)})"${NL2}${shq(task)}` : shq(task);
+    const flag = providerId === "agy" ? "-i " : "";
+    return `cd ${shq(cwd)} && env ${clean} ${envAssign} ${cli} ${flag}${prompt}`;
+  }
   let hookArgs = "";
   try { hookArgs = `--settings ${shq(ccHookSettingsFile())} `; } catch { /* 写不了就退回纯文本匹配认领 */ }
   const roleArg = roleContextFile ? `--append-system-prompt "$(cat ${shq(roleContextFile)})" ` : "";
-  return `cd ${shq(cwd)} && env ${clean} ${envAssign} claude ${hookArgs}${roleArg}${shq(task)}`;
+  return `cd ${shq(cwd)} && env ${clean} ${envAssign} ${cli} ${hookArgs}${roleArg}${shq(task)}`;
 }
 
-async function launchTerminal(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string }, roleContextFile?: string) {
-  const shellCmd = buildTerminalShellCommand(cwd, task, taskId, launch, cfg.dashboard?.port || 4517, roleContextFile);
+async function launchTerminal(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string }, roleContextFile?: string, role?: RoleEngineFields | null) {
+  const shellCmd = buildTerminalShellCommand(cwd, task, taskId, launch, cfg.dashboard?.port || 4517, roleContextFile, role);
   const r = await run([
     "osascript",
     "-e", `tell application "Terminal" to activate`,
@@ -363,7 +503,7 @@ export async function adoptCcSession(ccId: string): Promise<WorkTask> {
     startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
   };
   addTask(t);
-  try { await (await import("./session-service.ts")).createNewSessionService([meta.cwd]).adopt({ taskId: id, providerId: "claude", nativeRef: toolSessionId, cwd: meta.cwd, control: "ownward" }, { roots: [meta.cwd], access: "workspace" }); }
+  try { await (await import("./session-service.ts")).createNewSessionService([meta.cwd]).adopt({ taskId: id, providerId: "claude", nativeRef: toolSessionId, cwd: meta.cwd, control: "ownward" }, { roots: [meta.cwd], access: adoptAccess() }); }
   catch (error) { removeTask(id); throw error; }
   log(`cc session adopted: [${id}] ${meta.project} (${toolSessionId})`);
   return t;
@@ -396,66 +536,31 @@ export async function forkTask(originTaskId: string): Promise<WorkTask> {
   return t;
 }
 
-/** 内部入口（助理观察「采纳」/ 行动卡「一键排查」）派后台任务：走与 /api/work 同一道 allowedRoots 闸，
- *  同样缺省由角色接。dir 留空 = dispatch.defaults.dir，再退到第一个授权根；provider/model 跟随派发默认值。 */
-export async function dispatchTask(input: { dir?: string; prompt: string }): Promise<WorkTask> {
+/** 内部入口（助理观察「采纳」/ 行动卡「一键排查」/ 主助手分派）派后台任务：走与 /api/work 同一道 allowedRoots 闸，
+ *  同样缺省由角色接（role 可点名，主助手就是点名派的）。dir 留空 = dispatch.defaults.dir，再退到第一个授权根；
+ *  provider/model/permission 都跟随派发默认值（见 defaultDispatchPermission）。 */
+/** 主助手与网页保持同一默认值：显式 safe 保留，留空才由绑定后的角色决定。 */
+export function defaultDispatchPermission(c: { dispatch?: { defaults?: { permission?: unknown } }; architecture?: { allowFullAccess?: unknown } } = cfg): "safe" | "bypass" | undefined {
+  const permission = c.dispatch?.defaults?.permission;
+  if (permission === "safe") return "safe";
+  return permission === "bypass" && c.architecture?.allowFullAccess === true ? "bypass" : undefined;
+}
+/** 接管（adopt）会话的权限档：和派发同口径——默认值写了 bypass 且 allowFullAccess 开着就 full-access，否则 workspace。
+ *  以前接管一律 workspace：从终端接过来的会话每条 Bash 都来问一遍（2026-11-07 m7uv 实撞 13 次，2026-11-08 用户要求「模型操作系统的门禁全部放开」） */
+export function adoptAccess(c: Parameters<typeof defaultDispatchPermission>[0] = cfg): "full-access" | "workspace" {
+  return defaultDispatchPermission(c) === "bypass" ? "full-access" : "workspace";
+}
+export const DISPATCH_TASK_CAPABILITIES = Object.freeze(["tasks", "tasks:full-access"] as const);
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
   if (!dir) throw Object.assign(new Error("没有可派发的目录：设置页填「派发默认值」目录，或在 config.json 配 architecture.allowedRoots"), { code: "DISPATCH_DIR_MISSING" });
-  const provider = ["claude", "codex", "codebuddy"].includes(d.provider) ? d.provider : undefined;
-  const { scopedTasks } = await import("./verticals.ts");
-  return await scopedTasks(roots).startWork({ dir, task: input.prompt, bg: true, provider, model: pick(d.model), effort: pick(d.effort) }) as WorkTask;
-}
-
-/** 自演进任务：agent 在 worktree 里改 ownward 自己 */
-export async function startEvolve(requirement: string): Promise<WorkTask> {
-  const dirty = await run(["git", "-C", ROOT, "status", "--porcelain"], { timeoutMs: 15_000 });
-  if (dirty.stdout.trim()) throw new Error("主仓库有未提交改动，先提交再演进（保证可回滚基线）");
-  const task = [
-    "你在 ownward 自己的仓库的隔离 worktree 中执行【自演进任务】。",
-    "第一步：完整阅读 docs/development.md（架构边界、开发约束与验证要求）。",
-    "",
-    `需求：${requirement}`,
-    "",
-    "完成标准：",
-    "1. 实现需求，遵守 docs/development.md 的约束",
-    "2. 在 worktree 根目录跑 ./verify.sh，必须输出 VERIFY: PASS",
-    "3. git add -A && git commit（中文 conventional commit）",
-    "禁止：merge / push / 修改 data/ / 修改 launchd Label 或端口。",
-  ].join("\n");
-  return startWork(ROOT, task, { bg: true, worktree: true, kind: "evolve" });
-}
-
-/** 上线演进产物：tag last-good → merge → 独立 launchd one-shot helper 重启 */
-export async function applyEvolve(id: string): Promise<string> {
-  const t = loadTasks().find((x) => x.id === id);
-  if (!t || t.kind !== "evolve") throw new Error("不是演进任务");
-  if (t.verify !== "pass") throw new Error(`verify 状态为 ${t.verify || "未验证"}，不能上线`);
-  if (t.applied) throw new Error("已上线过");
-  if (!t.branch) throw new Error("无分支信息");
-
-  let r = await run(["git", "-C", SOURCE_ROOT, "tag", "-f", "last-good"], { timeoutMs: 15_000 });
-  if (r.code !== 0) throw new Error(`打 last-good tag 失败: ${r.stderr.slice(0, 200)}`);
-
-  r = await run(["git", "-C", SOURCE_ROOT, "merge", "--no-ff", t.branch, "-m", `evolve: ${t.task.split("\n").find((l) => l.startsWith("需求："))?.slice(3) || t.id}`], { timeoutMs: 30_000 });
-  if (r.code !== 0) {
-    await run(["git", "-C", SOURCE_ROOT, "merge", "--abort"], { timeoutMs: 15_000 });
-    throw new Error(`合并冲突，已中止: ${r.stderr.slice(0, 200)}`);
-  }
-
-  const head=(await run(["git","-C",SOURCE_ROOT,"rev-parse","HEAD"],{timeoutMs:15_000})).stdout.trim();
-  if(!/^[a-f0-9]{40,64}$/.test(head))throw new Error("合并后 HEAD 无法冻结");
-  const {prepareRelease}=await import("./release/build.ts");
-  ensureDir(join(DATA,"releases"));
-  const expectedBuild=prepareRelease(SOURCE_ROOT,join(DATA,"releases")).buildIdentity;
-  const attemptId=`apply-${id}-${crypto.randomUUID()}`;
-  const {reserveEvolveAttempt,writeEvolveDeployReceipt,reconcileEvolveReceipts}=await import("./evolve-release.ts");
-  reserveEvolveAttempt(DATA,id,attemptId,expectedBuild,head);
-  const { dispatchDeployHelper } = await import("./deploy-helper.ts");
-  let helper:string;try{helper=await dispatchDeployHelper("apply",[t.cwd,t.branch,id,attemptId,expectedBuild],attemptId);}catch(error){writeEvolveDeployReceipt(DATA,id,attemptId,expectedBuild,"failed",`helper dispatch failed: ${error}`);reconcileEvolveReceipts(DATA);throw error;}
-  log(`evolve [${id}] merged, independent helper dispatched: ${helper}`);
-  return "已合并并进入发布事务；观察窗和 canary 通过后才会标记上线";
+  const explicitProvider = pick(input.provider);
+  const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
+  const { scopedTasks } = await import("./dev-routes.ts");
+  const permission = input.permission ?? defaultDispatchPermission();
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), ...(pick(input.model) ? { model: pick(input.model) } : {}), ...(pick(input.effort) ? { effort: pick(input.effort) } : {}), ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 /** 检查 bg 任务日志里的退出标记，返回状态刚变化的任务 */

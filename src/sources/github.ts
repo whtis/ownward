@@ -1,6 +1,7 @@
 // GitHub 通知轮询。采集只发布标准 ConnectorEvent；去重/checkpoint 由 Kernel 持久化。
 import { cfg, log, run } from "../util.ts";
 import type { ConnectorContext, ConnectorEvent } from "../kernel/connectors/contracts.ts";
+import { githubNotificationCommands, parseGithubNotifications } from "../github-notifications.ts";
 import { randomUUID } from "crypto";
 
 const bootNonce = randomUUID().replaceAll("-", "").slice(0, 16);
@@ -20,9 +21,12 @@ export function startGithub() {
 export async function collectGithub(ctx: ConnectorContext, execute = run): Promise<void> {
   // `gh api -f` defaults to POST unless the method is explicit. Notifications is
   // read-only and GitHub rejects a POST here, so keep GET in the actual argv.
-  const r = await execute(["gh", "api", "notifications", "--method", "GET", "--paginate", "--slurp", "-f", "per_page=100"], { timeoutMs: 30_000 });
-  if (r.code !== 0) throw new Error(`gh api failed: ${r.stderr.slice(0, 200)}`);
-  const parsed = JSON.parse(r.stdout || "[]") as any[], allThreads = Array.isArray(parsed[0]) ? parsed.flat() : parsed;
+  const allThreads: any[] = [];
+  for (const command of githubNotificationCommands(ctx.config.repositories)) {
+    const r = await execute(command, { timeoutMs: 30_000 });
+    if (r.code !== 0) throw new Error(`gh api failed: ${r.stderr.slice(0, 200)}`);
+    allThreads.push(...parseGithubNotifications(r.stdout));
+  }
   const truncated = allThreads.length > 1000, threads = allThreads.slice(0, 1000);
   const previous = await ctx.checkpoint();
   let previousRevisions:Record<string,string>={};try{if(typeof previous?.metadata?.threadRevisions==="string")previousRevisions=JSON.parse(previous.metadata.threadRevisions);}catch{}

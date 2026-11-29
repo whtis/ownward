@@ -1,0 +1,22 @@
+{
+  "id": "20261104-ctap:approval-request",
+  "taskId": "20261104-ctap",
+  "sessionId": "20261104-ctap",
+  "requestId": "approval-request",
+  "runId": "run-20261104-ctap",
+  "kind": "bash",
+  "subject": {
+    "toolName": "Bash",
+    "command": "git push origin master",
+    "brief": "Bash: git push origin master"
+  },
+  "policy": {
+    "verdict": "ask",
+    "why": "推到受保护分支 master"
+  },
+  "state": "pending",
+  "requestedAt": "2026-11-04T08:59:22.000Z",
+  "origin": "runner",
+  "rememberLimit": "none",
+  "risky": true
+}

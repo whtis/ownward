@@ -61,7 +61,7 @@ export function clearProjectIdentityCache() { cache.clear(); }
 
 /** null = 目录不存在 / 不是 git 仓库 / 目录名合不出 slug。
  *  scopeFor 只给单测注入（生产按 vault.workRemoteMatch 判，测试不许吃运行环境的 config.json） */
-export function projectIdentity(dir: string, opts: { scopeFor?: (remoteText: string) => Scope } = {}): ProjectIdentity | null {
+export function projectIdentity(dir: string, opts: { scopeFor?: (remoteText: string) => Scope; fresh?: boolean } = {}): ProjectIdentity | null {
   // 空串交给 resolve 会变成进程 cwd——daemon 的 cwd 就是 Ownward 自己的仓库，凭空给它认出一个项目
   const raw = String(dir ?? "").trim();
   if (!raw) return null;
@@ -71,7 +71,7 @@ export function projectIdentity(dir: string, opts: { scopeFor?: (remoteText: str
     if (!statSync(real).isDirectory()) return null;
   } catch { return null; }
   const cacheable = !opts.scopeFor;
-  const hit = cacheable ? cache.get(real) : undefined;
+  const hit = cacheable && !opts.fresh ? cache.get(real) : undefined;
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
   const value = compute(real, opts.scopeFor ?? scopeForRemote);
   if (cacheable) cache.set(real, { at: Date.now(), value });

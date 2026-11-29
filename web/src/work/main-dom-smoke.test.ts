@@ -1,0 +1,420 @@
+// W6 C 块冒烟（happy-dom）：主区头卡两种形态（有结论 → 汇报卡；在跑 / 等你 → 进行中卡）、对话里没有审批卡（坞接管）、
+// 坞里有东西时输入框降级、面板四页签与过程页 ⚠ 计数、改动页「评论这一行」把 `> 文件:行` 引进输入框、⌘⇧4 切检查页、✕ 关面板写 drawer=off。
+// 往 globalThis 装整套 DOM：verify.sh 按 *dom-smoke.test.ts 单独一个 bun 进程跑。
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Window } from "happy-dom";
+
+const win = new Window({ url: "http://127.0.0.1:4517/?tab=work" });
+const g = globalThis as any;
+const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLDialogElement",
+  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Range", "getSelection", "ResizeObserver"];
+const saved: Record<string, unknown> = {};
+const calls: { url: string; body: any }[] = [];
+const replies: Record<string, { status: number; body: unknown }> = {};
+let h: any, render: any, act: any;
+
+beforeAll(async () => {
+  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
+  saved.fetch = g.fetch;
+  g.fetch = async (url: string, init?: RequestInit) => {
+    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+    const path = String(url).split("?")[0], r = replies[String(url)] || replies[path];   // 完整地址优先（?turn= 的单轮 diff 与任务 diff 同一路径）
+    if (r) return new Response(JSON.stringify(r.body), { status: r.status });
+    return new Response(JSON.stringify({ ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 });
+  };
+  ({ h, render } = await import("preact"));
+  ({ act } = await import("preact/test-utils"));
+  (await import("../router.ts")).resetRouteForTests();
+});
+afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
+
+const flush = () => new Promise((r) => setTimeout(r, 30));
+const click = async (el: Element | null) => { expect(el).not.toBeNull(); await act(async () => { (el as HTMLElement).click(); await flush(); }); };
+/** 头部「…」→「过程与改动」：常驻分栏按钮已移进菜单，冒烟走真实点击路径 */
+const openProcessFromMenu = async (root: Element) => {
+  await click(root.querySelector(".nx-head-tools .nx-more-btn"));
+  await act(flush);
+  await click(root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
+};
+const mount = () => { const root = document.createElement("div"); document.body.appendChild(root); return root; };
+const ts = (i: number) => new Date(Date.UTC(2026, 10, 4, 8, 0, i)).toISOString();
+const item = (id: string, column: string, o: Record<string, unknown> = {}) => ({
+  id, kind: "task", title: `标题 ${id}`, who: { roleName: "Owner", project: "p2-sandbox" }, column, reason: "", pending: 0, nodes: [],
+  conclusion: "", lastAt: Date.now() - 60_000, startedAt: ts(0), links: { sessionId: id }, seen: false, fresh: false, acts: [], ...o,
+});
+const run = (stage: string, artifacts: Record<string, unknown>) => ({ stage, label: stage, n: 1, model: "opus", provider: "claude", startedAt: ts(1), endedAt: ts(30), outcome: "done", note: "", followUp: "", summary: "", artifacts });
+const taskOf = (id: string, o: Record<string, unknown> = {}) => ({ id, title: `标题 ${id}`, task: `标题 ${id}`, roleName: "Owner", roleId: "own", project: "p2-sandbox", projectDir: "/ws/p", branch: `ownward/${id}`, kind: "task", status: "exited", exitCode: 0, startedAt: ts(0), endedAt: ts(60), pending: 0, turn: "idle", final: "", pipeline: null, ...o });
+const devOf = (messages: unknown[], o: Record<string, unknown> = {}) => ({ messages, turn: "idle", control: "ownward", backend: "claude", providerId: "claude", model: "sonnet", pending: [], queued: [], ctxTokens: 40_000, ctxWindow: 1_000_000, approvalMode: "ask", operability: "active", ...o });
+const DIFF = `diff --git a/src/sum.ts b/src/sum.ts\n--- a/src/sum.ts\n+++ b/src/sum.ts\n@@ -1,3 +1,7 @@\n export function sum(a: number, b: number) {\n   return a + b;\n }\n+\n+export function multiply(a: number, b: number) {\n+  return a * b;\n+}\n`;
+
+async function open(id: string, it: Record<string, unknown>, task: Record<string, unknown> | null, dev: Record<string, unknown>, routeExtra: Record<string, unknown>, drawerOverlay = false) {
+  const { workItems } = await import("../state/work.ts");
+  const { detail } = await import("../state/selected.ts");
+  const { session } = await import("../state/session.ts");
+  const { navigate } = await import("../router.ts");
+  const { Item } = await import("./Item.tsx");
+  workItems.value = { items: [it] as any, columns: { "needs-you": it.column === "needs-you" ? 1 : 0, running: 0, done: 0 }, generatedAt: "" };
+  detail.value = { id, data: { ok: true, item: task as any, card: it as any }, error: "", loading: false };
+  session.value = { id, dev: dev as any, error: "", loadedAt: Date.now() };
+  navigate({ tab: "work", item: id, ...routeExtra });
+  const root = mount();
+  await act(async () => { render(h(Item, { key: id, item: it, drawerOverlay }), root); await flush(); });
+  return root;
+}
+
+test("有结论：标题用 headline、原话作副标题、芯片行；汇报卡头行 ✓ 可发布 + 指标 + 流水线一行；对话里没有审批卡；「看改动」开面板改动页", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t1", dirty: 0, ahead: 1, behind: 0, statusShort: "", diffStat: " 2 files changed, 31 insertions(+), 2 deletions(-)", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  replies["/api/dev/repo/diff"] = { status: 200, body: { ok: true, text: DIFF } };
+  const msgs = [
+    { role: "user", text: "给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。", ts: ts(0) },
+    { role: "tool", name: "Edit", text: "src/sum.ts\n+ export function multiply", ts: ts(1) },
+    { role: "tool", name: "Bash", text: "./verify.sh", ts: ts(2), verify: { label: "verify", scope: "verify", ok: true } },
+    { role: "assistant", text: "加好了，测试通过。", ts: ts(13) },
+  ];
+  const it = item("t1", "done", { headline: "给 sum.ts 加 multiply", title: "给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。", conclusion: "加好了", acts: ["seen"], family: { key: "fam:t1", count: 3, ids: ["t1", "t0", "t9"], latest: true },
+    nodes: [{ stage: "triage", label: "分流", state: "done" }, { stage: "implement", label: "实现", state: "done" }, { stage: "test", label: "测试", state: "done" }, { stage: "release", label: "上线", state: "waiting" }] });
+  const task = taskOf("t1", { pipeline: { status: "done", route: "code", note: "", prUrl: "", base: "main", integrated: false, released: false, releasedAt: "", release: {}, nodes: [], addenda: [],
+    runs: [run("implement", { summary: "sum.ts 新增 multiply(a, b)，签名和导出方式与已有的 sum 一致。" }), run("test", { verdict: { passed: true, failed: [] } }), run("review", { verdict: "pass" })] } });
+  const root = await open("t1", it, task, devOf(msgs), { drawer: "off" });
+  expect(root.querySelector(".nx-head-title")?.textContent).toContain("给 sum.ts 加 multiply");
+  expect(root.querySelector(".nx-head-fam")?.textContent).toContain("×3");
+  expect(root.querySelector(".nx-head-sub")?.textContent).toBe("原话：给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。");
+  expect([...root.querySelectorAll(".nx-head-chips .nx-chip")].map((x) => x.textContent)).toEqual(["p2-sandbox", "Owner", "claude · sonnet", "ownward/t1"]);
+  expect(root.querySelector(".nx-view-tab")).toBeNull();          // 三页签没了
+  expect(root.querySelector(".nx-drawer")).toBeNull();            // drawer=off：面板关着
+  expect(root.querySelector(".nx-report-outcome")?.textContent).toBe("✓ 可发布");
+  expect(root.querySelector(".nx-report-head")?.textContent).toContain("verify 通过");
+  expect(root.querySelector(".nx-report-body")?.textContent).toContain("sum.ts 新增 multiply(a, b)");
+  await act(flush);
+  expect(root.querySelector(".nx-metric .nx-ds")?.textContent).toBe("2 个文件 +31 −2");
+  expect([...root.querySelectorAll(".nx-metric b")].map((x) => x.textContent)).toEqual(["通过", "通过", "未开"]);
+  expect(root.querySelector(".nx-pl-line")?.textContent).toContain("✓ 分流›✓ 实现›✓ 测试›◆ 上线，等你");
+  // 有结论、没在跑：主区也从最新消息开始（W8-F2 撤了 W7 的 start=top；贴底与「↓ 最新」见 follow-dom-smoke）；汇报卡仍是滚动区第一块，Home / 上翻回到它
+  const chat = root.querySelector(".nx-chat") as HTMLElement;
+  expect(chat.hasAttribute("data-start")).toBe(false);
+  expect(chat.hasAttribute("data-follow")).toBe(true);
+  expect(chat.firstElementChild?.firstElementChild?.classList.contains("nx-report")).toBe(true);   // 主区第一块就是汇报卡
+  expect(root.querySelectorAll(".nx-decision").length).toBe(0);   // 对话里不再渲染审批卡
+  expect(root.querySelector(".nx-msg[data-role='user'] .nx-cv-av.me")?.textContent).toBe("我");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("2 步");
+  expect(root.querySelector(".nx-composer-bar .nx-ctx")?.textContent).toBe("上下文 40k · 4%");
+  expect(root.querySelector(".nx-composer-bar")?.textContent).not.toContain("额度");
+  // 看改动 → 面板改动页
+  await click([...root.querySelectorAll(".nx-act")].find((b) => b.textContent === "看改动") || null);
+  expect(location.search).toContain("drawer=changes");
+  expect(root.querySelector(".nx-ptab[aria-selected='true']")?.textContent).toContain("改动");
+  await act(flush); await act(flush);
+  expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
+  // 标记已读
+  calls.length = 0;
+  await click([...root.querySelectorAll(".nx-report-acts .nx-btn")].find((b) => b.textContent === "标记已读") || null);
+  expect(calls.some((c) => /seen/.test(c.url) && JSON.stringify(c.body || {}).includes("t1"))).toBe(true);
+  // 每轮「过程 ›」仍在：点了开面板过程页并定位到这一轮
+  await click(root.querySelector(".nx-proc-entry"));
+  expect(location.search).toContain("drawer=process");
+  expect(location.search).toContain("turn=0");
+  expect(root.querySelector(".nx-ptab[aria-selected='true']")?.textContent).toContain("过程");
+  render(null, root);
+});
+
+test("不走流水线的任务：汇报卡只放答复第一段 +「看完整答复 ↓」，全文只在对话里一份；点了滚到那条回复（W17）", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t7", dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  const answer = "现状摸清了。结论先说：不要在客户档案 workflow 里直接起子流程。\n\n## 现状关键事实\n\n- 通话关联没进规则引擎";
+  const msgs = [{ role: "user", text: "如果加上同步更新岗位文档的能力，应该怎么做", ts: ts(0) }, { role: "tool", name: "Read", text: "a.go", ts: ts(1) }, { role: "assistant", text: answer, ts: ts(9) }];
+  const it = item("t7", "done", { conclusion: "现状摸清了。", acts: ["seen"] });
+  const P = (window as any).HTMLElement.prototype, orig = P.scrollIntoView, landed: string[] = [];
+  P.scrollIntoView = function (this: HTMLElement, o: any) { landed.push(`${this.className}|${o?.block}`); };
+  const root = await open("t7", it, taskOf("t7", { final: answer }), devOf(msgs), { drawer: "off" });
+  P.scrollIntoView = orig;
+  // W18：打开时已经做完 → 不贴底，停在最后一条答复的开头（happy-dom 不排版、clientHeight 0，卡和答复「不在一屏」，落到答复）
+  expect(landed).toEqual(["nx-msg|start"]);
+  const card = root.querySelector(".nx-report") as HTMLElement;
+  expect(card.querySelector(".nx-report-lead")?.textContent).toContain("结论先说：不要在客户档案 workflow 里直接起子流程。");
+  expect(card.textContent).not.toContain("现状关键事实");
+  expect(root.querySelectorAll(".nx-msg[data-role='assistant']").length).toBe(1);
+  expect(root.querySelector(".nx-msg[data-role='assistant']")?.textContent).toContain("现状关键事实");
+  const target = root.querySelector(".nx-msg[data-role='assistant']") as HTMLElement;
+  let scrolled = false; target.scrollIntoView = () => { scrolled = true; };
+  await click(card.querySelector(".nx-report-full"));
+  expect(scrolled).toBe(true);
+  render(null, root);
+});
+
+test("在跑 + 等你：进行中卡（◐ 已暂停等你批准 · 进度行 · 这一轮在做）；坞渲染第一条请求；输入框降级", async () => {
+  const { pendingDecisions } = await import("../state/decisions.ts");
+  const decision = { id: "t2:r1", taskId: "t2", sessionId: "t2", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test src/sum.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "跑回归测试" }, state: "pending", requestedAt: ts(5), rememberLimit: "session" };
+  replies["/api/decisions"] = { status: 200, body: [decision] };
+  pendingDecisions.value = [decision as any];
+  const msgs = [
+    { role: "user", text: "第一轮", ts: ts(0) }, { role: "assistant", text: "第一轮交付了 A", ts: ts(1) },
+    { role: "user", text: "接着补测试", ts: ts(2) }, { role: "tool", name: "Read", text: "src/sum.ts", ts: ts(3) }, { role: "tool", name: "Edit", text: "src/sum.test.ts", ts: ts(4) },
+  ];
+  const pending = [{ requestId: "r1", decisionId: "t2:r1", kind: "bash", toolName: "Bash", brief: "Bash: bun test", input: { command: "bun test src/sum.test.ts" }, policy: { verdict: "ask", why: "跑回归测试" }, rememberLimit: "session", remember: { kind: "bash", pattern: "bun test", risky: false } }];
+  const it = item("t2", "needs-you", { reason: "待批准", pending: 1, nodes: [{ stage: "plan", label: "计划", state: "done" }, { stage: "implement", label: "实现", state: "running" }, { stage: "test", label: "测试", state: "pending" }] });
+  const P2 = (window as any).HTMLElement.prototype, orig2 = P2.scrollIntoView; let anchored = 0;
+  P2.scrollIntoView = function () { anchored++; };
+  const root = await open("t2", it, taskOf("t2", { status: "running", turn: "running", endedAt: "" }), devOf(msgs, { turn: "running", pending, plan: [{ text: "补测试", status: "in_progress" }] }), { drawer: "off" });
+  P2.scrollIntoView = orig2;
+  expect(anchored).toBe(0);   // W18：在跑 / 等你的照旧贴底，不定位到答复
+  expect(root.querySelector(".nx-running .nx-run-state")?.textContent).toBe("已暂停，等你批准");
+  expect(root.querySelector(".nx-running")?.getAttribute("data-state")).toBe("ask");
+  expect(root.querySelector(".nx-report-head")?.textContent).toContain("第 2 轮 · 第 2 步");
+  expect([...root.querySelectorAll(".nx-steps .nx-step")].map((x) => x.textContent)).toEqual(["✓ 计划", "● 实现", "○ 测试"]);
+  expect(root.querySelector(".nx-running-text")?.textContent).toBe("上一轮交付：第一轮交付了 A 这一轮在做：补测试");
+  expect(root.querySelector(".nx-report-outcome")).toBeNull();   // 不是汇报卡
+  expect(root.querySelector(".nx-chat")?.hasAttribute("data-follow")).toBe(true);   // 在跑 / 等你：同样贴底跟随
+  // 坞：对话里没有卡，坞里有一张（带 policy.why 与命令原文）
+  expect(root.querySelectorAll(".nx-chat .nx-decision").length).toBe(0);
+  expect(root.querySelector(".nx-dock .nx-dock-cmd")?.textContent).toBe("$ bun test src/sum.test.ts");
+  const why = root.querySelector(".nx-dock .nx-dock-why")?.textContent || "";   // D 的坞：「为什么问你：策略判「问」：<理由>；记住哪类；高危限制」
+  expect(why.startsWith("为什么问你：")).toBe(true);
+  expect(why).toContain("跑回归测试");
+  // 输入框降级
+  const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
+  expect(ta.disabled).toBe(true);
+  expect(ta.placeholder).toBe("先处理上面的请求，再追问…");
+  expect(root.querySelector(".nx-composer")?.getAttribute("data-docked")).toBe("true");
+  expect((root.querySelector(".nx-send") as HTMLButtonElement).disabled).toBe(true);
+  // 对话尾巴：在跑的入口
+  expect(root.querySelector(".nx-proc-entry.nx-live")?.textContent).toContain("已暂停，等你处理");
+  pendingDecisions.value = [];
+  render(null, root);
+});
+
+test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffstat 尾随 + 「评论这一行」插引用、本轮范围、⌘⇧4 切检查页、✕ 写 drawer=off", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t3", dirty: 1, ahead: 0, behind: 0, statusShort: " M src/sum.ts", diffStat: " 1 file changed, 4 insertions(+)", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  replies["/api/dev/repo/diff"] = { status: 200, body: { ok: true, text: DIFF } };
+  const msgs = [
+    { role: "user", text: "加 multiply", ts: ts(0) },
+    { role: "tool", name: "Edit", text: "src/sum.ts", ts: ts(1) },
+    { role: "tool", name: "⚠️ 出错", text: "bun test\nerror: 1 fail", ts: ts(2) },
+    { role: "assistant", text: "测试没过，我再看看。", ts: ts(9) },
+  ];
+  const { navigate, route } = await import("../router.ts");
+  // 旧地址 view=process 进来 = 面板过程页
+  navigate({ tab: "work", item: "t3", view: "process", turn: 0 });
+  expect(location.search).toBe("?tab=work&item=t3&drawer=process&turn=0");
+  expect(route.value.drawer).toBe("process");
+  const root = await open("t3", item("t3", "done", { conclusion: "测试没过" }), taskOf("t3"), devOf(msgs, { cwd: "/ws/p" }), { drawer: "process", turn: 0 });
+  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.getAttribute("data-tab"))).toEqual(["process", "changes", "task", "checks"]);
+  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.firstChild?.textContent)).toEqual(["过程", "改动", "任务", "检查"]);
+  expect(root.querySelector(".nx-ptab[data-tab='process'] .nx-err-badge")?.textContent).toBe("⚠ 1");
+  expect(root.querySelector(".nx-turn-pos")?.textContent).toContain("第 1 轮 / 1");
+  const bad = root.querySelector(".nx-tool[data-err='true']");
+  expect(bad).not.toBeNull();
+  expect(bad?.querySelector(".nx-tool-body")?.textContent).toContain("error: 1 fail");   // 失败行默认展开错误摘录
+  expect(bad?.querySelector(".nx-tool-r")?.textContent).toBe("✗");
+  expect(root.querySelector(".nx-tool .nx-tool-k")?.textContent).toBe("Edit");
+  expect(root.querySelector(".nx-proc-foot")?.textContent).toContain("任务号 t3 · /ws/p · 审批 策略自动");
+  await act(flush);
+  expect(root.querySelector(".nx-ptab[data-tab='changes'] .nx-ds")?.textContent).toBe("+4 −0");
+  expect(root.querySelector(".nx-ptab[data-tab='checks'] .nx-ptab-trail")?.textContent).toBe("0/5");
+  // 改动页
+  await click(root.querySelector(".nx-ptab[data-tab='changes']"));
+  await act(flush);
+  expect(root.querySelector(".nx-repo-line")?.textContent).toContain("1 个文件未提交");
+  await click(root.querySelector(".nx-file"));
+  expect(root.querySelector(".nx-diff-h")?.textContent).toContain("@@ 1,3 → 1,7");
+  expect(root.querySelectorAll(".nx-dl[data-t='+']").length).toBe(4);
+  await click(root.querySelectorAll(".nx-dl[data-t='+']")[1]);   // 第二个增行 = 新文件第 5 行
+  await click(root.querySelector("[data-act='quote-line']"));
+  expect((root.querySelector("textarea.nx-input") as HTMLTextAreaElement).value).toBe("> src/sum.ts:5\n");
+  // 本轮：会话里认出的 Edit，对上任务 diff 的文件
+  await click(root.querySelector("[data-scope='turn']"));
+  expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
+  expect(root.querySelector(".nx-file .nx-ds")?.textContent).toBe("+4 −0");
+  // ⌘⇧4 → 检查页
+  await act(async () => { dispatchEvent(new KeyboardEvent("keydown", { code: "Digit4", key: "4", metaKey: true, shiftKey: true, bubbles: true })); await flush(); });
+  expect(location.search).toContain("drawer=checks");
+  expect(root.querySelector(".nx-checks-top")?.textContent).toBe("这件事没走编码流水线，下面是从会话记录里找到的");   // 没走流水线：不写「还差」
+  expect([...root.querySelectorAll(".nx-checks-list dt")].map((x) => x.textContent)).toEqual(["—verify", "—测试", "—评审", "—预发布", "—PR CI"]);
+  // 任务页：审批档位指到设置 · 审批
+  await click(root.querySelector(".nx-ptab[data-tab='task']"));
+  expect(root.querySelector(".nx-kvlist")?.textContent).toContain("策略自动 · 设置 · 审批");
+  // ✕ → drawer=off，面板关掉
+  await click(root.querySelector(".nx-panel-close"));
+  expect(location.search).toBe("?tab=work&item=t3&drawer=off");
+  expect(root.querySelector(".nx-drawer")).toBeNull();
+  render(null, root);
+  navigate({ item: null, drawer: null });
+});
+
+test("改动页：worktree 已清理时 repo 与 diff 两个接口各抛一句，页面只画一段错误（写清后果与出路），本轮 / 本任务两个范围都是这一段", async () => {
+  const gone = { status: 500, body: { ok: false, msg: "工作目录已不存在（可能已清理）" } };
+  replies["/api/dev/repo"] = gone;
+  replies["/api/dev/repo/diff"] = gone;
+  const msgs = [{ role: "user", text: "加 multiply", ts: ts(0) }, { role: "tool", name: "Edit", text: "src/sum.ts", ts: ts(1) }, { role: "assistant", text: "加好了", ts: ts(9) }];
+  const root = await open("t4", item("t4", "done", { conclusion: "加好了" }), taskOf("t4"), devOf(msgs, { cwd: "/ws/gone" }), { drawer: "changes" });
+  await act(flush); await act(flush);
+  const errs = () => [...root.querySelectorAll(".nx-changes .nx-state[data-state='error']")].map((x) => x.textContent);
+  expect(errs()).toEqual(["工作目录已不存在（worktree 可能已清理）——拿不到改动；已提交的部分看 PR"]);
+  expect(root.querySelector(".nx-changes")?.textContent?.match(/工作目录已不存在/g)?.length).toBe(1);
+  expect(root.querySelector("[data-scope='turn']")).not.toBeNull();
+  await click(root.querySelector("[data-scope='turn']"));
+  expect(errs()).toEqual(["工作目录已不存在（worktree 可能已清理）——拿不到改动；已提交的部分看 PR"]);
+  await click(root.querySelector("[data-scope='task']"));
+  expect(errs().length).toBe(1);
+  delete replies["/api/dev/repo"]; delete replies["/api/dev/repo/diff"];
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null });
+});
+
+const REPO = (id: string) => ({ branch: `ownward/${id}`, dirty: 1, ahead: 0, behind: 0, statusShort: " M src/sum.ts", diffStat: " 2 files changed, 5 insertions(+), 1 deletion(-)", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null });
+const twoRounds = [
+  { role: "user", text: "第一轮：改 a.ts", ts: ts(0) }, { role: "tool", name: "Edit", text: "src/a.ts", ts: ts(1) }, { role: "assistant", text: "a 改好了", ts: ts(5) },
+  { role: "user", text: "第二轮：加 multiply", ts: ts(20) }, { role: "tool", name: "Edit", text: "src/sum.ts", ts: ts(21) }, { role: "assistant", text: "加好了", ts: ts(29) },
+];
+const tf = (path: string, add: number, del: number) => ({ path, add, del, status: "M" });
+
+test("改动 · 本轮：turns 给两轮，第二段按时间窗对上第二轮；文件行 +n −n 来自这一轮，页签尾随跟着变；点开拉 ?turn=<commandId> 的单轮 diff", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: REPO("t5") };
+  replies["/api/dev/repo/diff"] = { status: 200, body: { ok: true, text: DIFF } };
+  replies["/api/dev/repo/turns"] = { status: 200, body: { ok: true, turns: [
+    { n: 1, commandId: "c1", startedAt: ts(0), endedAt: ts(6), files: [tf("src/a.ts", 1, 0)], add: 1, del: 0, complete: true },
+    { n: 2, commandId: "c2", startedAt: ts(20), endedAt: ts(30), files: [tf("src/sum.ts", 4, 1), tf("src/sum.test.ts", 7, 0)], add: 11, del: 1, complete: true },
+  ] } };
+  replies["/api/dev/repo/diff?id=t5&turn=c2"] = { status: 200, body: { ok: true, text: DIFF, files: [tf("src/sum.ts", 4, 0)], truncated: false } };
+  const root = await open("t5", item("t5", "done", { conclusion: "加好了" }), taskOf("t5"), devOf(twoRounds), { drawer: "changes", turn: 3 });
+  await act(flush); await act(flush);
+  await click(root.querySelector("[data-scope='turn']"));
+  await act(flush);
+  expect([...root.querySelectorAll(".nx-file-p")].map((x) => x.textContent)).toEqual(["src/sum.ts", "src/sum.test.ts"]);
+  expect([...root.querySelectorAll(".nx-file .nx-ds")].map((x) => x.textContent)).toEqual(["+4 −1", "+7 −0"]);
+  expect(root.querySelector(".nx-ptab[data-tab='changes'] .nx-ds")?.textContent).toBe("+11 −1");
+  expect(root.querySelector(".nx-turn-note[data-guess]")).toBeNull();
+  expect(root.querySelector(".nx-repo-line")?.textContent).toContain("2 个文件");
+  calls.length = 0;
+  await click(root.querySelector(".nx-file"));
+  await act(flush);
+  expect(calls.some((c) => c.url === "/api/dev/repo/diff?id=t5&turn=c2")).toBe(true);
+  expect(root.querySelector(".nx-diff-h")?.textContent).toContain("@@ 1,3 → 1,7");
+  // 回到「本任务」：页签尾随回到仓库读数
+  await click(root.querySelector("[data-scope='task']"));
+  expect(root.querySelector(".nx-ptab[data-tab='changes'] .nx-ds")?.textContent).toBe("+5 −1");
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+test("改动 · 本轮：turns 回 [] → 退回会话里认出的编辑 × 任务 diff，并有「推测」小字；unavailable 时先写原因；单轮 diff 400 也退回", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: REPO("t6") };
+  replies["/api/dev/repo/diff"] = { status: 200, body: { ok: true, text: DIFF } };
+  replies["/api/dev/repo/turns"] = { status: 200, body: { ok: true, turns: [] } };
+  const { navigate } = await import("../router.ts");
+  let root = await open("t6", item("t6", "done", { conclusion: "加好了" }), taskOf("t6"), devOf(twoRounds), { drawer: "changes", turn: 3 });
+  await act(flush); await act(flush);
+  await click(root.querySelector("[data-scope='turn']"));
+  await act(flush);
+  expect(root.querySelector(".nx-turn-note[data-guess]")?.textContent).toBe("按对话里认出的编辑推测，不是这一轮的精确改动");
+  expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
+  expect(root.querySelector(".nx-file .nx-ds")?.textContent).toBe("+4 −0");
+  expect(root.querySelector(".nx-changes .nx-state[data-state='error']")).toBeNull();
+  render(null, root);
+  navigate({ item: null, drawer: null, turn: null });
+
+  // unavailable：这一轮的 files: [] 不读成「没改动」，原因写在推测那一行前面
+  replies["/api/dev/repo"] = { status: 200, body: REPO("t7") };
+  replies["/api/dev/repo/turns"] = { status: 200, body: { ok: true, turns: [{ n: 1, commandId: "d1", startedAt: ts(20), files: [], add: 0, del: 0, complete: true, unavailable: "CWD_MISSING" }] } };
+  root = await open("t7", item("t7", "done", { conclusion: "加好了" }), taskOf("t7"), devOf(twoRounds), { drawer: "changes", turn: 3 });
+  await act(flush); await act(flush);
+  await click(root.querySelector("[data-scope='turn']"));
+  await act(flush);
+  expect(root.querySelector(".nx-turn-note[data-guess]")?.textContent).toBe("工作目录已不存在——按对话里认出的编辑推测，不是这一轮的精确改动");
+  expect(root.querySelector(".nx-changes")?.textContent).not.toContain("这一轮没有改动");
+  expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
+  render(null, root);
+  navigate({ item: null, drawer: null, turn: null });
+
+  // 单轮 diff 回 400 TURN_DIFF_UNAVAILABLE：点开那一下之后整页退回推测
+  replies["/api/dev/repo"] = { status: 200, body: REPO("t8") };
+  replies["/api/dev/repo/turns"] = { status: 200, body: { ok: true, turns: [{ n: 1, commandId: "e1", startedAt: ts(20), files: [tf("src/sum.ts", 4, 0)], add: 4, del: 0, complete: true }] } };
+  replies["/api/dev/repo/diff?id=t8&turn=e1"] = { status: 400, body: { ok: false, errorCode: "TURN_DIFF_UNAVAILABLE", msg: "没有可比的快照" } };
+  root = await open("t8", item("t8", "done", { conclusion: "加好了" }), taskOf("t8"), devOf(twoRounds), { drawer: "changes", turn: 3 });
+  await act(flush); await act(flush);
+  await click(root.querySelector("[data-scope='turn']"));
+  await act(flush);
+  expect(root.querySelector(".nx-turn-note[data-guess]")).toBeNull();
+  await click(root.querySelector(".nx-file"));
+  await act(flush);
+  expect(root.querySelector(".nx-turn-note[data-guess]")?.textContent).toBe("没有可比的快照——按对话里认出的编辑推测，不是这一轮的精确改动");
+  expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
+  delete replies["/api/dev/repo"]; delete replies["/api/dev/repo/diff"]; delete replies["/api/dev/repo/turns"];
+  render(null, root);
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+
+test("头部「…」菜单的「过程与改动」打开当前会话面板：错误计数在菜单关着时可见、不动事项与草稿、焦点进面板并回到「…」", async () => {
+  const { navigate, route } = await import("../router.ts");
+  const msgs = [
+    { role: "user", text: "加 multiply", ts: ts(0) },
+    { role: "tool", name: "⚠️ 出错", text: "bun test\nerror: 1 fail", ts: ts(1) },
+    { role: "assistant", text: "测试没过，我再看看。", ts: ts(2) },
+  ];
+  const root = await open("t9", item("t9", "done", { conclusion: "测试没过" }), taskOf("t9"), devOf(msgs, { cwd: "/ws/p" }), { drawer: "off" });
+  // 标题栏不再有常驻分栏按钮；最近一轮出错数留在「…」旁，菜单关着也看得见
+  expect(root.querySelector(".nx-drawer-toggle")).toBeNull();
+  const badge = root.querySelector(".nx-head-tools .nx-err-dot");
+  expect(badge?.textContent).toBe("1");
+  expect(badge?.getAttribute("aria-label")).toContain("1");
+  expect(root.querySelector(".nx-more-menu")).toBeNull();
+  // 草稿：菜单动作只开面板，不换事项、不发业务请求
+  const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
+  ta.value = "这段草稿不能丢"; ta.dispatchEvent(new Event("input", { bubbles: true }));
+  calls.length = 0;
+  await click(root.querySelector(".nx-head-tools .nx-more-btn"));
+  expect(root.querySelector(".nx-more-menu")?.getAttribute("role")).toBe("menu");
+  // 菜单可达：原有「置顶」还在；焦点落在第一项（过程与改动），↑↓ / Home 在项间走
+  const keys = [...root.querySelectorAll(".nx-more-item")].map((x) => x.getAttribute("data-key"));
+  expect(keys[0]).toBe("process");
+  expect(keys).toContain("pin");
+  expect(document.activeElement?.getAttribute("data-key")).toBe("process");
+  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })); await flush(); });
+  expect(document.activeElement?.getAttribute("data-key")).toBe("pin");
+  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })); await flush(); });
+  expect(document.activeElement?.getAttribute("data-key")).toBe("process");
+  await click(root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
+  expect(location.search).toContain("drawer=process");
+  expect(route.value.item).toBe("t9");
+  expect(calls.filter((c) => /\/api\/dev\/send|\/api\/decisions|\/api\/work/.test(c.url))).toEqual([]);
+  expect((root.querySelector("textarea.nx-input") as HTMLTextAreaElement).value).toBe("这段草稿不能丢");
+  expect(root.querySelector(".nx-more-menu")).toBeNull();
+  expect(root.querySelector(".nx-head-tools .nx-err-dot")?.textContent).toBe("1");   // 菜单关了，错误计数仍在
+  // 焦点进面板；原对话里的「过程 ›」入口还在
+  await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+  expect(root.querySelector(".nx-drawer")?.contains(document.activeElement)).toBe(true);
+  expect(root.querySelector(".nx-proc-entry")).not.toBeNull();
+  // 原面板 × 关闭后，焦点回到稳定的「…」入口（不是已卸载的菜单项）
+  await click(root.querySelector(".nx-panel-close"));
+  expect(location.search).toContain("drawer=off");
+  await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+  expect(document.activeElement === root.querySelector(".nx-head-tools .nx-more-btn")).toBe(true);
+  render(null, root);
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+test("角色工作区：宽屏面板默认收起，手动打开是浮层，关闭回到同一会话", async () => {
+  const drawer = await import("../state/drawer.ts");
+  const { route } = await import("../router.ts");
+  drawer.panelDefaultOpen.value = true;
+  drawer.drawerOverlayMode.value = true;
+  try {
+    const it = item("overlay", "done");
+    const root = await open("overlay", it, taskOf("overlay"), devOf([]), { drawer: null }, true);
+    expect(drawer.panelOpen.value).toBe(false);
+    expect(root.querySelector(".nx-drawer")).toBeNull();
+    await openProcessFromMenu(root);
+    await act(flush);
+    expect(root.querySelector('.nx-item-wrap[data-drawer-overlay="true"]')).not.toBeNull();
+    expect(root.querySelector('.nx-drawer[data-overlay="true"]')).not.toBeNull();
+    await click(root.querySelector(".nx-rw-drawer-backdrop"));
+    expect(route.value.item).toBe("overlay");
+    expect(route.value.drawer).toBe("off");
+    expect(root.querySelector(".nx-drawer")).toBeNull();
+    render(null, root);
+  } finally {
+    drawer.drawerOverlayMode.value = false;
+    drawer.panelDefaultOpen.value = false;
+  }
+});

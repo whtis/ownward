@@ -2,13 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createBreaker } from "../../heartbeat-breaker.ts";
 import { RunnerClient } from "../../runner/client.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
 import { CodexRunnerProvider } from "./adapter.ts";
 import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions } from "./protocol.ts";
-import { canaryProvider } from "../../release/provider-canary.ts";
 import { forkRolloutText } from "./fork.ts";
 import { readAgentImage } from "../../runner/agent-images.ts";
 import { RUNNER_MAX_FRAME_BYTES } from "../../runner/protocol.ts";
@@ -19,7 +19,16 @@ const opts = { access: "workspace-write" as const, extraDirs: [] as string[], ho
 const NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426650", OLD_NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426651", OTHER_NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426652";
 const cmd = [process.execPath, join(import.meta.dir, "testing", "fake-codex.ts")];
 const body = (id: string, text: string, sessionId = `session-${id}`) => ({ commandId: id, kind: "start-run", runId: `run-${id}`, sessionId, providerId: "codex", input: JSON.stringify({ text, cwd: tmpdir(), images: [], options: opts }) });
-async function fixture(extra = {}) { const data = mkdtempSync(join(tmpdir(), "ownward-codex-provider-")); roots.push(data); const p = new CodexRunnerProvider(cmd, { ...process.env, NODE_ENV: "test", OWNWARD_CODEX_FAKE: "1", FAKE_CODEX_THREAD_ID: NATIVE }, { dataRoot: data, ...extra }); providers.push(p); const server = new RunnerServer(data, (id) => { if (id !== "codex") throw new Error("unregistered"); return p; }); server.start(); return { data, p, server, client: new RunnerClient(data) }; }
+async function fixture(extra = {}, withBreaker = false) {
+  const data = mkdtempSync(join(tmpdir(), "ownward-codex-provider-")); roots.push(data);
+  const p = new CodexRunnerProvider(cmd, { ...process.env, NODE_ENV: "test", OWNWARD_CODEX_FAKE: "1", FAKE_CODEX_THREAD_ID: NATIVE }, { dataRoot: data, ...extra }); providers.push(p);
+  const breaker = createBreaker(join(data, "heartbeat"));
+  const server = new RunnerServer(data, (id) => { if (id !== "codex") throw new Error("unregistered"); return p; }, withBreaker ? { breaker } : {});
+  server.start();
+  return { data, p, server, client: new RunnerClient(data), breaker };
+}
+/** 等到某条 command 出现指定事件。别用固定 sleep：机器忙时假 codex 还没吐第一行，interrupt 先到 → interrupted 落在 started 之前被 journal 拒，Runner 只能收成 unknown-outcome */
+async function untilEvent(c: RunnerClient, id: string, type: string, timeout = 2_000) { const end = Date.now() + timeout; while (Date.now() < end) { const e = (await c.queryCommand(id)).body.events as any[]; if (e.some((x) => x.type === type)) return; await Bun.sleep(5); } throw new Error(`timeout ${id} ${type}`); }
 async function terminal(c: RunnerClient, id: string, timeout = 2_000) { const end = Date.now() + timeout; while (Date.now() < end) { const e = (await c.queryCommand(id)).body.events as any[]; if (e.some((x) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(x.type))) return e; await Bun.sleep(10); } throw new Error(`timeout ${id}`); }
 const payloads = (data: string, events: any[]) => { const j = new RunnerEventJournal(data); return events.filter((e) => e.payloadRef).map((e) => JSON.parse(j.readPayload(e)!)); };
 
@@ -69,7 +78,6 @@ describe("Codex session fork", () => {
 });
 
 describe("Codex Runner Provider contract", () => {
-  test("release canary fixture proves exact start/resume nonce through payload blobs",async()=>{const{server,client}=await fixture();try{expect(await canaryProvider(client,"codex",tmpdir(),2_000)).toMatchObject({ok:true,providerId:"codex"});}finally{client.close();server.stop();}});
   test("read-history 从真实 Codex rollout fixture 恢复", async () => { const home = mkdtempSync(join(tmpdir(), "ownward-codex-home-")); roots.push(home); const dir = join(home, ".codex/sessions/2026/08/17"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "rollout-fixture.jsonl"), [JSON.stringify({ type: "session_meta", payload: { id: NATIVE } }), JSON.stringify({ timestamp: "2026-08-01T00:00:00Z", type: "event_msg", payload: { type: "user_message", message: "question" } }), JSON.stringify({ timestamp: "2026-08-01T00:00:01Z", type: "event_msg", payload: { type: "agent_message", message: "answer" } }), ""].join("\n")); const provider = new CodexRunnerProvider(cmd, { ...process.env, HOME: home }); providers.push(provider); expect(await provider.readHistory({ nativeRef: NATIVE })).toEqual([{ role: "user", text: "question", ts: "2026-08-01T00:00:00Z" }, { role: "assistant", text: "answer", ts: "2026-08-01T00:00:01Z" }]); });
   test("capability 对齐真实 CLI，不伪造 approval；resume 的 ref/正文都在 option terminator 后", () => { expect([...CODEX_PROVIDER_CAPABILITIES]).toEqual(["stream", "resume", "interrupt", "images", "tools", "add-dir", "set-access", "set-options", "new-session", "model", "effort", "fork"]); const args = buildCodexArgs(["codex"], { ...opts, effort: "high", extraDirs: ["/tmp"] }, "hi", [], NATIVE), resume = args.indexOf("resume"); for (const flag of ["--model", "--config", "--sandbox", "--add-dir", "--json", "--color", "--skip-git-repo-check"]) expect(args.indexOf(flag)).toBeLessThan(resume); expect(args.slice(resume)).toEqual(["resume", "--", NATIVE, "hi"]); expect(args.slice(0, resume)).toEqual(expect.arrayContaining(["--config", 'model_reasoning_effort="high"'])); });
   test("model/effort matrix 与合法值 contract", () => {
@@ -92,6 +100,13 @@ describe("Codex Runner Provider contract", () => {
   // add-dir 断言必须取 tmpdir() 本身、且按 JSON 转义：p 是 JSON.stringify 的结果，
   // 硬写 /tmp 只在 tmpdir()=/tmp 的 Linux 上成立（macOS 是 /var/folders/…/T），
   // 而 Windows 路径的反斜杠在 JSON 里是 \\，直接内插同样对不上
+  test("new-session：Runner 重启后没唤醒过的会话照样完成，并让 Kernel 清掉 nativeRef", async () => {
+    const { server, client } = await fixture(); try {
+      await client.request("submit", { commandId: "cold-new", kind: "new-session", runId: "run-cold-new", sessionId: "never-seen", providerId: "codex", input: "{}" });
+      const events: any[] = await terminal(client, "cold-new");
+      expect(events.map((e) => e.type)).toEqual(["dispatching", "started", "session-updated", "completed"]);
+    } finally { client.close(); server.stop(); }
+  });
   test("resume/send、显式 home、add-dir/set-access/new-session 映射下一轮", async () => { const { data, server, client } = await fixture(); try { await client.request("submit", body("base", "one", "shared")); await terminal(client, "base"); await client.request("submit", { commandId: "dir", kind: "add-dir", runId: "r-dir", sessionId: "shared", providerId: "codex", input: JSON.stringify({ dir: tmpdir() }) }); await terminal(client, "dir"); await client.request("submit", { commandId: "access", kind: "set-access", runId: "r-access", sessionId: "shared", providerId: "codex", input: JSON.stringify({ access: "full-access" }) }); await terminal(client, "access"); await client.request("submit", { commandId: "send", kind: "send-input", runId: "r-send", sessionId: "shared", providerId: "codex", input: JSON.stringify({ text: "two", images: [] }) }); let e = await terminal(client, "send"); let p = JSON.stringify(payloads(data, e)); expect(p).toContain(`resume|--|${NATIVE}|two`); expect(p).toContain(`--add-dir|${JSON.stringify(tmpdir()).slice(1, -1)}`); expect(p).toContain("--dangerously-bypass-approvals-and-sandbox"); await client.request("submit", { commandId: "new", kind: "new-session", runId: "r-new", sessionId: "shared", providerId: "codex", input: "{}" }); await terminal(client, "new"); await client.request("submit", { commandId: "fresh", kind: "send-input", runId: "r-fresh", sessionId: "shared", providerId: "codex", input: JSON.stringify({ text: "three", images: [] }) }); e = await terminal(client, "fresh"); expect(JSON.stringify(payloads(data, e))).not.toContain(`resume|--|${NATIVE}`); } finally { client.close(); server.stop(); } });
   test("set-options 就地换模型/思考深度：下一轮 resume 同一 thread 且带新参数；非法组合在 started 前拒绝；无内存态直接 completed", async () => { const { data, server, client } = await fixture(); try {
     await client.request("submit", body("base", "one", "shared")); await terminal(client, "base");
@@ -172,13 +187,16 @@ describe("Codex Runner Provider contract", () => {
       expect(images.filter((part: any) => part.unavailable === true)).toHaveLength(1);
     } finally { client.close(); server.stop(); }
   });
-  test("interrupt、EOF/坏 JSON/巨型半行及断线重连", async () => { const { data, server, client } = await fixture({ maxStdoutBufferBytes: 1024 }); try { await client.request("submit", body("long", "LONG", "long-session")); await Bun.sleep(30); await client.request("interrupt", { commandId: "stop", runId: "run-long", sessionId: "long-session", providerId: "codex" }); expect((await terminal(client, "stop")).at(-1)?.type).toBe("completed"); expect((await terminal(client, "long")).at(-1)?.type).toBe("interrupted"); for (const [id, text, reason] of [["eof", "EOF", "provider_exit"], ["bad", "BAD_LINES", "provider_protocol_error"], ["giant", "GIANT_HALF", "provider_protocol_error"]]) { await client.request("submit", body(id, text)); client.close(); const again = new RunnerClient(data); expect((await terminal(again, id)).at(-1)?.reason).toBe(reason); } } finally { client.close(); server.stop(); } });
+  test("interrupt、EOF/坏 JSON/巨型半行及断线重连", async () => { const { data, server, client } = await fixture({ maxStdoutBufferBytes: 1024 }); try { await client.request("submit", body("long", "LONG", "long-session")); await untilEvent(client, "long", "started"); await client.request("interrupt", { commandId: "stop", runId: "run-long", sessionId: "long-session", providerId: "codex" }); expect((await terminal(client, "stop")).at(-1)?.type).toBe("completed"); expect((await terminal(client, "long")).at(-1)?.type).toBe("interrupted"); for (const [id, text, reason] of [["eof", "EOF", "provider_exit"], ["bad", "BAD_LINES", "provider_protocol_error"], ["giant", "GIANT_HALF", "provider_protocol_error"]]) { await client.request("submit", body(id, text)); client.close(); const again = new RunnerClient(data); expect((await terminal(again, id)).at(-1)?.reason).toBe(reason); } } finally { client.close(); server.stop(); } });
+  test("codex 还没吐第一行就被打断：收成 interrupted（先补 started），不是 unknown-outcome", async () => { const { p, server, client } = await fixture(); try { await client.request("submit", body("silent", "SILENT_LONG", "silent-session")); for (const end = Date.now() + 2_000; Date.now() < end && !(p as any).sessions.get("silent-session")?.turn?.proc;) await Bun.sleep(5); expect((p as any).sessions.get("silent-session")?.turn?.proc).toBeTruthy(); await client.request("interrupt", { commandId: "silent-stop", runId: "run-silent", sessionId: "silent-session", providerId: "codex" }); expect((await terminal(client, "silent-stop")).at(-1)?.type).toBe("completed"); const e = await terminal(client, "silent"); expect(e.at(-1)).toMatchObject({ type: "interrupted", reason: "user_interrupt" }); expect(e.filter((x) => x.type === "started")).toHaveLength(1); } finally { client.close(); server.stop(); } });
   test("shutdown child 由 Runner 留唯一 unknown outcome", async () => { const { data, server, client } = await fixture(); await client.request("submit", body("shutdown", "LONG", "shutdown-session")); await Bun.sleep(30); await server.shutdown(20); const e = new RunnerEventJournal(data).readStrict().filter((x) => x.commandId === "shutdown"); expect(e.filter((x) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(x.type))).toHaveLength(1); expect(e.at(-1)?.type).toBe("unknown-outcome"); client.close(); });
   test("fake CLI 非 test 双门拒绝", async () => { const p = Bun.spawn(cmd, { env: { ...process.env, NODE_ENV: "production" }, stderr: "pipe", stdout: "ignore" }); expect(await p.exited).not.toBe(0); expect(await new Response(p.stderr).text()).toContain("test 双门"); });
   test("单坏行可跳过且跨 chunk 半行可恢复", async () => { const { server, client } = await fixture(); try { for (const [id, value] of [["one-bad", "ONE_BAD"], ["chunked", "CHUNKED"]]) { await client.request("submit", body(id, value)); expect((await terminal(client, id)).at(-1)?.type).toBe("completed"); } } finally { client.close(); server.stop(); } });
   test("Provider import boundary 不允许反向依赖 Kernel/产品域", async () => { const glob = new Bun.Glob("**/*.ts"), forbidden = /(actions|notify|dispatch|repo-panel|flight-record|lark|workbench|sessions\/repository|runs\/repository)\.ts/; for await (const file of glob.scan({ cwd: import.meta.dir })) { const source = await Bun.file(join(import.meta.dir, file)).text(); expect(source.match(/from\s+["']([^"']+)["']/g)?.some((line) => forbidden.test(line))).not.toBe(true); } });
   test("正文 option 注入被 -- 隔离，空正文拒绝", async () => { const { data, server, client } = await fixture(); try { const dangerous = "--dangerously-bypass-approvals-and-sandbox", b = body("literal", dangerous); await client.request("submit", b); const values = JSON.stringify(payloads(data, await terminal(client, "literal"))); expect(values).toContain(`reply:${dangerous}`); expect(values).toContain("access:workspace"); const empty = body("empty", ""); await client.request("submit", empty); expect((await terminal(client, "empty")).at(-1)?.reason).toBe("provider_input_invalid"); } finally { client.close(); server.stop(); } });
-  test("本机 Codex 真实 clap 离线解析生成的 resume 父 options", async () => { const binary = Bun.which("codex"); if (!binary) return; const generated = buildCodexArgs([binary], { ...opts, model: undefined, extraDirs: ["/tmp"] }, "probe", [], NATIVE), resume = generated.indexOf("resume"), argv = [binary, ...generated.slice(1, resume), "resume", "--help"]; const p = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe", env: { ...process.env, CODEX_HOME: "/tmp/ownward-codex-offline-help" } }); expect(await p.exited).toBe(0); });
+  // 移植自 oss-sync 6fd5596：没装 CLI 时明确标成 skipped，仍保留桩 Provider 的契约覆盖。
+  const realCodex = Bun.which("codex");
+  (realCodex ? test : test.skip)("本机 Codex 真实 clap 离线解析生成的 resume 父 options", async () => { const generated = buildCodexArgs([realCodex!], { ...opts, model: undefined, extraDirs: ["/tmp"] }, "probe", [], NATIVE), resume = generated.indexOf("resume"), argv = [realCodex!, ...generated.slice(1, resume), "resume", "--help"]; const p = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe", env: { ...process.env, CODEX_HOME: "/tmp/ownward-codex-offline-help" } }); expect(await p.exited).toBe(0); });
   // 锁冲突 ≠ 会话找不到：前者要释放持有者，后者要新开会话。两者混淆会把用户引向完全错误的动作。
   test("thread 锁冲突落 lock_conflict，不再被裸 resume 正则误判成 resume_not_found", async () => {
     const { data, server, client } = await fixture();
@@ -188,6 +206,33 @@ describe("Codex Runner Provider contract", () => {
       expect(values[0]).toMatchObject({ category: "lock_conflict" });
       expect(values[0].tail).toContain("already has an active writer");
       expect(events.at(-1)).toMatchObject({ type: "failed", reason: "provider_exit" });
+    } finally { client.close(); server.stop(); }
+  });
+  test("Codex 的认证 stderr 保留为诊断，只有失败轮次才打开熔断", async () => {
+    const { data, server, client, breaker } = await fixture({}, true);
+    try {
+      await client.request("submit", body("stderr-success", "AUTH_STDERR_COMPLETED"));
+      const success = await terminal(client, "stderr-success");
+      expect(success.at(-1)?.type).toBe("completed");
+      expect(payloads(data, success)).toContainEqual(expect.objectContaining({ category: "auth_expired", source: "stderr" }));
+      expect(breaker.incident("runner")).toBeNull();
+
+      expect((await client.request("submit", body("stderr-failed", "STDERR_ONLY"))).kind).toBe("accepted");
+      expect((await terminal(client, "stderr-failed")).at(-1)?.type).toBe("failed");
+      expect(breaker.incident("runner")).toMatchObject({ status: "paused", reason: "登录认证失效", commandId: "stderr-failed" });
+    } finally { client.close(); server.stop(); }
+  });
+  test("Codex JSON 错误只带 HTTP 429 消息也会进入退避，优先于 stderr 诊断", async () => {
+    const { data, server, client, breaker } = await fixture({}, true);
+    try {
+      await client.request("submit", body("http-429", "RATE_LIMIT_ERROR"));
+      const events = await terminal(client, "http-429"), values = payloads(data, events);
+      expect(events.at(-1)?.type).toBe("failed");
+      expect(values).toContainEqual({ category: "api_error", message: "unexpected status 429" });
+      expect(values).toContainEqual(expect.objectContaining({ category: "auth_expired", source: "stderr" }));
+      expect(breaker.globalPause()).toBeNull();
+      expect(breaker.incident("runner")).toMatchObject({ status: "wait", reason: "请求频率受限", commandId: "http-429" });
+      expect(breaker.state().runner.attempts).toBe(1);
     } finally { client.close(); server.stop(); }
   });
   test("stderr-only 在 terminal 前落 bounded 分类 notice，快照只发正前缀 suffix", async () => { const { data, server, client } = await fixture({ stderrRingBytes: 32 }); try { await client.request("submit", body("stderr-only", "STDERR_ONLY")); const events = await terminal(client, "stderr-only"), values = payloads(data, events); expect(events.map((e) => e.type)).toEqual(["dispatching", "provider-notice", "failed"]); expect(values[0]).toMatchObject({ category: "auth_expired" }); expect(values[0].tail.length).toBeLessThanOrEqual(32); await client.request("submit", body("snapshot", "hello")); const snapshot = await terminal(client, "snapshot"), deltas = payloads(data, snapshot.filter((e) => e.type === "delta")); expect(deltas).toEqual([{ role: "assistant", text: "tial" }]); } finally { client.close(); server.stop(); } });
@@ -203,7 +248,7 @@ describe("Codex Runner Provider contract", () => {
       expect(payloads(data, died.filter((e) => e.type === "provider-notice")).map((v) => v.category)).toEqual(["provider_warning", "provider_warning"]);
     } finally { client.close(); server.stop(); }
   });
-  test("idle watchdog 回收独立进程组 descendants，原 turn 显式 provider_no_progress", async () => { const { data, server, client } = await fixture({ idleTimeoutMs: 40, interruptGraceMs: 20 }); try { await client.request("submit", body("child-hang", "CHILD_HANG")); let child = 0; for (let i = 0; i < 50 && !child; i++) { const e = (await client.queryCommand("child-hang")).body.events as any[]; const raw = JSON.stringify(payloads(data, e)); child = Number(/child:(\d+)/.exec(raw)?.[1] || 0); await Bun.sleep(5); } expect(child).toBeGreaterThan(0); expect((await terminal(client, "child-hang")).at(-1)).toMatchObject({ type: "failed", reason: "provider_no_progress" }); await Bun.sleep(30); expect(() => process.kill(child, 0)).toThrow(); } finally { client.close(); server.stop(); } });
+  test("idle watchdog 回收独立进程组 descendants，原 turn 显式 provider_no_progress", async () => { const { data, server, client } = await fixture({ idleTimeoutMs: 300, interruptGraceMs: 20 }); try { await client.request("submit", body("child-hang", "CHILD_HANG")); let child = 0; for (const end = Date.now() + 2_000; Date.now() < end && !child;) { const e = (await client.queryCommand("child-hang")).body.events as any[]; const raw = JSON.stringify(payloads(data, e)); child = Number(/child:(\d+)/.exec(raw)?.[1] || 0); await Bun.sleep(5); } expect(child).toBeGreaterThan(0); expect((await terminal(client, "child-hang")).at(-1)).toMatchObject({ type: "failed", reason: "provider_no_progress" }); for (const end = Date.now() + 2_000; Date.now() < end;) { try { process.kill(child, 0); } catch { break; } await Bun.sleep(10); } expect(() => process.kill(child, 0)).toThrow(); } finally { client.close(); server.stop(); } });
   test("crash 遗留的图片物化副本进入 runner audit temporary", () => { const data = mkdtempSync(join(tmpdir(), "ownward-codex-audit-")); roots.push(data); const dir = join(data, "runner", "tmp", "codex-crashed"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "0.png"), "secret"); expect(auditRunnerBlobs(data).temporary).toEqual(expect.arrayContaining(["tmp/codex-crashed", "tmp/codex-crashed/0.png"])); });
   test("已有 Session 的 resume/recovery 三元组任一漂移都 fail closed", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("identity", "one", "identity-session")); await terminal(client, "identity"); for (const [id, kind, input] of [["bad-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: OTHER_NATIVE }], ["bad-options", "send-input", { text: "x", images: [], cwd: tmpdir(), options: { ...opts, access: "full-access" }, nativeRef: NATIVE }], ["flag-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: "--last" }]] as const) { await client.request("submit", { commandId: id, kind, runId: `r-${id}`, sessionId: "identity-session", providerId: "codex", input: JSON.stringify(input) }); expect((await terminal(client, id)).at(-1)?.reason).toBe("provider_input_invalid"); } await client.request("submit", { commandId: "still-valid", kind: "send-input", runId: "r-still-valid", sessionId: "identity-session", providerId: "codex", input: JSON.stringify({ text: "still here", images: [] }) }); expect((await terminal(client, "still-valid")).at(-1)?.type).toBe("completed"); } finally { client.close(); server.stop(); } });
   test("Runner ping 暴露结构化 Provider metrics", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("metrics", "one")); await terminal(client, "metrics"); const pong = await client.request("ping", {}); expect((pong.body.providerMetrics as any).codex).toMatchObject({ invalidLines: 0, activeSessions: 0 }); } finally { client.close(); server.stop(); } });

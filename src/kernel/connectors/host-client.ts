@@ -7,9 +7,8 @@ import {
   encodeHostFrame,
   HostFrameDecoder,
   type HostEnvelope,
-} from "../extensions/host-protocol.ts";
-import type { ConnectorContext, ConnectorManifest } from "./contracts.ts";
-import type { ScopedStorage } from "../extensions/contracts.ts";
+} from "./host-protocol.ts";
+import type { ConnectorContext, ConnectorManifest, ScopedStorage } from "./contracts.ts";
 type Pending = {
   resolve: (v: any) => void;
   reject: (e: Error) => void;

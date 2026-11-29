@@ -1,0 +1,108 @@
+.nx-calendar{min-width:0}
+.nx-cal-bar{display:flex;flex-direction:column;gap:10px;margin-bottom:16px;padding:14px 16px;background:var(--surface-1);border:1px solid var(--border-subtle);border-radius:var(--radius-panel)}
+.nx-cal-head,.nx-cal-toolbar,.nx-cal-move,.nx-cal-filters,.nx-cal-today-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.nx-cal-head,.nx-cal-toolbar,.nx-cal-today-head{justify-content:space-between}
+.nx-cal-head p,.nx-cal-check{color:var(--text-tertiary);font-size:12px;margin:0;font-variant-numeric:tabular-nums}
+.nx-cal-toolbar{margin:0}.nx-cal-move{gap:6px}.nx-cal-move strong{margin-left:8px;font-size:14px;font-weight:600;color:var(--text-primary);font-variant-numeric:tabular-nums}.nx-cal-filters{gap:8px}
+.nx-cal-filters select{max-width:180px;height:28px;padding:0 26px 0 10px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius-control);color:var(--text-primary);font-size:12.5px}
+.nx-cal-toggle{display:flex;gap:2px;padding:2px;background:var(--surface-3);border-radius:var(--radius-control)}.nx-cal-toggle button{border:1px solid transparent;background:transparent;color:var(--text-secondary);padding:4px 12px;border-radius:var(--radius-control);cursor:pointer;font-size:12px}.nx-cal-toggle button[aria-pressed=true]{background:var(--surface-2);border-color:var(--border-subtle);color:var(--text-primary);font-weight:500}
+.nx-cal-body{display:grid;grid-template-columns:minmax(0,1fr);gap:20px}.nx-cal-body[data-detail=true]{grid-template-columns:minmax(0,1fr) 320px}.nx-cal-primary{min-width:0}
+.nx-cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--border-subtle);border-radius:var(--radius-panel);overflow:hidden;background:var(--surface-1)}
+.nx-cal-day{min-width:0;min-height:160px;border-right:1px solid var(--border-subtle);border-bottom:1px solid var(--border-subtle);padding:8px}.nx-cal-grid.week .nx-cal-day{min-height:270px}.nx-cal-day[data-selected=true]{background:var(--surface-active)}.nx-cal-day[data-other=true] .nx-cal-date{color:var(--text-tertiary)}
+.nx-cal-date{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;width:100%;border:0;border-bottom:1px solid var(--border-subtle);background:transparent;color:var(--text-secondary);padding:2px 2px 8px;margin-bottom:8px;text-align:left;font-size:12px;cursor:pointer}.nx-cal-date strong{color:var(--text-primary);font-variant-numeric:tabular-nums}.nx-cal-date small{color:var(--text-tertiary);font-variant-numeric:tabular-nums}.nx-cal-day[data-today=true] .nx-cal-date strong{color:var(--accent);text-decoration:underline;text-underline-offset:4px}
+
+/* 列表形态（今日页「角色今日安排」与日历页当天清单）：时间 · 名称/角色 · 右对齐状态 */
+.nx-cal-entry{display:grid;grid-template-columns:48px minmax(0,1fr) auto;column-gap:12px;align-items:center;width:100%;min-height:44px;text-align:left;background:transparent;color:var(--text-primary);border:0;border-top:1px solid var(--border-subtle);padding:8px 12px;border-radius:0;font-size:13px;min-width:0;cursor:pointer;transition:background-color 120ms ease}
+.nx-cal-entry:first-child{border-top:0}
+.nx-cal-entry:hover,.nx-cal-issue:hover{background:var(--surface-hover)}
+.nx-cal-entry:focus-visible,.nx-cal-issue:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.nx-cal-entry time{font:600 12px/1 var(--font-mono);font-variant-numeric:tabular-nums;color:var(--text-secondary);white-space:nowrap}
+.nx-cal-entry-main{min-width:0;display:flex;flex-direction:column;gap:2px}
+.nx-cal-entry strong{display:block;font-weight:500;font-size:13px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-entry .nx-cal-role{display:block;font-size:11.5px;line-height:1.3;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-entry .nx-cal-status{font-size:12px;line-height:1.3;color:var(--text-tertiary);white-space:nowrap;text-align:right}
+.nx-cal-entry[data-tone=bad] .nx-cal-status{color:var(--danger)}
+.nx-cal-entry[data-tone=attention] .nx-cal-status{color:var(--attention-ink)}
+.nx-cal-entry[data-tone=running] .nx-cal-status{color:var(--accent);font-weight:500}
+
+/* 周 / 月网格格子内保持紧凑纵向卡片块 */
+.nx-cal-grid .nx-cal-entry{display:block;min-height:0;padding:7px 8px;margin-bottom:6px;background:var(--surface-2);border:1px solid var(--border-subtle);border-radius:var(--radius-control)}
+.nx-cal-grid .nx-cal-entry:hover{background:var(--surface-hover);border-color:var(--border-default)}
+.nx-cal-grid .nx-cal-entry time{display:block;margin-bottom:3px;font-weight:500;color:var(--text-tertiary)}
+.nx-cal-grid .nx-cal-entry strong{white-space:normal;overflow-wrap:anywhere}
+.nx-cal-grid .nx-cal-entry .nx-cal-status{display:block;margin-top:3px;font-size:11.5px;text-align:left}
+.nx-cal-grid.month .nx-cal-entry small:not(.nx-cal-status){display:none}
+.nx-cal-more{font-size:11px;margin:8px 0}
+
+/* 需关注行 */
+.nx-cal-alerts{margin-bottom:16px;padding:14px 16px;border:1px solid var(--border-subtle);border-radius:var(--radius-panel);background:var(--surface-1)}
+.nx-cal-alerts h2,.nx-cal-day-list h2{font-size:13px;font-weight:600;margin:0 0 8px}
+.nx-cal-alerts h2 span,.nx-cal-day-list h2 span{color:var(--text-tertiary);font-size:12px;font-weight:500;margin-left:8px;font-variant-numeric:tabular-nums}
+.nx-cal-issue{display:flex;align-items:center;gap:10px;border:0;border-top:1px solid var(--border-subtle);background:transparent;text-align:left;width:100%;min-height:36px;padding:8px 12px;color:var(--text-primary);font-size:13px;cursor:pointer;transition:background-color 120ms ease}
+.nx-cal-issue:first-child{border-top:0}
+.nx-cal-issue-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--attention)}
+.nx-cal-issue[data-tone=bad] .nx-cal-issue-dot{background:var(--danger)}
+.nx-cal-issue strong{flex:1 1 auto;min-width:0;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-issue-reason{flex:none;font-size:12px;color:var(--attention-ink);white-space:nowrap}
+.nx-cal-issue[data-tone=bad] .nx-cal-issue-reason{color:var(--danger)}
+.nx-cal-arrow{color:var(--text-tertiary)}
+
+/* 今日页「角色今日安排」内部分组块（需关注 + 今日时间表） */
+.nx-cal-today-head{gap:8px 12px}
+.nx-cal-today-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
+.nx-cal-today-meta{margin:-2px 0 2px;font-size:12px;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
+.nx-cal-sub{display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:var(--radius-row);background:var(--surface-2);overflow:hidden}
+.nx-cal-sub-head{display:flex;align-items:center;gap:6px;padding:7px 12px;background:var(--surface-3);border-bottom:1px solid var(--border-subtle);font-size:11.5px;font-weight:600;letter-spacing:.02em;color:var(--text-secondary)}
+.nx-cal-sub-n{font-weight:500;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
+.nx-cal-sub[data-group=issues] .nx-cal-sub-n{color:var(--attention-ink);font-weight:600}
+.nx-cal-sub-list{display:flex;flex-direction:column}
+.nx-cal-today-empty{margin:0;padding:12px;font-size:12.5px;color:var(--text-tertiary)}
+
+/* 日历页当天清单与详情侧栏 */
+.nx-cal-day-list{margin-top:20px;padding:14px 16px;border:1px solid var(--border-subtle);border-radius:var(--radius-panel);background:var(--surface-1)}
+.nx-cal-detail{border:1px solid var(--border-subtle);border-radius:var(--radius-panel);padding:16px;background:var(--surface-1);align-self:start;min-width:0}
+.nx-cal-detail header{display:flex;justify-content:space-between;align-items:start;gap:12px}
+.nx-cal-detail h2{font-size:16px;margin:0}
+.nx-cal-detail h3{font-size:13px;margin:20px 0 8px}
+.nx-cal-detail p{font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.nx-cal-evidence{font:12px var(--font-mono)}
+.nx-cal-instruction{white-space:pre-wrap}
+.nx-cal-disabled{margin-top:20px;color:var(--text-secondary);font-size:13px}
+.nx-cal-disabled p{overflow-wrap:anywhere}
+.nx-cal-error{margin:0;color:var(--danger);font-size:12.5px}
+
+/* 有壁纸时日历表面同样使用磨砂层次 */
+html[data-wp] .nx-calendar .nx-cal-bar,
+html[data-wp] .nx-calendar .nx-cal-alerts,
+html[data-wp] .nx-calendar .nx-cal-grid,
+html[data-wp] .nx-calendar .nx-cal-day-list,
+html[data-wp] .nx-calendar .nx-cal-detail{
+  backdrop-filter:blur(16px) saturate(125%);
+  -webkit-backdrop-filter:blur(16px) saturate(125%);
+  border-color:color-mix(in srgb,var(--text-primary) 10%,transparent);
+}
+
+@media(max-width:1200px){.nx-cal-body[data-detail=true]{grid-template-columns:minmax(0,1fr)}.nx-cal-detail{grid-row:1}.nx-cal-grid.week .nx-cal-day{min-height:180px}}
+@media(max-width:760px){
+  .nx-cal-grid.week{display:flex;overflow-x:auto;scroll-snap-type:x mandatory}
+  .nx-cal-grid.week .nx-cal-day{min-width:180px;flex:1;scroll-snap-align:start}
+  .nx-cal-grid.month .nx-cal-day{padding:3px;min-height:92px}
+  .nx-cal-grid.month .nx-cal-entry{display:none}
+  .nx-cal-date{min-height:44px;justify-content:center}
+  .nx-cal-date small{width:100%;text-align:center}
+  .nx-cal-filters{width:100%}
+  .nx-cal-filters select{max-width:150px}
+  .nx-cal-issue{flex-wrap:wrap;min-height:44px}
+  .nx-cal-issue strong{white-space:normal}
+  .nx-cal-today-acts .nx-btn{min-height:44px}
+  .nx-cal-toggle button{min-height:44px}
+  .nx-cal-entry{grid-template-columns:44px minmax(0,1fr);row-gap:4px;min-height:56px}
+  .nx-cal-entry .nx-cal-status{grid-column:2;text-align:left}
+  .nx-cal-move .nx-btn{min-width:44px;min-height:44px}
+}
+
+.nx-cal-filters .nx-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.nx-cal-swipe{display:none}
+.nx-cal-requirements{margin:20px 0 12px;font-size:13px}
+.nx-cal-requirements summary{cursor:pointer;color:var(--text-secondary)}
+@media(max-width:760px){.nx-cal-swipe{display:block;color:var(--text-tertiary);font-size:12px;margin:0 0 8px}}

@@ -34,12 +34,15 @@
 //      就能把项目 README 读越界；坏 manifest 整份作废，宁可角色暂时不可用也不半信半疑地用；
 //   5. id 是跨 scope 的全局主键——同 id 出现两份是歧义，一律 conflict，绝不静默命中第一份
 //      （另一份的记忆会凭空消失，是最难查的一类 bug）。
+import { writeFileAtomic } from "./fs-durable.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { isAbsolute, join } from "path";
 import { ALL_SCOPES, projectsDir, roleDir, rolesDir, VAULT_ROOT, type Scope } from "./paths.ts";
-import { hasEntries, projectMemoryDigest } from "./project-knowledge.ts";
-import { fmt, log } from "./util.ts";
+import { hasEntries, projectMemoryCore, projectMemoryDigest } from "./project-knowledge.ts";
+import { pickRelevant, queryTokens, splitEntries } from "./memory-select.ts";
+import { cfg, fmt, log } from "./util.ts";
+import { ROLE_ENGINES, roleEngineOf } from "./role-engine.ts";
 
 // ---- 白名单与配额（API 入参一律先过这里，不接受任意路径/任意长度） ----
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;      // 2–40 位，目录名直接用它
@@ -92,6 +95,11 @@ export interface RoleFields {
   origin: string;
   /** 曾用名/前身项目 slug（同 scope，不与 projects 重叠）：记忆包里作为历史记录注入 */
   history: string[];
+  /** 引擎族（中性标识，由 Provider adapter 映射到具体 CLI）；不写任何 CLI 参数名。
+   *  三个都是可选：旧 role.json 没有 → 缺省回退（见 role-engine.ts），行为不变。 */
+  engine?: "claude" | "codex" | "codebuddy" | "agy";
+  model?: string;
+  effort?: string;
 }
 
 /** 落盘的 role.json（不含 scope：目录位置就是 scope，两处记会不一致） */
@@ -195,7 +203,7 @@ function normTime(v: unknown): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
-const STR_FIELDS = ["name", "description", "icon", "color", "instructions", "type", "parentRoleId", "primaryProject", "origin"] as const;
+const STR_FIELDS = ["name", "description", "icon", "color", "instructions", "type", "parentRoleId", "primaryProject", "origin", "engine", "model", "effort"] as const;
 
 /** null = 这个目录里没有 role.json（不是角色目录，不算丢数据）
  *  Fail = 有但不可用（坏 JSON / 字段越界），调用方必须显式跳过或报错，不许当没看见
@@ -256,6 +264,10 @@ const fieldsOf = (m: RoleManifest): RoleFields => ({
   color: m.color, projects: [...(m.projects || [])], instructions: m.instructions,
   type: m.type || "lead", parentRoleId: m.parentRoleId || "", primaryProject: m.primaryProject || "",
   dirs: [...(m.dirs || [])], origin: m.origin || "", history: [...(m.history || [])],
+  // 中性引擎字段是可选的：有就带着走（update / archive 不丢），没有就不落这个键（旧格式兼容）
+  ...(m.engine !== undefined ? { engine: m.engine } : {}),
+  ...(m.model !== undefined ? { model: m.model } : {}),
+  ...(m.effort !== undefined ? { effort: m.effort } : {}),
 });
 
 const DEFAULTS: RoleFields = {
@@ -263,6 +275,8 @@ const DEFAULTS: RoleFields = {
   type: "lead", parentRoleId: "", primaryProject: "",   // 旧 role.json 缺这三个键 → 就是 V1 的职能负责人
   dirs: [], origin: "",                                 // V2 及以前没有这两个键 → 人建的、没登记工作目录
   history: [],                                          // V3 及以前没有 → 没有曾用名
+  // engine / model / effort 故意不进 DEFAULTS：它们是可选字段，旧 role.json 没这三个键时
+  // 读出来就是「没配」（undefined），由 role-engine.ts 按各调用点原值回退，行为不变。
 };
 
 /** 项目 slug 列表的统一校验（projects / history 同一套）：白名单、去重、限量 */
@@ -352,6 +366,28 @@ function normalizeFields(input: any, base: RoleFields): RoleFields | Fail {
     const o = String(input.origin ?? "").trim();
     if (!(ROLE_ORIGINS as readonly string[]).includes(o)) return fail("invalid", `origin 只能是 auto / domain 或留空`);
     out.origin = o;
+  }
+  // 引擎族 / 模型 / 思考深度（中性字段，见 role-engine.ts）：这里只做字段级归一——
+  // 类型、枚举、空串省略；型号 / 深度组合的合法性统一交给 roleEngineOf → assertProviderOptions，
+  // 本文件不另写一份判断。loadManifest 与 create/update 走的是同一套，磁盘不许比 API 更宽松。
+  for (const k of ["engine", "model", "effort"] as const) {
+    if (input?.[k] === undefined) continue;
+    if (typeof input[k] !== "string") return fail("invalid", `role.json 的 ${k} 必须是字符串`);
+    const v = input[k].trim();
+    if (k === "engine") {
+      if (v && !(ROLE_ENGINES as readonly string[]).includes(v)) return fail("invalid", `engine 只能是 ${ROLE_ENGINES.join(" / ")}`);
+      if (v) out.engine = v as RoleFields["engine"]; else delete out.engine;
+    } else if (k === "model") {
+      if (v) out.model = v; else delete out.model;
+    } else {
+      if (v) out.effort = v; else delete out.effort;
+    }
+  }
+  // 这份角色带着任一引擎配置就过一遍组合校验（update 继承来的旧值也一起验，不许改坏）；
+  // 三者全无（旧 role.json）时跳过，行为与改动前一致。非法值给清晰错误，不静默吞掉。
+  if (out.engine !== undefined || out.model !== undefined || out.effort !== undefined) {
+    try { roleEngineOf({ engine: out.engine, model: out.model, effort: out.effort }); }
+    catch (e) { return fail("invalid", `引擎配置不合法（${e instanceof Error ? e.message : String(e)}）`); }
   }
   return out;
 }
@@ -825,6 +861,48 @@ export function roleMemoryPack(id: string, selectedProjects?: string[], opts?: P
   return `\n=== 角色记忆（vault ${scopeTag(role.scope)}roles/${role.id}/，可能过时，与事实冲突以事实为准）===\n${parts.join("\n\n")}\n`;
 }
 
+/**
+ * 角色的「核心」记忆（P3）：身份 + 原则开头 + 和这件事相关的角色决策 + 每个项目的核心摘要，其余给目录和路径。
+ * 任务首条消息和主会话用它（roles.memoryMode=full 时退回 roleMemoryPack 的 task 档）。query = 这件事的原话，没有就只带现状和陷阱
+ */
+export function roleMemoryCore(id: string, query = ""): string {
+  const r = resolveRole(id);
+  if (isFail(r)) throw new Error(r.msg);
+  const role = r.role, dir = roleHome(role.id, role.scope), tokens = queryTokens(query);
+  const head = [`### 角色：${role.name}（${role.id}） · ${roleKindLabel(role)}`];
+  if (role.type === "project" && role.primaryProject) head.push(`主项目：${role.primaryProject}（项目 README 是这个项目的唯一真相）`);
+  if (role.description) head.push(role.description.length > 300 ? `${role.description.slice(0, 300)}…` : role.description);
+  if (role.instructions) head.push("", "**职责边界**", role.instructions.length > 600 ? `${role.instructions.slice(0, 600)}…` : role.instructions);
+  const parts = [head.join("\n")], index: string[] = [];
+  const principles = roleDoc(join(dir, "principles.md"), 500);
+  if (principles) parts.push(`### 原则\n${principles}`);
+  for (const [file, title] of [["decisions.md", "角色决策"], ["backlog.md", "待办"]] as const) {
+    const text = roleDoc(join(dir, file), 20_000);
+    if (!text) continue;
+    const { picked, rest } = pickRelevant(splitEntries(text), tokens, 500, 4);
+    if (picked.length) parts.push(`### ${title}（相关的 ${picked.length} 条）\n${picked.join("\n")}`);
+    if (rest) index.push(`${file}（${picked.length ? "另有 " : ""}${rest} 条）`);
+  }
+  if (index.length) parts.push(`角色目录里没带进来的：${index.join("；")}（${dir}/，要细节用 Read 读）`);
+  const base = projectsDir(role.scope, vault.root);
+  const primary = role.type === "project" ? role.primaryProject : "";
+  const slugs = [...(primary ? [primary] : []), ...role.projects.filter((s) => s !== primary)].filter((s) => SLUG_RE.test(s) && isStrictlyWithin(base, join(base, s))).slice(0, 3);
+  for (const slug of slugs) { const isPrimary = slug === primary || (!primary && slug === slugs[0]); const d = projectMemoryCore(base, slug, { query, budget: isPrimary ? 1200 : 500, label: isPrimary ? "主项目记忆" : "项目记忆", secondary: !isPrimary }); if (d) parts.push(d); }
+  const more = role.projects.filter((s) => !slugs.includes(s)).length + role.history.length;
+  if (more) parts.push(`（还关联了 ${more} 个项目 / 曾用名，记忆都在 ${base}/ 下，需要时按名字读）`);
+  return `\n=== 角色记忆·核心（vault ${scopeTag(role.scope)}roles/${role.id}/，只带了和这件事相关的；可能过时，与事实冲突以事实为准）===\n${parts.join("\n\n")}\n`;
+}
+/** 任务 / 主会话该用哪种记忆：缺省 core（P3）；roles.memoryMode=full 退回老的全量 task 档 */
+export function taskMemory(id: string, query = ""): string {
+  return cfgMemoryMode() === "full" ? roleMemoryPack(id, undefined, { audience: "task" }) : roleMemoryCore(id, query);
+}
+let memoryModeOverride: "core" | "full" | null = null;
+export function setMemoryModeForTest(m: "core" | "full" | null): void { memoryModeOverride = m; }
+function cfgMemoryMode(): "core" | "full" {
+  if (memoryModeOverride) return memoryModeOverride;
+  return cfg.roles?.memoryMode === "full" ? "full" : "core";
+}
+
 // ---- 候选记忆（人工晋升门） ----
 function candidatesDir(role: Role): string {
   return join(roleHome(role.id, role.scope), "_candidates");
@@ -840,10 +918,12 @@ function candidateFile(role: Role, cid: string): string | null {
 export function createRoleCandidate(
   id: string,
   input: { text?: string; evidence?: string; sourceChatId?: string },
+  internal?: { candidateId: string; expectedScope: Scope },
 ): Result<{ candidate: RoleCandidate }> {
   const r0 = resolveRole(id);
   if (isFail(r0)) return r0;
   const role = r0.role;
+  if (internal && role.scope !== internal.expectedScope) return fail("conflict", "角色范围已变化，保留原轮次待核查");
   const text = String(input?.text ?? "").trim();
   if (!text) return fail("invalid", "候选内容为空");
   if (len(text) > MAX_CANDIDATE_TEXT) return fail("invalid", `候选内容最多 ${MAX_CANDIDATE_TEXT} 字`);
@@ -864,9 +944,13 @@ export function createRoleCandidate(
     const f = candidateFile(role, cid);
     if (f && !existsSync(f)) file = f;
   }
+  if (internal) {
+    cid = internal.candidateId; file = candidateFile(role, cid) || "";
+    if (!file || existsSync(file)) return fail("conflict", "稳定候选标识无效或已发行，不重复创建");
+  }
   if (!file) return fail("conflict", "候选 id 生成失败，请重试");
 
-  writeFileSync(file, [
+  writeFileAtomic(file, [
     "---",
     `role: ${role.id}`,
     `source_chat: ${sourceChat}`,
@@ -877,7 +961,7 @@ export function createRoleCandidate(
     text,
     "",
     ...(evidence ? [`> 证据：${evidence}`, ""] : []),
-  ].join("\n"));
+  ].join("\n"), { mode: 0o600 });
   log(`roles: candidate ${scopeTag(role.scope)}${role.id}/${cid}（待人工晋升）`);
   return { ok: true, candidate: { id: cid, role: role.id, text, evidence, sourceChat, createdAt, status: "pending" } };
 }
@@ -996,7 +1080,7 @@ function seedDocs(dir: string, m: RoleManifest, scope: Scope) {
     ...(m.parentRoleId ? [`parent_role: ${m.parentRoleId}`] : []),
     ...(scope ? [`scope: ${scope}`] : []), `updated_at: ${date}`, "---", "",
     `# ${m.name}`, "",
-    `> ${m.origin === "domain" ? `领域角色 · 没有代码仓库的那类活，记忆在 projects/${m.primaryProject}/`
+    `> ${m.origin === "domain" ? `领域角色 · 按领域而不是按仓库分工，记忆在 projects/${m.primaryProject}/`
       : expert ? `项目专家 · 主项目 ${m.primaryProject}` : "职能负责人（跨项目的原则与决策）"}`, "",
     m.description || "（写一句这个角色是干什么的）", "",
     "## 职责",

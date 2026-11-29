@@ -211,3 +211,15 @@ test("/api/actions/state 批量端点：ids 优先、空/超量/坏 state 被挡
     expect(by("c")).toMatchObject({ state: "dismissed" });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("onActionChanged：开 / 改 / 收 各推一次快照（Kernel 拍板桥订阅它；actions.ts 不 import 内核）", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-actions-"));
+  try {
+    const mod = JSON.stringify(join(import.meta.dir, "actions.ts")),
+      script = `import{openAction,setActionState,resolveActionExact,onActionChanged}from ${mod};const seen=[];const off=onActionChanged((a,c)=>{seen.push(c+":"+a.id+":"+a.state);a.state="mutated";});const base={kind:"decide",source:"dev",title:"x",reason:"x",ref:{task_id:"t"},options:["a","b"]};openAction({id:"dev:1",...base});openAction({id:"dev:1",...base,title:"y"});setActionState("dev:1","snoozed");resolveActionExact("dev:1","option:a");openAction({id:"dev:2",...base});setActionState("dev:2","dismissed");off();openAction({id:"dev:3",...base});console.log(JSON.stringify(seen))`,
+      proc = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" }),
+      out = await new Response(proc.stdout).text();
+    expect(await proc.exited).toBe(0);
+    expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual(["open:dev:1:open", "update:dev:1:open", "update:dev:1:snoozed", "settle:dev:1:resolved", "open:dev:2:open", "settle:dev:2:dismissed"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -52,8 +52,8 @@ function extractConversation(transcriptPath: string, maxChars = 15_000): string 
   return joined;
 }
 
-async function gitSummary(cwd: string, task?: Pick<WorkTask, "startHead"> & { gitIdentity?: GitIdentity }): Promise<string> {
-  return formatGitSummary(await gitSnapshot({ cwd, startHead: task?.startHead, gitIdentity: task?.gitIdentity }));
+async function gitSummary(cwd: string, task?: Pick<WorkTask, "startHead" | "workspaceKind"> & { gitIdentity?: GitIdentity }): Promise<string> {
+  return formatGitSummary(await gitSnapshot({ cwd, startHead: task?.startHead, gitIdentity: task?.gitIdentity, workspaceKind: task?.workspaceKind }));
 }
 
 /** 旁观会话手动落盘：任意 CC transcript（clawd / Terminal 会话）→ 总结 → vault 笔记 */
@@ -198,13 +198,13 @@ export async function harvestTask(t: WorkTask): Promise<string | null> {
   // 人点名了角色却没有项目（跨项目角色等）→ 照旧按派发目录记，绝不拿模型的判断顶掉人选的角色；
   // 没带角色、又是在根目录（不是仓库）派的 → 按总结内容归到领域角色，拿不准就留在原处
   let slug = (t.roleProject || t.project).toLowerCase();
-  let scope = t.roleProject && validScope(t.roleScope) ? t.roleScope : undefined;
+  let scope = validScope(t.roleScope) ? t.roleScope : undefined;
   let moveFrom: { slug: string; scope: import("./paths.ts").Scope } | null = null;
   const SLUG_OK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
   if (t.harvestFinal && t.harvestSlug && SLUG_OK.test(t.harvestSlug) && validScope(t.harvestScope)) {
     // 已经归到领域角色：定死。多轮重收时总结换了措辞，模型可能改口，条目会在两个项目各留一份
     slug = t.harvestSlug; scope = t.harvestScope;
-  } else if (!t.roleId && !t.roleProject && existsSync(t.projectDir) && !repoRootOf(t.projectDir)) {
+  } else if (!t.roleId && !t.roleProject && scope === undefined && existsSync(t.projectDir) && !repoRootOf(t.projectDir)) {
     const d = await domainFor([res.title, res.problem, res.solution].filter(Boolean).join("\n"));
     const { updateTask } = await import("./dispatch.ts");
     if (d) {
@@ -272,6 +272,7 @@ export async function sweepHarvest(): Promise<void> {
   const retries = (loadState().harvestRetries || {}) as Record<string, HarvestRetry>;
   const candidates = loadTasks().filter((t) => {
     if (t.kind === "routine" || t.uncertain || t.mode === "terminal") return false;
+    if (t.kind === "role-main" || t.kind === "org-main") return false;   // 长期会话按任务 id 覆盖收割，只会留一条不断被改写的记录
     const logMtime=t.logFile&&existsSync(t.logFile)?statSync(t.logFile).mtimeMs:0;
     const terminalAt=t.endedAt?Date.parse(t.endedAt):0;
     const mtime=Math.max(logMtime,terminalAt);

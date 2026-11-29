@@ -10,6 +10,10 @@
 // system 提示（「已带上角色记忆」），说清楚注入了什么，但不把正文铺给人看。
 //
 // 本文件零依赖：kernel 投影器、会话扫描、派发三处都要用，不能把角色层的重依赖带进去。
+// （notice-envelope.ts 同样零依赖：首条消息前面可能叠着两层信封——角色记忆、用户的决定，顺序不定）
+import { splitDecisions } from "./kernel/approval/notice-envelope.ts";
+import { stripRoleSkillEnvelope } from "./skills/role-envelope.ts";
+
 export const ROLE_CONTEXT_TAG = "ownward-role-context";
 const OPEN = `<${ROLE_CONTEXT_TAG}>`;
 const CLOSE = `</${ROLE_CONTEXT_TAG}>`;
@@ -45,9 +49,52 @@ export function splitRoleContext(text: string): { meta: RoleContextMeta; body: s
   return { meta, body: text.slice(nl + 1, end), rest: text.slice(end + CLOSE.length + 1).replace(/^\s+/, "") };
 }
 
-/** 只要用户自己的那部分（标题匹配、搜索、旁观认领用） */
+export interface ConsultMeta { id: string; from: string }
+
+function splitConsult(text: string): { meta: ConsultMeta; rest: string } | null {
+  const open = "<ownward-consult>", close = "</ownward-consult>";
+  if (!text.startsWith(open)) return null;
+  const nl = text.indexOf("\n", open.length);
+  const end = text.indexOf(`\n${close}`, open.length);
+  if (nl < 0 || end < 0 || end < nl) return null;
+  try {
+    const v = JSON.parse(text.slice(open.length, nl));
+    if (!v || typeof v !== "object" || typeof v.id !== "string" || typeof v.from !== "string") return null;
+    return { meta: { id: v.id, from: v.from }, rest: text.slice(end + close.length + 1).replace(/^\s+/, "") };
+  } catch { return null; }
+}
+
+function splitWorkerWakeup(text: string): string | null {
+  if (!text.startsWith("<ownward-worker-wakeup")) return null;
+  const close = "</ownward-worker-wakeup>";
+  const end = text.indexOf(close);
+  if (end < 0) return "";
+  return text.slice(end + close.length).replace(/^\s+/, "");
+}
+
+/** 只要用户自己的那部分（标题匹配、搜索、旁观认领用）。两层信封（角色记忆 / 用户的决定）都拆 */
 export function stripRoleContext(text: string): string {
-  return splitRoleContext(text)?.rest ?? text;
+  return splitEnvelopes(text).rest;
+}
+
+/** 首条消息前面叠着的信封逐层拆开：派发时角色记忆在最前，流水线 / 续聊时「用户的决定」可能在它前面或后面。
+ *  「了解情况」（ownward-consult）与子任务唤醒回执（ownward-worker-wakeup）也一并剥离并标记，避免泄露成普通用户消息。 */
+export function splitEnvelopes(text: string): { role?: RoleContextMeta; decisions?: string[]; consult?: ConsultMeta; wakeup?: boolean; rest: string } {
+  const out: { role?: RoleContextMeta; decisions?: string[]; consult?: ConsultMeta; wakeup?: boolean; rest: string } = { rest: text };
+  for (let i = 0; i < 8; i++) {
+    const d = splitDecisions(out.rest);
+    if (d) { out.decisions = [...(out.decisions ?? []), ...d.lines]; out.rest = d.rest; continue; }
+    const r = out.role ? null : splitRoleContext(out.rest);
+    if (r) { out.role = r.meta; out.rest = r.rest; continue; }
+    const skill = stripRoleSkillEnvelope(out.rest);
+    if (skill !== undefined) { out.rest = skill; continue; }
+    const c = out.consult ? null : splitConsult(out.rest);
+    if (c) { out.consult = c.meta; out.rest = c.rest; continue; }
+    const w = out.wakeup ? null : splitWorkerWakeup(out.rest);
+    if (w !== null) { out.wakeup = true; out.rest = w; continue; }
+    break;
+  }
+  return out;
 }
 
 /** 会话视图里替代信封的那一行 */

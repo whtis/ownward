@@ -1,0 +1,892 @@
+// 主助手「Ownward」（桌面端改版二期，2026-10-29 用户拍板）：一个大总管。
+// 你说一句话，它判断交给哪个角色——直接派新任务，或者把话追加到那个角色已有的会话里；只有拿不准找谁才出一张
+// 选角色的卡问你。它自己不干活：不读代码、不改文件、不回答专业问题（那是角色的事），也不碰心跳和日报（留在今日页）。
+//
+// 决策规则在 prompts/assistant.md（行为即配置，整段塞进 llmJson 的提示词）；模型只给出「交给谁、说什么」，
+// 角色 / 任务 id 一律回到这里按白名单校验，对不上就降级成问人——模型编出来的 id 不许落成真实动作。
+// 派任务走 dispatchTask（与 /api/work 同一道 allowedRoots 闸，权限档跟随派发默认值，和网页「新建」表单一样）。
+// 长材料（> LONG_TEXT 字）不拒收：分派引擎只看节选决定交给谁，原文一字不改完整交给角色（2026-11-05 用户点名：让人先去角色里发太麻烦）。
+//
+// 对话记录 data/assistant/thread.jsonl：只追加，一行一条，坏行跳过。规则 9：每句话都要有下文——
+// 派出去了、问你了、失败了说为什么；daemon 重启丢了在途的那句，读的时候标成 orphan 让你重发，不装作没发生过。
+// 派出去的活做完，结论带回这条对话（sweepAssistantReports）：大总管要能回话，不能让人挨个点进子会话看。
+// 只带派出去那件事的第一轮结论；人在子会话里接着聊的不再转发，那是另一段对话。
+//
+// 2026-11-06 多角色编排阶段 1：默认（assistant.mode = "session"）不再一次性 llmJson 分派，而是把这句话发进长期存在的
+// Ownward 主会话（org-main.ts，clientMutationId = assistant:<这句 id>、solo 独占一帧）。它自己查 vault 记忆、问角色、派活；
+// 这一轮到终态后 sweepOrgMainTurns 把最后一句和这一轮的派发卡投影回这条对话（判定同 command-report.ts），派出去的任务结论
+// 走主会话台账（role-main.ts sweepRequests → reported）投影回来。主会话起不来（Runner 不在、建不出来）就走下面的老路径
+// （prompts/assistant-simple.md + llmJson），那条回话标 mode: "simple"；assistant.mode = "simple" 整体用老路径。
+//
+// 一句话从哪来，回话就回到哪：工作台 / App 来的看对话记录；飞书私聊来的（origin.kind = lark，lark-assistant.ts 收的）
+// 每条回话（派了 / 追加了 / 选角色卡 / 直接回答 / 失败 / 带回的结论）都再发回那个私聊——append 落盘后统一经 deliver 送出。
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "fs";
+import { join } from "path";
+import { DATA, cfg, ensureDir, log, ROOT } from "./util.ts";
+import { listRoles } from "./roles.ts";
+import { dispatchTask, loadTasks, updateTask } from "./dispatch.ts";
+import { LOST_AFTER_MS, NO_CONCLUSION, judgeCommand, realCommandDeps, type CommandDeps, type CommandOutcome } from "./command-report.ts";
+import { readLedger, type MainRequest } from "./agent-mcp.ts";
+import { askAnswerText, askFallbackText, asksFile, readAsks, validatePicks, type AskPick, type AskQuestion, type AskRecord } from "./ask-ledger.ts";
+import type { WorkTask } from "./dispatch.ts";
+import { notifyWorkChanged } from "./work-items.ts";
+import { IMAGE_TYPES, validateImageInputs } from "./image-input.ts";
+import { assistantName } from "./assistant-name.ts";
+import { orgMainTask } from "./org-main.ts";
+import { assistantControlTarget, assistantMessageId, assistantSessionBinding, assistantTurnControl, type AssistantControlRequest } from "./assistant-control.ts";
+import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
+import { getBreakerIncident } from "./heartbeat-breaker.ts";
+import { roleProposal, roleProposalText, sweepRoleProposals, type RoleProposalView } from "./role-proposals.ts";
+export { assistantName };
+
+export interface AssistantDispatch { taskId: string; roleId?: string; roleName?: string; project?: string; mode: "new" | "follow"; /** 追加那句话的命令身份。新任务固定是 dispatch:<任务 id>，不用记 */ mutationId?: string;
+  /** Ownward 主会话派的（data/roles/main-requests.jsonl 的请求 id）：结论从那份台账投影回来，不再自己判一遍 */ requestId?: string }
+export interface AssistantAsk { options: { roleId: string; name: string; why?: string }[]; instruction: string }
+/** 这句话从哪来的（没有 = 工作台 / App）。目前只有飞书私聊：chatId 是回话要发回的会话，messageId 是那条消息 */
+export interface AssistantOrigin { kind: "lark"; chatId: string; messageId: string }
+export interface AssistantMsg {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  ts: string;
+  cid?: string;               // 客户端去重键：同一句话重试不重复处理
+  origin?: AssistantOrigin;   // user 那句从哪来；主助手对它的回话也发回那里（deliver）
+  replyTo?: string;           // assistant 回应的是哪句 user
+  dispatch?: AssistantDispatch;
+  ask?: AssistantAsk;
+  resolves?: string;          // 回应的是哪张选角色卡（点了某个角色之后派出去的那条）
+  error?: boolean;
+  /** Runner never received this input. The original message and any attachments remain in the thread. */
+  delivery?: "withdrawn" | "breaker-rejected";
+  resendOf?: string;          // 重发的是哪条明确被熔断拒收的原消息
+  reportFor?: string;         // 这是哪条派发的结果（一条派发只带回一次）
+  report?: AssistantReport;
+  /** user 那句附的图：字节落 data/assistant/images/<file>，这里只记文件名。派发 / 追加 / 选角色后派发时原样转给角色 */
+  images?: AssistantImage[];
+  /** 这条回话走的是老路径（llmJson 分派），因为 Ownward 主会话这次用不了。主会话正常回的不带 */
+  mode?: "simple";
+  /** 主会话 ask_user 的卡（ask-ledger.ts）：text 是纯文本兜底（移动端不认识这个字段，照旧画正文）。answer 只在 /api/assistant 投影时补上 */
+  askUser?: AssistantAskUser;
+  /** 角色建议的实时状态由服务端按原消息查表，线程只保存初次投影。 */
+  roleProposal?: RoleProposalView;
+  /** user 那句是在回答哪张 ask_user 卡（卡上点「提交」发的）：一张卡只认第一次，重复提交回原来那句 */
+  answers?: { askId: string; picks: AskPick[] };
+  /** 「新对话」分隔线（assistantNew）：主会话在这里丢了上下文重开。text 是给不认识这个字段的客户端（移动端）看的兜底 */
+  divider?: true;
+}
+export interface AssistantAskUser { id: string; questions: AskQuestion[]; modelInput: true; answer?: { msgId: string; ts: string; picks: AskPick[] } }
+export interface AssistantImage { file: string; mediaType: string }
+export interface AssistantReport { taskId: string; roleName?: string; project?: string; outcome: CommandOutcome; truncated?: boolean }
+
+/** 模型的决定（未校验）。只认这四种动作 */
+export interface RawDecision { action?: unknown; roleId?: unknown; taskId?: unknown; instruction?: unknown; options?: unknown; reply?: unknown }
+export interface RoleBrief { id: string; name: string; type?: string; origin?: string; primaryProject?: string; projects?: string[]; dir?: string; description?: string }
+export interface TaskBrief { id: string; title: string; roleId?: string; roleName?: string; project?: string; status?: string; startedAt?: string }
+export type Plan =
+  | { kind: "dispatch"; role: RoleBrief; instruction: string; reply: string }
+  | { kind: "follow"; task: TaskBrief; instruction: string; reply: string }
+  | { kind: "ask"; options: { roleId: string; name: string; why?: string }[]; instruction: string; reply: string }
+  | { kind: "reply"; reply: string };
+
+const str = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+
+/**
+ * 纯函数：把模型的决定校验成可执行的计划。角色 / 任务 id 只认上下文里给出的；对不上就降级：
+ * 派给不存在的角色 → 问人（拿上下文里的候选）；追问不存在的任务 → 当新任务派给模型选的角色（还对不上就问人）。
+ * instruction 为空就用用户原话——宁可原样转交，也不让「派出去一个空任务」发生。
+ */
+export function planFromDecision(raw: RawDecision | null, ctx: { roles: RoleBrief[]; tasks: TaskBrief[]; userText: string }): Plan {
+  const userText = ctx.userText.trim();
+  const instruction = str(raw?.instruction, MAX_TEXT) || userText;
+  const reply = str(raw?.reply, 200);
+  const roleOf = (id: unknown) => ctx.roles.find((r) => r.id === id);
+  const fallbackAsk = (why: string): Plan => ({
+    kind: "ask", instruction, reply: reply || why,
+    options: ctx.roles.slice(0, 4).map((r) => ({ roleId: r.id, name: r.name })),
+  });
+  const action = raw?.action;
+  if (action === "reply") return { kind: "reply", reply: reply || "收到。" };
+  if (action === "follow_up") {
+    const task = ctx.tasks.find((t) => t.id === raw?.taskId);
+    if (task) return { kind: "follow", task, instruction, reply };
+    const role = roleOf(raw?.roleId);
+    return role ? { kind: "dispatch", role, instruction, reply } : fallbackAsk("没对上你说的那个任务，交给谁？");
+  }
+  if (action === "ask") {
+    const opts = (Array.isArray(raw?.options) ? raw!.options as any[] : [])
+      .map((o) => ({ role: roleOf(o?.roleId), why: str(o?.why, 80) }))
+      .filter((o): o is { role: RoleBrief; why: string } => !!o.role)
+      .filter((o, i, all) => all.findIndex((x) => x.role.id === o.role.id) === i)
+      .slice(0, 4)
+      .map((o) => ({ roleId: o.role.id, name: o.role.name, ...(o.why ? { why: o.why } : {}) }));
+    return opts.length ? { kind: "ask", options: opts, instruction, reply: reply || "这件事交给谁？" } : fallbackAsk("这件事交给谁？");
+  }
+  // dispatch（缺省）
+  const role = roleOf(raw?.roleId);
+  if (role) return { kind: "dispatch", role, instruction, reply };
+  return fallbackAsk(raw ? "没拿准交给谁，你选一个：" : "分派引擎这次没给出结果，你直接选交给谁：");
+}
+
+/** 交给角色的话是不是模型改写过的。改写过的就不是人的原话：任务要打 modelInput，t.task 和收割条目不算人的决策证据（红线 4）。
+ *  原样转交的不算（instruction 为空时用的就是用户原话） */
+export function isModelWritten(instruction: string, userText: string | undefined): boolean {
+  return instruction.trim() !== (userText ?? "").trim();
+}
+
+/** 纯函数：读出来的消息 + 在途集合 → 给前端的状态。orphan = 有 user 没下文、也不在处理中（daemon 重启丢了） */
+export function threadState(msgs: AssistantMsg[], pending: Set<string>) {
+  const answered = new Set(msgs.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!));
+  const resolved = new Set(msgs.filter((m) => m.resolves).map((m) => m.resolves!));
+  return {
+    messages: msgs,
+    busy: msgs.filter((m) => m.role === "user" && pending.has(m.id)).map((m) => m.id),
+    orphans: msgs.filter((m) => m.role === "user" && !answered.has(m.id) && !pending.has(m.id)).map((m) => m.id),
+    resolvedAsks: [...resolved],
+  };
+}
+
+export function parseThread(raw: string): AssistantMsg[] {
+  const out: AssistantMsg[] = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const m = JSON.parse(line);
+      if (m && typeof m.id === "string" && (m.role === "user" || m.role === "assistant") && typeof m.text === "string") out.push(m);
+    } catch { /* 坏行跳过：一行写坏不该让整段对话读不出来 */ }
+  }
+  return out;
+}
+
+// ---- 派出去的活带回结论 ----
+const REPORT_MAX_AGE_MS = 7 * 24 * 3600_000;
+
+// ---- 附图 ----
+// 主助手自己不看图（分派引擎是纯文本），图是给接手角色的：收的时候按 image-input 同一套判据校验、落盘，
+// 派发 / 追加时再读出来塞进那个会话的首轮。线程里只记文件名，jsonl 不塞 base64。
+const imagesDir = (root = DATA) => join(root, "assistant", "images");
+const IMAGE_FILE = /^[a-z0-9]+-[a-z0-9]+-[0-5]\.(?:png|jpg|webp|gif)$/;
+export function saveAssistantImages(msgId: string, raw: unknown, root = DATA): { ok: true; images: AssistantImage[] } | { ok: false; msg: string } {
+  const v = validateImageInputs(raw);
+  if ("msg" in v) return { ok: false, msg: v.msg };
+  if (!v.images.length) return { ok: true, images: [] };
+  ensureDir(imagesDir(root));
+  return { ok: true, images: v.images.map((im, i) => { const file = `${msgId}-${i}.${im.ext}`; writeFileSync(join(imagesDir(root), file), im.bin, { mode: 0o600 }); return { file, mediaType: im.mediaType }; }) };
+}
+/** 读回一句话的附图（给引擎会话首轮用）。读不到就抛：不悄悄少转一张 */
+export function loadAssistantImages(m: Pick<AssistantMsg, "images"> | undefined, root = DATA): { media_type: string; data: string }[] {
+  return (m?.images ?? []).map((im) => {
+    if (!IMAGE_FILE.test(im.file) || !IMAGE_TYPES[im.mediaType]) throw new Error(`附图记录不合法：${im.file}`);
+    try { return { media_type: im.mediaType, data: readFileSync(join(imagesDir(root), im.file)).toString("base64") }; }
+    catch { throw new Error(`附图 ${im.file} 读不出来了，重发一遍带上图`); }
+  });
+}
+/** /api/assistant/image：工作台对话里画缩略图。只认线程里登记过的文件名 */
+export function assistantImageFile(msgId: string, index: number, root = DATA): { path: string; mediaType: string } | null {
+  const m = readThread(root).find((x) => x.id === msgId && x.role === "user");
+  const im = m?.images?.[index];
+  if (!im || !IMAGE_FILE.test(im.file) || !IMAGE_TYPES[im.mediaType]) return null;
+  const path = join(imagesDir(root), im.file);
+  return existsSync(path) ? { path, mediaType: im.mediaType } : null;
+}
+
+// ---- 落盘 ----
+const threadFile = (root = DATA) => join(root, "assistant", "thread.jsonl");
+export function readThread(root = DATA): AssistantMsg[] {
+  const f = threadFile(root);
+  if (!existsSync(f)) return [];
+  try { return parseThread(readFileSync(f, "utf8")); } catch { return []; }
+}
+function append(m: AssistantMsg, root = DATA): AssistantMsg {
+  ensureDir(join(root, "assistant"));
+  appendFileSync(threadFile(root), JSON.stringify(m) + "\n", { mode: 0o600 });
+  notifyWorkChanged("assistant");   // 看板上的一问 / 派发 / 结论变了：SSE work 节流重推
+  return m;
+}
+/** 供 Topic × Master 内联卡片与 Shift 主动播报向主助手线程追加通知消息 */
+export function appendAssistantNotice(text: string, root = DATA): AssistantMsg {
+  return append({ id: newId(), role: "assistant", ts: now(), text: String(text || "").trim() }, root);
+}
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+const now = () => new Date().toISOString();
+
+// ---- 回话送回它来的地方 ----
+// 只有带 origin 的那句（飞书私聊来的）才有「回去」这一步；工作台来的看对话记录就够了。origin 由调用方从那句 user 上取，
+// 落盘层（append）不碰网络。发送排成一条链、一次一条：选角色卡和它后面的派发卡不能在手机上倒过来；重启补话几十句也不会同时
+// 起几十个 lark-cli。失败只记日志、不重试、不阻塞处理链：对话记录里这条已经在了，工作台看得到（规则 10：外发是观测通道，
+// 不许为它加重试去和关键路径抢资源）。发什么形状（文字 / 带按钮的卡）由 lark-assistant.ts 决定。
+type Outbound = (origin: AssistantOrigin, m: AssistantMsg) => Promise<boolean>;
+let outbound: Outbound | null = null;
+let outChain: Promise<unknown> = Promise.resolve();
+export function useAssistantOutboundForTest(fn: Outbound | null) { outbound = fn; }
+/** 排队发出去；resolve 成「发到了没」。链上前一条失败不影响后一条 */
+function sendOut(origin: AssistantOrigin, m: AssistantMsg): Promise<boolean> {
+  const p = outChain.then(async () => {
+    const send = outbound ?? (await import("./lark-assistant.ts")).deliverToLark;
+    return send(origin, m);
+  }).catch((e) => { log(`assistant: 回话 ${m.id} 没送回去：${errText(e)}`); return false; });
+  outChain = p;
+  return p;
+}
+/** 落盘一条回话，并送回那句 user 来的地方（没有 origin 就只落盘） */
+function reply(m: AssistantMsg, origin: AssistantOrigin | undefined, root = DATA): AssistantMsg {
+  append(m, root);
+  if (origin) void sendOut(origin, m);
+  return m;
+}
+
+/** daemon 启动时调一次：有 origin、却没下文也不在途的那几句——上一代 daemon 重启时丢了在途的处理。
+ *  工作台来的 orphan 有「重发」键，手机上没有，所以要发一句回去说清楚（规则 9：每句话都要有下文）。
+ *  先发、发到了才记成有下文（下次重启不再重复说）；没发到就原样留着 orphan——工作台上的「重发」键还在，下次重启再试。
+ *  工作台来的不管，照旧留着 orphan 让人点重发 */
+export async function assistantRecoverOrphans(root = DATA, deps?: CommandDeps): Promise<number> {
+  // 还在主会话手里的不是 orphan：先按 bridge 找回来（单测用临时根且不给 deps 时跳过）
+  if (deps || root === DATA) { try { await recoverOrgPending(deps ?? await realCommandDeps(root), root); } catch (e) { log(`assistant: 找回主会话在途失败 ${errText(e)}`); } }
+  const all = readThread(root);
+  let n = 0;
+  for (const id of threadState(all, inFlight(root)).orphans) {
+    const origin = all.find((m) => m.id === id)?.origin;
+    if (!origin) continue;
+    const m: AssistantMsg = { id: newId(), role: "assistant", ts: now(), replyTo: id, error: true, text: "Ownward 重启时这句没处理完，请重发一遍。" };
+    if (!(await sendOut(origin, m))) { log(`assistant: 重启补话没发到飞书，${id} 留着下次再试`); continue; }
+    append(m, root);
+    n++;
+  }
+  return n;
+}
+
+// ---- 上下文 ----
+export function roleBriefs(): RoleBrief[] {
+  return listRoles().filter((r) => r.status === "active" && !r.conflict).map((r) => ({
+    id: r.id, name: r.name, type: r.type, origin: (r as any).origin, primaryProject: r.primaryProject,
+    projects: ((r as any).projects || []).slice(0, 8), dir: ((r as any).dirs || [])[0],
+    description: String((r as any).description || "").replace(/\s+/g, " ").slice(0, 160),
+  }));
+}
+function taskBriefs(): TaskBrief[] {
+  return loadTasks().filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "role-main" && t.kind !== "org-main").slice(-25).reverse().map((t) => ({
+    id: t.id, title: String(t.title || t.task || "").split("\n")[0].slice(0, 80), roleId: (t as any).roleId, roleName: (t as any).roleName,
+    project: t.project, status: t.status, startedAt: t.startedAt,
+  }));
+}
+function rules(): string {
+  try { return readFileSync(join(ROOT, "prompts", "assistant-simple.md"), "utf8"); }
+  catch { return "你是分派助手：输出严格 JSON {action, roleId, taskId, instruction, options, reply}。"; }
+}
+
+// ---- 处理一句话 ----
+const pending = new Set<string>();
+let chain: Promise<void> = Promise.resolve();   // 一句一句按顺序处理：后一句可能在说前一句派出去的那个任务
+
+// 发给了 Ownward 主会话、还没有回话的那几句（按数据根分开，单测用临时根）。handle 发完就返回了，命令还在跑：
+// threadState 的 busy 靠它，不然这一轮跑多久，界面就把这句画成 orphan 多久。daemon 重启后由 recoverOrgPending 按 bridge 找回来
+const orgPending = new Map<string, Set<string>>();
+const orgSet = (root: string) => { let x = orgPending.get(root); if (!x) orgPending.set(root, x = new Set()); return x; };
+const orgRecovered = new Set<string>();
+/** 在途 = 老路径正在处理的 + 发给了主会话还没下文的 */
+const inFlight = (root = DATA) => new Set([...(root === DATA ? pending : []), ...orgSet(root)]);
+/** 上一次发给主会话失败的原因；发成功就清掉。assistantState().mode 据此报实际生效的路径 */
+let orgFailure: string | null = null;
+/** 主助手走主会话吗：配置成 simple 不走；Runner 模式关着（architecture.sessionRunnerMode=off）也不走——那时 daemon 不跑主会话巡检，发进去永远没下文（评审 L6） */
+export const sessionModeConfigured = (c: { assistant?: { mode?: unknown }; architecture?: { sessionRunnerMode?: unknown } } = cfg) => c.assistant?.mode !== "simple" && c.architecture?.sessionRunnerMode !== "off";
+
+/** 正在处理的句数（内存态，不落盘）：看板 tick 的便宜签名用 */
+export function assistantPendingCount(): number { return inFlight().size; }
+
+/** 超过这个长度的话算「长材料」：引擎只看节选，指令按原文照转 */
+export const LONG_TEXT = 4000;
+/** 一句话的硬上限（只防误贴整本文档把线程文件撑爆：thread.jsonl 一行存全文，每次读都整文件解析） */
+export const MAX_TEXT = 50_000;
+/** 给分派引擎看的那份：长材料只给头尾节选 + 说明，省额度也防引擎把原文改写成另一篇 */
+export function plannerView(text: string): string {
+  if (text.length <= LONG_TEXT) return text;
+  return `${text.slice(0, 2500)}\n……（中间略）……\n${text.slice(-500)}\n\n（以上是节选；原文共 ${text.length} 字，会一字不改完整交给角色。你只需决定交给谁 / 追加到哪个任务，instruction 写「原文照转」即可，不要改写、不要概括。）`;
+}
+/** 长材料的指令一律用原文：引擎只负责选人，不许替人改稿（也就不算 modelWritten） */
+export function verbatimForLong(plan: Plan, text: string): Plan {
+  if (text.length <= LONG_TEXT) return plan;
+  return plan.kind === "dispatch" || plan.kind === "follow" || plan.kind === "ask" ? { ...plan, instruction: text } : plan;
+}
+
+/** 发给界面 / SSE 的消息正文最多这么长：全文留在线程文件和交给角色的指令里，页面上超长的只看开头（评审 W10-S HIGH：别让一句 5 万字把 /api/assistant 与 work 事件撑成几 MB） */
+export const PAYLOAD_TEXT = 4000;
+export function clipPayloadText(text: string): string {
+  if (text.length <= PAYLOAD_TEXT) return text;
+  return `${text.slice(0, PAYLOAD_TEXT)}\n…（原文共 ${text.length} 字，已完整交给角色，这里只显示开头）`;
+}
+export function clipPayload(m: AssistantMsg): AssistantMsg {
+  const text = clipPayloadText(m.text);
+  const ask = m.ask && m.ask.instruction.length > PAYLOAD_TEXT ? { ...m.ask, instruction: clipPayloadText(m.ask.instruction) } : m.ask;
+  return text === m.text && ask === m.ask ? m : { ...m, text, ...(ask ? { ask } : {}) };
+}
+/** 「重发」要发的是线程里那句的原文，不是界面上截短的那份（clipPayload 之后最多 PAYLOAD_TEXT 字 + 一句说明）。
+ *  resendOf = 那句 user 的 id，找得到就用它存下的全文，忽略客户端带来的正文；
+ *  老版本 App 不带 resendOf、只会把截短版原样回传：正文恰好等于某句 user 的截短版时换回原文（逐字相等才换，正常输入碰不上） */
+export function textForSend(text: string, resendOf?: string, root = DATA): string {
+  const t = String(text || "").trim();
+  if (!resendOf && t.length <= PAYLOAD_TEXT) return t;   // 绝大多数：不是重发、也不可能是截短版，不读线程
+  const users = readThread(root).filter((m) => m.role === "user");
+  const own = resendOf ? users.find((m) => m.id === resendOf) : undefined;
+  if (own) return own.text;
+  if (t.length <= PAYLOAD_TEXT) return t;
+  return users.findLast((m) => m.text.length > PAYLOAD_TEXT && clipPayloadText(m.text) === t)?.text ?? t;
+}
+export function assistantState(limit = 200) {
+  // daemon 刚起、10 秒巡检还没跑过：在途的主会话那几句先找回来，免得头几秒被画成 orphan（找回是异步的，下一次轮询就对了）
+  if (!orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
+  const all = readThread();
+  const s = threadState(all.slice(-limit), inFlight());
+  const undelivered = undeliveredMessages(all);
+  const messages = withAskAnswers(s.messages, all, undelivered).map((m) => {
+    const delivery = m.role === "user" ? undelivered.get(m.id) : undefined;
+    if (!m.roleProposal) return clipPayload(delivery ? { ...m, delivery } : m);
+    let live: RoleProposalView | undefined;
+    try { live = roleProposal(m.roleProposal.id); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
+    if (live) return clipPayload({ ...m, roleProposal: live, text: roleProposalText(live) });
+    return { ...m, roleProposal: undefined, error: true, text: "角色建议暂时读不到，请刷新页面。" };
+  });
+  return {
+    ...s, name: assistantName(), messages,
+    /** 实际生效的路径：配置是 session 且主会话这次能用 = session；配置成 simple、或上一句发给主会话失败了 = simple */
+    mode: (sessionModeConfigured() && !orgFailure ? "session" : "simple") as "session" | "simple",
+    /** 主会话问角色的「了解情况」（consult-ledger.ts），新的在前 */
+    activity: [] as any[],
+  };
+}
+/** 已确认没有送达的回答可以重新提交。未知结果仍按原答复去重。 */
+function undeliveredMessages(all: readonly AssistantMsg[]): Map<string, NonNullable<AssistantMsg["delivery"]>> {
+  const messages = new Map<string, NonNullable<AssistantMsg["delivery"]>>();
+  for (const m of all) if (m.role === "assistant" && m.delivery && m.replyTo) messages.set(m.replyTo, m.delivery);
+  return messages;
+}
+
+/** 纯函数：给 ask_user 卡补上「答了什么」——从线程里读第一次有效回答。all 是整条线程（卡在窗口里、答在窗口外也认） */
+export function withAskAnswers(msgs: AssistantMsg[], all: AssistantMsg[] = msgs, undelivered = undeliveredMessages(all)): AssistantMsg[] {
+  const ans = new Map<string, AssistantMsg>();
+  for (const m of all) if (m.role === "user" && m.answers?.askId && !undelivered.has(m.id) && !ans.has(m.answers.askId)) ans.set(m.answers.askId, m);
+  if (!ans.size) return msgs;
+  return msgs.map((m) => {
+    const a = m.askUser ? ans.get(m.askUser.id) : undefined;
+    return a ? { ...m, askUser: { ...m.askUser!, answer: { msgId: a.id, ts: a.ts, picks: a.answers!.picks } } } : m;
+  });
+}
+/** 线程里的一句 user（org-main 的工具用：verbatim 原文、附图） */
+export function assistantUserMsg(id: string, root = DATA): AssistantMsg | undefined {
+  return readThread(root).find((m) => m.id === id && m.role === "user");
+}
+
+/** 收一句话：先落盘，再排进处理链。同一个 cid 重试直接回已有的那条，不重复派任务。
+ *  origin = 这句从飞书私聊来的（lark-assistant.ts），对它的每条回话都会发回那个私聊 */
+/** 「重发」那句原来附的图（重发只带原文 id，图按登记的文件名原样再挂上，不让人再贴一遍） */
+export function assistantImagesOf(id: string | undefined, root = DATA): AssistantImage[] {
+  if (!id) return [];
+  return (readThread(root).find((m) => m.id === id && m.role === "user")?.images ?? []).filter((im) => IMAGE_FILE.test(im.file) && !!IMAGE_TYPES[im.mediaType]);
+}
+
+/** 纯函数：提交的 answers（{ askId, picks }）对上线程里哪张 ask_user 卡。dup = 这张卡已经答过了（回原来那句，不再发）；
+ *  卡不存在、题 / 选项对不上回一句原因 */
+export function resolveAnswers(all: readonly AssistantMsg[], raw: unknown): { ok: false; msg: string } | { ok: true; dup: AssistantMsg } | { ok: true; answers: NonNullable<AssistantMsg["answers"]>; text: string } {
+  const a = (raw && typeof raw === "object" ? raw : {}) as { askId?: unknown; picks?: unknown }, askId = typeof a.askId === "string" ? a.askId : "";
+  const card = askId ? all.find((m) => m.role === "assistant" && m.askUser?.id === askId) : undefined;
+  if (!card?.askUser) return { ok: false, msg: "这张卡不存在" };
+  const undelivered = undeliveredMessages(all);
+  const prev = all.find((m) => m.role === "user" && m.answers?.askId === askId && !undelivered.has(m.id));
+  if (prev) return { ok: true, dup: prev };
+  const v = validatePicks(card.askUser.questions, a.picks);
+  if ("msg" in v) return { ok: false, msg: v.msg };
+  return { ok: true, answers: { askId, picks: v.picks }, text: askAnswerText(card.askUser.questions, v.picks) };
+}
+/** answers：在回答哪张 ask_user 卡（卡上点「提交」）——{ askId, picks }，题和选项只认卡上有的；这张卡答过了就回原来那句、不再发（幂等） */
+/** 一句话是不是「开新对话」的命令（网页 / 飞书在主助手里打 /new 或 /clear） */
+export const isNewConversationCommand = (text: unknown) => typeof text === "string" && /^\/(new|clear)$/i.test(text.trim());
+const DIVIDER_TEXT = "—— 新对话 ——";
+export interface AssistantNewDeps {
+  /** 主会话这一轮还在跑 / 有排队：在跑就不重开（打断正在办的事），返回 true */
+  orgBusy: () => Promise<boolean>;
+  /** 主会话丢上下文重开；没建过主会话就什么都不做 */
+  resetOrg: () => Promise<void>;
+}
+const realNewDeps: AssistantNewDeps = {
+  orgBusy: async () => {
+    const OM = await import("./org-main.ts"), org = OM.orgMainTask(loadTasks());
+    if (!org) return false;
+    const { createSessionService } = await import("./session-service.ts");
+    const st: any = await createSessionService(org.id, [org.cwd]).state(org.id).catch(() => null);
+    return st?.turn === "running" || !!st?.queued?.length;
+  },
+  resetOrg: async () => {
+    const OM = await import("./org-main.ts"), org = OM.orgMainTask(loadTasks());
+    if (!org) return;
+    const { SessionRepository } = await import("./sessions/repository.ts");
+    if (!new SessionRepository(DATA).getByTaskId(org.id)) return;
+    const { createSessionService } = await import("./session-service.ts");
+    await createSessionService(org.id, [org.cwd]).newSession(org.id);
+    // 下一句话重新带上指令信封（orgMainOutgoing 按 mainMemoryHash 判 fresh）：清空上下文后它不记得自己是谁
+    updateTask(org.id, { mainMemoryHash: "" });
+  },
+};
+/** 主助手开新对话：主会话丢上下文重开 + 对话记录里插一条分隔线（旧记录不删，界面默认只画分隔线之后的）。
+ *  主助手还在处理某句话、或主会话这一轮在跑：不重开，照实说——打断会把正在办的事丢掉 */
+export async function assistantNew(origin?: AssistantOrigin, deps: AssistantNewDeps = realNewDeps, root = DATA): Promise<{ ok: boolean; id?: string; msg: string }> {
+  if (inFlight(root).size || (sessionModeConfigured() && await deps.orgBusy())) return { ok: false, msg: "主助手这一轮还在处理，等它答完再开新对话" };
+  const last = readThread(root).at(-1);
+  if (last?.divider) return { ok: true, id: last.id, msg: "已经是新对话了" };
+  if (sessionModeConfigured()) {
+    try { await deps.resetOrg(); }
+    catch (e) { return { ok: false, msg: `主会话没能重开：${errText(e)}` }; }
+  }
+  const m = reply({ id: newId(), role: "assistant", text: DIVIDER_TEXT, ts: now(), divider: true }, origin, root);
+  orgFailure = null;
+  return { ok: true, id: m.id, msg: "已开新对话" };
+}
+
+export async function assistantControlState() {
+  const control = await assistantTurnControl();
+  const breaker = sessionModeConfigured() ? getBreakerIncident() : null;
+  const hasControl = control.active || control.queued.length || control.stalled;
+  return { ...(hasControl && { control }), ...(breaker && { breaker }) };
+}
+
+/** Browser actions resolve the singleton on the server. An old tab may only act on the target it rendered. */
+export async function mutateAssistantTurn(request: AssistantControlRequest) {
+  const binding = assistantSessionBinding();
+  const changed = () => ({ ok: false as const, errorCode: "ASSISTANT_TURN_CHANGED", msg: "这条消息的状态已变化，请刷新后查看" });
+  if (!binding) return changed();
+  const { task, session } = binding;
+  const { createSessionService } = await import("./session-service.ts");
+  const service = createSessionService(task.id, [task.cwd]);
+  if (request.action === "stop") {
+    await service.interrupt(task.id, request.target);
+    return { ok: true as const, msg: "已请求停止本轮" };
+  }
+
+  let messageId: string | undefined;
+  let response: string;
+  if (request.action === "withdraw") {
+    const queued = new SessionInputQueueStore(DATA).list(session.id).find((row) => row.id === request.target);
+    messageId = assistantMessageId(queued?.clientMutationId);
+    if (!messageId || !(await service.removeQueued(task.id, request.target)).removed) return changed();
+    response = "已撤回排队消息";
+  } else {
+    // Kernel validates terminal evidence before checking age and live ownership. A recent
+    // terminal or a Runner going offline after render must not hide a real result.
+    const command = assistantControlTarget(DATA, session.id, request.target);
+    if (!command) return changed();
+    const result = await service.drainUnknown({ sessionId: session.id, commandId: command.commandId, confirm: request.confirm });
+    if (result.outcome !== "unknown-outcome") return { ok: true as const, msg: "已同步轮次结果" };
+    messageId = assistantMessageId(command.clientMutationId);
+    response = "已结束等待，这一轮的结果未知";
+  }
+  if (messageId) {
+    const thread = readThread();
+    const user = thread.find((m) => m.role === "user" && m.id === messageId);
+    if (user && (request.action === "withdraw" || !thread.some((m) => m.role === "assistant" && m.replyTo === user.id))) {
+      reply({ id: newId(), role: "assistant", ts: now(), replyTo: user.id, error: true,
+        ...(request.action === "withdraw" && { delivery: "withdrawn" }), text: response }, user.origin);
+    }
+    orgSet(DATA).delete(messageId);
+  }
+  return { ok: true as const, msg: response };
+}
+
+export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string): { ok: boolean; id?: string; msg: string; errorCode?: string } {
+  let t = String(text || "").trim();
+  if (!t && !answers) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发（图会一起转给接手的角色）" : "内容为空" };
+  if (t.length > MAX_TEXT) return { ok: false, msg: `太长了（${t.length} 字）：一句话最多 ${MAX_TEXT} 字，拆开发` };
+  const all = cid || resendOf || answers ? readThread() : [];
+  const dup = cid ? all.find((m) => m.role === "user" && m.cid === cid) : undefined;
+  if (dup) return { ok: true, id: dup.id, msg: "已收到" };
+  const failedSource = resendOf && !answers && all.some((m) => m.role === "assistant" && m.replyTo === resendOf && m.delivery === "breaker-rejected")
+    ? all.find((m) => m.role === "user" && m.id === resendOf && !m.answers) : undefined;
+  if (failedSource) {
+    const retry = all.find((m) => m.role === "user" && m.resendOf === failedSource.id);
+    if (retry) return { ok: true, id: retry.id, msg: "已收到" };
+  }
+  let ans: AssistantMsg["answers"];
+  if (answers !== undefined && answers !== null) {
+    const r = resolveAnswers(all, answers);
+    if ("msg" in r) return { ok: false, msg: r.msg };
+    if ("dup" in r) return { ok: true, id: r.dup.id, msg: "这张卡已经答过了" };
+    ans = r.answers;
+    t = r.text;   // 正文以 picks 为准，客户端带来的正文不用（评审 L2）
+  }
+  if (!origin && sessionModeConfigured()) {
+    const incident = getBreakerIncident();
+    if (incident) return { ok: false, errorCode: "RUNNER_BREAKER_PAUSED", msg: `主会话暂时无法发送：${incident.reason}` };
+  }
+  const id = newId(), saved = saveAssistantImages(id, images);
+  if ("msg" in saved) return { ok: false, msg: saved.msg };
+  const pics = [...reuse, ...saved.images];
+  const m = append({ id, role: "user", text: t, ts: now(), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(pics.length ? { images: pics } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
+  pending.add(m.id);
+  chain = chain.then(() => handle(m)).catch((e) => {
+    // 处理链自己炸了（角色清单读不出来这类）：也要给这句一个下文，不然工作台只见 orphan、手机上一片安静（规则 9）
+    log(`assistant: 处理链异常 ${e}`);
+    try { reply({ id: newId(), role: "assistant", ts: now(), replyTo: m.id, error: true, text: `这句没处理成：${errText(e)}，请重发一遍。` }, m.origin); }
+    catch (e2) { log(`assistant: 连失败回话都没落盘 ${e2}`); }
+  }).finally(() => pending.delete(m.id));
+  return { ok: true, id: m.id, msg: "已收到" };
+}
+
+async function handle(user: AssistantMsg): Promise<void> {
+  if (sessionModeConfigured()) {
+    try { await sendToOrgMain(user); orgFailure = null; return; }
+    catch (e) {
+      if ((e as { code?: string })?.code === "RUNNER_BREAKER_PAUSED") {
+        const reason = getBreakerIncident()?.reason ?? "后台 AI 已暂停";
+        reply({ id: newId(), role: "assistant", ts: now(), replyTo: user.id, error: true, delivery: "breaker-rejected",
+          text: `这句还没发送：${reason}。恢复后可以重发。` }, user.origin);
+        return;
+      }
+      // 规则 9：不吞——这句照常有下文（老路径），回话上标 mode: "simple"，原因进日志和 assistantState().mode
+      orgFailure = errText(e);
+      log(`assistant: Ownward 主会话这次用不了，${user.id} 走老路径：${orgFailure}`);
+    }
+  }
+  await handleSimple(user, sessionModeConfigured());
+}
+
+/** 发进 Ownward 主会话。返回 = 已交给它（发出 / 排队 / 结果未知）；抛 = 没交出去，调用方降级到老路径。
+ *  命令身份固定 assistant:<这句 id> + solo：sweepOrgMainTurns 按它判这一轮的终态，consult_role / dispatch_task 按它认这一轮是哪句话 */
+async function sendToOrgMain(user: AssistantMsg): Promise<void> {
+  const images = loadAssistantImages(user);
+  const OM = await import("./org-main.ts");
+  const org = await OM.ensureOrgMain();
+  const { SessionRepository } = await import("./sessions/repository.ts");
+  const session = new SessionRepository(DATA).getByTaskId(org.id);
+  if (!session) throw new Error("主会话没有会话记录");
+  const { createSessionService } = await import("./session-service.ts");
+  const svc = createSessionService(org.id, [org.cwd]);
+  const st: any = await svc.state(org.id);
+  const out = await OM.orgMainOutgoing(org, user.text, { nativeRef: session.nativeRef ?? null, busy: st?.turn === "running" || !!st?.queued?.length });
+  // 评审 L1：发出去（或结果未知）之后才记在途。先记的话，send 还在和 Runner 同步时巡检按 u.ts 算年龄、查不到命令就判成 cancelled 假失败；
+  // 这段时间 pending 里还有这句，界面不会画成 orphan
+  try {
+    await svc.send(org.id, { text: out.text, images, clientMutationId: `assistant:${user.id}`, solo: true });
+    orgSet(DATA).add(user.id);
+    // 排队了也记：solo 独占一帧，信封和未读结论跟着这句原样发出，不 commit 下一句会再带一遍
+    out.commit();
+  } catch (e: any) {
+    // 结果未知：可能已经在跑了，不降级（降级等于同一句话办两遍）；巡检按命令终态给下文，查不到命令就按 orphan 让人重发
+    if (e?.outcomeUnknown === true) { orgSet(DATA).add(user.id); log(`assistant: 发给主会话结果未知 ${user.id}，等命令终态`); return; }
+    throw e;
+  }
+}
+
+/** 老路径：一次性 llmJson 分派（prompts/assistant-simple.md）。fallback = 主会话用不了才走到这，回话标 mode: "simple" */
+async function handleSimple(user: AssistantMsg, fallback = false): Promise<void> {
+  const roles = roleBriefs(), tasks = taskBriefs();
+  const history = readThread().slice(-8).filter((m) => m.id !== user.id)
+    .map((m) => `${m.role === "user" ? "用户" : m.report ? `${m.report.roleName || "角色"}的结果` : "主助手"}：${m.text.slice(0, 400)}${m.dispatch ? `（任务 ${m.dispatch.taskId} → ${m.dispatch.roleName || m.dispatch.roleId || ""}）` : ""}`).join("\n");
+  const prompt = `${rules()}
+
+你在界面上的名字是「${assistantName()}」（用户可能这样称呼你）。
+
+## 角色（只能从这里选，roleId 原样照抄）
+${JSON.stringify(roles)}
+
+## 最近任务（新的在前；follow_up 只能指向这里的 id）
+${JSON.stringify(tasks)}
+
+## 最近几句对话
+${history || "（无）"}
+
+## 用户这句话
+${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.images.length} 张图：派新任务或追加时会原样转给接手的角色。你看不到图，别猜图里是什么；要用到图就派出去或追加，不要直接回答。）` : ""}`;
+  let raw: RawDecision | null = null;
+  try {
+    const { llmJson } = await import("./llm.ts");
+    raw = await llmJson(prompt, { timeoutMs: 120_000 });
+  } catch (e) { log(`assistant: 分派引擎调用失败 ${e}`); }
+  const plan = verbatimForLong(planFromDecision(raw, { roles, tasks, userText: user.text }), user.text);
+  await execute(plan, user.id, undefined, fallback);
+}
+
+async function execute(plan: Plan, replyTo: string, resolves?: string, fallback = false): Promise<void> {
+  const base = { id: newId(), role: "assistant" as const, ts: now(), replyTo, ...(resolves ? { resolves } : {}), ...(fallback ? { mode: "simple" as const } : {}) };
+  // 回应的那句 user：原话用来判指令有没有被模型改写，origin 决定回话要不要再送回飞书
+  const user = readThread().find((m) => m.role === "user" && m.id === replyTo);
+  const say = (m: AssistantMsg) => reply(m, user?.origin);
+  const modelWritten = plan.kind === "dispatch" || plan.kind === "follow" ? isModelWritten(plan.instruction, user?.text) : false;
+  if (plan.kind === "reply") { say({ ...base, text: plan.reply }); return; }
+  if (plan.kind === "ask") { say({ ...base, text: plan.reply, ask: { options: plan.options, instruction: plan.instruction } }); return; }
+  if (plan.kind === "follow") {
+    // 独占一帧才对得上一条命令；用这句话的 id，同一句话重试不会发两遍
+    const mutationId = `assistant:${replyTo}`, followed: AssistantDispatch = { taskId: plan.task.id, roleId: plan.task.roleId, roleName: plan.task.roleName, project: plan.task.project, mode: "follow", mutationId };
+    // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
+    if (modelWritten) updateTask(plan.task.id, { modelInput: true });
+    // 流水线任务：追加从「修改」重新走（不直接发进当前那一段）；已上线拒绝，让人开新任务
+    if (loadTasks().some((x) => x.id === plan.task.id && x.pipeline)) {
+      const PR = await import("./pipeline-runner.ts");
+      // 流水线追加只收文字（从「修改」重新走一段）：附了图就在回话里说清楚没带过去，不悄悄丢（评审 M1）
+      const imgNote = user?.images?.length ? `\n（附的 ${user.images.length} 张图没转过去：流水线任务追加只收文字。要带图就开新任务，或进那个会话直接贴。）` : "";
+      try { const r = PR.pipelineFollowUp(plan.task.id, plan.instruction); if (r) { say({ ...base, text: (plan.reply || PR.followUpMessage(r)) + imgNote, dispatch: followed }); return; } }
+      catch (e) { say({ ...base, error: true, text: `没追加进去：${errText(e)}` }); return; }
+    }
+    try {
+      const { createSessionService } = await import("./session-service.ts");
+      const roots = cfg.architecture?.allowedRoots ?? [];
+      const r = await createSessionService(plan.task.id, roots).send(plan.task.id, { text: plan.instruction, images: loadAssistantImages(user), clientMutationId: mutationId, solo: true });
+      say({ ...base, text: plan.reply || `追加到「${plan.task.title}」${r?.queued ? "（它正忙，排在队里，这一轮结束就发出）" : ""}`, dispatch: followed });
+    } catch (e: any) {
+      // 投递结果未知时不说「没追加进去」：它可能已经在跑了，结论照常带回，也不要让人重发
+      if (e?.outcomeUnknown === true) say({ ...base, text: `不确定有没有追加进「${plan.task.title}」，不要重发，结论会照常带回。`, dispatch: followed });
+      else say({ ...base, error: true, text: `没追加进去：${errText(e)}` });
+    }
+    return;
+  }
+  try {
+    const images = loadAssistantImages(user);
+    const task = await dispatchTask({ dir: plan.role.dir, prompt: plan.instruction, role: plan.role.id, ordinary: true, ...(images.length ? { images } : {}) });
+    // t.task 存的是模型写的指令。派发入口过 vertical 的字段白名单，带不进去，只能派完立刻补；收割要等任务结束，赶得上
+    if (modelWritten) updateTask(task.id, { modelInput: true });
+    say({ ...base, text: plan.reply || `交给 ${plan.role.name} 了`,
+      dispatch: { taskId: task.id, roleId: plan.role.id, roleName: plan.role.name, project: task.project, mode: "new" } });
+  } catch (e) {
+    say({ ...base, error: true, text: `没派出去（${plan.role.name}）：${errText(e)}` });
+  }
+}
+const errText = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/\s+/g, " ").slice(0, 200);
+
+let reportSweeping = false;
+/** 扫一遍派出去还没带回结论的任务（daemon 定时跑）。电平触发：daemon 重启后接着扫，不会漏；一条派发只带回一次。
+ *  判定和主会话是同一份（command-report.ts）：看那条命令的终态，不看消息时间戳 */
+export async function sweepAssistantReports(injected?: CommandDeps, root = DATA, nowMs = Date.now()): Promise<number> {
+  if (reportSweeping) return 0;
+  reportSweeping = true;
+  let added = 0;
+  try {
+    let deps = injected;
+    const getDeps = async () => (deps ??= await realCommandDeps(root));
+    // 主会话的在途：重启后第一次巡检先按 bridge 找回来（测试注入 deps 时不自动找，由用例显式调 recoverOrgPending）
+    if (!injected && !orgRecovered.has(root)) await recoverOrgPending(await getDeps(), root, nowMs);
+    if (orgSet(root).size) added += await sweepOrgMainTurns(await getDeps(), root, nowMs);
+    added += await sweepStrayCards(getDeps, root, nowMs);
+    added += await sweepStrayAsks(getDeps, root, nowMs);
+    const candidates = await sweepRoleProposals(root, nowMs).catch((e) => { log(`assistant: 核对角色建议失败 ${errText(e)}`); return []; });
+    const all = readThread(root);
+    const proposalIds = new Set(all.flatMap((m) => m.roleProposal ? [m.roleProposal.id] : []));
+    const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
+    for (const { proposal, at } of candidates) {
+      const user = users.get(proposal.id);
+      if (!user || proposalIds.has(proposal.id) || orgSet(root).has(proposal.id)) continue;
+      reply(roleProposalMessage(proposal, at), user.origin, root);
+      added++;
+    }
+    const reported = new Set(all.map((m) => m.reportFor).filter(Boolean));
+    const open = all.filter((d) => d.dispatch && !reported.has(d.id) && nowMs - (Date.parse(d.ts) || 0) <= REPORT_MAX_AGE_MS);
+    if (!open.length) return added;   // 绝大多数时候没有在途的，不用碰会话和 journal
+    const byId = new Map(all.map((m) => [m.id, m]));
+    // 主会话派的：结论已由 sweepRequests 按命令终态写进台账，这里只投影（一条请求只带回一次）
+    const viaLedger = open.filter((d) => d.dispatch!.requestId), direct = open.filter((d) => !d.dispatch!.requestId);
+    if (viaLedger.length) {
+      const ledger = new Map(readLedger(root).map((r) => [r.id, r]));
+      for (const d of viaLedger) {
+        const r = ledger.get(d.dispatch!.requestId!);
+        if (!r?.outcome) continue;
+        const { taskId, roleName, project } = d.dispatch!;
+        reply({
+          id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report || "", replyTo: d.replyTo, reportFor: d.id,
+          report: { taskId, roleName, project, outcome: r.outcome, ...(r.truncated ? { truncated: true } : {}) },
+        }, d.replyTo ? byId.get(d.replyTo)?.origin : undefined, root);
+        added++;
+      }
+    }
+    if (!direct.length) return added;
+    const tasks = (await getDeps()).tasks();
+    for (const d of direct) {
+      const { taskId, roleName, project, mode, mutationId } = d.dispatch!;
+      const t = tasks.find((x) => x.id === taskId);
+      // 升级前追加的那句没有记命令身份，对不上是哪一轮：如实说，不拿别的轮次充数
+      const id = mutationId ?? (mode === "new" ? `dispatch:${taskId}` : "");
+      const r = !t ? { outcome: "failed" as const, report: "这个任务已经不在了，结果带不回来。" }
+        : !id ? { outcome: "unknown" as const, report: "这句是升级前追加的，分不清哪一轮是它的结果，去任务里看看。" }
+        : await judgeCommand(await getDeps(), t, id, nowMs - (Date.parse(d.ts) || 0));
+      if (!r) continue;
+      reply({
+        id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report, replyTo: d.replyTo, reportFor: d.id,
+        report: { taskId, roleName, project, outcome: r.outcome, ...("truncated" in r && r.truncated ? { truncated: true } : {}) },
+      }, d.replyTo ? byId.get(d.replyTo)?.origin : undefined, root);
+      added++;
+    }
+  } finally { reportSweeping = false; }
+  return added;
+}
+
+// ---- Ownward 主会话的一轮 → 主对话里的回话 ----
+const cardLabel = (c: AssistantDispatch, title?: string) => c.mode === "new" ? `交给 ${c.roleName || c.roleId || "角色"} 了` : `追加到「${title || c.taskId}」`;
+/**
+ * 纯函数：org-main 这一轮到终态（judgeCommand 的结果）+ 这一轮的派发 / 追加（台账里 userMsgId = 这句的条目）→ 要追加的回话。
+ * - 办完：第一条带这一轮最后一句（report 原文）和第一张卡，其余每张卡一条；没派活就一条纯文字
+ * - 正常结束但没说话、却派了活：不算失败，用卡兜住（第一条写「交给 X 了」）
+ * - 失败 / 被停 / 结果未知：先一条 error 说原因（规则 9），派出去的照样各一张卡（任务是真开出去了的）
+ * 派发没开出来的（台账没有 taskId）不出卡：工具当场报错给了主会话，它会自己说
+ * - 这一轮调过 ask_user（asks 里 userMsgId = 这句的）：每张卡一条，排在最后；正常结束但没说话、只问了问题也不算失败
+ */
+export function orgTurnReplies(userId: string, r: { outcome: CommandOutcome; report: string }, requests: readonly MainRequest[], tasks: readonly Pick<WorkTask, "id" | "roleId" | "roleName" | "project" | "title" | "task">[], nowMs: number, asks: readonly Pick<AskRecord, "id" | "userMsgId" | "questions">[] = [], proposal?: RoleProposalView): AssistantMsg[] {
+  const ts = new Date(nowMs).toISOString();
+  const cards = requests.filter((q) => q.userMsgId === userId && q.taskId).map((q) => {
+    const t = tasks.find((x) => x.id === q.taskId);
+    const card: AssistantDispatch = {
+      taskId: q.taskId!, ...(q.roleId || t?.roleId ? { roleId: q.roleId || t?.roleId } : {}), ...(t?.roleName ? { roleName: t.roleName } : {}), ...(t?.project ? { project: t.project } : {}),
+      mode: q.kind === "start" ? "new" : "follow", ...(q.kind === "continue" && q.mutationId ? { mutationId: q.mutationId } : {}), requestId: q.id,
+    };
+    return { card, title: String(t?.title || t?.task || "").split("\n")[0].slice(0, 60) };
+  });
+  const msg = (extra: Partial<AssistantMsg> & { text: string }): AssistantMsg => ({ id: newId(), role: "assistant", ts, replyTo: userId, ...extra });
+  const asked = asks.filter((a) => a.userMsgId === userId).map((a) => askCardMsg(a, ts, userId));
+  if (proposal?.id === userId) asked.push(roleProposalMessage(proposal, ts));
+  const ok = r.outcome === "done" || (r.outcome === "failed" && r.report === NO_CONCLUSION && (cards.length > 0 || asked.length > 0));
+  if (ok) {
+    if (!cards.length) return [...(r.outcome === "done" ? [msg({ text: r.report })] : []), ...asked];
+    return [...cards.map((c, i) => msg({ text: i === 0 && r.outcome === "done" ? r.report : cardLabel(c.card, c.title), dispatch: c.card })), ...asked];
+  }
+  return [msg({ text: r.report, error: true }), ...cards.map((c) => msg({ text: cardLabel(c.card, c.title), dispatch: c.card })), ...asked];
+}
+function roleProposalMessage(p: RoleProposalView, ts: string): AssistantMsg {
+  return { id: `role-proposal-${p.id}`, role: "assistant", ts, replyTo: p.id, text: roleProposalText(p), roleProposal: p };
+}
+/** 一张 ask_user 卡在主对话里的那条回话：正文是纯文本兜底（移动端 / 飞书照着打字回答），网页按 askUser 画成卡 */
+export function askCardMsg(a: Pick<AskRecord, "id" | "questions">, ts: string, replyTo?: string): AssistantMsg {
+  return { id: newId(), role: "assistant", ts, ...(replyTo ? { replyTo } : {}), text: askFallbackText(a.questions), askUser: { id: a.id, questions: a.questions, modelInput: true } };
+}
+
+/** daemon 重启后：没下文、也不在老路径处理中的那几句，bridge / 队列里有 assistant:<id> 的命令 = 还在主会话手里，记回在途。
+ *  查不到命令的照今天的 orphan 处理（界面给重发，飞书来的启动时补一句）。每个数据根只找一次 */
+export async function recoverOrgPending(deps: CommandDeps, root = DATA, nowMs = Date.now()): Promise<number> {
+  orgRecovered.add(root);   // 先占位（assistantState 每 1.5s 可能并发触发），失败再放开让下次重试（评审 L5）
+  try { return await recoverOrgPendingInner(deps, root, nowMs); } catch (e) { orgRecovered.delete(root); throw e; }
+}
+async function recoverOrgPendingInner(deps: CommandDeps, root: string, nowMs: number): Promise<number> {
+  const all = readThread(root), answered = new Set(all.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!)), busy = inFlight(root);
+  const cands = all.filter((u) => u.role === "user" && !answered.has(u.id) && !busy.has(u.id) && nowMs - (Date.parse(u.ts) || 0) <= REPORT_MAX_AGE_MS);
+  if (!cands.length) return 0;
+  const org = orgMainTask(deps.tasks()), session = org ? deps.session(org) : null;
+  if (!session) return 0;
+  let n = 0;
+  for (const u of cands) {
+    const mid = `assistant:${u.id}`;
+    if (deps.queued(session.id, mid) || deps.command(session.id, mid)) { orgSet(root).add(u.id); n++; }
+  }
+  if (n) log(`assistant: 重启后找回 ${n} 句还在主会话手里的话`);
+  return n;
+}
+
+/** 发给主会话的那几句：命令到终态就把这一轮投影成回话（orgTurnReplies），走 reply 照常送回飞书。
+ *  没下发（被撤回 / /new 清掉）或主会话不在了：不再在途，照 orphan 处理——工作台给重发，飞书来的补一句请重发（手机上没有重发键） */
+export async function sweepOrgMainTurns(deps: CommandDeps, root = DATA, nowMs = Date.now()): Promise<number> {
+  const mine = orgSet(root);
+  if (!mine.size) return 0;
+  const all = readThread(root), byId = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
+  const answered = new Set(all.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!));
+  const tasks = deps.tasks(), org = orgMainTask(tasks);
+  let added = 0, ledger: MainRequest[] | null = null, asks: AskRecord[] | null = null;
+  const lost = (u: AssistantMsg | undefined, why: string) => {
+    if (!u) return;
+    mine.delete(u.id);
+    log(`assistant: ${u.id} 在主会话里没有下文（${why}），按 orphan 处理`);
+    if (u.origin) { reply({ id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), replyTo: u.id, error: true, text: `这句没送到 ${assistantName()} 主会话（${why}），请重发一遍。` }, u.origin, root); added++; }
+  };
+  for (const id of [...mine]) {
+    const u = byId.get(id);
+    if (!u || answered.has(id)) { mine.delete(id); continue; }
+    if (!org) { lost(u, "主会话不在了"); continue; }
+    const age = nowMs - (Date.parse(u.ts) || 0);
+    let r: Awaited<ReturnType<typeof judgeCommand>>;
+    try { r = await judgeCommand(deps, org, `assistant:${id}`, age); }
+    catch (e) { log(`assistant: 判主会话这一轮 ${id} 出错 ${errText(e)}，下一轮再看`); continue; }
+    if (!r) continue;
+    if (r.outcome === "cancelled" || !deps.session(org)) { lost(u, r.outcome === "cancelled" ? "被撤回或会话被重置" : "主会话没有会话记录"); continue; }
+    mine.delete(id);
+    ledger ??= readLedger(root);
+    asks ??= readAsks(root).filter((a) => a.orgTaskId === org.id);
+    let proposal: RoleProposalView | undefined;
+    try { proposal = roleProposal(id, root); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
+    for (const m of orgTurnReplies(id, r, ledger.filter((q) => q.mainTaskId === org.id), tasks, nowMs, asks, proposal)) { reply(m, u.origin, root); added++; }
+  }
+  return added;
+}
+
+/** 主会话在「不是这句 user 的那一轮」里派的活（consult 迟到的答复引出的补充轮、那句话已经投影过之后的轮次、
+ *  不是用户的话引起的轮次）：sweepOrgMainTurns 不会再给它们出卡，这里补一张，不然派出去了用户看不见（规则 9）。
+ *  这句话还在主会话手里的不碰（这一轮收尾时一起出）。台账没变（mtime）就不重读 */
+const strayChecked = new Map<string, number>();
+/** 这句话已经成了 orphan、不会再有那一轮的回话：不在途、这个数据根启动后已经找回过一次、发出超过 LOST_AFTER。
+ *  补卡时它的「主回合还没投影」就不再等（工作台来的话丢了没有回话，以前会一直等到 7 天窗口过去，卡永远不出——评审 L4） */
+const orphaned = (u: AssistantMsg, mine: ReadonlySet<string>, root: string, nowMs: number) =>
+  !mine.has(u.id) && orgRecovered.has(root) && nowMs - (Date.parse(u.ts) || 0) > LOST_AFTER_MS;
+async function sweepStrayCards(getDeps: () => Promise<CommandDeps>, root: string, nowMs: number): Promise<number> {
+  let mtime = 0;
+  try { mtime = statSync(join(root, "roles", "main-requests.jsonl")).mtimeMs; } catch { return 0; }
+  if (strayChecked.get(root) === mtime) return 0;
+  const all = readThread(root), carded = new Set(all.map((m) => m.dispatch?.requestId).filter(Boolean)), mine = orgSet(root);
+  const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
+  const stray = readLedger(root).filter((q) => q.taskId && !carded.has(q.id) && nowMs - (Date.parse(q.at) || 0) <= REPORT_MAX_AGE_MS);
+  if (!stray.length) { strayChecked.set(root, mtime); return 0; }
+  const tasks = (await getDeps()).tasks(), org = tasks.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasks.findLast((t) => t.kind === "org-main");
+  let added = 0, deferred = false;
+  for (const q of stray) {
+    if (!org || q.mainTaskId !== org.id) continue;
+    if (q.userMsgId && mine.has(q.userMsgId)) { deferred = true; continue; }
+    const u = q.userMsgId ? users.get(q.userMsgId) : undefined;
+    // 这句话的主回合还没投影（重启后还没找回、或刚发出）：等它那一轮一起出卡，不抢在正文前面；已经是 orphan 的不等，卡挂在它下面
+    if (u && !all.some((m) => m.role === "assistant" && m.replyTo === u.id) && !orphaned(u, mine, root, nowMs)) { deferred = true; continue; }
+    for (const m of orgTurnReplies(q.userMsgId || "", { outcome: "failed", report: NO_CONCLUSION }, [{ ...q, userMsgId: q.userMsgId || "" }], tasks, nowMs)) {
+      reply({ ...m, ...(u ? {} : { replyTo: undefined }) }, u?.origin, root);
+      added++;
+    }
+  }
+  if (!deferred) strayChecked.set(root, mtime);
+  return added;
+}
+
+/** 主会话在「不是这句 user 的那一轮」里调的 ask_user（迟到答复引出的补充轮、那句话已经投影过之后、不是用户的话引起的轮次）：
+ *  sweepOrgMainTurns 不会再出这张卡，这里补（同 sweepStrayCards 的规矩：这句还在主会话手里、或它的主回合还没投影的先等）。台账没变（mtime）就不重读 */
+const strayAsksChecked = new Map<string, number>();
+async function sweepStrayAsks(getDeps: () => Promise<CommandDeps>, root: string, nowMs: number): Promise<number> {
+  let mtime = 0;
+  try { mtime = statSync(asksFile(root)).mtimeMs; } catch { return 0; }
+  if (strayAsksChecked.get(root) === mtime) return 0;
+  const all = readThread(root), carded = new Set(all.map((m) => m.askUser?.id).filter(Boolean)), mine = orgSet(root);
+  const stray = readAsks(root).filter((a) => !carded.has(a.id) && nowMs - (Date.parse(a.at) || 0) <= REPORT_MAX_AGE_MS);
+  if (!stray.length) { strayAsksChecked.set(root, mtime); return 0; }
+  const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
+  const tasksForAsk = (await getDeps()).tasks(), org = tasksForAsk.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasksForAsk.findLast((t) => t.kind === "org-main");
+  let added = 0, deferred = false;
+  for (const a of stray) {
+    if (!org || a.orgTaskId !== org.id) continue;
+    if (a.userMsgId && mine.has(a.userMsgId)) { deferred = true; continue; }
+    const u = a.userMsgId ? users.get(a.userMsgId) : undefined;
+    if (u && !all.some((m) => m.role === "assistant" && m.replyTo === u.id) && !orphaned(u, mine, root, nowMs)) { deferred = true; continue; }
+    reply(askCardMsg(a, new Date(nowMs).toISOString(), u?.id), u?.origin, root);
+    added++;
+  }
+  if (!deferred) strayAsksChecked.set(root, mtime);
+  return added;
+}
+
+/** 角色时间线里「开新任务」：直接派给这个角色（人自己点的，不过模型）。同一道 allowedRoots 闸、权限逐条审批 */
+export async function dispatchToRole(roleId: string, text: string, images?: unknown): Promise<{ ok: boolean; msg: string; taskId?: string }> {
+  const t = String(text || "").trim();
+  if (!t) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发" : "内容为空" };
+  const v = validateImageInputs(images);
+  if ("msg" in v) return { ok: false, msg: v.msg };
+  const role = roleBriefs().find((r) => r.id === roleId);
+  if (!role) return { ok: false, msg: "这个角色现在不可用（可能已归档）" };
+  try {
+    const pics = v.images.map((im) => ({ media_type: im.mediaType, data: im.bin.toString("base64") }));
+    const task = await dispatchTask({ dir: role.dir, prompt: t, role: role.id, ordinary: true, ...(pics.length ? { images: pics } : {}) });
+    return { ok: true, msg: `已派给 ${role.name}`, taskId: task.id };
+  } catch (e) { return { ok: false, msg: `没派出去：${errText(e)}` }; }
+}
+
+/** 选角色卡上点了某个角色：用那张卡里存的 instruction 派给它。卡只能被回应一次 */
+export async function assistantChoose(askId: string, roleId: string): Promise<{ ok: boolean; msg: string }> {
+  const all = readThread();
+  const ask = all.find((m) => m.id === askId && m.ask);
+  if (!ask?.ask) return { ok: false, msg: "这张卡不存在" };
+  if (all.some((m) => m.resolves === askId)) return { ok: false, msg: "这张卡已经处理过了" };
+  const role = roleBriefs().find((r) => r.id === roleId);
+  if (!role) return { ok: false, msg: "这个角色现在不可用（可能已归档）" };
+  await execute({ kind: "dispatch", role, instruction: ask.ask.instruction, reply: "" }, ask.replyTo || ask.id, askId);
+  return { ok: true, msg: `交给 ${role.name}` };
+}

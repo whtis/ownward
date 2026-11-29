@@ -1,0 +1,217 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { projectAssistantControl } from "./assistant-control.ts";
+import { judgeCommand, realCommandDeps } from "./command-report.ts";
+import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/bridge-store.ts";
+import { SessionInputQueueStore, parseQueued } from "./kernel/sessions/input-queue.ts";
+import { SessionRepository } from "./sessions/repository.ts";
+import type { RunnerEventRecord } from "./runner/journals.ts";
+
+const now = Date.UTC(2026, 10, 26, 3);
+const command: BridgeCommand = {
+  commandId: "turn-a", runId: "run-a", sessionId: "org", taskId: "main", providerId: "claude", kind: "send-input",
+  inputHash: "hash", cursor: 0, terminal: false, clientMutationId: "assistant:old", createdAt: new Date(now - 360_000).toISOString(),
+};
+const queued = parseQueued("still queued", [], "assistant:next", true);
+const projection = { commands: [command], queued: [queued], events: [], now };
+const expectedQueue = [{ queueId: queued.id, messageId: "next" }];
+
+test("assistant distinguishes an empty Runner from unavailable ownership and a live turn", () => {
+  expect(projectAssistantControl({ ...projection, activeIds: new Set() })).toEqual({ queued: expectedQueue, stalled: { commandId: "turn-a", messageId: "old" } });
+  expect(projectAssistantControl({ ...projection, activeIds: null })).toEqual({ queued: expectedQueue });
+  const approval: RunnerEventRecord = {
+    ...command, schemaVersion: 1, eventId: "request", sequence: 1, type: "approval-requested", approvalRequestId: "ask-a", at: new Date(now).toISOString(),
+  };
+  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [approval] })).toEqual({ queued: expectedQueue, active: { commandId: "turn-a", messageId: "old", waiting: true } });
+  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [{ ...approval, type: "completed" }] })).toEqual({ queued: expectedQueue });
+});
+
+test("an unsent reply is still pending while a rejected queue batch awaits restoration", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-as-queue-"));
+  try {
+    const task = { id: "task" } as Parameters<typeof judgeCommand>[1];
+    const session = new SessionRepository(root).reserve({ taskId: task.id, providerId: "claude", cwd: root });
+    const store = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root);
+    const row = parseQueued("排队消息", [], "assistant:queued", true);
+    store.push(session.id, row);
+    store.beginBatch(session.id, "queued-command");
+    const { command } = bridge.reserve({ taskId: task.id, sessionId: session.id, providerId: "claude", kind: "start-run", serializedInput: "{}",
+      clientMutationId: row.clientMutationId, identity: { commandId: "queued-command", runId: "queued-run" } });
+    bridge.abandon(command.commandId, "RUNNER_BREAKER_PAUSED");
+    const deps = await realCommandDeps(root);
+    const outcome = () => judgeCommand(deps, task, "assistant:queued", 360_000);
+    expect(await outcome()).toBeNull();
+    store.settleBatch(session.id, command.commandId, true);
+    expect(await outcome()).toBeNull();
+    expect(store.list(session.id).map((m) => m.id)).toEqual([row.id]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("paused org-main can withdraw its exact unsent message and drain an old reservation without dispatching it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-as-control-"));
+  const importPath = (file: string) => JSON.stringify(join(import.meta.dir, file));
+  const script = `
+    import { expect, test } from "bun:test";
+    import { mkdirSync, readFileSync, writeFileSync } from "fs";
+    import { join } from "path";
+    import { cfg, DATA } from ${importPath("util.ts")};
+    import { createBreaker } from ${importPath("heartbeat-breaker.ts")};
+    import { SessionRunnerBridgeStore } from ${importPath("kernel/sessions/bridge-store.ts")};
+    import { SessionInputQueueStore, parseQueued } from ${importPath("kernel/sessions/input-queue.ts")};
+    import { ensureRunnerCapability } from ${importPath("runner/capability.ts")};
+    import { RunnerServer } from ${importPath("runner/server.ts")};
+    import { RunnerCommandJournal, RunnerEventJournal } from ${importPath("runner/journals.ts")};
+    import { assistantSend, PAYLOAD_TEXT } from ${importPath("assistant.ts")};
+    import { SessionRepository } from ${importPath("sessions/repository.ts")};
+    test("isolated assistant API", async () => {
+    const portReservation = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    cfg.dashboard = { port: portReservation.port, listen: "all" };
+    portReservation.stop(true);
+    cfg.assistant = { mode: "session" };
+    cfg.notify = { macos: false, lark: false };
+    cfg.verticals = { dev: { enabled: false }, strategy: { enabled: false }, externalPaths: [] };
+    writeFileSync(join(DATA, "tasks.json"), JSON.stringify([{ id: "org", kind: "org-main", mode: "claude-bg", status: "done", cwd: DATA }]));
+    const session = new SessionRepository(DATA).reserve({ taskId: "org", providerId: "claude", cwd: DATA });
+    const bridge = new SessionRunnerBridgeStore(DATA);
+    const { command } = bridge.reserve({ taskId: "org", sessionId: session.id, providerId: "claude", kind: "send-input", serializedInput: "{}", clientMutationId: "assistant:old" });
+    const bridgePath = join(DATA, "session-runner-bridge.json");
+    const raw = JSON.parse(readFileSync(bridgePath, "utf8"));
+    raw.commands[0].createdAt = new Date(Date.now() - 360_000).toISOString();
+    writeFileSync(bridgePath, JSON.stringify(raw));
+    const queue = new SessionInputQueueStore(DATA), queued = parseQueued("还在排队的话", [], "assistant:next", true);
+    queue.push(session.id, queued);
+    mkdirSync(join(DATA, "assistant"));
+    const thread = join(DATA, "assistant", "thread.jsonl");
+    const at = new Date().toISOString();
+    const answers = { askId: "ask-1", picks: [{ id: "scope", labels: ["网页"] }] };
+    const ask = { id: "ask-1", modelInput: true, questions: [{ id: "scope", question: "改哪端？", options: [{ label: "网页", description: "仅网页" }, { label: "全部", description: "三端" }] }] };
+    writeFileSync(thread, [
+      { id: "old", role: "user", text: "旧请求", ts: at },
+      { id: "old-reply", role: "assistant", error: true, replyTo: "old", text: "旧请求失败", ts: at },
+      { id: "ask-msg", role: "assistant", replyTo: "old", text: "有一个问题", ts: at, askUser: ask },
+      { id: "next", role: "user", text: queued.text, ts: new Date(Date.now() + 1).toISOString(), answers },
+    ].map((row) => JSON.stringify(row)).join("\\n") + "\\n");
+    const breaker = createBreaker(join(DATA, "heartbeat"));
+    breaker.noteFailure("runner", "401 unauthorized");
+    ensureRunnerCapability(DATA);
+    let executed = 0;
+    const runner = new RunnerServer(DATA, () => ({ async *execute(command) {
+      executed++;
+      const identity = { commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };
+      yield { ...identity, eventId: command.commandId + ":start", type: "started", at: new Date().toISOString() };
+      yield { ...identity, eventId: command.commandId + ":done", type: "completed", at: new Date().toISOString() };
+    } }), { breaker });
+    runner.start();
+    const { startServer } = await import(${importPath("server.ts")});
+    const server = startServer(), base = "http://127.0.0.1:" + server.port;
+    const token = readFileSync(join(DATA, "secrets", "api-token.txt"), "utf8").trim();
+    const auth = { authorization: "Bearer " + token };
+    const snapshot = () => fetch(base + "/api/assistant", { headers: auth }).then((r) => r.json());
+    const post = async (path, body, headers = auth) => {
+      const r = await fetch(base + path, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() };
+    };
+    const control = "/api/assistant/control", send = "/api/assistant/send";
+    const commands = new RunnerCommandJournal(DATA), events = new RunnerEventJournal(DATA);
+    const waitFor = async (read) => {
+      for (let i = 0; i < 200; i++) {
+        const item = await read();
+        if (item) return item;
+        await Bun.sleep(10);
+      }
+      throw new Error("assistant fixture state did not settle");
+    };
+    try {
+      const before = await snapshot();
+      expect(before.control).toEqual({ queued: [{ queueId: queued.id, messageId: "next" }], stalled: { commandId: command.commandId, messageId: "old" } });
+      expect(before.breaker).toMatchObject({ status: "paused", reason: "登录认证失效" });
+      expect(before.messages.find((m) => m.id === "ask-msg").askUser.answer.msgId).toBe("next");
+      expect(await post(control, { action: "withdraw", target: queued.id }, {})).toMatchObject({ status: 403, body: { errorCode: "HUMAN_ONLY" } });
+      expect(await post(control, { action: "stop", target: command.commandId })).toMatchObject({ status: 409, body: { errorCode: "SESSION_RUN_CHANGED" } });
+      expect(await post(control, { action: "resolve", target: command.commandId })).toMatchObject({ status: 400 });
+      expect(await post(control, { action: "withdraw", target: "wrong-id" })).toMatchObject({ status: 409, body: { errorCode: "ASSISTANT_TURN_CHANGED" } });
+      expect(await post(control, { action: "withdraw", target: queued.id })).toMatchObject({ status: 200, body: { ok: true } });
+      expect(await post(control, { action: "withdraw", target: queued.id })).toMatchObject({ status: 409 });
+      expect(await post(control, { action: "resolve", target: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ status: 200, body: { ok: true } });
+      expect(await post("/api/action", { action: "breaker-reset", incidentId: before.breaker.incidentId })).toMatchObject({ status: 200, body: { ok: true } });
+      const after = await snapshot();
+      expect(after.control).toBeUndefined();
+      expect(after.breaker).toBeUndefined();
+      expect(after.messages.filter((m) => m.replyTo === "old").map((m) => m.id)).toEqual(["old-reply", "ask-msg"]);
+      expect(after.messages.find((m) => m.id === "ask-msg").askUser.answer).toBeUndefined();
+      expect(after.messages.find((m) => m.id === "next").delivery).toBe("withdrawn");
+      expect(after.messages.filter((m) => m.replyTo === "next")).toMatchObject([{ text: "已撤回排队消息", delivery: "withdrawn" }]);
+      expect(queue.list(session.id)).toEqual([]);
+      expect(bridge.list(session.id)).toMatchObject([{ commandId: command.commandId, terminal: true, disposition: "unknown-outcome" }]);
+      expect(commands.readStrict()).toEqual([]);
+      expect(executed).toBe(0);
+
+      const sentAnswer = await post(send, { text: "", clientMutationId: "new-answer", answers });
+      expect(sentAnswer.status).toBe(200);
+      expect(typeof sentAnswer.body.id).toBe("string");
+      expect(sentAnswer.body.id).not.toBe("next");
+      expect((await snapshot()).messages.find((m) => m.id === "ask-msg").askUser.answer.msgId).toBe(sentAnswer.body.id);
+      const complete = (messageId) => waitFor(() => {
+        const cmd = bridge.list(session.id).find((entry) => entry.clientMutationId === "assistant:" + messageId);
+        return cmd?.terminal && events.readStrict().some((row) => row.commandId === cmd.commandId && row.type === "completed");
+      });
+      await complete(sentAnswer.body.id);
+
+      // Admission and async delivery use the same assistantSend path as HTTP. Trip
+      // after admission, before the async handler can issue the Runner command.
+      const full = "字".repeat(PAYLOAD_TEXT) + "必须保留的结尾";
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+      const accepted = assistantSend(full, "race", undefined, [{ media_type: "image/png", data: png }]);
+      expect(accepted.ok).toBe(true);
+      expect(typeof accepted.id).toBe("string");
+      breaker.noteFailure("runner", "401 unauthorized");
+      const rejected = await waitFor(async () => {
+        const state = await snapshot();
+        return state.messages.some((m) => m.replyTo === accepted.id && m.delivery === "breaker-rejected") && state;
+      });
+      const original = rejected.messages.find((m) => m.id === accepted.id);
+      expect(original.delivery).toBe("breaker-rejected");
+      expect(original.text).not.toBe(full);
+      expect(original.images).toHaveLength(1);
+      expect(executed).toBe(1);
+      expect(await post(send, { text: original.text, resendOf: original.id })).toMatchObject({ status: 400, body: { errorCode: "RUNNER_BREAKER_PAUSED" } });
+      expect(await post("/api/action", { action: "breaker-reset", incidentId: rejected.breaker.incidentId })).toMatchObject({ status: 200 });
+      const retried = await post(send, { text: original.text, resendOf: original.id, clientMutationId: "retry-1" });
+      expect(retried.status).toBe(200);
+      expect(typeof retried.body.id).toBe("string");
+      const secondClick = await post(send, { text: original.text, resendOf: original.id, clientMutationId: "retry-2" });
+      expect(secondClick.body.id).toBe(retried.body.id);
+      const stored = readFileSync(thread, "utf8").trim().split("\\n").map((line) => JSON.parse(line));
+      expect(stored.filter((m) => m.resendOf === original.id)).toMatchObject([{ id: retried.body.id, text: full, images: original.images }]);
+      await complete(retried.body.id);
+      expect(executed).toBe(2);
+
+      const { command: durable } = bridge.reserve({ taskId: "org", sessionId: session.id, providerId: "claude", kind: "send-input", serializedInput: "{}", clientMutationId: "assistant:durable" });
+      const identity = { commandId: durable.commandId, runId: durable.runId, sessionId: durable.sessionId, providerId: durable.providerId };
+      commands.accept({ ...identity, kind: durable.kind, input: "{}" });
+      events.append({ ...identity, eventId: "manual-start", type: "started", at });
+      events.append({ ...identity, eventId: "manual-terminal", type: "completed", at });
+      runner.stop();
+      expect(await post(control, { action: "resolve", target: durable.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ status: 200, body: { msg: "已同步轮次结果" } });
+      expect(bridge.list(session.id).find((m) => m.commandId === durable.commandId)).toMatchObject({ terminal: true });
+      const { command: offline } = bridge.reserve({ taskId: "org", sessionId: session.id, providerId: "claude", kind: "send-input", serializedInput: "{}", clientMutationId: "assistant:offline" });
+      const latestBridge = JSON.parse(readFileSync(bridgePath, "utf8"));
+      latestBridge.commands.find((entry) => entry.commandId === offline.commandId).createdAt = new Date(Date.now() - 360_000).toISOString();
+      writeFileSync(bridgePath, JSON.stringify(latestBridge));
+      expect((await snapshot()).control?.stalled).toEqual({ commandId: offline.commandId, messageId: "offline" });
+      expect(await post(control, { action: "resolve", target: offline.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ status: 200, body: { ok: true } });
+    } finally { server.stop(true); runner.stop(); }
+    });
+  `;
+  try {
+    const testScript = join(root, "fixture.test.ts");
+    await Bun.write(testScript, script);
+    const proc = Bun.spawn([process.execPath, "test", testScript], {
+      env: { ...process.env, OWNWARD_DATA_ROOT: root, OWNWARD_CONFIG_ROOT: root }, stdout: "pipe", stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, stdout + stderr).toBe(0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 15_000);

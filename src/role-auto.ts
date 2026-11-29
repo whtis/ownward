@@ -25,10 +25,10 @@ import { projectIdentity, type ProjectIdentity } from "./project-identity.ts";
 import { domainReadme, isDomainReadme, recentLogTitles } from "./project-knowledge.ts";
 import { ensureProjectHome } from "./project-memory.ts";
 import { wrapRoleContext } from "./role-context.ts";
+import { pluginSkillContextForRole } from "./plugins/loader.ts";
 import {
-  activeVault, createRole, listRoles, resolveRole, roleIdInUse, roleKindLabel, roleMemoryPack, ROLE_ID_RE, updateRole,
-  type Fail, type Result, type Role,
-} from "./roles.ts";
+  activeVault, createRole, listRoles, resolveRole, roleIdInUse, roleKindLabel, roleMemoryPack, ROLE_ID_RE, taskMemory, updateRole,
+  type Fail, type Result, type Role } from "./roles.ts";
 import { cfg, DATA, log } from "./util.ts";
 
 const fail = (code: Fail["code"], msg: string): Fail => ({ ok: false, code, msg });
@@ -57,20 +57,19 @@ export function useRoleAutoForTest(opts: { identity?: (dir: string) => ProjectId
   matchQueue.length = 0;
 }
 
-/** vault 本身（及其里面的仓库）不是项目：vault 常常就是个 git 仓库，任务把它加成附加目录时
- *  会被认成「tis-brain」这种项目，再配一个 Owner、拉一个「ownward + tis-brain」跨项目角色——
- *  记忆仓库给自己配角色，读的是一个不存在的 projects/<vault 名>/。2026-10 生产数据里实撞。 */
-function projectOf(dir: string): ProjectIdentity | null {
-  const id = identityOf(dir);
-  if (!id) return null;
-  // 两种写法都比：项目根是 realpath，配置里的 vault 根可能经过软链（macOS 的 /var → /private/var 就是一例）
+/** vault 及其中的目录不能作为角色项目或工作目录。路径可能经过软链（例如 macOS 的 /var）。 */
+export function isWithinRoleVault(dir: string): boolean {
   const raw = activeVault().root;
-  let real = raw;
-  try { real = realpathSync(raw); } catch { /* vault 还没建：按原路径比 */ }
-  return isWithin(raw, id.root) || isWithin(real, id.root) ? null : id;
+  if (isWithin(raw, dir)) return true;
+  try { return isWithin(realpathSync(raw), dir); } catch { return false; }
 }
 
-/** 与 web/roles.js 的 ROLE_COLORS 同一组：自动角色按 slug 稳定取色，同一个项目每次都是同一个颜色 */
+function projectOf(dir: string): ProjectIdentity | null {
+  const id = identityOf(dir);
+  return id && !isWithinRoleVault(id.root) ? id : null;
+}
+
+/** 与 web/src/roles/page-model.ts 的 ROLE_COLORS 同一组：自动角色按 slug 稳定取色，同一个项目每次都是同一个颜色 */
 const COLORS = ["#5b8def", "#4fb391", "#c07ae0", "#e0925b", "#e06b7a", "#4fb0c0", "#9a8ce0", "#7f8a99"];
 function colorFor(key: string): string {
   let h = 0;
@@ -150,13 +149,11 @@ export function findCoveringRole(scope: Scope, ids: ProjectIdentity[], roles: Ro
 const OWNER_INSTRUCTIONS = (label: string) => [
   `负责 ${label} 的端到端交付：弄清现状、实现、验证，守住已知陷阱和既有决策。`,
   "开工前先看项目记忆（README / 决策 / 近期工作日志）；记忆可能过时，与代码、命令输出冲突时以事实为准。",
-  "做完在最后的回复里单列「值得记住的」：新踩的坑、拍板的决定、部署与排障方式——会被收割进项目日志，下次接手就读得到。",
 ].join("\n");
 
 const CROSS_INSTRUCTIONS = (labels: string[]) => [
   `负责 ${labels.join("、")} 之间的跨项目工作：接口与数据约定、联动改动、发布先后顺序。`,
   "每个项目自己的事实以各自的项目记忆为准；拿不准改动会波及哪边时，先说出来再动手。",
-  "做完在最后的回复里单列「值得记住的」，会被收割进项目日志。",
 ].join("\n");
 
 /** Owner 的名字用远程仓库名（比目录名有辨识度）；但一个远程可能有好几份检出（internal / ownward-public
@@ -190,7 +187,7 @@ function maintain(role: Role, id: ProjectIdentity): Role {
 }
 
 /** 项目的 Owner：有就用（自动建的顺手维护），没有就建；人归档过的不自动顶替 */
-export function ensureProjectOwner(id: ProjectIdentity): Result<{ role: Role; created: boolean }> {
+export function ensureProjectOwner(id: ProjectIdentity, fields?: { name: string; description: string }): Result<{ role: Role; created: boolean }> {
   if (!activeVault().scopes.includes(id.scope)) return fail("invalid", `项目 ${id.slug} 属于 ${scopeName(id.scope)}，当前 vault 没有这个分流`);
   const found = findProjectOwner(id);
   if (found.active) {
@@ -209,8 +206,8 @@ export function ensureProjectOwner(id: ProjectIdentity): Result<{ role: Role; cr
   if (!roleId) return fail("conflict", `给 ${id.slug} 起不出空闲的角色 id（owner-${id.slug} 及其序号都被占了）`);
   const r = createRole({
     id: roleId, scope: id.scope,
-    name: ownerName(id, listRoles({ includeArchived: true })),
-    description: fit(`${id.label} 的项目负责人：派到这个仓库的任务默认由它接`, 200),
+    name: fields?.name ?? ownerName(id, listRoles({ includeArchived: true })),
+    description: fields?.description ?? fit(`${id.label} 的项目负责人：派到这个仓库的任务默认由它接`, 200),
     icon: "code", color: colorFor(id.slug),
     type: "project", primaryProject: id.slug, projects: [id.slug, ...existingAliases(id)],
     dirs: [id.root], origin: "auto",
@@ -284,15 +281,53 @@ const DOMAIN_SLUG_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
  *  就会互相顶——仓库建不出 Owner、它的日志还会记进领域角色的虚拟项目。带前缀就撞不上 */
 const domainProject = (slug: string) => (slug.startsWith("domain-") ? slug : `domain-${slug}`);
 
+const REPO_DOMAIN_INSTRUCTIONS = (name: string, repo: string) => [
+  `负责 ${repo} 仓库里「${name}」这个领域的端到端交付：弄清现状、实现、验证，守住已知陷阱和既有决策。`,
+  "开工前先看这个领域的记忆（现状 / 决策 / 近期工作日志）；记忆可能过时，与代码、命令输出冲突时以事实为准。",
+].join("\n");
 const DOMAIN_INSTRUCTIONS = (name: string) => [
   `负责「${name}」这一类没有代码仓库的工作：弄清现状、动手处理、把结论留下来。`,
   "开工前先看这个领域的记忆（现状 / 决策 / 近期工作日志）；记忆可能过时，与命令输出、文档原文冲突时以事实为准。",
-  "做完在最后的回复里单列「值得记住的」：新踩的坑、拍板的决定、常用的操作步骤——会被收割进这个领域的日志，下次接手就读得到。",
 ].join("\n");
 
-/** 在岗、无冲突的领域角色（所有 scope）：派发匹配与收割归属的候选池 */
+/** 在岗、无冲突、没有仓库的领域角色（所有 scope）：工作区根目录派发与收割归属的候选池。
+ *  dirs 指向真仓库的不算：它们只接派到那个仓库的活（domainRolesOfRepo），不能让根目录的活落到它们头上 */
 export function listDomainRoles(roles: Role[] = listRoles()): Role[] {
-  return roles.filter((r) => r.origin === "domain" && r.status === "active" && !r.conflict);
+  return roles.filter((r) => r.origin === "domain" && r.status === "active" && !r.conflict && !r.dirs.some((d) => projectOf(d)));
+}
+
+/** 从多领域仓库拆出来的领域角色：dirs 指向这个仓库。默认一个仓库一个 Owner，有几个模块也不拆；只有历史遗留、
+ *  领域没分开的单体仓库才这样拆。哪个仓库该拆算不出来（跨模块提交比例：不该拆的 5%，该拆的 6%），所以由人建这个角色来声明，不自动拆 */
+export function domainRolesOfRepo(id: ProjectIdentity, roles: Role[] = listRoles()): Role[] {
+  return roles.filter((r) => r.origin === "domain" && r.status === "active" && !r.conflict && r.scope === id.scope && r.dirs.includes(id.root));
+}
+
+/** 这个角色是不是在接它所属仓库的活（派发时决定 worktree 从哪开） */
+export function isRepoDomainRole(role: Role | null | undefined, dir: string): boolean {
+  if (role?.origin !== "domain") return false;
+  const id = projectOf(dir);
+  return !!id && role.dirs.includes(id.root);
+}
+
+/** 点名了拆出来的角色、目录却不是仓库（派发默认目录常是 ~/workspace）：换成它自己的仓库，不然在根目录跑、没有 worktree，也没人提醒。
+ *  只往给定目录里面换：外面的路径没过 allowedRoots 那道闸。目录是别的仓库就照人填的 */
+export function dispatchDirForRole(choice: string | undefined, dir: string): string {
+  const c = String(choice ?? "").trim();
+  if (!c || c === "auto" || c === "none" || projectOf(dir)) return dir;
+  const r = resolveRole(c);
+  if (isFail(r) || r.role.origin !== "domain") return dir;
+  return r.role.dirs.find((d) => projectOf(d) && isWithin(dir, d)) ?? dir;
+}
+
+/** 这次派发要先匹配哪些拆出来的领域角色。同时管这几个项目的现成角色优先（一次跨几个仓库的活不归单个领域）；预览和真派发共用，判断不能漂 */
+function repoDomainsFor(dir: string, extraDirs: string[]): { primary: ProjectIdentity; domains: Role[] } | null {
+  const primary = projectOf(dir);
+  if (!primary) return null;
+  const domains = domainRolesOfRepo(primary);
+  if (!domains.length) return null;
+  const ids = uniq([primary, ...extraDirs.map((d) => projectOf(d)).filter((x): x is ProjectIdentity => !!x)]).filter((x) => x.scope === primary.scope);
+  if (ids.length >= 2 && findCoveringRole(primary.scope, ids)) return null;
+  return { primary, domains };
 }
 
 export interface DomainInput {
@@ -307,7 +342,7 @@ export interface DomainInput {
 
 /** 建领域角色（人点头之后才调）：同 scope 已有同名虚拟项目的领域角色就直接用。
  *  vault 里已经有同名项目目录、又不是领域角色建的（某个仓库的收割记录）——拒绝，不能拿别人的项目当虚拟项目 */
-export function ensureDomainRole(input: DomainInput): Result<{ role: Role; created: boolean }> {
+export function ensureDomainRole(input: DomainInput, reservedBy?: string): Result<{ role: Role; created: boolean }> {
   const name = fit(String(input?.name ?? "").trim().replace(/\s+/g, " "), 30);
   if (!name) return fail("invalid", "领域角色要有名字");
   const scope = input?.scope ?? "";
@@ -316,35 +351,43 @@ export function ensureDomainRole(input: DomainInput): Result<{ role: Role; creat
   if (!DOMAIN_SLUG_RE.test(short)) return fail("invalid", "英文短名只能是小写字母/数字/连字符，2–31 位");
   const slug = domainProject(short);
   const description = String(input?.description ?? "").trim();
+  // dirs 指向仓库 = 声明它是从这个仓库拆出来的。统一成主检出目录（子目录、worktree 都算），不然 domainRolesOfRepo 认不出来，
+  // 建成功了却永远匹配不到；scope 对不上直接拒绝，工作和私人的记忆不能串
+  const dirs: string[] = [];
+  let repo: ProjectIdentity | undefined;
+  for (const d of input?.dirs ?? []) {
+    const id = projectOf(d);
+    if (id && id.scope !== scope) return fail("invalid", `${id.label} 属于${scopeName(id.scope)}，「${name}」在${scopeName(scope)}：工作和私人的记忆不能串`);
+    repo ??= id ?? undefined;
+    dirs.push(id ? id.root : d);
+  }
 
   const same = listRoles({ includeArchived: true }).find((r) => r.scope === scope && r.type === "project" && r.primaryProject === slug);
   if (same) {
     if (same.origin !== "domain") return fail("conflict", `${slug} 已经是「${same.name}」的主项目，换个英文短名`);
     if (same.status !== "active") return fail("invalid", `领域角色「${same.name}」已归档——要用就去角色页恢复`);
     if (same.conflict) return fail("conflict", same.conflictMsg || `领域角色「${same.name}」有歧义`);
-    return { ok: true, role: same, created: false };
+    if (!reservedBy) return { ok: true, role: same, created: false };
+    if (!existsSync(join(projectsDir(scope, activeVault().root), slug))) return fail("conflict", `角色「${same.name}」的项目目录已不在，不能重建`);
   }
-  // 建目录 / 复核已有目录都走 ensureProjectHome：slug 白名单、projects/ 前缀与软链复核都在里面
-  const h = ensureProjectHome(slug, scope);
+  // 直接以领域 README 初始化。确认重放只允许接续带自身标记的项目骨架，不抢占已有项目。
+  const marker = reservedBy ? `<!-- role-proposal:${reservedBy} -->` : "";
+  const initial = domainReadme(name, slug, scope, description, new Date().toISOString().slice(0, 10)) + (marker ? `\n${marker}\n` : "");
+  const h = ensureProjectHome(slug, scope, initial);
   if (isFail(h)) return h;
-  const readme = join(h.dir, "README.md");
-  if (h.created) {
-    // 新建的是仓库项目的骨架：换成领域版（多一行 kind: domain，标题用中文名，现状写这类活包括什么）
-    writeFileSync(readme, domainReadme(name, slug, scope, description, new Date().toISOString().slice(0, 10)));
-  } else {
-    let text = "";
-    try { text = readFileSync(readme, "utf8"); } catch { /* 没 README 也算别人的目录 */ }
-    if (!isDomainReadme(text)) return fail("conflict", `vault 里已经有项目 ${slug}（不是领域角色建的），换个英文短名`);
-  }
+  let text = "";
+  try { text = readFileSync(join(h.dir, "README.md"), "utf8"); } catch { /* 没 README 也算别人的目录 */ }
+  if (!isDomainReadme(text) || (marker && !text.split("\n").includes(marker))) return fail("conflict", `vault 里已经有项目 ${slug}，不能接管其目录`);
+  if (same) return { ok: true, role: same, created: false };
   const roleId = freeId(slug);
   if (!roleId) return fail("conflict", `给 ${slug} 起不出空闲的角色 id`);
   const r = createRole({
     id: roleId, scope, name,
-    description: fit(description || `${name}：没有代码仓库的这类活由它接`, 200),
+    description: fit(description || (repo ? `${name}：${repo.label} 仓库里的这个领域由它接` : `${name}：没有代码仓库的这类活由它接`), 200),
     icon: "ops", color: colorFor(slug),
     type: "project", primaryProject: slug, projects: [slug],
-    dirs: input?.dirs ?? [], origin: "domain",
-    instructions: DOMAIN_INSTRUCTIONS(name),
+    dirs: [...new Set(dirs)], origin: "domain",
+    instructions: repo ? REPO_DOMAIN_INSTRUCTIONS(name, repo.label) : DOMAIN_INSTRUCTIONS(name),
   });
   if (isFail(r)) return r;
   log(`role-auto: 建了领域角色 ${r.role.id}（${scope ? scope + "/" : ""}${slug}）`);
@@ -382,7 +425,7 @@ async function withMatchSlot<T>(fn: () => Promise<T>): Promise<T> {
 /** 描述留空时客户端会补一句「待命开场」（web/手机同一句）：那不是任务描述，不拿去匹配 */
 const STANDBY_RE = /^你是常驻结对助手。本条只是开场/;
 
-function domainPrompt(text: string, domains: Role[]): string {
+function domainPrompt(text: string, domains: Role[], repo?: string): string {
   const lines = domains.map((r) => {
     const recent = recentLogTitles(projectsDir(r.scope, activeVault().root), r.primaryProject, 8);
     return [
@@ -392,7 +435,9 @@ function domainPrompt(text: string, domains: Role[]): string {
     ].join("\n");
   });
   return [
-    "你在给一段工作挑接手的「领域角色」。这段工作发生在工作区根目录（不是某个代码仓库），要按内容判断它属于哪一类活。",
+    repo
+      ? `你在给一段工作挑接手的「领域角色」。这段工作发生在代码仓库 ${repo} 里，这个仓库装着几个不相干的领域，下面是从里面拆出来的。不属于它们的活由仓库的 Owner 接，所以不是它们的就把 roleId 留空。`
+      : "你在给一段工作挑接手的「领域角色」。这段工作发生在工作区根目录（不是某个代码仓库），要按内容判断它属于哪一类活。",
     "只在很有把握时给出 roleId；拿不准就把 confidence 设为 low，并按可能性列出 1–3 个候选；明显哪个都不像，就 roleId 留空、confidence 设为 high、candidates 留空。",
     "工作和私人的边界要守住：拿不准是公事还是私事时一律算拿不准，不要硬选。",
     `输出严格 JSON：{"roleId": "<下面列表里的 id，或空串>", "confidence": "high 或 low", "candidates": ["<id>"], "why": "<一句话依据，40 字以内>"}`,
@@ -425,11 +470,11 @@ export function parseDomainMatch(raw: any, domains: Role[]): DomainMatch {
 /** 一段工作该归哪个领域角色（派发预览、真派发、收割归属共用）。没有领域角色 / 没有内容 / 待命开场 → none。
  *  opts.waitMs：最多等这么久（真派发用：/api/work 不能被模型拖过手机的 20s 超时）；没判完就回 pending，
  *  那次调用照常跑完进缓存——人重派、或收割归属时就有结果了 */
-export async function matchDomain(text: string, domains: Role[] = listDomainRoles(), opts: { waitMs?: number } = {}): Promise<DomainMatch> {
+export async function matchDomain(text: string, domains: Role[] = listDomainRoles(), opts: { waitMs?: number; repo?: string } = {}): Promise<DomainMatch> {
   const t = String(text ?? "").trim().slice(0, MATCH_TEXT_MAX);
   if (!t || STANDBY_RE.test(t) || !domains.length) return { kind: "none", candidates: [], why: "" };
   // 角色改了名字/说明就重新判：指纹里带 updatedAt
-  const key = createHash("sha1").update(t).update("\u0000").update(domains.map((r) => `${r.id}@${r.updatedAt}`).join(",")).digest("hex");
+  const key = createHash("sha1").update(t).update("\u0000").update(domains.map((r) => `${r.id}@${r.updatedAt}`).join(",")).update("\u0000").update(opts.repo ?? "").digest("hex");
   const hit = matchCache.get(key);
   if (hit && Date.now() - hit.at < MATCH_TTL_MS) return hit.v;
   // 弹窗边打字边预览、紧接着点派发：同一段描述同时只问一次模型，后来的等前面那次的结果
@@ -437,7 +482,7 @@ export async function matchDomain(text: string, domains: Role[] = listDomainRole
   if (!job) {
     job = withMatchSlot(async () => {
       let raw: any = null;
-      try { raw = await domainLlm(domainPrompt(t, domains)); } catch (e) { log(`role-auto: 领域匹配调用失败：${String(e).slice(0, 160)}`); }
+      try { raw = await domainLlm(domainPrompt(t, domains, opts.repo)); } catch (e) { log(`role-auto: 领域匹配调用失败：${String(e).slice(0, 160)}`); }
       const v = parseDomainMatch(raw, domains);
       // 失败不缓存：下一次（比如真派发那一下）还有机会判出来
       if (v.kind !== "failed") {
@@ -527,6 +572,16 @@ const roleRef = (r: Role) => ({ id: r.id, name: r.name });
 /** 派发弹窗的完整预览：主目录是仓库 → 同 previewRoleForDirs；不是仓库 → 按任务描述匹配领域角色 */
 export async function previewRoleForDispatch(dir: string, extraDirs: string[] = [], task = ""): Promise<RolePreview> {
   const p = previewRoleForDirs(dir, extraDirs);
+  // 多领域仓库：一律标 by=task——客户端只有这样才会在描述改动时重新预览，并把预览到的角色点名提交，提示写谁，派出去就是谁。
+  // 不归、拿不准、还没判完都显示 Owner（真派发也是这样）
+  const inRepo = autoOff() ? null : repoDomainsFor(dir, extraDirs);
+  if (inRepo) {
+    if (!String(task ?? "").trim()) return { ...p, auto: { ...p.auto, by: "task", why: "写好描述后再判断" } };
+    const m = await matchDomain(task, inRepo.domains, { waitMs: previewWaitMs, repo: inRepo.primary.label });
+    if (m.kind === "matched") return { ...p, auto: { roleId: m.role!.id, name: m.role!.name, willCreate: false, reason: "", by: "task", why: m.why } };
+    if (m.kind === "pending") return { ...p, auto: { ...p.auto, by: "task", pending: true, why: "模型还在判断，先算 Owner" } };
+    return { ...p, auto: { ...p.auto, by: "task", why: m.why || "这次判断不出来，交给 Owner" } };
+  }
   if (autoOff() || p.auto.roleId || p.auto.willCreate || p.projects[0]?.root) return p;
   const domains = listDomainRoles();
   if (!domains.length) return { ...p, auto: { ...p.auto, reason: "主目录不是 git 仓库，也还没有领域角色——这次不带角色" } };
@@ -616,6 +671,18 @@ export async function pickRoleForDispatch(choice: string | undefined, dir: strin
     const covering = findCoveringRole(primary.scope, ids);
     if (covering) return { role: covering, created: false, note: "", project: "" };
   }
+  // 多领域仓库：先看归不归拆出来的领域角色。不归、拿不准、模型没判完都交给 Owner——仓库的活永远有人接，不像根目录可以不带角色
+  const inRepo = String(task ?? "").trim() ? repoDomainsFor(dir, extraDirs) : null;
+  let repoNote = "";
+  if (inRepo) {
+    // 等得比根目录久：网页和手机先预览、再点名提交，走不到这里；走到这里的是没有预览的 own work，模型通常要 5s 以上，等太短就几乎都落到 Owner
+    const m = await matchDomain(task, inRepo.domains, { waitMs: Math.max(dispatchWaitMs, previewWaitMs), repo: primary.label });
+    if (m.kind === "matched") return { role: m.role!, created: false, note: "", project: m.role!.primaryProject, scope: m.role!.scope };
+    const names = inRepo.domains.map((r) => `「${r.name}」`).join("、");
+    // 「不归它们」是正常结果，不用提示；其余是没判出来，人得知道这次可能派错了（规则 9）
+    if (m.kind !== "none") repoNote = `${m.kind === "pending" ? "模型还没判完" : m.kind === "failed" ? "模型没判出来" : "拿不准"}归不归${names}，先交给 Owner；要给它们就点名`;
+    if (repoNote) log(`role-auto: ${primary.slug}：${repoNote}`);
+  }
   const owner = ensureProjectOwner(primary);
   if (isFail(owner)) {
     log(`role-auto: ${primary.slug} 没带上 Owner：${owner.msg}`);
@@ -623,20 +690,20 @@ export async function pickRoleForDispatch(choice: string | undefined, dir: strin
   }
   // 靠曾用名认领的老仓库：日志照旧记在老项目名下（那是它的历史），Owner 通过曾用名读得到
   const own = [primary.slug, ...primary.aliases].includes(owner.role.primaryProject);
-  return { role: owner.role, created: owner.created, note: "", project: own ? owner.role.primaryProject : primary.slug, scope: primary.scope };
+  return { role: owner.role, created: owner.created, note: repoNote, project: own ? owner.role.primaryProject : primary.slug, scope: primary.scope };
 }
 
 /** 任务首条消息前面的那段角色记忆（信封格式见 role-context.ts） */
-export function roleTaskContext(role: Role): string {
+/** query = 这件事的原话：核心记忆按它挑相关的那几条（roles.ts taskMemory） */
+export function roleTaskContext(role: Role, query = ""): string {
   const body = [
     `你在以「${role.name}」的身份接这个任务（${roleKindLabel(role)}）。下面是这个角色的长期记忆：vault 里的只读副本，可能过时——与代码、命令输出冲突时以事实为准，不必逐条复述。`,
-    roleMemoryPack(role.id, undefined, { audience: "task" }).trim(),
-    "做完后在最后的回复里单列「值得记住的」（新踩的坑、拍板的决定、部署与排障方式；没有就不写）：Ownward 会把它收割进项目日志，下次接手的人就读得到。",
+    taskMemory(role.id, query).trim(),
   ].join("\n\n");
   const projects = role.type === "project" && role.primaryProject
     ? [role.primaryProject, ...role.projects.filter((p) => p !== role.primaryProject)]
     : role.projects;
-  return wrapRoleContext({ id: role.id, name: role.name, projects }, body);
+  return wrapRoleContext({ id: role.id, name: role.name, projects }, body) + pluginSkillContextForRole(role.id);
 }
 
 // ---- 跨项目建议（角色页顶部「要不要建个角色管它们」） ----

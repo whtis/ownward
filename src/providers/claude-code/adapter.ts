@@ -7,25 +7,31 @@ import type { ProviderEventInput, RunnerProvider } from "../../runner/server.ts"
 import { readClaudeTranscriptAsync } from "../transcript-history-async.ts";
 import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import { contextWindowOf } from "./context-window.ts";
+import { claudeBashExit, classifyVerifyCommand, verifyOutcome } from "../../verify-commands.ts";
 import {
-  buildClaudeProviderArgs, claudeUserFrame, parseClaudeAccess, parseClaudeAddDir, parseClaudeApprovalInput,
+  buildClaudeProviderArgs, claudeApprovalResponse, claudeUserFrame, parseClaudeAccess, parseClaudeAddDir, parseClaudeApprovalInput,
   parseClaudeNewSession, parseClaudeSendInput, parseClaudeStartInput, type ClaudeSessionOptions,
   CLAUDE_PROVIDER_CAPABILITIES, CLAUDE_PROVIDER_ID, parseClaudeSetOptions, withClaudeOptions, type ClaudeEffort,
 } from "./protocol.ts";
+import { readAgentTools } from "../../agent-tools.ts";
 
 type EventInput = ProviderEventInput;
 type ControlWait = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; onAck?: () => void };
 type PendingApproval = { requestId: string; runId: string; input: Record<string, unknown>; reserved: boolean };
-type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; toolNames?: Map<string, string>; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean };
+type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; toolNames?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
 type ClaudeSession = {
   sessionId: string; cwd: string; options: ClaudeSessionOptions; nativeRef?: string; proc?: Bun.Subprocess; generation: number;
   /** 分叉来源：拿到自己的 init session_id 之前每次 spawn 都带 --resume <forkFrom> --fork-session；init 回来即清 */
   forkFrom?: string;
   turn?: Turn; operation?: string; controlOperation?: string; pending: Map<string, PendingApproval>; controls: Map<string, ControlWait>; mutex: AsyncMutex;
   stderrTail: string; invalidLines: number; consecutiveInvalidLines: number; droppedFrames: number; droppedByReason: Map<string, number>;
-  // 后台子代理：awaitedAgents = 已派出、汇报伪 turn 还没到的 run_id；liveAgents = CLI 最近一次 background_tasks_changed 报的在跑子代理
+  // 后台任务（子代理 / 后台 shell / workflow）：awaitedAgents = 已派出、汇报伪 turn 还没到的 run_id；liveAgents = CLI 最近一次 background_tasks_changed 报的在跑任务
   awaitedAgents?: Set<string>; liveAgents?: Set<string>; lastFrameAt?: number; subagentTasks?: Set<string>; ownTasks?: Set<string> /* 当前 CLI 进程起的后台任务：它们的通知不是「上一轮」遗留 */;
 };
+/** 跑完会由 CLI 自己起汇报伪 turn（result.origin.runId）的后台任务类型。2026-10-25 真 CLI 抓帧：后台 Bash
+ *  （local_bash）和子代理同一套帧，但以前只等 local_agent——result 一到就 SIGKILL，`codex …` 这类后台命令跟着死，
+ *  下一轮只剩「didn't finish before the previous session ended」。monitor 是常驻监听，不等 */
+const AWAITED_TASK_TYPES = new Set(["local_agent", "local_bash", "local_workflow"]);
 export type ClaudeProviderOptions = { controlAckTimeoutMs?: number; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; dataRoot?: string; providerId?: string; backgroundHoldMaxMs?: number; backgroundReportGraceMs?: number; backgroundCheckMs?: number };
 
 /** 丢帧日志的采样阶梯：每个 reason 在这些累计数上各落一行，之后每 10 万帧再落一行 */
@@ -83,6 +89,23 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     return readClaudeTranscriptAsync(input.nativeRef, this.env.HOME);
   }
   async close(): Promise<void> { await this.shutdown(); }
+  async releaseSession(sessionId: string): Promise<{ released: boolean; deferred: boolean }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { released: true, deferred: false };
+    await this.awaitTerminalCleanup(session);
+    const current = this.sessions.get(sessionId);
+    if (!current) return { released: true, deferred: false };
+    return await current.mutex.run(async () => {
+      if (current.turn && !current.turn.terminal) {
+        current.turn.keepProcess = false;
+        return { released: false, deferred: true };
+      }
+      if (current.operation) throw providerError("PROVIDER_SESSION_BUSY", "Claude session 正在变更配置，稍后再释放");
+      await this.stopProcess(current, false);
+      if (this.sessions.get(sessionId) === current) this.sessions.delete(sessionId);
+      return { released: true, deferred: false };
+    });
+  }
   async shutdown(): Promise<void> {
     for (const session of this.sessions.values()) {
       await session.mutex.run(async () => {
@@ -164,11 +187,13 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     } else if (parsed.nativeRef) {
       if (!session.nativeRef || parsed.nativeRef !== session.nativeRef || this.validateCwd(parsed.cwd!) !== session.cwd || JSON.stringify(parsed.options) !== JSON.stringify(session.options)) throw providerError("PROVIDER_INPUT_INVALID", "send-input recovery snapshot 与当前 Session 冲突");
     }
+    await this.takeOverHeldTurn(session);
     yield* this.runTurn(session, command, claudeUserFrame(parsed.text, this.materializeImages(parsed.images)));
   }
   private async *resume(command: RunnerCommandRecord, input: string): AsyncIterable<EventInput> {
     const parsed = parseClaudeSendInput(input); if (!parsed.cwd || !parsed.options || !parsed.nativeRef) throw providerError("PROVIDER_INPUT_INVALID", "resume-run 必须显式携带 nativeRef/cwd/options");
     let session = this.sessions.get(command.sessionId); const cwd = this.validateCwd(parsed.cwd);
+    if (session && session.nativeRef === parsed.nativeRef && session.cwd === cwd && JSON.stringify(session.options) === JSON.stringify(parsed.options)) await this.takeOverHeldTurn(session);
     if (session) { await this.awaitTerminalCleanup(session); session = this.sessions.get(command.sessionId); }
     if (session) {
       await session.mutex.run(() => {
@@ -192,7 +217,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     } finally {
       if (turn.held) clearInterval(turn.held.timer);
       try {
-        if (turn.terminal) await this.stopTurnProcess(session, turn);
+        if (turn.terminal && !turn.keepProcess) await this.stopTurnProcess(session, turn);
         await session.mutex.run(() => { if (session.turn === turn) { session.turn = undefined; session.operation = undefined; } for (const [id, pending] of session.pending) if (pending.runId === command.runId) session.pending.delete(id); });
       } finally { turn.complete(); }
     }
@@ -222,10 +247,10 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     });
     try {
       yield this.event(command, "started", session.nativeRef ? { nativeRef: session.nativeRef } : {});
-      const response = parsed.response === "allow" ? { behavior: "allow", updatedInput: parsed.updatedInput ?? pending.input } : { behavior: "deny", message: parsed.message || "用户拒绝" };
+      const response = claudeApprovalResponse(parsed, pending.input);   // remember 不进 CLI（见 claudeApprovalResponse）
       // can_use_tool 的答复是我们回给 CLI 的 control_response，CLI 不会再回 ack——写进 stdin 即送达，CLI 随即继续执行。
       // 以前在这里等 ack：真实 CLI 下每次审批都 5s 后 PROVIDER_NO_ACK，答复被记成 failed、pending 解除保留后又弹一遍，
-      // 还把 claude 健康标 degraded。interrupt 是我们发的 control_request，仍等 ack。
+      // 还把 claude 健康标 degraded（本机 31 次审批 0 次 completed；2026-09-14 28 号机实测）。interrupt 是我们发的 control_request，仍等 ack。
       if (!this.write(session, JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: requestId, response } }) + "\n")) throw providerError("PROVIDER_UNAVAILABLE", "Claude approval 写入失败");
       await session.mutex.run(() => session.pending.delete(requestId)); yield this.event(command, "completed");
     } catch (error) { await session.mutex.run(() => { pending.reserved = false; }); throw error; }
@@ -264,7 +289,11 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     yield* this.reconfigure(command, "set-options", async (target) => { target.options = next; });
   }
   private async *newSession(command: RunnerCommandRecord, input: string): AsyncIterable<EventInput> {
-    parseClaudeNewSession(input); const session = this.requireSession(command);
+    parseClaudeNewSession(input);
+    // Runner 重启后会话没被唤醒过（内存里没有）：没有进程可停、也没有内存状态可清，丢上下文 = 告诉 Kernel 清掉 nativeRef，
+    // 下一句走 start-run 起新会话。以前这里直接报 PROVIDER_SESSION_NOT_FOUND，空闲会话打 /new 一律失败（2026-11-08 主助手新对话预发布实撞）
+    if (!this.sessions.get(command.sessionId)) { yield this.event(command, "started"); yield this.event(command, "session-updated", { payload: JSON.stringify({ nativeRef: null }) }); yield this.event(command, "completed"); return; }
+    const session = this.requireSession(command);
     await this.reserveIdle(session, "new-session"); try { yield this.event(command, "started"); await this.stopProcess(session, false); session.nativeRef = undefined; session.forkFrom = undefined; session.pending.clear(); yield this.event(command, "session-updated", { payload: JSON.stringify({ nativeRef: null }) }); yield this.event(command, "completed"); } finally { await session.mutex.run(() => { if (session.operation === "new-session") session.operation = undefined; }); }
   }
   private async *reconfigure(command: RunnerCommandRecord, operation: string, mutate: (session: ClaudeSession) => Promise<void>): AsyncIterable<EventInput> {
@@ -311,7 +340,9 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     this.assertEffortForProvider(session.options.effort);
     if(session.options.effort&&!supportsEffort){this.metrics.effortUnsupported++;throw providerError("PROVIDER_CAPABILITY_UNSUPPORTED",capability.state==="failed"?`${this.id} CLI 无法确认 --effort 支持，已拒绝启动`:`${this.id} CLI 不支持 --effort，已拒绝启动`);}
     const supportsPermissionPromptTool=capability.state!=="ready"||capability.permissionPromptTool;
-    let proc: Bun.Subprocess; try { proc = Bun.spawn(buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: cleanEnv }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
+    // 角色主会话的工具（agent-tools.ts）：只有带这份授权文件的会话才加，其余会话参数不变
+    const agentTools = this.id === CLAUDE_PROVIDER_ID ? readAgentTools(this.options.dataRoot, session.sessionId) : null;
+    let proc: Bun.Subprocess; try { proc = Bun.spawn([...buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), ...(agentTools?.args ?? [])], { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...cleanEnv, ...agentTools?.env } }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
     session.proc = proc; void this.readStdout(session, proc, generation); void this.readStderr(session, proc, generation); void proc.exited.then((code) => this.onExit(session, proc, generation, code));
   }
   private async readStdout(session: ClaudeSession, proc: Bun.Subprocess, generation: number): Promise<void> {
@@ -344,16 +375,24 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     if (raw.type === "control_response") { const id = this.controlResponseId(raw); if (id && session.controls.has(id)) { const wait = session.controls.get(id)!; clearTimeout(wait.timer); session.controls.delete(id); wait.onAck?.(); wait.resolve(); return; } return this.dropFrame(session, "unmatched-control-response"); }
     session.lastFrameAt = Date.now();
     if (raw.type === "system" && raw.subtype === "background_tasks_changed") {
-      session.liveAgents = new Set((Array.isArray(raw.tasks) ? raw.tasks : []).filter((t: any) => plain(t) && t.task_type === "local_agent" && typeof t.run_id === "string").map((t: any) => t.run_id as string)); return;
+      session.liveAgents = new Set((Array.isArray(raw.tasks) ? raw.tasks : []).filter((t: any) => plain(t) && AWAITED_TASK_TYPES.has(t.task_type as string) && typeof t.run_id === "string").map((t: any) => t.run_id as string)); return;
     }
-    // 只认主线程派出的后台子代理：子代理内部再起的任务（owned_by_subagent）由子代理自己等，CLI 不会为它单独汇报
+    // 只认主线程派出的后台任务：子代理内部再起的任务（owned_by_subagent）由子代理自己等，CLI 不会为它单独汇报
     if (raw.type === "system" && raw.subtype === "task_started") {
-      if (raw.task_type === "local_agent" && raw.is_backgrounded === true && raw.owned_by_subagent !== true && typeof raw.run_id === "string") (session.awaitedAgents ??= new Set()).add(raw.run_id);
+      if (AWAITED_TASK_TYPES.has(raw.task_type as string) && raw.is_backgrounded === true && raw.owned_by_subagent !== true && typeof raw.run_id === "string") (session.awaitedAgents ??= new Set()).add(raw.run_id);
       if (raw.owned_by_subagent === true && typeof raw.task_id === "string") (session.subagentTasks ??= new Set()).add(raw.task_id);
       else if (typeof raw.task_id === "string") (session.ownTasks ??= new Set()).add(raw.task_id);
       return;
     }
-    const turn = session.turn; if (!turn) return this.dropFrame(session, "no-active-turn"); const command = turn.command;
+    const turn = session.turn;
+    if (!turn) {
+      // 挂起的那轮刚被新消息接走、新一轮还没挂上（takeOverHeldTurn 的空档）：后台汇报正好落在这里也要销账，
+      // 否则 awaitedAgents 里留着一个已经汇报过的 run_id，新一轮 result 后会白等到上限
+      const runId = raw.type === "system" && raw.subtype === "task_notification" ? raw.run_id : raw.type === "result" && plain(raw.origin) && raw.origin.kind === "task-notification" ? raw.origin.runId : undefined;
+      if (typeof runId === "string") session.awaitedAgents?.delete(runId);
+      return this.dropFrame(session, "no-active-turn");
+    }
+    const command = turn.command;
     // 汇报伪 turn 进行中：主线程可能正跑一个长时间不出帧的工具（verify.sh 之类），不能拿「静默」当子代理没汇报
     if (turn.held && (raw.type === "assistant" || raw.type === "user" || raw.type === "stream_event" || raw.type === "control_request" || (raw.type === "system" && raw.subtype === "init"))) turn.held.busy = true;
     if (raw.type === "system" && raw.subtype === "init") { if (typeof raw.session_id !== "string" || !raw.session_id) return this.failTurn(session, "provider_protocol_error", "Claude init 缺 session_id");
@@ -375,6 +414,8 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       const taskId = typeof raw.task_id === "string" ? raw.task_id : "?", status = typeof raw.status === "string" ? raw.status : "unknown";
       const summary = typeof raw.summary === "string" ? raw.summary.replace(/\s+/g, " ").slice(0, 200) : "";
       const current = !!turn.held || (typeof raw.run_id === "string" && !!session.awaitedAgents?.has(raw.run_id)) || (typeof raw.task_id === "string" && !!session.ownTasks?.delete(raw.task_id));
+      // 主线程还没 result 就跑完了：CLI 把通知并进本轮（2026-10-25 抓帧：不会再起汇报伪 turn），别再等它
+      if (!turn.held && typeof raw.run_id === "string") session.awaitedAgents?.delete(raw.run_id);
       return this.notice(turn, "background_task", { message: `${current ? "后台任务" : "上一轮的后台任务"} ${taskId} → ${status}${summary ? `：${summary}` : ""}` });
     }
     if (raw.type === "control_request" && plain(raw.request) && raw.request.subtype === "can_use_tool") {
@@ -399,7 +440,10 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       const content = raw.message.content, message = { role: "assistant", text: extractText(content), thinking: Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "thinking" && typeof item.thinking === "string").map((item) => item.thinking) : [], tools: Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "tool_use").map((item) => ({ id: item.id, name: item.name, input: item.input })) : [], model: typeof raw.message.model === "string" ? raw.message.model : undefined };
       if (message.model) turn.model = message.model;   // sidechain 帧在上面已丢，这里只剩主线程模型
       for (const tool of message.tools) if (typeof tool.id === "string" && typeof tool.name === "string") (turn.toolNames ??= new Map()).set(tool.id, tool.name);  // 给后续 tool_result 配名
-      turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify(message) })); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify({ scope: "request", ...normalizeUsage(raw.message.usage) }) }, "best-effort")); return;
+      // 验证类命令（测试 / verify / 类型检查）按 id 记下来：汇报卡的「通过 / 失败」只认这条命令自己的 is_error，不从输出文本猜
+      // run_in_background 的结果是「已转后台」而不是测试结果（is_error=false 会被读成通过），直接不记
+      for (const tool of message.tools) if (typeof tool.id === "string" && tool.name === "Bash" && plain(tool.input) && typeof tool.input.command === "string" && tool.input.run_in_background !== true && classifyVerifyCommand(tool.input.command)) (turn.verifyCmds ??= new Map()).set(tool.id, tool.input.command);
+      turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify(message) })); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(requestUsage(raw.message.usage, message.model)) }, "best-effort")); return;
     }
     if (raw.type === "user" && plain(raw.message)) {
       const content = normalizeClaudeContentImages(this.options.dataRoot, session.sessionId, raw.message.content), items = Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "tool_result") : [];
@@ -417,6 +461,18 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
         results.push({ name: turn.toolNames?.get(typeof item.tool_use_id === "string" ? item.tool_use_id : "") ?? "", content: text, ...(images.length ? { images } : {}) });
       }
       if (results.length) turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify({ role: "tool-result", results }) }));
+      const verifications: { label: string; scope: string; command: string; trust: string; ok: boolean | null }[] = [];
+      for (const item of items) {
+        const id = typeof item.tool_use_id === "string" ? item.tool_use_id : "", cmd = id ? turn.verifyCmds?.get(id) : undefined;
+        const v = cmd ? classifyVerifyCommand(cmd) : null;
+        if (!v) continue;
+        turn.verifyCmds!.delete(id);
+        // 被拦 / 被拒 / 打断的命令没跑过：不记（记成失败就是冤枉它）；超时、转后台的记成看不出
+        const exit = claudeBashExit(item.is_error, flattenToolResult(item.content));
+        if (exit === "not-run") continue;
+        verifications.push({ label: v.label, scope: v.scope, command: cmd!.replace(/\s+/g, " ").slice(0, 200), trust: v.trust, ok: verifyOutcome(v.trust, exit) });
+      }
+      if (verifications.length) turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify({ role: "verification", results: verifications }) }));
       return;
     }
     if (raw.type === "result") {
@@ -431,8 +487,8 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
         const awaited = typeof raw.origin.runId === "string" && !!session.awaitedAgents?.delete(raw.origin.runId);
         if (!turn.held) return this.dropFrame(session, awaited ? "task-notification-result-early" : "task-notification-result");
       }
-      this.flushDelta(turn); const contextWindow = contextWindowOf(raw.modelUsage, [turn.model, turn.initMeta?.model]); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify({ scope: "turn", ...normalizeUsage(raw.usage), ...(contextWindow ? { contextWindow } : {}) }) }, "best-effort"));
-      // 还有后台子代理没汇报：不收尾、不杀 CLI，把 turn 挂起等汇报伪 turn（2026-10-08：以前 result 一到就
+      this.flushDelta(turn); const contextWindow = contextWindowOf(raw.modelUsage, [turn.model, turn.initMeta?.model]); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(turnUsage(raw, turn.model ?? turn.initMeta?.model, contextWindow)) }, "best-effort"));
+      // 还有后台任务没汇报：不收尾、不杀 CLI，把 turn 挂起等汇报伪 turn（2026-10-08：以前 result 一到就
       // SIGKILL，后台子代理跑几秒就跟着 CLI 一起死，agent 承诺的「跑完自动汇报」永远不会来）
       if (session.awaitedAgents?.size && !turn.interruptRequested) { if (raw.is_error && !turn.noticedSynthetic) this.notice(turn, "api_error", { subtype: raw.subtype ?? null, result: typeof raw.result === "string" ? raw.result.slice(0, 2_000) : undefined }); return this.holdTurn(session, turn); }
       if (turn.held) { if (raw.is_error && !turn.noticedSynthetic) this.notice(turn, "api_error", { subtype: raw.subtype ?? null, result: typeof raw.result === "string" ? raw.result.slice(0, 2_000) : undefined }); return this.finishTurn(turn, "completed"); }
@@ -444,22 +500,30 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   private holdTurn(session: ClaudeSession, turn: Turn): void {
     if (turn.held) return;
     const count = session.awaitedAgents?.size ?? 0;
-    this.notice(turn, "background_waiting", { message: `还有 ${count} 个后台子代理在跑，跑完会自动汇报；期间发的消息会排到汇报之后（点中断可连同子代理一起停掉）` });
+    this.notice(turn, "background_waiting", { message: `还有 ${count} 个后台任务在跑，跑完会自动汇报；期间发的消息会排到汇报之后（点中断可连同后台任务一起停掉）` });
     const since = Date.now();
     const check = () => {
       if (session.turn !== turn || turn.terminal) { if (turn.held) clearInterval(turn.held.timer); return; }
       const awaited = session.awaitedAgents ?? new Set<string>(), now = Date.now();
       if (turn.interruptRequested) return this.finishTurn(turn, "interrupted");
       if (!awaited.size) return this.finishTurn(turn, "completed");
-      if (now - since > this.options.backgroundHoldMaxMs) { this.notice(turn, "background_task", { message: `后台子代理 ${Math.round(this.options.backgroundHoldMaxMs / 60_000)} 分钟仍未汇报，已停止` }); awaited.clear(); return this.finishTurn(turn, "completed"); }
-      // CLI 已不再报这些子代理在跑，又迟迟没有汇报伪 turn：别无限挂着。主线程正在处理汇报时不算——
+      if (now - since > this.options.backgroundHoldMaxMs) { this.notice(turn, "background_task", { message: `后台任务 ${Math.round(this.options.backgroundHoldMaxMs / 60_000)} 分钟仍未汇报，已停止` }); awaited.clear(); return this.finishTurn(turn, "completed"); }
+      // CLI 已不再报这些任务在跑，又迟迟没有汇报伪 turn：别无限挂着。主线程正在处理汇报时不算——
       // 汇报伪 turn 的 result 要等主线程把活干完才来（2026-10-15 实撞：汇报后 agent 跑 verify.sh 静默 60s+，
       // 被当成「没收到汇报」收尾，CLI 连同正在跑的命令一起被杀）
-      if (!turn.held?.busy && ![...awaited].some((id) => session.liveAgents?.has(id)) && now - (session.lastFrameAt ?? since) > this.options.backgroundReportGraceMs) { this.notice(turn, "background_task", { message: "后台子代理已结束，但没有收到汇报" }); awaited.clear(); return this.finishTurn(turn, "completed"); }
+      if (!turn.held?.busy && ![...awaited].some((id) => session.liveAgents?.has(id)) && now - (session.lastFrameAt ?? since) > this.options.backgroundReportGraceMs) { this.notice(turn, "background_task", { message: "后台任务已结束，但没有收到汇报" }); awaited.clear(); return this.finishTurn(turn, "completed"); }
     };
     turn.held = { since, timer: setInterval(check, this.options.backgroundCheckMs) };
   }
   /** 后台任务状态只对当前 CLI 进程有效：进程一换（杀掉/崩溃/新会话），旧 run_id 永远等不到汇报 */
+  /** 挂起等后台任务时人又发了消息：以前排到汇报之后，而后台若是常驻进程（预览服务器、tail -F）要等满它的
+   *  timeout（2026-10-30 实撞：cdpe 起了个 2h 的预览服务器，追问在队列里卡了一个多小时）。现在把挂起的 turn
+   *  收尾成 completed、CLI 留着：新消息直接写进同一个 CLI，后台任务照跑，汇报伪 turn 的帧并进新一轮，
+   *  新一轮 result 时若还有后台任务就再挂起。主线程正挂着审批卡时不接（审批绑在旧 run 上，接走会丢卡）。 */
+  private async takeOverHeldTurn(session: ClaudeSession): Promise<void> {
+    const turn = session.turn; if (!turn?.held || turn.terminal || turn.interruptRequested || session.pending.size || session.controlOperation) return;
+    turn.keepProcess = true; this.finishTurn(turn, "completed"); await this.awaitTerminalCleanup(session);
+  }
   private resetBackground(session: ClaudeSession): void { session.awaitedAgents = undefined; session.liveAgents = undefined; session.subagentTasks = undefined; session.ownTasks = undefined; session.lastFrameAt = undefined; }
   private finishTurn(turn: Turn, type: "completed" | "interrupted"): void {
     if (turn.terminal) return; if (turn.held) clearInterval(turn.held.timer);
@@ -490,15 +554,58 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   private rejectControl(session: ClaudeSession, requestId: string, error: Error): void { const wait = session.controls.get(requestId); if (!wait) return; clearTimeout(wait.timer); session.controls.delete(requestId); wait.reject(error); }
   private rejectControls(session: ClaudeSession, error: Error): void { for (const id of [...session.controls.keys()]) this.rejectControl(session, id, error); }
   private write(session: ClaudeSession, value: string): boolean { try { const stdin = session.proc?.stdin as any; if (!stdin) return false; const result = stdin.write(value); stdin.flush?.(); return result !== false && result !== 0; } catch { return false; } }
-  private async stopProcess(session: ClaudeSession, settleActive: boolean): Promise<void> { if (session.turn && !settleActive) throw providerError("PROVIDER_SESSION_BUSY", "不能停止 active Claude turn"); const proc = session.proc; if (!proc) return; session.proc = undefined; session.generation++; this.resetBackground(session); try { proc.kill("SIGKILL"); } catch {} await proc.exited.catch(() => -1); }
+  private async stopProcess(session: ClaudeSession, settleActive: boolean): Promise<void> { if (session.turn && !settleActive) throw providerError("PROVIDER_SESSION_BUSY", "不能停止 active Claude turn"); const proc = session.proc; if (!proc) return; session.proc = undefined; session.generation++; this.resetBackground(session); await killTree(proc); }
   private async stopTurnProcess(session: ClaudeSession, turn: Turn): Promise<void> {
     const proc = turn.proc; if (!proc || session.turn !== turn || session.proc !== proc || session.generation !== turn.generation) return;
-    session.proc = undefined; session.generation++; this.resetBackground(session); try { proc.kill("SIGKILL"); } catch {} await proc.exited.catch(() => -1);
+    session.proc = undefined; session.generation++; this.resetBackground(session); await killTree(proc);
   }
   private sessionHash(sessionId: string): string { return new Bun.CryptoHasher("sha256").update(sessionId).digest("hex").slice(0, 12); }
 }
 
-function normalizeUsage(raw: unknown): { inputTokens: number; outputTokens: number; contextTokens: number } {
+/** 杀 CLI 连同它的子孙进程。只 SIGKILL CLI 的话，后台 Bash 起的 shell 和它拉起的进程会被 launchd 收养接着跑
+ *  （2026-10-30 实撞：中断 cdpe 后它的预览服务器还占着 4599、Monitor 的 tail -F 也还在），codex 之类还会接着烧额度。
+ *  进程树先拍快照再杀：CLI 一死，子孙就改挂到 pid 1 上，事后再找不回来。 */
+export async function killTree(proc: Bun.Subprocess): Promise<void> {
+  const descendants = descendantPids(proc.pid);
+  try { proc.kill("SIGKILL"); } catch {}
+  for (const pid of descendants) { try { process.kill(pid, "SIGKILL"); } catch {} }
+  await proc.exited.catch(() => -1);
+}
+function descendantPids(root: number): number[] {
+  try {
+    const out = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore" }).stdout.toString(), children = new Map<number, number[]>();
+    for (const line of out.split("\n")) { const [pid, ppid] = line.trim().split(/\s+/).map(Number); if (pid && ppid) (children.get(ppid) ?? children.set(ppid, []).get(ppid)!).push(pid); }
+    const found = new Set<number>(), stack = [root];
+    while (stack.length) for (const child of children.get(stack.pop()!) ?? []) if (child !== root && !found.has(child)) { found.add(child); stack.push(child); }
+    return [...found];
+  } catch { return []; }
+}
+
+/** inputTokens / contextTokens 含缓存读写（kernel 的上下文占用和累计都按这个口径）；拆分另给，统计台账（usage-stats.ts）要分开算 */
+function normalizeUsage(raw: unknown): { inputTokens: number; outputTokens: number; contextTokens: number; directInputTokens: number; cacheReadTokens: number; cacheCreateTokens: number } {
   const value = plain(raw) ? raw : {}, direct = safeToken(value.input_tokens), cacheRead = safeToken(value.cache_read_input_tokens), cacheCreate = safeToken(value.cache_creation_input_tokens), output = safeToken(value.output_tokens);
-  return { inputTokens: direct + cacheRead + cacheCreate, outputTokens: output, contextTokens: direct + cacheRead + cacheCreate };
+  return { inputTokens: direct + cacheRead + cacheCreate, outputTokens: output, contextTokens: direct + cacheRead + cacheCreate, directInputTokens: direct, cacheReadTokens: cacheRead, cacheCreateTokens: cacheCreate };
+}
+const finiteCost = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+const finiteMs = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+function requestUsage(raw: unknown, model: string | undefined) {
+  return { scope: "request" as const, ...normalizeUsage(raw), ...(model ? { model } : {}) };
+}
+/** result 帧 → turn 级 usage。按模型的拆分优先取 model_usage_since_last_result：modelUsage / total_cost_usd 是**整个 CLI 进程**的累计，
+ *  一个进程出多条 result（挂起等后台子代理汇报、挂起的 turn 被新消息接走）时直接拿它会重复计费；since_last_result 才是这一条 result 的增量
+ *  （2026-11-06 CLI 2.1.319 实测两份同时在，单 result 时相等）。老 CLI 没有它就退回累计值。
+ *  result.usage（token 数）同一个进程里第二条 result 实测是**按条**的（2/18588/17415/65，累计是 4/31481/38479/68），不用差分。 */
+function turnUsage(raw: Record<string, unknown>, model: string | undefined, contextWindow: number) {
+  const delta = plain(raw.model_usage_since_last_result) ? raw.model_usage_since_last_result : plain(raw.modelUsage) ? raw.modelUsage : null;
+  const models = delta ? Object.entries(delta).filter((entry): entry is [string, Record<string, unknown>] => plain(entry[1])).slice(0, 20).map(([id, bucket]) => {
+    const costUsd = finiteCost(bucket.costUSD);
+    return { model: id.slice(0, 128), inputTokens: safeToken(bucket.inputTokens), cacheReadTokens: safeToken(bucket.cacheReadInputTokens), cacheCreateTokens: safeToken(bucket.cacheCreationInputTokens), outputTokens: safeToken(bucket.outputTokens), ...(costUsd !== undefined ? { costUsd } : {}) };
+  }) : [];
+  const bucketCosts = models.map((m) => m.costUsd).filter((c): c is number => c !== undefined);
+  // 有增量键但各桶都没报费用：留空，不退回进程累计的 total_cost_usd（多条 result 时会重复计费）；只有老 CLI（键根本不存在）才用累计值
+  const costUsd = plain(raw.model_usage_since_last_result) ? (bucketCosts.length ? bucketCosts.reduce((a, b) => a + b, 0) : undefined) : finiteCost(raw.total_cost_usd);
+  const durationMs = finiteMs(raw.duration_ms), durationApiMs = finiteMs(raw.duration_api_ms), numTurns = Number.isSafeInteger(raw.num_turns) && (raw.num_turns as number) >= 0 ? raw.num_turns as number : undefined;
+  return { scope: "turn" as const, ...normalizeUsage(raw.usage), ...(contextWindow ? { contextWindow } : {}), ...(model ? { model } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}), ...(durationMs !== undefined ? { durationMs } : {}), ...(durationApiMs !== undefined ? { durationApiMs } : {}), ...(numTurns !== undefined ? { numTurns } : {}),
+    ...(models.length ? { models } : {}) };
 }

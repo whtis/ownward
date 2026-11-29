@@ -1,0 +1,118 @@
+// 主对话 / 过程分层：旧 web/feed.js 的 splitConversation / segmentEdits / segmentVerifications 原样移植（规则表见
+// docs/design/wechat-desktop/PLAN.md「一期拆分规则」，用例表 split.test.ts，三端同表——规则 12：几份实现必须一份预期）。
+//
+// 主对话只放「输入」和「输出」：你说的话、每一段最后的回复、截图、真错误、换引擎 / 分叉的分隔线、角色主会话的结论与目录变脏。
+// 思考、工具调用、中途旁白、系统消息全部进过程。按 user 消息切段；首句之前的系统消息并进第一段。
+// assistant 什么时候算输出：到下一句 user / 失败之前它后面再没有工具调用，且这一段已经结束；段还在跑就先进过程，
+// 跑完结论才落到主对话（例外 paused：停下来等人 / 等后台汇报时 agent 刚说的那句留在主对话）。
+// 失败永远留在主对话（规则 9）；本轮后台任务的通知投影成 name=background（进过程、不计出错、仍是分界），遗留 / 超时的是 name=warning；
+// 更早的投影是 ⚠️ + name=error，isBgDone 兜底。
+// 下面的计数（过程入口「思考 N 次 · 步数 · 用时 · ⚠ 出错」）也只从这里出，主对话入口、状态条、抽屉页签用的是同一个数。
+import { isToolError, type Msg } from "./fold.ts";
+
+export type Segment = { start: number; main: number[]; process: number[]; tools: number; thinking: number; errors: number; running: boolean };
+type Building = Segment & { userSeen?: boolean; replied?: boolean; held?: number[] };
+
+/** 两条不变量（有测试盯着）：每个下标恰好出现一次；每段的 main、process 各自保持原顺序 */
+export function splitConversation(msgs: Msg[] | null | undefined, running = false, paused = false): Segment[] {
+  const list = msgs || [];
+  const isUser = (m: Msg) => m.role === "user";
+  const isBgDone = (m: Msg) => /后台任务 \S+ → (completed|success|succeeded|done)(?![\w-])/.test(m.text || "");
+  // legacy 会话的失败不带 name，只能认文本；带了 name 的（decision / changes / permission…）按 name 走，不猜
+  const isFailure = (m: Msg) => m.role === "system" && (m.name === "error"
+    || (!m.name && (/^(⚠️|⛔|⌛)/.test(m.text || "") || /本轮失败|进程退出 \(code -?\d+\)/.test(m.text || ""))));
+  const isDivider = (m: Msg) => m.role === "system" && (m.name === "handoff" || m.name === "fork");
+  // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界：汇报前 agent 那句「已在后台跑」算这一段的输出
+  const isBg = (m: Msg) => m.role === "system" && m.name === "background";
+  const isBoundary = (m: Msg) => isUser(m) || isFailure(m) || isBg(m);
+  const segs: Building[] = [];
+  let cur: Building | null = null;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    // 新段：遇到 user，且当前段已经有人回过话；段首之前的系统消息不算「回过话」
+    if (!cur || (isUser(m) && cur.userSeen && cur.replied)) {
+      cur = { start: i, main: [], process: [], tools: 0, thinking: 0, errors: 0, running: false, userSeen: false, replied: false, held: [] };
+      segs.push(cur);
+    }
+    if (isUser(m)) { cur.userSeen = true; cur.main.push(i); continue; }
+    if (cur.userSeen) cur.replied = true;
+    if (m.role === "system") {
+      if (isFailure(m) && !isBgDone(m)) { cur.main.push(i); cur.errors++; }
+      else if (m.name === "warning" || isDivider(m) || m.name === "role-report" || m.name === "role-dirty") cur.main.push(i);
+      else cur.process.push(i);
+      continue;
+    }
+    if (m.role === "tool") {
+      if (m.name === "image") { cur.main.push(i); continue; }
+      cur.tools++;
+      if (isToolError(m)) cur.errors++;
+      cur.process.push(i);
+      continue;
+    }
+    if (m.role === "thinking") { cur.thinking++; cur.process.push(i); continue; }
+    if (m.role === "assistant") {
+      let continued = false;
+      for (let j = i + 1; j < list.length && !isBoundary(list[j]); j++) if (list[j].role === "tool") { continued = true; break; }
+      if (continued) cur.process.push(i);
+      else { cur.main.push(i); cur.held!.push(i); }
+      continue;
+    }
+    cur.process.push(i);   // 不认识的角色：宁可进抽屉也不丢
+  }
+  const last = segs[segs.length - 1];
+  if (last && running) {
+    last.running = true;
+    // 还在跑、也没停下来等人的段：主对话里先撤下「看起来像结论」的回复，原位并回过程（保持原顺序）
+    if (!paused && last.held!.length) {
+      const held = new Set(last.held);
+      last.main = last.main.filter((i) => !held.has(i));
+      last.process = [...last.process, ...held].sort((a, b) => a - b);
+    }
+  }
+  return segs.map(({ start, main, process, tools, thinking, errors, running: r }) => ({ start, main, process, tools, thinking, errors, running: r }));
+}
+
+/**
+ * 这一段改过的文件（去重，按第一次出现的顺序）——汇报卡和过程入口用。只认得出的才算：Claude 的 Edit / Write / MultiEdit /
+ * NotebookEdit（工具行正文就是路径）、Codex 的「✎ 文件」。出错的那次不算；认不出的宁可少报——汇报卡说的是事实，不是猜测。
+ */
+export function segmentEdits(msgs: Msg[] | null | undefined, seg: Pick<Segment, "process"> | null | undefined): string[] {
+  const out: string[] = [], seen = new Set<string>();
+  const add = (p: unknown) => { const s = String(p || "").trim(); if (s && !s.startsWith("{") && !seen.has(s)) { seen.add(s); out.push(s); } };
+  for (const i of seg?.process || []) {
+    const m = (msgs || [])[i];
+    if (!m || m.role !== "tool" || isToolError(m)) continue;
+    if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(m.name || "")) add((m.text || "").split("\n")[0]);
+    else if (m.name === "✎ 文件") for (const line of (m.text || "").split("\n")) add(line.replace(/^\s*(add|added|create|created|update|updated|modify|modified|delete|deleted|remove|removed|rename|renamed)\s+/i, ""));
+  }
+  return out;
+}
+
+export type Verification = { label: string; scope: string; ok: boolean | null };
+/** 这一段跑过的验证：按实际跑的那一段（scope）只留最后一次结论。结论只来自服务端投影的 verify 字段，不看输出文本（规则 9） */
+export function segmentVerifications(msgs: Msg[] | null | undefined, seg: Pick<Segment, "process"> | null | undefined): Verification[] {
+  const byScope = new Map<string, Verification>();
+  for (const i of seg?.process || []) {
+    const v = (msgs || [])[i]?.verify;
+    if (!v || typeof v.label !== "string") continue;
+    const scope = typeof v.scope === "string" && v.scope ? v.scope : v.label;
+    byScope.delete(scope);   // 重跑的挪到最后，顺序跟着最近一次走
+    byScope.set(scope, { label: v.label, scope, ok: v.ok === true ? true : v.ok === false ? false : null });
+  }
+  return [...byScope.values()];
+}
+
+/** 一段的用时（段首到段尾最后一条的时间差）；不到 1 秒或时间戳缺失 = 0 */
+export function segmentDurationMs(seg: Segment, msgs: Msg[]): number {
+  const all = [...seg.main, ...seg.process];
+  if (!all.length) return 0;
+  const a = Date.parse(msgs[seg.start]?.ts || ""), b = Date.parse(msgs[Math.max(...all)]?.ts || "");
+  const ms = Number.isFinite(a) && Number.isFinite(b) ? b - a : 0;
+  return ms >= 1000 ? ms : 0;
+}
+
+/** 过程入口的读数：思考几次、几步、改了几个文件、用时、出错几处。出错数必须带着走（规则 12），由渲染层标红 */
+export type SegmentSummary = { thinking: number; tools: number; edits: number; durationMs: number; errors: number; processCount: number };
+export function segmentSummary(seg: Segment, msgs: Msg[]): SegmentSummary {
+  return { thinking: seg.thinking, tools: seg.tools, edits: segmentEdits(msgs, seg).length, durationMs: segmentDurationMs(seg, msgs), errors: seg.errors, processCount: seg.process.length };
+}

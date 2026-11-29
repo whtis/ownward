@@ -1,0 +1,308 @@
+// 笔记 tab 的状态与动作：旧 web/notes.js 的 Notes 对象 + openNoteFile / saveNote / ntSettle 搬成 signal。
+// 三条底线（同旧 web，SELF.md vault-notes 一段）：
+//  ① 保存带读取时的 mtime 基线；磁盘在别处被改过（收割追加 / Obsidian / 另一台设备）服务端回 409，这里停下来让人选，绝不静默覆盖；
+//  ② 没存上的修改留本机草稿（localStorage，与旧 web 同一个键，两个前端接得上）；
+//  ③ 路径只走服务端给的绝对路径，地址里放 vault 相对路径（route.ts 的 path），服务端再按 VAULT_ROOT + "/" 校验。
+import { batch, signal } from "@preact/signals";
+import { getJSON, postJSON, postResult, type ApiError } from "../api.ts";
+import { t } from "../i18n.ts";
+import { navigate, route } from "../router.ts";
+import { daemonState } from "../state.ts";
+import { toast } from "../state/toast.ts";
+import { absFromRel, expandVaultList, fileOf, noteRelPath, ntStore, relFromAbs, type VaultFile } from "./model.ts";
+import type { NoteHits, VaultList, VaultBacklinks, VaultFileResponse, VaultNew, VaultPrefs, VaultSave, VaultSearch } from "./types.ts";
+
+export const AUTOSAVE_MS = 1200;
+export type Mode = "view" | "edit";
+export type Conflict = { kind: "disk" | "gone" | "draft"; mtime?: number } | null;
+
+const ls = (() => { try { return localStorage; } catch { return null; } })();
+const lsGet = (k: string) => { try { return ls?.getItem(k) ?? null; } catch { return null; } };
+const lsSet = (k: string, v: string) => { try { ls?.setItem(k, v); } catch { /* 存不住就只管本次 */ } };
+
+export const files = signal<VaultFile[]>([]);
+export const listError = signal("");
+export const listLoaded = signal(false);
+export const prefs = signal<{ recent: { path: string; at: string }[]; pinned: string[] }>({ recent: [], pinned: [] });
+export const sel = signal<string | null>(null);
+export const mtime = signal<number | null>(null);
+export const text = signal("");
+export const saved = signal("");
+export const mode = signal<Mode>(lsGet("ownward-notes-mode") === "edit" ? "edit" : "view");
+export const saving = signal(false);
+export const conflict = signal<Conflict>(null);
+export const saveError = signal("");
+export const backlinks = signal<(VaultBacklinks & { path: string }) | null>(null);
+export const query = signal("");
+export const search = signal<(VaultSearch & { q: string }) | null>(null);
+export const opening = signal<string | null>(null);
+/** 窄屏只显示一栏：list = 目录树，detail = 编辑器 */
+export const mobileView = signal<"list" | "detail">("list");
+
+export const dirty = () => !!sel.value && text.value !== saved.value;
+export const vaultRoot = () => String(daemonState.value?.vaultRoot || "");
+let byPath = new Map<string, VaultFile>();
+export const noteFile = (path: string) => fileOf(byPath, vaultRoot(), path);
+
+const drafts = ntStore<{ text: string; base: number | null }>(ls, "ownward-notes-drafts-v1", 30);
+export const positions = ntStore<{ view?: number; edit?: number; caret?: number }>(ls, "ownward-notes-pos-v1", 200);
+
+/* ---------- 列表 / 偏好 ---------- */
+export async function loadList() {
+  try {
+    const r = await getJSON<VaultList>("/api/vault/list");
+    batch(() => { files.value = expandVaultList(r); listError.value = ""; });
+  } catch (e) { listError.value = (e as ApiError).message || String(e); }   // 失败保留上次列表
+  byPath = new Map(files.value.map((f) => [f.path, f]));
+  listLoaded.value = true;
+}
+const setPrefs = (r: VaultPrefs | { ok: true; recent?: VaultPrefs["recent"]; pinned?: string[] }) => { prefs.value = { recent: r.recent || [], pinned: r.pinned || [] }; };
+export async function loadPrefs() {
+  const r = await getJSON<VaultPrefs>("/api/vault/prefs").catch(() => null);
+  if (r?.ok) setPrefs(r);
+}
+export async function togglePin() {
+  const path = sel.value;
+  if (!path) return;
+  const op = prefs.value.pinned.includes(path) ? "unpin" : "pin";
+  const r = await postResult<VaultPrefs>("/api/vault/prefs", { op, path });
+  if (!r.ok) { toast(r.msg || t("收藏没存上"), "bad"); return; }
+  setPrefs(r);
+  toast(t(op === "pin" ? "已收藏" : "已取消收藏"));
+}
+
+/* ---------- 搜索 ---------- */
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+export function setQuery(v: string) {
+  query.value = v.trim();
+  clearTimeout(searchTimer);
+  const q = query.value;
+  if (q.length >= 2) searchTimer = setTimeout(() => void fullText(q), 220);
+}
+async function fullText(q: string) {
+  let r: VaultSearch;
+  try { r = await getJSON<VaultSearch>(`/api/vault/search?q=${encodeURIComponent(q)}`); }
+  catch (e) { r = { ok: false, msg: (e as ApiError).message, hits: [], total: 0, skipped: 0, truncated: false }; }
+  if (query.value !== q) return;
+  search.value = { ...r, hits: Array.isArray(r.hits) ? r.hits : [], q };
+}
+
+/* ---------- 草稿 ---------- */
+let draftWarned = false;
+/** 没存上的修改留一份在本机。edited=true 表示刚在本页改过：改回原样就删草稿；关页面时只写不删（另一个标签页的草稿别误删） */
+export function keepDraft(edited = false) {
+  const path = sel.value;
+  if (!path) return;
+  if (!dirty()) { if (edited) drafts.del(path); return; }
+  if (!drafts.set(path, { text: text.value, base: mtime.value }) && !draftWarned) {
+    draftWarned = true;
+    toast(t("浏览器存储满了，本机草稿没留住——这篇请尽快保存"), "bad");
+  }
+}
+
+/* ---------- 打开 ---------- */
+export type OpenOpts = { quiet?: boolean; replace?: boolean; reveal?: string; heading?: string };
+/** 打开后的定位请求（搜索命中 / [[x#标题]]）：页面渲染完读走 */
+export const pendingReveal = signal<{ path: string; reveal?: string; heading?: string } | null>(null);
+let openSeq = 0;
+
+/** 打开一篇。上一篇有没存的先存（存不上留在本机草稿）；本机有这篇没存上的草稿就接上——磁盘之后被改过就进冲突，不直接存 */
+export async function openNote(path: string, opts: OpenOpts = {}): Promise<boolean> {
+  if (!path) return false;
+  if (path === sel.value && dirty()) { syncRoute(path, opts.replace); pendingReveal.value = { path, reveal: opts.reveal, heading: opts.heading }; return true; }
+  const mine = ++openSeq;
+  opening.value = path;
+  if (sel.value && sel.value !== path && dirty() && !(await saveNote())) toast(t("上一篇还没存进 vault，修改留在本机草稿里，回去会自动接上"));
+  let r: VaultFileResponse;
+  try { r = await getJSON<VaultFileResponse>(`/api/vault/file?path=${encodeURIComponent(path)}`); }
+  catch (e) {
+    const err = e as ApiError;
+    let msg = err.message;
+    try { msg = (JSON.parse(err.body || "{}") as { msg?: string }).msg || msg; } catch { /* 纯文本 */ }
+    r = { ok: false, msg };
+  }
+  if (mine !== openSeq) return false;   // 期间又点了别的，晚到的这次作废
+  opening.value = null;
+  if (!r.ok) {
+    if (!opts.quiet) toast(r.msg === "不存在" ? t("这篇笔记不存在（可能被移走或删除了）") : t("打不开：{0}", r.msg || t("读取失败")), "bad");
+    return false;
+  }
+  const draft = drafts.get(path);
+  let resumed = false;
+  batch(() => {
+    sel.value = path; mtime.value = r.mtime; saved.value = r.text; text.value = r.text;
+    conflict.value = null; saveError.value = ""; backlinks.value = null;
+    if (draft && typeof draft.text === "string" && draft.text !== r.text) {
+      text.value = draft.text;
+      if (draft.base === r.mtime) resumed = true;   // 磁盘没动过：直接接着存
+      else {
+        // 基线留在草稿当初的版本：之后再存也带旧基线，不会被误当成「磁盘没动过」静默覆盖
+        mtime.value = typeof draft.base === "number" ? draft.base : null;
+        conflict.value = { kind: "draft", mtime: r.mtime };
+      }
+    } else if (draft) drafts.del(path);
+    mobileView.value = "detail";
+    pendingReveal.value = opts.reveal || opts.heading ? { path, reveal: opts.reveal, heading: opts.heading } : null;
+  });
+  syncRoute(path, opts.replace);
+  if (resumed) { toast(t("接上了上次没存完的修改")); scheduleSave(0); }
+  void loadBacklinks(path);
+  void postResult<VaultPrefs>("/api/vault/prefs", { op: "open", path }).then((res) => { if (res.ok) setPrefs(res); });
+  return true;
+}
+/** 地址跟着打开的那篇走（深链 ?tab=notes&path=）。地址已经是它就不动，免得 popstate → 打开 → 再 push 一条 */
+function syncRoute(path: string, replace?: boolean) {
+  const rel = relFromAbs(vaultRoot(), path);
+  if (rel && route.value.tab === "notes" && (route.value.path !== rel || route.value.item !== null)) {
+    navigate({ path: rel, item: null }, { replace: !!replace });
+  }
+}
+/** 地址里的路径 → 打开（刷新 / 后退 / 别处深链进来；兼容旧 ?tab=notes&item=<绝对路径> 并规范化回 path） */
+export function openFromRoute(raw: string) {
+  const root = vaultRoot();
+  const rel = noteRelPath(root, raw);
+  const abs = rel ? absFromRel(root, rel) : "";
+  if (!abs) { toast(t("地址里的笔记路径不对：{0}", raw), "bad"); return; }
+  if (abs !== sel.value) void openNote(abs, { replace: true });
+  else { mobileView.value = "detail"; syncRoute(abs, true); }
+}
+
+async function loadBacklinks(path: string) {
+  let r: VaultBacklinks;
+  try { r = await getJSON<VaultBacklinks>(`/api/vault/backlinks?path=${encodeURIComponent(path)}`); }
+  catch (e) { r = { ok: false, msg: (e as ApiError).message, hits: [], skipped: 0 }; }
+  if (sel.value !== path) return;
+  backlinks.value = { ...r, hits: Array.isArray(r.hits) ? r.hits : [], path };
+}
+
+export function setMode(m: Mode) {
+  if (m === mode.value) return;
+  mode.value = m;
+  lsSet("ownward-notes-mode", m);
+}
+
+/* ---------- 编辑 / 自动保存 / 冲突 ---------- */
+let saveTimer: ReturnType<typeof setTimeout> | undefined, draftTimer: ReturnType<typeof setTimeout> | undefined;
+export function setText(next: string) {
+  if (!sel.value || next === text.value) return;
+  batch(() => { text.value = next; saveError.value = ""; });
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => keepDraft(true), 300);
+  scheduleSave();
+}
+export function scheduleSave(ms = AUTOSAVE_MS) {
+  clearTimeout(saveTimer);
+  // 冲突没解开之前不排自动保存：自动保存就是那个会静默覆盖的东西
+  if (!conflict.value) saveTimer = setTimeout(() => void saveNote(), ms);
+}
+export function cancelTimers() { clearTimeout(saveTimer); clearTimeout(draftTimer); clearTimeout(searchTimer); }
+
+let inflight: Promise<unknown> | null = null;
+/** 存盘。串行：上一次没回来就等它。成功（或本来就不用存）回 true。
+ *  opts.force：冲突里选了「按我的重新创建」（磁盘上已经没有这篇），不带基线直接写——只有这一条路不带 baseMtime */
+export async function saveNote(opts: { force?: boolean; rebased?: boolean } = {}): Promise<boolean> {
+  clearTimeout(saveTimer);
+  while (inflight) await inflight;
+  const path = sel.value;
+  if (!path || !dirty()) return true;
+  if (conflict.value && !opts.force) return false;
+  if (!opts.force && typeof mtime.value !== "number") {   // 没有版本基线就不写，宁可停下来让人选
+    conflict.value = { kind: "disk" };
+    keepDraft();
+    return false;
+  }
+  const content = text.value;
+  const body: { path: string; content: string; baseMtime?: number } = { path, content };
+  if (!opts.force) body.baseMtime = mtime.value as number;
+  saving.value = true;
+  const p = postSave(body);
+  inflight = p;
+  const res = await p;
+  inflight = null;
+  saving.value = false;
+  if (sel.value !== path) { if (res.ok) drafts.del(path); return res.ok; }
+  if (res.ok) {
+    batch(() => { mtime.value = (res as { mtime: number }).mtime; saved.value = content; conflict.value = null; saveError.value = ""; });
+    if (dirty()) { keepDraft(); scheduleSave(); } else drafts.del(path);
+    return true;
+  }
+  keepDraft();
+  const code = res.code;
+  const diskMtime = res.mtime;
+  if (code === "VAULT_CONFLICT" && !opts.rebased) {
+    // 只动了修改时间、内容还是我们读到的那版（vault 同步、git checkout 常见）：换个基线再存一次，不打扰人
+    const disk = await getJSON<VaultFileResponse>(`/api/vault/file?path=${encodeURIComponent(path)}`).catch(() => null);
+    if (sel.value === path && disk?.ok && disk.text === saved.value) {
+      mtime.value = disk.mtime;
+      return saveNote({ rebased: true });
+    }
+  }
+  if (code === "VAULT_CONFLICT" || code === "VAULT_GONE") {
+    conflict.value = { kind: code === "VAULT_GONE" ? "gone" : "disk", mtime: diskMtime };
+  } else {
+    // 断网 / daemon 重启中：修改在本机草稿里，过一会儿自己再试（不是冲突，再试不会覆盖别人的改动——带的还是原基线）
+    saveError.value = res.msg || t("保存失败");
+    saveTimer = setTimeout(() => void saveNote(), 10_000);
+  }
+  return false;
+}
+/** 保存要整份失败信封（409 带磁盘现在的 mtime，postResult 只留 msg / code），所以单独走一遍 */
+async function postSave(body: { path: string; content: string; baseMtime?: number }): Promise<VaultSave> {
+  try { return await postJSON<VaultSave>("/api/vault/save", body); }
+  catch (e) {
+    const err = e as ApiError;
+    try { const j = JSON.parse(err.body || "") as VaultSave; if (j && j.ok === false) return { ...j, msg: j.msg || err.message }; } catch { /* 纯文本错误 */ }
+    return { ok: false, msg: err.message || String(e) };
+  }
+}
+
+/** 冲突的三条路：mine = 用我的覆盖（基线挪到磁盘现在的版本再存，之后又被改照样拦）；disk = 重载磁盘上的版本（丢弃我的修改，调用方先确认过）；copy = 复制我的版本 */
+export async function settle(choice: "mine" | "disk" | "copy"): Promise<void> {
+  const path = sel.value, c = conflict.value;
+  if (!path || !c) return;
+  if (choice === "copy") {
+    try { await navigator.clipboard.writeText(text.value); toast(t("已复制你的版本")); }
+    catch { toast(t("复制失败：浏览器不让写剪贴板"), "bad"); }
+    return;
+  }
+  if (choice === "mine") {
+    if (typeof c.mtime === "number") mtime.value = c.mtime;
+    conflict.value = null;
+    await saveNote({ force: c.kind === "gone" });
+    return;
+  }
+  drafts.del(path);
+  batch(() => { conflict.value = null; saveError.value = ""; text.value = saved.value; });
+  if (c.kind !== "gone") { await openNote(path, { replace: true }); return; }
+  batch(() => { sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; backlinks.value = null; });
+  if (route.value.tab === "notes") navigate({ path: null }, { replace: true });
+  void loadList();
+}
+
+/* ---------- 新建 / 随手记 ---------- */
+export async function createNote(name: string, dir?: string): Promise<boolean> {
+  const r = await postResult<VaultNew>("/api/vault/new", dir ? { name, dir } : { name });
+  toast(r.msg || (r.ok ? t("已创建") : t("没建成")), r.ok ? "info" : "bad");
+  if (!r.ok || !r.path) return false;
+  await loadList();
+  if (await openNote(r.path)) setMode("edit");
+  return true;
+}
+/** 随手记：写今天的 Ownward 流水（vault 的 ownward/<日期>.md），跟当前在看哪篇无关 */
+export async function quickNote(body: string): Promise<boolean> {
+  const r = await postResult<{ msg?: string }>("/api/vault/append-today", { text: body });
+  toast(r.msg || (r.ok ? t("已记下") : t("没记上")), r.ok ? "info" : "bad");
+  return r.ok;
+}
+
+/** 测试用：回到初始态 */
+export function resetNotes() {
+  cancelTimers();
+  batch(() => {
+    files.value = []; listError.value = ""; listLoaded.value = false; prefs.value = { recent: [], pinned: [] };
+    sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; saving.value = false; conflict.value = null; saveError.value = "";
+    backlinks.value = null; query.value = ""; search.value = null; opening.value = null; mobileView.value = "list"; pendingReveal.value = null;
+  });
+  byPath = new Map();
+}
+export type { NoteHits };

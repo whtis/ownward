@@ -1,14 +1,20 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { fsyncSync } from "../../fs-durable.ts";
 import { dirname, isAbsolute, join } from "path";
+import { SessionInputQueueStore } from "./input-queue.ts";
+import { withRunnerFileLock } from "../../runner/durable-journal.ts";
 
 export type BridgeCommandKind = "start-run" | "resume-run" | "send-input" | "interrupt" | "approval-response" | "add-dir" | "set-access" | "set-options" | "new-session";
-export interface BridgeCommand { commandId: string; runId: string; taskId: string; sessionId: string; providerId: string; kind: BridgeCommandKind; inputHash: string; clientMutationId?: string; cursor: number; terminal: boolean; createdAt: string; errorCode?: string; authorizedRoots?: string[]; authorizedAccess?: "workspace" | "full-access" | "bypass"; }
+export interface BridgeCommand { commandId: string; runId: string; taskId: string; sessionId: string; providerId: string; kind: BridgeCommandKind; inputHash: string; clientMutationId?: string; cursor: number; terminal: boolean; createdAt: string; errorCode?: string; disposition?: "rejected" | "unknown-outcome"; authorizedRoots?: string[]; authorizedAccess?: "workspace" | "full-access" | "bypass"; }
+export function bridgeCommandDisposition(command: BridgeCommand): BridgeCommand["disposition"] {
+  // 4f9b34c persisted these pre-accept rejections before disposition was introduced.
+  return command.disposition ?? (command.terminal && command.cursor === 0 && command.errorCode === "RUNNER_BREAKER_PAUSED" ? "rejected" : undefined);
+}
 interface SessionWatermark { sessionId: string; at: string; eventId: string; }
 interface BridgeFile { schemaVersion: 1; commands: BridgeCommand[]; sessionWatermarks?: SessionWatermark[]; }
 const pathFor = (root: string) => join(root, "session-runner-bridge.json");
 const hash = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex");
-function read(root: string): BridgeFile { const file = pathFor(root); if (!existsSync(file)) return { schemaVersion: 1, commands: [] }; const raw = JSON.parse(readFileSync(file, "utf8")); if (raw?.schemaVersion !== 1 || !Array.isArray(raw.commands) || Object.keys(raw).some((k) => !["schemaVersion", "commands", "sessionWatermarks"].includes(k))) throw new Error("session runner bridge journal 非法"); for (const c of raw.commands) { if (!c || typeof c !== "object" || !["start-run", "resume-run", "send-input", "interrupt", "approval-response", "add-dir", "set-access", "set-options", "new-session"].includes(c.kind) || Object.keys(c).some((k) => !["commandId", "runId", "taskId", "sessionId", "providerId", "kind", "inputHash", "clientMutationId", "cursor", "terminal", "createdAt", "errorCode", "authorizedRoots", "authorizedAccess"].includes(k)) || ["commandId", "runId", "taskId", "sessionId", "providerId", "inputHash", "createdAt"].some((k) => typeof c[k] !== "string" || !c[k]) || (c.clientMutationId !== undefined && (typeof c.clientMutationId !== "string" || !c.clientMutationId || c.clientMutationId.length > 128)) || !Number.isSafeInteger(c.cursor) || c.cursor < 0 || typeof c.terminal !== "boolean" || (c.errorCode !== undefined && typeof c.errorCode !== "string") || (c.authorizedRoots !== undefined && (!Array.isArray(c.authorizedRoots) || c.authorizedRoots.some((r: unknown) => typeof r !== "string" || !isAbsolute(r)))) || (c.authorizedAccess !== undefined && !["workspace", "full-access", "bypass"].includes(c.authorizedAccess))) throw new Error("session runner bridge command 非法"); } if (raw.sessionWatermarks !== undefined && (!Array.isArray(raw.sessionWatermarks) || raw.sessionWatermarks.some((w: any) => !w || typeof w.sessionId !== "string" || typeof w.at !== "string" || typeof w.eventId !== "string"))) throw new Error("session runner bridge watermark 非法"); return raw; }
+function read(root: string): BridgeFile { const file = pathFor(root); if (!existsSync(file)) return { schemaVersion: 1, commands: [] }; const raw = JSON.parse(readFileSync(file, "utf8")); if (raw?.schemaVersion !== 1 || !Array.isArray(raw.commands) || Object.keys(raw).some((k) => !["schemaVersion", "commands", "sessionWatermarks"].includes(k))) throw new Error("session runner bridge journal 非法"); for (const c of raw.commands) { if (!c || typeof c !== "object" || !["start-run", "resume-run", "send-input", "interrupt", "approval-response", "add-dir", "set-access", "set-options", "new-session"].includes(c.kind) || Object.keys(c).some((k) => !["commandId", "runId", "taskId", "sessionId", "providerId", "kind", "inputHash", "clientMutationId", "cursor", "terminal", "createdAt", "errorCode", "disposition", "authorizedRoots", "authorizedAccess"].includes(k)) || ["commandId", "runId", "taskId", "sessionId", "providerId", "inputHash", "createdAt"].some((k) => typeof c[k] !== "string" || !c[k]) || (c.clientMutationId !== undefined && (typeof c.clientMutationId !== "string" || !c.clientMutationId || c.clientMutationId.length > 128)) || !Number.isSafeInteger(c.cursor) || c.cursor < 0 || typeof c.terminal !== "boolean" || (c.errorCode !== undefined && typeof c.errorCode !== "string") || (c.disposition !== undefined && (!c.terminal || !["rejected", "unknown-outcome"].includes(c.disposition))) || (c.authorizedRoots !== undefined && (!Array.isArray(c.authorizedRoots) || c.authorizedRoots.some((r: unknown) => typeof r !== "string" || !isAbsolute(r)))) || (c.authorizedAccess !== undefined && !["workspace", "full-access", "bypass"].includes(c.authorizedAccess))) throw new Error("session runner bridge command 非法"); } if (raw.sessionWatermarks !== undefined && (!Array.isArray(raw.sessionWatermarks) || raw.sessionWatermarks.some((w: any) => !w || typeof w.sessionId !== "string" || typeof w.at !== "string" || typeof w.eventId !== "string"))) throw new Error("session runner bridge watermark 非法"); return raw; }
 function write(root: string, value: BridgeFile): void { mkdirSync(root, { recursive: true }); const file = pathFor(root), tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`; writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 }); const fd = openSync(tmp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); } renameSync(tmp, file); const dfd = openSync(dirname(file), "r"); try { fsyncSync(dfd); } finally { closeSync(dfd); } }
 /**
  * bridge 是控制面台账（每条命令的 cursor/terminal），不是历史记录，但此前从不清理：
@@ -29,40 +35,88 @@ function write(root: string, value: BridgeFile): void { mkdirSync(root, { recurs
 export const BRIDGE_COMMAND_RETENTION_DAYS = 7;
 export interface BridgePruneResult { pruned: number; kept: number }
 
-export function pruneBridgeCommands(dataRoot: string, opts: { retentionDays?: number; now?: Date } = {}): BridgePruneResult {
-  const cutoff = (opts.now ?? new Date()).getTime() - (opts.retentionDays ?? BRIDGE_COMMAND_RETENTION_DAYS) * 86_400_000;
-  const store = read(dataRoot), newestPerSession = new Map<string, { at: number; commandId: string }>();
-  for (const c of store.commands) {
-    const at = Date.parse(c.createdAt) || 0, prior = newestPerSession.get(c.sessionId);
-    if (!prior || at > prior.at) newestPerSession.set(c.sessionId, { at, commandId: c.commandId });
-  }
-  const pinned = new Set([...newestPerSession.values()].map((v) => v.commandId));
-  const keep = store.commands.filter((c) => !c.terminal || c.clientMutationId?.startsWith("handoff:") || pinned.has(c.commandId) || (Date.parse(c.createdAt) || 0) >= cutoff);
-  const pruned = store.commands.length - keep.length;
-  if (!pruned) return { pruned: 0, kept: keep.length };
-  write(dataRoot, { ...store, commands: keep });
-  return { pruned, kept: keep.length };
+function bridgeWrite<T>(root: string, apply: () => T): T {
+  return withRunnerFileLock(`${pathFor(root)}.lock`, apply);
 }
 
-type ReserveInput = Omit<BridgeCommand, "commandId" | "runId" | "cursor" | "terminal" | "createdAt" | "inputHash"> & { serializedInput: string; targetRunId?: string; identity?: { commandId: string; runId: string } };
+export function pruneBridgeCommands(dataRoot: string, opts: { retentionDays?: number; now?: Date } = {}): BridgePruneResult {
+  return bridgeWrite(dataRoot, () => {
+    const cutoff = (opts.now ?? new Date()).getTime() - (opts.retentionDays ?? BRIDGE_COMMAND_RETENTION_DAYS) * 86_400_000;
+    const store = read(dataRoot), newestPerSession = new Map<string, { at: number; commandId: string }>();
+    for (const c of store.commands) {
+      const at = Date.parse(c.createdAt) || 0, prior = newestPerSession.get(c.sessionId);
+      if (!prior || at > prior.at) newestPerSession.set(c.sessionId, { at, commandId: c.commandId });
+    }
+    const pinned = new Set([...newestPerSession.values()].map((v) => v.commandId));
+    const queue = new SessionInputQueueStore(dataRoot);
+    for (const sessionId of queue.sessions()) {
+      const pending = queue.pendingBatch(sessionId);
+      if (pending) pinned.add(pending.commandId);
+    }
+    const keep = store.commands.filter((c) => !c.terminal || c.clientMutationId?.startsWith("handoff:") || pinned.has(c.commandId) || (Date.parse(c.createdAt) || 0) >= cutoff);
+    const pruned = store.commands.length - keep.length;
+    if (!pruned) return { pruned: 0, kept: keep.length };
+    write(dataRoot, { ...store, commands: keep });
+    return { pruned, kept: keep.length };
+  });
+}
+
+type ReserveInput = Omit<BridgeCommand, "commandId" | "runId" | "cursor" | "terminal" | "createdAt" | "inputHash" | "disposition"> & { serializedInput: string; targetRunId?: string; identity?: { commandId: string; runId: string } };
 export class SessionRunnerBridgeStore {
   constructor(readonly dataRoot: string) {}
   private match(store: BridgeFile, input: ReserveInput): BridgeCommand | undefined {
     const inputHash = hash(input.serializedInput), turns = new Set<BridgeCommandKind>(["start-run", "resume-run", "send-input"]), isTurn = turns.has(input.kind);
-    return store.commands.find((c) => !c.terminal && c.sessionId === input.sessionId && c.taskId === input.taskId && c.providerId === input.providerId && c.inputHash === inputHash && (!isTurn || (!!input.clientMutationId && c.clientMutationId === input.clientMutationId)) && (c.kind === input.kind || (turns.has(c.kind) && turns.has(input.kind))) && (!input.targetRunId || c.runId === input.targetRunId) && JSON.stringify(c.authorizedRoots ?? []) === JSON.stringify(input.authorizedRoots ?? []) && c.authorizedAccess === input.authorizedAccess);
+    return store.commands.findLast((c) => (!c.terminal || (isTurn && bridgeCommandDisposition(c) !== "rejected")) && c.sessionId === input.sessionId && c.taskId === input.taskId && c.providerId === input.providerId && c.inputHash === inputHash && (!isTurn || (!!input.clientMutationId && c.clientMutationId === input.clientMutationId)) && (c.kind === input.kind || (turns.has(c.kind) && turns.has(input.kind))) && (!input.targetRunId || c.runId === input.targetRunId) && (!input.identity || c.commandId === input.identity.commandId) && JSON.stringify(c.authorizedRoots ?? []) === JSON.stringify(input.authorizedRoots ?? []) && c.authorizedAccess === input.authorizedAccess);
   }
   /** 同 reserve 的匹配口径，但只看不写：调用方需要先判断「这是不是一次重试」再决定走哪条路。 */
   find(input: ReserveInput): BridgeCommand | undefined { const existing = this.match(read(this.dataRoot), input); return existing ? structuredClone(existing) : undefined; }
   reserve(input: ReserveInput): { command: BridgeCommand; reused: boolean } {
-    const store = read(this.dataRoot), inputHash = hash(input.serializedInput), existing = this.match(store, input);
-    if (existing) return { command: structuredClone(existing), reused: true };
-    const command: BridgeCommand = { commandId: input.identity?.commandId ?? crypto.randomUUID(), runId: input.identity?.runId ?? input.targetRunId ?? crypto.randomUUID(), taskId: input.taskId, sessionId: input.sessionId, providerId: input.providerId, kind: input.kind, inputHash, cursor: 0, terminal: false, createdAt: new Date().toISOString(), ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}), ...(input.authorizedRoots ? { authorizedRoots: [...input.authorizedRoots] } : {}), ...(input.authorizedAccess ? { authorizedAccess: input.authorizedAccess } : {}) };
-    store.commands.push(command); write(this.dataRoot, store); return { command: structuredClone(command), reused: false };
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), inputHash = hash(input.serializedInput), existing = this.match(store, input);
+      if (existing) return { command: structuredClone(existing), reused: true };
+      const command: BridgeCommand = { commandId: input.identity?.commandId ?? crypto.randomUUID(), runId: input.identity?.runId ?? input.targetRunId ?? crypto.randomUUID(), taskId: input.taskId, sessionId: input.sessionId, providerId: input.providerId, kind: input.kind, inputHash, cursor: 0, terminal: false, createdAt: new Date().toISOString(), ...(input.clientMutationId ? { clientMutationId: input.clientMutationId } : {}), ...(input.authorizedRoots ? { authorizedRoots: [...input.authorizedRoots] } : {}), ...(input.authorizedAccess ? { authorizedAccess: input.authorizedAccess } : {}) };
+      store.commands.push(command); write(this.dataRoot, store); return { command: structuredClone(command), reused: false };
+    });
   }
   list(sessionId?: string): BridgeCommand[] { return read(this.dataRoot).commands.filter((c) => !sessionId || c.sessionId === sessionId).map((c) => structuredClone(c)); }
-  advance(commandId: string, cursor: number, terminal: boolean): void { const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId); if (!c) throw new Error("bridge command 不存在"); if (cursor < c.cursor) return; if (cursor === c.cursor && (!terminal || c.terminal)) return; c.cursor = cursor; c.terminal ||= terminal; write(this.dataRoot, store); }
-  abandon(commandId: string, errorCode: string): void { const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId); if (!c) throw new Error("bridge command 不存在"); if (c.terminal) return; c.terminal = true; c.errorCode = errorCode || "RUNNER_SUBMIT_REJECTED"; write(this.dataRoot, store); }
-  markError(commandId: string, errorCode?: string): void { const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId); if (!c || c.errorCode === errorCode) return; if (errorCode) c.errorCode = errorCode; else delete c.errorCode; write(this.dataRoot, store); }
+  advance(commandId: string, cursor: number, terminal: boolean): void {
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId); if (!c) throw new Error("bridge command 不存在"); if (cursor < c.cursor) return; if (cursor === c.cursor && (!terminal || c.terminal)) return; c.cursor = cursor; c.terminal ||= terminal; write(this.dataRoot, store);
+    });
+  }
+  abandon(commandId: string, errorCode: string): void {
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId); if (!c) throw new Error("bridge command 不存在"); if (c.terminal) return; c.terminal = true; c.disposition = "rejected"; c.errorCode = errorCode || "RUNNER_SUBMIT_REJECTED"; write(this.dataRoot, store);
+    });
+  }
+  markUnknown(commandId: string, cursor = 0): void {
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), command = store.commands.find((c) => c.commandId === commandId);
+      if (!command || command.terminal) return;
+      command.cursor = Math.max(command.cursor, cursor);
+      command.terminal = true;
+      command.disposition = "unknown-outcome";
+      write(this.dataRoot, store);
+    });
+  }
+  /** An old consumer may still hold a pre-terminal snapshot. Keep the durable rejection intact. */
+  markError(commandId: string, errorCode?: string): boolean {
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), c = store.commands.find((x) => x.commandId === commandId);
+      if (!c || c.terminal) return false;
+      if (c.errorCode !== errorCode) {
+        if (errorCode) c.errorCode = errorCode;
+        else delete c.errorCode;
+        write(this.dataRoot, store);
+      }
+      return true;
+    });
+  }
+  isTerminal(commandId: string): boolean { return read(this.dataRoot).commands.some((c) => c.commandId === commandId && c.terminal); }
   isNewSessionEvent(sessionId: string, at: string, eventId: string): boolean { const old = (read(this.dataRoot).sessionWatermarks ?? []).find((x) => x.sessionId === sessionId); return !old || at > old.at || (at === old.at && eventId > old.eventId); }
-  markSessionEvent(sessionId: string, at: string, eventId: string): void { const store = read(this.dataRoot), list = store.sessionWatermarks ?? (store.sessionWatermarks = []), old = list.find((x) => x.sessionId === sessionId); if (old && (old.at > at || (old.at === at && old.eventId >= eventId))) return; if (old) Object.assign(old, { at, eventId }); else list.push({ sessionId, at, eventId }); write(this.dataRoot, store); }
+  markSessionEvent(sessionId: string, at: string, eventId: string): void {
+    return bridgeWrite(this.dataRoot, () => {
+      const store = read(this.dataRoot), list = store.sessionWatermarks ?? (store.sessionWatermarks = []), old = list.find((x) => x.sessionId === sessionId); if (old && (old.at > at || (old.at === at && old.eventId >= eventId))) return; if (old) Object.assign(old, { at, eventId }); else list.push({ sessionId, at, eventId }); write(this.dataRoot, store);
+    });
+  }
 }

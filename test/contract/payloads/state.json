@@ -1,0 +1,47 @@
+{
+  "now": "2026-11-04T09:00:00.000Z",
+  "pid": 4242,
+  "version": "0.0.0-fixture",
+  "build": "dev",
+  "queue": 0,
+  "lang": "zh",
+  "health": {},
+  "lastTriageAt": null,
+  "lastHeartbeatAt": null,
+  "triageIntervalMin": 20,
+  "heartbeatIntervalMin": 30,
+  "quietHours": {
+    "start": "",
+    "end": ""
+  },
+  "timezone": "Asia/Shanghai",
+  "vaultToday": "/fixture/home/Documents/ownward-vault/ownward/2026-11-04.md",
+  "vaultRoot": "/fixture/home/Documents/ownward-vault",
+  "allowFullAccess": false,
+  "assistantName": "Ownward",
+  "staging": false,
+  "dispatchDefaults": {
+    "dir": "",
+    "provider": "",
+    "model": "",
+    "effort": "",
+    "permission": ""
+  },
+  "gmailConfigured": false,
+  "sources": {
+    "lark": false,
+    "github": false,
+    "gmail": false,
+    "stock": false
+  },
+  "approval": {
+    "highRisk": "session",
+    "precheck": {
+      "enabled": false,
+      "engine": "codex",
+      "timeoutSec": 45
+    },
+    "mobileQuickAllow": true,
+    "oneAtATime": true
+  }
+}

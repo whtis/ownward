@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { RUNNER_PERM_TIMEOUT_MS, approvalRuleToRemember, approveAllGranted, classifyApprovals, sweepRunnerApprovals, type ApprovalCommandLike, type ApprovalEventLike } from "./approval-sweep.ts";
+import { RUNNER_PERM_TIMEOUT_MS, approvalRuleToRemember, approveAllGranted, classifyApprovals, policyConfig, policyVerdict, sweepRunnerApprovals, type ApprovalCommandLike, type ApprovalEventLike, type PolicyLookups } from "./approval-sweep.ts";
 import { KernelSessionService } from "./service.ts";
 import { SessionRepository } from "../../sessions/repository.ts";
 import { RunnerEventJournal } from "../../runner/journals.ts";
@@ -69,7 +69,9 @@ describe("classifyApprovals", () => {
 // 规则键必须和 legacy 同一套 patternFor 归纳，否则老规则在 Runner 会话里命不中
 describe("approvalRuleToRemember", () => {
   test("Bash 按命令首词/高危键记忆，普通工具按工具名", () => {
-    expect(approvalRuleToRemember({ toolName: "Bash", input: { command: "curl -s http://127.0.0.1:4517/api/x" } })).toMatchObject({ kind: "bash", pattern: "curl", toolName: "Bash" });
+    expect(approvalRuleToRemember({ toolName: "Bash", input: { command: "curl -s http://127.0.0.1:3000/api/x" } })).toMatchObject({ kind: "bash", pattern: "curl", toolName: "Bash" });
+    // daemon 自己的接口是高危键（评审第 2 条）：全局「curl」规则顶不掉它
+    expect(approvalRuleToRemember({ toolName: "Bash", input: { command: "curl -s http://127.0.0.1:4517/api/x" } })).toMatchObject({ kind: "bash", pattern: "ownward api", toolName: "Bash" });
     expect(approvalRuleToRemember({ toolName: "Bash", input: { command: "git -C repo push --force origin x" } })).toMatchObject({ kind: "bash", pattern: "git push --force" });
     expect(approvalRuleToRemember({ toolName: "WebFetch", input: { url: "https://x" } })).toMatchObject({ kind: "tool", pattern: "WebFetch" });
   });
@@ -83,6 +85,55 @@ describe("approvalRuleToRemember", () => {
 
 // 2026-10-17：没选 bypass 派出去的会话在轮次里切到「全部放行」，只改了下一轮的启动参数——本轮的 CLI 仍按逐条审批在跑，
 // 之后冒出来的审批要由投影替人放行：不开 Action、不弹横幅/飞书卡，只记审计
+describe("审批策略接进审批巡检", () => {
+  const on = { enabled: true, protectedBranches: ["main", "release/*"] };
+  const lookups = (prBase: string | null = null): PolicyLookups => ({ branch: async () => "ownward/x", prBase: async () => prBase });
+  const tool = (command: string) => ({ kind: "tool", toolName: "Bash", input: { command } });
+  const session = { cwd: "/w/repo", access: "workspace" };
+  test("没开、提问、已全部放行：策略不管", async () => {
+    expect(await policyVerdict(tool("git push"), session, { ...on, enabled: false }, lookups())).toBeNull();
+    expect(await policyVerdict({ kind: "question", question: "选哪个？" }, session, on, lookups())).toBeNull();
+    expect(await policyVerdict(tool("git push origin main"), { ...session, access: "bypass" }, on, lookups())).toBeNull();
+  });
+  test("推当前分支放行；推主干问人", async () => {
+    expect((await policyVerdict(tool("git push -u origin HEAD"), session, on, lookups()))?.decision).toBe("allow");
+    expect(await policyVerdict(tool("git push origin main"), session, on, lookups())).toMatchObject({ decision: "ask", why: expect.stringContaining("main") });
+  });
+  test("gh pr merge 查目标分支：integration 放行，main 问人，查不到问人", async () => {
+    expect((await policyVerdict(tool("gh pr merge 7 --squash"), session, on, lookups("integration")))?.decision).toBe("allow");
+    expect((await policyVerdict(tool("gh pr merge 7 --squash"), session, on, lookups("main")))?.decision).toBe("ask");
+    expect((await policyVerdict(tool("gh pr merge 7 --squash"), session, on, lookups(null)))?.decision).toBe("ask");
+  });
+  test("配置：默认关，受保护分支有缺省值", () => {
+    expect(policyConfig(undefined)).toEqual({ enabled: false, protectedBranches: ["main", "master", "release", "release/*"], selfPorts: [4517] });
+    expect(policyConfig({ enabled: true, protectedBranches: ["trunk"] })).toEqual({ enabled: true, protectedBranches: ["trunk"], selfPorts: [4517] });
+    expect(policyConfig({}, 4600).selfPorts).toEqual([4600, 4517]);   // dashboard.port 改过：两个都认
+  });
+  test("端到端：推任务分支自动放行，只记审计、不弹卡", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-approval-policy-")), cwd = join(root, "repo"); mkdirSync(cwd);
+    new SessionRepository(root).reserve({ taskId: "task", providerId: "claude", cwd, access: "workspace" });
+    let release!: () => void; const answered = new Promise<void>((resolve) => { release = resolve; }), responses: string[] = [];
+    const ev = (command: any, type: string, extra: Record<string, unknown> = {}) => ({ eventId: `${command.commandId}:${type}`, type, at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, ...extra }) as any;
+    const provider: RunnerProvider = { async *execute(command, input) {
+      if (command.kind === "approval-response") { responses.push(JSON.parse(input).response); yield ev(command, "started"); yield ev(command, "completed"); release(); return; }
+      yield ev(command, "started");
+      yield ev(command, "approval-requested", { approvalRequestId: "req-1", payload: JSON.stringify(tool("git push -u origin HEAD")) });
+      await answered; yield ev(command, "completed");
+    } };
+    const server = new RunnerServer(root, () => provider); server.start();
+    try {
+      await new KernelSessionService(root, { mode: "runner", roots: [root] }).send("task", { text: "go" });
+      for (let i = 0; i < 300; i++) { if (new RunnerEventJournal(root).readStrict().some((e) => e.type === "approval-requested") && reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "running")) break; await Bun.sleep(10); }
+      await sweepRunnerApprovals(root, { conf: on, lookups: lookups() });
+      expect(responses).toEqual(["allow"]);
+      const audit = readFileSync(join(root, "approval-audit.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      expect(audit).toEqual([expect.objectContaining({ taskId: "task", requestId: "req-1", decision: "auto-allow", by: "policy" })]);
+      const sweepState = join(root, "kernel", "approval-sweep.json");
+      expect(existsSync(sweepState) ? Object.keys(JSON.parse(readFileSync(sweepState, "utf8")).notified) : []).toEqual([]);
+    } finally { server.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe("sweepRunnerApprovals：会话已切到全部放行", () => {
   test("只有 bypass/full-access 算全部放行", () => {
     expect([undefined, "workspace", "full-access", "bypass"].map(approveAllGranted)).toEqual([false, false, true, true]);

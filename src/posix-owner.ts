@@ -5,7 +5,7 @@
 //   - process.getuid 在 Windows 上根本不存在，直接调用会 TypeError；
 //   - Node 在 NTFS 上把 stat.uid 恒报 0、stat.mode 恒报 0o666/0o777，
 //     于是「group/other 可写」永远为真，安全门永远拒绝。
-// 结果是 Vertical 的 migration gate 在 Windows 上必然失败。
+// 结果是 Vertical 的 migration gate 在 Windows 上必然失败（dev/strategy/desk 全部下线）。
 //
 // Windows 上的等价保护来自 NTFS ACL：daemon 的 data 目录在用户 profile 下，
 // 默认 ACL 只有本人 + Administrators 可写，POSIX 的位掩码在这里没有可检查的对应物。

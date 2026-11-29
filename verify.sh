@@ -1,22 +1,18 @@
 #!/bin/bash
-# 验证门：演进产物必须全绿才能上线。在仓库根目录（或 worktree 根目录）执行。
+# V4 验证门（6 步精简版）：TS 打包 → TS 类型检查 → 全量单测 → <3s 空目录冷启动 → 核心 API 探活 → Web 构建与类型检查。
 set -uo pipefail
 cd "$(dirname "$0")"
 FAIL=0
 VERIFY_DATA_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ownward-verify-data.XXXXXX")"
+VERIFY_TMP="$(mktemp -d "${TMPDIR:-/tmp}/ownward-verify-run.XXXXXX")"
 DPID=""
 cleanup() {
   [ -n "${DPID:-}" ] && kill "$DPID" 2>/dev/null || true
   rm -rf "$VERIFY_DATA_ROOT"
 }
 trap cleanup EXIT
-# 环境必须与调用者解耦：daemon/runner 起的 shell（以及它派生的会话）导出着**生产**的
-# OWNWARD_SOURCE_ROOT / OWNWARD_CONFIG_ROOT / OWNWARD_BUILD_IDENTITY——CONFIG_ROOT 还指向
-# 已冻结的 release 快照。只覆盖 DATA_ROOT 时，测试会读生产的源码根、快照 config 和构建指纹，
-# 于是「验证 worktree」变成「验证生产」：实测在 dev worktree 里稳定假失败 10 条
-# （installer 事务 7 条 + runner startup gate + terminal adopt + SessionService cwd 授权）。
-# 全部 unset：src/util.ts 无 env 时按自身模块位置推 ROOT，正好等于被验证的这个 checkout。
-unset OWNWARD_SOURCE_ROOT OWNWARD_CONFIG_ROOT OWNWARD_BUILD_IDENTITY OWNWARD_RELEASE_ROOT OWNWARD_RUNNER_BUILD_IDENTITY
+
+unset OWNWARD_SOURCE_ROOT OWNWARD_CONFIG_ROOT OWNWARD_BUILD_IDENTITY OWNWARD_RELEASE_ROOT OWNWARD_RUNNER_BUILD_IDENTITY OWNWARD_V4_OVERLAY OWNWARD_COMPAT_V3
 export OWNWARD_DATA_ROOT="$VERIFY_DATA_ROOT"
 
 step() { printf "\n== %s\n" "$1"; }
@@ -24,106 +20,145 @@ ok()   { echo "   ✅ $1"; }
 bad()  { echo "   ❌ $1"; FAIL=1; }
 
 step "1/6 TS 语法与打包检查"
-if bun build src/daemon.ts src/cli.ts src/runner/entry.ts src/runner/health.ts scripts/gmail-auth.ts --target bun --outdir /tmp/ownward-verify-build >/dev/null 2>&1; then
+if bun build src/daemon.ts src/cli.ts src/runner/entry.ts src/runner/health.ts --target bun --outdir "$VERIFY_TMP/build" >/dev/null 2>&1; then
   ok "bun build"
 else
-  bun build src/daemon.ts src/cli.ts --target bun --outdir /tmp/ownward-verify-build 2>&1 | tail -5
+  bun build src/daemon.ts src/cli.ts --target bun --outdir "$VERIFY_TMP/build" 2>&1 | tail -5
   bad "bun build 失败"
 fi
-rm -rf /tmp/ownward-verify-build
+rm -rf "$VERIFY_TMP/build"
 
-step "2/6 TS 类型检查（bun build 不查类型：漏必填字段这类错只有 tsc 抓得住）"
-[ -x node_modules/.bin/tsc ] || bun install >/dev/null 2>&1   # worktree 里 node_modules 不存在，装 dev 依赖（typescript + @types/bun）
-if ./node_modules/.bin/tsc --noEmit >/tmp/ownward-verify-tsc.log 2>&1; then
+step "2/6 TS 类型检查（根 tsconfig）"
+{ [ -x node_modules/.bin/tsc ] && [ -f node_modules/preact/package.json ] && [ -f node_modules/@preact/signals/package.json ]; } || bun install >/dev/null 2>&1
+if ./node_modules/.bin/tsc --noEmit >"$VERIFY_TMP/tsc.log" 2>&1; then
   ok "tsc --noEmit"
 else
-  head -8 /tmp/ownward-verify-tsc.log
+  head -20 "$VERIFY_TMP/tsc.log"
   bad "tsc 类型检查失败"
 fi
 
-step "3/6 单元测试（bun test：src 下全部 *.test.ts，含子目录）"
-# bun test 的路径参数是**子串匹配**，不是文件名——这一点要传绝对路径才躲得开：
-# 传相对的 src/x.test.ts，bun 会把 data/releases/<hash>/src/x.test.ts 里每一份历史发布
-# 快照的同名测试全部匹配上（2026-08-22 主检出实测：单个文件跑成 32 份、100 个文件跑成 266 个，
-# 且快照里的旧代码配旧断言 → 一堆假失败）。git ls-files 只保证**列表**干净，挡不住 bun 自己
-# 再拿每个相对路径去全仓匹配一遍；绝对路径里快照多出 /data/releases/<hash>/ 一段，不再是子串。
-# worktree 里没有 data/releases，所以这个坑只在主检出暴露——别因为 worktree 全绿就以为没事。
-# -co 含未提交的新测试，--exclude-standard 吃 .gitignore 排除 data/；NUL 分隔防文件名带空格。
+step "3/6 单元测试（src 与 web/src 下全部 *.test.ts(x)）"
 TEST_FILES=()
-SERIAL_TEST_FILES=()
+WEB_DOM_TEST_FILES=()
 while IFS= read -r -d '' f; do
-  [ -f "$f" ] || continue  # 已删除但尚未暂存的 tracked test 不应传给 Bun。
-  # These tests spawn long-lived provider processes or deliberately change
-  # process/filesystem state. Keep them in independent Bun processes so no other
-  # test file can supply inherited state to them.
-  if [ "$f" = "src/release/install-release-lock.test.ts" ] || [ "$f" = "src/chat.test.ts" ]; then
-    SERIAL_TEST_FILES+=("$PWD/$f")
-    continue
-  fi
+  [ -f "$f" ] || continue
+  case "$f" in web/*dom-smoke.test.ts|web/*.test.tsx|web/src/assistant/topic-card.test.ts) WEB_DOM_TEST_FILES+=("$PWD/$f"); continue;; esac
   TEST_FILES+=("$PWD/$f")
 done \
-  < <(git ls-files -zco --exclude-standard -- 'src/**/*.test.ts' 'src/*.test.ts' 2>/dev/null)
+  < <(git ls-files -zco --exclude-standard -- 'src/**/*.test.ts' 'src/*.test.ts' 'scripts/*.test.ts' 'web/src/**/*.test.ts' 'web/src/*.test.ts' 'web/src/**/*.test.tsx' 2>/dev/null)
+
+web_dom_tests() {
+  local f
+  for f in "${WEB_DOM_TEST_FILES[@]}"; do
+    (cd web && bun test --timeout 15000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
+  done
+}
 if [ "${#TEST_FILES[@]}" -eq 0 ]; then
-  bad "找不到任何测试文件（不在 git 仓库里？）"
-elif bun test --timeout 15000 "${TEST_FILES[@]}" >/tmp/ownward-verify-test.log 2>&1 && bun test --timeout 15000 "${SERIAL_TEST_FILES[@]}" >>/tmp/ownward-verify-test.log 2>&1; then
-  ok "$(grep -oE '[0-9]+ pass' /tmp/ownward-verify-test.log | paste -sd+ -) bun test"
+  bad "找不到任何测试文件"
+elif bun test --timeout 15000 "${TEST_FILES[@]}" >"$VERIFY_TMP/test.log" 2>&1 \
+  && { [ "${#WEB_DOM_TEST_FILES[@]}" -eq 0 ] || web_dom_tests; }; then
+  ok "$(grep -oE '[0-9]+ pass' "$VERIFY_TMP/test.log" | paste -sd+ -) bun test"
 else
-  tail -80 /tmp/ownward-verify-test.log
+  awk '/^[^ ].*\.test\.tsx?:$/ { f = substr($0, 1, length($0) - 1); next }
+       /^\(fail\) |^# Unhandled error/ { print f "  " $0 }' "$VERIFY_TMP/test.log" >"$VERIFY_TMP/test-failures.txt"
+  echo "   失败用例（$(wc -l <"$VERIFY_TMP/test-failures.txt" | tr -d ' ') 条）："
+  sed 's/^/   /' "$VERIFY_TMP/test-failures.txt"
+  echo "   ---- test.log 尾 80 行 ----"
+  tail -80 "$VERIFY_TMP/test.log"
+  echo "   完整 test.log：$VERIFY_TMP/test.log"
   bad "bun test 失败"
 fi
 
-step "4/6 daemon 冒烟启动（测试模式，随机空闲端口）"
-# 端口随机 + 应答 pid 必须等于本次启动的 pid。写死 4519 时踩过：dev daemon 占着这个端口，
-# 冒烟实例 EADDRINUSE 秒死，探活打到 dev daemon 上照样全绿——这一步等于没测过被改的代码。
+step "4/6 daemon 空目录冷启动冒烟（随机空闲端口，<3s）"
 BOOT_OK=0
 PORT=""
 MISMATCH=""
+START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
 for try in 1 2 3; do
   P=$(( 45000 + RANDOM % 2000 ))
-  OWNWARD_TEST=1 OWNWARD_TEST_PORT=$P bun src/daemon.ts >/tmp/ownward-verify-daemon.log 2>&1 &
+  START_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+  OWNWARD_TEST=1 OWNWARD_TEST_PORT=$P bun src/daemon.ts >"$VERIFY_TMP/daemon.log" 2>&1 &
   DPID=$!
-  for i in $(seq 1 20); do
-    kill -0 "$DPID" 2>/dev/null || break   # 进程已死（端口被占/启动就崩）：换个端口重来
+  for i in $(seq 1 30); do
+    kill -0 "$DPID" 2>/dev/null || break
     GOT=$(curl -sf "http://127.0.0.1:$P/api/state" | grep -o '"pid":[0-9]*' | head -1 | cut -d: -f2)
-    [ -z "$GOT" ] && { sleep 0.5; continue; }   # 还没起来
-    # 光看「端口有应答」不够：占着这个端口的可能是别的 daemon，探活会打到它身上（曾经的 4519）
+    [ -z "$GOT" ] && { sleep 0.1; continue; }
     if [ "$GOT" = "$DPID" ]; then BOOT_OK=1; PORT=$P; else MISMATCH="$GOT"; fi
     break
   done
   [ "$BOOT_OK" = 1 ] && break
   kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
 done
+END_MS=$(python3 -c 'import time; print(int(time.time()*1000))')
+BOOT_MS=$(( END_MS - START_MS ))
 if [ "$BOOT_OK" = 1 ]; then
-  ok "daemon 启动 + /api/state 探活（pid $DPID @ :${PORT}）"
+  if [ "$BOOT_MS" -le 3000 ]; then
+    ok "daemon 冷启动 + /api/state 探活（pid $DPID @ :${PORT}，耗时 ${BOOT_MS}ms ≤ 3000ms）"
+  else
+    bad "daemon 冷启动超时（${BOOT_MS}ms > 3000ms）"
+  fi
 elif [ -n "$MISMATCH" ]; then
-  bad "探活应答来自别的实例（pid=$MISMATCH）：端口被占，换 3 次都没抢到——这一步测不到被改的代码"
+  bad "探活应答来自别的实例（pid=$MISMATCH）"
 else
-  tail -5 /tmp/ownward-verify-daemon.log
+  tail -10 "$VERIFY_TMP/daemon.log"
   bad "daemon 启动或探活失败"
 fi
 
 step "5/6 核心 API 探活"
 if [ "$BOOT_OK" = 1 ]; then
-  for ep in "api/feed?limit=1" "api/tasks" "api/chat/list" "api/vault/list" "api/logs?lines=1" "app.js" "image-viewer.js" "style.css"; do
+  for ep in "api/feed?limit=1" "api/tasks" "api/config" "api/skills" "api/vault/list" "api/logs?lines=1" "style.css"; do
     if curl -sf "http://127.0.0.1:$PORT/$ep" >/dev/null 2>&1; then ok "$ep"; else bad "$ep"; fi
   done
 fi
-kill $DPID 2>/dev/null; wait $DPID 2>/dev/null
 
-step "6/6 Web 前端资产（语法检查 + 静态路由探活）"
-WEB_OK=1
-for f in web/index.html web/style.css web/app.js web/image-viewer.js web/composer-images.js web/today.js web/tasks.js web/chat.js web/lark.js web/mail.js web/pr.js web/roles.js web/notes.js web/system.js; do
-  [ -f "$f" ] || { bad "缺文件 $f"; WEB_OK=0; }
-done
-for f in web/*.js; do
-  # bun build 会做完整 JS 语法解析——前端脚本无 import，单文件打包等于纯解析，兜住手误
-  if ! bun build "$f" --target browser --outdir /tmp/ownward-verify-web >/dev/null 2>&1; then
-    bun build "$f" --target browser --outdir /tmp/ownward-verify-web 2>&1 | tail -3
-    bad "$f 语法错误"; WEB_OK=0
-  fi
-done
-rm -rf /tmp/ownward-verify-web
-[ "$WEB_OK" = 1 ] && ok "web 资产完整 + JS 可解析"
+step "6/6 Web 前端（构建 + 类型检查 + 静态路由探活）"
+if bun scripts/build-web.ts >"$VERIFY_TMP/web.log" 2>&1; then
+  JS_BYTES=$(wc -c < web/dist/main.js | tr -d ' '); JS_GZ=$(gzip -c web/dist/main.js | wc -c | tr -d ' ')
+  if [ "$JS_BYTES" -lt 81920 ] && [ "$JS_GZ" -lt 30720 ]; then ok "web bun build（main.js ${JS_BYTES} B，gzip ${JS_GZ} B）"; else bad "web main.js ${JS_BYTES} B / gzip ${JS_GZ} B 超过预算（原始 80KB、gzip 30KB）"; fi
+  FIRST_GZ=0; FIRST_N=0
+  for f in main.js $(grep -o 'rel="modulepreload" href="/[^"]*"' web/dist/index.html | sed 's#.*href="/##; s#"$##'); do
+    if [ -f "web/dist/$f" ]; then FIRST_GZ=$((FIRST_GZ + $(gzip -c "web/dist/$f" | wc -c | tr -d ' '))); FIRST_N=$((FIRST_N + 1)); else FIRST_GZ=999999999; fi
+  done
+  if [ "$FIRST_N" -gt 1 ] && [ "$FIRST_GZ" -lt 90112 ]; then ok "首屏 JS ${FIRST_N} 个文件，gzip ${FIRST_GZ} B"; else bad "首屏 JS ${FIRST_N} 个文件 gzip ${FIRST_GZ} B：超过 88KB"; fi
+  CSS_CHUNKS=$(ls web/dist | grep -c '^chunk-.*\.css$' || true)
+  if [ "$CSS_CHUNKS" = 0 ]; then ok "dist 里没有 chunk-*.css（样式全在 main.css）"; else bad "dist 里有 ${CSS_CHUNKS} 个 chunk-*.css"; fi
+else
+  tail -15 "$VERIFY_TMP/web.log"
+  bad "web bun build 失败"
+fi
+if ./node_modules/.bin/tsc -p web/tsconfig.json --noEmit >"$VERIFY_TMP/web-tsc.log" 2>&1; then
+  ok "tsc -p web/tsconfig.json --noEmit"
+else
+  head -20 "$VERIFY_TMP/web-tsc.log"
+  bad "web 类型检查失败"
+fi
+if [ "$BOOT_OK" = 1 ]; then
+  for ep in "" "?tab=today&item=x&view=chat" "index.html" "?tab=tasks&session=x"; do
+    if curl -sf "http://127.0.0.1:$PORT/$ep" 2>/dev/null | grep -q 'src="/main.js"'; then ok "/$ep 是前端壳"; else bad "/$ep 没回壳"; fi
+  done
+  for ep in "main.js" "boot.js" "main.css" "style.css" "i18n-en.js" "i18n.js" "manifest.webmanifest" "icon.svg"; do
+    if curl -sf "http://127.0.0.1:$PORT/$ep" >/dev/null 2>&1; then ok "$ep"; else bad "$ep"; fi
+  done
+  PRE1=$(grep -o 'rel="modulepreload" href="/[^"]*"' web/dist/index.html | head -1 | sed 's#.*href="/##; s#"$##')
+  if [ -n "$PRE1" ] && curl -sfI "http://127.0.0.1:$PORT/$PRE1" 2>/dev/null | grep -qi '^cache-control:.*immutable'; then ok "$PRE1 immutable 缓存"; else bad "预加载的 chunk（${PRE1:-无}）没有 immutable 缓存头"; fi
+  MAIN_ETAG=$(curl -sfI "http://127.0.0.1:$PORT/main.js" 2>/dev/null | grep -i '^etag:' | sed 's/^[^:]*: *//' | tr -d '\r')
+  MAIN_304=$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $MAIN_ETAG" "http://127.0.0.1:$PORT/main.js" 2>/dev/null)
+  if [ -n "$MAIN_ETAG" ] && [ "$MAIN_304" = 304 ]; then ok "main.js no-cache + ETag 回 304"; else bad "main.js 校验器不对：ETag=${MAIN_ETAG:-无}，回 ${MAIN_304}"; fi
+  for ep in "tasks.js" "app.js" "legacy" "legacy/" "legacy/app.js" "legacy-banner.js" "next" "next/" "next/main.js" "public/style.css" "dist/main.js" "web/public/style.css"; do
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/$ep")
+    if [ "$CODE" = 404 ]; then ok "/$ep → 404"; else bad "/$ep 应该 404，实际 $CODE"; fi
+  done
+  for ep in "next/../web/index.html" "next/%2e%2e/web/index.html" "next/..%2fweb%2findex.html" "next/../config.default.json" \
+    "../config.default.json" "%2e%2e/package.json" "..%2fconfig.default.json" "../../etc/passwd" "style.css/../../config.default.json" "%2e%2e%2fweb%2fpublic%2fstyle.css"; do
+    CODE=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/$ep")
+    if [ "$CODE" = 404 ] || [ "$CODE" = 403 ] || [ "$CODE" = 400 ]; then ok "穿越被拒 $ep → $CODE"; else bad "穿越没拦住 $ep → $CODE"; fi
+  done
+fi
+kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null
 
 echo
-if [ "$FAIL" = 0 ]; then echo "VERIFY: PASS"; exit 0; else echo "VERIFY: FAIL"; exit 1; fi
+if [ "$FAIL" = 0 ]; then rm -rf "$VERIFY_TMP"; echo "VERIFY: PASS"; exit 0; else
+  echo "日志保留在 $VERIFY_TMP"
+  [ -s "$VERIFY_TMP/test-failures.txt" ] && { echo "bun test 失败用例（完整日志 $VERIFY_TMP/test.log）："; head -20 "$VERIFY_TMP/test-failures.txt"; }
+  echo "VERIFY: FAIL"; exit 1
+fi

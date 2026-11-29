@@ -161,6 +161,9 @@ function durableWrite(file: string, line: string): void {
   if (!existed) { const d = openSync(dirname(file), "r"); try { fsyncSync(d); } finally { closeSync(d); } }
 }
 
+/** 只给测试：全量读路径在 stat 之后、读文件之前插一脚（模拟别的进程恰好在这时追加） */
+export const journalTestHooks: { afterFullStat?: (file: string) => void } = {};
+
 export class DurableJsonlJournal<T> {
   constructor(readonly file: string, private readonly parse: (raw: unknown) => T, private readonly identity: (record: T) => string, private readonly semantic: (record: T) => string, private readonly waitMs = RUNNER_JOURNAL_LOCK_WAIT_MS, private readonly validate?: (records: readonly T[], next: T) => void, private readonly onAppended?: (records: readonly T[], next: T) => void) {}
 
@@ -187,15 +190,20 @@ export class DurableJsonlJournal<T> {
       const appended = this.readRange(Number(cached.size), Number(st.size));
       if (appended !== null && appended.endsWith("\n")) {
         const tail = this.parseSnapshot(appended);
-        if (!tail.diagnostics.length) {
+        // 尾巴里出现已缓存的记录：size 和缓存内容对不上了，不采纳，退回全量（不让重复记录进缓存）
+        if (!tail.diagnostics.length && !tail.records.some((r) => cached.identities.has(this.identity(r)))) {
           for (const r of tail.records) { cached.records.push(r); cached.identities.set(this.identity(r), r); }
           cached.size = st.size; cached.mtimeNs = st.mtimeNs; cached.ctimeNs = st.ctimeNs;
           return { records: cached.records as T[], diagnostics: [] };
         }
       }
     }
-    const parsed = this.parseSnapshot(readFileSync(this.file, "utf8"));
-    if (!parsed.diagnostics.length) journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, records: parsed.records, identities: new Map(parsed.records.map((r) => [this.identity(r), r])) });
+    // 全量路径：stat 在前、读在后，中间别的进程可能又追加了几行（2026-11-08 生产实撞）。缓存的 size 必须是
+    // **实际读到的字节数**，不能用 stat 的 size——否则缓存里已经有了那几行、size 却停在它们前面，
+    // 下一次增量尾读会把它们再读一遍，缓存里出现重复记录，交叉校验一直报「sequence 非连续」直到重启。
+    journalTestHooks.afterFullStat?.(this.file);
+    const raw = readFileSync(this.file, "utf8"), parsed = this.parseSnapshot(raw);
+    if (!parsed.diagnostics.length) journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: BigInt(Buffer.byteLength(raw)), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, records: parsed.records, identities: new Map(parsed.records.map((r) => [this.identity(r), r])) });
     return parsed;
   }
   /** 读 [start, end) 字节区间；start 必在行首（缓存只在整行边界推进），end 截半个多字节字符时
@@ -235,23 +243,38 @@ export class DurableJsonlJournal<T> {
     const c = journalCaches.get(this.file);
     return c ? `${c.dev}:${c.ino}:${c.size}` : "";
   }
-  /** 在写锁内把 journal 整体换成 records：tmp + fsync + rename（换 inode）+ fsync 目录，
-   *  与 repairTruncatedTail 同一套耐久序列。换 inode 会让所有读者（含跨进程增量尾读和
-   *  交叉校验备忘）失效重算，不会读到半新半旧。
-   *  调用方必须保证 records 仍满足全部不变量（顺序、每命令 sequence 从 1 连续、lifecycle）。 */
-  rewrite(records: readonly T[]): void {
-    const { lock } = lockPaths(this.file);
-    withRunnerFileLock(lock, (recheck) => {
-      const raw = records.map((r) => JSON.stringify(r) + "\n").join("");
-      const tmp = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-      try {
-        writeFileSync(tmp, raw, { flag: "wx", mode: 0o600 });
-        const f = openSync(tmp, "r"); try { fsyncSync(f); } finally { closeSync(f); }
+  /** 把 journal 整体换成 next：tmp + fsync + rename（换 inode）+ fsync 目录，与 repairTruncatedTail 同一套耐久序列。
+   *  换 inode 会让所有读者（含跨进程增量尾读和交叉校验备忘）失效重算，不会读到半新半旧。
+   *
+   *  base 是算出 next 时读到的那份记录（next 由它派生）。别的进程（Runner）在这之后还会追加：
+   *  锁内重读一次，base 之后追加的尾巴（经 keepTail 过滤）接到 next 后面再 rename，一条不丢。
+   *  重活（写整份 tmp + fsync）在锁外做，锁内只补尾巴：Runner 追加只等 RUNNER_JOURNAL_LOCK_WAIT_MS（50ms），
+   *  关键事件拿不到锁会中止正在跑的任务，所以锁不能久占。
+   *  2026-11-08 之前这里拿的是 `<file>.write.lock.write.lock`（lockPaths 套了两层），和追加互不互斥，
+   *  归档读完到 rename 之间追加的事件会丢。
+   *  调用方必须保证 next 仍满足全部不变量（顺序、每命令 sequence 从 1 连续、lifecycle），
+   *  且 keepTail 放行的尾巴接在 next 后面同样满足。base 之后文件被别人换过（前缀对不上）就抛错，下次再来。 */
+  rewrite(base: readonly T[], next: readonly T[], keepTail: (record: T) => boolean = () => true): void {
+    const tmp = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, next.map((r) => JSON.stringify(r) + "\n").join(""), { flag: "wx", mode: 0o600 });
+      { const f = openSync(tmp, "r"); try { fsyncSync(f); } finally { closeSync(f); } }
+      withLock(this.file, this.waitMs, (recheck) => {
+        const current = this.readCached();
+        if (current.diagnostics.length) throw new Error(`${this.file} 有 ${current.diagnostics.length} 条损坏记录，不重写`);
+        const n = base.length, lastId = n ? this.identity(base[n - 1]) : "";
+        if (current.records.length < n || (n && this.identity(current.records[n - 1]) !== lastId))
+          throw Object.assign(new Error(`${this.file} 在重写前被换过（前缀对不上），这次不重写`), { code: "RUNNER_JOURNAL_REWRITE_STALE" });
+        const tail = current.records.slice(n).filter(keepTail);
+        if (tail.length) {
+          const f = openSync(tmp, "a", 0o600);
+          try { writeSync(f, Buffer.from(tail.map((r) => JSON.stringify(r) + "\n").join(""))); fsyncSync(f); } finally { closeSync(f); }
+        }
         recheck(); renameSync(tmp, this.file); journalCaches.delete(this.file);
         const dfd = openSync(dirname(this.file), "r"); try { fsyncSync(dfd); } finally { closeSync(dfd); }
         chmodSync(this.file, 0o600);
-      } finally { try { rmSync(tmp); } catch {} }
-    });
+      });
+    } finally { try { rmSync(tmp); } catch {} }
   }
   append(raw: unknown): { appended: boolean; record: T } {
     const next = this.parse(raw);

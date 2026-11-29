@@ -1,0 +1,152 @@
+// 主会话与任务工具的跨引擎注入约定（V4 Phase 2：Claude / Antigravity ACP / Codex 三引擎全量拉平）：
+// daemon 写一份 data/agent-tools/<sessionId>.json（url + token，0600），Runner 在 spawn / session/new / exec 时
+// 按引擎各自的标准机制注入 /mcp/agent，且统一通过环境变量传递 Bearer token（绝不进 ps argv 明文）。
+// 没有这份文件的会话（纯无工具任务、Provider canary 的临时数据根）参数和环境都不变。
+//
+// 本文件保持零 daemon 依赖：Runner 进程直接引用。
+import { readFileSync } from "fs";
+import { join } from "path";
+
+/** 历史角色主会话缺省工具名（老文件没有 tools 字段时的兜底） */
+export const AGENT_TOOL_NAMES = ["list_my_tasks", "start_task", "continue_task"] as const;
+export const AGENT_TOKEN_ENV = "OWNWARD_AGENT_TOKEN";
+/** Claude Code 等一次 MCP 工具调用的上限（毫秒） */
+export const MCP_TOOL_TIMEOUT_ENV = "MCP_TOOL_TIMEOUT";
+/** 主会话不要 shell 时禁掉的工具（子代理继承该限制） */
+export const NO_SHELL_TOOLS = ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit"] as const;
+/** 禁用会话内临时定时器工具：引导模型统一走 Ownward 持久化的 Shift 调度器，避免会话退出后定时丢失 */
+export const EPHEMERAL_CRON_TOOLS = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"] as const;
+
+export interface AgentToolsFile {
+  url: string;
+  token: string;
+  noShell?: true;
+  kind?: string;
+  tools?: string[];
+  toolTimeoutMs?: number;
+}
+
+export interface AgyMcpServerHttp {
+  type: "http";
+  name: string;
+  url: string;
+  headers: { name: string; value: string }[];
+}
+
+export function agentToolsFile(dataRoot: string, sessionId: string): string {
+  return join(dataRoot, "agent-tools", `${encodeURIComponent(sessionId)}.json`);
+}
+
+const TOOL_NAME = /^[a-z][a-z0-9_]{1,63}$/;
+export function toolNamesOf(v: unknown): readonly string[] {
+  if (!Array.isArray(v)) return AGENT_TOOL_NAMES;
+  const names = v.filter((x): x is string => typeof x === "string" && TOOL_NAME.test(x));
+  return names.length && names.length === v.length ? [...new Set(names)] : AGENT_TOOL_NAMES;
+}
+
+function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: string): {
+  url: string;
+  token: string;
+  noShell: boolean;
+  tools: readonly string[];
+  timeout: number;
+} | null {
+  if (!dataRoot) return null;
+  try {
+    const v = JSON.parse(readFileSync(agentToolsFile(dataRoot, sessionId), "utf8")) as Partial<AgentToolsFile>;
+    if (typeof v?.url !== "string" || typeof v?.token !== "string" || !v.url || !v.token) return null;
+    const timeout = typeof v.toolTimeoutMs === "number" && Number.isFinite(v.toolTimeoutMs) && v.toolTimeoutMs >= 1000
+      ? Math.floor(v.toolTimeoutMs)
+      : 0;
+    return {
+      url: v.url,
+      token: v.token,
+      noShell: v.noShell === true,
+      tools: toolNamesOf(v.tools),
+      timeout,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Claude Code 参数：--mcp-config + --allowedTools + 禁用临时 Cron 工具（noShell 时一并禁掉写/执行工具）。 */
+export function agentToolArgs(url: string, opts: { noShell?: boolean; tools?: readonly string[]; toolTimeoutMs?: number; allowEphemeralCron?: boolean } = {}): string[] {
+  const timeout = opts.toolTimeoutMs && opts.toolTimeoutMs >= 1000 ? Math.floor(opts.toolTimeoutMs) : 0;
+  const config = {
+    mcpServers: {
+      ownward: {
+        type: "http",
+        url,
+        headers: { Authorization: `Bearer \${${AGENT_TOKEN_ENV}}` },
+        ...(timeout ? { timeout } : {}),
+      },
+    },
+  };
+  const tools = opts.tools?.length ? opts.tools : AGENT_TOOL_NAMES;
+  const disallowed = [
+    ...(opts.noShell ? NO_SHELL_TOOLS : []),
+    ...(opts.allowEphemeralCron ? [] : EPHEMERAL_CRON_TOOLS),
+  ];
+  return [
+    "--mcp-config",
+    JSON.stringify(config),
+    "--allowedTools",
+    tools.map((n) => `mcp__ownward__${n}`).join(","),
+    ...(disallowed.length ? ["--disallowedTools", disallowed.join(",")] : []),
+  ];
+}
+
+/** Claude Code 读取入口 */
+export function readAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string> } | null {
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+  if (!parsed) return null;
+  return {
+    args: agentToolArgs(parsed.url, { noShell: parsed.noShell, tools: parsed.tools, toolTimeoutMs: parsed.timeout }),
+    env: { [AGENT_TOKEN_ENV]: parsed.token, ...(parsed.timeout ? { [MCP_TOOL_TIMEOUT_ENV]: String(parsed.timeout) } : {}) },
+  };
+}
+
+/** Antigravity ACP JSON-RPC session/new 与 session/resume 的 HTTP MCP Server 描述（走 stdin JSON-RPC，不进 argv） */
+export function agyMcpServers(url: string, token: string): AgyMcpServerHttp[] {
+  return [{
+    type: "http",
+    name: "ownward",
+    url,
+    headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+  }];
+}
+
+/** Antigravity ACP 读取入口 */
+export function readAgyAgentTools(dataRoot: string | undefined, sessionId: string): { mcpServers: AgyMcpServerHttp[]; env: Record<string, string> } | null {
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+  if (!parsed) return null;
+  return {
+    mcpServers: agyMcpServers(parsed.url, parsed.token),
+    env: { [AGENT_TOKEN_ENV]: parsed.token },
+  };
+}
+
+/** Codex CLI `--config` MCP 注入参数（密钥通过 bearer_token_env_var 从子进程环境变量读取，不暴露在 ps argv 中） */
+export function codexAgentToolArgs(url: string, opts: { toolTimeoutMs?: number } = {}): string[] {
+  const args = [
+    "--config",
+    `mcp_servers.ownward.url=${JSON.stringify(url)}`,
+    "--config",
+    `mcp_servers.ownward.bearer_token_env_var=${JSON.stringify(AGENT_TOKEN_ENV)}`,
+  ];
+  if (opts.toolTimeoutMs && opts.toolTimeoutMs >= 1000) {
+    args.push("--config", `mcp_servers.ownward.tool_timeout_sec=${Math.ceil(opts.toolTimeoutMs / 1000)}`);
+  }
+  return args;
+}
+
+/** Codex CLI 读取入口 */
+export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string> } | null {
+  const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
+  if (!parsed) return null;
+  return {
+    args: codexAgentToolArgs(parsed.url, { toolTimeoutMs: parsed.timeout }),
+    env: { [AGENT_TOKEN_ENV]: parsed.token },
+  };
+}

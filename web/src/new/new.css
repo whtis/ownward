@@ -1,0 +1,202 @@
+/* W2「发起」这一侧：＋ 新建选择器、草稿态、派发表单、主助手对话、随便问、旁观、「全部」模式的补充。
+ * 照 work.css 的约束：颜色只取 /style.css 的 token，只表示状态和「谁需要行动」；层级靠字重 / 留白 / 1px 发丝线；只有弹层有阴影。 */
+
+/* ============ 左轨 ＋ ============ */
+.nx-new-btn { flex: none; min-height: 46px; color: var(--accent); }
+.nx-new-btn .nx-nav-ic { stroke-width: 1.8; }
+
+/* ============ 浮层 / 选择器 ============ */
+.nx-overlay { position: fixed; inset: 0; z-index: 40; display: grid; place-items: start center; padding: 10vh 16px 16px; background: #0005; }
+.nx-picker {
+  display: flex; flex-direction: column; gap: 10px; width: min(520px, 100%); max-height: min(640px, 80vh); padding: 14px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); box-shadow: var(--shadow-popover);
+}
+.nx-picker-h { display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+.nx-picker-h .nx-icon-btn { margin: -6px -6px 0 0; }
+.nx-picker-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 -6px; padding: 0 6px; scrollbar-width: thin; }
+.nx-picker-grp + .nx-picker-grp { margin-top: 6px; }
+.nx-picker-sec { display: flex; justify-content: space-between; padding: 8px 8px 4px; font-size: 11.5px; font-weight: 600; color: var(--text-tertiary); letter-spacing: .02em; }
+.nx-contact {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px; border: 0; border-radius: var(--radius-row);
+  background: none; color: var(--text-primary); font: inherit; text-align: left; cursor: pointer;
+}
+.nx-contact[data-on="true"] { background: var(--surface-active); }
+.nx-contact-t { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.nx-contact-n { font-size: 13.5px; font-weight: 500; }
+.nx-contact-s { font-size: 12px; color: var(--text-tertiary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-picker-f { display: flex; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); font-size: 12px; }
+.nx-picker-none { padding: 8px; }
+.nx-dirpicker { max-height: min(560px, 80vh); }
+.nx-dp-path { font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.nx-dp-row { display: flex; align-items: center; gap: 6px; border-radius: var(--radius-row); }
+.nx-dp-row:hover { background: var(--surface-hover); }
+.nx-dp-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 7px 8px; border: 0; background: none; color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.nx-dp-open > span:first-child { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-tag { flex: none; padding: 0 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-tertiary); font-size: 11px; line-height: 18px; font-weight: 400; }
+
+/* ============ 草稿态 / 名片 ============ */
+.nx-draft-body { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 820px; margin: 0 auto; padding: 16px 24px; font-size: 14px; line-height: 1.6; color: var(--text-secondary); }
+.nx-draft-body p { margin: 0; }
+.nx-rolecard { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-panel); background: var(--surface-1); }
+.nx-rolecard-h { display: flex; align-items: center; gap: 12px; }
+.nx-rolecard-t { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.nx-rolecard-t b { font-size: 15px; color: var(--text-primary); }
+.nx-rolecard-d { margin: 0; font-size: 13.5px; color: var(--text-primary); }
+.nx-rolecard .nx-link { align-self: flex-start; text-decoration: none; }
+
+/* ============ 主助手 ============ */
+.nx-as-bar, .nx-qc-cfg { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 0 24px 10px; border-bottom: 1px solid var(--border-subtle); }
+.nx-chip[data-on="true"] { background: var(--surface-active); color: var(--text-primary); border-color: var(--border-default); font-weight: 500; }
+.nx-chip b { font-weight: 600; }
+.nx-chip[data-tone="ask"]:not(:disabled) b { color: var(--attention-ink); }
+.nx-as-block { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-panel); background: var(--surface-1); scroll-margin: 16px; }
+.nx-as-block[data-state="ask"] { border-color: color-mix(in srgb, var(--attention) 45%, var(--border-subtle)); }
+/* 从别处跳进来定位的那一块：边框加深一档，不画左缘彩条（DESIGN §6 / §13） */
+.nx-as-block[data-focus="true"] { border-color: var(--border-strong); }
+/* 「新对话」分隔线：最后一条之后才是当前这段对话；之前的折在「查看更早的对话」后面 */
+.nx-as-divider { display: flex; align-items: center; gap: 10px; margin: 6px 0; color: var(--text-tertiary); font-size: 11px; }
+.nx-as-divider::before, .nx-as-divider::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
+.nx-as-earlier { align-self: center; font-size: 12px; }
+.nx-as-head { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.nx-as-st { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--text-secondary); }
+.nx-as-st::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-disabled); }
+.nx-as-st[data-state="run"]::before { background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-as-st[data-state="ask"] { color: var(--attention-ink); }
+.nx-as-st[data-state="ask"]::before { background: var(--attention); }
+.nx-as-st[data-state="done"]::before { background: var(--text-tertiary); }
+.nx-as-st[data-state="bad"] { color: var(--danger); }
+.nx-as-st[data-state="bad"]::before { background: var(--danger); }
+.nx-msg-text[data-clamp="true"] { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-as-card {
+  display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row);
+  background: var(--surface-2); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer;
+}
+.nx-as-card:hover { background: var(--surface-hover); }
+.nx-as-card-t { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.nx-as-card-l1 { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
+.nx-as-card-l2 { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12px; }
+.nx-as-card-l2 > .nx-dim { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-as-ask { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; padding: 10px 12px; border-radius: var(--radius-row); background: var(--attention-soft); }
+.nx-as-ask[data-resolved="true"] { background: var(--surface-2); }
+.nx-as-ask-q { font-size: 13px; color: var(--text-primary); }
+.nx-as-opts, .nx-as-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* ask_user 卡（主会话派活前一次问清的几道题）：等你时暖色浅底（同选角色卡，DESIGN 原则 2），答过了面 2 底。
+   选中的选项用强调色描边 + 浅底（原则 3：选中），推荐是中性小标签，说明一行 tertiary 灰字 */
+.nx-as-q { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding: 10px 12px; border-radius: var(--radius-row); background: var(--attention-soft); max-width: 62ch; }
+.nx-as-q[data-answered="true"] { background: var(--surface-2); border: 1px solid var(--border-subtle); }
+.nx-as-q-h { font-size: 11.5px; font-weight: 600; letter-spacing: .02em; color: var(--attention-ink); }
+.nx-as-q[data-answered="true"] .nx-as-q-h { color: var(--text-tertiary); }
+.nx-as-q-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.nx-as-q-t { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 0; font-size: 13px; font-weight: 500; color: var(--text-primary); }
+.nx-as-q-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
+.nx-as-q-opt {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; padding: 6px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-control);
+  background: var(--surface-2); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; transition: background 120ms ease, border-color 120ms ease;
+}
+.nx-as-q-opt:hover:not(:disabled) { background: var(--surface-hover); }
+.nx-as-q-opt:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-as-q-opt[data-on="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.nx-as-q-opt:disabled { cursor: default; }
+.nx-as-q-opt:disabled:not([data-on="true"]) { opacity: .6; }
+.nx-as-q-l { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.nx-as-q-rec { flex: none; padding: 0 5px; border-radius: 4px; background: var(--surface-3); font-size: 11px; font-weight: 600; color: var(--text-secondary); }
+.nx-as-q-d { font-size: 12px; line-height: 1.45; color: var(--text-tertiary); }
+@media (prefers-reduced-motion: reduce) { .nx-as-q-opt { transition: none; } }
+.nx-as-orphan { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--danger); }
+/* 了解情况（多角色编排阶段 1）：主助手回答前问了哪些角色。状态字只有失败 / 没等到用危险色，其余 tertiary；不用暖色（这不是「需要你」，DESIGN 原则 2 / 5）。
+   角色色只做 8px 方块（原则 4）。在跑时展开，都结束了折成一行「问了 …」。
+   data-kind=other：对不上哪一问的那些，独立一块画在对话最末、输入框之前，头上一枚「其他了解情况」（字重区分，不加色） */
+.nx-as-cons { display: flex; flex-direction: column; padding: 2px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-2); }
+.nx-as-cons-h, .nx-as-cons-rb {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 28px; padding: 4px 0; border: 0; background: none;
+  font: inherit; font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); text-align: left; cursor: pointer;
+}
+.nx-as-cons-h:focus-visible, .nx-as-cons-rb:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: 4px; }
+.nx-as-cons-k { flex: none; font-weight: 600; color: var(--text-primary); }
+.nx-as-cons-t { font-weight: 500; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-as-cons-chev { flex: none; width: 10px; color: var(--text-tertiary); transition: transform 120ms ease; }
+.nx-as-cons[data-open="true"] .nx-as-cons-chev { transform: rotate(90deg); }
+.nx-as-cons-n { flex: none; font-size: 12px; color: var(--text-tertiary); }
+.nx-as-cons-n[data-tone="bad"] { color: var(--danger); }
+.nx-as-cons-list { list-style: none; margin: 0 0 4px; padding: 0 0 0 18px; display: flex; flex-direction: column; }
+.nx-as-cons-row + .nx-as-cons-row { border-top: 1px solid var(--border-subtle); }
+.nx-as-cons-sw { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.nx-as-cons-name { flex: none; max-width: 40%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; color: var(--text-primary); }
+.nx-as-cons-q { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-as-cons-st { flex: none; margin-left: auto; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.nx-as-cons-st .mono { font-size: 11.5px; }
+.nx-as-cons-st[data-tone="bad"], .nx-as-cons-why[data-tone="bad"] { color: var(--danger); }
+.nx-as-cons-d { display: flex; flex-direction: column; gap: 6px; padding: 2px 0 10px 16px; font-size: 13px; line-height: 1.6; color: var(--text-primary); max-width: 62ch; }
+.nx-as-cons-full { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary); }
+.nx-as-cons-why { color: var(--text-tertiary); }
+/* 输入框上方一行「正在问 ERP…」：和输入框同宽对齐 */
+.nx-as-asking { flex: none; width: 100%; max-width: 820px; margin: 0 auto; padding: 6px 22px 0; font-size: 12px; color: var(--text-tertiary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* 简化模式：页头芯片 + 单条回话元数据行的小字（面 3 底、tertiary 字，不用强调色） */
+.nx-chip.nx-as-mode { flex: none; color: var(--text-tertiary); cursor: help; }
+.nx-as-simple { font-size: 11px; color: var(--text-tertiary); cursor: help; }
+
+/* ============ 随便问 / 旁观 ============ */
+.nx-field-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-tertiary); }
+.nx-cc-tool { font-size: 12px; color: var(--text-tertiary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-cc-tool b { color: var(--text-secondary); font-weight: 500; }
+.nx-cc-run { display: flex; flex-direction: column; gap: 4px; }
+.nx-cc-run summary { cursor: pointer; }
+
+/* ============ 派发表单 ============ */
+.nx-form { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 760px; margin: 0 auto; padding: 8px 24px 32px; }
+.nx-f-label { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+.nx-f-label .nx-dim { font-weight: 400; }
+.nx-f-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.nx-f-row > .nx-search { flex: 1 1 240px; }
+.nx-f-row > .nx-select { height: 32px; font-size: 13px; color: var(--text-primary); }
+.nx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.nx-chip-x { display: inline-flex; align-items: center; gap: 4px; cursor: default; padding-right: 2px; }
+.nx-chip-x button { width: 18px; height: 18px; border: 0; border-radius: 9px; background: none; color: var(--text-tertiary); font-size: 10px; cursor: pointer; }
+.nx-chip-x button:hover { color: var(--danger); background: var(--surface-hover); }
+.nx-role-hint { flex: 1 1 200px; min-width: 0; font-size: 12.5px; color: var(--text-secondary); }
+.nx-role-hint[data-tone="warn"] { color: var(--attention-ink); }
+.nx-role-hint[data-tone="new"] { color: var(--accent); }
+.nx-callout { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-1); font-size: 13px; }
+.nx-textarea {
+  width: 100%; min-height: 120px; resize: vertical; padding: 10px 12px; border: 1px solid var(--border-default); border-radius: var(--radius-row);
+  background: var(--surface-2); color: var(--text-primary); font: inherit; font-size: 14px; line-height: 1.55;
+}
+.nx-textarea:focus { outline: 2px solid var(--focus-ring); outline-offset: -1px; border-color: transparent; }
+.nx-f-att { padding: 0; align-items: center; }
+.nx-f-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px 14px; align-items: end; margin-top: 8px; }
+.nx-check-l { display: flex; align-items: center; gap: 6px; height: 30px; font-size: 13px; color: var(--text-primary); }
+.nx-f-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+/* ============ 「全部」 ============ */
+.nx-all-bar { display: flex; align-items: center; gap: 8px; padding: 6px 6px 4px; }
+.nx-rolegrp + .nx-rolegrp { margin-top: 4px; }
+.nx-rolegrp-st { font-size: 11.5px; color: var(--text-tertiary); }
+.nx-rolegrp-st[data-tone="wait"] { color: var(--attention-ink); font-weight: 500; }
+.nx-rolegrp-st[data-tone="run"] { color: var(--accent); }
+.nx-row .nx-tag { margin-left: auto; }
+
+/* 抽屉里的弹层往下开（抽屉顶部没有往上的空间） */
+.nx-pop.nx-pop-down { top: calc(100% + 6px); bottom: auto; left: auto; right: 0; }
+
+@media (max-width: 759px) {
+  .nx-as-bar, .nx-qc-cfg { padding: 0 16px 8px; }
+  .nx-as-asking { padding: 6px 14px 0; }
+  .nx-as-cons-h, .nx-as-cons-rb { min-height: 44px; }
+  .nx-as-q-opts { grid-template-columns: 1fr; }
+  .nx-as-q-opt { min-height: 44px; }
+  .nx-draft-body, .nx-form { padding-left: 16px; padding-right: 16px; }
+  .nx-overlay { padding-top: 6vh; }
+}
+@media (max-width: 640px) { .nx-new-btn { min-height: 50px; padding: 6px 8px 5px; } }
+@media (prefers-reduced-motion: reduce) { .nx-as-st[data-state="run"]::before { animation: none; } .nx-as-cons-chev { transition: none; } }
+a.nx-link { text-decoration: none; }
+
+/* 随便问：改名就地输入 / 存为候选记忆（fix2） */
+.nx-qc-rename { display: flex; gap: 6px; align-items: center; flex: none; }
+.nx-qc-rename .nx-search { width: 200px; }
+.nx-msg-acts { margin-top: 6px; }
+.nx-qc-cand { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); }
+.nx-qc-cand-to { display: flex; gap: 6px; flex-wrap: wrap; }
+.nx-qc-cand-text { min-height: 120px; resize: vertical; }
+.nx-qc-cand-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.nx-qc-cand-foot [data-over="true"] { color: var(--danger-ink, #c0392b); }

@@ -11,7 +11,7 @@ describe("core observability log contract", () => {
 
   test("unsafe correlations null and human message is redacted", () => {
     let line = "";
-    emitCoreLog({ event: "x", moduleType: "connector", moduleId: "gmail", operation: "publish", eventId: "Bearer private value", msg: "token=private /Users/example/private/file" }, (value) => line = value);
+    emitCoreLog({ event: "x", moduleType: "connector", moduleId: "gmail", operation: "publish", eventId: "Bearer private value", msg: "token=private /Users/dev/private/file" }, (value) => line = value);
     const row = JSON.parse(line);
     expect(row.eventId).toBeNull();
     expect(row.msg).toBe("token=[REDACTED]");
@@ -90,12 +90,11 @@ describe("core observability log contract", () => {
     for (const event of ["runner-observational-event-dropped", "runner-provider-abort-failed", "runner-terminal-append-failed", "runner-shutdown-terminal-failed", "runner-command-execution-unrecoverable"]) expect(server).toMatch(new RegExp(`event\\s*:\\s*"${event}"`));
   });
 
-  test("extension critical lifecycle paths use the fixed structured envelope", () => {
-    const files = [resolve(import.meta.dir, "../extensions/runtime.ts"), resolve(import.meta.dir, "../connectors/runtime.ts")];
+  test("connector critical lifecycle paths use the fixed structured envelope", () => {
+    const files = [resolve(import.meta.dir, "../connectors/runtime.ts")];
     const source = files.map((file) => readFileSync(file, "utf8")).join("\n");
     expect(source).not.toMatch(/this\.log\(/);
     for (const event of [
-      "vertical-discovered", "vertical-discovery-failed", "vertical-starting", "vertical-host-started", "vertical-host-exited", "vertical-migration-started", "vertical-migration-completed", "vertical-ready", "vertical-scheduler-failed", "vertical-stopped",
       "connector-discovered", "connector-discovery-failed", "connector-starting", "connector-host-started", "connector-host-exited", "connector-migration-started", "connector-migration-completed", "connector-ready", "connector-delivery-deferred", "connector-delivery-appended", "connector-delivery-dropped", "connector-journal-corrupt", "connector-recovery-completed", "connector-stopped",
     ]) expect(source).toContain(`"${event}"`);
   });

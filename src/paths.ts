@@ -20,7 +20,7 @@ export const VAULT_ROOT = expandHome(cfg.vault?.root || "~/Documents/ownward-vau
  *  单人自用不需要分流；只有「公司文档只能取材工作内容」这种需求才打开。 */
 export const SCOPES_ON = !!String(cfg.vault?.workRemoteMatch || "").trim();
 export const WORK_REMOTE_MATCH: string = String(cfg.vault?.workRemoteMatch || "").trim();
-/** 分流排除：远程含匹配串但仍按私人处理的子串（如公司组织名下的个人项目 "example-org/ownward"）。
+/** 分流排除：远程含匹配串但仍按私人处理的子串（如公司组织名下的个人项目 "acme/ownward-fork"）。
  *  只在 SCOPES_ON 时有意义。 */
 export const WORK_REMOTE_EXCLUDE: string[] = (Array.isArray(cfg.vault?.workRemoteExclude) ? cfg.vault.workRemoteExclude : [])
   .map((s: unknown) => String(s).trim()).filter(Boolean);

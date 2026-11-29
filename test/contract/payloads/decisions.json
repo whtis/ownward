@@ -1,0 +1,80 @@
+[
+  {
+    "id": "20261104-ctdn:approval-decided",
+    "taskId": "20261104-ctdn",
+    "sessionId": "20261104-ctdn",
+    "requestId": "approval-decided",
+    "runId": "run-20261104-ctdn",
+    "kind": "bash",
+    "subject": {
+      "toolName": "Bash",
+      "command": "git push origin main",
+      "brief": "Bash: git push origin main"
+    },
+    "policy": {
+      "verdict": "ask",
+      "why": "推到受保护分支 main"
+    },
+    "state": "decided",
+    "requestedAt": "2026-11-04T08:59:26.000Z",
+    "origin": "runner",
+    "rememberLimit": "none",
+    "risky": true,
+    "outcome": {
+      "by": "human",
+      "choice": "allow",
+      "at": "2026-11-04T08:59:30.000Z",
+      "via": "mobile"
+    }
+  },
+  {
+    "id": "20261104-ctap:approval-question",
+    "taskId": "20261104-ctap",
+    "sessionId": "20261104-ctap",
+    "requestId": "approval-question",
+    "runId": "run-20261104-ctap",
+    "kind": "question",
+    "subject": {
+      "toolName": "AskUserQuestion",
+      "brief": "空号率的分母用哪个？（选项: 拨打总数 / 接通数）",
+      "question": "空号率的分母用哪个？",
+      "options": [
+        {
+          "label": "拨打总数",
+          "description": "含未接通"
+        },
+        {
+          "label": "接通数"
+        }
+      ]
+    },
+    "policy": null,
+    "state": "pending",
+    "requestedAt": "2026-11-04T08:59:23.000Z",
+    "origin": "runner",
+    "rememberLimit": "none",
+    "risky": false
+  },
+  {
+    "id": "20261104-ctap:approval-request",
+    "taskId": "20261104-ctap",
+    "sessionId": "20261104-ctap",
+    "requestId": "approval-request",
+    "runId": "run-20261104-ctap",
+    "kind": "bash",
+    "subject": {
+      "toolName": "Bash",
+      "command": "git push origin master",
+      "brief": "Bash: git push origin master"
+    },
+    "policy": {
+      "verdict": "ask",
+      "why": "推到受保护分支 master"
+    },
+    "state": "pending",
+    "requestedAt": "2026-11-04T08:59:22.000Z",
+    "origin": "runner",
+    "rememberLimit": "none",
+    "risky": true
+  }
+]

@@ -52,6 +52,7 @@ describe("listStewards", () => {
     }));
     expect(s.presence).toBe("busy");
     expect(s.gitDirty).toBeTrue();
+    expect(s.changes).toBe(2);   // 首页按片段渲染要用到的结构化计数
     expect(s.summary).toBe("1 个任务进行中 · 1 件待办行动 · 2 个未提交改动");
   });
 
@@ -95,14 +96,15 @@ describe("listStewards", () => {
     expect(by.gone).not.toHaveProperty("gitDirty");
   });
 
-  test("工作日志超过 5 天 → attention；正好 5 天不算", async () => {
+  test("工作日志超过 5 天只打 staleLog 提示、不升 attention；正好 5 天不算", async () => {
     const list = await listStewards(deps({
       roles: () => [role("stale"), role("fresh")],
       daysSinceLog: (r) => (r.id === "stale" ? 9 : 5),
     }));
     const by = Object.fromEntries(list.map((s) => [s.id, s]));
-    expect(by.stale).toMatchObject({ presence: "attention", daysSinceLog: 9, summary: "9 天没有工作日志" });
+    expect(by.stale).toMatchObject({ presence: "normal", daysSinceLog: 9, staleLog: true, summary: "9 天没有工作日志" });
     expect(by.fresh).toMatchObject({ presence: "normal", daysSinceLog: 5 });
+    expect(by.fresh.staleLog).toBeUndefined();
   });
 
   test("归档角色不出现；origin 空串 = manual；lead 没有 primaryProject 字段", async () => {

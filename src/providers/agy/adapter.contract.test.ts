@@ -1,0 +1,279 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { RunnerClient } from "../../runner/client.ts";
+import { stageRunnerAttachment } from "../../runner/attachments.ts";
+import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
+import { RunnerServer } from "../../runner/server.ts";
+import { AgyRunnerProvider, type AgyProviderOptions } from "./adapter.ts";
+import { AGY_EFFORTS, AGY_PROVIDER_CAPABILITIES, buildAgyAcpArgs, normalizeAgyToolCall, parseAgyOptions } from "./protocol.ts";
+import { judgeToolUse } from "../../approval-policy.ts";
+import { wrapRoleContext } from "../../role-context.ts";
+
+const roots: string[] = [], providers: AgyRunnerProvider[] = [];
+afterEach(async () => {
+  for (const p of providers.splice(0)) await p.close();
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+const root = () => { const v = mkdtempSync(join(tmpdir(), "ownward-agy-provider-")); roots.push(v); return v; };
+const command = [process.execPath, join(import.meta.dir, "testing", "fake-agy.ts")];
+const baseOptions = { access: "standard" as const, extraDirs: [] as string[], model: "gemini-3.8-flash", effort: "low" as const };
+const startBody = (id: string, text: string, sessionId = `session-${id}`, options = baseOptions) => ({
+  commandId: id, kind: "start-run", runId: `run-${id}`, sessionId, providerId: "agy",
+  input: JSON.stringify({ text, cwd: tmpdir(), images: [], options }),
+});
+
+async function fixture(providerOptions: AgyProviderOptions = {}, envOverride: Record<string, string> = {}) {
+  const data = root();
+  const provider = new AgyRunnerProvider(command, {
+    ...process.env,
+    NODE_ENV: "test",
+    OWNWARD_AGY_FAKE: "1",
+    FAKE_AGY_SESSION_ID: "native-agy-1",
+    ANTIGRAVITY_CONVERSATION_ID: "should-not-leak",
+    ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:9999",
+    ...envOverride,
+  }, { dataRoot: data, ...providerOptions });
+  providers.push(provider);
+  const server = new RunnerServer(data, (id) => { if (id !== "agy") throw new Error("unregistered"); return provider; });
+  server.start();
+  const client = new RunnerClient(data);
+  return { data, provider, server, client };
+}
+
+async function waitEvent(client: RunnerClient, commandId: string, type: string, timeout = 3_000): Promise<any[]> {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const e = (await client.queryCommand(commandId)).body.events as any[];
+    if (e.some((x) => x.type === type)) return e;
+    await Bun.sleep(5);
+  }
+  throw new Error(`timeout ${commandId} ${type}`);
+}
+async function waitTerminal(client: RunnerClient, commandId: string, timeout = 3_000): Promise<any[]> {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const events = (await client.queryCommand(commandId)).body.events as any[];
+    if (events.some((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type))) return events;
+    await Bun.sleep(10);
+  }
+  throw new Error(`timeout waiting ${commandId}`);
+}
+const payloads = (data: string, events: any[]) => {
+  const journal = new RunnerEventJournal(data);
+  return events.filter((e) => e.payloadRef).map((e) => JSON.parse(journal.readPayload(e)!));
+};
+
+describe("Antigravity (agy acp) Runner Provider contract", () => {
+  test("capability 声明、options 固定键序与工具名归一化接入 Kernel 审批策略", () => {
+    expect([...AGY_PROVIDER_CAPABILITIES]).toEqual([
+      "stream", "resume", "interrupt", "approval", "images", "tools", "add-dir", "set-access", "set-options", "new-session", "model", "effort",
+    ]);
+    for (const eff of AGY_EFFORTS) expect(parseAgyOptions({ access: "standard", extraDirs: [], effort: eff })).toMatchObject({ effort: eff });
+    expect(buildAgyAcpArgs(["agy"], { access: "bypass", extraDirs: ["/tmp/x"] })).toEqual(["agy", "acp", "--dangerously-skip-permissions", "--add-dir", "/tmp/x"]);
+
+    // 归一化后可直接通过 approval-policy.ts 的自动放行与高危拦截
+    const safeCmd = normalizeAgyToolCall("run_command", { CommandLine: "bun test" }, "execute");
+    expect(safeCmd.toolName).toBe("Bash");
+    expect(judgeToolUse(safeCmd.toolName, safeCmd.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("allow");
+
+    const mainPush = normalizeAgyToolCall("run_command", { CommandLine: "git push origin main" }, "execute");
+    expect(judgeToolUse(mainPush.toolName, mainPush.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
+
+    const editInside = normalizeAgyToolCall("edit_file", { Path: "/repo/src/a.ts" });
+    expect(judgeToolUse(editInside.toolName, editInside.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("allow");
+
+    const editOutside = normalizeAgyToolCall("write_file", { Path: "/etc/hosts" });
+    expect(judgeToolUse(editOutside.toolName, editOutside.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
+
+    const askQ = normalizeAgyToolCall("ask_question", { questions: [{ question: "选哪个？", options: ["A", "B"] }] });
+    expect(askQ.approvalPayload).toEqual({ kind: "question", question: "选哪个？", options: ["A", "B"] });
+  });
+
+  test("read-history 剥离 <USER_REQUEST> 包装与角色记忆信封", async () => {
+    const home = root();
+    const logDir = join(home, ".gemini", "antigravity-cli", "brain", "conv-123", ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    const wrapped = wrapRoleContext({ id: "owner-x", name: "Owner", projects: ["x"] }, "secret role memory") + "真正的问题";
+    writeFileSync(join(logDir, "transcript.jsonl"), [
+      JSON.stringify({
+        step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-26T04:05:52Z",
+        content: `<USER_REQUEST>\n${wrapped}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>`,
+      }),
+      JSON.stringify({
+        step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-26T04:05:55Z",
+        content: "真正的回答",
+      }),
+    ].join("\n") + "\n");
+    const provider = new AgyRunnerProvider(command, { ...process.env, HOME: home });
+    providers.push(provider);
+    expect(await provider.readHistory({ nativeRef: "conv-123" })).toEqual([
+      { role: "user", text: "真正的问题", ts: "2026-11-26T04:05:52Z" },
+      { role: "assistant", text: "真正的回答", ts: "2026-11-26T04:05:55Z" },
+    ]);
+    expect((await provider.readHistory({ nativeRef: "missing" }))[0]).toMatchObject({ role: "system", name: "history" });
+  });
+
+
+  test("start 产出流式事件、剥离 ANTIGRAVITY_* 环境变量、精确分离 request/turn usage", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      await client.request("submit", startBody("s1", "hello"));
+      const events = await waitTerminal(client, "s1");
+      expect(events.at(-1)?.type).toBe("completed");
+      expect(events.find((e) => e.type === "session-updated")?.nativeRef).toBe("native-agy-1");
+      const ps = payloads(data, events);
+      const msg = ps.find((p) => p.role === "assistant" && Array.isArray(p.thinking) && typeof p.text === "string" && p.text.startsWith("reply:hello"));
+      expect(msg).toBeDefined();
+      expect(msg.text).toContain("model:gemini-3.8-flash|effort:low");
+      expect(msg.text).toContain("envleak:none");
+      expect(msg.thinking).toEqual(["thinking-step"]);
+
+      const reqUsage = ps.find((p) => p.scope === "request");
+      expect(reqUsage).toMatchObject({ scope: "request", contextTokens: 1200, inputTokens: 1200, outputTokens: 0 });
+      const turnUsage = ps.find((p) => p.scope === "turn");
+      expect(turnUsage).toMatchObject({
+        scope: "turn",
+        inputTokens: 160, // 100 + 50 + 10
+        directInputTokens: 100,
+        cacheReadTokens: 50,
+        cacheCreateTokens: 10,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        contextWindow: 1048576,
+      });
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("双向权限审批（string 类型 JSON-RPC id）支持批准并产出结构化测试验证结论，以及拒绝分支", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      await client.request("submit", startBody("perm-allow", "ASK_PERM_CMD VERIFY_PASS", "s-perm-1"));
+      const waiting = await waitEvent(client, "perm-allow", "approval-requested");
+      const reqEvent = waiting.find((e) => e.type === "approval-requested")!;
+      expect(reqEvent.approvalRequestId).toBe("1");
+      await client.request("approval-response", {
+        commandId: "approve-1", runId: "run-perm-allow", sessionId: "s-perm-1", providerId: "agy",
+        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-perm-allow", response: "allow" }),
+      });
+      const done = await waitTerminal(client, "perm-allow");
+      expect(done.at(-1)?.type).toBe("completed");
+      const ps = payloads(data, done);
+      expect(ps.some((p) => p.role === "verification" && p.results?.[0]?.ok === true)).toBe(true);
+      expect(ps.some((p) => p.role === "assistant" && p.text === "approved-ok")).toBe(true);
+
+      await client.request("submit", startBody("perm-deny", "ASK_PERM_CMD", "s-perm-2"));
+      await waitEvent(client, "perm-deny", "approval-requested");
+      await client.request("approval-response", {
+        commandId: "deny-1", runId: "run-perm-deny", sessionId: "s-perm-2", providerId: "agy",
+        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-perm-deny", response: "deny", message: "不允许推主干" }),
+      });
+      const denied = await waitTerminal(client, "perm-deny");
+      expect(denied.at(-1)?.type).toBe("completed");
+      expect(payloads(data, denied).some((p) => p.role === "tool" && p.error === true)).toBe(true);
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("图片 blob 投递、session/cancel 单轮中断、set-options 与 new-session", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      const blob = stageRunnerAttachment(data, Buffer.alloc(1024, 3).toString("base64"));
+      const imgCmd = startBody("img-1", "check-img", "s-img") as any;
+      imgCmd.input = JSON.stringify({ text: "check-img", cwd: tmpdir(), images: [{ mediaType: "image/png", blob }], options: baseOptions });
+      await client.request("submit", imgCmd);
+      const imgEvents = await waitTerminal(client, "img-1");
+      expect(JSON.stringify(payloads(data, imgEvents))).toContain("images:1");
+      expect(auditRunnerBlobs(data).referenced).toContain(blob.ref);
+
+      // set-options 切模型与深度
+      await client.request("submit", { commandId: "opt-1", kind: "set-options", runId: "opt-1", sessionId: "s-img", providerId: "agy", input: JSON.stringify({ model: "gemini-4-carbon", effort: "high" }) });
+      expect((await waitTerminal(client, "opt-1")).at(-1)?.type).toBe("completed");
+      await client.request("submit", { commandId: "send-2", kind: "send-input", runId: "run-send-2", sessionId: "s-img", providerId: "agy", input: JSON.stringify({ text: "after-opt", images: [] }) });
+      const sendEvents = await waitTerminal(client, "send-2");
+      expect(JSON.stringify(payloads(data, sendEvents))).toContain("model:gemini-4-carbon|effort:high");
+
+      // session/cancel 中断
+      await client.request("submit", { commandId: "slow-1", kind: "send-input", runId: "run-slow-1", sessionId: "s-img", providerId: "agy", input: JSON.stringify({ text: "SLOW_STREAM", images: [] }) });
+      await waitEvent(client, "slow-1", "delta");
+      await client.request("interrupt", { commandId: "int-1", runId: "run-slow-1", sessionId: "s-img", providerId: "agy" });
+      expect((await waitTerminal(client, "slow-1")).at(-1)).toMatchObject({ type: "interrupted", reason: "user_interrupt" });
+
+      // new-session 清空 nativeRef
+      await client.request("submit", { commandId: "new-1", kind: "new-session", runId: "new-1", sessionId: "s-img", providerId: "agy", input: "{}" });
+      const newEvents = await waitTerminal(client, "new-1");
+      expect(payloads(data, newEvents)).toContainEqual({ nativeRef: null });
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("认证错误归类为 auth_expired，连续非法 JSON 触发协议错误失败", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      await client.request("submit", startBody("auth-1", "AUTH_FAIL", "s-auth"));
+      const authEvents = await waitTerminal(client, "auth-1");
+      expect(authEvents.at(-1)).toMatchObject({ type: "failed", reason: "provider_result_error" });
+      expect(payloads(data, authEvents)).toContainEqual(expect.objectContaining({ category: "auth_expired" }));
+
+      await client.request("submit", startBody("bad-1", "EMIT_BAD_JSON", "s-bad"));
+      const badEvents = await waitTerminal(client, "bad-1");
+      expect(badEvents.at(-1)).toMatchObject({ type: "failed", reason: "provider_protocol_error" });
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("release-session：空闲时立即杀掉常驻 agy acp 并在后续续聊走新进程 session/resume；运行中延迟到本轮结束后断开", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      // 1) 空闲释放：首轮产生常驻进程 pid1
+      await client.request("submit", startBody("rel-1", "turn-one", "s-rel"));
+      const e1 = await waitTerminal(client, "rel-1");
+      const text1 = payloads(data, e1).find((p) => p.role === "assistant")?.text as string;
+      const pid1 = /pid:(\d+)/.exec(text1)?.[1];
+      expect(pid1).toBeTruthy();
+      expect(text1).toContain("resumed:false");
+
+      const relIdle = await client.releaseSession({ sessionId: "s-rel", providerId: "agy" });
+      expect(relIdle.kind).toBe("ok");
+      expect(relIdle.body).toEqual({ released: true, deferred: false });
+
+      // 释放后再续聊：必须冷起新进程（pid2 !== pid1）并走 session/resume（resumed:true）
+      await client.request("submit", {
+        commandId: "rel-2", kind: "resume-run", runId: "run-rel-2", sessionId: "s-rel", providerId: "agy",
+        input: JSON.stringify({ text: "turn-two", cwd: tmpdir(), images: [], options: baseOptions, nativeRef: "native-agy-1" }),
+      });
+      const e2 = await waitTerminal(client, "rel-2");
+      const text2 = payloads(data, e2).find((p) => p.role === "assistant")?.text as string;
+      const pid2 = /pid:(\d+)/.exec(text2)?.[1];
+      expect(pid2).toBeTruthy();
+      expect(pid2).not.toBe(pid1);
+      expect(text2).toContain("resumed:true");
+
+      // 2) 运行中释放：不打断当前轮，返回 deferred:true，等本轮结束后自动断开进程
+      await client.request("submit", {
+        commandId: "rel-3", kind: "send-input", runId: "run-rel-3", sessionId: "s-rel", providerId: "agy",
+        input: JSON.stringify({ text: "ASK_PERM_CMD VERIFY_PASS", images: [] }),
+      });
+      await waitEvent(client, "rel-3", "approval-requested");
+      const relBusy = await client.releaseSession({ sessionId: "s-rel", providerId: "agy" });
+      expect(relBusy.body).toEqual({ released: false, deferred: true });
+
+      // 批准后当前轮正常完成
+      await client.request("approval-response", {
+        commandId: "rel-approve", runId: "run-rel-3", sessionId: "s-rel", providerId: "agy",
+        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-rel-3", response: "allow" }),
+      });
+      expect((await waitTerminal(client, "rel-3")).at(-1)?.type).toBe("completed");
+
+      // 下一轮必须再冷起一个新进程（pid3 !== pid2）
+      await client.request("submit", {
+        commandId: "rel-4", kind: "resume-run", runId: "run-rel-4", sessionId: "s-rel", providerId: "agy",
+        input: JSON.stringify({ text: "turn-four", cwd: tmpdir(), images: [], options: baseOptions, nativeRef: "native-agy-1" }),
+      });
+      const e4 = await waitTerminal(client, "rel-4");
+      const text4 = payloads(data, e4).find((p) => p.role === "assistant")?.text as string;
+      const pid3 = /pid:(\d+)/.exec(text4)?.[1];
+      expect(pid3).toBeTruthy();
+      expect(pid3).not.toBe(pid2);
+      expect(text4).toContain("resumed:true");
+    } finally { client.close(); server.stop(); }
+  });
+});

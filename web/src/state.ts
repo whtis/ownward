@@ -1,0 +1,82 @@
+// 全局数据：state / tasks / feed / work 几个 signal + 连接状态。首屏先拉一次 REST，之后靠 SSE 推。
+import { signal } from "@preact/signals";
+import { ApiError, connectEvents, getJSON, postJSON, type LiveStatus } from "./api.ts";
+import { lang, locale } from "./i18n.ts";
+import { configureTime } from "./time.ts";
+import { refreshWork, setWorkItems } from "./state/work.ts";
+import { onDecisionEvent } from "./state/decisions.ts";
+import { approvalPolicy, type ApprovalPolicyState } from "./state/approval-policy.ts";
+import { setAssistantName } from "./state/assistant-name.ts";
+
+/** /api/state 的子集：壳只用到这些，其余字段原样保留 */
+export type DaemonState = {
+  now: string;
+  pid: number;
+  queue: number;
+  timezone?: string;
+  /** 界面语言设置（config.lang：zh | en | auto）。首屏已经按壳 HTML 的 <html lang> 定了语言（i18n.ts），这里只给设置页展示 */
+  lang?: string;
+  staging?: boolean;
+  /** 审批策略四开关（config.approval，设置 · 审批 → 策略）。老 daemon 没这个字段：各处按默认读（高危 session、预审关、一键放行开、一次一件开） */
+  approval?: ApprovalPolicyState;
+  /** 主助手的显示名（config assistant.name）。老 daemon 没有 → Ownward */
+  assistantName?: string;
+  [k: string]: unknown;
+};
+export type Task = { id: string; status?: string; title?: string; task?: string; ccSessionId?: string; [k: string]: unknown };
+export type FeedItem = { id?: string; ts?: string; text?: string; [k: string]: unknown };
+
+const FEED_CAP = 200;
+
+/** SSE 推来的每一条新 feed（不含首屏 REST 那一批）：通知卡（notify/）只认推来的，刷新页面不该把旧通知再弹一遍 */
+const feedListeners = new Set<(f: FeedItem) => void>();
+export function onFeedEntry(fn: (f: FeedItem) => void): () => void { feedListeners.add(fn); return () => feedListeners.delete(fn); }
+
+export const daemonState = signal<DaemonState | null>(null);
+/** /api/state.approval.oneAtATime（缺省 true）：true = 同一件事一次只问一件、其余排队；false = 坞把这件事所有 pending 叠着画。
+ *  老 daemon 没有这个字段 → 按 true */
+export function approvalOneAtATime(): boolean {
+  const a = daemonState.value?.approval as { oneAtATime?: unknown } | undefined;
+  return a?.oneAtATime !== false;
+}
+export const tasks = signal<Task[]>([]);
+export const feed = signal<FeedItem[]>([]);
+export const inboxRev = signal(0);
+export const live = signal<LiveStatus>({ ok: false, retries: 0, retryInMs: 0 });
+/** 首屏拉取失败的原因（分类后的），给界面说人话 */
+export const loadError = signal<ApiError | null>(null);
+
+configureTime({ locale });
+
+function setState(s: DaemonState) {
+  daemonState.value = s;
+  configureTime({ timeZone: s.timezone ?? null });
+  approvalPolicy.value = s.approval ?? null;
+  setAssistantName(s.assistantName);
+}
+
+let started = false;
+
+export function startLive() {
+  if (started) return;
+  started = true;
+  getJSON<DaemonState>("/api/state").then(setState, (e) => { loadError.value = e as ApiError; });
+  // 界面语言每次加载都报给 daemon（同旧 web/public/i18n.js）：飞书卡片、通知这些服务端文案跟着人用的语言走
+  postJSON("/api/ui/lang", { lang }).catch(() => { /* 报不上不影响界面；下次加载再报 */ });
+  getJSON<Task[]>("/api/tasks").then((t) => { tasks.value = Array.isArray(t) ? t : []; }, (e) => { loadError.value = e as ApiError; });
+  void refreshWork();
+  // /api/feed 是文件顺序（旧的在前）；signal 约定新的在前（SSE 帧插在最前），所以先倒过来（同旧 web S.feed = feed.reverse()）
+  getJSON<FeedItem[]>("/api/feed?limit=50").then((f) => { feed.value = Array.isArray(f) ? [...f].reverse().slice(0, FEED_CAP) : []; }, (e) => { loadError.value = e as ApiError; });
+
+  connectEvents({
+    status: (s) => { live.value = s; if (s.ok) loadError.value = null; },
+    state: (d) => setState(d as DaemonState),
+    tasks: (d) => { if (Array.isArray(d)) tasks.value = d as Task[]; },
+    feed: (d) => { feed.value = [d as FeedItem, ...feed.value].slice(0, FEED_CAP); for (const fn of feedListeners) fn(d as FeedItem); },
+    // 工作看板整份推送（连上时一帧，之后有变化就推，节流 1s）：列表只靠它，不轮询
+    work: (d) => setWorkItems(d),
+    // 一条审批变了（要问人 / 答了 / 过期）：看着的会话立刻刷新，列表的 pending 跟上
+    decision: (d) => onDecisionEvent(d),
+    inbox: (d) => { const rev = (d as { rev?: number })?.rev; if (typeof rev === "number") inboxRev.value = rev; },
+  });
+}

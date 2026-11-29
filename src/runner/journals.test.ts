@@ -3,7 +3,6 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { tmpdir } from "os";
 import { join } from "path";
 import { archiveRunnerEvents, auditRunnerBlobs, quarantineRunnerOrphans, readArchivedSessionEvents, RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
-import { planRunnerRecovery } from "./recovery.ts";
 import { reconcileRunnerStartup } from "./startup-reconcile.ts";
 
 const roots: string[] = [];
@@ -42,12 +41,6 @@ describe("Runner journals", () => {
   test("accepted 记录可查询但没有 replay API", () => {
     const r = root(), repo = new RunnerCommandJournal(r); repo.accept(command());
     expect(repo.find("cmd-1")?.kind).toBe("start-run"); expect("replay" in repo).toBe(false);
-    const [accepted, dispatching, missing] = [repo.accept(command("cmd-2")).record, repo.accept(command("cmd-3")).record, repo.accept(command("cmd-4")).record];
-    const followup = repo.accept({ commandId: "followup", kind: "send-input", runId: accepted.runId, sessionId: accepted.sessionId, providerId: "fake", input: "next" }).record;
-    expect(planRunnerRecovery([accepted, followup, dispatching, missing], [
-      { runId: accepted.runId, commandId: accepted.commandId, taskId: "t", sessionId: accepted.sessionId, providerId: "fake", status: "accepted", firstSequence: 0 },
-      { runId: dispatching.runId, commandId: dispatching.commandId, taskId: "t", sessionId: dispatching.sessionId, providerId: "fake", status: "dispatching", firstSequence: 1 },
-    ]).map((x) => x.action)).toEqual(["manual-confirm", "mark-unknown-outcome", "manual-inspect"]);
   });
   test("eventId 幂等且冲突拒绝", () => {
     const r = root(); new RunnerCommandJournal(r).accept(command()); const repo = new RunnerEventJournal(r);

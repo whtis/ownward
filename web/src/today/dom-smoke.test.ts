@@ -1,0 +1,237 @@
+// W6 组件冒烟（happy-dom）：今日页「需要你」三种卡的动作行（Decision 三个键 + 打开这件事 / 拍板 看推演并拍板 + 推迟到明天 / 可发布 看改动 · 开 PR · 标记已上线）、
+// 同一会话只一张、家族非代表条不画、perm: 行动项不画；点「允许一次」只打 POST /api/decisions/:id；分区头「批量」→ 全选 → 推迟到明天 打 ids；
+// 待你审的草稿按 routine 归并、周目标卡；右栏 日程 / 项目 / 今天已收口；⌘K 面板输入「设置」筛出页面项、Enter 跳到那一节。
+// 往 globalThis 装整套 DOM：verify.sh 里在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Window } from "happy-dom";
+
+const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=today" });
+const g = globalThis as any;
+const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
+  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
+const saved: Record<string, unknown> = {};
+const calls: { url: string; body: any }[] = [];
+let h: any, render: any, act: any;
+// 钉死「现在」在当天正午：夹具里的站会（now − 3h）/ 周会（now + 1h）要落在同一天里，不然 bun test 的 UTC 0–3 点之间站会绕到前一天、
+// 日程按 HH:mm 排就反了（2026-11-04 两次偶发红）。组件读的也是 Date.now，所以一起钉
+const realNow = Date.now;
+const NOON = (() => { const d = new Date(); d.setHours(12, 0, 0, 0); return d.getTime(); })();
+Date.now = () => NOON;
+const nowMs = Date.now(), now = new Date(nowMs).toISOString(), twoMinAgo = new Date(nowMs - 120_000).toISOString();
+const ACTIONS = [
+  { id: "vet:v1", kind: "decide", source: "vet", title: "方案论证待拍板: 测试要不要走真实链路", reason: "第 1 轮推演完成 · 分歧在成本与污染风险", state: "open", createdAt: now, updatedAt: now, ref: { vet_id: "v1" } },
+  { id: "lark:oc1", kind: "reply", source: "lark", title: "回复 张三", reason: "私聊最后一条来自对方：周五能交吗", state: "open", createdAt: now, updatedAt: now, ref: { chat_id: "oc1" } },
+  { id: "perm:20261104-ab:r1", kind: "approve", source: "dispatch", title: "任务想执行高危操作", reason: "git push", state: "open", createdAt: now, updatedAt: now, ref: { task_id: "20261104-ab" } },
+  { id: "gh:pr:1", kind: "review", source: "github", title: "Review owner/repo#1", reason: "有人请你 review", state: "open", createdAt: now, updatedAt: now, ref: { url: "https://github.com/owner/repo/pull/1" } },
+  { id: "routine:daily:2026-11-04", kind: "decide", source: "dispatch", title: "日报——草稿已备好", reason: "18:00 截止", state: "open", createdAt: now, updatedAt: now, ref: {} },
+  { id: "memory:goals:2026-W45", kind: "decide", source: "dispatch", title: "新的一周：确认本周目标", reason: "沿用上周目标作基线，周会定了就改这里", state: "open", createdAt: now, updatedAt: now, ref: { note: "/vault/memory/goals.md" } },
+];
+const item = (p: Record<string, unknown>) => ({ kind: "task", who: { roleName: "ownward Owner", project: "ownward" }, column: "needs-you", reason: "待批准", pending: 0, nodes: [], conclusion: "", lastAt: nowMs, seen: false, fresh: false, acts: ["open"], ...p });
+const ITEMS = [
+  item({ id: "20261104-ab", title: "修派发弹窗最近目录排序，按最近打开时间排", pending: 1, nodes: [{ label: "实现", state: "waiting", n: 2 }], links: { sessionId: "20261104-ab" } }),
+  item({ id: "20261104-cd", title: "sum.ts 加 multiply 并补测试", reason: "待上线", acts: ["pr", "released"], links: { sessionId: "20261104-cd", prUrl: "https://github.com/o/r/pull/9" }, family: { latest: true, n: 3 } }),
+  item({ id: "20261104-ce", title: "sum.ts 加 multiply 并补测试", reason: "待上线", acts: ["released"], links: { sessionId: "20261104-ce" }, family: { latest: false, n: 3 } }),
+  item({ id: "20261104-zz", title: "导出按钮挪到右上角", who: { roleName: "ERP Owner", project: "erp" }, column: "running", reason: "", links: { sessionId: "20261104-zz" }, acts: [] }),
+  item({ id: "20261104-dd", kind: "thread", title: "本机号池监听端口与 LaunchAgent", who: { roleName: "本机 Owner", project: "本机" }, column: "done", reason: "", links: { sessionId: "20261104-dd" }, acts: ["seen"] }),
+];
+const DECISIONS = [{ id: "20261104-ab:r1", taskId: "20261104-ab", sessionId: "20261104-ab", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test workbench.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "低风险，不出 worktree" }, state: "pending", requestedAt: twoMinAgo, rememberLimit: "any" }];
+const reply = (url: string): [number, unknown] => {
+  const p = url.split("?")[0];
+  if (p === "/api/actions") return [200, ACTIONS];
+  if (p === "/api/work/items") return [200, { items: ITEMS, columns: { "needs-you": 3, running: 1, done: 1 }, generatedAt: "" }];
+  if (p === "/api/decisions") return [200, DECISIONS];
+  if (p.startsWith("/api/decisions/")) return [200, { ok: true, msg: "已允许", decision: { ...DECISIONS[0], state: "decided", outcome: { by: "human", choice: "allow", at: now, via: "web" } } }];
+  if (p === "/api/routines") return [200, [
+    { id: "daily", name: "日报", time: "18:00", date: "2026-11-04", isToday: true, overdue: false, nextLabel: "", daysUntil: 0, status: "draft", hasDraft: true, stale: false, docUrl: "https://doc.example/d" },
+    { id: "daily", name: "日报", time: "18:00", date: "2026-11-03", isToday: false, overdue: true, nextLabel: "", daysUntil: -1, status: "draft", hasDraft: true, stale: false },
+    { id: "weekly", name: "周报", time: "17:00", date: "2026-11-06", isToday: false, overdue: false, nextLabel: "周五", daysUntil: 2, status: "upcoming", hasDraft: false, stale: false },
+  ]];
+  if (p === "/api/calendar/today") return [200, [
+    { id: "m0", title: "每日站会", start: new Date(nowMs - 3 * 3_600_000).toISOString(), end: new Date(nowMs - 2.75 * 3_600_000).toISOString(), organizer: "", meetingUrl: "https://vc.feishu.cn/j/0", appLink: "" },
+    { id: "m1", title: "周会", start: new Date(nowMs + 3_600_000).toISOString(), end: new Date(nowMs + 2 * 3_600_000).toISOString(), organizer: "", meetingUrl: "https://meet.example/1", appLink: "" },
+  ]];
+  if (p === "/api/actions/state") return [200, { ok: true, msg: "已处理 3 条" }];
+  if (p === "/api/roles/stewards") return [200, { ok: true, stewards: [{ id: "ownward", name: "ownward", icon: "", type: "project", presence: "attention", summary: "", runningTaskCount: 0, openActionCount: 0, gitDirty: true, changes: 3 }, { id: "q", name: "quiet", icon: "", type: "project", presence: "normal", summary: "", runningTaskCount: 0, openActionCount: 0 }] }];
+  if (p === "/api/shelf") return [200, [{ id: "s1", category: "risk", title: "生产上有任务结束后会话不结束、持续耗额度", detail: "11-03 两次；都发生在 /compact 之后。", createdAt: now, expiresAt: new Date(nowMs + 70 * 3_600_000).toISOString(), actionSuggestion: { kind: "task", label: "只读排查", prompt: "x" } }]];
+  if (p === "/api/proactive") return [200, { enabled: false, rules: [] }];
+  if (p === "/api/search" || p === "/api/vault/search") return [200, { ok: true, hits: [] }];
+  return [200, []];
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+beforeAll(async () => {
+  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
+  saved.fetch = g.fetch;
+  g.fetch = async (url: string, init?: RequestInit) => {
+    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+    const [status, body] = reply(String(url));
+    return new Response(JSON.stringify(body), { status });
+  };
+  ({ h, render } = await import("preact"));
+  ({ act } = await import("preact/test-utils"));
+  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
+  (await import("../router.ts")).resetRouteForTests();
+});
+afterAll(() => {
+  Date.now = realNow; for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
+const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
+const btn = (root: Element, text: string, scope = "") => [...root.querySelectorAll(`${scope} button`)].find((b) => b.textContent?.trim() === text) as HTMLElement | undefined;
+// 动作行：Decision 卡的三个键包在 DecisionKeys 的 .nx-keys 里（和请求坞同一个组件），所以多收一层
+const acts = (card: Element) => [...card.querySelectorAll(".nx-td-acts > button, .nx-td-acts > a, .nx-td-acts > .nx-keys > button")].map((b) => b.textContent?.trim());
+
+test("今日总览与工作/定时排期去重：主栏只画个人行动项，工作待处理收进顶部直达条；NeedsYou 完整态仍支持 Decision/可发布卡并只打 /api/decisions/:id", async () => {
+  const { TodayPage } = await import("./TodayPage.tsx");
+  const { NeedsYou } = await import("./NeedsYou.tsx");
+  const { needsSummary } = await import("./model.ts");
+  const root = await mount(h(TodayPage, {}));
+  await act(async () => { await sleep(80); });
+  // 独立今日总览：只画非工作类个人行动项（拍板 / lark / gh），不和工作页重复画 Decision / 可发布卡
+  const todayCards = [...root.querySelectorAll("#nx-td-needs .nx-td-card")];
+  expect(todayCards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["vet", "action", "action"]);
+  expect(root.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("3");
+  expect(todayCards[0].querySelector(".nx-td-ti")?.textContent).toBe("方案论证待拍板: 测试要不要走真实链路");
+  expect(acts(todayCards[0])).toEqual(["看推演并拍板", "推迟到明天"]);
+  expect(todayCards[0].querySelector(".nx-td-g")?.getAttribute("data-glyph")).toBe("diamond");
+  expect(todayCards[1].querySelector(".nx-td-why")?.textContent).toContain("私聊最后一条来自对方：周五能交吗 · lark");
+  expect(acts(todayCards[1])).toEqual(["完成", "推迟到明天", "忽略"]);
+  expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("任务想执行高危操作");
+  expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("草稿已备好");
+  expect(root.querySelector("#nx-td-needs")!.textContent).not.toContain("确认本周目标");
+  // 顶部直达条提示工作待处理件数，点击跳工作页；不重复铺「角色今日安排」大列表和「项目」列表
+  const workPill = root.querySelector('.nx-td-pill[data-link="work"]') as HTMLElement | null;
+  expect(workPill?.textContent).toContain("2 件需要你");
+  expect(workPill?.textContent).toContain("1 件在跑");
+  expect(root.querySelector(".nx-today-automations")).toBeNull();
+  expect(root.querySelector("#nx-td-projects")).toBeNull();
+  render(null, root);
+
+  // NeedsYou 完整汇总（供管家今日复用）：仍画 Decision + 可发布 + 个人行动项，「允许一次」只打 POST /api/decisions/:id
+  const full = needsSummary(ITEMS as any, DECISIONS as any, ACTIONS as any, Date.now());
+  const fullRoot = await mount(h(NeedsYou, { summary: full, loading: false, error: false, boardError: "" }));
+  const cards = [...fullRoot.querySelectorAll("#nx-td-needs .nx-td-card")];
+  expect(cards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["decision", "release", "vet", "action", "action"]);
+  expect(fullRoot.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("5");
+  expect(cards[0].querySelector(".nx-td-ti")?.textContent).toBe("ownward Owner 想运行 bun test workbench.test.ts");
+  expect(cards[0].querySelector(".nx-td-why")?.textContent).toMatch(/^修派发弹窗最近目录排序，按最近打开时间排 · 第 2 轮 · 低风险，不出 worktree · 等了 /);
+  expect(acts(cards[0])).toEqual(["允许一次", "本任务都允许", "拒绝", "打开这件事 →"]);
+  expect(cards[0].querySelector(".nx-td-g")?.getAttribute("data-glyph")).toBe("lock");
+  expect(cards[1].querySelector(".nx-td-ti")?.textContent).toBe("sum.ts 加 multiply 并补测试：可发布，等你放行×3");
+  expect(cards[1].querySelector(".nx-td-why")?.textContent).toBe("待上线 · ownward · 同一件事派了 3 次，这里只留最新一次");
+  expect(acts(cards[1])).toEqual(["看改动", "开 PR", "标记已上线", "打开这件事 →"]);
+  expect(cards[1].querySelector("a.nx-btn")?.getAttribute("href")).toBe("https://github.com/o/r/pull/9");
+  calls.length = 0;
+  await act(async () => { btn(cards[0], "允许一次")!.click(); await sleep(40); });
+  const dec = calls.find((c) => c.url.startsWith("/api/decisions/"));
+  expect(dec?.url).toBe("/api/decisions/20261104-ab%3Ar1");
+  expect(dec?.body).toMatchObject({ choice: "allow", remember: null, via: "web" });
+  expect(typeof dec?.body.clientMutationId).toBe("string");
+  expect(calls.some((c) => c.url === "/api/dev/decision")).toBe(false);
+  expect(fullRoot.querySelector("#nx-td-needs .nx-td-card[data-kind='decision'] .nx-td-settled")?.textContent).toMatch(/^已允许 · 你 · /);
+  render(null, fullRoot);
+});
+
+test("批量入口：分区头「批量」→ 勾选框只在行动项上 → 全选 → 推迟到明天 打 ids（到明天 09:00）", async () => {
+  const { TodayPage } = await import("./TodayPage.tsx");
+  const root = await mount(h(TodayPage, {}));
+  await act(async () => { await sleep(80); });
+  expect(root.querySelector(".nx-td-pickbar")).toBeNull();
+  await act(async () => { btn(root, "批量", "#nx-td-needs-t")!.click(); await sleep(10); });
+  expect(root.querySelectorAll("#nx-td-needs .nx-td-pick").length).toBe(3);   // vet / lark / gh
+  await act(async () => { btn(root, "全选", ".nx-td-pickbar")!.click(); await sleep(10); });
+  calls.length = 0;
+  await act(async () => { btn(root, "推迟到明天", ".nx-td-pickbar")!.click(); await sleep(40); });
+  const body = calls.find((c) => c.url === "/api/actions/state")?.body;
+  expect(body).toMatchObject({ ids: ["vet:v1", "lark:oc1", "gh:pr:1"], state: "snoozed" });
+  expect(body.snoozeMin).toBeGreaterThan(9 * 60);
+  expect(body.snoozeMin).toBeLessThanOrEqual(33 * 60);
+  expect(calls.some((c) => c.url === "/api/actions")).toBe(true);   // 做完重新拉
+  await act(async () => { btn(root, "退出批量", "#nx-td-needs-t")!.click(); await sleep(10); });
+  expect(root.querySelector(".nx-td-pickbar")).toBeNull();
+  render(null, root);
+});
+
+test("待你审的周目标卡；右栏 日程（已结束整行 tertiary）/ 今天已收口；Projects 独立组件", async () => {
+  const { TodayPage, Projects } = await import("./TodayPage.tsx");
+  const root = await mount(h(TodayPage, {}));
+  await act(async () => { await sleep(80); });
+  const drafts = [...root.querySelectorAll("#nx-td-drafts .nx-td-card")];
+  expect(drafts.map((c) => c.querySelector(".nx-td-ti")?.textContent)).toEqual(["新的一周：确认本周目标"]);
+  expect(acts(drafts[0])).toEqual(["打开笔记", "沿用上周目标", "本周不提醒"]);
+  // 日程：站会已结束（整行 tertiary，不给入会）；周会给入会且标为 data-next
+  const evs = [...root.querySelectorAll("#nx-td-schedule .nx-td-ev")];
+  expect(evs.map((e) => [e.querySelector(".nx-td-ev-ti")?.textContent, (e as HTMLElement).dataset.ended || ""])).toEqual([["每日站会", "true"], ["周会", ""]]);
+  expect(evs[0].textContent).toContain("已结束 · 飞书");
+  expect(evs[0].querySelector("a")).toBeNull();
+  expect(evs[1].querySelector("a")?.textContent).toBe("入会");
+  expect((evs[1] as HTMLElement).dataset.next).toBe("true");
+  // 今天已收口：当天 done 的那条
+  const done = [...root.querySelectorAll("#nx-td-done .nx-td-ev")];
+  expect(done.map((d) => d.querySelector(".nx-td-ev-ti")?.textContent)).toEqual(["本机号池监听端口与 LaunchAgent"]);
+  expect(done[0].querySelector(".nx-td-ev-me")?.textContent).toBe("本机 · 已答");
+  // 页头：没有问候语、没有 action item 胶囊
+  expect(root.querySelector(".nx-td-head")!.textContent).not.toMatch(/早上好|下午好|晚上好|action item/);
+  expect(btn(root, "随手记")).toBeTruthy();
+  render(null, root);
+  // Projects 组件仍可供管家今日等处复用：ownward 2 件需要你 + 3 处未提交；erp 1 件在跑；quiet 没动静不列
+  const projRoot = await mount(h(Projects, {}));
+  const projs = [...projRoot.querySelectorAll("#nx-td-projects .nx-td-ev")];
+  expect(projs.map((p) => p.querySelector(".nx-td-ev-ti")?.textContent)).toEqual(["ownward", "erp"]);
+  expect(projs[0].querySelector(".nx-td-ev-me")?.textContent).toBe("2 件需要你 · 3 处未提交改动");
+  expect(projs[0].querySelector(".nx-td-ev-r")?.textContent).toBe("3 未提交");
+  expect(projRoot.querySelector("#nx-td-proj-t .nx-td-h2-n")?.textContent).toBe("2 / 3 有动静");
+  render(null, projRoot);
+});
+
+test("⌘K：Ctrl+K 打开；输入「设置」筛出页面项；Enter 跳到那一节；一件事能直达", async () => {
+  const { paletteOpen, bindPaletteHotkey } = await import("../palette/hotkey.ts");
+  const { refreshWork } = await import("../state/work.ts");
+  await refreshWork();
+  bindPaletteHotkey();
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true })); });
+  expect(paletteOpen.value).toBe(true);
+  const { Palette } = await import("../palette/Palette.tsx");
+  const root = await mount(h(Palette, {}));
+  const input = root.querySelector(".nx-pal-input") as HTMLInputElement;
+  await act(async () => { input.value = "设置"; input.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
+  const groups = [...root.querySelectorAll(".nx-pal-item")].map((x) => (x as HTMLElement).dataset.group);
+  expect(groups.length).toBeGreaterThan(5);
+  expect(new Set(groups)).toEqual(new Set(["page"]));
+  expect(root.querySelector(".nx-pal-item mark")?.textContent).toBe("设置");
+  await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); await sleep(5); });
+  await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await sleep(10); });
+  expect(location.search).toBe("?tab=settings&item=general");
+  expect(paletteOpen.value).toBe(false);
+  // 一件事：按标题筛到，Enter 进工作页那件事
+  paletteOpen.value = true;
+  await act(async () => { input.value = "导出"; input.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
+  expect([...root.querySelectorAll(".nx-pal-item")].map((x) => (x as HTMLElement).dataset.group)).toEqual(["item"]);
+  await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await sleep(10); });
+  expect(location.search).toBe("?tab=work&item=20261104-zz");
+  render(null, root);
+});
+
+test("周目标卡与行动卡点「打开笔记」：按 vaultRoot 剥成相对 path 进笔记页，不写进 item", async () => {
+  const { daemonState } = await import("../state.ts");
+  const { TodayPage } = await import("./TodayPage.tsx");
+  const { ActionCard } = await import("./ActionCard.tsx");
+  const router = await import("../router.ts");
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/vault" };
+  history.replaceState(null, "", "/?tab=today");
+  router.resetRouteForTests();
+  const root = await mount(h(TodayPage, {}));
+  await act(async () => { await sleep(80); });
+  const goalCard = root.querySelector("#nx-td-drafts .nx-td-card[data-kind='goals']")!;
+  await act(async () => { btn(goalCard, "打开笔记")!.click(); await sleep(10); });
+  expect(location.search).toBe("?tab=notes&path=memory%2Fgoals.md");
+  expect(router.route.value).toMatchObject({ tab: "notes", path: "memory/goals.md", item: null });
+  await act(() => render(null, root));
+
+  history.replaceState(null, "", "/?tab=today");
+  router.resetRouteForTests();
+  const candAction = { id: "memory:candidates", kind: "decide" as const, source: "dispatch", title: "记忆候选待确认", reason: "合并进正式记忆", state: "open" as const, createdAt: now, updatedAt: now, ref: { note: "/vault/work/memory/_candidates/2026-11-11.md" } };
+  const cardRoot = await mount(h(ActionCard, { a: candAction, glyph: "doc", multi: false, picked: false, onPick: () => {} }));
+  await act(async () => { btn(cardRoot, "打开笔记")!.click(); await sleep(10); });
+  expect(location.search).toBe("?tab=notes&path=work%2Fmemory%2F_candidates%2F2026-11-11.md");
+  expect(router.route.value).toMatchObject({ tab: "notes", path: "work/memory/_candidates/2026-11-11.md", item: null });
+  await act(() => render(null, cardRoot));
+});

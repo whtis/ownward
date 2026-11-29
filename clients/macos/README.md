@@ -1,0 +1,43 @@
+# Ownward 桌面版（macOS）
+
+一个原生窗口装本机 daemon 的 web 工作台。界面和功能只有 `web/` 一份，这里只是壳——
+2026-08 撤掉 SwiftUI 客户端的教训是另写一套界面会和 web 越走越远（见 ROADMAP 开头）。
+
+壳补的是浏览器标签页给不了的：
+
+- 独立窗口、Dock 图标、⌘Tab 能切到；关掉最后一个窗口不退出，点 Dock 图标再开
+- 原生菜单：⌘N 新窗口、⌘R 重新载入、⌘, 设置、⌘[ / ⌘] 后退前进、⌘= / ⌘- / ⌘0 缩放（记住）、⌥⌘O 在浏览器中打开、⌥⌘C 拷贝当前页地址
+- web 自己的 ⌘K / ⌘G / ⌘1 / ⌘J 照常落到页面里（菜单没占这几个键）
+- 选图片走系统文件面板；导出 / 存图落到「下载」并在访达里选中
+- 站内的新窗口链接开一个新的 Ownward 窗口（同一份登录态），站外链接交给默认浏览器
+- daemon 没在跑或正在重启（promote）：画一页说明，每 2 秒探一次，通了自动回到原来那页
+- 标题栏跟着页面的 theme-color（皮肤）换底色
+- Safari「开发」菜单里能连上调试（isInspectable）
+
+## 构建与安装
+
+```bash
+clients/macos/build.sh             # 构建到 clients/macos/build/Ownward.app
+clients/macos/build.sh --install   # 装到 ~/Applications/Ownward.app 并打开
+```
+
+只要 Xcode 命令行工具（swiftc、iconutil），零依赖、ad-hoc 签名、本机用。最低 macOS 14。
+版本号 = 根 package.json 的 version；构建号 YYYYMMDDN，按已装的那份当天递增。
+
+## 连哪个 daemon
+
+默认 `http://127.0.0.1:4517`（`dashboard.port` 的默认值）。连预发布：
+
+```bash
+defaults write ai.ownward.desktop url http://127.0.0.1:4519   # 改回去：defaults delete ai.ownward.desktop url
+```
+
+## 验证用的截图模式
+
+不进 Dock、不抢焦点，载完截一张 PNG、打印页面里的报错（脚本异常、未处理的 Promise、console.error、资源载不进来）后退出：
+
+```bash
+clients/macos/build/Ownward.app/Contents/MacOS/Ownward --snapshot /tmp/x.png --path "/?tab=today" --size 1440x900 --wait 3 --eval 'document.title'
+```
+
+退出码：0 成功、2 30 秒内没载完、3 截图失败。

@@ -1,0 +1,259 @@
+/* V4 Polish: Adaptive Sidebar Engine Row + Slim Rail Pill, Floating 3-Tuple Picker, RoleChat Continue/New, Role Peek, Topic/Debate Card, Shift Controls */
+.nx-eng-wrap { position: relative; display: flex; justify-content: center; width: 100%; }
+.nx-sb-engine {
+  width: 100%; height: 33px; padding: 0 10px; border: 0; border-radius: var(--radius-row);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: transparent; color: var(--text-secondary); font: inherit; font-size: 12.5px; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.nx-sb-engine:hover, .nx-sb-engine[data-open="true"] { background: var(--surface-hover); color: var(--text-primary); }
+.nx-sb-engine-l { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.nx-sb-engine-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--text-tertiary); }
+.nx-sb-engine-dot[data-active="true"] { background: var(--accent); }
+.nx-sb-engine-k { font-size: 12px; color: var(--text-tertiary); flex: none; }
+.nx-sb-engine-v {
+  font-size: 11.5px; color: var(--text-primary); font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.nx-sb-engine-chev { font-size: 11px; color: var(--text-tertiary); flex: none; }
+/* 覆盖 new.css 旧窄轨 .nx-new-btn 的 46px 最小高度，让宽栏顶栏「＋」与搜索图标严格对齐 28×28 */
+.nx-sb-icbtn.nx-new-btn { min-height: 28px; height: 28px; width: 28px; padding: 0; color: var(--text-tertiary); }
+.nx-sb-icbtn.nx-new-btn:hover { color: var(--text-primary); }
+.nx-slim-item.nx-new-btn { min-height: 44px; height: 44px; width: 46px; }
+
+.nx-rail-engine {
+  width: 46px; min-height: 38px; padding: 4px 2px; border: 0; border-radius: var(--radius-row);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.nx-rail-engine:hover, .nx-rail-engine[data-open="true"] { background: var(--surface-hover); color: var(--text-primary); }
+.nx-rail-engine-top { display: inline-flex; align-items: center; gap: 3px; font-size: 9.5px; line-height: 1.1; color: var(--text-tertiary); }
+.nx-rail-engine-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-tertiary); }
+.nx-rail-engine-dot[data-active="true"] { background: var(--accent); }
+.nx-rail-engine-val {
+  max-width: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10px; font-weight: 600; line-height: 1.2; color: var(--text-secondary);
+}
+.nx-rail-engine[data-active="true"] .nx-rail-engine-val { color: var(--text-primary); }
+.nx-src-obs-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.nx-src-obs-detail > .nx-item { flex: 1; min-height: 0; }
+.nx-src-obs-empty { flex: 1; display: grid; place-items: center; color: var(--text-tertiary); font-size: 13px; padding: 24px; }
+
+/* 查看主对话时顶条不重复画 TIS.ME 标题（下方 DraftHead 已有头像与标题），只保留侧栏开合钮 */
+.nx-rw-toolbar[data-minimal="true"] {
+  height: 32px; min-height: 32px; padding: 4px 12px 0; border-bottom: 0; background: transparent;
+}
+.nx-rw-toolbar[data-minimal="true"] > span { display: none; }
+.nx-rw-toolbar[data-minimal="true"] + .nx-item > .nx-item-head { padding-top: 4px; }
+
+/* 角色空态居中、发送键 kbd 轻量化、禁用芯片对比度 */
+.nx-roles-page .nx-rw-center > .nx-state {
+  flex: 1; display: grid; place-items: center; margin: 0; padding: 24px;
+}
+.nx-roles-page .nx-rw-roles { padding-bottom: 12px; }
+.nx-send kbd {
+  min-width: 0; margin: 0 0 0 2px; padding: 0 4px; border: 0;
+  background: color-mix(in srgb, var(--text-inverse) 18%, transparent); color: currentColor;
+  font: 500 10px/1.5 var(--font-mono); opacity: 0.9;
+}
+button.nx-chip:disabled { opacity: 0.72; }
+.nx-relay-btn { font-size: 11.5px; padding: 0 7px; height: 22px; min-height: 22px; }
+
+/* 任务标题旁点击角色芯片弹出的就地摘要卡 */
+.nx-role-chip { cursor: pointer; }
+.nx-role-chip:hover { background: var(--surface-hover); color: var(--text-primary); }
+.nx-role-peek {
+  margin-top: 8px; padding: 9px 12px; border-radius: var(--radius-row);
+  border: 1px solid var(--border-default); background: var(--surface-2);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+.nx-role-peek-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 12px; color: var(--text-secondary); }
+.nx-role-peek-body strong { font-size: 12.5px; color: var(--text-primary); }
+.nx-role-peek-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+
+/* Floating Body-Portal / Viewport-Clamped 3-Tuple Engine Picker */
+.nx-etp-pop {
+  position: fixed; z-index: 260; width: min(364px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 24px)); overflow-y: auto;
+  padding: 12px 13px; border-radius: var(--radius-modal);
+  background: var(--surface-popover, var(--surface-2));
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-popover);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.nx-etp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nx-etp-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.nx-etp-title strong { font-size: 13px; font-weight: 600; }
+.nx-etp-scope {
+  font-size: 11px; padding: 1px 6px; border-radius: 99px;
+  color: var(--text-tertiary); background: var(--surface-hover);
+}
+.nx-etp-close { width: 24px; height: 24px; font-size: 15px; line-height: 1; }
+.nx-etp-sec { display: flex; flex-direction: column; gap: 6px; }
+.nx-etp-lbl { font-size: 11px; font-weight: 600; color: var(--text-tertiary); letter-spacing: 0.02em; }
+.nx-etp-recents { display: flex; flex-wrap: wrap; gap: 5px; }
+.nx-etp-chip {
+  padding: 4px 8px; border-radius: 7px; font-size: 11.5px; cursor: pointer;
+  border: 1px solid var(--border-default); background: transparent; color: var(--text-primary);
+}
+.nx-etp-chip:hover { background: var(--surface-hover); }
+.nx-etp-chip[data-on="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.nx-etp-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+.nx-etp-prov {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 7px 6px; border-radius: var(--radius-row); cursor: pointer;
+  border: 1px solid var(--border-default); background: transparent; color: var(--text-primary);
+}
+.nx-etp-prov span { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; }
+.nx-etp-prov small { font-size: 10px; color: var(--text-tertiary); }
+.nx-etp-prov small[data-ok="true"] { color: var(--success); }
+.nx-etp-prov:hover { background: var(--surface-hover); }
+.nx-etp-prov[data-on="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.nx-etp-session-prov { flex-direction: row; align-items: center; gap: 8px; }
+.nx-etp-prov-tag {
+  font-size: 11.5px; font-weight: 600; padding: 2px 7px; border-radius: var(--radius-control);
+  background: var(--surface-3); color: var(--text-primary);
+}
+.nx-etp-models { display: flex; flex-direction: column; gap: 3px; max-height: 164px; overflow-y: auto; }
+.nx-etp-model {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-radius: 7px; cursor: pointer; text-align: left;
+  border: 1px solid transparent; background: transparent; color: var(--text-primary); font-size: 12px;
+}
+.nx-etp-model:hover { background: var(--surface-hover); }
+.nx-etp-model[data-on="true"] { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.nx-etp-efforts { display: flex; flex-wrap: wrap; gap: 5px; }
+.nx-etp-eff {
+  padding: 5px 10px; border-radius: 7px; font-size: 12px; cursor: pointer;
+  border: 1px solid var(--border-default); background: transparent; color: var(--text-primary);
+}
+.nx-etp-eff:hover { background: var(--surface-hover); }
+.nx-etp-eff[data-on="true"] { border-color: var(--accent); background: var(--accent); color: var(--text-inverse); font-weight: 600; }
+.nx-etp-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-top: 8px; border-top: 1px solid var(--border-subtle); font-size: 11px;
+}
+.nx-etp-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.nx-etp-trigger { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Inline Assistant Rename */
+.nx-rename-inline { display: inline-flex; align-items: center; gap: 5px; }
+.nx-rename-input {
+  width: 132px; padding: 3px 8px; border-radius: var(--radius-control); font-size: 12.5px;
+  border: 1px solid var(--accent); background: var(--surface-1); color: var(--text-primary);
+}
+.nx-rename-input:focus { outline: none; box-shadow: 0 0 0 2px var(--accent-soft); }
+
+/* RoleChat Inline Tabs, Active Banner & Continue/New Composer */
+.nx-rc-tabs { display: inline-flex; align-items: center; gap: 4px; margin: 4px 0 0; }
+.nx-rc-tab {
+  padding: 3px 9px; border-radius: 7px; font-size: 12px; cursor: pointer;
+  border: 1px solid transparent; background: transparent; color: var(--text-tertiary);
+}
+.nx-rc-tab:hover { background: var(--surface-hover); color: var(--text-primary); }
+.nx-rc-tab[data-on="true"] {
+  border-color: var(--border-default); background: var(--surface-active);
+  color: var(--text-primary); font-weight: 600;
+}
+.nx-rc-inline-profile { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.nx-rc-active {
+  margin: 10px 14px 4px; padding: 9px 12px; border-radius: var(--radius-row);
+  border: 1px solid var(--border-default); background: var(--surface-2);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none;
+}
+.nx-rc-active-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; font-size: 12.5px; }
+.nx-rc-active-l strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.nx-rc-active-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-rc-quick {
+  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+  border-top: 1px solid var(--border-subtle); background: var(--surface-1);
+}
+.nx-rc-mode { display: inline-flex; padding: 2px; border-radius: var(--radius-control); background: var(--surface-3); flex: none; }
+.nx-rc-mode-btn {
+  padding: 3px 8px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--text-secondary); font: 500 11.5px/1.3 var(--font-ui); cursor: pointer;
+}
+.nx-rc-mode-btn[data-on="true"] { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
+.nx-rc-quick-in {
+  flex: 1; min-width: 0; padding: 8px 11px; border-radius: var(--radius-row); font-size: 13px;
+  border: 1px solid var(--border-default); background: var(--surface-2); color: var(--text-primary);
+}
+.nx-rc-quick-in:focus { outline: none; border-color: var(--accent); }
+
+/* V4 Topic & Dual-Brain Debate Progress Card */
+.nx-topic-card {
+  display: flex; flex-direction: column; align-items: stretch; padding: 0; overflow: hidden;
+  border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-2);
+}
+.nx-topic-card[data-tone="attention"] { border-color: var(--attention); }
+.nx-topic-head {
+  width: 100%; padding: 10px 12px; border: 0; background: transparent; color: var(--text-primary);
+  display: flex; align-items: center; gap: 8px; font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+}
+.nx-topic-head:hover { background: var(--surface-hover); }
+.nx-topic-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-tertiary); }
+.nx-topic-dot[data-tone="running"] { background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-topic-dot[data-tone="attention"] { background: var(--attention); }
+.nx-topic-main { display: flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
+.nx-topic-main strong { flex: 0 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.nx-topic-sep { color: var(--text-tertiary); flex: none; }
+.nx-topic-digest { color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-topic-attn {
+  padding: 1px 7px; border-radius: 99px; flex: none;
+  background: var(--attention-soft); color: var(--attention-ink); font-size: 11px; font-weight: 600;
+}
+.nx-topic-chev { color: var(--text-tertiary); font-size: 12px; flex: none; }
+.nx-topic-body {
+  padding: 10px 12px 12px; border-top: 1px solid var(--border-subtle);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.nx-topic-sum { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary); }
+.nx-topic-debate {
+  padding: 9px 11px; border-radius: var(--radius-row);
+  border: 1px solid var(--border-subtle); background: var(--surface-1);
+  display: flex; flex-direction: column; gap: 5px; font-size: 12.5px;
+}
+.nx-topic-debate-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nx-topic-debate-plan { margin: 0; color: var(--text-primary); line-height: 1.5; }
+.nx-topic-risks { margin: 2px 0 0 16px; padding: 0; color: var(--text-secondary); font-size: 12px; }
+.nx-topic-rows { display: flex; flex-direction: column; gap: 4px; }
+.nx-topic-row {
+  width: 100%; padding: 6px 8px; border: 0; border-radius: var(--radius-control);
+  background: transparent; color: var(--text-primary); font: inherit; font-size: 12.5px;
+  display: flex; align-items: center; gap: 8px; text-align: left; cursor: pointer;
+}
+.nx-topic-row:hover { background: var(--surface-hover); }
+.nx-topic-row-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.nx-topic-ver { font-size: 11.5px; color: var(--danger); flex: none; }
+.nx-topic-ver[data-ok="true"] { color: var(--success); }
+
+/* Calendar Detail Shift Quick Actions */
+.nx-cal-shift-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+
+/* Shift Manager & Welcome Card */
+.nx-shift-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; padding: 12px; border-radius: var(--radius-panel); border: 1px solid var(--border-default); }
+.nx-shift-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.nx-shift-ta { width: 100%; resize: vertical; }
+.nx-shift-acts { display: flex; justify-content: flex-end; }
+.nx-shift-list { display: flex; flex-direction: column; gap: 8px; }
+.nx-shift-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 10px 12px; border-radius: var(--radius-row); border: 1px solid var(--border-subtle); }
+.nx-shift-item[data-off="true"] { opacity: 0.58; }
+.nx-shift-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.nx-shift-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.nx-shift-sched, .nx-shift-chip { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: var(--surface-3); }
+.nx-shift-prompt { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-shift-err { font-size: 11.5px; color: var(--danger); }
+.nx-shift-btns { display: flex; gap: 6px; flex-shrink: 0; }
+
+.nx-welcome-card {
+  margin: 12px auto; padding: 14px 16px; border-radius: var(--radius-panel);
+  border: 1px solid var(--border-subtle); background: var(--surface-1);
+  display: flex; flex-direction: column; gap: 8px; text-align: left; max-width: 560px; width: 100%;
+}
+.nx-welcome-hd { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 13.5px; }
+.nx-welcome-clis { display: flex; gap: 6px; font-size: 11px; }
+.nx-welcome-cli { padding: 1px 7px; border-radius: 99px; border: 1px solid var(--border-subtle); opacity: 0.6; }
+.nx-welcome-cli[data-ok="true"] { opacity: 1; color: var(--success); border-color: color-mix(in srgb, var(--success) 38%, transparent); }
+.nx-welcome-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }

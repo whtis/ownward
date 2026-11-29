@@ -1,0 +1,15 @@
+[
+  {
+    "id": "contract:fixture",
+    "kind": "decide",
+    "source": "system",
+    "title": "契约快照预置行动项",
+    "reason": "fixture",
+    "ref": {
+      "task_id": "20261104-ctrt"
+    },
+    "state": "open",
+    "createdAt": "2026-11-04T09:00:00.000Z",
+    "updatedAt": "2026-11-04T09:00:00.000Z"
+  }
+]

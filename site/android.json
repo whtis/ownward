@@ -1,8 +1,8 @@
 {
   "ok": true,
-  "versionName": "0.1.0-alpha.20260914",
-  "versionCode": 202609141,
-  "notes": "Ownward 1.2.2",
-  "downloadUrl": "https://github.com/whtis/ownward/releases/download/android-v0.1.0-alpha.20260914%2B202609141/ownward-0.1.0-alpha.20260914-202609141.apk",
+  "versionName": "4.0.0",
+  "versionCode": 202611291,
+  "notes": "Ownward 4.0.0",
+  "downloadUrl": "https://github.com/whtis/ownward/releases/download/android-v4.0.0%2B202611291/ownward-4.0.0-202611291.apk",
   "sha256": ""
 }

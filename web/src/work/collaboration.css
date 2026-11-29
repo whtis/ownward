@@ -1,0 +1,19 @@
+.nx-collaboration { flex: 0 0 auto; border: 1px solid var(--border-default); border-radius: 10px; margin: 8px 20px; background: var(--surface-2); }
+.nx-collaboration > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 12px; padding: 9px 12px; cursor: pointer; }
+.nx-collaboration > summary > span { color: var(--text-secondary); font-size: 12px; }
+.nx-collaboration > summary .nx-collaboration-expand { margin-left: auto; color: var(--accent); }
+.nx-collaboration-body { max-height: min(260px, 30vh); overflow: auto; padding: 0 12px 6px; }
+.nx-collaboration-body > p { font-size: 12px; margin: 0 0 8px; }
+.nx-collaboration ol { list-style: none; padding: 0; margin: 0; }
+.nx-collaboration li { margin-left: calc(var(--depth) * 16px); border-top: 1px solid var(--border-subtle); padding: 10px 0; min-width: 0; }
+.nx-collaboration-row { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
+.nx-collaboration-state { color: var(--text-secondary); }
+.nx-collaboration li[data-state="failed"] .nx-collaboration-state, .nx-collaboration li[data-state="unknown"] .nx-collaboration-state, .nx-collaboration li[data-state="missing"] .nx-collaboration-state { color: var(--danger); }
+.nx-collaboration li[data-state="waiting"] .nx-collaboration-state { color: var(--attention-ink); }
+.nx-collaboration-link, .nx-collaboration-title { font: inherit; font-size: 13px; text-align: left; overflow-wrap: anywhere; margin: 5px 0; }
+.nx-collaboration-link { color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; }
+.nx-collaboration details { font-size: 12px; color: var(--text-secondary); }
+.nx-collaboration li summary { cursor: pointer; width: fit-content; }
+.nx-collaboration-report { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; padding-top: 8px; max-height: 240px; overflow: auto; user-select: text; }
+.nx-collaboration a { font-size: 12px; }
+@media (max-width: 640px) { .nx-collaboration { margin: 6px 12px; } .nx-collaboration li { margin-left: calc(var(--depth) * 8px); } }

@@ -1,0 +1,31 @@
+/* fix2 工作区：「…」菜单、置顶图钉、抽屉任务页补充（work/gaps.tsx） */
+.nx-more { flex: none; }
+.nx-more-btn { font-size: 15px; line-height: 1; letter-spacing: 1px; }
+.nx-more-menu {
+  position: absolute; bottom: calc(100% + 6px); right: 0; z-index: 30; min-width: 160px; max-width: 300px; display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-row); background: var(--surface-popover); box-shadow: var(--shadow-popover);
+}
+.nx-more-menu.down { top: calc(100% + 4px); bottom: auto; }
+.nx-more-item { text-align: left; padding: 6px 10px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-primary); font-size: 13px; cursor: pointer; white-space: nowrap; }
+.nx-more-item:hover:not(:disabled) { background: var(--surface-hover); }
+.nx-more-item.danger { color: var(--danger); }
+.nx-more-menu .nx-confirm { min-width: 240px; }
+.nx-row .nx-more { align-self: center; opacity: 0; transition: opacity .12s; }
+.nx-row:hover .nx-more, .nx-row:focus-within .nx-more, .nx-row[data-on="true"] .nx-more, .nx-more:has([aria-expanded="true"]) { opacity: 1; }
+@media (hover: none) { .nx-row .nx-more { opacity: 1; } }
+.nx-pin { font-size: 11px; flex: none; }
+.nx-gaps { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.nx-task-role-skill { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--border-subtle); font-size: 13px; overflow-wrap: anywhere; }
+.nx-task-role-skill p, .nx-task-role-skill .nx-pane-sec { margin: 0; }
+@media (max-width: 760px) { .nx-task-role-skill .nx-btn { min-height: 44px; } }
+.nx-threads a { color: var(--accent); }
+.nx-sandbox { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.nx-projgrp-head { display: flex; align-items: center; gap: 4px; }
+.nx-projgrp-head .nx-grp-toggle { flex: 1; min-width: 0; }
+.nx-hidden-projects { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; font-size: 12px; }
+/* W8-F1：「全部」里折起来的旁观会话组（observe/AllList.tsx）。组头同分组头，竖条用最淡的线色、名字三级字色：它是「别人的」，不跟 Ownward 自己的事抢眼 */
+.nx-obsgrp { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; }
+.nx-obsgrp-toggle { color: var(--text-tertiary); }
+.nx-obsgrp-toggle .nx-grp-bar { background: var(--border-default); }
+.nx-obsgrp-cap { white-space: nowrap; }
+.nx-rolegrp .nx-obsgrp-toggle { padding-left: 18px; }

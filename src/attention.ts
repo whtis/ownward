@@ -26,7 +26,7 @@ export type AttentionKind = "stuck" | "done";
 export interface AttentionItem {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy";
+  backend: "claude" | "codex" | "codebuddy" | "agy";
   kind: AttentionKind;
   title: string;   // 会话/任务标题（精炼标题优先）
   detail: string;  // 一句话说清为什么需要关注
@@ -34,11 +34,33 @@ export interface AttentionItem {
   since: number;   // 触发时刻 epoch ms（排序 + 客户端兜底）
 }
 
+export interface AskMetaOption { label: string; description?: string }
+export interface AskMeta { question: string; multiSelect: boolean; options: AskMetaOption[] }
+export interface RememberHint { kind: "bash" | "tool"; pattern: string; risky: boolean }
+
+export interface ApprovalItem {
+  taskId: string;
+  project: string;
+  backend: "claude" | "codex" | "codebuddy" | "agy";
+  title: string;
+  requestId: string;
+  toolName: string;
+  brief: string;
+  at: number;
+  isQuestion: boolean;
+  options?: string[];
+  input?: unknown;
+  inputTruncated?: boolean;
+  actionId: string;
+  ask?: AskMeta;
+  remember?: RememberHint;
+}
+
 /** 判定输入快照：从会话/任务采样出的最小事实集合，纯数据、可注入（便于测试）。 */
 export interface SessionSnapshot {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy";
+  backend: "claude" | "codex" | "codebuddy" | "agy";
   live: boolean;            // 是否内存活会话（非活的只可能进 done）
   turn: string;             // running | idle
   alive: boolean;           // 底层进程是否存活
@@ -105,10 +127,8 @@ export function pickTasks<T extends { id: string }>(dev: T[], isLive: (id: strin
   return [...picked.values()];
 }
 
-/** 聚合所有需要关注的 agent 会话。
- *  取样口径：**先无上限纳入所有内存活会话**（老的长任务即便排在 MAX_TASKS 之外，只要会话还活着
- *  就不能被裁掉，否则它的 stuck/待收尾会连人一起消失），**再 union 最近结束的 MAX_TASKS 个任务**。 */
-export async function collectAttention(): Promise<AttentionItem[]> {
+/** 一次遍历同时采集待关注会话（stuck/done）与阻塞中的 pending 审批（供 /api/inbox 聚合）。 */
+export async function collectAgentSignals(): Promise<{ attention: AttentionItem[]; approvals: ApprovalItem[] }> {
   const { loadTasks } = await import("./dispatch.ts");
   const { createSessionService } = await import("./session-service.ts");
   const { KernelSessionService } = await import("./kernel/sessions/service.ts");
@@ -119,7 +139,7 @@ export async function collectAttention(): Promise<AttentionItem[]> {
   const now = Date.now();
 
   const dev = loadTasks()
-    .filter((t) => t.mode === "claude-bg" || t.mode === "codex-bg")
+    .filter((t) => (t.mode === "claude-bg" || t.mode === "codex-bg" || t.mode === "codebuddy-bg" || t.mode === "agy-bg") && t.kind !== "role-main" && t.kind !== "org-main")
     .sort((a, b) => (b.startedAt || "").localeCompare(a.startedAt || ""));
 
   // Attention 不能把事实层损坏伪装成“没有待关注项”；由 API 边界显式返回失败。
@@ -129,15 +149,99 @@ export async function collectAttention(): Promise<AttentionItem[]> {
   const groups=new Map<KernelSessionService,string[]>();for(const task of picked)if(runnerLive.has(task.id)){const service=serviceFor(task.id),ids=groups.get(service)??[];ids.push(task.id);groups.set(service,ids);}for(const [service,ids] of groups)for(const [id,state] of await service.states(ids))if(state.alive||state.turn==="running")live.set(id,state);
 
   const items: AttentionItem[] = [];
+  const approvals: ApprovalItem[] = [];
   for (const t of picked) {
     const state = live.get(t.id);
     let session:any=null;try{session=repo.getByTaskId(t.id);}catch{/* repository damage degrades to task mode */}
-    const backend: "claude" | "codex" | "codebuddy" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : "claude");
+    const backend: "claude" | "codex" | "codebuddy" | "agy" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : "claude");
 
     let turn = "idle", alive = false, lastActivityAt = 0;
+    let hasApproval = false;
 
     // 只读内存活会话，不触碰落盘文件（成本可控）
-    if (state) { turn = state.turn; alive = state.alive; lastActivityAt = state.lastActivityAt ?? 0; }
+    if (state) {
+      turn = state.turn; alive = state.alive; lastActivityAt = state.lastActivityAt ?? 0;
+      if (Array.isArray(state.pending)) {
+        for (const rawP of state.pending) {
+          if (!rawP || typeof rawP !== "object") continue;
+          const p = rawP as Record<string, unknown>;
+          const requestId = typeof p.requestId === "string" ? p.requestId.trim() : "";
+          if (!requestId) continue;
+          hasApproval = true;
+          const toolName = typeof p.toolName === "string" ? p.toolName : "";
+          const brief = typeof p.brief === "string" ? p.brief : "";
+          const at = typeof p.at === "number" ? p.at : (typeof p.at === "string" ? (Date.parse(p.at) || 0) : 0);
+          const isQuestion = toolName === "AskUserQuestion" || p.kind === "question";
+          let ask: AskMeta | undefined;
+          let options: string[] | undefined;
+          if (isQuestion) {
+            const q = (p.input as any)?.questions?.[0];
+            const rawOpts: unknown[] = Array.isArray(q?.options) ? q.options : Array.isArray(p.options) ? p.options : [];
+            const parsedOpts: AskMetaOption[] = rawOpts
+              .map((o: any) =>
+                typeof o === "string"
+                  ? { label: o }
+                  : typeof o?.label === "string"
+                  ? { label: o.label, ...(o.description ? { description: clip(String(o.description), 120) } : {}) }
+                  : null
+              )
+              .filter((o): o is AskMetaOption => !!o && o.label.length > 0)
+              .slice(0, 6);
+            ask = {
+              question: clip(String(q?.question ?? p.question ?? brief), 500),
+              multiSelect: q?.multiSelect === true,
+              options: parsedOpts,
+            };
+            options = parsedOpts.map((o) => o.label);
+          }
+          let remember: RememberHint | undefined;
+          if (!isQuestion && toolName && toolName !== "unknown-tool") {
+            const { patternFor, isRiskyPattern } = await import("./approval.ts");
+            const r =
+              p.remember && typeof p.remember === "object"
+                ? (p.remember as any)
+                : p.input !== undefined
+                ? patternFor(toolName, p.input)
+                : null;
+            if (r && typeof r.pattern === "string" && r.pattern) {
+              remember = {
+                kind: r.kind,
+                pattern: r.pattern,
+                risky: typeof r.risky === "boolean" ? r.risky : isRiskyPattern(r.kind, r.pattern),
+              };
+            }
+          }
+          let inputData: unknown = undefined;
+          let inputTruncated = false;
+          if (p.input !== undefined) {
+            try {
+              const s = JSON.stringify(p.input);
+              if (s.length <= 4096) inputData = p.input;
+              else inputTruncated = true;
+            } catch {
+              inputTruncated = true;
+            }
+          }
+          approvals.push({
+            taskId: t.id,
+            project: t.project,
+            backend,
+            title: clip(t.title || t.task || t.project, 60),
+            requestId,
+            toolName,
+            brief,
+            at,
+            isQuestion,
+            ...(options && options.length > 0 ? { options } : {}),
+            ...(inputData !== undefined ? { input: inputData } : {}),
+            ...(inputTruncated ? { inputTruncated } : {}),
+            actionId: "perm:" + t.id + ":" + requestId,
+            ...(ask ? { ask } : {}),
+            ...(remember ? { remember } : {}),
+          });
+        }
+      }
+    }
 
     const item = classify({
       taskId: t.id, project: t.project, backend,
@@ -146,10 +250,18 @@ export async function collectAttention(): Promise<AttentionItem[]> {
       harvested: !!t.harvested, kind: t.kind, verify: t.verify, applied: !!t.applied,
       titleText: t.title || t.task, now,
     });
-    if (item) items.push(item);
+    // 待审批任务处于正常等待人类输入状态，绝不误判为卡住（stuck）；收尾状态（done）仍可正常产生
+    if (item && !(hasApproval && item.kind === "stuck")) items.push(item);
   }
 
   // stuck > done；同类越久越靠前（since 早的先处理）
   items.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || a.since - b.since);
-  return items.slice(0, MAX_ITEMS);
+  approvals.sort((a, b) => a.at - b.at);
+  return { attention: items.slice(0, MAX_ITEMS), approvals };
+}
+
+/** 聚合所有需要关注的 agent 会话（向后兼容）。 */
+export async function collectAttention(): Promise<AttentionItem[]> {
+  const { attention } = await collectAgentSignals();
+  return attention;
 }

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { inspectCodexSessionFile, listCodexSessions, readCodexMessages } from "./codex-sessions.ts";
+import { findCodexSessionFresh, inspectCodexSessionFile, listCodexSessions, readCodexMessages } from "./codex-sessions.ts";
+import { readDevObservation } from "./kernel/sessions/dev-observation.ts";
 
 const line = (value: unknown) => `${JSON.stringify(value)}\n`;
 
@@ -27,6 +28,48 @@ test("response_item-only user frame supplies inspect/list title and firstUser", 
       title: "response item title with detail",
       firstUser: "response item title\nwith detail",
     });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("observation resets its byte offset when a newer rollout becomes current", () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-codex-revision-"));
+  const oldPath = join(root, "old.jsonl"), newPath = join(root, "new.jsonl");
+  const homes = [["codex", root]] as const;
+  const meta = line({ type: "session_meta", payload: { id: "resumed", cwd: "/repo" } });
+  const message = (text: string) => line({ type: "event_msg", payload: { type: "agent_message", message: text } });
+  try {
+    writeFileSync(oldPath, meta + message("old"));
+    const old = new Date(Date.now() - 180_000);
+    utimesSync(oldPath, old, old);
+    const initial = readDevObservation(oldPath, 0, "", readCodexMessages);
+    writeFileSync(newPath, meta + message("new opening") + message("new reply"));
+    const latest = findCodexSessionFresh("cdx:codex:resumed", homes);
+    expect(latest?.path).toBe(newPath);
+    expect(listCodexSessions(1, homes)[0]).toMatchObject({ id: "cdx:codex:resumed", active: true });
+    const next = readDevObservation(latest!.path, initial.offset, initial.revision!, readCodexMessages);
+    expect(next.offset).toBeGreaterThan(initial.offset);
+    expect(next.revision).not.toBe(initial.revision);
+    expect(next.messages.map((item) => item.text)).toEqual(["new opening", "new reply"]);
+    appendFileSync(newPath, message("appended"));
+    const appended = readDevObservation(newPath, next.offset, next.revision!, readCodexMessages);
+    expect(appended.revision).toBe(next.revision);
+    expect(appended.messages.map((item) => item.text)).toEqual(["appended"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("fresh Codex metadata follows a rollout replaced at the same path", () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-codex-replaced-"));
+  const path = join(root, "rollout.jsonl"), replacement = join(root, "replacement.jsonl");
+  const homes = [["codex", root]] as const;
+  const content = (id: string) => line({ type: "session_meta", payload: { id, cwd: "/repo" } })
+    + line({ type: "event_msg", payload: { type: "user_message", message: "first question" } });
+  try {
+    writeFileSync(path, content("old"));
+    expect(findCodexSessionFresh("cdx:codex:old", homes)?.path).toBe(path);
+    writeFileSync(replacement, content("new"));
+    renameSync(replacement, path);
+    expect(findCodexSessionFresh("cdx:codex:old", homes)).toBeNull();
+    expect(findCodexSessionFresh("cdx:codex:new", homes)?.path).toBe(path);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

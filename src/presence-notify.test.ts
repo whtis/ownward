@@ -16,14 +16,15 @@ describe("工作台前台状态", () => {
 });
 
 describe("前后端接线", () => {
-  const app = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const app = readFileSync(new URL("../web/src/notify/notify.ts", import.meta.url), "utf8");
+  const model = readFileSync(new URL("../web/src/notify/model.ts", import.meta.url), "utf8");
   const workbench = readFileSync(new URL("./workbench.ts", import.meta.url), "utf8");
 
   test("聚焦且最近有人操作才上报：锁屏/离开时不能算在场，否则飞书兜底失效", () => {
-    expect(app).toContain("document.hasFocus() && !document.hidden");
-    expect(app).toContain("Date.now() - lastInteractionAt < PRESENCE_IDLE_MS");
-    expect(app).toContain('post("/api/presence", { client: "web" })');
-    expect(app).toContain("setInterval(pingPresence, 30000)");
+    expect(app).toContain("isPresent({ focused: document.hasFocus(), hidden: document.hidden, lastInteractionAt, now: Date.now() })");
+    expect(model).toMatch(/focused && !p?\.?hidden|p\.focused && !p\.hidden/);
+    expect(app).toContain('postJSON("/api/presence", { client: "web" })');
+    expect(app).toContain("setInterval(pingPresence, 30_000)");
   });
 
   test("服务端有对应路由", () => {
@@ -35,9 +36,8 @@ describe("前后端接线", () => {
 describe("压制规则的例外", () => {
   const read = (f: string) => readFileSync(new URL(f, import.meta.url), "utf8");
 
-  test("会议提醒和止损不受静默时段影响——错过这次就没有下次", () => {
+  test("会议提醒不受静默时段影响——错过这次就没有下次", () => {
     expect(read("./calendar.ts")).toContain("quietExempt: true");
-    expect(read("./strategy/scan.ts")).toContain("quietExempt: true");
   });
 
   test("手动自测强推，且如实回报有没有真发出去", () => {
@@ -47,8 +47,8 @@ describe("压制规则的例外", () => {
   });
 
   test("同一任务的不同审批各推各的（冷却键带 requestId）", () => {
-    expect(read("./agent-session.ts")).toContain("key: `approval:${s.taskId}:${requestId}`");
-    expect(read("./kernel/sessions/approval-sweep.ts")).toContain("key: `approval:${taskId}:${p.requestId}`");
+    // Runner 审批的横幅搬到了 ApprovalService：Decision id 就是 `${taskId}:${requestId}`
+    expect(read("./kernel/approval/service.ts")).toContain("key: `approval:${d.id}`");
   });
 });
 

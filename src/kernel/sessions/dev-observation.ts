@@ -1,3 +1,5 @@
+import { createHash } from "crypto";
+import { statSync } from "fs";
 import type { CcSessionMeta } from "../../cc-sessions.ts";
 
 /** Preserve the long-lived observation contract. The stable id remains suitable for tabs,
@@ -6,4 +8,12 @@ export function devObservationDto<T extends CcSessionMeta>(meta: T): Omit<T, "_p
   const dto: any = { ...meta };
   delete dto._path;
   return dto;
+}
+
+/** An offset belongs to one transcript file. A resumed rollout can have a different prefix and size. */
+export function readDevObservation<T extends { offset: number }>(path: string, after: number, revision: string | null, read: (path: string, after: number) => T): T & { revision?: string } {
+  if (revision === null) return read(path, after);
+  const { dev, ino, birthtimeNs } = statSync(path, { bigint: true });
+  const current = createHash("sha256").update(`${path}\0${dev}:${ino}:${birthtimeNs}`).digest("base64url");
+  return { ...read(path, revision === current ? after : 0), revision: current };
 }

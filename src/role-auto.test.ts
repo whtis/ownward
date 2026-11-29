@@ -9,11 +9,11 @@ import type { Scope } from "./paths.ts";
 import type { ProjectIdentity } from "./project-identity.ts";
 import {
   crossRoleForDirs, crossRoleSuggestions, defaultCrossName, dismissRoleSuggestion, ensureCrossRole, ensureDomainRole, ensureOwnerForDir,
-  ensureProjectOwner, findCoveringRole, findProjectOwner, listDomainRoles, matchDomain, parseDomainMatch, pickRoleForDispatch,
+  dispatchDirForRole, domainRolesOfRepo, ensureProjectOwner, findCoveringRole, findProjectOwner, isRepoDomainRole, listDomainRoles, matchDomain, parseDomainMatch, pickRoleForDispatch,
   previewRoleForDirs, previewRoleForDispatch, roleTaskContext, useRoleAutoForTest, type DomainLlm,
 } from "./role-auto.ts";
 import { splitRoleContext } from "./role-context.ts";
-import { archiveRole, createRole, listRoles, resolveRole, useVaultForTest } from "./roles.ts";
+import { archiveRole, createRole, listRoles, resolveRole, setMemoryModeForTest, useVaultForTest } from "./roles.ts";
 import { cfg } from "./util.ts";
 
 const roots: string[] = [];
@@ -242,7 +242,9 @@ describe("任务首条消息里的角色记忆", () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     seedLog(vault, "", "ownward", "LOG_MARKER_42");
-    const text = roleTaskContext(r.role) + "修 bug";
+    setMemoryModeForTest("full");   // 老的全量档：不管问什么都带近期日志
+    let text: string;
+    try { text = roleTaskContext(r.role) + "修 bug"; } finally { setMemoryModeForTest(null); }
     const split = splitRoleContext(text)!;
     expect(split.meta).toEqual({ id: "owner-ownward", name: "ownward Owner", projects: ["ownward"] });
     expect(split.rest).toBe("修 bug");
@@ -251,6 +253,17 @@ describe("任务首条消息里的角色记忆", () => {
     expect(split.body).toContain("LOG_MARKER_42");
     expect(split.body).toContain(projDir(vault, "", "ownward"));
     expect(split.body).not.toContain("一条一行，写结论不写过程");   // 种子模板不进记忆包
+  });
+  test("核心档（缺省）：日志和这件事相关才带，不相关只给目录和路径", () => {
+    const { vault } = setup({ "/repo/ownward": id("ownward") });
+    const r = ensureOwnerForDir("/repo/ownward");
+    if (!r.ok) throw new Error("no role");
+    seedLog(vault, "", "ownward", "LOG_MARKER_42");
+    const hit = splitRoleContext(roleTaskContext(r.role, "LOG_MARKER_42 这个问题又出现了") + "x")!.body;
+    expect(hit).toContain("LOG_MARKER_42");
+    const miss = splitRoleContext(roleTaskContext(r.role, "改一下 Kafka 消费组的超时") + "x")!.body;
+    expect(miss).not.toContain("LOG_MARKER_42");
+    expect(miss).toContain(projDir(vault, "", "ownward"));   // 路径还在：要细节自己读
   });
 });
 
@@ -458,6 +471,158 @@ describe("主目录不是仓库：按任务描述匹配领域角色", () => {
   });
 });
 
+describe("多领域仓库：领域角色的 dirs 指向仓库", () => {
+  // 默认一个仓库一个 Owner；只有领域没分开的单体仓库才拆。拆的方式是建一个 dirs 指向仓库的领域角色，不加新字段
+  const MONO = "/repo/mono", OTHER = "/repo/other", ROOT_DIR = "/Users/me/workspace";
+  function withErp(answer: (prompt: string) => any = () => ({ roleId: "domain-erp", confidence: "high", candidates: [], why: "客户可见性" })) {
+    const calls: string[] = [];
+    const env = setup({ [MONO]: id("mono", "work"), [`${MONO}/app/erp`]: id("mono", "work", { root: MONO } as any), [`${ROOT_DIR}/mono`]: id("mono2", "work"), [OTHER]: id("other", "work"), "/repo/third": id("third", "work"), "/repo/private": id("mono-p", "private") }, ["work", "private"], async (p) => { calls.push(p); return answer(p); });
+    const owner = ensureProjectOwner({ root: MONO, ...id("mono", "work") });
+    const erp = ensureDomainRole({ name: "ERP", scope: "work", slug: "erp", description: "客户、联系人、合同", dirs: [MONO] });
+    const ops = ensureDomainRole({ name: "业务运营", scope: "work", slug: "biz-ops", description: "周报", dirs: [ROOT_DIR] });
+    expect(owner.ok && erp.ok && ops.ok).toBe(true);
+    return { ...env, calls };
+  }
+
+  test("匹配上：归领域角色，日志记进它的虚拟项目；提示词说清是在仓库里，不是根目录", async () => {
+    const { calls } = withErp();
+    const t = await pickRoleForDispatch("auto", MONO, [], "客户可见性有 bug");
+    expect(t).toMatchObject({ project: "domain-erp", scope: "work", note: "" });
+    expect(t.role?.id).toBe("domain-erp");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("代码仓库 mono");
+    expect(calls[0]).not.toContain("工作区根目录");
+    expect(calls[0]).not.toContain("业务运营");   // 候选只有这个仓库拆出来的
+  });
+
+  test("不归它、拿不准、模型失败：都交给 Owner，仓库的活永远有人接", async () => {
+    for (const answer of [
+      () => ({ roleId: "", confidence: "high", candidates: [] }),
+      () => ({ roleId: "domain-erp", confidence: "low", candidates: ["domain-erp"] }),
+      () => { throw new Error("模型挂了"); },
+    ]) {
+      withErp(answer);
+      const t = await pickRoleForDispatch("auto", MONO, [], "改一下账号登录");
+      expect(t.role?.id).toBe(findProjectOwner({ root: MONO, ...id("mono", "work") }).active?.id);
+      expect(t.project).toBe("mono");
+    }
+  });
+
+  test("交给 Owner 时：「不归它」是正常结果不提示；拿不准、模型失败要说出来，人才知道可能派错了", async () => {
+    withErp(() => ({ roleId: "", confidence: "high", candidates: [] }));
+    expect((await pickRoleForDispatch("auto", MONO, [], "改账号 a")).note).toBe("");
+    withErp(() => ({ roleId: "domain-erp", confidence: "low", candidates: ["domain-erp"] }));
+    expect((await pickRoleForDispatch("auto", MONO, [], "改账号 b")).note).toContain("拿不准归不归「ERP」");
+    withErp(() => { throw new Error("模型挂了"); });
+    expect((await pickRoleForDispatch("auto", MONO, [], "改账号 c")).note).toContain("模型没判出来");
+  });
+
+  test("没写描述（待命会话）：直接 Owner，不调模型", async () => {
+    const { calls } = withErp();
+    const t = await pickRoleForDispatch("auto", MONO, [], "  ");
+    expect(t.role?.primaryProject).toBe("mono");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("别的仓库不受影响：不调模型，照样是自己的 Owner", async () => {
+    const { calls } = withErp();
+    const t = await pickRoleForDispatch("auto", OTHER, [], "客户可见性有 bug");
+    expect(t.role?.primaryProject).toBe("other");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("根目录的活和收割归属碰不到它：候选池只有没仓库的领域角色", async () => {
+    const { calls } = withErp(() => ({ roleId: "domain-biz-ops", confidence: "high", candidates: [] }));
+    expect(listDomainRoles().map((r) => r.id)).toEqual(["domain-biz-ops"]);
+    const t = await pickRoleForDispatch("auto", ROOT_DIR, [], "客户可见性有 bug");
+    expect(t.role?.id).toBe("domain-biz-ops");
+    expect(calls[0]).not.toContain("domain-erp");
+    expect(calls[0]).toContain("工作区根目录");
+  });
+
+  test("点名照样能用；Owner 不被它顶掉，也不算「同一项目两个专家」", async () => {
+    withErp();
+    const t = await pickRoleForDispatch("domain-erp", MONO, [], "随便什么活");
+    expect(t).toMatchObject({ project: "domain-erp", scope: "work" });
+    const owner = findProjectOwner({ root: MONO, ...id("mono", "work") }).active;
+    expect(owner?.primaryProject).toBe("mono");
+    expect(owner?.conflict).toBeFalsy();
+    expect(listRoles().find((r) => r.id === "domain-erp")?.conflict).toBeFalsy();
+  });
+
+  test("同时管这几个项目的现成角色优先：跨仓库的活不归单个领域", async () => {
+    const { calls } = withErp();
+    expect(crossRoleForDirs([MONO, OTHER]).ok).toBe(true);
+    const t = await pickRoleForDispatch("auto", MONO, [OTHER], "客户可见性有 bug");
+    expect(t.role?.type).toBe("lead");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("预览和真派发一致：匹配上显示领域角色；不归就显示 Owner；没写描述不调模型", async () => {
+    const { calls } = withErp();
+    expect((await previewRoleForDispatch(MONO, [], "客户可见性有 bug")).auto).toMatchObject({ roleId: "domain-erp", name: "ERP", by: "task", willCreate: false });
+    expect(calls).toHaveLength(1);
+    // 没写描述也标 by=task：客户端靠它才会在描述改动时重新预览；显示的还是 Owner
+    const empty = (await previewRoleForDispatch(MONO, [], "")).auto;
+    expect(empty).toMatchObject({ by: "task", roleId: "owner-mono" });
+    expect(calls).toHaveLength(1);
+    withErp(() => ({ roleId: "", confidence: "high", candidates: [], why: "是账号的事" }));
+    expect((await previewRoleForDispatch(MONO, [], "改账号登录")).auto).toMatchObject({ by: "task", roleId: "owner-mono", why: "是账号的事" });
+    // 拿不准也不让人手选：候选不下发，提交不会被拦（仓库的活永远有人接）
+    withErp(() => ({ roleId: "domain-erp", confidence: "low", candidates: ["domain-erp"] }));
+    const unsure = (await previewRoleForDispatch(MONO, [], "这个是啥")).auto;
+    expect(unsure).toMatchObject({ by: "task", roleId: "owner-mono" });
+    expect(unsure.candidates ?? []).toEqual([]);
+    // 普通仓库不标：客户端不用每敲一个字都问
+    expect((await previewRoleForDispatch(OTHER, [], "客户可见性")).auto.by).toBeUndefined();
+  });
+
+  test("dirs 统一成主检出目录：写子目录也能被认出来；scope 对不上直接拒绝，不留半截目录", () => {
+    const { vault } = withErp();
+    const sub = ensureDomainRole({ name: "人才库", scope: "work", slug: "talent", dirs: [`${MONO}/app/erp`] });
+    expect(sub.ok && sub.role.dirs).toEqual([MONO]);
+    expect(domainRolesOfRepo({ root: MONO, ...id("mono", "work") }).map((r) => r.id)).toContain("domain-talent");
+    const cross = ensureDomainRole({ name: "串了", scope: "work", slug: "wrong", dirs: ["/repo/private"] });
+    expect(cross.ok).toBe(false);
+    expect(JSON.stringify(cross)).toContain("不能串");
+    expect(existsSync(projDir(vault, "work", "domain-wrong"))).toBe(false);
+  });
+
+  test("点名拆出来的角色、目录是工作区根：换成它的仓库；别的仓库、不相干的目录、别的角色都不动", () => {
+    withErp();
+    expect(ensureDomainRole({ name: "根下的", scope: "work", slug: "under-root", dirs: [`${ROOT_DIR}/mono`] }).ok).toBe(true);
+    expect(dispatchDirForRole("domain-under-root", ROOT_DIR)).toBe(`${ROOT_DIR}/mono`);
+    expect(dispatchDirForRole("domain-under-root", OTHER)).toBe(OTHER);     // 人填了别的仓库：照填的
+    expect(dispatchDirForRole("domain-erp", ROOT_DIR)).toBe(ROOT_DIR);      // 仓库不在给定目录里：不能绕过 allowedRoots
+    expect(dispatchDirForRole("domain-biz-ops", ROOT_DIR)).toBe(ROOT_DIR);  // 没有仓库的领域角色
+    expect(dispatchDirForRole("owner-mono", ROOT_DIR)).toBe(ROOT_DIR);
+    expect(dispatchDirForRole("auto", ROOT_DIR)).toBe(ROOT_DIR);
+    expect(dispatchDirForRole("不存在", ROOT_DIR)).toBe(ROOT_DIR);          // 后面 pickRoleForDispatch 会如实报错
+  });
+
+  test("一个判断口径：domainRolesOfRepo 按 scope 和主检出目录认；isRepoDomainRole 只在接自己仓库的活时为真", () => {
+    withErp();
+    const erp = listRoles().find((r) => r.id === "domain-erp")!;
+    expect(domainRolesOfRepo({ root: MONO, ...id("mono", "work") }).map((r) => r.id)).toEqual(["domain-erp"]);
+    expect(domainRolesOfRepo({ root: MONO, ...id("mono", "private") })).toEqual([]);   // scope 不同不算
+    expect(isRepoDomainRole(erp, MONO)).toBe(true);
+    expect(isRepoDomainRole(erp, OTHER)).toBe(false);
+    expect(isRepoDomainRole(erp, ROOT_DIR)).toBe(false);
+    expect(isRepoDomainRole(findProjectOwner({ root: MONO, ...id("mono", "work") }).active, MONO)).toBe(false);
+    expect(isRepoDomainRole(null, MONO)).toBe(false);
+  });
+
+  test("建的时候认得出仓库：说明和指令不写「没有代码仓库」；不带仓库的领域角色不变", () => {
+    withErp();
+    const auto = ensureDomainRole({ name: "人才库", scope: "work", slug: "talent", dirs: [MONO] });
+    expect(auto.ok && auto.role.description).toBe("人才库：mono 仓库里的这个领域由它接");
+    const erp = listRoles().find((r) => r.id === "domain-erp")!;
+    expect(erp.instructions).toContain("mono 仓库里「ERP」这个领域");
+    expect(erp.instructions).not.toContain("没有代码仓库");
+    expect(listRoles().find((r) => r.id === "domain-biz-ops")!.instructions).toContain("没有代码仓库");
+  });
+});
+
 describe("曾用名：改名前的老仓库归现在的 Owner", () => {
   test("老仓库（cockpit）由 ownward Owner 接：不给老仓库另建 Owner、不把老仓库登记成工作目录，日志记在老项目名下", async () => {
     const { vault } = setup({ "/repo/internal": id("internal", "private"), "/old/cockpit": id("cockpit", "private") }, ["work", "private"]);
@@ -476,7 +641,9 @@ describe("曾用名：改名前的老仓库归现在的 Owner", () => {
     expect(previewRoleForDirs("/old/cockpit").auto.roleId).toBe("owner-internal");
     // 横跨新老两个仓库：现在的 Owner 就同时管它们，不用另建跨项目角色
     expect(previewRoleForDirs("/repo/internal", ["/old/cockpit"]).cross).toBeNull();
-    expect(roleTaskContext((resolveRole("owner-internal") as any).role)).toContain("OLD_COCKPIT_LOG");
+    setMemoryModeForTest("full");   // 全量档带曾用名的日志；核心档只给路径（下一行）
+    try { expect(roleTaskContext((resolveRole("owner-internal") as any).role)).toContain("OLD_COCKPIT_LOG"); } finally { setMemoryModeForTest(null); }
+    expect(roleTaskContext((resolveRole("owner-internal") as any).role)).toContain("曾用名");
   });
 });
 

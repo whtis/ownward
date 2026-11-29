@@ -91,6 +91,19 @@ test("派发时就带了领域角色：直接记进它的虚拟项目，不再�
   });
 });
 
+test.each(["work", "private"] as const)("角色建议只做这次：人工确认的 %s 归属保留，收割不再让模型选角色", async (scope) => {
+  await run(`
+    await harvestTask(task("20261014-once", { roleScope: ${JSON.stringify(scope)} }));
+    console.log(JSON.stringify({ classifyCalls: prompts.filter((p) => p.includes("挑接手的「领域角色」")).length }));
+  `, (out, read) => {
+    expect(out.classifyCalls).toBe(0);
+    expect(read(scope, "projects", "workspace", "log", "2026-10.md")).toContain("云客手机重启排查");
+    expect(read(scope, "inbox", "2026-10-14.md")).toContain("云客手机重启排查");
+    expect(read(scope === "work" ? "private" : "work", "projects", "workspace", "log", "2026-10.md")).toBe("");
+    expect(read("work", "projects", "domain-device-ops", "log", "2026-10.md")).toBe("");
+  });
+});
+
 test("capture 的 domainFor：只交出有把握的匹配", async () => {
   await run(`
     const { domainFor } = await import(${JSON.stringify(join(src, "capture.ts"))});
@@ -169,6 +182,7 @@ test("日报候选：决策分给有角色的项目；一天只提一次（全�
     const cands = PM.listProjectCandidates("domain-biz-ops", "work");
     await M.sweepMemoryChores();
     const open1 = A.listActions(false).filter((a) => a.id.startsWith("memory:project-candidates:") && a.state === "open").map((a) => a.id);
+    const ref1 = A.listActions(false).find((a) => a.id === open1[0])?.ref;
     A.setActionState(open1[0], "dismissed");
     await new Promise((r) => setTimeout(r, 1100));   // 候选 id 带日期+随机串，换一批才有新 id
     PM.createProjectCandidate("domain-biz-ops", "work", { text: "第二批", evidence: "" });
@@ -183,10 +197,10 @@ test("日报候选：决策分给有角色的项目；一天只提一次（全�
     for (const c of PM.listProjectCandidates("domain-biz-ops", "work").candidates) PM.dismissProjectCandidate("domain-biz-ops", "work", c.id);
     await M.sweepMemoryChores();
     const open4 = A.listActions(false).filter((a) => a.id.startsWith("memory:project-candidates:") && a.state === "open").map((a) => a.id);
-    console.log(JSON.stringify({ first, second, extracts, n: cands.ok ? cands.candidates.length : -1, open1, open2, open3, open4 }));
+    console.log(JSON.stringify({ first, second, extracts, n: cands.ok ? cands.candidates.length : -1, open1, open2, open3, open4, ref1 }));
   `, (out) => {
-    expect(out.first).toEqual({ file: null, routed: 1 });
-    expect(out.second).toEqual({ file: null, routed: 0 });
+    expect(out.first).toEqual({ file: null, routed: 1, recorded: 0 });   // 证据「原话」不在开发记录里：仍进候选
+    expect(out.second).toEqual({ file: null, routed: 0, recorded: 0 });
     expect(out.extracts).toBe(1);
     expect(out.n).toBe(1);
     expect(out.open1).toHaveLength(1);
@@ -194,5 +208,27 @@ test("日报候选：决策分给有角色的项目；一天只提一次（全�
     expect(out.open2[0]).not.toBe(out.open1[0]);
     expect(out.open3).toEqual(out.open2);           // 只处理了一部分：还是那条提醒（数量会变），不会退回早关掉的旧 id
     expect(out.open4).toEqual([]);
+    expect(out.ref1?.role_id).toBeTruthy();         // 行动项直达那个角色的候选区，不用自己去角色页翻
+  });
+});
+
+test("日报候选：证据出自我自己的开发记录的项目决策直接记入 decisions.md，不进候选（2026-10-25）", async () => {
+  await run(`
+    const M = await import(${JSON.stringify(join(src, "memory.ts"))});
+    const PM = await import(${JSON.stringify(join(src, "project-memory.ts"))});
+    mock.module(${JSON.stringify(join(src, "llm.ts"))}, () => ({ llmJson: async (p) => p.includes("从下面的当日工作记录中提取")
+      ? { candidates: [
+          { type: "decision", text: "周报模板统一用一个开关", evidence: "周报模板统一用一个开关控制，不再分两份", project: "domain-biz-ops" },
+          { type: "decision", text: "灰度表废弃", evidence: "李四：灰度表下周废弃掉吧", project: "domain-biz-ops" },
+        ] }
+      : null }));
+    const res = await M.extractCandidates("当日记录", "## 11:00 biz-ops\\n结论：周报模板统一用一个开关控制，不再分两份。");
+    const cands = PM.listProjectCandidates("domain-biz-ops", "work");
+    const auto = PM.listAutoDecisions("domain-biz-ops", "work");
+    console.log(JSON.stringify({ res, cands: cands.ok ? cands.candidates.map((c) => c.text) : null, auto: auto.ok ? auto.decisions.map((d) => d.text) : null }));
+  `, (out) => {
+    expect(out.res).toEqual({ file: null, routed: 1, recorded: 1 });
+    expect(out.auto).toEqual(["周报模板统一用一个开关"]);
+    expect(out.cands).toEqual(["灰度表废弃"]);     // 别人说的话仍要人确认
   });
 });

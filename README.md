@@ -4,70 +4,75 @@ English | [简体中文](README.zh-CN.md)
 
 > Your work, carried forward.
 
-![Ownward: a local AI workbench that keeps tasks, agents and project memory in one loop](docs/assets/ownward-hero.svg)
+![Ownward: a local-first AI workbench unifying tasks, role orchestration, and project memory](docs/assets/ownward-hero.svg)
 
-Ownward is a local AI workbench for **macOS**. You dispatch tasks from the web, your phone or a terminal, and Claude Code, Codex or CodeBuddy carries them out. What happened along the way — the process, the code changes and the conclusions — is filed back into that project's Markdown memory.
+Ownward is a local-first AI workbench (**macOS** primary, with Linux foreground / user-service support). Dispatch work from the web workbench, the native macOS window, the 4-tab iOS & Android apps, or your terminal, and let **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **CodeBuddy** carry it out — while every run, diff, verification, and conclusion is distilled back into plain Markdown project memory on your machine.
 
-It is not yet another chat box. It targets the part of AI-assisted programming that breaks most easily: **the task keeps going after you walk away from your computer, switching agents doesn't mean re-explaining the context, and the next session can find the facts the last one left behind.**
+It is not yet another chat box. It solves the part of AI-assisted engineering and daily operations that breaks most easily: **tasks keep moving and asking for approvals after you step away from your desk, switching engines when rate-limited doesn't mean re-explaining context, and the next session or scheduled Shift starts with the facts the last one left behind.**
 
-> **Status**: Under active development. The server runs on macOS only; the phone apps are a remote control surface, while your code, credentials and agent CLIs always stay on your Mac.
+> **Boundary**: Your source code, credentials, Markdown vault, and agent CLIs stay on your machine. The mobile apps are strictly a remote control and approval surface — code is never copied to or executed on your phone.
 
 ## What it is, and what it isn't
 
 | Ownward is | Ownward is not |
 | --- | --- |
-| A local background service (daemon) plus a separate execution process (Runner) | An IDE or editor replacement |
-| One task control plane for Claude Code / Codex / CodeBuddy | A security sandbox for agents |
-| A workbench you can check, follow up on, approve from and hand off from your phone | A cloud code-execution service |
-| A record layer that writes Runs, diffs, commits and conclusions back to the project | A proxy or accelerator for Claude, Codex or CodeBuddy |
+| A local background service (daemon) + an isolated execution process (Runner) | An IDE or code editor replacement |
+| One unified control plane for Antigravity / Claude Code / Codex / CodeBuddy | An OS-level security sandbox for untrusted code |
+| A workspace with persistent Roles, Topic × Master orchestration, and Shift scheduling | A cloud-hosted code execution service |
+| A memory layer that writes Runs, diffs, checks, and conclusions into local Markdown | A proxy or API relay for model providers |
 
-The phone is only for dispatching tasks, watching progress and making decisions. The agents that actually run commands live on your Mac and inherit your user account's permissions. Background `worktree`s isolate the Git working directory, but they are **not a permission boundary**.
+Agents run on your machine under your user account and inherit its permissions. Background `worktree` checkouts isolate Git working trees, **not** OS permission boundaries.
 
-## The workflow in 90 seconds
+## The V4 workflow in 90 seconds
 
-![Ownward architecture overview: clients, daemon, Runner/Provider and the local Markdown vault](docs/assets/architecture-overview.svg)
+![Ownward architecture overview: surfaces, daemon/Kernel, isolated Runner/Providers, and local Markdown vault](docs/assets/architecture-overview.svg)
 
-A unit of work goes through six steps:
+A unit of work moves through six steps:
 
-1. **Input**: write a task from your phone, the web or a terminal, or let event sources such as GitHub, Feishu (Lark) or Gmail feed the notification stream.
-2. **Triage**: rules turn the things worth your attention into action cards; ordinary noise only goes to the log.
-3. **Execute**: the Runner hands the task to Claude Code, Codex or CodeBuddy. When needed, the same task can be handed off to another engine.
-4. **Record**: every execution round is a Run; when the task ends, a Flight Record captures the goal, a summary of tool calls, the diff, tests and the conclusion.
-5. **Confirm**: reusable long-term knowledge lands in `_candidates/` first and only becomes the project's current truth after a human confirms it. Routine drafts written to external documents pass the same human review gate.
-6. **Continue**: the next task or weekly report reuses the project memory directly instead of digging through old chats.
+1. **Input**: tell the main assistant what needs doing from your phone, web, or terminal — or let Feishu (Lark), GitHub, Gmail, or a scheduled **Shift** feed the stream.
+2. **Triage**: deterministic rules surface items worth your attention as **Actions**, keeping routine noise in the log.
+3. **Execute**: the assistant routes work to the right project or domain **Role**, and the isolated Runner drives `agy`, `claude`, `codex`, or `codebuddy`. Multi-step engineering work can spin up a **Topic × Master** orchestrator with inline dual-brain plan critique.
+4. **Record**: every turn is tracked as a Run; completed tasks produce an auditable **Flight Record** (goal, tool trail, diff, checks, conclusion).
+5. **Confirm**: high-risk commands wait in the approval dock / mobile capsule bar; staged reply drafts only send when you click Send; reusable long-term insights wait in `_candidates/` until you promote them.
+6. **Continue**: the next follow-up, task, or scheduled Shift automatically loads updated project & role memory instead of digging through old chat logs.
 
-![Ownward work loop: capture, triage, execute, record, human curation, then carry the context into the next task](docs/assets/workflow-loop.svg)
+![Ownward work loop: capture, triage, execute, record, human checkpoint, and carry context forward](docs/assets/workflow-loop.svg)
 
-### Two kinds of "continue" — don't mix them up
+### Three layers of conversation in V4
 
-- **Task sessions** have a real working directory, permissions and task state. You can follow up, approve, interrupt, and hand off between Claude Code / Codex / CodeBuddy.
-- **Plain Chat** only replays the chat history and carries no task workspace. It's good for discussion and questions, not for having an agent change code directly.
+V4 removes disconnected plain-chat silos so every conversation is grounded in real context:
 
-### The jargon in plain words
+- **Main Assistant**: your single front door. Reads the Vault read-only, consults active roles (`consult_role`) to gather facts, dispatches work to the right role, or presents structured choice cards when a decision is needed.
+- **Roles & Topics (`Role Hub` & `Topic × Master`)**: every Git repository gets an automatic project Owner, while non-repo duties belong to domain roles. For complex cross-cutting work, a Master orchestrator runs bounded dual-brain critique (`debate_plan`), dispatches parallel Workers, and verifies Git/test outcomes before closing the topic.
+- **Task Sessions**: bound to a real directory or isolated `worktree`, supporting live streaming, approval gates, zero-loss in-engine model/effort switching, and cross-engine handoff.
+
+### Core concepts in plain words
 
 | Term | Meaning |
 | --- | --- |
-| Task | Something you hand to an agent |
-| Session | The ongoing conversation context with an agent |
-| Run | One execution round inside a Session |
-| Action | A card on the Today page that needs you to confirm, reply or decide |
-| Flight Record | An auditable record after a task finishes: goal, diff, tests, conclusion |
-| Routine | A recurring deliverable drafted on schedule and waiting for your review |
-| Provider | An execution engine such as Claude Code, Codex or CodeBuddy |
-| worktree | An isolated Git working directory — not a security sandbox |
+| Role | A persistent agent persona with its own scope, repositories, principles, and memory |
+| Task / Session | A unit of work handed to an agent and its durable, resumable conversation context |
+| Topic × Master | Multi-task orchestration where a Master role debates the plan, coordinates Workers, and verifies deliverables |
+| Shift | V4's unified persistent scheduler (`cron`, `every`, `at`) with catch-up-once and exponential backoff |
+| Action | A card on Today that needs your confirmation, reply (with optional staged draft), or decision |
+| Flight Record | The auditable post-run summary: goal, tool summary, diff, test results, and conclusion |
+| Plugin | Zero-boilerplate file-convention extension under `~/.ownward/plugins/<id>/` (`plugin.json` + `index.ts` + `SKILL.md`) |
+| Provider | An execution engine CLI: Antigravity (`agy`), Claude Code (`claude`), Codex (`codex`), or CodeBuddy |
 
 ## Up and running in 3 minutes
 
 ### 1. Prerequisites
 
-- macOS
-- [Bun](https://bun.sh)
-- Git (included with the Xcode Command Line Tools)
-- At least one agent CLI you're logged in to: [Claude Code](https://claude.com/claude-code), [Codex CLI](https://github.com/openai/codex), or optionally Tencent's [CodeBuddy](https://copilot.tencent.com)
+- **macOS** (primary, with LaunchAgent background services and optional native desktop app) or **Linux** (foreground / user-service mode)
+- [Bun](https://bun.sh) (installed automatically by `./install.sh` if missing)
+- Git (macOS: included with Xcode Command Line Tools)
+- **Any single** agent CLI logged in on your machine: **Antigravity (`agy`)**, [Claude Code](https://claude.com/claude-code) (`claude`), [Codex CLI](https://github.com/openai/codex) (`codex`), or optionally [CodeBuddy](https://copilot.tencent.com)
 
-If the installer can't find Claude or Codex, it still starts the daemon, but AI-driven features such as triage and heartbeat won't work. Install a CLI later and rerun `bash install.sh`.
+Ownward V4 probes installed CLIs dynamically at runtime — having **only one** CLI installed (for example `agy` or `codex` without `claude`) works out of the box across the main assistant, task dispatch, and background helpers. If no CLI is installed yet, `./install.sh` still boots the workbench cleanly so you can install any CLI later and switch live from the top bar.
 
 ### 2. Install and open the workbench
+
+**macOS (recommended — installs persistent LaunchAgents):**
 
 ```bash
 git clone https://github.com/whtis/ownward.git
@@ -76,27 +81,37 @@ cd ownward
 open http://127.0.0.1:4517
 ```
 
-The first install asks two local questions: what to call you (optional) and where the vault lives (default `~/Documents/ownward-vault`). The script writes a `config.json` that never goes into Git, installs the `own` CLI, and starts the daemon and the separate Runner as one launchd transaction.
-
-The install transaction builds, health-checks and runs a provider canary, so the first run can take a few minutes. It is confirming that the new version can be rolled back before switching the background services over — it isn't stuck.
-
-Open **Settings → AI engines**:
-
-1. Make sure the providers you're logged in to are enabled. CodeBuddy alone can run the full task pipeline, though CodeBuddy itself still needs a login and network access.
-2. Under **Dispatch defaults**, pick a project directory, provider, model and permission mode.
-3. Click **New task** in the top-right corner, enter a small task such as "add a failing-case test for the login page", check **Run in background**, and dispatch.
-
-When it works, you'll see live output on the **Tasks** page and action cards that need you on the **Today** page; after the task finishes you can review the diff, tests and Flight Record.
-
-### 3. Rather not click around? Use the CLI
+**Linux / foreground / custom supervisor mode (skips `launchd`):**
 
 ```bash
-# Open in a foreground Terminal — good when you may want to take over at any moment
+git clone https://github.com/whtis/ownward.git
+cd ownward
+./install.sh --no-launchd && bun run daemon
+# In a second terminal (or systemd --user service) for background agent sessions:
+bun src/runner/entry.ts
+```
+
+`./install.sh` runs `bun install`, builds `web/dist` (`bun run build:web`), initializes `data/logs` and `0700` `data/secrets`, generates untracked `config.json` (auto-detecting system language and local IANA timezone) and `prompts/owner.md`, symlinks `~/.local/bin/own`, and on macOS loads `ai.ownward.runner` and `ai.ownward.daemon`.
+
+> **Optional native macOS app shell**: prefer a dedicated Dock icon and native menu bar over a browser tab? Run `clients/macos/build.sh --install` (zero external dependencies; builds `~/Applications/Ownward.app`).
+
+### 3. Pair the 4-tab native mobile apps (iOS / Android)
+
+Both native mobile apps share V4's 4-tab layout (**Assistant / Work / Today / More**) with a global quick-approval capsule bar, half-sheet 3-tuple engine picker, Role Hub, Shift controls, and Vault notes editor:
+
+1. In the web workbench, open **Settings → System**, set `dashboard.listen` to `"all"`, and save.
+2. Saving `listen: "all"` immediately generates `data/secrets/api-token.txt` (`0600`). Restart `ai.ownward.daemon` once when switching from `"local"` to `"all"`.
+3. Connect over a trusted encrypted network (such as Tailscale or an HTTPS reverse proxy — **never expose port `4517` raw to the public internet**), then enter `http://<tailscale-ip>:4517` and the token from `data/secrets/api-token.txt` in the app.
+
+### 4. Dispatch from the CLI (`own`)
+
+```bash
+# Open in a foreground Terminal when you want interactive control
 bin/own work ~/workspace/example "Fix the login page crash"
 
-# Run in the background in an isolated worktree — good for letting the agent run tests on its own
-bin/own work ~/workspace/example "Fill in the unit tests" --bg
-bin/own work ~/workspace/example "Refactor the utils directory" --bg --codex
+# Run in the background inside an isolated worktree
+bin/own work ~/workspace/example "Add missing unit tests" --bg
+bin/own work ~/workspace/example "Refactor the router module" --bg --codex
 
 bin/own status       # daemon and queue status
 bin/own tasks        # task list
@@ -104,133 +119,110 @@ bin/own logs         # daemon logs
 bin/own done <id>    # harvest a finished terminal task
 ```
 
-![Ownward Today workbench (anonymized mock data): action cards, running work, meetings and Routines on one page](docs/assets/workbench-today-mock.jpg)
+## Core capabilities
 
-<sub>The screenshot was produced by an isolated test daemon (port 4519) with mock actions/routines. It only shows the layout and contains no production data.</sub>
+### Live 3-tuple engine switching & cross-engine handoff
 
-## Core usage
+The **Engine · Model · Effort** pill in the top bar and session header hot-reloads in `<5ms`:
 
-### Dispatch, watch, take over
-
-The Tasks page puts running tasks next to recent agent sessions. You can follow up, expand tool calls, approve high-risk operations, add writable directories, and check repository status, diffs, tests and commits. When a task is done there's no need to reopen the original CLI — wrap it up right in the workbench.
-
-### Cross-engine handoff
-
-When Claude is rate-limited, you need a different capability, or you just want Codex to do another review, hand the task to another provider. Ownward keeps the old session and execution record, injects only a bounded slice of recent history into the new engine, and asks it to check the current Git and file state first so already-executed tool calls aren't replayed.
-
-The old session isn't lost after a handoff: the session page's **Session lineage & resume commands** lists every engine's native session ID in the chain, each with a resume command you can paste straight into a terminal (`claude --resume …` / `codex resume …` / `codebuddy --resume …`). Sessions replaced by `/new` are listed there too.
-
-Switching only the model or reasoning effort within the same engine is **not a handoff**: `/model opus` or `/effort high` in the session settings dialog or the input box changes the parameters in place, and the next round continues the same native session (Claude Code's `--resume` and Codex's `exec resume` both accept new parameters), so not a word of the native context is lost.
+- **In-engine tuning without losing context**: changing model or reasoning effort within the same engine (`/model opus`, `/effort high`, or via the tuple picker) updates parameters in place and resumes the exact same native session on the next turn.
+- **Bounded cross-engine handoff**: when one provider hits rate limits or you want a second opinion from another model family, hand the session over in one click. Ownward injects bounded recent history, instructs the new engine to inspect live Git/workspace state first (never replaying past side effects), and preserves every native session ID + paste-ready terminal resume command under **Session lineage & resume commands**.
+- **External CLI observation & one-click takeover**: `agy`, `claude`, and `codex` sessions started directly in external terminals are discovered automatically under **Sources → External**, where you can watch live transcripts read-only or take them over into Ownward once idle.
 
 ```text
-Claude Code ──rate limit / capability──→ Codex ──same workspace──→ CodeBuddy
-      └────────────── old sessions, Runs and Flight Records stay reviewable ──────────────┘
+Antigravity (agy) ──rate limit / second opinion──→ Claude Code ──same workspace──→ Codex / CodeBuddy
+         └────────────── native session lineage, Runs, and Flight Records stay intact ──────────────┘
 ```
 
-### Automatic harvesting and project memory
+### Unified Shift scheduling & collapsed routine reports
 
-Substantial Claude Code and Codex CLI sessions you run outside Ownward are discovered and harvested automatically. CodeBuddy's private transcripts can't be read back from outside, so only CodeBuddy tasks started by Ownward are recorded.
+Recurring checks, daily digests, and timed reminders run on **Shift** (`cron` expressions, fixed `every` intervals, and one-shot `at` timers):
 
-The default vault is plain Markdown that you can open with Git, Obsidian or any editor:
+- Missed runs while your Mac was asleep execute at most once on wake (`catch-up-once`), with automatic exponential backoff on consecutive failures.
+- Automated outputs are grouped cleanly under **Work → Automated** and **Today → Routine reports (`×N`)** so recurring jobs never drown out human-initiated work.
+
+### Plain Markdown project memory (Vault)
+
+Stored by default at `~/Documents/ownward-vault/` as plain Markdown files compatible with Obsidian, Git, and any text editor:
 
 ```text
 ~/Documents/ownward-vault/
-├── ownward/             # Ownward's own daily log
-├── inbox/               # recent material harvested from sessions
-├── projects/<slug>/     # project README, evolution log and current truth
-├── flights/             # auditable execution record for each task
-├── memory/              # people / preferences / commitments / goals
-│   └── _candidates/     # long-term knowledge proposed by the model, awaiting your confirmation
-└── daily/               # automatic daily digest
+├── ownward/             # Ownward's own daily activity log
+├── roles/<id>/          # role README, principles, and durable decisions
+├── projects/<slug>/     # project README, evolution logs, and current truth
+├── flights/             # auditable Flight Record for every completed task
+└── memory/              # people / preferences / commitments / goals
+    └── _candidates/     # candidate long-term knowledge awaiting human promotion
 ```
 
-### Routines: get a draft for recurring duties
+## Where your data lives and security boundaries
 
-Recurring deliverables such as stand-ups, weekly reports and project syncs can be set up as Routines. Ahead of time, Ownward drafts them from your recent work; only after you review the draft does it dispatch a task to write it into the Feishu (Lark) document. Routines are off by default — copy a sample from [examples/routines.json](examples/routines.json) to `data/routines.json`.
-
-## Where your data lives and who can see it
-
-| Data | Default location / destination | What to know |
+| Data | Default location / destination | Notes |
 | --- | --- | --- |
-| Config, tasks, logs, action cards | `data/` on your Mac | Never commit `config.json`, `data/`, credentials or the vault to Git |
-| Project memory | The Markdown vault you choose | Search, edit, commit and back it up yourself |
-| Agent input and tool calls | Sent to the selected provider | Governed by Anthropic's / OpenAI's / Tencent's own terms of service |
-| Phone access | Listens on `127.0.0.1:4517` only by default | Remote access requires TLS / Tailscale plus an Ownward token |
+| Config, session index, Shifts, logs | Local `data/` directory | `config.json`, `data/`, secrets, and Vault are gitignored — never commit them |
+| Project & role memory | Your local Markdown Vault | Plain files you own, search, edit, version, and back up |
+| Prompts & tool calls | Selected CLI's model provider | Governed by Google / Anthropic / OpenAI / Tencent terms of service |
+| Remote mobile access | Bound to `127.0.0.1:4517` by default | `listen: "all"` enforces Bearer token / session auth; pair over Tailscale or TLS |
 
-Keep these four security boundaries in mind:
+Four security invariants to keep in mind:
 
-- Only local access is allowed by default; `dashboard.listen=all` binds `0.0.0.0`, which is not "LAN-only by nature".
-- Agents inherit every file and command your user account can access. The `safe` approval mode suits daily use; turn on `bypass` only when you explicitly accept the risk.
-- A background worktree only isolates the Git checkout; it doesn't stop the agent from reaching other directories it has been granted.
-- Ownward keeps three human approval gates: high-risk operation approval, Routine document writes, and promotion of long-term memory candidates.
+- Local loopback only by default; `dashboard.listen="all"` binds `0.0.0.0` and must be paired with Tailscale or a TLS proxy.
+- Agents inherit your OS user's file and command access. Keep `safe` mode for daily work (policy auto-approves safe reads while prompting on risky commands); enable `allowFullAccess` only when you explicitly accept the risk.
+- Background `worktree` isolation separates Git checkouts, not OS filesystem permissions.
+- Three human checkpoints remain mandatory: high-risk command approvals, sending staged external replies, and promoting `_candidates/` into formal memory.
 
-See [SECURITY.md](SECURITY.md) for the full security notes. Before connecting your phone remotely, read the [remote access guide](docs/remote-access.md).
+See [SECURITY.md](SECURITY.md) and the [remote access guide](docs/remote-access.md) for full details.
 
 ## Support matrix
 
-| Capability | Claude Code | Codex | CodeBuddy |
-| --- | :---: | :---: | :---: |
-| Dispatch, continue, watch and wrap up inside Ownward | ✓ | ✓ | ✓ |
-| Cross-engine handoff of task sessions | ✓ | ✓ | ✓ |
-| Cross-engine continuation of plain Chat | ✓ | ✓ | Depends on config |
-| Unified Run / Flight Record | ✓ | ✓ | ✓ |
-| Automatic harvesting of external CLI sessions | ✓ | ✓ | — |
+| Capability | Antigravity (`agy`) | Claude Code (`claude`) | Codex (`codex`) | CodeBuddy |
+| --- | :---: | :---: | :---: | :---: |
+| Dispatch, stream, approve, and wrap up in Ownward | ✓ | ✓ | ✓ | ✓ |
+| In-session model & reasoning effort switch | ✓ | ✓ | ✓ | ✓ |
+| Bounded cross-engine session handoff | ✓ | ✓ | ✓ | ✓ |
+| Universal MCP tool injection (Orchestrator / Shift / Plugins) | ✓ | ✓ | ✓ | ✓ |
+| Unified Run & Flight Record archiving | ✓ | ✓ | ✓ | ✓ |
+| External CLI session discovery, live watch & takeover | ✓ | ✓ | ✓ | — |
 
-Clients and optional event sources:
+Clients, connectors, and plugins:
 
-- **Web workbench**: served by the daemon, by default at `http://127.0.0.1:4517`.
-- **Android**: get it from [GitHub Releases](https://github.com/whtis/ownward/releases); code is never copied to the phone to run.
-- **iPhone**: requires iOS 26+ and can be installed on a device with Xcode; the TestFlight channel is provided by the publisher. Build instructions are in [ios/README.md](ios/README.md).
-- **Feishu (Lark) / GitHub / Gmail / stocks**: off by default; setup and credentials are described in [docs/configuration.md](docs/configuration.md).
+- **Web workbench**: served directly by the daemon at `http://127.0.0.1:4517` (auto-adapting to English or Chinese).
+- **macOS native app shell**: build `Ownward.app` with [clients/macos/build.sh](clients/macos/build.sh) (docs: [clients/macos/README.md](clients/macos/README.md)).
+- **Android**: download signed APKs from [GitHub Releases](https://github.com/whtis/ownward/releases) or build locally per [clients/android/README.md](clients/android/README.md).
+- **iPhone (iOS)**: build and sign with Xcode per [clients/ios/README.md](clients/ios/README.md) and [Signing.xcconfig.example](clients/ios/Signing.xcconfig.example).
+- **Optional connectors (all off by default)**: Feishu / Lark (message triage, calendar agenda, interactive assistant DM cards), GitHub (notifications & PR review/merge inspector), and Gmail (triage & reply drafts). Setup details in [AGENTS.md](AGENTS.md).
+- **File-convention plugins**: drop `plugin.json` + optional `index.ts` + `SKILL.md` into `~/.ownward/plugins/<id>/` to add custom MCP tools, HTTP endpoints, and message hooks. Start from [examples/plugins/oncall-triage](examples/plugins/oncall-triage).
 
-## CLI cheat sheet and basic troubleshooting
+## Troubleshooting quick reference
 
-| Symptom | What to try first |
+| Symptom | What to check first |
 | --- | --- |
-| The browser can't open port 4517 | Run `bin/own status`, then `bin/own logs`; make sure no other process is using the port |
-| `own` not found | Add `~/.local/bin` to your `PATH`, or use `bin/own` directly |
-| A provider shows as disabled | Enable it under **Settings → AI engines**, confirm the CLI is logged in, then rerun `bash install.sh` |
-| A background task isn't moving | Check the Runner status and `bin/own logs`; don't manually replay a task whose outcome is unknown |
-| The phone can't connect | Don't expose 4517 directly to the internet; set up TLS / Tailscale / a token following the [remote access guide](docs/remote-access.md) |
-
-## Optional integrations
-
-Ownward's core task pipeline needs no external accounts. Turn these on when you need them:
-
-- Feishu (Lark): messages, calendar, Routine document writes and DM notifications;
-- GitHub: notifications, the PR workbench and review requests;
-- Gmail: email triage and action cards;
-- Stocks: scheduled quote checks for a watchlist at set times;
-- Strategy: adds thesis cards, position rules and stop-loss monitoring on top of the above; off by default.
-
-Each event source has to be enabled on the settings page with its CLI / credentials in place. From the terminal, set `connectors.<name>.enabled` (older `sources.*` keys still work). Details are in [docs/configuration.md](docs/configuration.md).
+| Browser can't open port `4517` | Run `bin/own status` and `bin/own logs`; verify `bun run build:web` has built `web/dist` and the port is free |
+| `own: command not found` | Add `~/.local/bin` to your `PATH`, or invoke `bin/own` from the repository |
+| A provider shows as unavailable | Confirm the CLI is installed and logged in from a terminal, or pick another engine in the top-bar switcher |
+| A background task isn't progressing | Check `ai.ownward.runner` and `bin/own logs`; never blindly replay a turn whose outcome is unknown |
+| Phone app can't connect | Ensure `dashboard.listen` is `"all"`, restart the daemon once, and connect over Tailscale / HTTPS with `api-token.txt` |
 
 ## Developing Ownward
 
-Ownward is a Bun / TypeScript daemon plus a static web UI with no build step, and it has zero npm runtime dependencies. Provider tasks run in the separate Runner, and the daemon drains safely before it restarts.
+Ownward is a Bun / TypeScript daemon + isolated Runner with a Preact + Signals web workbench in `web/` (`main.js` < 80KB raw, bundled into `web/dist` via `bun run build:web`; `croner` is the sole lightweight runtime dependency for timezone-accurate Shift scheduling). The daemon drains active work cleanly before restarting.
 
 ```bash
 bun install --frozen-lockfile
 ./verify.sh
 ```
 
-The verification gate covers bundling, TypeScript type checking, unit tests, a daemon smoke test, API probes and web JavaScript parsing. Read the [development guide](docs/development.md) before changing Ownward's own code; the contribution process is in [CONTRIBUTING.md](CONTRIBUTING.md), and the full architecture is in [docs/architecture-v1.md](docs/architecture-v1.md).
-
-### Vertical extensions (advanced)
-
-Ownward's development workbench is the built-in `dev` Vertical. The Kernel, Runner, Provider, Action, scheduling and storage layers form a reusable base; an external Vertical can declare its own routes, pages and domain data, and gets crash isolation and hot reload during development through a separate Host. It must be trusted local code that you explicitly enable — the separate process is not a sandbox for malicious code.
-
-To build an extension, start with the [read-only sample Vertical](examples/verticals/sample-readonly) and the [extension contract](docs/contributing/extension-contract.md).
+`./verify.sh` runs bundle checks, strict root and web TypeScript checks, 2,400+ unit & DOM smoke tests, a `<3s` cold-start daemon smoke test, API probes, bundle budget checks, and path-traversal guards. Read [ARCHITECTURE.md](ARCHITECTURE.md) and [SELF.md](SELF.md) before modifying core internals, and see [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
 ## Documentation map
 
-- **First-time use**: this README → [Up and running in 3 minutes](#up-and-running-in-3-minutes) → [SECURITY.md](SECURITY.md)
-- **Configuration and integrations**: [docs/configuration.md](docs/configuration.md)
-- **Remote phone access**: [docs/remote-access.md](docs/remote-access.md)
-- **Contributing code**: [CONTRIBUTING.md](CONTRIBUTING.md) → [docs/architecture-v1.md](docs/architecture-v1.md)
-- **Developing a Vertical**: [docs/development.md](docs/development.md) → [docs/contributing/extension-contract.md](docs/contributing/extension-contract.md)
-- **Security boundaries**: [SECURITY.md](SECURITY.md)
-- **Releases and roadmap**: [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md)
+- **Getting started**: this README → [Up and running in 3 minutes](#up-and-running-in-3-minutes) → [SECURITY.md](SECURITY.md)
+- **Architecture & internals**: [ARCHITECTURE.md](ARCHITECTURE.md) · [SELF.md](SELF.md)
+- **Configuration & connectors**: [AGENTS.md](AGENTS.md)
+- **Remote mobile access**: [docs/remote-access.md](docs/remote-access.md)
+- **Plugin example**: [examples/plugins/oncall-triage](examples/plugins/oncall-triage)
+- **Native client builds**: [clients/ios/README.md](clients/ios/README.md) · [clients/android/README.md](clients/android/README.md) · [clients/macos/README.md](clients/macos/README.md)
+- **Releases & roadmap**: [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 

@@ -1,6 +1,6 @@
-import { readFileSync, mkdirSync, existsSync, renameSync, statSync, writeFileSync } from "fs";
+import { readFileSync, mkdirSync, existsSync, renameSync, statSync, watch, writeFileSync } from "fs";
 import { homedir } from "os";
-import { join, resolve } from "path";
+import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { canonicalConnectorOverlay } from "./connector-config.ts";
 
@@ -32,7 +32,11 @@ export function mergeDeep(base: any, over: any): any {
   return out;
 }
 
-export function loadConfigFiles(defaultFile: string, localFile: string): { config: Record<string, any>; local: Record<string, any> } {
+export function loadConfigFiles(
+  defaultFile: string,
+  localFile: string,
+  overlayFile?: string | null,
+): { config: Record<string, any>; local: Record<string, any>; overlay: Record<string, any> } {
   const def = JSON.parse(readFileSync(defaultFile, "utf8"));
   let local: any = {};
   try {
@@ -42,21 +46,119 @@ export function loadConfigFiles(defaultFile: string, localFile: string): { confi
     // 存在但 JSON 坏了必须炸，否则用户改错一个逗号会静默回落到默认配置
     if (e?.code !== "ENOENT") throw new Error(`config.json 解析失败：${e.message}`);
   }
-  return { config: mergeDeep(def, canonicalConnectorOverlay(local)), local };
+  let overlay: any = {};
+  if (overlayFile) {
+    try {
+      overlay = JSON.parse(readFileSync(overlayFile, "utf8"));
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") throw new Error(`${overlayFile} 解析失败：${e.message}`);
+    }
+  }
+  const baseMerged = mergeDeep(def, canonicalConnectorOverlay(local));
+  const merged = overlayFile ? mergeDeep(baseMerged, canonicalConnectorOverlay(overlay)) : baseMerged;
+  return { config: merged, local, overlay };
 }
 
-const loadedConfig = loadConfigFiles(join(ROOT, "config.default.json"), join(CONFIG_ROOT, "config.json"));
+export function envConfigOverlayFile(): string | null {
+  const raw = (process.env.OWNWARD_CONFIG_OVERLAY || process.env.OWNWARD_V4_OVERLAY || "").trim();
+  return raw ? expandHome(raw) : null;
+}
+
+const DEFAULT_CONFIG_FILE = join(ROOT, "config.default.json");
+const LOCAL_CONFIG_FILE = join(CONFIG_ROOT, "config.json");
+const loadedConfig = loadConfigFiles(DEFAULT_CONFIG_FILE, LOCAL_CONFIG_FILE, envConfigOverlayFile());
+export function resolveTimezone(raw?: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (s && s !== "auto") {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: s });
+      return s;
+    } catch { /* 非法时区退回系统本地 IANA 时区 */ }
+  }
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
 export const cfg = loadedConfig.config;
-/** 未合并的 config.json，仅用于需要判断本机显式覆盖来源的控制面。 */
+/** 未合并的 config.json（或叠加后的本地覆盖），仅用于需要判断本机显式覆盖来源的控制面。 */
 export const localCfg = loadedConfig.local;
-export const TZ: string = cfg.timezone || "Asia/Shanghai";
+export let TZ: string = resolveTimezone(cfg.timezone);
+
+const configReloadListeners = new Set<() => void>();
+export function onConfigReload(listener: () => void): () => void {
+  configReloadListeners.add(listener);
+  return () => { configReloadListeners.delete(listener); };
+}
+
+export function writeFileAtomic(file: string, content: string, mode = 0o600): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  writeFileSync(tmp, content, { mode });
+  renameSync(tmp, file);
+}
+
+/** 热重载本机 config.json，就地更新导出的 cfg / localCfg 对象引用（无需重启 daemon）。 */
+export function reloadConfig(
+  defaultFile = DEFAULT_CONFIG_FILE,
+  localFile = LOCAL_CONFIG_FILE,
+  overlayFile = envConfigOverlayFile(),
+): { config: Record<string, any>; local: Record<string, any>; overlay: Record<string, any> } {
+  const next = loadConfigFiles(defaultFile, localFile, overlayFile);
+  for (const k of Object.keys(cfg)) delete cfg[k];
+  Object.assign(cfg, next.config);
+  for (const k of Object.keys(localCfg)) delete localCfg[k];
+  Object.assign(localCfg, next.local);
+  TZ = resolveTimezone(cfg.timezone);
+  dtFmt = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: TZ,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour12: false,
+  });
+  for (const fn of configReloadListeners) {
+    try { fn(); } catch { /* listener 错误不阻断重载 */ }
+  }
+  return next;
+}
+
+let configWatchStarted = false;
+export function startConfigWatch(): void {
+  if (configWatchStarted) return;
+  configWatchStarted = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const triggerReload = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      try { reloadConfig(); } catch (e) { log(`config hot-reload skipped: ${e instanceof Error ? e.message : e}`); }
+    }, 80);
+  };
+  const watchTarget = (dir: string, targetFile: string) => {
+    if (!existsSync(dir)) return;
+    try {
+      watch(dir, (_, filename) => {
+        if (filename && filename !== targetFile) return;
+        triggerReload();
+      }).unref?.();
+    } catch { /* watch 不可用时仅靠 API 写后同步 reloadConfig */ }
+  };
+  watchTarget(CONFIG_ROOT, "config.json");
+  const overlay = envConfigOverlayFile();
+  if (overlay) {
+    const ovDir = dirname(overlay);
+    const ovBase = overlay.slice(ovDir.length + 1);
+    watchTarget(ovDir, ovBase);
+  }
+}
 
 export function log(...args: unknown[]) {
   console.log(fmt(new Date(), "datetime"), ...args);
 }
 
 // Intl.DateTimeFormat 构造很贵（ICU 初始化），模块级单例——每条日志都要走这里
-const dtFmt = new Intl.DateTimeFormat("sv-SE", {
+let dtFmt = new Intl.DateTimeFormat("sv-SE", {
   timeZone: TZ,
   year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit",
@@ -73,6 +175,9 @@ export function fmt(d: Date, kind: "date" | "time" | "datetime"): string {
 
 /** 工作台地址。飞书卡片上的按钮会在手机上点开，localhost 到不了——
  *  配了 notify.workbenchUrl（外网隧道地址）就用它，没配就退回本机地址（至少在电脑上能点）。 */
+/** 任务深链。W5 起 / 是新前端：地址只有 ?tab=&item=&view= 一种形状（web/src/route.ts）。
+ *  已经发出去的旧链接（旧 tasks 页的 session= 深链）由 web/src/legacy-route.ts 的映射表接住，别再拼旧形状 */
+export function taskLink(taskId: string): string { return workbenchUrl(`/?tab=work&item=${encodeURIComponent(taskId)}&view=chat`); }
 export function workbenchUrl(path = "/"): string {
   const base = String(cfg.notify?.workbenchUrl || "").replace(/\/+$/, "") || `http://localhost:${cfg.dashboard?.port || 4517}`;
   return path.startsWith("/") ? base + path : `${base}/${path}`;
@@ -161,6 +266,7 @@ function quoteForPowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+const RUN_KILL_GRACE_MS = 1_500;
 export async function run(
   cmd: string[],
   opts: { timeoutMs?: number; cwd?: string; env?: Record<string, string>; input?: string } = {},
@@ -170,30 +276,47 @@ export async function run(
   const inheritedEnv = { ...process.env, HOME: process.env.HOME || homedir() };
   // Bun 在 Windows 直接执行位于含空格路径里的 .cmd/.bat 时会丢失首参数引号。
   // 经 PowerShell 逐参数单引号转义，npm 全局安装的 CLI（如 Codex）才能稳定启动。
+  if (!cmd.length || !cmd[0]) {
+    return { code: 127, stdout: "", stderr: "command not found" };
+  }
   const spawnCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd[0])
     ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `& ${cmd.map(quoteForPowerShell).join(" ")}`]
     : cmd;
-  const proc = Bun.spawn(spawnCmd, {
-    cwd: opts.cwd ?? ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: opts.input === undefined ? "ignore" : "pipe",
-    env: opts.env ? { ...inheritedEnv, ...opts.env } : inheritedEnv,
-  });
-  if (opts.input !== undefined) {
+  let proc: ReturnType<typeof Bun.spawn<"pipe" | "ignore", "pipe", "pipe">>;
+  try {
+    proc = Bun.spawn(spawnCmd, {
+      cwd: opts.cwd ?? ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: opts.input === undefined ? "ignore" : "pipe",
+      env: opts.env ? { ...inheritedEnv, ...opts.env } : inheritedEnv,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const stderr = /command not found/i.test(msg) ? msg : `${cmd[0]}: command not found (${msg})`;
+    return { code: 127, stdout: "", stderr };
+  }
+  if (opts.input !== undefined && proc.stdin && typeof proc.stdin !== "number") {
     proc.stdin.write(opts.input);
     proc.stdin.end();
   }
   let timedOut = false;
+  let giveUp = () => {};
+  const abandoned = new Promise<null>((resolve) => { giveUp = () => setTimeout(() => resolve(null), RUN_KILL_GRACE_MS); });
   const timer = opts.timeoutMs
-    ? setTimeout(() => { timedOut = true; proc.kill(); }, opts.timeoutMs)
+    ? setTimeout(() => { timedOut = true; proc.kill(); giveUp(); }, opts.timeoutMs)
     : null;
-  const [stdout, stderr, code] = await Promise.all([
+  const finished = Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
+  // 杀了主进程不等于管道会关：git fetch 的 ssh 子进程还握着 stderr，超时能被拖到一分多钟（2026-10-30 实测 75s）。
+  // 超时之后最多再等这么一小会儿，拿不到输出也如实回 124
+  const done = await Promise.race([finished, abandoned]);
   if (timer) clearTimeout(timer);
+  if (!done) return { code: 124, stdout: "", stderr: "" };
+  const [stdout, stderr, code] = done;
   return { code: timedOut ? 124 : code, stdout, stderr };
 }
 

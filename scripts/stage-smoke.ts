@@ -1,4 +1,4 @@
-// 预发布冒烟：无头 Chrome 把工作台每个 tab 打开一遍，抓页面脚本没接住的异常（Uncaught / Uncaught (in promise)）
+// 预发布冒烟：无头 Chrome 把工作台（/ = 前端 web/，旧 web 已在 V3 删掉）每一页打开一遍，抓页面脚本没接住的异常（Uncaught / Uncaught (in promise)）
 // 和加载失败的资源（404/500 的脚本、样式、接口）。verify.sh 只做语法检查和接口探活，
 // 「某个 tab 一打开就抛异常、页面白着」这类问题只有真把页面跑起来才看得见。
 //
@@ -6,9 +6,33 @@
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { launchCdp } from "./cdp.ts";
 
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-export const SMOKE_TABS = ["today", "tasks", "chat", "notes", "roles", "feed", "system", "settings", "pr", "lark", "mail"] as const;
+/** 要冒烟的整页（label 只用于报告和独立 profile 目录名） */
+// W2：主助手对话一页；「全部」模式一页（随便问的新对话只在「全部」里有行，打开它列表就切到「全部」——列表模式不进地址，只能这样带进去）
+export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", path: "/" }, { label: "next-work", path: "/?tab=work" },
+  { label: "next-assistant", path: "/?tab=work&item=assistant" },
+  { label: "next-work-library", path: "/?tab=work&item=work-library" },
+  { label: "next-today", path: "/?tab=today" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
+  { label: "next-settings-general", path: "/?tab=settings&item=general" },
+  { label: "next-sources", path: "/?tab=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
+
+/** 「一件事」页要一个真实存在的 id：取被测 daemon 看板上的第一张卡（任务 / 线程优先，它们有会话可拉）；看板空着就不测这一页 */
+export async function smokeItemPage(base: string): Promise<{ label: string; path: string } | null> {
+  const r = await fetch(`${base}/api/work/items`).then((x) => x.json()).catch(() => null) as { items?: { id: string; kind: string }[] } | null;
+  const items = r?.items || [];
+  const it = items.find((x) => x.kind === "task" || x.kind === "thread") || items[0];
+  return it ? { label: "next-item", path: `/?tab=work&item=${encodeURIComponent(it.id)}&view=chat` } : null;
+}
+
+/** 带审批卡的对话页：契约快照 / dev-next 预置的那条 pending Decision（20261104-ctap，git push origin master）。
+ *  只在被测 daemon 上真有这件事时才测（生产数据的预发布没有这条预置，硬测会 404 误报） */
+export const APPROVAL_ITEM = "20261104-ctap";
+export async function smokeApprovalPage(base: string): Promise<{ label: string; path: string } | null> {
+  const ok = await fetch(`${base}/api/work/items/${APPROVAL_ITEM}`).then((r) => r.ok).catch(() => false);
+  return ok ? { label: "next-approval", path: `/?tab=work&item=${APPROVAL_ITEM}&view=chat` } : null;
+}
 
 /** 从 Chrome 的 stderr 日志里挑出算作失败的 console 行（--enable-logging=stderr 会把页面 console 打成 INFO:CONSOLE） */
 export function consoleFailures(stderr: string): string[] {
@@ -21,7 +45,7 @@ export function consoleFailures(stderr: string): string[] {
   return [...new Set(out)];
 }
 
-export async function loadTab(base: string, tab: string, root: string, settleMs = 8_000, maxMs = 40_000) {
+export async function loadPage(base: string, path: string, tab: string, root: string, settleMs = 8_000, maxMs = 40_000) {
   // 不用 --dump-dom：工作台常开一条 SSE，--virtual-time-budget 要等网络空闲才推进虚拟时间，永远等不到头；
   // 加 --timeout 又会在 load 事件一到就吐 DOM，异步渲染里的异常还没发生。冒烟只要「有没有报错」——
   // 打开页面实打实跑，再结束 Chrome 读它的 console 日志。
@@ -30,7 +54,7 @@ export async function loadTab(base: string, tab: string, root: string, settleMs 
   // 独立 profile：用用户默认 profile 起 headless 会跟正在用的 Chrome 抢锁
   const proc = Bun.spawn([CHROME, "--headless=new", "--disable-gpu", "--no-sandbox", `--user-data-dir=${join(root, tab)}`,
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-component-update",
-    "--enable-logging=stderr", "--v=0", `${base}/?tab=${tab}`], { stdout: "ignore", stderr: "pipe" });
+    "--enable-logging=stderr", "--v=0", `${base}${path}`], { stdout: "ignore", stderr: "pipe" });
   const reader = proc.stderr.getReader(), decoder = new TextDecoder(), began = Date.now();
   let stderr = "", firstConsole = 0, pending = reader.read();
   for (;;) {
@@ -52,15 +76,334 @@ export async function loadTab(base: string, tab: string, root: string, settleMs 
   return { tab, errors: [...new Set(errors)] };
 }
 
+/** 角色工作区（DESIGN §7）：左侧按状态列事项，中间原生聊天，右侧当前角色事项（默认关、可整列关掉）；不设常驻右会话栏。
+ *  过程默认关闭，打开覆盖聊天而不挤宽；工作侧栏任意宽度可收起恢复，<1100 为浮层。
+ *  右侧事项栏按实际空间：视口 − 轨 − 左栏占列宽 − 300 ≥ 480 才占一列，否则右侧浮层；打开 / 关闭都不改路由，关闭必须释放整列。
+ *  path 必须是会话类的一件事（任务 / 线程），PR 页没有过程面板。只使用本机 Google Chrome。 */
+export const LAYOUT_WIDTHS = [
+  { width: 1440, height: 900 }, { width: 1280, height: 800 }, { width: 1024, height: 768 },
+  { width: 840, height: 768 }, { width: 390, height: 844 },
+] as const;
+/** 右栏占列的实际空间规则（与 Workspace.tsx 的 fitsMattersColumn 一致）：视口 − 轨 − 左栏占列宽 − 右栏 ≥ 聊天下限。 */
+export const RAIL_WIDTH = 64, MATTERS_WIDTH = 300, CHAT_MIN_WIDTH = 480;
+export function mattersColumnExpected(width: number, leftWidth: number): boolean {
+  return width >= 1100 && width - RAIL_WIDTH - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
+}
+export interface RoleLayoutReading {
+  work: boolean; center: boolean; rolesPresent: boolean; sessionsPresent: boolean;
+  mattersToggle: boolean; mattersToggleExpanded: boolean | null; mattersPanel: boolean; mattersInLeft: boolean;
+  mattersOverlay: boolean; mattersRightOfCenter: boolean; mattersBackdrop: boolean; mattersRows: number; mattersWidth: number;
+  leftWidth: number;
+  drawer: boolean; overlay: boolean; overlayWithinCenter: boolean; centerWidth: number;
+  listOpen: boolean; roles: boolean; rolesToggle: boolean; rolesToggleExpanded: boolean | null;
+  sidebarCollapsed: boolean; sidebarOnLeft: boolean; sidebarOverlay: boolean; route: string;
+}
+/** Browser measurements, with independent checks for missing nodes and real sidebar/chat/matters geometry. */
+export function roleLayoutFailures(width: number, got: RoleLayoutReading, opened?: RoleLayoutReading, mattersOpened?: RoleLayoutReading, mattersClosed?: RoleLayoutReading): string[] {
+  const errors: string[] = [];
+  if (!got?.work) return ["没渲染出角色工作区（.nx-work.nx-role-workspace 不在）"];
+  if (!got.center) errors.push("主区没有原生会话（.nx-rw-center .nx-item-wrap）");
+  if (!got.rolesPresent) errors.push("左侧缺少角色列表");
+  // 事项树不许再嵌在左侧；右侧栏默认必须是关的（这一条就是「旧的常驻右栏」的反面）
+  if (got.mattersInLeft) errors.push("左侧仍在嵌事项树（应只在右侧栏）");
+  if (got.mattersPanel) errors.push("右侧事项栏默认没有关闭");
+  if (!got.mattersToggle) errors.push("缺少始终可见的事项入口");
+  if (got.mattersToggle && got.mattersToggleExpanded !== false) errors.push("事项入口 aria-expanded 与默认关闭状态不一致");
+  if (got.sessionsPresent) errors.push("旧的右侧常驻会话栏仍然存在（.nx-role-sessions）");
+  if (got.drawer) errors.push("过程面板默认开着（角色工作区应默认关闭，DESIGN §7）");
+  const expected = !got.sidebarCollapsed && (width >= 1100 || got.listOpen);
+  if (got.roles !== expected) errors.push(expected ? "角色侧栏应展开可见" : "角色侧栏应已收起");
+  if (!got.rolesToggle) errors.push("侧栏缺少始终可见的收起与恢复入口");
+  if (got.rolesToggleExpanded !== got.roles) errors.push("侧栏按钮 aria-expanded 与真实可见状态不一致");
+  if (got.roles && width >= 1100 && !got.sidebarOnLeft) errors.push("桌面角色侧栏没有位于聊天左侧");
+  if (got.roles && width < 1100 && !got.sidebarOverlay) errors.push("窄屏角色侧栏没有作为浮层打开");
+  if (opened) {
+    if (!opened.drawer) errors.push("手动打开过程面板没有生效");
+    else if (!opened.overlay || !opened.overlayWithinCenter) errors.push("过程面板没有作为主区内浮层打开");
+    if (Math.abs(opened.centerWidth - got.centerWidth) > 1) errors.push("打开过程面板挤占了主区宽度");
+    if (!opened.rolesPresent || opened.roles !== got.roles) errors.push("打开过程面板替换或隐藏了左侧角色");
+    if (opened.mattersPanel !== got.mattersPanel || opened.mattersInLeft) errors.push("打开过程面板改变了右侧事项栏");
+    if (opened.sessionsPresent) errors.push("打开过程面板后出现旧的右侧会话栏");
+  }
+  if (mattersOpened) {
+    if (!mattersOpened.mattersPanel) errors.push("点事项入口没有打开右侧事项栏");
+    if (!mattersOpened.mattersToggle || mattersOpened.mattersToggleExpanded !== true) errors.push("事项入口 aria-expanded 与打开状态不一致");
+    if (!mattersOpened.rolesPresent || mattersOpened.roles !== got.roles) errors.push("打开右侧事项栏替换或隐藏了左侧角色");
+    if (mattersOpened.mattersInLeft) errors.push("左侧仍在嵌事项树（应只在右侧栏）");
+    const leftWidth = got.roles && got.sidebarOnLeft ? got.leftWidth : 0;
+    const columnExpected = mattersColumnExpected(width, leftWidth);
+    if (mattersOpened.mattersPanel) {
+      if (columnExpected) {
+        if (mattersOpened.mattersOverlay) errors.push("宽屏右侧事项栏应是占位一列，不是浮层");
+        if (!mattersOpened.mattersRightOfCenter) errors.push("右侧事项栏没有位于聊天右侧");
+        if (mattersOpened.mattersBackdrop) errors.push("宽屏右侧事项栏不应出现遮罩");
+        if (mattersOpened.centerWidth > got.centerWidth - 200) errors.push("打开右侧事项栏没有让出聊天宽度（应占一列）");
+        if (mattersOpened.centerWidth < CHAT_MIN_WIDTH) errors.push("右侧事项栏占列后聊天窄于 480px（应改为浮层）");
+      } else {
+        if (!mattersOpened.mattersOverlay) errors.push("空间不够时右侧事项栏没有作为右侧浮层打开");
+        if (!mattersOpened.mattersBackdrop) errors.push("窄屏右侧事项栏缺少遮罩");
+        if (Math.abs(mattersOpened.centerWidth - got.centerWidth) > 1) errors.push("窄屏右侧事项栏浮层挤占了聊天宽度");
+      }
+      if (mattersOpened.route !== got.route) errors.push("打开右侧事项栏改变了当前任务地址");
+    }
+  }
+  if (mattersClosed) {
+    if (mattersClosed.mattersPanel) errors.push("右侧事项栏无法关闭");
+    if (mattersClosed.mattersToggleExpanded !== false) errors.push("关闭后事项入口 aria-expanded 仍为打开");
+    if (Math.abs(mattersClosed.centerWidth - got.centerWidth) > 1) errors.push("关闭右侧事项栏没有释放整列宽度");
+    if (mattersClosed.route !== got.route) errors.push("关闭右侧事项栏改变了当前任务地址");
+    if (!mattersClosed.center) errors.push("关闭右侧事项栏后聊天消失");
+  }
+  return [...new Set(errors)];
+}
+export function sidebarLayoutFailures(width: number, states: { before: RoleLayoutReading; expanded: RoleLayoutReading; collapsed: RoleLayoutReading; reloaded: RoleLayoutReading; restored: RoleLayoutReading }): string[] {
+  const { before, expanded, collapsed, reloaded, restored } = states, errors: string[] = [];
+  if (!expanded.roles || !expanded.rolesPresent) errors.push("侧栏入口无法展开角色");
+  if (collapsed.roles || !collapsed.sidebarCollapsed) errors.push("侧栏入口无法收起角色");
+  if (reloaded.roles || !reloaded.sidebarCollapsed) errors.push(width >= 1100 ? "刷新后没有保留侧栏收起状态" : "窄屏刷新后角色浮层没有默认关闭");
+  if (!restored.roles || restored.sidebarCollapsed) errors.push("侧栏收起后无法恢复角色");
+  for (const state of [expanded, collapsed, reloaded, restored]) {
+    if (!state.rolesPresent) errors.push("收起与恢复侧栏时移除了角色容器");
+    if (state.mattersPanel) errors.push("收起与恢复侧栏时右侧事项栏不该自己打开");
+    if (!state.rolesToggle) errors.push("侧栏收起或展开后缺少恢复与收起入口");
+    if (state.rolesToggleExpanded !== state.roles) errors.push("侧栏切换后 aria-expanded 与真实可见状态不一致");
+    if (state.route !== before.route) errors.push("侧栏收起或恢复改变了当前会话路由");
+    if (state.sessionsPresent) errors.push("侧栏切换后出现旧的右侧会话栏");
+    if (!state.center) errors.push("侧栏切换后聊天消失");
+  }
+  if (width >= 1100) {
+    if (!expanded.sidebarOnLeft || !restored.sidebarOnLeft) errors.push("展开后的角色没有位于聊天左侧");
+    if (collapsed.centerWidth <= expanded.centerWidth + 1) errors.push("桌面收起侧栏没有释放聊天宽度");
+  } else {
+    if (!expanded.listOpen || !restored.listOpen || !expanded.sidebarOverlay || !restored.sidebarOverlay) errors.push("窄屏侧栏没有通过角色浮层展开");
+    if (Math.abs(expanded.centerWidth - collapsed.centerWidth) > 1 || Math.abs(restored.centerWidth - collapsed.centerWidth) > 1) errors.push("窄屏打开侧栏浮层挤占了聊天宽度");
+  }
+  if (Math.abs(expanded.centerWidth - restored.centerWidth) > 1) errors.push("恢复侧栏后聊天宽度没有还原");
+  return [...new Set(errors)];
+}
+export async function layoutChecks(base: string, path: string, settleMs = 7_000): Promise<{ width: number; errors: string[] }[]> {
+  const cdp = await launchCdp();
+  const out: { width: number; errors: string[] }[] = [];
+  // Visibility includes ancestor opacity, CSS visibility and viewport intersection. Hit testing below
+  // ensures the native Chrome click is not silently dispatched through a covering overlay.
+  const visible = `(el) => { if (!el || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false; const r=el.getBoundingClientRect(); return r.width>0 && r.height>0 && r.right>0 && r.bottom>0 && r.left<innerWidth && r.top<innerHeight; }`;
+  const roleControls = ".nx-rw-sidebar-toggle";
+  const clickVisible = async (selector: string) => {
+    const point = await cdp.ev<{ x: number; y: number } | null>(`(() => {
+      const shown = ${visible};
+      for (const button of document.querySelectorAll(${JSON.stringify(selector)})) {
+        if (!shown(button)) continue;
+        const r=button.getBoundingClientRect(), x=Math.max(0,r.left)+Math.min(r.width,innerWidth-Math.max(0,r.left))/2, y=Math.max(0,r.top)+Math.min(r.height,innerHeight-Math.max(0,r.top))/2;
+        const hit=document.elementFromPoint(x,y); if (hit && button.contains(hit)) return {x,y};
+      }
+      return null;
+    })()`);
+    if (!point) return false;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+    return true;
+  };
+  /** 有界等待某个元素真的挂进 DOM（菜单是点出来的，不能直接改 signal / URL 代替这次点击）。 */
+  const waitFor = async (selector: string, timeoutMs = 2_000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await cdp.ev<boolean>(`!!document.querySelector(${JSON.stringify(selector)})`)) return true;
+      if (Date.now() >= deadline) return false;
+      await Bun.sleep(50);
+    }
+  };
+  /** 真实路径：点头部「…」→ 等菜单出来 → 点「过程与改动」（不再有常驻分栏按钮）。 */
+  const openProcessFromMenu = async () => {
+    if (!await clickVisible(".nx-rw-center .nx-head-tools .nx-more-btn")) return false;
+    if (!await waitFor(".nx-rw-center .nx-head-tools .nx-more-menu .nx-more-item[data-key='process']")) return false;
+    return await clickVisible(".nx-rw-center .nx-head-tools .nx-more-menu .nx-more-item[data-key='process']");
+  };
+  try {
+    for (const w of LAYOUT_WIDTHS) {
+      await cdp.open(`${base}${path}`, { width: w.width, height: w.height, waitMs: settleMs });
+      const read = () => cdp.ev<RoleLayoutReading>(`(() => {
+        const work = document.querySelector(".nx-work.nx-role-workspace"), find = (s) => work && work.querySelector(s), shown = ${visible};
+        const center = find(".nx-rw-center"), drawer = find(".nx-rw-center .nx-drawer"), roles=find(".nx-role-list"), matters=find(".nx-rw-aside"), mattersToggle=find(".nx-rw-matters-toggle"), mattersBackdrop=find(".nx-rw-matters-backdrop");
+        const c=center&&center.getBoundingClientRect(), d=drawer&&drawer.getBoundingClientRect(), r=roles&&roles.getBoundingClientRect(), m=matters&&matters.getBoundingClientRect();
+        const toggle=[...document.querySelectorAll(${JSON.stringify(roleControls)})].find(shown), expanded=toggle&&toggle.getAttribute('aria-expanded');
+        const matterExpanded=mattersToggle&&mattersToggle.getAttribute('aria-expanded');
+        return { work: !!work, center: shown(find(".nx-rw-center .nx-item-wrap")), rolesPresent: !!roles, sessionsPresent: !!find(".nx-role-sessions"),
+          mattersToggle: !!mattersToggle && shown(mattersToggle), mattersToggleExpanded: matterExpanded==='true'?true:matterExpanded==='false'?false:null,
+          mattersPanel: !!matters && shown(matters), mattersInLeft: !!find(".nx-role-list .nx-rw-matters"),
+          mattersOverlay: !!matters && ['absolute','fixed'].includes(getComputedStyle(matters).position),
+          mattersRightOfCenter: !!c && !!m && m.width>0 && m.left >= c.right - 1,
+          mattersBackdrop: !!mattersBackdrop && shown(mattersBackdrop),
+          mattersRows: matters ? matters.querySelectorAll('.nx-rw-session').length : 0,
+          mattersWidth: m && m.width>0 ? m.width : 0, leftWidth: r && r.width>0 ? r.width : 0,
+          drawer: shown(drawer), overlay: !!drawer && drawer.getAttribute("data-overlay") === "true", centerWidth: c ? c.width : 0,
+          overlayWithinCenter: !!c && !!d && d.left >= c.left - 1 && d.right <= c.right + 1,
+          listOpen: !!work && work.getAttribute("data-list-open") === "true", roles: shown(roles), rolesToggle: !!toggle,
+          rolesToggleExpanded: expanded==='true'?true:expanded==='false'?false:null,
+          sidebarCollapsed: !!find('.nx-role-layout[data-sidebar-collapsed="true"]'),
+          sidebarOnLeft: !!r && !!c && r.width>0 && r.right<=c.left+1,
+          sidebarOverlay: !!roles && ['absolute','fixed'].includes(getComputedStyle(roles).position),
+          route: location.pathname+location.search+location.hash };
+      })()`);
+      const until = async (ready: (s: RoleLayoutReading) => boolean) => {
+        const deadline = Date.now() + 2_000; let state = await read();
+        while (!ready(state) && Date.now() < deadline) { await Bun.sleep(50); state = await read(); }
+        return state;
+      };
+      // Every desktop width starts expanded even if a preceding failing viewport left
+      // a persisted collapsed preference. Initialize via the real control, never by editing CSS/state.
+      let got = await read();
+      if (w.width >= 1100 && got.sidebarCollapsed) {
+        await clickVisible(roleControls);
+        got = await until((s) => s.roles && !s.sidebarCollapsed);
+      }
+      const clicked = await openProcessFromMenu();
+      const opened = clicked ? await until((s) => s.drawer && s.overlay && s.overlayWithinCenter) : await read();
+      const errors = [...cdp.takeExceptions().map((e) => `Uncaught ${e}`), ...roleLayoutFailures(w.width, got, opened)];
+      if (!clicked) errors.push("没有找到会话的「过程与改动」菜单入口");
+      if (opened.drawer) {
+        if (!await clickVisible(".nx-rw-center .nx-panel-close")) errors.push("过程面板打开后缺少可点击的关闭入口");
+        await until((s) => !s.drawer);
+      }
+      // closeDrawer() writes drawer=off into the URL (state/drawer.ts). Matters must compare against the
+      // post-process baseline, otherwise every viewport falsely reports that opening/closing matters changed the task address.
+      const mattersBefore = await read();
+      // 右侧事项栏：默认关 → 点入口打开（宽屏一列 / 窄屏浮层）→ 关掉后宽度回到原样。
+      // 浮层打开时入口被面板盖住，用栏内关闭按钮；宽屏一列时直接再点入口。
+      const mattersClicked = await clickVisible(".nx-rw-matters-toggle");
+      if (!mattersClicked) errors.push("没有找到可点击的事项入口");
+      const mattersOpened = mattersClicked ? await until((s) => s.mattersPanel) : await read();
+      const mattersClosedClicked = mattersOpened.mattersPanel
+        ? await clickVisible(mattersOpened.mattersOverlay ? ".nx-rw-aside-close" : ".nx-rw-matters-toggle")
+        : false;
+      if (mattersOpened.mattersPanel && !mattersClosedClicked) errors.push("右侧事项栏打开后没有可点击的关闭入口");
+      const mattersClosed = mattersClosedClicked ? await until((s) => !s.mattersPanel) : await read();
+      errors.push(...roleLayoutFailures(w.width, mattersBefore, undefined, mattersOpened, mattersClosed));
+      const before = await read();
+      if (!before.roles) await clickVisible(roleControls);
+      const expanded = await until((s) => s.roles && !s.sidebarCollapsed);
+      const collapsedClicked = await clickVisible(roleControls);
+      if (!collapsedClicked) errors.push("展开侧栏后收起按钮不可点击");
+      const collapsed = collapsedClicked ? await until((s) => !s.roles && s.sidebarCollapsed) : await read();
+      // Same route/profile: desktop preserves its collapsed preference; responsive drawers reload closed.
+      await cdp.open(`${base}${before.route}`, { width: w.width, height: w.height, waitMs: settleMs });
+      const reloaded = await read();
+      if (!await clickVisible(roleControls)) errors.push("收起侧栏后恢复按钮不可点击");
+      const restored = await until((s) => s.roles && !s.sidebarCollapsed);
+      errors.push(...sidebarLayoutFailures(w.width, { before, expanded, collapsed, reloaded, restored }));
+      const sidebar = await cdp.ev<{ groups: string[]; pinned: number; tabs: boolean; oldTabs: boolean; footer: boolean; selected: string | null; search: boolean }>(`(() => {
+        const box = document.querySelector('[data-work-sidebar]');
+        return { groups: [...(box?.querySelectorAll('.nx-rw-work-scroll > .nx-grp') || [])].map(g => g.dataset.key),
+          pinned: box?.querySelectorAll('.nx-rw-assistant .nx-rw-role').length ?? 0,
+          tabs: box?.querySelectorAll('.nx-rw-sidebar-tabs [role="tab"]').length === 2
+            && ['matters', 'observe'].every(key => {
+              const tab=box?.querySelector('#nx-rw-tab-'+key), pane=box?.querySelector('#nx-rw-pane-'+key);
+              return tab?.getAttribute('aria-controls')===pane?.id && pane?.getAttribute('role')==='tabpanel'
+                && pane?.getAttribute('aria-labelledby')===tab?.id;
+            }),
+          oldTabs: !!box?.querySelector('[role="tablist"]:not(.nx-rw-sidebar-tabs), .nx-rw-roles'),
+          footer: !!box?.querySelector('.nx-rw-sidebar-footer'),
+          selected: box?.querySelector('.nx-row[aria-current="true"]')?.dataset.id ?? null,
+          search: !!box?.querySelector('[data-act="work-library"]') };
+      })()`);
+      if (sidebar.groups.filter((g) => g !== "pr").join(",") !== "running,needs-you,review,conv,done") errors.push("侧栏没有按在跑优先的顺序分组");
+      if (sidebar.pinned !== 1 || !sidebar.search) errors.push("侧栏缺少固定主助手或工作库搜索");
+      if (sidebar.oldTabs || sidebar.footer) errors.push("工作侧栏仍显示旧页签或重复的工作库入口");
+      if (!sidebar.tabs) errors.push("工作侧栏缺少事项/旁观页签或独立关联面板");
+      if (sidebar.selected !== new URL(before.route, base).searchParams.get("item")) errors.push("侧栏没有显示当前会话的选中项");
+      // The two sidebar lists keep their DOM; switching them must preserve the selected conversation and geometry.
+      const tabState = (key: string) => cdp.ev<boolean>(`(() => {
+        const box=document.querySelector('[data-work-sidebar]'), shown=${visible};
+        return ['matters','observe'].every(k=>{
+          const tab=box?.querySelector('#nx-rw-tab-'+k), pane=box?.querySelector('#nx-rw-pane-'+k);
+          return tab?.getAttribute('aria-selected')===String(k===${JSON.stringify(key)})
+            && tab?.getAttribute('tabindex')===(k===${JSON.stringify(key)}?'0':'-1')
+            && pane?.hidden===(k!==${JSON.stringify(key)}) && shown(pane)===(k===${JSON.stringify(key)});
+        });
+      })()`);
+      for (const key of ["observe", "matters"]) {
+        if (!await clickVisible(`#nx-rw-tab-${key}`) || !await waitFor(`#nx-rw-tab-${key}[aria-selected="true"]`) || !await tabState(key)) {
+          errors.push(`工作侧栏无法正确切换到${key === "observe" ? "旁观" : "事项"}列表`);
+        }
+        const afterTab = await read();
+        const selected = await cdp.ev<string | null>(`document.querySelector('[data-work-sidebar] .nx-row[aria-current="true"]')?.dataset.id ?? null`);
+        if (afterTab.route !== before.route || selected !== sidebar.selected) errors.push("侧栏切换列表改变了当前会话或选中项");
+        if (!afterTab.center || Math.abs(afterTab.centerWidth - restored.centerWidth) > 1) errors.push("侧栏切换列表改变了聊天布局");
+      }
+      // Leave responsive drawers closed; desktop ends expanded for the next viewport's baseline.
+      if (w.width < 1100 && restored.roles) { await clickVisible(roleControls); await until((s) => !s.roles); }
+      errors.push(...cdp.takeExceptions().map((e) => `Uncaught ${e}`));
+      out.push({ width: w.width, errors: [...new Set(errors)] });
+    }
+  } finally { await cdp.close(); }
+  return out;
+}
+
+/** 验证真实导航入口、旧日历改写与计数。在没有角色数据的预发布环境也能执行。 */
+export async function navigationChecks(base: string): Promise<{ width: number; errors: string[] }[]> {
+  const cdp = await launchCdp(), results: { width: number; errors: string[] }[] = [];
+  const exists = (selector: string) => `!![...document.querySelectorAll(${JSON.stringify(selector)})].find(el => el.getClientRects().length)`;
+  const click = (selector: string) => cdp.ev<boolean>(`(() => {
+    const button = [...document.querySelectorAll(${JSON.stringify(selector)})].find(el => el.getClientRects().length);
+    if (!button) return false;
+    button.click(); return true;
+  })()`);
+  const ready = async (expr: string) => {
+    const end = Date.now() + 4_000;
+    do { if (await cdp.ev<boolean>(expr)) return true; await Bun.sleep(50); } while (Date.now() < end);
+    return false;
+  };
+  try {
+    for (const size of LAYOUT_WIDTHS) {
+      const errors: string[] = [];
+      const phone = size.width <= 640;
+      await cdp.open(`${base}/?tab=calendar&date=2026-11-18&calendarView=month`, { ...size, waitMs: 120 });
+      if (!await ready(`${exists('.nx-cal-grid.month')} && new URLSearchParams(location.search).get('tab') === 'today' && new URLSearchParams(location.search).get('todayView') === 'calendar' && new URLSearchParams(location.search).get('date') === '2026-11-18'`)) errors.push("旧日历书签未保留月视图和日期");
+      if (!await click('.nx-td-view [data-view="todos"]') || !await ready(exists('.nx-td-layout'))) errors.push("今日未切到待办");
+      if (!await click('.nx-td-view [data-view="calendar"]') || !await ready(exists('.nx-cal-grid.week'))) errors.push("今日未切到默认周视图");
+      if (phone) {
+        if (!await cdp.ev(`JSON.stringify([...document.querySelectorAll('.nx-bar .nx-bar-item')].filter(el => el.getClientRects().length).map(el => el.dataset.navKey)) === '["work","today","chat"]'`)) errors.push("手机底栏不是工作、今日、对话三项");
+        if (!await click('.nx-m-more .nx-more-btn') || !await click('.nx-m-more [data-key="roles"]')) errors.push("手机更多菜单缺少角色入口");
+      } else if (!await click('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) errors.push("桌面轨第三项不是角色");
+      if (!await ready(exists('.nx-roles-directory input[type="search"]'))) errors.push("角色导航未打开独立角色目录");
+      if (await cdp.ev(`${exists('[data-work-sidebar]')} || ${exists('.nx-cal-grid')}`)) errors.push("角色页渲染了工作侧栏或日历");
+      errors.push(...cdp.takeExceptions().map((e) => `Uncaught ${e}`));
+      results.push({ width: size.width, errors });
+    }
+  } finally { await cdp.close(); }
+  return results;
+}
+
+/** 布局检查用的那件事：必须是会话类（任务 / 线程），面板只对它们开；看板上没有就不测（照实说跳过，不拿 PR 页空过） */
+export async function smokeSessionItem(base: string): Promise<string | null> {
+  const r = await fetch(`${base}/api/work/items`).then((x) => x.json()).catch(() => null) as { items?: { id: string; kind: string }[] } | null;
+  const it = (r?.items || []).find((x) => x.kind === "task" || x.kind === "thread");
+  return it ? `/?tab=work&item=${encodeURIComponent(it.id)}` : null;
+}
+
 if (import.meta.main) {
   const base = (process.argv[2] || "http://127.0.0.1:4519").replace(/\/+$/, "");
   const root = mkdtempSync(join(tmpdir(), "ownward-stage-smoke-"));
   let failed = 0;
   try {
-    for (const tab of SMOKE_TABS) {
-      const r = await loadTab(base, tab, root);
-      if (r.errors.length) { failed++; console.log(`   ❌ ${tab}`); for (const e of r.errors.slice(0, 5)) console.log(`      ${e}`); }
-      else console.log(`   ✅ ${tab}`);
+    const itemPage = await smokeItemPage(base);
+    if (!itemPage) console.log("   ⚠️ 看板上没有任何一件事，跳过一件事页");
+    const approvalPage = await smokeApprovalPage(base);
+    if (!approvalPage) console.log(`   ⚠️ 被测 daemon 上没有预置审批 ${APPROVAL_ITEM}，跳过带审批卡的对话页`);
+    for (const page of [...SMOKE_PAGES, ...(itemPage ? [itemPage] : []), ...(approvalPage ? [approvalPage] : [])]) {
+      const r = await loadPage(base, page.path, page.label, root);
+      if (r.errors.length) { failed++; console.log(`   ❌ ${page.path}`); for (const e of r.errors.slice(0, 5)) console.log(`      ${e}`); }
+      else console.log(`   ✅ ${page.path}`);
+    }
+    for (const { width, errors } of await navigationChecks(base)) {
+      if (errors.length) { failed++; console.log(`   失败 · 导航 @${width} · ${errors.join("；")}`); }
+      else console.log(`   通过 · 导航 @${width}（角色、今日待办、旧日历）`);
+    }
+    // 角色布局桌面 / 平板 / 手机档：拿一件真实会话类的事，验证默认关闭和手动浮层。
+    const layoutPath = await smokeSessionItem(base);
+    if (!layoutPath) console.log("   ⚠️ 看板上没有任务 / 线程，跳过布局档（面板只对会话类开，拿 PR 页测会空过）");
+    else for (const r of await layoutChecks(base, layoutPath)) {
+      if (r.errors.length) { failed++; console.log(`   ❌ ${layoutPath} @${r.width}`); for (const e of r.errors.slice(0, 5)) console.log(`      ${e}`); }
+      else console.log(`   ✅ ${layoutPath} @${r.width}（过程默认关且可浮层打开、工作侧栏可收起恢复、右侧事项默认关可整列开合、无旧右侧会话栏）`);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
   process.exit(failed ? 1 : 0);

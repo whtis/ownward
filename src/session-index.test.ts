@@ -4,7 +4,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { SESSION_INDEX_SCHEMA, SessionIndexStore, summarizeMessages } from "./session-index.ts";
+import { wrapDecisions } from "./kernel/approval/notice-envelope.ts";
+import { isPreviewNoise, SESSION_INDEX_SCHEMA, SessionIndexStore, summarizeMessages } from "./session-index.ts";
 
 const row = (key: string, extra: Partial<Parameters<SessionIndexStore["upsert"]>[0]> = {}) => ({ key, kind: "legacy" as const, sessionId: key, taskId: key, providerId: "claude", signature: "sig-1", source: "", msgs: 0, userMsgs: 0, lastText: "", lastRole: "", lastAt: 0, turn: "", pending: [], ...extra });
 
@@ -13,7 +14,8 @@ describe("SessionIndexStore", () => {
     const root = mkdtempSync(join(tmpdir(), "ownward-index-")), store = new SessionIndexStore(join(root, "index", "sessions.sqlite"));
     try {
       store.upsert(row("legacy:old", { lastAt: 100 }), [{ role: "user", text: "帮我把信息条改成左读右改", ts: "2026-09-13T01:00:00.000Z" }, { role: "assistant", text: "Done: sessionMetaHtml now splits meta-read / meta-act", ts: "2026-09-13T01:00:01.000Z" }]);
-      store.upsert(row("legacy:new", { lastAt: 200 }), [{ role: "assistant", text: "ctx 百分比改成按 1M 窗口算", ts: "2026-09-13T02:00:00.000Z" }, { role: "tool", name: "Bash", text: "", ts: "" }]);
+      store.upsert(row("legacy:new", { lastAt: 200 }), [{ role: "assistant", text: "ctx 百分比改成按 1M 窗口算", ts: "2026-09-13T02:00:00.000Z" }, { role: "tool", name: "Bash", text: "giant tool output should never enter fts", ts: "" }]);
+      expect(store.search("giant tool output").length).toBe(0);                   // V4：工具输出不入库，杜绝索引膨胀
       expect(store.search("左读右改").map((h) => h.key)).toEqual(["legacy:old"]);
       expect(store.search("左读右改")[0].snippet).toContain("[左读右改]");
       expect(store.search("META-ACT").map((h) => h.key)).toEqual(["legacy:old"]);
@@ -25,13 +27,18 @@ describe("SessionIndexStore", () => {
       expect(store.search("改").length).toBe(0);                                   // 1 个字符：服务端直接挡掉，不做全表 LIKE
       expect(store.stats()).toMatchObject({ sessions: 2, messages: 3 });         // 空文本行不进库
       // 同一会话重入库：旧行全部替换，FTS 同步
-      store.upsert(row("legacy:old", { lastAt: 100, signature: "sig-2" }), [{ role: "assistant", text: "全新内容", ts: "" }]);
+      store.upsert(row("legacy:old", { lastAt: 40 * 86_400_000, signature: "sig-2" }), [{ role: "assistant", text: "全新内容", ts: "" }]);
       expect(store.search("左读右改").length).toBe(0);
       expect(store.search("全新内容").map((h) => h.key)).toEqual(["legacy:old"]);
       expect(store.get("legacy:old")?.signature).toBe("sig-2");
       expect(store.signatures().get("legacy:new")).toBe("sig-1");
       store.remove("legacy:new");
       expect(store.stats()).toMatchObject({ sessions: 1, messages: 1 });
+      // 30 天滚动裁剪：保留 sessions 摘要行，清理过期非活跃会话的 messages 明细
+      store.upsert(row("legacy:stale", { lastAt: 1_000, turn: "idle" }), [{ role: "user", text: "三十天前的历史消息", ts: "" }]);
+      expect(store.pruneOldMessages(30, 40 * 86_400_000)).toBe(1);
+      expect(store.get("legacy:stale")).not.toBeNull();
+      expect(store.search("三十天前").length).toBe(0);
     } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -54,6 +61,73 @@ describe("SessionIndexStore", () => {
     expect(summarizeMessages([{ role: "user", text: "问", ts: "2026-09-13T00:00:00.000Z" }, { role: "assistant", text: "答", ts: "2026-09-13T00:00:01.000Z" }, { role: "tool", name: "Bash", text: "ls", ts: "" }]))
       .toEqual({ msgs: 3, userMsgs: 1, lastText: "答", lastRole: "assistant", lastAt: Date.parse("2026-09-13T00:00:01.000Z") });
     expect(summarizeMessages([{ role: "user", text: "  追问 ", ts: "" }]).lastText).toBe("我：追问");
+  });
+
+  test("末句跳过斜杠命令、决定信封、系统行、中断标记，往前找最后一句真话；全是这些就空串", () => {
+    const m = (role: string, text: string) => ({ role, text, ts: "" }) as any;
+    const envelope = wrapDecisions(["批准：git push"], "");
+    expect(summarizeMessages([m("user", "帮我修登录"), m("assistant", "修好了，已推分支"), m("user", "/compact"), m("assistant", "<system-reminder>ctx</system-reminder>"), m("user", "/model opus"), m("user", "[Request interrupted by user]"), m("user", envelope)]))
+      .toMatchObject({ lastText: "修好了，已推分支", lastRole: "assistant", userMsgs: 5 });
+    // 信封后面跟着用户这轮的话：显示那句话，不是整段跳过
+    expect(summarizeMessages([m("assistant", "旧回答"), m("user", wrapDecisions(["拒绝：rm -rf"], "换个办法删缓存"))]).lastText).toBe("我：换个办法删缓存");
+    expect(summarizeMessages([m("user", "/clear"), m("user", "<command-name>/compact</command-name>"), m("user", "  ")]).lastText).toBe("");
+    // 路径开头的话不是命令
+    expect(summarizeMessages([m("user", "/Users/dev/a.ts 这个文件看下")]).lastText).toBe("我：/Users/dev/a.ts 这个文件看下");
+    expect(isPreviewNoise("/compact")).toBe(true);
+    expect(isPreviewNoise("/model opus")).toBe(true);
+    expect(isPreviewNoise("/tmp/x 里有啥")).toBe(false);
+    for (const real of ["/tmp 满了怎么办", "/api 返回 500", "/v3 分支合了吗", "/btw 顺便看下", "/compact\n然后再跑一遍测试"]) expect(isPreviewNoise(real)).toBe(false);
+    expect(summarizeMessages([m("assistant", "旧"), m("user", "/btw 顺便看下日志")]).lastText).toBe("我：/btw 顺便看下日志");
+    expect(isPreviewNoise("/clear")).toBe(true);
+    expect(isPreviewNoise("/effort high")).toBe(true);
+  });
+
+  test("预览规则升级：已有索引打开时只在库里重算末句，不用重投影", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-preview-")), file = join(root, "sessions.sqlite");
+    try {
+      const store = new SessionIndexStore(file);
+      store.upsert(row("legacy:a", { lastText: "我：/compact", lastRole: "user" }), [{ role: "assistant", text: "真回答", ts: "" }, { role: "user", text: "/compact", ts: "" }]);
+      store.close();
+      const { Database } = require("bun:sqlite"); const db = new Database(file); db.run("delete from meta where key = 'preview'"); db.close();
+      const reopened = new SessionIndexStore(file);
+      expect(reopened.get("legacy:a")).toMatchObject({ lastText: "真回答", lastRole: "assistant", signature: "sig-1" });
+      reopened.close();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("预览自愈（W8：预发布 4519 的「我：/compact」）", () => {
+  test("多条噪音行连续自愈、自愈后再 get：不触发 bun:sqlite 的语句误用（预发布 /api/dev/recent 曾因此 500）", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-heal2-")), file = join(root, "sessions.sqlite");
+    try {
+      const store = new SessionIndexStore(file);
+      for (const k of ["legacy:a", "legacy:b", "legacy:c"]) store.upsert(row(k, { lastText: "我：/compact", lastRole: "user" }), [{ role: "assistant", text: `真回答 ${k}`, ts: "" }, { role: "user", text: "/compact", ts: "" }, { role: "user", text: "/clear", ts: "" }]);
+      expect(store.list().map((r) => r.lastText).sort()).toEqual(["真回答 legacy:a", "真回答 legacy:b", "真回答 legacy:c"]);
+      expect(store.get("legacy:b")?.lastText).toBe("真回答 legacy:b");
+      expect(store.list().map((r) => r.lastRole)).toEqual(["assistant", "assistant", "assistant"]);
+      store.close();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  test("meta 已是当前版本、末句却是噪音（没有这套规则的旧代码写进来的）：读的时候就地重算并写回", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-heal-")), file = join(root, "sessions.sqlite");
+    try {
+      const store = new SessionIndexStore(file);   // 打开即把 meta 设成当前版本
+      store.upsert(row("runner:a", { lastText: "我：/compact", lastRole: "user" }), [{ role: "assistant", text: "那次是 cdpe 会话起了一个永远不会退出的后台进程", ts: "" }, { role: "user", text: "/compact", ts: "" }]);
+      store.upsert(row("runner:b", { lastText: "我：/tmp 满了怎么办", lastRole: "user" }), [{ role: "user", text: "/tmp 满了怎么办", ts: "" }]);
+      expect(store.list().find((r) => r.key === "runner:a")).toMatchObject({ lastText: "那次是 cdpe 会话起了一个永远不会退出的后台进程", lastRole: "assistant" });
+      expect(store.get("runner:b")).toMatchObject({ lastText: "我：/tmp 满了怎么办" });   // 真话不动
+      store.close();
+      const { Database } = require("bun:sqlite"); const db = new Database(file);
+      expect(db.query("select last_text from sessions where key = 'runner:a'").get().last_text).toBe("那次是 cdpe 会话起了一个永远不会退出的后台进程");   // 写回了，下次不用再算
+      db.close();
+      // 写不进（别的连接占着写锁）：读照样成功，返回修好的那一行（M6）
+      const store2 = new SessionIndexStore(file);
+      store2.upsert(row("runner:c", { lastText: "我：/clear", lastRole: "user" }), [{ role: "assistant", text: "答过了", ts: "" }, { role: "user", text: "/clear", ts: "" }]);
+      const locker = new Database(file); locker.run("pragma busy_timeout = 0"); locker.run("begin immediate");
+      (store2 as any).db.run("pragma busy_timeout = 0");
+      expect(store2.get("runner:c")).toMatchObject({ lastText: "答过了" });
+      locker.run("rollback"); locker.close(); store2.close();
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 
@@ -119,7 +193,7 @@ describe("session index sweep（子进程：DATA 来自 OWNWARD_DATA_ROOT）", (
       expect(r.status).toEqual([2, 6, 3]);
       expect(r.rebuilt).toEqual([true, 2]);
       expect(r.afterGc).toEqual([1, ["runner:runner-task"], 0]);
-      expect(readFileSync(join(data, "index", "sessions.sqlite")).length).toBeGreaterThan(0);
+      expect(readFileSync(join(data, "index", "sessions-v4.sqlite")).length).toBeGreaterThan(0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 });

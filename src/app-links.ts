@@ -1,0 +1,33 @@
+// 移动端 App 的 URL scheme 深链（V3 M2）。iOS / Android 按这里的格式注册 ownward:// scheme，
+// Web 和移动端以后也按它解析——格式定了就别改，改了已经发出去的飞书卡片上的按钮全部失效。
+//   一件事：ownward://item/<taskId>?view=chat
+//   一条审批：ownward://decision/<decisionId>（decisionId = `${taskId}:${requestId}`）
+//   今日：ownward://today
+// id 一律 encodeURIComponent：decisionId 里的冒号、中文 taskId 原样拼进 path 会被各端 URL 解析器各自理解。
+// 纯函数、不读配置：开关（notify.appLinks）由调用方（lark-cards）判断。
+
+export type AppLinkKind = "item" | "decision" | "today";
+
+export const APP_SCHEME = "ownward";
+
+export function appLink(kind: "today"): string;
+export function appLink(kind: "item" | "decision", id: string): string;
+export function appLink(kind: AppLinkKind, id?: string): string {
+  if (kind === "today") return `${APP_SCHEME}://today`;
+  // 空 id 拼出来的 ownward://item/ 在 App 里只会打开一个找不到的页面——宁可让调用方当场炸
+  if (!id) throw new Error(`appLink(${kind}) 需要 id`);
+  const enc = encodeURIComponent(id);
+  return kind === "item" ? `${APP_SCHEME}://item/${enc}?view=chat` : `${APP_SCHEME}://decision/${enc}`;
+}
+
+/** 从一条工作台链接推出对应的 App 深链：`session=<id>` / `item=<id>` → item，`tab=today` → today，其余 null。
+ *  base = 工作台根地址（util.workbenchUrl("/")）：只认指向工作台的链接，入会 / 文档链接里碰巧带 session= 的不算。 */
+export function appLinkForWorkbenchUrl(url: string, base: string): string | null {
+  if (!base || !url.startsWith(base)) return null;
+  let u: URL;
+  try { u = new URL(url); } catch { return null; }
+  const id = u.searchParams.get("item") || u.searchParams.get("session");
+  if (id) return appLink("item", id);
+  if (u.searchParams.get("tab") === "today") return appLink("today");
+  return null;
+}

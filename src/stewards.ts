@@ -22,7 +22,11 @@ export interface StewardInfo {
   runningTaskCount: number;
   openActionCount: number;
   gitDirty?: boolean;
+  /** 主目录未提交改动数（gitDirty 时才有）：首页按片段渲染，各自命中界面词典 */
+  changes?: number;
   daysSinceLog?: number;
+  /** 工作日志超过 STALE_LOG_DAYS 没动：只是提示，不算「要人管」——休眠项目不该在首页亮黄灯 */
+  staleLog?: boolean;
 }
 
 export interface StewardDeps {
@@ -35,7 +39,7 @@ export interface StewardDeps {
   daysSinceLog?: (role: Role) => number | undefined;
 }
 
-/** 工作日志多久没动算「要人管」——收割每天都在跑，这么久没记录多半是项目被晾着了 */
+/** 工作日志多久没动算「晾着了」——收割每天都在跑，这么久没记录多半是项目在休眠（只提示，不升 attention） */
 export const STALE_LOG_DAYS = 5;
 const LOG_FILE_RE = /^\d{4}-\d{2}\.md$/;
 const DAY_MS = 86_400_000;
@@ -103,7 +107,7 @@ export async function listStewards(deps: StewardDeps = {}): Promise<StewardInfo[
   const git = deps.gitStatus || gitStatus;
   const logDays = deps.daysSinceLog || ((r: Role) => logAgeDays(r));
 
-  const running = tasks.filter((t) => t.status === "running" && t.kind !== "adopted");
+  const running = tasks.filter((t) => t.status === "running" && t.kind !== "adopted" && t.kind !== "role-main" && t.kind !== "org-main");
   const open = actions.filter((a) => a.state === "open");
   const taskById = new Map(tasks.map((t) => [t.id, t]));
 
@@ -115,8 +119,9 @@ export async function listStewards(deps: StewardDeps = {}): Promise<StewardInfo[
     const g = dir && existsSync(dir) ? await git(dir) : null;
     const gitDirty = g ? g.changes > 0 : undefined;
     const daysSinceLog = logDays(role);
-    const presence: StewardPresence = runningTaskCount ? "busy"
-      : gitDirty || openActionCount || (daysSinceLog !== undefined && daysSinceLog > STALE_LOG_DAYS) ? "attention" : "normal";
+    const staleLog = daysSinceLog !== undefined && daysSinceLog > STALE_LOG_DAYS;
+    // attention 只给「现在就能动手」的：待办行动、没提交的改动。日志久未更新是休眠，不是待办
+    const presence: StewardPresence = runningTaskCount ? "busy" : gitDirty || openActionCount ? "attention" : "normal";
     return {
       id: role.id, name: role.name, icon: role.icon, type: role.type,
       origin: role.origin === "auto" ? "auto" : role.origin === "domain" ? "domain" : "manual",
@@ -125,7 +130,9 @@ export async function listStewards(deps: StewardDeps = {}): Promise<StewardInfo[
       summary: stewardSummary({ runningTaskCount, openActionCount, daysSinceLog, gitDirty, changes: g?.changes }),
       runningTaskCount, openActionCount,
       ...(gitDirty !== undefined ? { gitDirty } : {}),
+      ...(gitDirty ? { changes: g?.changes || 1 } : {}),
       ...(daysSinceLog !== undefined ? { daysSinceLog } : {}),
+      ...(staleLog ? { staleLog } : {}),
     };
   }));
   // 稳定排序：同一档内保持 listRoles 的创建顺序，头像不会每分钟乱跳

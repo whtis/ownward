@@ -9,12 +9,19 @@ import { archiveRunnerEvents, RunnerCommandJournal, RunnerEventJournal } from ".
 import { KernelSessionService, onRunnerApprovalRequested, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
 import { effectiveSessionMigrationMode } from "./contracts.ts";
 import { cfg } from "../../util.ts";
+import { createBreaker } from "../../heartbeat-breaker.ts";
 import { inputForRunner, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant } from "./runner-consumer.ts";
 import { CLAUDE_PROVIDER_CAPABILITIES } from "../../providers/claude-code/protocol.ts";
 import { RunnerServer, type RunnerProvider } from "../../runner/server.ts";
 import { pruneBridgeCommands, SessionRunnerBridgeStore } from "./bridge-store.ts";
 import { createSessionService, SESSION_SERVICE_CACHE_LIMIT } from "../../session-service.ts";
+import { parseQueued, SessionInputQueueStore } from "./input-queue.ts";
 import { readInitialHistorySnapshot, writeInitialHistory } from "./initial-history.ts";
+
+function persistTestDispatch(root: string, body: any): void {
+  const { schemaVersion: _schema, acceptedAt: _at, kind: _kind, inputRef: _inputRef, inputSha256: _sha, inputBytes: _bytes, ...identity } = new RunnerCommandJournal(root).accept(body).record;
+  new RunnerEventJournal(root).append({ ...identity, type: "dispatching", eventId: `dispatch:${identity.commandId}`, at: new Date().toISOString() });
+}
 
 const roots: string[] = [];
 const fresh = () => { const root = mkdtempSync(join(tmpdir(), "ownward-kernel-session-")); roots.push(root); return root; };
@@ -99,40 +106,30 @@ describe("Kernel SessionService migration modes", () => {
     await expect(new KernelSessionService(root, { mode: "runner", taskIds: ["other"] }).state("older")).rejects.toMatchObject({ code: "SESSION_CANARY_NOT_GRANTED" });
   });
 
-  test("workbench off only restores existing legacy identity access", async () => {
-    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "task", mode: "claude-bg", cwd }])); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks/task.session.json"), JSON.stringify({ toolSessionId: "legacy-native", messages: [{ role: "assistant", text: "legacy" }] }));
-    const script = `
-      import {cfg} from ${JSON.stringify(join(process.cwd(), "src/util.ts"))};
-      import {handleWorkbench} from ${JSON.stringify(join(process.cwd(), "src/workbench.ts"))};
-      const call=async()=>{const u=new URL("http://localhost/api/dev/messages?id=task");return await (await handleWorkbench(new Request(u),u)).json()};
-      const send=async()=>{const u=new URL("http://localhost/api/dev/send");const r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:"task",text:"hello"})}),u);return {status:r.status,body:await r.json()}};
-      const status=async()=>{const u=new URL("http://localhost/api/system/session-runner-status");return await (await handleWorkbench(new Request(u),u)).json()};
-      cfg.architecture.sessionRunnerTaskIds=[]; cfg.architecture.sessionRunnerMode="off"; const off=await call();
-      cfg.architecture.sessionRunnerMode="runner"; const unavailable=await send();
-      cfg.architecture.sessionRunnerTaskIds=["other"]; const runnerStatus=await status(); const canaryOff=await call(); const canaryWrite=await send();
-      cfg.architecture.sessionRunnerMode="off"; const rollback=await call(); const rollbackWrite=await send();
-      console.log(JSON.stringify({off,unavailable,runnerStatus,canaryOff,canaryWrite,rollback,rollbackWrite}));`;
-    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: process.cwd(), env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" }); const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]); expect(code, err).toBe(0); const result = JSON.parse(out.trim().split("\n").at(-1)!);
-    expect(result.off.messages[0].text).toBe("legacy"); expect(result.unavailable.status).toBe(503); expect(result.unavailable.body).toMatchObject({ ok: false, errorCode: "RUNNER_UNAVAILABLE" }); expect(result.unavailable.body.commandId).toBeString(); expect(result.unavailable.body.msg).toContain("Runner"); expect(result.runnerStatus).toMatchObject({ canary: { count: 1 }, runner: { ok: false, errorCode: "RUNNER_UNAVAILABLE" } }); expect(JSON.stringify(result.runnerStatus)).not.toContain("other"); expect(result.canaryOff.messages[0].text).toBe("legacy"); expect(result.canaryWrite).toMatchObject({ status: 409, body: { errorCode: "SESSION_RUNNER_DRAIN_REQUIRED" } }); expect(result.rollback.messages[0].text).toBe("legacy"); expect(result.rollbackWrite.status).toBe(409);
-  });
-  test("off fails closed instead of reopening legacy mutations when SessionRepository is corrupt", async () => {
-    const root = fresh(), cwd = join(root, "repo"), extra = join(root, "extra"); mkdirSync(cwd); mkdirSync(extra); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "task", mode: "codex-bg", cwd }])); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks/task.codex.json"), JSON.stringify({ rolloutId: "rollout", home: "codex", cwd })); writeFileSync(join(root, "sessions.json"), "{");
-    const script = `import {cfg} from ${JSON.stringify(join(process.cwd(), "src/util.ts"))};import {adoptCodexSession} from ${JSON.stringify(join(process.cwd(), "src/codex-session.ts"))};import {handleWorkbench} from ${JSON.stringify(join(process.cwd(), "src/workbench.ts"))};cfg.architecture.sessionRunnerMode="off";cfg.architecture.sessionRunnerTaskIds=[];adoptCodexSession("task",${JSON.stringify(cwd)},"codex","rollout",[]);const post=async(path,body)=>{const u=new URL("http://localhost"+path),r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}),u);return {status:r.status,body:await r.json()}};console.log(JSON.stringify({dir:await post("/api/dev/add-dir",{id:"task",dir:${JSON.stringify(extra)}}),access:await post("/api/dev/set-access",{id:"task",full:true}),control:await post("/api/dev/control",{id:"task",action:"release"}),interrupt:await post("/api/dev/interrupt",{id:"task"}),decision:await post("/api/dev/decision",{id:"task",requestId:"missing",allow:true})}))`;
-    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: process.cwd(), env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" }); const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]); expect(code, err).toBe(0); const result = JSON.parse(out.trim().split("\n").at(-1)!);
-    expect([result.dir,result.access,result.control,result.interrupt,result.decision].every((x:any)=>x.status===400)).toBeTrue();expect(JSON.stringify(result)).toContain("sessions.json");
-  });
-
-  test("corrupt Runner journal fails closed even when SessionRepository identity is unavailable", async () => {
-    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "task", mode: "codex-bg", cwd }])); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks/task.codex.json"), JSON.stringify({ rolloutId: "rollout", home: "codex", cwd })); writeFileSync(join(root, "sessions.json"), "{"); mkdirSync(join(root, "runner")); writeFileSync(join(root, "runner/commands.jsonl"), "{broken}\n");
-    const script = `import {cfg} from ${JSON.stringify(join(process.cwd(), "src/util.ts"))};import {handleWorkbench} from ${JSON.stringify(join(process.cwd(), "src/workbench.ts"))};cfg.architecture.sessionRunnerMode="off";cfg.architecture.sessionRunnerTaskIds=[];const u=new URL("http://localhost/api/dev/interrupt"),r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:"task"})}),u);console.log(JSON.stringify({status:r.status,body:await r.json()}))`;
-    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: process.cwd(), env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" }); const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]); expect(code, err).toBe(0); const result=JSON.parse(out.trim().split("\n").at(-1)!);expect(result.status).toBe(400);expect(result.body.ok).toBeFalse();
+  test("off mode fails closed with LEGACY_BACKEND_REMOVED across reads and mutations (batch 1)", async () => {
+    const root = fresh(); seed(root);
+    const off = new KernelSessionService(root, { mode: "off" });
+    const calls: (() => Promise<unknown>)[] = [
+      () => off.state("task"),
+      () => off.states(["task"]),
+      () => off.send("task", { text: "hello" }),
+      () => off.resume("task", { text: "hello" }),
+      () => off.interrupt("task"),
+      () => off.respondApproval("task", "request", { allow: true }),
+      () => off.addDirectory("task", root),
+      () => off.acquireControl("task", "ownward"),
+      () => off.setAccess("task", "workspace"),
+      () => off.newSession("task"),
+      () => off.removeQueued("task", "q1"),
+    ];
+    for (const call of calls) await expect(call()).rejects.toMatchObject({ code: "LEGACY_BACKEND_REMOVED" });
   });
 
   test("invalid migration mode fails at construction", () => { const root = fresh(); expect(() => new KernelSessionService(root, { mode: "invalid" as any })).toThrow("未知 sessionRunnerMode"); });
 
-  test("shared nativeRef keeps the caller task alias instead of forwarding taskIds[0]", async () => {
-    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "older", mode: "claude-bg", cwd }, { id: "newer", mode: "claude-bg", cwd }])); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks/older.session.json"), JSON.stringify({ toolSessionId: "shared", messages: [{ role: "assistant", text: "older" }] })); writeFileSync(join(root, "tasks/newer.session.json"), JSON.stringify({ toolSessionId: "shared", messages: [{ role: "assistant", text: "newer" }] })); new SessionRepository(root).reconcile();
-    const script = `import {KernelSessionService} from ${JSON.stringify(join(process.cwd(), "src/kernel/sessions/service.ts"))};console.log(JSON.stringify(await new KernelSessionService(${JSON.stringify(root)},{mode:"off"}).state("newer")))`; const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: process.cwd(), env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" }); const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]); expect(code, err).toBe(0); expect(JSON.parse(out.trim().split("\n").at(-1)!).messages).toEqual([{ role: "assistant", text: "newer" }]);
+  test("off mode state never falls back to legacy sidecars after engine removal (batch 1)", async () => {
+    const root = fresh(); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "newer", mode: "claude-bg", cwd: root }])); writeFileSync(join(root, "tasks/newer.session.json"), JSON.stringify({ toolSessionId: "shared", messages: [{ role: "assistant", text: "newer" }] }));
+    await expect(new KernelSessionService(root, { mode: "off" }).state("newer")).rejects.toMatchObject({ code: "LEGACY_BACKEND_REMOVED" });
   });
 
   test("create/adopt return stable DTO and enforce Kernel cwd grants", async () => {
@@ -275,7 +272,7 @@ describe("Kernel SessionService migration modes", () => {
 
   test("Runner submit produces one stable accepted Run and never guesses provider from task mode", async () => {
     const root = fresh(), { session } = seed(root, "codex"), calls: any[] = [];
-    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); return { kind: "accepted" }; }, close() {} };
+    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); persistTestDispatch(root, body); return { kind: "accepted", body: { commandId: body.commandId } }; }, close() {} };
     const ids = ["command-1", "run-1"]; const consumer = new RunnerSessionConsumer(root, () => fake, () => ids.shift()!);
     expect(await consumer.submit("task", session, "start-run", { text: "x" })).toEqual({ commandId: "command-1", runId: "run-1" });
     expect(calls).toHaveLength(1); expect(calls[0]).toMatchObject({ providerId: "codex", sessionId: session.id });
@@ -291,7 +288,7 @@ describe("Kernel SessionService migration modes", () => {
 
   test("daemon restart resumes strictly from persisted nativeRef/providerId", async () => {
     const root = fresh(), { cwd } = seed(root, "codex"); new SessionRepository(root).bind({ taskId: "task", providerId: "codex", nativeRef: "00000000-0000-4000-8000-000000000001", cwd }); const calls: any[] = [];
-    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); return { kind: "accepted" }; }, close() {} };
+    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); persistTestDispatch(root, body); return { kind: "accepted", body: { commandId: body.commandId } }; }, close() {} };
     const restarted = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => fake));
     await restarted.resume("task", { text: "continue" });
     expect(calls[0]).toMatchObject({ kind: "resume-run", providerId: "codex", sessionId: "task" });
@@ -347,9 +344,12 @@ describe("Kernel SessionService migration modes", () => {
 
   test("接力换引擎时角色记忆跟着走：接力 prompt 带上首条消息里的信封，但会话里照样看不到记忆正文", async () => {
     const { wrapRoleContext } = await import("../../role-context.ts");
+    const { wrapRoleSkill } = await import("../../skills/role-envelope.ts");
     const root = fresh(), cwd = join(root, "repo"), repo = new SessionRepository(root); mkdirSync(cwd);
     const original = repo.reserve({ taskId: "task", providerId: "claude", cwd });
-    const text = wrapRoleContext({ id: "owner-x", name: "x Owner", projects: ["x"] }, "SECRET_ROLE_MEMORY") + "修登录页闪退", input = JSON.stringify({ text, images: [] });
+    const text = wrapRoleContext({ id: "owner-x", name: "x Owner", projects: ["x"] }, "SECRET_ROLE_MEMORY")
+      + wrapRoleSkill({ versionId: "v1", name: "fixture", markdown: "REVOKED_SKILL_CONTEXT" }) + "修登录页闪退";
+    const input = JSON.stringify({ text, images: [] });
     const identity = { commandId: "first-cmd", runId: "first-run" }, bridge = new SessionRunnerBridgeStore(root);
     bridge.reserve({ taskId: "task", sessionId: original.id, providerId: "claude", kind: "start-run", serializedInput: input, identity });
     new RunnerCommandJournal(root).accept({ ...identity, kind: "start-run", sessionId: original.id, providerId: "claude", input });
@@ -361,8 +361,10 @@ describe("Kernel SessionService migration modes", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("SECRET_ROLE_MEMORY");                    // 新 Provider 拿得到角色记忆
     expect(sent[0]).toContain("你正在接手另一个 Provider");
+    expect(sent[0]).not.toContain("REVOKED_SKILL_CONTEXT");
     const state = await service.state("task");
     expect(JSON.stringify(state)).not.toContain("SECRET_ROLE_MEMORY");  // 人看到的会话里仍然没有记忆正文
+    expect(JSON.stringify(state)).not.toContain("REVOKED_SKILL_CONTEXT");
   });
 
   test("Runner read falls back to durable local state when the socket is unavailable", async () => {
@@ -427,6 +429,98 @@ describe("Kernel SessionService migration modes", () => {
     await expect(new RunnerSessionConsumer(root, () => rejected, () => "known-command").submit("task", session, "add-dir", { dir: cwd })).rejects.toMatchObject({ code: "RUNNER_COMMAND_CONFLICT", outcomeUnknown: false });
   });
 
+  test("pre-accept /new rejection closes the bridge and preserves native history and the queue", async () => {
+    const root = fresh(), { cwd } = seed(root), repo = new SessionRepository(root);
+    repo.bind({ taskId: "task", providerId: "claude", nativeRef: "old-ref", cwd });
+    const queue = new SessionInputQueueStore(root), item = parseQueued("keep draft"); queue.push("task", item);
+    const fake: any = { request: async () => { throw Object.assign(new Error("paused"), { code: "RUNNER_BREAKER_PAUSED" }); }, close() {} };
+    const service = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => fake));
+    await expect(service.newSession("task")).rejects.toMatchObject({ code: "RUNNER_BREAKER_PAUSED", outcomeUnknown: false });
+    expect(repo.getByTaskId("task")).toMatchObject({ nativeRef: "old-ref" });
+    expect(repo.getByTaskId("task")?.pendingHistoryReset).toBeUndefined();
+    expect(queue.list("task")).toEqual([item]);
+    expect(new SessionRunnerBridgeStore(root).list("task")).toMatchObject([{ kind: "new-session", terminal: true, disposition: "rejected", errorCode: "RUNNER_BREAKER_PAUSED" }]);
+    expect(new RunnerCommandJournal(root).readStrict()).toHaveLength(0);
+  });
+
+  test("lost IPC acknowledgement recovers an exact durable receipt and retry does not resubmit", async () => {
+    const root = fresh(); seed(root); let writes = 0;
+    const client: any = {
+      async request(_kind: string, body: any) {
+        writes++;
+        persistTestDispatch(root, body);
+        throw Object.assign(new Error("ack lost"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" });
+      }, close() {},
+    };
+    const service = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => client));
+    const input = { text: "run once", clientMutationId: "lost-ack" };
+    const accepted = await service.send("task", input);
+    expect(accepted).toMatchObject({ queued: false, commandId: expect.any(String), runId: expect.any(String) });
+    expect(await service.send("task", input)).toEqual(accepted);
+    expect(writes).toBe(1);
+    expect(readRunJournalStrict(root)).toMatchObject([{ type: "command-accepted", commandId: accepted.commandId }]);
+  });
+
+  test("a possibly accepted multi-input batch persists across polls and does not replay", async () => {
+    const root = fresh(); seed(root); const queue = new SessionInputQueueStore(root), bridge = new SessionRunnerBridgeStore(root);
+    const first = parseQueued("first"), second = parseQueued("second"), later = parseQueued("/later");
+    for (const item of [first, second, later]) queue.push("task", item);
+    let writes = 0;
+    const client: any = { async request() { writes++; throw Object.assign(new Error("ack lost"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" }); }, async queryCommand() { return { body: { events: [] } }; }, close() {} };
+    const consumer = new RunnerSessionConsumer(root, () => client);
+    const firstService = new KernelSessionService(root, { mode: "runner" }, consumer);
+    await firstService.resumePending();
+    for (let i = 0; i < 50 && writes === 0; i++) await Bun.sleep(5);
+    const command = bridge.list("task")[0];
+    expect(queue.pendingBatch("task")).toMatchObject({ commandId: command.commandId, items: [first, second] });
+    expect(queue.list("task")).toEqual([later]);
+    const restarted = new KernelSessionService(root, { mode: "runner" }, consumer);
+    expect(await restarted.removeQueued("task", first.id)).toMatchObject({ removed: false });
+    expect(await restarted.removeQueued("task", later.id)).toMatchObject({ removed: true });
+    await restarted.resumePending();
+    await restarted.state("task");
+    expect(writes).toBe(1);
+    expect(readRunJournalStrict(root)).toHaveLength(0);
+  });
+
+  test("targeted interrupt refuses a stale command or Run ID with a new active turn", async () => {
+    const root = fresh(); seed(root); const runs = new RunRepository(root);
+    const now = new Date().toISOString();
+    for (const [type, id] of [["command-accepted", "a"], ["run-started", "s"]] as const) runs.append({ schemaVersion: 1, eventId: id, type, at: now, taskId: "task", sessionId: "task", providerId: "claude", runId: "next-run", commandId: "next-command" });
+    let target: string | undefined;
+    const runner: any = { async interrupt(_session: unknown, runId: string, receipt: unknown) { target = runId; return receipt; }, async waitTerminal() {} };
+    const service = new KernelSessionService(root, { mode: "runner" }, runner);
+    for (const stale of ["previous-run", "previous-command"]) await expect(service.interrupt("task", stale)).rejects.toMatchObject({ code: "SESSION_RUN_CHANGED" });
+    expect(target).toBeUndefined();
+    await service.interrupt("task", "next-command");
+    expect(target).toBe("next-run");
+  });
+
+  test("4f9b34c phantom launch and paused queue can be drained and retracted independently", async () => {
+    const root = fresh(); seed(root);
+    const server = new RunnerServer(root, () => { throw new Error("should not run"); });
+    const breaker = createBreaker(join(root, "heartbeat"));
+    breaker.noteFailure("runner", "401 unauthorized");
+    const bridge = new SessionRunnerBridgeStore(root), queue = new SessionInputQueueStore(root);
+    const command = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "first", clientMutationId: "assistant:first" }).command;
+    const item = parseQueued("never auto-send me", [], "assistant:next", true); queue.push("task", item);
+    new RunRepository(root).append({ schemaVersion: 1, eventId: `runner:accepted:${command.commandId}`, type: "command-accepted", at: command.createdAt, commandId: command.commandId, runId: command.runId, taskId: "task", sessionId: "task", providerId: "claude" });
+    const file = join(root, "session-runner-bridge.json"), raw = JSON.parse(readFileSync(file, "utf8"));
+    raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw));
+    server.start();
+    try {
+      const service = new KernelSessionService(root, { mode: "runner" });
+      await expect(service.interrupt("task", command.runId)).rejects.toMatchObject({ code: "SESSION_RUN_CHANGED" });
+      expect((await service.state("task")).queued).toMatchObject([{ id: item.id }]);
+      expect(await service.removeQueued("task", item.id)).toMatchObject({ removed: true });
+      await expect(service.drainUnknown({ sessionId: "task", commandId: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).resolves.toMatchObject({ outcome: "unknown-outcome" });
+      expect(bridge.list("task")).toMatchObject([{ terminal: true, disposition: "unknown-outcome" }]);
+      expect(new RunnerCommandJournal(root).readStrict()).toHaveLength(0);
+      expect(new RunnerEventJournal(root).readStrict()).toHaveLength(0);
+      expect(readFileSync(join(root, "session-drain-audit.jsonl"), "utf8")).toContain("kernel-reservation-only");
+    } finally { server.stop(); }
+  });
+
   test("explicit aged drain records unknown outcome without deleting evidence", async () => {
     const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root), reserved = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt", identity: { commandId: "stuck-command", runId: "stuck-run" } }).command, file = join(root, "session-runner-bridge.json"); const raw = JSON.parse(readFileSync(file, "utf8")); raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw)); const service = new KernelSessionService(root, { mode: "off" });
     await expect(service.drainUnknown({ sessionId: "task", commandId: reserved.commandId, confirm: "wrong" })).rejects.toMatchObject({ code: "SESSION_DRAIN_CONFIRM_REQUIRED" });
@@ -452,6 +546,19 @@ describe("Kernel SessionService migration modes", () => {
       await expect(service.drainUnknown({ sessionId: "task", commandId: receipt.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).rejects.toMatchObject({ code: "SESSION_DRAIN_ACTIVE" });
       expect(new SessionRunnerBridgeStore(root).list("task")[0].terminal).toBe(false);
     } finally { release(); await Bun.sleep(20); server.stop(); }
+  });
+
+  test("drain verifies age and does not treat a missing socket with a live lock as unowned", async () => {
+    const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root);
+    const command = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt" }).command;
+    const service = new KernelSessionService(root, { mode: "off" });
+    const input = { sessionId: "task", commandId: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" };
+    await expect(service.drainUnknown(input)).rejects.toMatchObject({ code: "SESSION_DRAIN_TOO_RECENT" });
+    const file = join(root, "session-runner-bridge.json"), raw = JSON.parse(readFileSync(file, "utf8"));
+    raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw));
+    mkdirSync(join(root, "runner", ".instance-lock"), { recursive: true });
+    await expect(service.drainUnknown(input)).rejects.toMatchObject({ code: "SESSION_DRAIN_RUNNER_UNVERIFIED" });
+    expect(bridge.list("task")[0].terminal).toBe(false);
   });
 
   test("Runner control lease is durable while active Run prevents ownership races", async () => {
@@ -604,7 +711,7 @@ describe("normalized Runner event projection", () => {
 
   test("first/follow-up/failure/interruption each remain exactly one Run", async () => {
     const root = fresh(), { session } = seed(root), calls: any[] = [], ids = ["c1", "r1", "c2", "r2", "c3", "r3"];
-    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); return { kind: "accepted" }; }, close() {} };
+    const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); persistTestDispatch(root, body); return { kind: "accepted", body: { commandId: body.commandId } }; }, close() {} };
     const consumer = new RunnerSessionConsumer(root, () => fake, () => ids.shift()!);
     for (const [kind, terminal] of [["start-run", "completed"], ["send-input", "failed"], ["send-input", "interrupted"]] as const) {
       const receipt = await consumer.submit("task", session, kind, { text: kind });

@@ -14,7 +14,18 @@ export async function runnerBuildIdentity(root = process.cwd()): Promise<string>
   for (const file of files) { hasher.update(relative(root, file)); hasher.update("\0"); hasher.update(await Bun.file(file).arrayBuffer()); hasher.update("\0"); }
   // Provider config is part of Runner behavior. Hash only that subtree so an
   // unrelated dashboard preference does not restart a live Runner.
-  let providers:Record<string,unknown>={};for(const name of["config.default.json","config.json"]){try{const value=JSON.parse(readFileSync(resolve(root,name),"utf8"));if(value?.providers&&typeof value.providers==="object"&&!Array.isArray(value.providers))providers={...providers,...value.providers};}catch{}}
+  let providers:Record<string,unknown>={};
+  const cfgRoot = process.env.OWNWARD_CONFIG_ROOT ? resolve(process.env.OWNWARD_CONFIG_ROOT) : root;
+  const overlay = process.env.OWNWARD_V4_OVERLAY ? resolve(process.env.OWNWARD_V4_OVERLAY) : "";
+  const candidates = [resolve(root, "config.default.json"), resolve(cfgRoot, "config.json"), ...(overlay ? [overlay] : [])];
+  for (const file of candidates) {
+    try {
+      const value = JSON.parse(readFileSync(file, "utf8"));
+      if (value?.providers && typeof value.providers === "object" && !Array.isArray(value.providers)) {
+        providers = { ...providers, ...value.providers };
+      }
+    } catch {}
+  }
   hasher.update("providers-config\0");hasher.update(JSON.stringify(Object.fromEntries(Object.entries(providers).sort(([a],[b])=>a.localeCompare(b)))));hasher.update("\0");
   return hasher.digest("hex");
 }

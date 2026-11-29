@@ -73,6 +73,13 @@ export function parseClaudeSendInput(input: string): ClaudeSendInput {
   if (hasRecovery && (raw.cwd === undefined || raw.options === undefined || raw.nativeRef === undefined)) throw new Error("恢复续聊必须同时提供 cwd/options/nativeRef");
   return { text: text(raw.text, "text"), images: parseImages(raw.images), ...(hasRecovery ? { cwd: absolute(raw.cwd, "cwd"), options: parseClaudeOptions(raw.options), nativeRef: text(raw.nativeRef, "nativeRef", 512) } : {}) };
 }
+/** can_use_tool 的答复体（写进 control_response.response）。只有 behavior / updatedInput / message——**不带 updatedPermissions**：
+ *  remember（session / global）在 CLI 侧不落任何「总是允许」，CLI 下次照样经 can_use_tool 来问；记住只由 Kernel 的规则表负责
+ *  （ApprovalService.decide → rememberRules，放行时 matchRule 每段都要命中）。CLI 自己记了的话，Kernel 的高危限制、
+ *  每段都要命中、策略的「问人」硬门全都顶不住（评审第 12 条核查结论，测试钉在 protocol.test.ts） */
+export function claudeApprovalResponse(parsed: ClaudeApprovalInput, pendingInput: unknown): { behavior: "allow"; updatedInput: unknown } | { behavior: "deny"; message: string } {
+  return parsed.response === "allow" ? { behavior: "allow", updatedInput: parsed.updatedInput ?? pendingInput } : { behavior: "deny", message: parsed.message || "用户拒绝" };
+}
 export function parseClaudeApprovalInput(input: string): ClaudeApprovalInput {
   const raw = JSON.parse(input) as unknown;
   if (!plain(raw)) throw new Error("approval input 非法"); exact(raw, ["targetRunId", "response", "updatedInput", "message", "remember"], "approval input");

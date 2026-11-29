@@ -342,6 +342,7 @@ function readAudit(): DecisionAudit[] {
 
 export interface TaskGitContext {
   cwd: string;
+  workspaceKind?: "scratch";
   startHead?: string;
   gitIdentity?: GitIdentity;
 }
@@ -414,6 +415,7 @@ async function ownerCommitStats(cwd: string, commits: GitCommit[]): Promise<{ te
 export async function gitSnapshot(context: TaskGitContext): Promise<GitInfo> {
   const { cwd, startHead } = context;
   const blank: GitInfo = { status: "error", base: "", diffStat: "", commits: "", untracked: [] };
+  if (context.workspaceKind === "scratch") return { ...blank, status: "not-a-repo" };
   // 目录已不存在（worktree 被清）：git-error，别误报「无改动」
   if (!cwd || !existsSync(cwd)) return blank;
 
@@ -522,8 +524,8 @@ async function tryWriteFlight(task: WorkTask): Promise<string> {
   let messages = state?.messages || [];
   if (!messages.length) messages = fallbackMessages(task);
 
-  const git = await gitSnapshot({ cwd: task.cwd, startHead: task.startHead, gitIdentity: task.gitIdentity });
-  const scope = scopeOf(task.cwd);
+  const git = await gitSnapshot({ cwd: task.cwd, startHead: task.startHead, gitIdentity: task.gitIdentity, workspaceKind: task.workspaceKind });
+  const scope = task.roleScope !== undefined && ALL_SCOPES.includes(task.roleScope as Scope) ? task.roleScope as Scope : scopeOf(task.cwd);
   const record = assembleFlightRecord({
     task: { id: task.id, project: task.project, branch: task.branch, backend: state?.backend },
     canonicalTask: task.task,

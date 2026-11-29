@@ -1,0 +1,334 @@
+// 「今日」页 = 个人每日总览 + 角色定时排期（DESIGN.md §7）。
+// 默认「总览」只留非工作类的个人行动项（记忆候选 / 消息回复 / 论证拍板）、待审草稿、助理观察，以及右栏 日程 / 今天已收口；
+// 工作台待处理件数与角色定时任务状态收成顶部单行直达条，不再和「工作」页或「定时排期」页签重复铺两遍。
+// 由 app.tsx import() 懒加载（单独一个 chunk）；Projects 等导出仍供大管家今日简报复用。
+import { useEffect, useState } from "preact/hooks";
+import { postResult } from "../api.ts";
+import { dayKey } from "../calendar/model.ts";
+import { useCalendar, useNow } from "../calendar/store.ts";
+import { safeUrl } from "../conversation/md.ts";
+import { lang, locale, t } from "../i18n.ts";
+import { noteRoute } from "../notes/path.ts";
+import { navigate, route, TODAY_CALENDAR } from "../router.ts";
+import { lazyPage } from "../lazy.tsx";
+import { daemonState, inboxRev } from "../state.ts";
+import { pendingDecisions } from "../state/decisions.ts";
+import { toast } from "../state/toast.ts";
+import { setFilter, workError, workItems } from "../state/work.ts";
+import { ageText, currentTimeZone, durationText, formatTime } from "../time.ts";
+import type { ActionView } from "../types.ts";
+import { Card, SectionHead } from "./bits.tsx";
+import { ConfirmButton } from "./ConfirmButton.tsx";
+import {
+  doneToday, isGoalsAction, needsSummary, nextMeetingIn, type NeedsSummary, personalNeeds, PROJECTS_SHOW, projectParts, projectRows,
+  routineDue, scheduleRows, tzCity, type ProjectRow, type WorkItemX,
+} from "./model.ts";
+import { NeedsYou } from "./NeedsYou.tsx";
+import { loadToday, meetings, setActionState, today } from "./store.ts";
+
+const hm = (iso: string) => formatTime(iso, "time");
+const nowHm = () => formatTime(Date.now(), "time");
+const dot = " · ";
+
+/** 「11 月 4 日 周三」（中文按画板的空格排法）/ 英文交给 Intl */
+export function headDate(): string {
+  const f = new Intl.DateTimeFormat(locale, { month: "long", day: "numeric", weekday: "short", timeZone: currentTimeZone() });
+  if (lang !== "zh") return f.format(new Date());
+  const p: Record<string, string> = {};
+  for (const x of f.formatToParts(new Date())) if (x.type !== "literal") p[x.type] = x.value;
+  return `${(p.month || "").replace("月", "")} 月 ${p.day || ""} 日 ${p.weekday || ""}`;
+}
+
+const Calendar = lazyPage(() => import("../calendar/CalendarPage.tsx").then((m) => m.CalendarPage));
+
+function Head({ calendar }: { calendar: boolean }) {
+  const m = meetings.value, next = calendar || m.loading ? null : nextMeetingIn(m.items, Date.now());
+  const city = tzCity(daemonState.value?.timezone, lang === "zh");
+  const bits = [city, next ? (next.ms < 60_000 ? t("下一场会马上开始") : t("距下一场会 {0}", durationText(next.ms, t))) : ""].filter(Boolean);
+  return (
+    <header class="nx-td-head">
+      <div class="nx-td-head-main">
+        <h1 id="nx-td-title" class="nx-td-date">{headDate()}</h1>
+        {bits.length > 0 && <span class="nx-td-sub" data-upcoming={next ? "true" : undefined}>{bits.join(dot)}</span>}
+      </div>
+      <div class="nx-td-head-acts">
+        <div class="nx-segctl nx-td-view" role="group" aria-label={t("今日")}>
+          <button type="button" data-view="todos" data-on={!calendar ? "true" : undefined} aria-pressed={!calendar} onClick={() => navigate({ todayView: null })}>{t("总览")}</button>
+          <button type="button" data-view="calendar" data-on={calendar ? "true" : undefined} aria-pressed={calendar} onClick={() => navigate(TODAY_CALENDAR)}>{t("定时排期")}</button>
+        </div>
+        {!calendar && <><QuickNote />
+          <button type="button" class="nx-btn sm ghost" onClick={() => loadToday()}>{t("刷新")}</button></>}
+      </div>
+    </header>
+  );
+}
+
+export function QuickNote() {
+  const [open, setOpen] = useState(false), [text, setText] = useState(""), [busy, setBusy] = useState(false);
+  const submit = async () => {
+    if (!text.trim()) return;
+    setBusy(true);
+    const r = await postResult("/api/vault/append-today", { text });
+    setBusy(false);
+    toast(r.ok ? (r as { msg?: string }).msg || t("已记下") : r.msg, r.ok ? "info" : "bad");
+    if (r.ok) { setText(""); setOpen(false); }
+  };
+  if (!open) return <button type="button" class="nx-btn sm" title={t("记一条到今天的 Ownward 流水（与分流 / 通知同一份日志；不进日报）")} onClick={() => setOpen(true)}>{t("随手记")}</button>;
+  return (
+    <form class="nx-td-note" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <input class="nx-search" autoFocus value={text} placeholder={t("随手记一条，进今天的 Ownward 流水（不进日报）")} onInput={(e) => setText((e.currentTarget as HTMLInputElement).value)} onKeyDown={(e) => { if (e.key === "Escape") setOpen(false); }} />
+      <button type="submit" class="nx-btn sm primary" disabled={busy || !text.trim()}>{t("记下")}</button>
+      <button type="button" class="nx-btn sm ghost" onClick={() => setOpen(false)}>{t("取消")}</button>
+    </form>
+  );
+}
+
+/* ---------------- 待你审的草稿 ---------------- */
+
+function DraftGoals({ a }: { a: ActionView }) {
+  const confirm = async () => {
+    const r = await postResult("/api/memory/goals/confirm", {});
+    toast(r.ok ? (r as { msg?: string }).msg || t("已确认本周目标") : r.msg, r.ok ? "info" : "bad");
+    await loadToday({ quiet: true });
+  };
+  return (
+    <Card glyph="doc" dataKind="goals" title={a.title} why={a.reason}
+      acts={<>
+        {a.ref?.note && <button type="button" class="nx-btn sm" onClick={() => navigate(noteRoute(String(daemonState.value?.vaultRoot || ""), a.ref.note!))}>{t("打开笔记")}</button>}
+        <button type="button" class="nx-btn sm" onClick={confirm}>{t("沿用上周目标")}</button>
+        <ConfirmButton cls="nx-btn sm ghost" label={t("本周不提醒")} ask={t("这周不再提醒确认目标？")} onConfirm={() => setActionState(a.id, "dismissed")} />
+      </>} />
+  );
+}
+
+export function Drafts() {
+  const d = today.value;
+  if (d.loading) return null;
+  const goals = d.actions.filter((a) => isGoalsAction(a) && (a.state === "open" || a.state === "snoozed"));
+  if (!goals.length) return null;
+  return (
+    <section class="nx-td-sec" id="nx-td-drafts" aria-labelledby="nx-td-drafts-t">
+      <SectionHead id="nx-td-drafts-t" label={t("待你审的草稿")} count={goals.length} />
+      {goals.map((a) => <DraftGoals key={a.id} a={a} />)}
+    </section>
+  );
+}
+
+/* ---------------- 右栏 ---------------- */
+
+export function Schedule() {
+  const d = today.value, m = meetings.value;
+  const rows = d.loading ? [] : scheduleRows(m.items, d.routines.filter((r) => !routineDue(r)), hm, safeUrl, nowHm());
+  const nextIdx = rows.findIndex((r) => !r.ended);
+  return (
+    <section class="nx-td-sec" id="nx-td-schedule" aria-labelledby="nx-td-sch-t">
+      <SectionHead id="nx-td-sch-t" label={t("日程")} count={rows.length || ""} />
+      <div class="nx-td-evs">
+        {rows.map((r, i) => (
+          <div class="nx-td-ev" data-ended={r.ended ? "true" : undefined} data-next={i === nextIdx ? "true" : undefined} key={`${r.kind}-${r.key}-${r.title}`}>
+            <span class="nx-td-ev-t">{r.when}</span>
+            <div class="nx-td-ev-body">
+              <div class="nx-td-ev-ti">{r.title}</div>
+              <div class="nx-td-ev-me">
+                {r.kind === "meeting" ? <>
+                  {r.ended ? t("已结束") : r.end ? `${r.when}–${r.end}` : r.when}
+                  {r.platform && <>{dot}{t(r.platform)}</>}
+                  {!r.ended && r.joinUrl && <>{dot}<a href={r.joinUrl} target="_blank" rel="noopener">{t("入会")}</a></>}
+                  {r.docUrl && <>{dot}<a href={r.docUrl} target="_blank" rel="noopener">{t("材料")}</a></>}
+                </> : <>
+                  {t(r.written ? "已写入" : r.skipped ? "已跳过" : "周期职责")}
+                  {r.docUrl && <>{dot}<a href={r.docUrl} target="_blank" rel="noopener">{t("文档")}</a></>}
+                </>}
+              </div>
+            </div>
+          </div>
+        ))}
+        {d.loading ? <div class="nx-td-ev-note">{t("正在载入…")}</div> : m.loading ? <div class="nx-td-ev-note">{t("正在读取今日日历…")}</div> : m.error ? <div class="nx-td-ev-note" title={m.error}>{t("日历暂时不可用")}</div> : null}
+        {!d.loading && !m.loading && !rows.length && !m.error && <div class="nx-td-ev-note">{t("今天没有安排")}</div>}
+      </div>
+    </section>
+  );
+}
+
+/** 项目跨角色：复用全局工作列表的精确项目筛选，不猜哪个角色负责。 */
+function openProject(r: ProjectRow) { setFilter({ query: "", project: r.name, role: "", mode: "all" }); navigate({ tab: "work", item: "work-library" }); }
+
+export function Projects() {
+  const [open, setOpen] = useState(false);
+  const { rows, total } = projectRows(workItems.value?.items as WorkItemX[] | undefined, today.value.stewards);
+  if (!rows.length) return null;
+  const shown = open ? rows : rows.slice(0, PROJECTS_SHOW), rest = rows.length - PROJECTS_SHOW;
+  return (
+    <section class="nx-td-sec" id="nx-td-projects" aria-labelledby="nx-td-proj-t">
+      <SectionHead id="nx-td-proj-t" label={t("项目")} count={t("{0} / {1} 有动静", rows.length, Math.max(total, rows.length))} />
+      <div class="nx-td-evs">
+        {shown.map((r) => (
+          <button type="button" class="nx-td-ev nx-td-ev-btn" key={r.name} onClick={() => openProject(r)}>
+            <div class="nx-td-ev-body">
+              <div class="nx-td-ev-ti">{r.name}</div>
+              <div class="nx-td-ev-me">{projectParts(r).map(([k, n], i) => <span key={k}>{i > 0 && dot}{t(k, n)}</span>)}</div>
+            </div>
+            {r.changes > 0 && <span class="nx-td-ev-r nx-td-mono">{t("{0} 未提交", r.changes)}</span>}
+          </button>
+        ))}
+        {rest > 0 && <button type="button" class="nx-link nx-td-more" onClick={() => setOpen(!open)}>{open ? t("收起") : t("还有 {0} 个 ›", rest)}</button>}
+      </div>
+    </section>
+  );
+}
+
+const ROUTINE_SHOW = 5;
+
+export function RoutineReports() {
+  const [open, setOpen] = useState(false);
+  const autoItems = ((workItems.value?.items || []) as WorkItemX[])
+    .filter((it) => it.automated && it.column !== "needs-you")
+    .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+  if (!autoItems.length) return null;
+  const byTitle = new Map<string, { item: WorkItemX; count: number }>();
+  for (const it of autoItems) {
+    const key = `${it.who?.roleId || ""}::${it.headline || it.title}`;
+    const prev = byTitle.get(key);
+    if (prev) prev.count++;
+    else byTitle.set(key, { item: it, count: 1 });
+  }
+  const rows = [...byTitle.values()];
+  const shown = open ? rows : rows.slice(0, ROUTINE_SHOW), rest = rows.length - ROUTINE_SHOW;
+  return (
+    <section class="nx-td-sec" id="nx-td-routines" aria-labelledby="nx-td-routines-t">
+      <SectionHead id="nx-td-routines-t" label={t("例行回报")} count={rows.length} />
+      <div class="nx-td-evs">
+        {shown.map(({ item: it, count }) => (
+          <button type="button" class="nx-td-ev nx-td-ev-btn" key={it.id} onClick={() => navigate({ tab: "work", item: it.id })}>
+            <span class="nx-td-ev-t">{formatTime(it.lastAt, "time")}</span>
+            <div class="nx-td-ev-body">
+              <div class="nx-td-ev-ti">{it.headline || it.title}{count > 1 ? ` ×${count}` : ""}</div>
+              <div class="nx-td-ev-me">{[it.who?.roleName || it.who?.project, it.conclusion ? it.conclusion.slice(0, 48) : ""].filter(Boolean).join(dot)}</div>
+            </div>
+          </button>
+        ))}
+        {rest > 0 && <button type="button" class="nx-link nx-td-more" onClick={() => setOpen(!open)}>{open ? t("收起") : t("还有 {0} 个 ›", rest)}</button>}
+      </div>
+    </section>
+  );
+}
+
+const DONE_SHOW = 5;
+
+export function DoneToday() {
+  const [open, setOpen] = useState(false);
+  const humanItems = ((workItems.value?.items || []) as WorkItemX[]).filter((it) => !it.automated);
+  const rows = doneToday(humanItems, Date.now(), (ms) => formatTime(ms, "date"));
+  const shown = open ? rows : rows.slice(0, DONE_SHOW), rest = rows.length - DONE_SHOW;
+  return (
+    <section class="nx-td-sec" id="nx-td-done" aria-labelledby="nx-td-done-t">
+      <SectionHead id="nx-td-done-t" label={t("今天已收口")} count={rows.length || ""}><span class="nx-td-h2-note">{t("来自工作看板")}</span></SectionHead>
+      <div class="nx-td-evs">
+        {shown.map((r) => (
+          <button type="button" class="nx-td-ev nx-td-ev-btn" data-ended="true" key={r.id} onClick={() => navigate({ tab: "work", item: r.id })}>
+            <span class="nx-td-ev-t">{formatTime(r.at, "time")}</span>
+            <div class="nx-td-ev-body">
+              <div class="nx-td-ev-ti">{r.title}</div>
+              <div class="nx-td-ev-me">{[r.project, t(r.note)].filter(Boolean).join(dot)}</div>
+            </div>
+          </button>
+        ))}
+        {rest > 0 && <button type="button" class="nx-link nx-td-more" onClick={() => setOpen(!open)}>{open ? t("收起") : t("还有 {0} 个 ›", rest)}</button>}
+        {!rows.length && <div class="nx-td-ev-note">{workItems.value ? t("今天还没有收口的事") : workError.value || t("正在载入…")}</div>}
+      </div>
+    </section>
+  );
+}
+
+const EMPTY_NEEDS: NeedsSummary = { cards: [], older: [], prs: [], work: 0, actions: 0, vets: 0 };
+
+/** 两个今日入口共用一次数据生命周期，审批与周期职责仍由原组件处理。 */
+export function useTodayData() {
+  const d = today.value;
+  useEffect(() => { void loadToday(); const id = setInterval(() => void loadToday({ quiet: true }), 60_000); return () => clearInterval(id); }, []);
+  // 行动项 / 货架变了服务端推 inbox（broadcastInbox）：跟着刷，不等 60s
+  const rev = inboxRev.value;
+  useEffect(() => { if (rev) void loadToday({ quiet: true }); }, [rev]);
+  const summary = d.loading ? EMPTY_NEEDS : needsSummary(workItems.value?.items as WorkItemX[] | undefined, pendingDecisions.value, d.actions, Date.now());
+
+  return { data: d, summary };
+}
+
+/** 顶部单行跨区直达条：汇总「工作」待处理 / 在跑，以及「定时排期」今日计划 / 异常，有内容才渲染，不重复铺卡片 */
+function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: { workNeeds: number; workRunning: number; inlineOpen: boolean; onToggleInline: () => void }) {
+  const now = useNow(), tz = currentTimeZone() || Intl.DateTimeFormat().resolvedOptions().timeZone, day = dayKey(now, tz);
+  const { data, error, reload } = useCalendar(day, 1);
+  const formal = data?.entries.filter((e) => e.kind === "scheduled") || [];
+  const ended = formal.filter((e) => e.occurrence?.state === "ended").length;
+  const issues = data?.issues.length || 0;
+  const showWork = workNeeds > 0 || workRunning > 0;
+  const showCal = !!error || (!!data && (formal.length > 0 || issues > 0));
+  if (!showWork && !showCal) return null;
+  const workParts = [workNeeds > 0 ? t("{0} 件需要你", workNeeds) : "", workRunning > 0 ? t("{0} 件在跑", workRunning) : ""].filter(Boolean);
+  const calParts = data ? [formal.length > 0 ? t("今日 {0} 项", formal.length) : "", ended > 0 ? t("已结束 {0} 项", ended) : "", issues > 0 ? t("{0} 项需关注", issues) : ""].filter(Boolean) : [];
+  return (
+    <nav class="nx-td-strip" aria-label={t("快捷入口")}>
+      {showWork && (
+        <button type="button" class="nx-td-pill" data-link="work" data-tone={workNeeds > 0 ? "attention" : "running"} onClick={() => navigate({ tab: "work", item: "work-library" })}>
+          <span class="nx-td-pill-dot" aria-hidden="true" />
+          <span class="nx-td-pill-k">{t("工作")}</span>
+          <span class="nx-td-pill-v">{workParts.join(dot)}</span>
+          <span class="nx-td-pill-go" aria-hidden="true">→</span>
+        </button>
+      )}
+      {workNeeds > 0 && (
+        <button type="button" class="nx-btn sm ghost" data-act="inline-work-needs" aria-expanded={inlineOpen} onClick={onToggleInline}>
+          {t(inlineOpen ? "收起工作待批" : "原地处理")}
+        </button>
+      )}
+      {showCal && (error ? (
+        <div class="nx-td-pill" data-link="calendar" data-tone="bad" role="alert">
+          <span class="nx-td-pill-dot" aria-hidden="true" />
+          <span class="nx-td-pill-k">{t("定时排期")}</span>
+          <span class="nx-td-pill-v">{t("定时任务检查失败：{0}", error)}</span>
+          <button type="button" class="nx-link" onClick={() => void reload()}>{t("重试")}</button>
+        </div>
+      ) : (
+        <button type="button" class="nx-td-pill" data-link="calendar" data-tone={issues > 0 ? "attention" : undefined} onClick={() => navigate({ ...TODAY_CALENDAR, date: day })}>
+          <span class="nx-td-pill-dot" aria-hidden="true" />
+          <span class="nx-td-pill-k">{t("定时排期")}</span>
+          <span class="nx-td-pill-v">{calParts.join(dot)}</span>
+          <span class="nx-td-pill-go" aria-hidden="true">→</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function Todos() {
+  const { data: d, summary } = useTodayData();
+  const [inlineWork, setInlineWork] = useState(false);
+  const shownSummary = inlineWork ? summary : personalNeeds(summary);
+  const runningCount = (workItems.value?.items || []).filter((it) => it.column === "running" && (!it.family || it.family.latest === true)).length;
+  return (
+    <>
+      <OverviewStrip workNeeds={summary.work} workRunning={runningCount} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />
+      <div class="nx-td-layout">
+        <div class="nx-td-col" aria-label={t("需要你处理")}>
+          <NeedsYou summary={shownSummary} loading={d.loading} error={!!d.errors.actions} boardError={inlineWork ? workError.value : ""} />
+          <Drafts />
+        </div>
+        <aside class="nx-td-col nx-td-side" aria-label={t("侧栏")}>
+          <Schedule />
+          <RoutineReports />
+          <DoneToday />
+        </aside>
+      </div>
+    </>
+  );
+}
+
+export function TodayPage() {
+  const calendar = route.value.todayView === "calendar";
+  return <main class="nx-main nx-today" data-today-view={calendar ? "calendar" : "todos"} aria-labelledby="nx-td-title">
+    <div class="nx-td-wrap">
+      <Head calendar={calendar} />
+      {calendar ? <Calendar /> : <Todos />}
+    </div>
+  </main>;
+}

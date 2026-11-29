@@ -1,0 +1,595 @@
+// ownward daemon 客户端（对齐 android data/OwnwardClient.kt）。认证约定（src/server.ts）：
+// - Authorization: Bearer <token>，绝不发 Origin（发了就要过 CSRF 校验；URLSession 默认不发）
+// - 空 token 不发头：本地直连免鉴权；远程发空 Bearer 只会吃 401 + 失败限速计数
+// - 429 = 密码错误次数过多被封 10 分钟，不能拿旧 token 重试
+// - 错误体统一 {ok:false, msg}，msg 是中文、可直接展示
+import Foundation
+
+struct ApiError: LocalizedError, Sendable, Equatable {
+    let code: Int
+    let message: String
+    /// 服务端失败体可带 errorCode（如 SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED），策略性错误按它分流
+    var errorCode: String? = nil
+    /// 失败体原文（409 DECISION_ALREADY_SETTLED 带当时那条 decision，调用方按需再解）
+    var body: Data? = nil
+    var errorDescription: String? { message }
+}
+
+/// 路径段编码：Decision id 是 `${taskId}:${requestId}`、work item id 带 `#`，都得编成 %3A / %23（与 android pathSeg 同结果）
+func pathSegment(_ s: String) -> String {
+    s.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.*")) ?? s
+}
+
+/// SSE 行解析（纯逻辑，ProtocolTests 测）。URLSession 的 bytes.lines 会吞掉空行，靠空行分帧的写法一帧都收不到；
+/// daemon 的每帧都是 `event: x` + 单行 `data: {json}`（server.ts sse()，JSON.stringify 不含换行），所以读到 data 行就出帧
+struct SSELineParser: Sendable {
+    private var event = "message"
+    mutating func feed(_ raw: String) -> OwnwardClient.SSEEvent? {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        if line.isEmpty { event = "message"; return nil }
+        if line.hasPrefix("event:") { event = line.dropFirst(6).trimmingCharacters(in: .whitespaces); return nil }
+        if line.hasPrefix("data:") {
+            let ev = OwnwardClient.SSEEvent(event: event, data: line.dropFirst(5).trimmingCharacters(in: .whitespaces))
+            event = "message"
+            return ev
+        }
+        return nil
+    }
+}
+
+func devHandoffBody(
+    id: String, providerId: String, confirmUnknownOutcome: Bool,
+    model: String?, effort: String?, reason: String
+) -> [String: JSONValue] {
+    var body: [String: JSONValue] = [
+        "id": .string(id), "providerId": .string(providerId),
+        "reason": .string(reason), "confirmUnknownOutcome": .bool(confirmUnknownOutcome),
+    ]
+    if let model, !model.isEmpty { body["model"] = .string(model) }
+    if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+    return body
+}
+
+extension Error {
+    /// 给 UI 看的一句话：服务端 msg 原样；网络层错误翻成人话
+    var userMessage: String {
+        if let api = self as? ApiError { return api.message }
+        if let u = self as? URLError {
+            switch u.code {
+            case .notConnectedToInternet, .networkConnectionLost: return "网络不可用"
+            case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed: return "无法连接服务器"
+            case .timedOut: return "连接超时"
+            case .cancelled: return "已取消"
+            default: return u.localizedDescription
+            }
+        }
+        if self is DecodingError { return "响应解析失败" }
+        return localizedDescription
+    }
+}
+
+final class OwnwardClient: Sendable {
+    let base: String          // 无尾斜杠
+    let token: String
+    private let session: URLSession
+    private let streamSession: URLSession
+
+    init?(baseURL: String, token: String) {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host() != nil else { return nil }
+        base = trimmed
+        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 60
+        cfg.httpCookieStorage = nil       // 鉴权只走 Bearer，不让服务端 302 下发的 cookie 干扰
+        session = URLSession(configuration: cfg)
+        // 聊天 NDJSON 流：首 token 可能等很久，单次读超时拉到 10 分钟，整条回复 1 小时
+        let scfg = URLSessionConfiguration.default
+        scfg.timeoutIntervalForRequest = 600
+        scfg.timeoutIntervalForResource = 3600
+        scfg.httpCookieStorage = nil
+        streamSession = URLSession(configuration: scfg)
+    }
+
+    // MARK: - 底层
+
+    func url(_ path: String) -> URL { URL(string: base + path)! }
+
+    /// 服务端消息里带的绝对路径（如 /api/agent-image/...）拼成完整 URL
+    func absURL(_ path: String) -> URL { url(path.hasPrefix("/") ? path : "/" + path) }
+
+    var authHeader: (String, String)? { token.isEmpty ? nil : ("Authorization", "Bearer \(token)") }
+
+    private func makeRequest(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
+        var req = URLRequest(url: url(path))
+        req.httpMethod = method
+        if let (k, v) = authHeader { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func failMessage(code: Int, body: Data) -> String {
+        if let ok = try? JSONDecoder().decode(OkMsg.self, from: body), !ok.msg.isEmpty { return ok.msg }
+        switch code {
+        case 401: return "token 无效，请检查设置"
+        case 429: return "尝试次数过多，10 分钟后再试"
+        default: return "请求失败 HTTP \(code)"
+        }
+    }
+
+    private func exec(_ req: URLRequest) async throws -> Data {
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw ApiError(code: -1, message: "无效响应") }
+        guard (200..<300).contains(http.statusCode) else {
+            let errorCode = (try? JSONDecoder().decode(ErrorCodeBody.self, from: data))?.errorCode
+            throw ApiError(code: http.statusCode, message: failMessage(code: http.statusCode, body: data), errorCode: errorCode, body: data)
+        }
+        return data
+    }
+
+    private struct ErrorCodeBody: Decodable { var errorCode: String? }
+
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
+        do { return try JSONDecoder().decode(T.self, from: data) }
+        catch { throw ApiError(code: -2, message: "响应解析失败") }
+    }
+
+    private func encode(_ body: [String: JSONValue]) throws -> Data { try JSONEncoder().encode(body) }
+
+    func get<T: Decodable>(_ path: String) async throws -> T {
+        try decode(await exec(makeRequest(path)))
+    }
+
+    func post<T: Decodable>(_ path: String, _ body: [String: JSONValue]) async throws -> T {
+        try decode(await exec(makeRequest(path, method: "POST", body: encode(body))))
+    }
+
+    static func enc(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+?#"))) ?? s
+    }
+
+    private static func imagesJSON(_ images: [OutImage]) -> JSONValue {
+        .array(images.map { .object(["media_type": .string($0.media_type), "data": .string($0.data)]) })
+    }
+
+    // MARK: - 连接检查
+
+    func state() async throws -> StateSnapshot { try await get("/api/state") }
+
+    // MARK: - 今日（与 web today/store.ts 同批接口）
+
+    func actions() async throws -> [ActionItem] { try await get("/api/actions") }
+    func actionState(id: String, state: String, snoozeMin: Int? = nil) async throws -> OkMsg {
+        var body: [String: JSONValue] = ["id": .string(id), "state": .string(state)]
+        if let snoozeMin { body["snoozeMin"] = .number(Double(snoozeMin)) }
+        return try await post("/api/actions/state", body)
+    }
+    func attention() async throws -> [AttentionItem] { try await get("/api/attention") }
+    func calendarToday() async throws -> [Meeting] { try await get("/api/calendar/today") }
+
+    // MARK: - 今日（web today/store.ts 同一批接口）
+
+    func goals() async throws -> GoalsSummary { try await get("/api/goals") }
+    /// 409 = goals.md 在别处改过（旧 id 对不上）：照常抛 ApiError，调用方按 code 分 conflict / error
+    func goalToggle(id: String, done: Bool) async throws -> OkMsg {
+        try await post("/api/goals/toggle", ["id": .string(id), "done": .bool(done)])
+    }
+    func stewards() async throws -> [StewardInfo] { (try await get("/api/roles/stewards") as StewardsResponse).stewards }
+    static func actionStagePath(_ id: String) -> String { "/api/actions/stage?id=" + enc(id) }
+    func actionStage(id: String) async throws -> StageArtifact { try await get(Self.actionStagePath(id)) }
+    /// 预制草稿的「发送」：路径与 body 由 stageSendRequests 拼（web StagePanel 同一组），这里只管按顺序发。
+    /// 发送失败照抛（服务端 msg 原样上浮条）；feedback / resolved 是事后记账，失败不回滚已发出的消息
+    func stageSend(_ r: StageSendRequests) async throws -> OkMsg {
+        let sent = try (try await post(r.send.path, r.send.body) as OkMsg).requireOk(tr("发送失败", "Send failed"))
+        _ = try? await post("/api/actions/stage/feedback", r.feedback) as OkMsg
+        if let res = r.resolve { _ = try? await post("/api/actions/state", res) as OkMsg }
+        return sent
+    }
+
+    // MARK: - 来源（web sources/api.ts；第一版只读）
+
+    /// 数组接口在源没开 / 出错时回 { ok:false, msg }（200）：折成 ApiError，界面照实说
+    func list<T: Decodable>(_ path: String) async throws -> [T] {
+        let data = try await exec(makeRequest(path))
+        if let arr = try? JSONDecoder().decode([T].self, from: data) { return arr }
+        let msg = (try? JSONDecoder().decode(OkMsg.self, from: data))?.msg ?? ""
+        throw ApiError(code: -2, message: msg.isEmpty ? tr("接口返回的不是列表", "The API did not return a list") : msg)
+    }
+    static func feedPath(limit: Int) -> String { "/api/feed?limit=\(limit)" }
+    /// /api/feed 是文件顺序（旧的在前），界面要新的在前
+    func feed(limit: Int = 50) async throws -> [FeedEntry] { Array((try await list(Self.feedPath(limit: limit)) as [FeedEntry]).reversed()) }
+    func larkChats() async throws -> [LarkChat] { try await list("/api/lark/chats") }
+    static func larkMessagesPath(_ chatId: String) -> String { "/api/lark/messages?chat_id=" + enc(chatId) }
+    /// 不带 peek：打开会话 = 读过（同 web LarkTab），会话的未读随之清零
+    func larkMessages(chatId: String) async throws -> [LarkMessage] { try await list(Self.larkMessagesPath(chatId)) }
+
+    // MARK: - 任务 / agent 会话
+
+    func tasks() async throws -> [WorkTask] { try await get("/api/tasks") }
+    func recentSessions() async throws -> [RecentSession] { try await get("/api/dev/recent") }
+    /// tail = 只要最后几条（服务端回 omitted = 前面省掉的条数）；0 = 只要元数据（审批卡之类）；nil = 全量
+    func devMessages(id: String, tail: Int? = nil) async throws -> AgentState {
+        let data = try await exec(makeRequest("/api/dev/messages?id=" + Self.enc(id) + (tail.map { "&tail=\($0)" } ?? "")))
+        return try await Self.decodeOffMain(data)
+    }
+    /// 长会话的响应有好几 MB：调用方是 @MainActor 的 store，普通 nonisolated async 会在主线程上解码（approachable concurrency），
+    /// @concurrent 显式切到后台
+    @concurrent private static func decodeOffMain<T: Decodable & Sendable>(_ data: Data) async throws -> T {
+        do { return try JSONDecoder().decode(T.self, from: data) }
+        catch { throw ApiError(code: -2, message: "响应解析失败") }
+    }
+    /// 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null）
+    func usage() async throws -> ProvidersUsage { try await get("/api/usage") }
+    func devSend(id: String, text: String, images: [OutImage] = []) async throws -> OkMsg {
+        var body: [String: JSONValue] = ["id": .string(id), "text": .string(text)]
+        if !images.isEmpty { body["images"] = Self.imagesJSON(images) }
+        return try await post("/api/dev/send", body)
+    }
+    func devInterrupt(id: String) async throws -> OkMsg { try await post("/api/dev/interrupt", ["id": .string(id)]) }
+
+    /// 跨引擎接力或同引擎重配：保留历史，下一轮使用新的 provider/model/effort。
+    /// 旧 Run 结果未知时服务端回 errorCode=SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED，
+    /// 用户确认后带 confirmUnknownOutcome=true 重发（android data/OwnwardClient.kt 同款）。
+    func devHandoff(id: String, providerId: String, confirmUnknownOutcome: Bool = false,
+                    model: String? = nil, effort: String? = nil, reason: String = "manual") async throws -> OkMsg {
+        try await post("/api/dev/handoff", devHandoffBody(
+            id: id, providerId: providerId, confirmUnknownOutcome: confirmUnknownOutcome,
+            model: model, effort: effort, reason: reason))
+    }
+
+    /// 接管租约：take = 取得输入权（ownward），release = 交还只旁观（observing）。
+    /// Run 执行中 take 会被拒（SESSION_CONTROL_BUSY），msg 可直接展示。
+    func devControl(id: String, action: String) async throws -> ControlResult {
+        try await post("/api/dev/control", ["id": .string(id), "action": .string(action)])
+    }
+
+    /// 撤回一条还没发出的排队消息。只能按 queueId 撤、不能按下标——手里的队列是轮询快照，
+    /// 下标随时会因为本轮结束、队列合并发出而错位。
+    /// 撤不到服务端回 409（"这条已经发出…"）并抛 ApiError 带中文原因——不许当成撤成功。
+    func devQueueRemove(id: String, queueId: String) async throws -> OkMsg {
+        try await post("/api/dev/queue", ["id": .string(id), "action": .string("remove"), "queueId": .string(queueId)])
+    }
+
+    /// 审批唯一的人工入口（src/contract/decisions.ts）：POST /api/decisions/:id。body 由 decideBody 拼（与 web 同一张表），
+    /// 这里只补 via=mobile。409 DECISION_ALREADY_SETTLED 照常抛 ApiError，由 nextPhase 判成「已在别处处理」
+    func decide(decisionId: String, body: [String: JSONValue]) async throws -> DecideResult {
+        let r = Self.decideRequest(decisionId: decisionId, body: body)
+        return try await post(r.path, r.body)
+    }
+
+    /// decide 发出去的路径与 body（纯函数，ProtocolTests 断言形状）
+    static func decideRequest(decisionId: String, body: [String: JSONValue]) -> (path: String, body: [String: JSONValue]) {
+        var b = body
+        b["via"] = .string("mobile")
+        return ("/api/decisions/" + pathSegment(decisionId), b)
+    }
+
+    /// GET /api/decisions：state = pending | decided | expired；taskId 只看这个任务；limit 服务端认（1–1000，缺省 200）。
+    /// 客户端仍按 limit 再截一次，只是防御（老 daemon 不认 limit）
+    static func decisionsPath(state: String, taskId: String? = nil, limit: Int? = nil) -> String {
+        var q = "state=" + enc(state)
+        if let taskId, !taskId.isEmpty { q += "&taskId=" + enc(taskId) }
+        if let limit { q += "&limit=\(limit)" }
+        return "/api/decisions?" + q
+    }
+    func decisions(state: String, taskId: String? = nil, limit: Int? = nil) async throws -> [Decision] {
+        let all: [Decision] = try await get(Self.decisionsPath(state: state, taskId: taskId, limit: limit))
+        return limit.map { Array(all.prefix($0)) } ?? all
+    }
+
+    /// 「记住」过的自动批准规则（全部；按 sessionId 过滤由调用方做）
+    func approvalRules() async throws -> [ApprovalRuleView] { try await get("/api/approvals") }
+
+    static func approvalModeBody(id: String, mode: String) -> [String: JSONValue] { ["id": .string(id), "mode": .string(mode)] }
+    static func workSeenBody(ids: [String]) -> [String: JSONValue] { ["ids": .array(ids.map { .string($0) })] }
+
+    /// 会话审批档位：body 以 src/workbench.ts 为准 {id, mode}；mode = ask | never | all-access
+    func setApprovalMode(id: String, mode: String) async throws -> ApprovalModeResult {
+        try await post("/api/dev/approval-mode", Self.approvalModeBody(id: id, mode: mode))
+    }
+
+    // MARK: - 工作（一件事的服务端投影，src/work-items.ts）
+
+    func workItems() async throws -> WorkItemsPayload { try await get("/api/work/items") }
+
+    /// 一件事的详情：任务 / 线程有 item（流水线 + 最终答复）与线程切片；as: / pr: 只有 card
+    func workItemDetail(id: String) async throws -> WorkItemDetailResponse { try await get(Self.workItemDetailPath(id)) }
+    static func workItemDetailPath(_ id: String) -> String { "/api/work/items/" + pathSegment(id) }
+
+    /// 标看过（多端共享）。一张都没对上服务端回 409 WORK_ITEM_GONE——调用方当「没得标」处理
+    func workItemsSeen(ids: [String]) async throws -> OkMsg {
+        try await post("/api/work/items/seen", Self.workSeenBody(ids: ids))
+    }
+
+    // MARK: - 主助手（src/assistant.ts；路由 src/workbench.ts）
+
+    func assistant() async throws -> AssistantState { try await get("/api/assistant") }
+
+    /// POST /api/assistant/send {text, clientMutationId?}：同一个 cid 重试服务端按它去重（不会记两句）
+    /// resendOf：「重发」那句的 id——GET /api/assistant 下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底）
+    /// answers：ask_user 卡上点「提交」——{askId, picks:[{id, labels}]}；服务端按 picks 重新生成正文（text 照带作兜底），
+    /// 同一张卡答过了回 {ok:true, msg:"这张卡已经答过了"}（幂等，不再发给主会话）
+    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
+        var b: [String: JSONValue] = ["text": .string(text)]
+        if let clientMutationId, !clientMutationId.isEmpty { b["clientMutationId"] = .string(clientMutationId) }
+        if let resendOf, !resendOf.isEmpty { b["resendOf"] = .string(resendOf) }
+        if let answers {
+            b["answers"] = .object(["askId": .string(answers.askId),
+                                    "picks": .array(answers.picks.map { .object(["id": .string($0.id), "labels": .array($0.labels.map { .string($0) })]) })])
+        }
+        return b
+    }
+    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
+        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, answers: answers))
+    }
+
+    /// POST /api/assistant/dispatch-role {roleId, text}：直接派给这个角色（失败 409 + msg）
+    static func dispatchRoleBody(roleId: String, text: String) -> [String: JSONValue] { ["roleId": .string(roleId), "text": .string(text)] }
+    func assistantDispatchRole(roleId: String, text: String) async throws -> DispatchRoleResult {
+        try await post("/api/assistant/dispatch-role", Self.dispatchRoleBody(roleId: roleId, text: text))
+    }
+
+    /// POST /api/assistant/choose {askId, roleId}：选角色卡点了谁（卡已处理 / 角色不可用 409 + msg）
+    static func assistantChooseBody(askId: String, roleId: String) -> [String: JSONValue] { ["askId": .string(askId), "roleId": .string(roleId)] }
+    func assistantChoose(askId: String, roleId: String) async throws -> OkMsg {
+        try await post("/api/assistant/choose", Self.assistantChooseBody(askId: askId, roleId: roleId))
+    }
+
+    // MARK: - 外部会话：旁观 + 接管（对齐 web/tasks.js 的 CC 旁观区）
+
+    func ccSessions() async throws -> [ObservedSession] { try await get("/api/cc/sessions") }
+
+    /// 增量读：after 传上次 offset；首帧传 0。长会话首帧会截断前文（truncated）
+    func ccSession(id: String, after: Int64) async throws -> CcPage {
+        try await get("/api/cc/session?id=" + Self.enc(id) + "&after=\(after)")
+    }
+
+    /// terminal 任务 → 底层 Claude 会话 id（还没落盘时 ok=false，稍后重试）
+    func taskCcSession(taskId: String) async throws -> TaskCcSession {
+        try await get("/api/tasks/" + Self.enc(taskId) + "/cc-session")
+    }
+
+    /// 接管外部会话两步走：先签一次性凭证（会话空闲、cwd 还在才签得出），再拿凭证接管成 ownward 任务。
+    /// 成功体同 /api/work：{ok, msg, task}，task.id 即新会话，可直接进详情续聊。
+    func ccAdoptCapability(id: String) async throws -> AdoptCapability {
+        try await post("/api/cc/adopt-capability", ["id": .string(id)])
+    }
+    func ccAdopt(id: String, adoptToken: String) async throws -> DispatchResult {
+        try await post("/api/cc/adopt", ["id": .string(id), "adoptToken": .string(adoptToken)])
+    }
+    /// terminal 任务一键接管到引擎（Terminal 里的会话必须已空闲，否则 409）
+    func adoptTerminal(taskId: String) async throws -> DispatchResult {
+        try await post("/api/task/adopt-terminal", ["id": .string(taskId)])
+    }
+
+    // MARK: - 派新任务
+
+    /// POST /api/work（契约 src/verticals.ts scopedTasks.startWork：键白名单严格，多一个未知键整包 400）。
+    /// 固定 bg=true：手机端没有 terminal 通道。provider 只认 claude/codex/codebuddy；
+    /// 成功体 {ok, msg, task}，task 形状随服务端演进，只取 id（taskId）。
+    func dispatchWork(dir: String, task: String, provider: String, worktree: Bool,
+                      model: String?, effort: String? = nil, permission: String?, images: [OutImage] = [],
+                      role: String? = nil, extraDirs: [String] = []) async throws -> DispatchResult {
+        try await post("/api/work", Self.dispatchBody(dir: dir, task: task, provider: provider, worktree: worktree,
+                                                      model: model, effort: effort, permission: permission, images: images,
+                                                      role: role, extraDirs: extraDirs))
+    }
+
+    /// /api/work 的请求体（单独成函数好单测）。role 只在点名（角色 id / none）时才发：缺省 = 服务端自动匹配；
+    /// 老 daemon 的键白名单不认这个键（见 dispatchRoleParam）
+    static func dispatchBody(dir: String, task: String, provider: String, worktree: Bool,
+                             model: String?, effort: String?, permission: String?, images: [OutImage],
+                             role: String?, extraDirs: [String]) -> [String: JSONValue] {
+        var body: [String: JSONValue] = [
+            "dir": .string(dir), "task": .string(task), "bg": .bool(true),
+            "provider": .string(provider), "worktree": .bool(worktree),
+        ]
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+        if let permission, !permission.isEmpty { body["permission"] = .string(permission) }
+        if !images.isEmpty { body["images"] = imagesJSON(images) }
+        if let role, !role.isEmpty { body["role"] = .string(role) }
+        if !extraDirs.isEmpty { body["extraDirs"] = .array(extraDirs.map { .string($0) }) }
+        return body
+    }
+
+    // MARK: - 角色（src/role-auto.ts）：派任务由角色接，项目 Owner 自动生成，跨项目时问要不要建跨项目角色；
+    // 主目录不是仓库时按任务描述匹配领域角色
+
+    func roles() async throws -> RolesResponse { try await get("/api/roles") }
+
+    /// 「自动」会落到谁、是不是跨项目：只读预览，服务端不建任何东西。目录要在 allowedRoots 里，不然 403
+    func resolveRoles(dir: String, extraDirs: [String] = [], task: String = "") async throws -> RolePreview {
+        try await post("/api/roles/resolve", Self.resolveRolesBody(dir: dir, extraDirs: extraDirs, task: task))
+    }
+
+    /// /api/roles/resolve 的请求体（单独成函数好单测）。task 总是带上、空串也发：主目录不是仓库时服务端按它匹配领域角色；
+    /// 老 daemon 的这个接口忽略不认识的键，不会像 /api/work 那样整包 400
+    static func resolveRolesBody(dir: String, extraDirs: [String], task: String) -> [String: JSONValue] {
+        ["dir": .string(dir), "extraDirs": .array(extraDirs.map { .string($0) }), "task": .string(task)]
+    }
+
+    /// 人点了「建」才调：几个项目已有角色同时管就直接返回它（created=false）
+    func createCrossRole(dirs: [String]) async throws -> RoleMutation {
+        try await post("/api/roles/cross", ["dirs": .array(dirs.map { .string($0) })])
+    }
+
+    func roleSuggestions() async throws -> RoleSuggestions { try await get("/api/roles/suggestions") }
+
+    func dismissRoleSuggestion(key: String) async throws -> OkMsg {
+        try await post("/api/roles/suggestions/dismiss", ["key": .string(key)])
+    }
+
+    func projects() async throws -> [ProjectDir] { try await get("/api/projects") }
+
+    /// /api/fs/dirs 的 query 拼接（android fsDirsPath 同款，可单测）：空/空白路径 = 授权根视图
+    static func fsDirsPath(_ path: String?) -> String {
+        guard let p = path, !p.trimmingCharacters(in: .whitespaces).isEmpty else { return "/api/fs/dirs" }
+        return "/api/fs/dirs?path=" + enc(p)
+    }
+    func fsDirs(path: String? = nil) async throws -> FsDirListing { try await get(Self.fsDirsPath(path)) }
+
+    // MARK: - 应用自更新
+
+    func appRelease() async throws -> AppRelease { try await get("/api/app/ios") }
+
+    // MARK: - 带鉴权的图片
+
+    nonisolated(unsafe) private static let imageCache = NSCache<NSURL, NSData>()
+
+    func imageData(_ url: URL) async throws -> Data {
+        if let hit = Self.imageCache.object(forKey: url as NSURL) { return hit as Data }
+        var req = URLRequest(url: url)
+        if let (k, v) = authHeader { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw ApiError(code: (resp as? HTTPURLResponse)?.statusCode ?? -1, message: "图片加载失败")
+        }
+        Self.imageCache.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
+        return data
+    }
+
+    // MARK: - SSE /api/events
+
+    struct SSEEvent: Sendable, Equatable {
+        var event: String
+        var data: String
+    }
+
+    func events() -> AsyncThrowingStream<SSEEvent, Error> {
+        let req = makeRequest("/api/events", method: "GET")
+        let session = streamSession
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let (bytes, resp) = try await session.bytes(for: req)
+                    guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        throw ApiError(code: (resp as? HTTPURLResponse)?.statusCode ?? -1, message: "SSE 连接失败")
+                    }
+                    var parser = SSELineParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if let ev = parser.feed(line) { continuation.yield(ev) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - V4 角色主页 / Topic / 笔记库 / 引擎切换 / Shift 排班
+
+    func roleDetail(id: String) async throws -> RoleDetailResponse {
+        try await get("/api/roles/" + Self.enc(id))
+    }
+
+    func roleSessions(role: String, limit: Int = 25) async throws -> RoleSessionsResponse {
+        try await get("/api/work/role-sessions?role=" + Self.enc(role) + "&includeArchived=1&limit=" + String(limit))
+    }
+
+    func topics() async throws -> TopicsResponse {
+        try await get("/api/orchestrator/topics")
+    }
+
+    func vaultList() async throws -> [VaultNoteFile] {
+        let raw: JSONValue = try await get("/api/vault/list")
+        guard case .object(let obj) = raw else { return [] }
+        let rootStr = obj["root"]?.stringValue ?? ""
+        let base = rootStr == "/" ? "" : rootStr
+        let dirs = (obj["dirs"]?.arrayValue ?? []).map { $0.stringValue ?? "" }
+        let rows = obj["files"]?.arrayValue ?? []
+        var out: [VaultNoteFile] = []
+        out.reserveCapacity(rows.count)
+        for r in rows {
+            guard case .array(let tuple) = r, tuple.count >= 3 else { continue }
+            let dIdx: Int = {
+                if case .number(let n) = tuple[0] { return Int(n) }
+                return -1
+            }()
+            let name = tuple[1].stringValue ?? ""
+            let sec: Int64 = {
+                if case .number(let n) = tuple[2] { return Int64(n) }
+                return 0
+            }()
+            guard !name.isEmpty else { continue }
+            let dir = (dIdx >= 0 && dIdx < dirs.count) ? dirs[dIdx] : ""
+            let path = "\(base)/\(dir.isEmpty ? "" : "\(dir)/")\(name).md"
+            out.append(VaultNoteFile(path: path, name: name, dir: dir, mtime: sec * 1000))
+        }
+        return out
+    }
+
+    func vaultPrefs() async throws -> VaultPrefsResponse {
+        try await get("/api/vault/prefs")
+    }
+
+    func vaultTogglePin(path: String, pin: Bool) async throws -> VaultPrefsResponse {
+        try await post("/api/vault/prefs", ["op": .string(pin ? "pin" : "unpin"), "path": .string(path)])
+    }
+
+    func vaultFile(path: String) async throws -> VaultFileResponse {
+        try await get("/api/vault/file?path=" + Self.enc(path))
+    }
+
+    func vaultSearch(query: String) async throws -> VaultSearchResponse {
+        try await get("/api/vault/search?q=" + Self.enc(query))
+    }
+
+    func vaultSave(path: String, text: String, baseMtime: Int64) async throws -> VaultSaveResponse {
+        try await post("/api/vault/save", ["path": .string(path), "text": .string(text), "mtime": .number(Double(baseMtime))])
+    }
+
+    func activeEngine() async throws -> ActiveEngineResponse {
+        try await get("/api/engine/active")
+    }
+
+    func setActiveEngine(provider: String, model: String, effort: String) async throws -> ActiveEngineResponse {
+        try await post("/api/engine/active", ["provider": .string(provider), "model": .string(model), "effort": .string(effort)])
+    }
+
+    func providerCatalogRaw() async throws -> JSONValue {
+        try await get("/api/providers/catalog")
+    }
+
+    func providerCatalogModels() async throws -> [String: [String]] {
+        let raw = try await providerCatalogRaw()
+        guard case .object(let root) = raw else { return [:] }
+        var out: [String: [String]] = [:]
+        for p in ["claude", "codebuddy", "agy"] {
+            if case .object(let sec) = root[p], case .array(let arr) = sec["models"] {
+                let list = arr.compactMap { $0.stringValue }.filter { !$0.isEmpty }
+                if !list.isEmpty { out[p] = list }
+            }
+        }
+        if case .object(let cdx) = root["codex"], case .array(let arr) = cdx["models"] {
+            let slugs = arr.compactMap { item -> String? in
+                guard case .object(let obj) = item else { return nil }
+                return obj["slug"]?.stringValue
+            }.filter { !$0.isEmpty }
+            if !slugs.isEmpty { out["codex"] = slugs }
+        }
+        return out
+    }
+
+    func shifts() async throws -> ShiftsListResponse {
+        try await get("/api/shifts")
+    }
+
+    func runShift(id: String) async throws -> ShiftMutationResponse {
+        try await post("/api/shifts/" + Self.enc(id) + "/run", [:])
+    }
+
+    func setShiftEnabled(id: String, enabled: Bool) async throws -> ShiftMutationResponse {
+        try await post("/api/shifts/" + Self.enc(id), ["enabled": .bool(enabled)])
+    }
+}

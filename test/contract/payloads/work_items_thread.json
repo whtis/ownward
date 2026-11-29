@@ -1,0 +1,90 @@
+{
+  "ok": true,
+  "item": {
+    "id": "20261104-ctmq",
+    "title": "Multi ask fixture",
+    "task": "契约快照多问会话的第一问",
+    "roleName": "fixture",
+    "roleId": "",
+    "project": "project",
+    "projectDir": "/fixture/workspace/project",
+    "branch": "",
+    "kind": "role-main",
+    "status": "exited",
+    "exitCode": 0,
+    "startedAt": "2026-11-04T08:59:15.000Z",
+    "endedAt": "2026-11-04T08:59:40.000Z",
+    "pending": 0,
+    "turn": "idle",
+    "final": "第 2 问的回答",
+    "pipeline": null
+  },
+  "card": {
+    "id": "20261104-ctmq#2",
+    "kind": "thread",
+    "title": "契约快照多问会话的第二问",
+    "headline": "契约快照多问会话的第二问",
+    "who": {
+      "roleName": "fixture",
+      "project": "project",
+      "color": "#3a7bd5"
+    },
+    "pending": 0,
+    "nodes": [
+      {
+        "label": "判断",
+        "state": "done"
+      },
+      {
+        "label": "办理",
+        "state": "done"
+      }
+    ],
+    "conclusion": "第 2 问的回答",
+    "lastAt": 1793782780000,
+    "startedAt": "2026-11-04T08:59:25.000Z",
+    "links": {
+      "sessionId": "20261104-ctmq",
+      "threadIndex": 2
+    },
+    "column": "done",
+    "reason": "",
+    "acts": [
+      "seen"
+    ],
+    "seen": false,
+    "fresh": true
+  },
+  "ask": "契约快照多问会话的第二问",
+  "report": "第 2 问的回答",
+  "thread": {
+    "index": 2,
+    "fromOrd": 2,
+    "ask": "契约快照多问会话的第二问",
+    "startedAt": "2026-11-04T08:59:25.000Z",
+    "messages": [
+      {
+        "role": "user",
+        "text": "契约快照多问会话的第二问",
+        "ts": "2026-11-04T08:59:25.000Z"
+      },
+      {
+        "role": "assistant",
+        "text": "第 2 问的回答",
+        "ts": "2026-11-04T08:59:27.000Z"
+      }
+    ]
+  },
+  "notices": [
+    {
+      "id": "notice-fixture-6",
+      "taskId": "20261104-ctmq",
+      "sessionId": "20261104-ctmq",
+      "kind": "retry",
+      "text": "用户在 11-04 17:02 让「实现」这一段从头重来：契约快照预置理由",
+      "source": "web",
+      "createdAt": "2026-11-04T09:00:00.000Z"
+    }
+  ],
+  "collaboration": null
+}

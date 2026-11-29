@@ -76,8 +76,7 @@ export async function notify(text: string, opts: NotifyOptions = {}): Promise<bo
   if (decision.lark) {
     const { sendNoticeCard } = await import("./lark-cards.ts");
     const id = await sendNoticeCard({
-      title: text.split("\n")[0].slice(0, 40),
-      body: text.split("\n").slice(1).join("\n"),
+      text,
       context: opts.context || [],
       actions: opts.actions?.length ? opts.actions : opts.link ? [{ text: "打开", url: opts.link, primary: true }] : [],
       source,

@@ -1,23 +1,83 @@
 #!/bin/bash
-# Ownward 一键安装：检查依赖 → 生成本机配置 → 安装常驻 daemon。
-# 幂等：重复跑不覆盖已有的 config.json / prompts/owner.md，只重装 daemon。
+# Ownward V4 一键安装：检查/安装依赖 → 构建 Web 工作台 → 生成本机配置与数据目录 → 安装常驻 Runner + daemon。
+# 幂等：重复执行不会覆盖已有的 config.json / prompts/owner.md。
 set -euo pipefail
 cd "$(dirname "$0")"
 . launchd/lib-msg.sh
 
-# ── 1. 依赖检查 ──────────────────────────────────────────────
-[ "$(uname)" = "Darwin" ] || { msg "❌ Ownward currently supports macOS only (launchd service + system notifications)" "❌ 目前只支持 macOS（launchd 常驻 + 系统通知）"; exit 1; }
-command -v bun >/dev/null || { msg "❌ Bun is required: curl -fsSL https://bun.sh/install | bash" "❌ 需要 bun：curl -fsSL https://bun.sh/install | bash"; exit 1; }
-command -v git >/dev/null || { msg "❌ Git is required (included with the Xcode Command Line Tools: xcode-select --install)" "❌ 需要 git（Xcode Command Line Tools 自带）"; exit 1; }
-# claude 是默认决策引擎但不是硬前置：llm.engine 可切 codex，领域 Vertical 也可使用自己的决策链。
-command -v claude >/dev/null || command -v codex >/dev/null || {
-  msg "⚠ Neither claude nor codex was found. The daemon will start, but AI features such as triage and heartbeat won't work." \
-      "⚠ 没找到 claude 也没找到 codex——daemon 能起,但分流/心跳等 AI 功能会失灵。";
-  msg "  Install one: npm i -g @anthropic-ai/claude-code (default) or npm i -g @openai/codex (then set llm.engine to codex in config.json)" \
-      "  装其一:npm i -g @anthropic-ai/claude-code(默认)或 npm i -g @openai/codex(config 里 llm.engine 切 codex)";
+REPAIR_ARGS=()
+NO_LAUNCHD=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --build-only|--no-launchd)
+      NO_LAUNCHD=1
+      shift
+      ;;
+    --repair)
+      if [ "${2:-}" = "CONFIRM_NO_ACTIVE_RUNNER" ]; then
+        REPAIR_ARGS=(--repair CONFIRM_NO_ACTIVE_RUNNER)
+        shift 2
+      else
+        echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+        exit 64
+      fi
+      ;;
+    -h|--help)
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]"
+      exit 0
+      ;;
+    *)
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+# ── 1. 平台与依赖检查 ──────────────────────────────────────────
+if [ "$NO_LAUNCHD" = 0 ] && [ "$(uname)" != "Darwin" ]; then
+  msg "❌ LaunchAgent installation requires macOS (pass --no-launchd / --build-only for build+init only)" \
+      "❌ 常驻服务安装目前仅支持 macOS（仅构建与初始化可传 --no-launchd / --build-only）" >&2
+  exit 1
+fi
+
+command -v git >/dev/null 2>&1 || {
+  msg "❌ Git is required (macOS: xcode-select --install)" "❌ 需要 git（macOS 可运行 xcode-select --install）" >&2
+  exit 1
 }
 
-# ── 2. 本机配置（只在首装时询问；之后改 config.json 即可） ──
+[ -d "$HOME/.bun/bin" ] && case ":$PATH:" in *":$HOME/.bun/bin:"*) ;; *) export PATH="$HOME/.bun/bin:$PATH" ;; esac
+if ! command -v bun >/dev/null 2>&1; then
+  if [ "${OWNWARD_AUTO_INSTALL_BUN:-1}" != 0 ] && command -v curl >/dev/null 2>&1; then
+    msg "· Bun not found; installing via https://bun.sh/install ..." "· 未检测到 bun，正在自动安装（https://bun.sh/install）…"
+    curl -fsSL https://bun.sh/install | bash
+    export PATH="$HOME/.bun/bin:$PATH"
+  fi
+  command -v bun >/dev/null 2>&1 || {
+    msg "❌ Bun is required: curl -fsSL https://bun.sh/install | bash" "❌ 需要 bun：curl -fsSL https://bun.sh/install | bash" >&2
+    exit 1
+  }
+fi
+
+# 同步探测常见 CLI 目录（与 src/config/cli-probe.ts 一致）
+PATH="$(ownward_build_launchd_path):$PATH"
+export PATH
+
+command -v agy >/dev/null 2>&1 || command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || command -v codebuddy >/dev/null 2>&1 || {
+  msg "⚠ None of agy / claude / codex was found. The daemon will start, but AI execution requires at least one CLI." \
+      "⚠ 未检测到 agy / claude / codex 任一 CLI——daemon 可正常启动，但执行 AI 任务前请至少安装其一。"
+}
+
+# ── 2. 安装 npm 依赖并构建前端产物（防首装 503） ───────────────
+msg "· Installing dependencies (bun install)..." "· 安装依赖（bun install）…"
+bun install
+msg "· Building web workbench (bun run build:web)..." "· 构建 Web 工作台（bun run build:web）…"
+bun run build:web
+
+# ── 3. 初始化运行时目录与本机配置 ─────────────────────────────
+DATA_ROOT="${OWNWARD_DATA_ROOT:-$(pwd)/data}"
+mkdir -p "$HOME/.ownward/skills" "$HOME/.ownward/plugins" "$DATA_ROOT/logs" "$DATA_ROOT/secrets" prompts
+chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs" "$DATA_ROOT/secrets"
+
 if [ ! -f config.json ]; then
   OWNER_NAME=""
   VAULT_ROOT="~/Documents/ownward-vault"
@@ -26,7 +86,6 @@ if [ ! -f config.json ]; then
     read -r -p "$(msg "Vault directory for work logs and notes (press Enter for ${VAULT_ROOT})" "vault 目录（工作日志与笔记落盘处，回车用默认 ${VAULT_ROOT}）"): " V || true
     [ -n "${V:-}" ] && VAULT_ROOT="$V"
   fi
-  # 交给 JSON.stringify 序列化：手拼 heredoc 时反斜杠/控制字符会产出非法 JSON
   OWNER_NAME="$OWNER_NAME" VAULT_ROOT="$VAULT_ROOT" bun -e '
     const cfg = { owner: { name: process.env.OWNER_NAME || "" }, vault: { root: process.env.VAULT_ROOT || "~/Documents/ownward-vault" } };
     await Bun.write("config.json", JSON.stringify(cfg, null, 2) + "\n");
@@ -36,8 +95,6 @@ else
   msg "· config.json already exists; skipping config generation" "· config.json 已存在，跳过配置生成"
 fi
 
-# 旧 config 没有 allowedRoots 时安全补齐：只授权 Ownward 仓库的父目录，绝不退化成任意路径。
-# 显式 [] 视为用户选择的禁用状态，不覆盖。
 bun scripts/config-bootstrap.ts "$(pwd)/config.json" "$(pwd)" >/dev/null
 
 if [ ! -f prompts/owner.md ]; then
@@ -52,7 +109,7 @@ EOF
   msg "✅ Created prompts/owner.md (fill in your profile following prompts/owner.example.md)" "✅ prompts/owner.md 已生成（按 owner.example.md 补充画像）"
 fi
 
-# ── 3. 安装 CLI ──────────────────────────────────────────────
+# ── 4. 安装 CLI 软链 ──────────────────────────────────────────
 CLI_DIR="$HOME/.local/bin"
 mkdir -p "$CLI_DIR"
 for CLI_NAME in own; do
@@ -68,16 +125,21 @@ for CLI_NAME in own; do
   fi
 done
 
-# ── 4. 以一个不可变 release 事务切换 Runner + daemon ─────────
-# 任一协议、schema、build identity、观察窗或真实 Provider canary 失败，成对恢复旧定义。
-: "${OWNWARD_OBSERVATION_SEC:=120}"
-: "${OWNWARD_PROVIDER_CANARY:=1}"
-export OWNWARD_OBSERVATION_SEC OWNWARD_PROVIDER_CANARY
-[ "$OWNWARD_OBSERVATION_SEC" != 0 ] && [ "$OWNWARD_PROVIDER_CANARY" != 0 ] || msg "⚠ break-glass: release observation/provider canary explicitly disabled" "⚠ break-glass: release observation/provider canary 被显式关闭" >&2
-bash launchd/install-release.sh
+if [ "$NO_LAUNCHD" = 1 ]; then
+  echo
+  msg "✅ Ownward build & initialization completed (--no-launchd; LaunchAgents skipped)." \
+      "✅ Ownward 构建与本机初始化完成（--no-launchd，未变更 LaunchAgents）。"
+  exit 0
+fi
+
+# ── 5. 先安装/升级独立 Runner，再安装/重启 daemon ─────────────
+: "${OWNWARD_OBSERVATION_SEC:=3}"
+export OWNWARD_OBSERVATION_SEC
+bash launchd/install-runner.sh ${REPAIR_ARGS[@]+"${REPAIR_ARGS[@]}"}
+bash launchd/install.sh
 
 echo
 msg "🚀 Ownward is installed. Web workbench: http://127.0.0.1:4517" "🚀 装好了。Web 工作台：http://127.0.0.1:4517"
 msg "   CLI: own status" "   CLI：own status"
 msg "   If your shell can't find own, add ~/.local/bin to your PATH" "   若 shell 找不到 own，请把 ~/.local/bin 加入 PATH"
-msg "   Lark / Gmail / GitHub / stock sources are off by default; see docs/configuration.md to enable them" "   飞书 / Gmail / GitHub / 股票默认关闭，开启方法见 docs/configuration.md"
+msg "   Lark / Gmail / GitHub / stock sources are off by default; see AGENTS.md to enable them" "   飞书 / Gmail / GitHub / 股票默认关闭，开启方法见 AGENTS.md"

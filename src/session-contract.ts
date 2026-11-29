@@ -2,12 +2,12 @@
 // 不修改文件，也不扫描/猜测 Provider home，后续 Session Repository 可直接复用。
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { isAbsolute, join } from "path";
-import type { AgentControl } from "./agent-session.ts";
+import type { AgentControl } from "./kernel/sessions/types.ts";
 import type { WorkTask } from "./dispatch.ts";
 
 export interface SessionInventoryEntry {
   sessionId: string;
-  providerId: "claude" | "codex" | "codebuddy";
+  providerId: "claude" | "codex" | "codebuddy" | "agy";
   providerHome?: string;
   nativeRef: string | null;
   control: AgentControl;

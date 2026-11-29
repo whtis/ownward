@@ -44,7 +44,12 @@ export interface ConnectorContext {
   reportHealth(report:{ok:boolean;code?:string;message?:string;detail?:Record<string,unknown>}):Promise<void>;
   log(operation: string, message: string): void;
 }
-export interface ConnectorMigrationContext {readonly migrationId:string;readonly config:Readonly<Record<string,unknown>>;readonly storage:import("../extensions/contracts.ts").ScopedStorage;readonly log:(operation:string,message:string)=>void;}
+export interface ScopedStorage {
+  readJson<T>(key: string): T | null | Promise<T | null>;
+  writeJson(key: string, value: unknown): void | Promise<void>;
+  remove(key: string): void | Promise<void>;
+}
+export interface ConnectorMigrationContext {readonly migrationId:string;readonly config:Readonly<Record<string,unknown>>;readonly storage:ScopedStorage;readonly log:(operation:string,message:string)=>void;}
 
 export interface Connector {
   readonly manifest?: ConnectorManifest;

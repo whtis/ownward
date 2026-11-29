@@ -11,6 +11,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync }
 import { join, resolve } from "path";
 import { isStrictlyWithin } from "./path-within.ts";
 import { ROOT, SOURCE_ROOT, cfg, expandHome, log, run } from "./util.ts";
+import type { WorkTask } from "./dispatch.ts";
 import { loadTasks } from "./dispatch.ts";
 
 export type WorktreeState =
@@ -33,12 +34,26 @@ export interface WorktreeEntry {
   state: WorktreeState;
   removable: boolean;      // 不 force 也能删
   reason: string;
+  pinned?: boolean;        // 是否有关联置顶会话（自动清理跳过）
 }
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** 任务表里的 cwd 与这里算出来的路径可能一个走符号链接、一个已 realpath（macOS 的
  *  /var → /private/var 就是），逐字比会漏掉「还在跑」这条硬闸。两边都归一化再比。 */
+/** 任务最新活动时刻：综合 startedAt、endedAt、launchAcceptedAt、harvestedAt。
+ *  长周期会话近期以问答/审阅为主时，目录顶层 mtime 往往停留在较早时间，必须用任务活动时间修正活跃度。 */
+function taskNewestAt(t: WorkTask): number {
+  let ts = 0;
+  for (const field of [t.startedAt, t.endedAt, t.launchAcceptedAt, t.harvestedAt]) {
+    if (field) {
+      const ms = Date.parse(field);
+      if (Number.isFinite(ms) && ms > ts) ts = ms;
+    }
+  }
+  return ts;
+}
+
 const canonical = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
 function tasksIn(path: string) {
   const target = canonical(path);
@@ -83,11 +98,18 @@ export async function listWorktrees(opts: { withSize?: boolean } = {}): Promise<
   const root = worktreeRoot();
   let names: string[] = [];
   try { names = readdirSync(root).filter((n) => !n.startsWith(".")); } catch { return { root, entries: [], totalKb: 0 }; }
+  let pinnedTaskRefs = new Set<string>();
+  try {
+    const { listPinned } = await import("./pinned-sessions.ts");
+    pinnedTaskRefs = new Set(listPinned().filter((p) => p.kind === "task").map((p) => p.ref));
+  } catch { /* 容错 */ }
   const entries = await Promise.all(names.map(async (name): Promise<WorktreeEntry | null> => {
     const path = join(root, name);
     try { if (!statSync(path).isDirectory()) return null; } catch { return null; }
     const projectDir = projectDirOf(path);
-    const linked = tasksIn(path).map((t) => ({ id: t.id, title: t.title || String(t.task || "").split("\n")[0].slice(0, 60), status: t.status }));
+    const linkedTasks = tasksIn(path);
+    const linked = linkedTasks.map((t) => ({ id: t.id, title: t.title || String(t.task || "").split("\n")[0].slice(0, 60), status: t.status }));
+    const isPinned = linkedTasks.some((t) => pinnedTaskRefs.has(t.id));
     const g = (args: string[]) => run(["git", "-C", path, ...args], { timeoutMs: 15_000 });
     const [statusR, branchR, headR] = projectDir
       ? await Promise.all([g(["status", "--porcelain"]), g(["branch", "--show-current"]), g(["rev-parse", "HEAD"])])
@@ -101,19 +123,24 @@ export async function listWorktrees(opts: { withSize?: boolean } = {}): Promise<
       const r = await run(["git", "-C", projectDir, "rev-list", "--count", headR.stdout.trim(), "--not", "HEAD", "--remotes"], { timeoutMs: 20_000 });
       if (r.code === 0) unmergedCommits = parseInt(r.stdout.trim(), 10) || 0;
     }
-    const busy = linked.some((t) => t.status === "running");
+    // 主会话的目录长期有用，不管干不干净都不回收（生产 worktreeRetentionDays 是 7，不排除就会被删）
+    const isMain = linkedTasks.some((t) => t.kind === "role-main" || t.kind === "org-main");
+    const busy = isMain || linked.some((t) => t.status === "running");
     const state: WorktreeState = busy ? "busy" : !projectDir ? "orphan" : dirty ? "dirty" : unmergedCommits ? "unmerged" : "clean";
-    const reason = busy ? "有任务在跑"
+    const reason = isMain ? "角色主会话的目录" : busy ? "有任务在跑"
       : state === "dirty" ? `${dirty} 个未提交改动`
       : state === "orphan" ? "不是注册的 worktree（只能整目录删）"
       : state === "unmerged" ? `${unmergedCommits} 个提交还没合进主检出或远端（分支保留，目录可删）`
+      : isPinned ? "已落地（有关联置顶会话，自动清理保护中）"
       : "已落地，删了不丢东西";
+    const newestTaskTime = linkedTasks.reduce((max, t) => Math.max(max, taskNewestAt(t)), 0);
+    const lastActiveAt = Math.max(lastActive(path), newestTaskTime);
     return {
       name, path, projectDir, branch, dirty, unmergedCommits,
       sizeKb: opts.withSize === false ? 0 : await dirSizeKb(path),
-      lastActiveAt: lastActive(path), tasks: linked, state,
+      lastActiveAt, tasks: linked, state,
       // orphan 没有 git 给它兜底（没法判断里面有没有没落地的东西），跟 dirty 一样要明确强制
-      removable: state === "clean" || state === "unmerged", reason,
+      removable: state === "clean" || state === "unmerged", reason, pinned: isPinned,
     };
   }));
   const list = entries.filter((e): e is WorktreeEntry => !!e)
@@ -184,6 +211,9 @@ export async function removeWorktree(name: string, opts: { force?: boolean; keep
     dismissProject(name);
     const { archiveSession } = await import("./archived-sessions.ts");
     for (const t of linkedTasks) archiveSession(t.id);
+    // 轮次树快照（turn-snapshots.ts）跟着目录走：工作区没了，「本轮」的 diff 也不再有人看
+    const { removeTurnSnapshots } = await import("./turn-snapshots.ts"), { DATA } = await import("./util.ts");
+    for (const t of linkedTasks) removeTurnSnapshots(DATA, t.id);
   } catch (e) { log(`worktree removed but hide-from-list failed: ${e instanceof Error ? e.message : e}`); }
   log(`worktree removed: ${name} (${Math.round(freedKb / 1024)}MB)${branchDeleted ? ` + branch ${branchDeleted}` : ""}`);
   return { name, ok: true, msg: branchDeleted ? `已清理（分支 ${branchDeleted} 已落地，一并删除）` : "已清理", freedKb, ...(branchDeleted ? { branchDeleted } : {}) };
@@ -202,7 +232,7 @@ export interface CleanupResult {
   results: RemoveResult[];
   freedKb: number;
   /** 这轮没碰的目录按状态计数——定时清理时写进日志，让「还有几个活没落地」有人看见 */
-  skipped: Partial<Record<WorktreeState, number>>;
+  skipped: Partial<Record<WorktreeState | "pinned", number>>;
 }
 
 /** 批量清理。默认口径最保守：只删 clean 的。 */
@@ -213,7 +243,7 @@ export async function cleanupWorktrees(opts: CleanupOptions = {}): Promise<Clean
   // 点名删时不看年龄，但显式给了 states 就照样过滤——两个条件都给的调用方要的是交集，不是 names 悄悄赢
   const targets = opts.names?.length
     ? entries.filter((e) => opts.names!.includes(e.name) && (!opts.states || states.has(e.state)))
-    : entries.filter((e) => states.has(e.state) && e.lastActiveAt < cutoff);
+    : entries.filter((e) => states.has(e.state) && !e.pinned && e.lastActiveAt < cutoff);
   const results: RemoveResult[] = [];
   for (const entry of targets) {
     try { results.push(await removeWorktree(entry.name, { force: opts.force, keepBranch: opts.keepBranch })); }
@@ -221,7 +251,12 @@ export async function cleanupWorktrees(opts: CleanupOptions = {}): Promise<Clean
   }
   const picked = new Set(targets.map((e) => e.name));
   const skipped: CleanupResult["skipped"] = {};
-  for (const e of entries) if (!picked.has(e.name)) skipped[e.state] = (skipped[e.state] ?? 0) + 1;
+  for (const e of entries) {
+    if (!picked.has(e.name)) {
+      const key = e.pinned && e.state === "clean" ? "pinned" : e.state;
+      skipped[key] = (skipped[key] ?? 0) + 1;
+    }
+  }
   return { results, freedKb: results.filter((r) => r.ok).reduce((sum, r) => sum + r.freedKb, 0), skipped };
 }
 

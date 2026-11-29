@@ -1,0 +1,201 @@
+# LangCoverageTests 的白名单：Ownward/ 下允许不走 tr(中文, English) 的中文字面量，一行一条：相对 Ownward/ 的路径<TAB>引号之间的源码原文。
+# 只许减不许加——新文案一律写 tr("中文", "English")；这里的条目翻译掉 / 删掉后，测试会提醒把对应行删了。
+# 收录的是 V3（M1）之前就有的旧页文案（派发表单、会话页、方案论证、角色页、旁观页、对话页……，M4 没翻，英文界面上这些仍是中文），
+# 以及只认中文的协议串（例：UI/WorkModel.swift 匹配服务端 reason 原文的正则「失败|没过|待确认」，不是给人看的）。
+Core/Models.swift	决策
+Core/Models.swift	回复
+Core/Models.swift	审批
+Core/Models.swift	操作失败
+Core/Models.swift	评审
+Core/Models.swift	跟进
+Core/OwnwardClient.swift	SSE 连接失败
+Core/OwnwardClient.swift	token 无效，请检查设置
+Core/OwnwardClient.swift	响应解析失败
+Core/OwnwardClient.swift	图片加载失败
+Core/OwnwardClient.swift	尝试次数过多，10 分钟后再试
+Core/OwnwardClient.swift	已取消
+Core/OwnwardClient.swift	无效响应
+Core/OwnwardClient.swift	无法连接服务器
+Core/OwnwardClient.swift	网络不可用
+Core/OwnwardClient.swift	请求失败 HTTP \(code)
+Core/OwnwardClient.swift	连接超时
+Core/TimeFormat.swift	\(diff / 3600) 小时前
+Core/TimeFormat.swift	\(diff / 60) 分钟前
+Core/TimeFormat.swift	\(diff / 86400) 天前
+Core/TimeFormat.swift	刚刚
+Features/Agent/DispatchView.swift	\(pendingImages.count) 张
+Features/Agent/DispatchView.swift	~/workspace/项目
+Features/Agent/DispatchView.swift	不用
+Features/Agent/DispatchView.swift	不用角色
+Features/Agent/DispatchView.swift	任务描述
+Features/Agent/DispatchView.swift	你是常驻结对助手。本条只是开场，简短确认待命即可，等我下一条消息再开始干活。
+Features/Agent/DispatchView.swift	先选项目目录
+Features/Agent/DispatchView.swift	全放行
+Features/Agent/DispatchView.swift	取消
+Features/Agent/DispatchView.swift	在独立分支/目录里干活，不碰主检出
+Features/Agent/DispatchView.swift	建「\(cross.name)」并由它接手
+Features/Agent/DispatchView.swift	开待命会话
+Features/Agent/DispatchView.swift	引擎
+Features/Agent/DispatchView.swift	思考深度
+Features/Agent/DispatchView.swift	所选模型不支持这个思考深度
+Features/Agent/DispatchView.swift	授权根目录
+Features/Agent/DispatchView.swift	新任务
+Features/Agent/DispatchView.swift	服务端未开启 architecture.allowFullAccess，全放行不可选
+Features/Agent/DispatchView.swift	权限
+Features/Agent/DispatchView.swift	模型
+Features/Agent/DispatchView.swift	没建成
+Features/Agent/DispatchView.swift	没有子目录，可选择当前目录
+Features/Agent/DispatchView.swift	派发任务
+Features/Agent/DispatchView.swift	派发失败
+Features/Agent/DispatchView.swift	浏览远程目录
+Features/Agent/DispatchView.swift	添加附加目录
+Features/Agent/DispatchView.swift	目录太多，只显示前 300 个；可继续下钻或手输路径
+Features/Agent/DispatchView.swift	自动匹配（推荐）
+Features/Agent/DispatchView.swift	要做什么？留空=先开一个待命会话，进会话再说
+Features/Agent/DispatchView.swift	角色
+Features/Agent/DispatchView.swift	谁来接
+Features/Agent/DispatchView.swift	返回上级
+Features/Agent/DispatchView.swift	这个角色读不到了（可能刚被归档）
+Features/Agent/DispatchView.swift	选择
+Features/Agent/DispatchView.swift	选择此目录
+Features/Agent/DispatchView.swift	选择项目目录
+Features/Agent/DispatchView.swift	部分图片读取失败或超过 5MB
+Features/Agent/DispatchView.swift	附加目录
+Features/Agent/DispatchView.swift	附加目录不能和主目录相同
+Features/Agent/DispatchView.swift	附图（可选）
+Features/Agent/DispatchView.swift	隔离 worktree
+Features/Agent/DispatchView.swift	项目目录
+Features/Agent/DispatchView.swift	领域角色
+Features/Agent/DispatchView.swift	高危命令审批
+Features/Agent/DispatchView.swift	默认
+Features/Agent/ObserveView.swift	\(projectLabel) · \(engineName) · 旁观
+Features/Agent/ObserveView.swift	terminal 任务在 Terminal 窗口里跑，还没认领到底层 Claude 会话（稍等）
+Features/Agent/ObserveView.swift	会话
+Features/Agent/ObserveView.swift	会话暂无内容
+Features/Agent/ObserveView.swift	会话正被其他端驱动（2 分钟内有写入），空闲后才能接管
+Features/Agent/ObserveView.swift	会话读取失败
+Features/Agent/ObserveView.swift	会话还没就绪
+Features/Agent/ObserveView.swift	已接管，但没拿到新会话 id
+Features/Agent/ObserveView.swift	接管到引擎
+Features/Agent/ObserveView.swift	接管后 Terminal 任务收尾，会话转由 ownward 引擎续聊（Terminal 里的会话须已空闲）
+Features/Agent/ObserveView.swift	接管后变成 ownward 会话，可在手机上直接续聊、审批
+Features/Agent/ObserveView.swift	接管续聊
+Features/Agent/ObserveView.swift	无法签发接管凭证
+Features/Agent/ObserveView.swift	正在接管…
+Features/Agent/ObserveView.swift	正在载入会话…
+Features/Agent/ObserveView.swift	（长会话已截断前文）
+Features/Agent/TaskDetailView.swift	Provider 默认
+Features/Agent/TaskDetailView.swift	\(entry.providerId) · \(row.label) · 模型 \(entry.model?.isEmpty == false ? entry.model! : "默认") · 深度 \(entry.effort?.isEmpty == false ? entry.effort! : "默认")
+Features/Agent/TaskDetailView.swift	agent 正在工作
+Features/Agent/TaskDetailView.swift	ownward（可输入）
+Features/Agent/TaskDetailView.swift	上下文
+Features/Agent/TaskDetailView.swift	仅 ownward 持有输入权时可切换
+Features/Agent/TaskDetailView.swift	会话
+Features/Agent/TaskDetailView.swift	会话已归档（只读）
+Features/Agent/TaskDetailView.swift	会话已归档，不能切换
+Features/Agent/TaskDetailView.swift	会话谱系与恢复命令
+Features/Agent/TaskDetailView.swift	会话配置
+Features/Agent/TaskDetailView.swift	切换到 \(handoffTarget ?? "")？
+Features/Agent/TaskDetailView.swift	切换引擎并应用
+Features/Agent/TaskDetailView.swift	加载更早的 \(String(omitted)) 条
+Features/Agent/TaskDetailView.swift	取消
+Features/Agent/TaskDetailView.swift	只旁观
+Features/Agent/TaskDetailView.swift	只旁观：输入权已释放
+Features/Agent/TaskDetailView.swift	在其他终端继续：
+Features/Agent/TaskDetailView.swift	复制
+Features/Agent/TaskDetailView.swift	尚无原生会话 ID
+Features/Agent/TaskDetailView.swift	已接力
+Features/Agent/TaskDetailView.swift	已被 /new 换掉
+Features/Agent/TaskDetailView.swift	应用会话配置？
+Features/Agent/TaskDetailView.swift	应用配置
+Features/Agent/TaskDetailView.swift	当前
+Features/Agent/TaskDetailView.swift	当前会话的有界历史会保留，新引擎将接力继续这个任务。
+Features/Agent/TaskDetailView.swift	当前会话的有界历史会保留，新的模型和思考深度从下一轮生效。
+Features/Agent/TaskDetailView.swift	当前轮次运行中，请等待结束或先中断
+Features/Agent/TaskDetailView.swift	思考深度
+Features/Agent/TaskDetailView.swift	所选模型不支持这个思考深度
+Features/Agent/TaskDetailView.swift	接管输入
+Features/Agent/TaskDetailView.swift	控制权
+Features/Agent/TaskDetailView.swift	旁观（已释放输入权）
+Features/Agent/TaskDetailView.swift	旧 Run 的执行结果未知，可能已经产生文件或命令副作用。继续接力不会重放旧命令，请先核对工作区状态。
+Features/Agent/TaskDetailView.swift	最近活动
+Features/Agent/TaskDetailView.swift	有待处理的审批，请先确认
+Features/Agent/TaskDetailView.swift	有排队消息，请先等待发送或撤回
+Features/Agent/TaskDetailView.swift	桌面终端
+Features/Agent/TaskDetailView.swift	模型
+Features/Agent/TaskDetailView.swift	理解风险，继续
+Features/Agent/TaskDetailView.swift	确认切换
+Features/Agent/TaskDetailView.swift	确认未知副作用后切换？
+Features/Agent/TaskDetailView.swift	请选择不同的模型、思考深度或 Provider
+Features/Agent/TaskDetailView.swift	输入权在桌面终端（由其他端驱动）
+Features/Agent/TaskDetailView.swift	运行中
+Features/Agent/TaskDetailView.swift	部分图片读取失败或超过 5MB
+Features/Agent/TaskDetailView.swift	配置没有变化
+Features/Agent/TaskDetailView.swift	释放输入权
+Features/Agent/TaskDetailView.swift	额度 
+Features/Agent/TaskDetailView.swift	默认
+Features/Agent/TaskDetailView.swift	默认模型
+Features/Agent/TaskDetailView.swift	默认深度
+Features/Roles/RolesView.swift	人建的角色
+Features/Roles/RolesView.swift	发现跨项目的工作
+Features/Roles/RolesView.swift	建「\(s.name)」
+Features/Roles/RolesView.swift	忽略
+Features/Roles/RolesView.swift	忽略失败
+Features/Roles/RolesView.swift	没建成
+Features/Roles/RolesView.swift	角色
+Features/Roles/RolesView.swift	跨项目角色
+Features/Roles/RolesView.swift	还没有角色。往一个 git 仓库派任务，就会自动生成它的项目 Owner
+Features/Roles/RolesView.swift	这个角色有歧义，先在网页角色页处理
+Features/Roles/RolesView.swift	项目 Owner
+Features/Roles/RolesView.swift	领域角色
+Features/Setup/SetupView.swift	daemon 机器上 data/secrets/api-token.txt 的内容
+Features/Setup/SetupView.swift	https://your-domain 或 http://192.168.x.x:4517
+Features/Setup/SetupView.swift	地址格式不对（需要 http:// 或 https:// 开头）
+Features/Setup/SetupView.swift	服务地址
+Features/Setup/SetupView.swift	本地/免鉴权部署可留空
+Features/Setup/SetupView.swift	连接
+Features/Setup/SetupView.swift	连接你的 ownward daemon
+UI/Components.swift	+\(q.images) 图
+UI/Components.swift	\(q.images) 张图片
+UI/Components.swift	· \(errors) 处出错
+UI/Components.swift	⚙ 执行了 \(msgs.count) 步
+UI/Components.swift	⚙ 正在执行 · 第 \(msgs.count) 步
+UI/Components.swift	⚠ 数据可能过期（Runner 不可达\(errorCode.map { "：\($0)" } ?? "")）
+UI/Components.swift	全部完成
+UI/Components.swift	复制
+UI/Components.swift	展开明细
+UI/Components.swift	排队中 \(queued.count) 条 · 本轮结束自动发出
+UI/Components.swift	搜索任务、会话、对话
+UI/Components.swift	收起明细
+UI/Components.swift	（空）
+UI/Composer.swift	发消息…
+UI/Composer.swift	无法输入
+UI/Roles.swift	\(cross.reason)，这次只带主项目的记忆
+UI/Roles.swift	\(role.projects.count) 个项目
+UI/Roles.swift	\(s.count) 次任务同时动了这几个项目\(scope.isEmpty ? "" : " · \(scope)")，还没有角色同时管它们
+UI/Roles.swift	不带角色记忆，agent 从零了解项目
+UI/Roles.swift	不用角色
+UI/Roles.swift	将自动生成「\(auto.name)」接手——这个项目还没有 Owner
+UI/Roles.swift	工作
+UI/Roles.swift	拿不准由哪个领域角色接，先在「角色」里选一个（或选「不用角色」）
+UI/Roles.swift	拿不准由哪个领域角色接，手选一个
+UI/Roles.swift	正在匹配…
+UI/Roles.swift	正在按新的任务描述匹配角色，稍等一下再派
+UI/Roles.swift	由「\(auto.name)」接手
+UI/Roles.swift	由「\(auto.name)」接手 · 按任务描述匹配
+UI/Roles.swift	由「\(r.name.isEmpty ? r.id : r.name)」接手 · \(roleKindLabel(r))
+UI/Roles.swift	私人
+UI/Roles.swift	职能负责人
+UI/Roles.swift	自动匹配（推荐）
+UI/Roles.swift	跨项目角色
+UI/Roles.swift	这个角色读不到了，刷新一下
+UI/Roles.swift	这次不带角色
+UI/Roles.swift	这次任务跨了 \(cross.labels.count) 个项目（\(cross.labels.joined(separator: "、"))），还没有角色同时管它们。要建一个能同时读这几个项目记忆的角色来接吗？
+UI/Roles.swift	选好目录后自动匹配这个项目的 Owner
+UI/Roles.swift	项目 Owner
+UI/Roles.swift	项目专家
+UI/Roles.swift	领域角色
+UI/Slash.swift	同 /new
+UI/Slash.swift	同任务丢上下文重开
+UI/Slash.swift	忙时补一句背景，不打断本轮
+UI/WorkModel.swift	失败|没过|待确认

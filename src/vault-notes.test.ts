@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import {
   applyNotePref, buildLinkIndex, findBacklinks, joinRel, notePrefsView, readNotePrefs, resolveVaultAsset,
-  saveVaultNote, scanVault, searchVault, wikiTarget, writeNotePrefs, RECENT_CAP,
+  compactVaultList, saveVaultNote, scanVault, searchVault, wikiTarget, writeNotePrefs, RECENT_CAP,
 } from "./vault-notes.ts";
 
 let root = "", outside = "";
@@ -41,6 +41,22 @@ describe("scanVault", () => {
 
   test("missing vault root is an empty index, not an error", () => {
     expect(scanVault(join(root, "nope")).files).toEqual([]);
+  });
+});
+
+describe("compactVaultList（W8-B2：/api/vault/list 的紧凑形状）", () => {
+  test("目录只写一次、mtime 取秒；root + dir + name + .md 拼回的正是 scanVault 的绝对路径", () => {
+    put("old.md", "# old", 1_000);
+    put("work/projects/a/README.md", "# a", 3_000);
+    put("work/projects/a/NOTES.md", "# n", 2_000);
+    const { files } = scanVault(root);
+    const c = compactVaultList(root + "/", files);
+    expect(c.root).toBe(root);
+    expect(c.dirs).toEqual(["work/projects/a", ""]);
+    expect(c.files.map((f) => f.slice(0, 2))).toEqual([[0, "README"], [0, "NOTES"], [1, "old"]]);
+    expect(c.files.every((f) => Number.isInteger(f[2]))).toBe(true);
+    const rebuilt = c.files.map(([d, name]) => `${c.root}/${c.dirs[d] ? `${c.dirs[d]}/` : ""}${name}.md`);
+    expect(rebuilt).toEqual(files.map((f) => f.path));
   });
 });
 

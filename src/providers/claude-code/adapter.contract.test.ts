@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { RunnerClient } from "../../runner/client.ts";
@@ -8,7 +8,6 @@ import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
 import { ClaudeCodeRunnerProvider, type ClaudeProviderOptions } from "./adapter.ts";
 import { CLAUDE_EFFORTS, CLAUDE_PROVIDER_CAPABILITIES, buildClaudeProviderArgs, parseClaudeOptions, parseClaudeStartInput } from "./protocol.ts";
-import { canaryProvider } from "../../release/provider-canary.ts";
 
 const roots: string[] = [], providers: ClaudeCodeRunnerProvider[] = [];
 afterEach(async () => { for (const provider of providers.splice(0)) await provider.close(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -21,13 +20,14 @@ async function fixture(providerOptions: ClaudeProviderOptions = {}, serverHooks:
   const server = new RunnerServer(data, (id) => { if (id !== "claude") throw new Error("unregistered"); return provider; }, serverHooks); server.start();
   const client = new RunnerClient(data); return { data, provider, server, client };
 }
+/** 等到某条 command 出现指定事件（别用固定 sleep：机器忙时假 claude 起得慢，时序全乱） */
+async function waitEvent(client: RunnerClient, commandId: string, type: string, timeout = 3_000): Promise<any[]> { const end = Date.now() + timeout; while (Date.now() < end) { const e = (await client.queryCommand(commandId)).body.events as any[]; if (e.some((x) => x.type === type)) return e; await Bun.sleep(5); } throw new Error(`timeout ${commandId} ${type}`); }
 async function waitTerminal(client: RunnerClient, commandId: string, timeout = 2_000): Promise<any[]> {
   const deadline = Date.now() + timeout; while (Date.now() < deadline) { const status = await client.queryCommand(commandId); const events = status.body.events as any[]; if (events.some((event) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type))) return events; await Bun.sleep(10); } throw new Error(`timeout waiting ${commandId}`);
 }
 const payloads = (data: string, events: any[]) => { const journal = new RunnerEventJournal(data); return events.filter((event) => event.payloadRef).map((event) => JSON.parse(journal.readPayload(event)!)); };
 
 describe("Claude Code Runner Provider contract", () => {
-  test("release canary fixture proves exact start/resume nonce through payload blobs",async()=>{const{server,client}=await fixture();try{expect(await canaryProvider(client,"claude",tmpdir(),2_000)).toMatchObject({ok:true,providerId:"claude"});}finally{client.close();server.stop();}});
   test("read-history 从真实 Claude transcript fixture 恢复，坏历史返回显式 marker", async () => {
     const home = root(), dir = join(home, ".claude/projects/-repo"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "native-history.jsonl"), [JSON.stringify({ type: "user", timestamp: "2026-08-01T00:00:00Z", message: { content: "question" } }), JSON.stringify({ type: "assistant", timestamp: "2026-08-01T00:00:01Z", message: { content: [{ type: "text", text: "answer" }] } }), ""].join("\n"));
     const provider = new ClaudeCodeRunnerProvider(command, { ...process.env, HOME: home }); providers.push(provider); expect(await provider.readHistory({ nativeRef: "native-history" })).toEqual([{ role: "user", text: "question", ts: "2026-08-01T00:00:00Z" }, { role: "assistant", text: "answer", ts: "2026-08-01T00:00:01Z" }]); expect((await provider.readHistory({ nativeRef: "missing" }))[0]).toMatchObject({ role: "system", name: "history" });
@@ -64,6 +64,39 @@ describe("Claude Code Runner Provider contract", () => {
       const usages = payloads(data, events).filter((value) => typeof value.scope === "string");
       expect(usages.find((value) => value.scope === "request")).not.toHaveProperty("contextWindow");
       expect(usages.find((value) => value.scope === "turn")).toMatchObject({ contextWindow: 1_000_000 });
+      // 统计台账要的拆分：原有 inputTokens（含缓存）不变，另给直接输入 / 缓存读 / 缓存写 + 模型
+      expect(usages.find((value) => value.scope === "request")).toEqual({ scope: "request", inputTokens: 5, outputTokens: 1, contextTokens: 5, directInputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 0, model: "fake-claude" });
+      expect(usages.find((value) => value.scope === "turn")).toMatchObject({ inputTokens: 5, directInputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 0, model: "fake-claude" });
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("turn 级 usage 带费用 / 时长 / 按模型拆分：取这条 result 的增量（model_usage_since_last_result），不取进程累计", async () => {
+    const { data, server, client } = await fixture(); try {
+      await client.request("submit", startBody("cost", "COST_USAGE", "session-cost")); const events = await waitTerminal(client, "cost");
+      const usages = payloads(data, events).filter((value) => typeof value.scope === "string");
+      expect(usages.find((value) => value.scope === "request")).toEqual({ scope: "request", inputTokens: 9, outputTokens: 1, contextTokens: 9, directInputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 4, model: "fake-claude" });
+      const turn = usages.find((value) => value.scope === "turn");
+      expect(turn).toMatchObject({ inputTokens: 9, outputTokens: 1, contextTokens: 9, directInputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 4, contextWindow: 1_000_000, model: "fake-claude", durationMs: 1234, durationApiMs: 1000, numTurns: 2 });
+      expect(turn.costUsd).toBeCloseTo(0.05, 10);   // 0.04 + 0.01，不是累计的 total_cost_usd 0.5
+      expect(turn.models).toEqual([
+        { model: "fake-claude", inputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 0, outputTokens: 1, costUsd: 0.04 },
+        { model: "fake-haiku", inputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 1, costUsd: 0.01 },
+      ]);
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("挂起的 turn 出多条 result：每条 turn 级 usage 的 token 按条、费用取增量，加起来等于进程累计；有增量键没桶费用时不退回累计", async () => {
+    const { data, server, client } = await fixture({ backgroundCheckMs: 20 }); try {
+      await client.request("submit", startBody("bg-cost", "BG_AGENT_COST", "session-bg-cost"));
+      const events = await waitTerminal(client, "bg-cost", 5_000);
+      expect(events.at(-1)).toMatchObject({ type: "completed" });
+      const turns = payloads(data, events).filter((value) => value?.scope === "turn");
+      expect(turns.map((t) => [t.inputTokens, t.cacheReadTokens, t.outputTokens, t.costUsd])).toEqual([[11, 10, 1, 0.01], [22, 20, 3, 0.03]]);
+      expect(turns.reduce((sum, t) => sum + t.costUsd, 0)).toBeCloseTo(0.04, 10);   // = 第二条的 total_cost_usd（累计）
+      expect(turns[1].models).toEqual([{ model: "fake-claude", inputTokens: 2, cacheReadTokens: 20, cacheCreateTokens: 0, outputTokens: 3, costUsd: 0.03 }]);
+      await client.request("submit", startBody("no-bucket", "COST_NO_BUCKET", "session-no-bucket"));
+      const nb = payloads(data, await waitTerminal(client, "no-bucket")).find((value) => value?.scope === "turn");
+      expect(nb).toMatchObject({ inputTokens: 1, outputTokens: 1 }); expect(nb).not.toHaveProperty("costUsd");
     } finally { client.close(); server.stop(); }
   });
 
@@ -105,6 +138,14 @@ describe("Claude Code Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
 
+  test("new-session：Runner 重启后没唤醒过的会话（内存里没有）照样完成，并告诉 Kernel 清掉 nativeRef", async () => {
+    const { data, server, client } = await fixture(); try {
+      await client.request("submit", { commandId: "cold-new", kind: "new-session", runId: "run-cold-new", sessionId: "never-seen", providerId: "claude", input: "{}" });
+      const events = await waitTerminal(client, "cold-new");
+      expect(events.map((e: any) => e.type)).toEqual(["dispatching", "started", "session-updated", "completed"]);
+      expect(JSON.stringify(payloads(data, events))).toContain('"nativeRef":null');
+    } finally { client.close(); server.stop(); }
+  });
   test("resume、add-dir、set-access 与 new-session 均显式执行并改变下一次 spawn", async () => {
     const { data, server, client } = await fixture(); try {
       await client.request("submit", startBody("base", "one", "shared")); await waitTerminal(client, "base");
@@ -220,9 +261,9 @@ describe("Claude Code Runner Provider contract", () => {
 
   test("分叉：原会话本轮在跑时先等它这一轮结束，原会话不被打断；分叉拿到自己的新 ref", async () => {
     const spawnRecord = join(root(), "fork-spawn.jsonl"), { data, server, client } = await fixture({}, {}, { FAKE_CLAUDE_SPAWN_RECORD: spawnRecord }); try {
-      await client.request("submit", startBody("origin", "LONG", "origin-session")); await Bun.sleep(50);
+      await client.request("submit", startBody("origin", "LONG", "origin-session")); await waitEvent(client, "origin", "session-updated");   // 分叉按 nativeRef 认原会话：要等假 claude 的 init 把 ref 报上来
       await client.request("submit", { ...startBody("fork", "after fork", "fork-session"), input: JSON.stringify({ text: "after fork", cwd: tmpdir(), images: [], options, forkFrom: "native-claude-1" }) });
-      await Bun.sleep(150);
+      await waitEvent(client, "fork", "provider-notice"); await Bun.sleep(50);   // 收到「等原会话」通知后再看一眼：不该自己开跑
       const waiting = (await client.queryCommand("fork")).body.events as any[];
       expect(waiting.map((event) => event.type)).toEqual(["dispatching", "provider-notice"]);
       expect(payloads(data, waiting)[0]).toMatchObject({ category: "fork_waiting" });
@@ -288,6 +329,25 @@ describe("Claude Code Runner Provider contract", () => {
       // 未知 status 帧绝不产出空详情 api_error（曾让每个任务开头蹦「⚠️ API 错误」）——走 dropFrame 计数
       expect(noticePayloads.filter((p: any) => p?.category === "api_error" && !p.message && !p.error && !p.result)).toEqual([]);
       const zero = (await client.queryCommand("zero")).body.events as any[]; expect(zero.filter((event) => event.type === "usage")).toHaveLength(2); expect(payloads(data, zero)).toContainEqual(expect.objectContaining({ inputTokens: 0, outputTokens: 0 }));
+      // 老 CLI 没有 model_usage_since_last_result：退回 total_cost_usd 与 modelUsage；没有的字段（duration / num_turns / 桶费用）不带
+      const multiTurn = payloads(data, multiEvents).find((value: any) => value?.scope === "turn");
+      expect(multiTurn).toMatchObject({ costUsd: 0.002, model: "fake-claude" });
+      expect(multiTurn).not.toHaveProperty("durationMs"); expect(multiTurn).not.toHaveProperty("numTurns");
+      expect(multiTurn.models).toEqual([{ model: "fake-claude", inputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 1, costUsd: 0.002 }, { model: "fake-haiku", inputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 1 }]);
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("验证类命令按 tool_use_id 配出结论：失败认 Exit code，管道吞掉 / 超时的不下结论；转后台、被拦、非验证命令、只读脚本的不出", async () => {
+    const { data, server, client } = await fixture(); try {
+      await client.request("submit", startBody("verify", "VERIFY_RESULTS", "session-verify")); await waitTerminal(client, "verify");
+      const bodies = payloads(data, (await client.queryCommand("verify")).body.events as any[]);
+      const v = bodies.find((b: any) => b?.role === "verification");
+      expect(v?.results).toEqual([
+        { label: "bun test", scope: "bun test $PWD/src/a.test.ts", command: "bun test $PWD/src/a.test.ts", trust: "exit", ok: false },
+        { label: "verify.sh", scope: "./verify.sh", command: "./verify.sh 2>&1 | tail -20", trust: "none", ok: null },   // 输出里写着 FAIL 也不猜：退出码被管道吞了
+        { label: "tsc --noEmit", scope: "tsc --noEmit -p .", command: "bunx tsc --noEmit -p .", trust: "exit", ok: true },
+        { label: "go test", scope: "go test ./...", command: "go test ./...", trust: "exit", ok: null },   // 超时：没跑完，不算失败也不算通过
+      ]);
     } finally { client.close(); server.stop(); }
   });
 
@@ -399,7 +459,7 @@ describe("Claude Code Runner Provider contract", () => {
     const { data, server, client } = await fixture({ backgroundCheckMs: 20 }); try {
       await client.request("submit", startBody("bg-agent", "BG_AGENT"));
       const events = await waitTerminal(client, "bg-agent", 5_000), values = payloads(data, events), text = JSON.stringify(values);
-      expect(values.find((value) => value.category === "background_waiting")?.message ?? "<无挂起通知>").toContain("1 个后台子代理");
+      expect(values.find((value) => value.category === "background_waiting")?.message ?? "<无挂起通知>").toContain("1 个后台任务");
       const launched = /launched:pid:(\d+)/.exec(text)?.[1], reported = /report:PONG:pid:(\d+)/.exec(text)?.[1];
       expect(launched).toBeTruthy(); expect(reported).toBe(launched);               // 汇报来自同一个没被杀的 CLI 进程
       expect(values.filter((value) => value.category === "background_task").map((value) => value.message)).toEqual(["后台任务 agent-1 → completed：fake subagent"]);  // 子代理内部任务不刷屏
@@ -407,6 +467,18 @@ describe("Claude Code Runner Provider contract", () => {
       expect(events.at(-1)).toMatchObject({ type: "completed" });
       await client.request("submit", { commandId: "bg-agent-next", kind: "send-input", runId: "run-bg-agent-next", sessionId: "session-bg-agent", providerId: "claude", input: JSON.stringify({ text: "after", images: [] }) });
       expect((await waitTerminal(client, "bg-agent-next")).at(-1)?.type).toBe("completed");
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("后台 Bash（run_in_background）：同子代理一样挂起等汇报，不随 result 杀 CLI", async () => {
+    // 2026-10-25：只等 local_agent，后台跑 codex 的 Bash 在 result 时被 SIGKILL，下一轮只剩「didn't finish before the previous session ended」
+    const { data, server, client } = await fixture({ backgroundCheckMs: 20 }); try {
+      await client.request("submit", startBody("bg-bash-wait", "BG_BASH"));
+      const events = await waitTerminal(client, "bg-bash-wait", 5_000), values = payloads(data, events), text = JSON.stringify(values);
+      expect(values.find((value) => value.category === "background_waiting")?.message ?? "<无挂起通知>").toContain("1 个后台任务");
+      const launched = /launched:pid:(\d+)/.exec(text)?.[1]; expect(launched).toBeTruthy(); expect(/report:PONG:pid:(\d+)/.exec(text)?.[1]).toBe(launched);
+      expect(events.filter((event) => ["completed", "failed", "interrupted"].includes(event.type))).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({ type: "completed" });
     } finally { client.close(); server.stop(); }
   });
 
@@ -450,6 +522,37 @@ describe("Claude Code Runner Provider contract", () => {
       await client.request("submit", { commandId: "bg-hang-next", kind: "send-input", runId: "run-bg-hang-next", sessionId: "session-bg-hang", providerId: "claude", input: JSON.stringify({ text: "after", images: [] }) });
       const next = await waitTerminal(client, "bg-hang-next"); expect(next.at(-1)?.type).toBe("completed"); expect(next.some((event) => event.type === "provider-notice")).toBe(false);
     } finally { client.close(); server.stop(); }
+  });
+
+  test("挂起等常驻后台进程时人又发消息：挂起的那轮收尾，新消息在同一个 CLI 里立刻跑", async () => {
+    // 2026-10-30：cdpe 起了个 2h 的预览服务器，追问排在「汇报之后」卡了一个多小时
+    const { data, server, client } = await fixture({ backgroundCheckMs: 20 }); try {
+      await client.request("submit", startBody("bg-held", "BG_AGENT_HANG"));
+      const noticed = async (id: string) => { const deadline = Date.now() + 3_000; while (Date.now() < deadline) { const events = (await client.queryCommand(id)).body.events as any[]; if (payloads(data, events).some((value) => value.category === "background_waiting")) return events; await Bun.sleep(10); } throw new Error(`${id} 没挂起`); };
+      const held = await noticed("bg-held");
+      await client.request("submit", { commandId: "bg-held-next", kind: "send-input", runId: "run-bg-held-next", sessionId: "session-bg-held", providerId: "claude", input: JSON.stringify({ text: "after", images: [] }) });
+      expect((await waitTerminal(client, "bg-held")).at(-1)?.type).toBe("completed");
+      // 新消息是同一个 CLI 答的（后台任务没被杀）；答完后台还在，于是这一轮照样再挂起
+      const next = await noticed("bg-held-next"), pid = (events: any[]) => /pid:(\d+)/.exec(JSON.stringify(payloads(data, events)))?.[1];
+      expect(JSON.stringify(payloads(data, next))).toContain("reply:after");
+      expect(pid(next)).toBe(pid(held));
+      await client.request("interrupt", { commandId: "bg-held-stop", runId: "run-bg-held-next", sessionId: "session-bg-held", providerId: "claude" });
+      expect((await waitTerminal(client, "bg-held-next")).at(-1)?.type).toBe("interrupted");
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("收尾杀 CLI 连同后台 shell 起的子孙进程，不留孤儿", async () => {
+    const childFile = join(tmpdir(), `fake-child-${crypto.randomUUID()}`);
+    const { server, client } = await fixture({ backgroundCheckMs: 20 }, {}, { FAKE_CLAUDE_CHILD_PID: childFile }); try {
+      await client.request("submit", startBody("bg-server", "BG_SERVER"));
+      const deadline = Date.now() + 3_000; while (Date.now() < deadline && !existsSync(childFile)) await Bun.sleep(10);
+      const child = Number(readFileSync(childFile, "utf8")); expect(child).toBeGreaterThan(0);
+      expect(() => process.kill(child, 0)).not.toThrow();
+      await client.request("interrupt", { commandId: "bg-server-stop", runId: "run-bg-server", sessionId: "session-bg-server", providerId: "claude" });
+      expect((await waitTerminal(client, "bg-server")).at(-1)?.type).toBe("interrupted");
+      const gone = Date.now() + 2_000; let alive = true; while (alive && Date.now() < gone) { try { process.kill(child, 0); await Bun.sleep(20); } catch { alive = false; } }
+      expect(alive).toBe(false);
+    } finally { client.close(); server.stop(); try { unlinkSync(childFile); } catch {} }
   });
 
   test("partial 帧按 reason 分类、计数不漏、日志按里程碑采样", async () => {

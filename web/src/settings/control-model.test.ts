@@ -1,0 +1,99 @@
+import { describe, expect, test } from "bun:test";
+import { addChips, fieldsUnder, flattenSchema, footerState, groupFields, groupKeyOf, groupLabel, hasLabel, isChipField, leafLabel, splitChips, parseInput, patchesOf, pointerParts, shownValue, withRemove, withValue, type Draft } from "./control-model.ts";
+import type { SettingsSchema, SettingsSnapshot } from "./types.ts";
+
+const meta = (risk = "low") => ({ editable: true, sensitive: false, restart: "paired-release", risk }) as any;
+const SCHEMA: SettingsSchema = {
+  version: 2,
+  nodes: {
+    heartbeat: { type: "object", tier: "public", default: {}, children: { intervalMin: { type: "number", tier: "public", default: 30, metadata: meta() }, enabled: { type: "boolean", tier: "public", default: true, metadata: meta() } } },
+    connectors: { type: "object", tier: "public", default: {}, children: { lark: { type: "object", tier: "public", default: {}, children: { enabled: { type: "boolean", tier: "public", default: false, metadata: meta() }, groupPolicy: { type: "string", tier: "public", default: "unmuted", metadata: meta() } } }, externalPaths: { type: "array", tier: "internal", default: [], metadata: { ...meta(), editable: false } } } },
+    verticals: { type: "object", tier: "internal", default: {}, children: { "a/b": { type: "object", tier: "internal", default: {}, children: { enabled: { type: "boolean", tier: "advanced", default: true, metadata: meta("high") } } } } },
+  },
+};
+const SNAP: SettingsSnapshot = { schemaVersion: 2, sourceDigest: "d", effective: { heartbeat: { intervalMin: 30, enabled: true }, connectors: { lark: { enabled: false, groupPolicy: "unmuted" } }, verticals: { "a/b": { enabled: true } } }, override: {}, provenance: {} };
+
+test("展平：只出叶子，键里的 / 按 ~1 转义并能还原", () => {
+  const f = flattenSchema(SCHEMA);
+  expect(f.map((x) => x.pointer)).toEqual(["/heartbeat/intervalMin", "/heartbeat/enabled", "/connectors/lark/enabled", "/connectors/lark/groupPolicy", "/connectors/externalPaths", "/verticals/a~1b/enabled"]);
+  expect(pointerParts("/verticals/a~1b/enabled")).toEqual(["verticals", "a/b", "enabled"]);
+  expect(flattenSchema(null)).toEqual([]);
+});
+
+test("按根筛：不可编辑的不出；分组 = >2 段取前两段", () => {
+  const f = fieldsUnder(flattenSchema(SCHEMA), ["connectors"]);
+  expect(f.map((x) => x.pointer)).toEqual(["/connectors/lark/enabled", "/connectors/lark/groupPolicy"]);
+  expect(groupFields(fieldsUnder(flattenSchema(SCHEMA), ["heartbeat", "connectors"])).map(([k, xs]) => [k, xs.length])).toEqual([["heartbeat", 2], ["connectors/lark", 2]]);
+  expect(groupKeyOf("/verticals/a~1b/enabled")).toBe("verticals/a/b");
+  expect(leafLabel("/heartbeat/intervalMin")).toBe("心跳间隔（分钟）");
+});
+
+test("草稿：改了记 set、改回原值自动撤掉；沿用默认 = remove，显示默认值", () => {
+  let d: Draft = new Map();
+  d = withValue(d, "/heartbeat/intervalMin", 15, SNAP);
+  expect(patchesOf(d)).toEqual([{ op: "set", path: "/heartbeat/intervalMin", value: 15 }]);
+  expect(shownValue({ pointer: "/heartbeat/intervalMin", default: 30 }, d, SNAP)).toBe(15);
+  d = withValue(d, "/heartbeat/intervalMin", 30, SNAP);
+  expect(d.size).toBe(0);
+  d = withRemove(d, "/connectors/lark/groupPolicy");
+  expect(patchesOf(d)).toEqual([{ op: "remove", path: "/connectors/lark/groupPolicy" }]);
+  expect(shownValue({ pointer: "/connectors/lark/groupPolicy", default: "all" }, d, SNAP)).toBe("all");
+});
+
+test("输入解析：数字 / 数组 JSON 解析不了就报错，不猜", () => {
+  expect(parseInput("number", "12")).toEqual({ ok: true, value: 12 });
+  expect(parseInput("number", "")).toEqual({ ok: false, error: "请输入数字" });
+  expect(parseInput("array", '["a"]')).toEqual({ ok: true, value: ["a"] });
+  expect(parseInput("array", "a,b").ok).toBe(false);
+  expect(parseInput("boolean", true)).toEqual({ ok: true, value: true });
+});
+
+test("能不能点「审阅并应用」", () => {
+  expect(footerState(0, null, null, false).canReview).toBe(false);
+  expect(footerState(1, { valid: false, issues: [], state: "validating" }, null, false).text).toContain("正在校验");
+  expect(footerState(1, { valid: true, issues: [], normalizedPatches: [{ op: "set", path: "/x", value: 1 }] }, null, false)).toEqual({ canReview: true, tone: "ask", text: "1 项待应用 · 点击保存实时生效" });
+  expect(footerState(1, { valid: true, issues: [], stale: true }, null, false).canReview).toBe(false);
+  expect(footerState(1, { valid: false, issues: [{ path: "/x", message: "坏" }] }, null, false).text).toBe("1 项需要处理");
+  expect(footerState(1, { valid: true, issues: [] }, { id: "o", phase: "installing", createdAt: "", updatedAt: "" }, false).canReview).toBe(false);
+  expect(footerState(1, { valid: true, issues: [] }, null, true).text).toContain("冻结");
+});
+
+describe("W8-B3：人话标签与芯片编辑器", () => {
+  // config.default.json 每个叶子（对象往下走，数组 / 标量算叶子）都要有人话名；新加字段忘了补表，这里列出来
+  test("config.default.json 的每个叶子都有人话标签", async () => {
+    const conf = await Bun.file(new URL("../../../config.default.json", import.meta.url)).json();
+    const leaves: string[] = [];
+    const walk = (v: unknown, p: string) => {
+      if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length) for (const [k, c] of Object.entries(v)) walk(c, `${p}/${k.replaceAll("~", "~0").replaceAll("/", "~1")}`);
+      else leaves.push(p);
+    };
+    walk(conf, "");
+    expect(leaves.length).toBeGreaterThan(70);
+    expect(leaves.filter((p) => !hasLabel(p))).toEqual([]);
+  });
+  test("同一个末段在不同位置给不同的名字", () => {
+    expect(leafLabel("/llm/claudeModel")).toBe("后台 Claude 模型");
+    expect(leafLabel("/pipeline/coding/stages/review/model")).toBe("评审阶段模型");
+    expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
+    expect(leafLabel("/strategy/monitor/intervalMin")).toBe("盘中监控间隔（分钟）");
+    expect(groupLabel("chat/providers")).toBe("对话可选模型");
+    expect(groupLabel("providers")).toBe("Provider");
+  });
+  test("芯片输入：只按换行拆，不按逗号拆（glob 的花括号、带逗号的值是一项）；追加不去重", () => {
+    expect(splitChips(" a\r\n\n b ")).toEqual(["a", "b"]);
+    expect(splitChips("**/*.{pem,key}")).toEqual(["**/*.{pem,key}"]);
+    expect(splitChips("a, b，c")).toEqual(["a, b，c"]);
+    expect(addChips(["codex", "-c", "a=1"], ["-c"])).toEqual(["codex", "-c", "a=1", "-c"]);
+  });
+  test("芯片编辑器只给纯字符串数组；对象数组（哪怕默认是空数组）与 argv（…/command）留 JSON 文本框", () => {
+    const f = (pointer: string, def: unknown) => ({ pointer, type: "array" as const, default: def });
+    expect(isChipField(f("/chat/providers/claude", ["sonnet"]), ["sonnet", "opus"])).toBe(true);
+    expect(isChipField(f("/support/roles", []), [])).toBe(true);
+    expect(isChipField(f("/support/denyRead", ["**/.env"]), ["**/*.{pem,key}"])).toBe(true);
+    expect(isChipField(f("/providers/codex/command", ["codex"]), ["codex"])).toBe(false);
+    expect(isChipField(f("/providers/claude-code/command", ["claude"]), ["claude", "--verbose"])).toBe(false);
+    expect(isChipField(f("/support/excluded", []), [])).toBe(false);
+    expect(isChipField(f("/x/mixed", []), [{ a: 1 }])).toBe(false);
+    expect(isChipField({ pointer: "/x", type: "string", default: "" }, "a")).toBe(false);
+  });
+});

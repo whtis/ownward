@@ -1,0 +1,135 @@
+// 通用：称呼与时区（控制面字段）+ 语言 + 皮肤（旧 web/skin.js 的移植：内置 + 自定义图片皮肤、壁纸强度）。
+// 2026-11-09 重排：原「界面」节（皮肤、语言）与原「运行 → 基础」里的称呼、时区合成这一节，是设置页的默认节。
+// 皮肤是每台设备自己的（localStorage），自定义皮肤库存在 daemon（/api/skins，多设备共享）。
+// 上传：浏览器里缩图重编码（顺带去 EXIF）+ 直方图取色，HEIC 先交给 daemon 用 sips 转 jpeg。
+import { useEffect, useRef, useState } from "preact/hooks";
+import { getJSON, postResult } from "../api.ts";
+import { t } from "../i18n.ts";
+import { toast } from "../state/toast.ts";
+import { askConfirm } from "./Confirm.tsx";
+import { Blocks } from "./ControlFields.tsx";
+import { readLangPref, switchLang, type LangPref } from "./lang.ts";
+import { activeSkinId, applySkin, BUILTIN_SKINS, customToSkin, HEX, INTENSITIES, normIntensity, paletteFromPixels, tuneAccent, wpImage, type Intensity, type Skin } from "./skin-model.ts";
+import type { CustomSkin } from "./types.ts";
+
+const INT_LABEL: Record<Intensity, string> = { subtle: "含蓄", normal: "标准", vivid: "浓郁" };
+
+function readIntensity(): Intensity { try { return normIntensity(localStorage.getItem("ownward-skin-intensity")); } catch { return "normal"; } }
+
+function SkinCard({ s, on, onPick, onDelete }: { s: Skin; on: boolean; onPick: () => void; onDelete?: () => void }) {
+  const wp = wpImage(s), ink = s.look === "ink", light = s.mode === "light";
+  const canvas = ink ? (light ? "#ffffff" : "#0a0a0a") : light ? "#f1f4f7" : "#090c10";
+  const surface = ink ? (light ? "#f1f4f5" : "#15191b") : light ? "#ffffffd8" : "#111720d8";
+  return (
+    <div class="nx-set-skin" data-on={on ? "true" : undefined}>
+      <button type="button" class="nx-set-skin-pick" aria-pressed={on} onClick={onPick} title={s.name}>
+        <span class="nx-set-skin-prev" style={{ background: `${wp ? `linear-gradient(#00000014,#00000014),${wp},` : ""}${canvas}` }}>
+          <span class="nx-set-skin-mock" style={{ background: surface }} />
+          <span class="nx-set-skin-dots"><i style={{ background: HEX.test(s.accent) ? s.accent : "" }} /><i style={{ background: HEX.test(s.accent2) ? s.accent2 : "" }} /></span>
+        </span>
+        <span class="nx-set-skin-name">{t(s.name)}</span>
+      </button>
+      {onDelete && <button type="button" class="nx-set-skin-del" title={t("删除")} aria-label={t("删除皮肤 {0}", s.name)} onClick={onDelete}>✕</button>}
+    </div>
+  );
+}
+
+function loadImage(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => { const img = new Image(); img.onload = () => resolve(img); img.onerror = () => reject(new Error(t("图片解码失败"))); img.src = URL.createObjectURL(blob); });
+}
+
+async function skinFromFile(file: File): Promise<{ ok: true; skin: CustomSkin } | { ok: false; msg: string }> {
+  const heic = /^image\/hei[cf]/.test(file.type) || /\.hei[cf]$/i.test(file.name);
+  if (!heic && !/^image\/(png|jpeg|webp)$/.test(file.type)) return { ok: false, msg: t("只支持 JPEG / PNG / WebP / HEIC") };
+  if (file.size > 20 * 1024 * 1024) return { ok: false, msg: t("图片太大（>20MB）") };
+  let blob: Blob = file;
+  if (heic) {
+    const r = await fetch("/api/skins/convert-heic", { method: "POST", body: file, credentials: "same-origin" }).catch(() => null);
+    if (!r?.ok) return { ok: false, msg: (await r?.json().catch(() => null))?.msg || t("HEIC 转换失败") };
+    blob = await r.blob();
+  }
+  const img = await loadImage(blob);
+  // 取色在 64px 宽的缩略图上做；壁纸最长边 1920 重编码（webp 不支持就 jpeg），canvas 重编码顺带剥掉 EXIF / GPS
+  const c = document.createElement("canvas"), w = 64, h = Math.max(1, Math.round((img.naturalHeight / img.naturalWidth) * 64) || 64);
+  c.width = w; c.height = h;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return { ok: false, msg: t("浏览器不支持 canvas") };
+  ctx.drawImage(img, 0, 0, w, h);
+  const pal = paletteFromPixels(ctx.getImageData(0, 0, w, h).data);
+  const scale = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight)), big = document.createElement("canvas");
+  big.width = Math.round(img.naturalWidth * scale); big.height = Math.round(img.naturalHeight * scale);
+  big.getContext("2d")?.drawImage(img, 0, 0, big.width, big.height);
+  let dataUrl = big.toDataURL("image/webp", 0.82);
+  if (!dataUrl.startsWith("data:image/webp")) dataUrl = big.toDataURL("image/jpeg", 0.85);
+  URL.revokeObjectURL(img.src);
+  const mode = pal.suggestMode;
+  const body = {
+    name: (file.name.replace(/\.[^.]+$/, "") || t("自定义")).slice(0, 24), mode,
+    accent: tuneAccent(pal.accent, mode),
+    accent2: pal.accent2 && HEX.test(pal.accent2) ? pal.accent2 : mode === "light" ? "#0d8ebf" : "#47c7f4",
+    image: dataUrl,
+  };
+  const r = await postResult<{ skin: CustomSkin }>("/api/skins", body);
+  return r.ok ? { ok: true, skin: r.skin } : { ok: false, msg: r.msg || t("保存失败") };
+}
+
+function Skins() {
+  const [customs, setCustoms] = useState<Skin[]>([]), [active, setActive] = useState(activeSkinId()), [iv, setIv] = useState<Intensity>(readIntensity());
+  const [busy, setBusy] = useState(false), [err, setErr] = useState("");
+  const file = useRef<HTMLInputElement>(null);
+  const load = () => getJSON<CustomSkin[]>("/api/skins").then((l) => { setCustoms(Array.isArray(l) ? l.map(customToSkin) : []); setErr(""); }, (e) => setErr(t("自定义皮肤没拉到：{0}", (e as Error).message)));
+  useEffect(() => { void load(); }, []);
+  const all = [...BUILTIN_SKINS, ...customs], cur = all.find((s) => s.id === active);
+  const pick = (s: Skin, intensity: Intensity = iv) => { applySkin(s, intensity); setActive(s.id); setIv(intensity); };
+  const del = async (s: Skin) => {
+    if (!await askConfirm({ title: t("删除皮肤「{0}」？", s.name), body: t("其他设备上选着它的会退回纸墨"), ok: t("删除"), danger: true })) return;
+    const r = await postResult<{ msg?: string }>("/api/skins/delete", { id: s.id });
+    toast(r.ok ? (r.msg || t("已删除")) : r.msg, r.ok ? "info" : "bad");
+    await load();
+    if (active === s.id) pick(BUILTIN_SKINS.find((x) => x.id === "native-light")!);
+  };
+  const upload = async (f: File | undefined) => {
+    if (!f) return;
+    setBusy(true); toast(t("处理图片中…"));
+    try {
+      const r = await skinFromFile(f);
+      if (!r.ok) { toast(r.msg, "bad"); return; }
+      await load(); pick(customToSkin(r.skin)); toast(t("皮肤「{0}」已生成", r.skin.name));
+    } catch (e) { toast(t("生成失败：{0}", (e as Error).message || String(e)), "bad"); }
+    finally { setBusy(false); }
+  };
+  return <>
+    <div class="nx-set-skins">
+      {all.map((s) => <SkinCard key={s.id} s={s} on={s.id === active} onPick={() => pick(s)} onDelete={s.custom ? () => void del(s) : undefined} />)}
+      <button type="button" class="nx-set-skin-up" disabled={busy} onClick={() => file.current?.click()}>
+        <b>{busy ? t("处理中…") : t("上传图片生成皮肤")}</b><span class="nx-dim">{t("自动取色 + 全景壁纸 · JPEG / PNG / WebP / HEIC")}</span>
+      </button>
+      <input ref={file} type="file" accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif" hidden onChange={(e) => { const el = e.currentTarget as HTMLInputElement; const f = el.files?.[0]; el.value = ""; void upload(f); }} />
+    </div>
+    {err && <div class="nx-set-issue">{err}</div>}
+    {cur && wpImage(cur) && <div class="nx-set-inline">
+      <span>{t("壁纸强度")}</span>
+      <div class="nx-segctl">{INTENSITIES.map((v) => <button key={v} type="button" data-on={iv === v ? "true" : undefined} onClick={() => pick(cur, v)}>{t(INT_LABEL[v])}</button>)}</div>
+      <span class="nx-dim">{t("越浓郁面板越透，可读性优先选含蓄")}</span>
+    </div>}
+  </>;
+}
+
+function Language() {
+  const [pref, setPref] = useState<LangPref>(readLangPref()), [busy, setBusy] = useState(false);
+  return (
+    <div class="nx-set-inline" data-field="/lang">
+      <label class="nx-field-inline" for="nx-set-lang">{t("界面语言")}</label>
+      <select id="nx-set-lang" class="nx-select" value={pref} disabled={busy} onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value as LangPref; setPref(v); setBusy(true); void switchLang(v); }}>
+        <option value="auto">{t("跟随浏览器")}</option>
+        <option value="zh" translate={false}>中文</option>
+        <option value="en" translate={false}>English</option>
+      </select>
+      <span class="nx-dim">{busy ? t("切换中…") : t("仅本浏览器，切换后立即重载生效；新旧两个工作台共用这个设置")}</span>
+    </div>
+  );
+}
+
+export function GeneralSection() {
+  return <Blocks sec="general" slots={{ lang: <Language />, skin: <Skins /> }} />;
+}

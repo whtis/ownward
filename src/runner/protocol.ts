@@ -7,7 +7,7 @@ export const RUNNER_MAX_BLOB_BYTES = 8 * 1024 * 1024;
 // envelope/IDs/JSON escaping 必须留预算；最终编码仍由 RUNNER_MAX_FRAME_BYTES 做精确硬闸。
 export const RUNNER_MAX_INLINE_INPUT_BYTES = RUNNER_MAX_FRAME_BYTES - 64 * 1024;
 
-export const RUNNER_REQUEST_KINDS = ["submit", "query-command", "read-history", "interrupt", "approval-response", "ping", "quiesce", "resume"] as const;
+export const RUNNER_REQUEST_KINDS = ["submit", "query-command", "read-history", "release-session", "interrupt", "approval-response", "ping", "quiesce", "resume"] as const;
 export const RUNNER_RESPONSE_KINDS = ["accepted", "command-status", "ok", "error", "pong"] as const;
 export const RUNNER_PUSH_KINDS = ["run-event"] as const;
 export type RunnerRequestKind = typeof RUNNER_REQUEST_KINDS[number];
@@ -29,12 +29,14 @@ export type RunnerSubmitBody = {
 export type RunnerInterruptBody = { commandId: string; runId: string; sessionId: string; providerId: string };
 export type RunnerApprovalBody = RunnerInterruptBody & { approvalRequestId: string; input: string };
 export type RunnerHistoryBody = { providerId: string; nativeRef: string; providerHome?: string; cwd?: string };
-export type RunnerRequestBody = RunnerSubmitBody | RunnerInterruptBody | RunnerApprovalBody | RunnerHistoryBody | { commandId: string } | Record<string, never>;
+export type RunnerReleaseSessionBody = { sessionId: string; providerId: string };
+export type RunnerRequestBody = RunnerSubmitBody | RunnerInterruptBody | RunnerApprovalBody | RunnerHistoryBody | RunnerReleaseSessionBody | { commandId: string } | Record<string, never>;
 
 const bodyKeys: Record<RunnerRequestKind, ReadonlySet<string>> = {
   submit: new Set(["commandId", "kind", "runId", "sessionId", "providerId", "input"]),
   "query-command": new Set(["commandId", "afterSequence", "limit"]),
   "read-history": new Set(["providerId", "nativeRef", "providerHome", "cwd"]),
+  "release-session": new Set(["sessionId", "providerId"]),
   interrupt: new Set(["commandId", "runId", "sessionId", "providerId"]),
   "approval-response": new Set(["commandId", "runId", "sessionId", "providerId", "approvalRequestId", "input"]),
   ping: new Set(),
@@ -57,6 +59,10 @@ export function parseRunnerRequestBody(envelope: RunnerEnvelope): RunnerRequestB
     if (body.providerHome !== undefined && (typeof body.providerHome !== "string" || !body.providerHome)) throw new Error("Runner providerHome 非法");
     if (body.cwd !== undefined && (typeof body.cwd !== "string" || !isAbsolute(body.cwd))) throw new Error("Runner cwd 非法");
     return structuredClone(body) as RunnerHistoryBody;
+  }
+  if (kind === "release-session") {
+    for (const key of ["sessionId", "providerId"]) requiredId(body, key);
+    return structuredClone(body) as RunnerReleaseSessionBody;
   }
   requiredId(body, "commandId");
   if (kind === "query-command") {

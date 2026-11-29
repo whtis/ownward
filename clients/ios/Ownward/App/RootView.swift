@@ -1,0 +1,289 @@
+import SwiftUI
+
+/// 深链暂存：onOpenURL 收到的 ownward:// 先放这里；还没配服务器就一直放着，配置完 MainShell 出来再跳（Route / 解析在 UI/AppLink.swift）
+@MainActor @Observable
+final class LinkInbox {
+    var pending: Route?
+}
+
+struct RootView: View {
+    @Environment(AppSettings.self) private var settings
+
+    var body: some View {
+        if let client = settings.client {
+            MainShell(client: client)
+                .id(settings.config)
+                .id(settings.langRevision)
+        } else {
+            SetupView()
+        }
+    }
+}
+
+struct MainShell: View {
+    let client: OwnwardClient
+    private let tabPreference: AppTabPreference
+    @State private var tab: AppTab
+    @State private var assistantPath: [Route] = []
+    @State private var workPath: [Route] = []
+    @State private var todayPath: [Route] = []
+    @State private var morePath: [Route] = []
+    @State private var approvalCenter: ApprovalCenter
+    @State private var workBadgeCount = 0
+    @State private var showApprovalSheet = false
+    @State private var showNew = false
+    @State private var workFocus: WorkFocus?
+    @Environment(LinkInbox.self) private var links
+    @Environment(AppSettings.self) private var settings
+
+    init(client: OwnwardClient, defaults: UserDefaults = .standard) {
+        self.client = client
+        _approvalCenter = State(initialValue: ApprovalCenter(client: client))
+        let tabPreference = AppTabPreference(defaults: defaults)
+        self.tabPreference = tabPreference
+        var tab = tabPreference.initialTab()
+        var assistantPath: [Route] = []
+        var workPath: [Route] = []
+        var todayPath: [Route] = []
+        var morePath: [Route] = []
+        #if DEBUG
+        let d = defaults
+        let debugTab = d.string(forKey: "ownward.debugTab")
+        tab = tabPreference.initialTab(debugOverride: debugTab)
+        if let r = d.string(forKey: "ownward.debugRoute"), let route = parseAppLink(r) {
+            let p = linkPlacement(route)
+            tab = p.tab
+            switch p.tab {
+            case .assistant: assistantPath = p.stack
+            case .work: workPath = p.stack
+            case .today: todayPath = p.stack
+            case .more: morePath = p.stack
+            }
+        }
+        #endif
+        _tab = State(initialValue: tab)
+        _assistantPath = State(initialValue: assistantPath)
+        _workPath = State(initialValue: workPath)
+        _todayPath = State(initialValue: todayPath)
+        _morePath = State(initialValue: morePath)
+    }
+
+    private var pendingSessionIds: [String] {
+        approvalCenter.pending.map { !$0.decision.sessionId.isEmpty ? $0.decision.sessionId : $0.taskId }
+    }
+
+    var body: some View {
+        let totalNeeds = max(workBadgeCount, Set(pendingSessionIds.filter { !$0.isEmpty }).count)
+        TabView(selection: $tab) {
+            Tab(AppTab.assistant.title, systemImage: AppTab.assistant.systemImage, value: .assistant) {
+                NavigationStack(path: $assistantPath) {
+                    AssistantView(
+                        client: client,
+                        isRootTab: true,
+                        openItem: { id in if let r = itemRoute(id, view: .chat) { assistantPath.append(r) } },
+                        openDispatch: { assistantPath.append(.dispatch) },
+                        openNew: { presentOW { showNew = true } }
+                    )
+                    .navigationDestination(for: Route.self) { destination($0, path: $assistantPath) }
+                }
+            }
+
+            Tab(AppTab.work.title, systemImage: AppTab.work.systemImage, value: .work) {
+                NavigationStack(path: $workPath) {
+                    AgentListView(
+                        client: client,
+                        openTask: { workPath.append(.task($0)) },
+                        openDispatch: { presentOW { showNew = true } },
+                        openRoles: { tab = .more; morePath = [.roles] },
+                        openThread: { workPath.append(.taskThread(id: $0, thread: $1)) },
+                        openAssistant: { focus in
+                            if let focus, !focus.isEmpty { tab = .assistant; assistantPath = [.assistant(focus: focus)] }
+                            else { tab = .assistant; assistantPath = [] }
+                        },
+                        pendingSessionIds: pendingSessionIds,
+                        focus: $workFocus
+                    )
+                    .navigationDestination(for: Route.self) { destination($0, path: $workPath) }
+                }
+            }
+            .badge(totalNeeds > 0 ? totalNeeds : 0)
+
+            Tab(AppTab.today.title, systemImage: AppTab.today.systemImage, value: .today) {
+                NavigationStack(path: $todayPath) {
+                    TodayView(
+                        client: client,
+                        openRoute: { open($0) },
+                        openSettings: { tab = .more; morePath = [.settings] }
+                    )
+                    .navigationDestination(for: Route.self) { destination($0, path: $todayPath) }
+                }
+            }
+
+            Tab(AppTab.more.title, systemImage: AppTab.more.systemImage, value: .more) {
+                NavigationStack(path: $morePath) {
+                    MoreView(client: client) { route in
+                        morePath.append(route)
+                    }
+                    .navigationDestination(for: Route.self) { destination($0, path: $morePath) }
+                }
+            }
+        }
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .onChange(of: tab) { _, tab in
+            Haptics.selection()
+            tabPreference.save(tab)
+        }
+        .onChange(of: assistantPath.count) { old, new in if new < old { Haptics.back() } }
+        .onChange(of: workPath.count) { old, new in if new < old { Haptics.back() } }
+        .onChange(of: todayPath.count) { old, new in if new < old { Haptics.back() } }
+        .onChange(of: morePath.count) { old, new in if new < old { Haptics.back() } }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            ApprovalBar(
+                items: visibleApprovals,
+                onQuickApprove: { item in
+                    Task { await approvalCenter.decide(item, choice: "allow") }
+                },
+                onExpand: { presentOW { showApprovalSheet = true } }
+            )
+        }
+        .sheet(isPresented: $showApprovalSheet) {
+            ApprovalSheet(items: visibleApprovals, openTask: { taskId, requestId in
+                presentOW { showApprovalSheet = false }
+                open(.decision(taskId: taskId, requestId: requestId))
+            })
+            .environment(approvalCenter)
+        }
+        .sheet(isPresented: $showNew) {
+            NewSheet(client: client) { contact in
+                presentOW { showNew = false }
+                switch contact.key {
+                case .assistant:
+                    tab = .assistant
+                    assistantPath = []
+                case .role(let id):
+                    let r = contact.role
+                    tab = .work
+                    workPath.append(.draft(.role(id: id, name: contact.name, sub: contact.sub, color: r.map(roleHue) ?? roleColor(contact.name))))
+                case .dir:
+                    tab = .work
+                    workPath.append(.dispatch)
+                }
+            }
+        }
+        .poll(id: "approval-center") { await approvalCenter.tick() }
+        .poll(id: "shell-work-badge") {
+            if let w = try? await client.workItems() {
+                workBadgeCount = needsYouBadgeCount(w.items, pendingSessionIds: pendingSessionIds)
+            }
+            return .seconds(30)
+        }
+        .task { await approvalCenter.stream() }
+        .onAppear {
+            guard let r = settings.routeAfterRebuild else { return }
+            settings.routeAfterRebuild = nil
+            open(r)
+        }
+        .onChange(of: links.pending, initial: true) { _, route in
+            guard let route else { return }
+            links.pending = nil
+            open(route)
+        }
+        .environment(approvalCenter)
+    }
+
+    private func open(_ route: Route) {
+        presentOW { showApprovalSheet = false; showNew = false }
+        let p = linkPlacement(route)
+        tab = p.tab
+        switch p.tab {
+        case .assistant: assistantPath = p.stack
+        case .work: workPath = p.stack
+        case .today: todayPath = p.stack
+        case .more: morePath = p.stack
+        }
+    }
+
+    private var suppressedTaskId: String? {
+        let top: Route? = switch tab {
+        case .assistant: assistantPath.last
+        case .work: workPath.last
+        case .today: todayPath.last
+        case .more: morePath.last
+        }
+        switch top {
+        case .task(let id), .taskThread(let id, _), .decision(let id, _): return id
+        case .item(let id, _): return threadParts(id)?.taskId ?? id
+        default: return nil
+        }
+    }
+
+    private var visibleApprovals: [PendingDecision] {
+        let suppressed = suppressedTaskId
+        return approvalCenter.pending.filter { $0.taskId != suppressed }
+    }
+
+    @ViewBuilder
+    private func destination(_ route: Route, path: Binding<[Route]>) -> some View {
+        switch route {
+        case .task(let id): TaskDetailView(client: client, taskId: id)
+        case .taskThread(let id, let n): TaskDetailView(client: client, taskId: id, threadIndex: n)
+        case .item(let id, let view):
+            if let t = threadParts(id) { TaskDetailView(client: client, taskId: t.taskId, threadIndex: t.index, initialView: view) }
+            else { TaskDetailView(client: client, taskId: id, initialView: view) }
+        case .decision(let taskId, let requestId):
+            TaskDetailView(client: client, taskId: taskId, initialView: .chat, focusRequestId: requestId)
+        case .today:
+            EmptyHint(text: tr("今日", "Today"))
+        case .sources:
+            SourcesView(
+                client: client,
+                openChat: { c in path.wrappedValue.append(.larkChat(id: c.chat_id, name: c.name)) },
+                openObserve: { ccId, taskId in path.wrappedValue.append(.observe(ccId: ccId, taskId: taskId)) }
+            )
+        case .larkChat(let id, let name):
+            LarkChatView(client: client, chatId: id, name: name)
+        case .assistant(let focus):
+            AssistantView(
+                client: client,
+                focusKey: focus ?? "",
+                isRootTab: false,
+                openItem: { id in if let r = itemRoute(id, view: .chat) { path.wrappedValue.append(r) } },
+                openDispatch: { path.wrappedValue.append(.dispatch) }
+            )
+        case .draft(let target):
+            DraftView(client: client, target: target,
+                      openAssistant: { tab = .assistant; assistantPath = [] }) { focus in
+                path.wrappedValue = []
+                tab = .work
+                workFocus = focus
+            }
+        case .notes:
+            NotesView(client: client) { notePath in path.wrappedValue.append(.noteDetail(notePath)) }
+        case .noteDetail(let notePath):
+            NoteDetailView(client: client, path: notePath)
+        case .roleHub(let roleId):
+            RoleHubView(
+                client: client,
+                roleId: roleId,
+                openTask: { id in path.wrappedValue.append(.task(id)) },
+                openDispatchRole: { rid in path.wrappedValue.append(.dispatchRole(rid)) }
+            )
+        case .settings:
+            SettingsView()
+        case .dispatch:
+            DispatchView(client: client) { id in path.wrappedValue = replacingLast(path.wrappedValue, with: .task(id)) }
+        case .dispatchRole(let roleId):
+            DispatchView(client: client, initialRole: roleId) { id in path.wrappedValue = replacingLast(path.wrappedValue, with: .task(id)) }
+        case .roles:
+            RolesView(client: client) { roleId in path.wrappedValue.append(.roleHub(roleId)) }
+        case .observe(let ccId, let taskId):
+            ObserveView(client: client, ccId: ccId, taskId: taskId) { id in
+                path.wrappedValue = replacingLast(path.wrappedValue, with: .task(id))
+            }
+        }
+    }
+
+    private func replacingLast(_ stack: [Route], with route: Route) -> [Route] {
+        stack.isEmpty ? [route] : stack.dropLast() + [route]
+    }
+}

@@ -12,7 +12,7 @@ on:
       - main
       - master
     paths:
-      - "android/**"
+      - "clients/android/**"
       - ".github/workflows/android-release.yml"
   workflow_dispatch:
 
@@ -47,19 +47,17 @@ jobs:
         id: ver
         run: |
           set -euo pipefail
-          G=android/app/build.gradle.kts
+          G=clients/android/app/build.gradle.kts
           NAME=$(grep -o 'versionName = "[^"]*"' "$G" | cut -d'"' -f2)
           CODE=$(grep -o 'versionCode = [0-9]*' "$G" | grep -o '[0-9]*')
-          PACKAGE=$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')
           [ -n "$NAME" ] && [ -n "$CODE" ] || { echo "::error::读不到 $G 的 versionName/versionCode"; exit 1; }
-          [ "$NAME" = "$PACKAGE" ] || { echo "::error::Android versionName=$NAME 与 package.json=$PACKAGE 不一致"; exit 1; }
-          case "$NAME" in *-*) echo "::error::正式 Android Release 不能带 alpha/beta 等渠道后缀: $NAME"; exit 1;; esac
           if [ "$RELEASE" = "true" ]; then
             EXPECT="android-v${NAME}+${CODE}"
             [ "$GITHUB_REF_NAME" = "$EXPECT" ] || { echo "::error::tag $GITHUB_REF_NAME 与代码里的版本不符（应为 $EXPECT）"; exit 1; }
           fi
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
           {
-            echo "name=$NAME"; echo "code=$CODE"; echo "prerelease=false"
+            echo "name=$NAME"; echo "code=$CODE"; echo "prerelease=$PRE"
             echo "apk=ownward-${NAME}-${CODE}.apk"
           } >> "$GITHUB_OUTPUT"
           echo "版本 $NAME ($CODE) ref=$GITHUB_REF_NAME release=$RELEASE"
@@ -90,7 +88,7 @@ jobs:
           echo "签名配置就绪"
 
       - name: 构建 release APK
-        working-directory: android
+        working-directory: clients/android
         run: ./gradlew :app:assembleRelease --stacktrace
 
       - name: 整理产物
@@ -100,7 +98,7 @@ jobs:
           CODE: ${{ steps.ver.outputs.code }}
         run: |
           set -euo pipefail
-          SRC=$(ls android/app/build/outputs/apk/release/app-release*.apk | head -1)
+          SRC=$(ls clients/android/app/build/outputs/apk/release/app-release*.apk | head -1)
           [ -f "$SRC" ] || { echo "::error::找不到 release APK"; exit 1; }
           mkdir -p dist && cp "$SRC" "dist/$APK_NAME"
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -143,7 +141,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -173,13 +170,13 @@ jobs:
           [ -n "$APK" ] || { echo "::error::artifact 缺 APK"; exit 1; }
           NAME=$(python3 -c 'import json; print(json.load(open("dist/android.json"))["versionName"])')
           CODE=$(python3 -c 'import json; print(json.load(open("dist/android.json"))["versionCode"])')
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release 已存在，只更新资产"
             gh release upload "$TAG" "$APK" dist/android.json dist/SHA256SUMS --clobber
           else
             ARGS=(--verify-tag --title "Android $NAME ($CODE)" --notes-file dist/RELEASE_NOTES.md --generate-notes)
+            [ "$PRE" = "true" ] && ARGS+=(--prerelease)
             gh release create "$TAG" "$APK" dist/android.json dist/SHA256SUMS "${ARGS[@]}"
           fi
           gh release view "$TAG" --json url -q .url
-          # GITHUB_TOKEN-created releases do not emit a release event; refresh Pages explicitly.
-          gh workflow run pages.yml --ref main

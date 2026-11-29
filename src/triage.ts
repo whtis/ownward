@@ -6,7 +6,7 @@ import { appendDaily, appendNotification } from "./obsidian.ts";
 import { dropReactedLark } from "./sources/lark.ts";
 import { ackBatch, claimBatch, releaseBatch, type QueueClaim } from "./spool.ts";
 import { markClaimCompleted, pendingClaimEvents } from "./triage-checkpoint.ts";
-import { cfg, fmt, inQuietHours, loadState, log, saveState } from "./util.ts";
+import { TZ, cfg, fmt, inQuietHours, loadState, log, saveState } from "./util.ts";
 
 let running = false;
 export function excludeDomainOnlyEvents(events:readonly import("./spool.ts").OwnwardEvent[]){return events.filter(e=>{const key=String(e.key||"");if(e.source==="lark")return key!=="daily"&&!key.endsWith(".daily")&&key!=="card.action.trigger"&&!key.endsWith(".card.action.trigger");if(e.source==="github")return key!=="snapshot"&&!key.endsWith(".snapshot");return true;});}
@@ -28,10 +28,16 @@ export async function runTriage(): Promise<void> {
       return;
     }
     // 飞书消息我已回过表情的 = 已处理，喂 LLM 前出队（回表情多发生在消息进队后的 triage 窗口内）
-    // 给排查助手的私聊（support 用同一条确定性规则接管）也不再分流，免得重复通知
-    const support = cfg.support?.enabled === true ? await import("./support.ts") : null;
-    const domainFree = excludeDomainOnlyEvents(pending).filter((e) => !(support && e.source === "lark" && support.isSupportMessage(e.payload)));
-    const events = await dropReactedLark(domainFree);
+    // 给排查助手的私聊（support 用同一条确定性规则接管）也不再分流，免得重复通知；给主助手的私聊同理（lark-assistant.ts）
+    const assistant = cfg.assistant?.lark?.enabled === true ? await import("./lark-assistant.ts") : null;
+    const { isPluginLarkMessage } = await import("./plugins/loader.ts");
+    const domainFree = excludeDomainOnlyEvents(pending).filter((e) =>
+      !(e.source === "lark" && (isPluginLarkMessage(e.payload) || (assistant && assistant.isAssistantMessage(e.payload))))
+    );
+    // 有任务订阅着的 PR：动静已经直接进那个任务了，不再分流通知（pr-watch-runner.ts）
+    const { subscribedKeys } = await import("./pr-watch-runner.ts"), { prThreadKey } = await import("./pr-watch.ts"), subs = subscribedKeys();
+    const unsubscribed = subs.size ? domainFree.filter((e) => !(e.source === "github" && subs.has(prThreadKey(String((e.payload as any)?.url ?? "")) ?? ""))) : domainFree;
+    const events = await dropReactedLark(unsubscribed);
     if (!events.length) {
       markClaimCompleted(claim);
       ackBatch(claim); // 已回表情是确定性过滤，明确消费
@@ -43,7 +49,7 @@ export async function runTriage(): Promise<void> {
     const { memoryPack } = await import("./memory.ts");
     const prompt = [
       "执行 Triage 任务（规则见系统提示的决策规则）。",
-      `当前时间：${fmt(new Date(), "datetime")}（${cfg.timezone}）`,
+      `当前时间：${fmt(new Date(), "datetime")}（${TZ}）`,
       `最近已发通知（用于去重）：${JSON.stringify(recentNotifications())}`,
       memoryPack("triage"),
       "",

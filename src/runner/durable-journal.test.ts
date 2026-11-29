@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { canRecoverRunnerLock, claimStaleRunnerGate, stableJson, RUNNER_JOURNAL_LOCK_STALE_MS } from "./durable-journal.ts";
+import { canRecoverRunnerLock, claimStaleRunnerGate, DurableJsonlJournal, journalTestHooks, stableJson, RUNNER_JOURNAL_LOCK_STALE_MS } from "./durable-journal.ts";
 import { RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
 
 const roots: string[] = [], root = () => { const r = mkdtempSync(join(tmpdir(), "ownward-runner-durable-")); roots.push(r); return r; };
@@ -116,5 +116,49 @@ describe("DurableJsonlJournal 增量尾读", () => {
     j.append({ id: "1", v: "a" }); j.append({ id: "2", v: "b" });
     writeFileSync(file, line({ id: "1", v: "a" }));   // 原地覆盖成 1 条（size 变小，inode 不变）
     expect(j.readStrict().map((r) => r.id)).toEqual(["1"]);
+  });
+});
+
+describe("跨进程读写竞态（2026-11-08 生产实撞）", () => {
+  const mk = (file: string) => new DurableJsonlJournal<any>(file, (r: any) => { if (!r || typeof r.id !== "string") throw new Error("bad"); return r; }, (r: any) => r.id, (r: any) => JSON.stringify(r));
+  const line = (id: string) => JSON.stringify({ id }) + "\n";
+  test("全量重读时文件在 stat 之后又长了：缓存的 size 按实际读到的字节记，下一次增量读不会把那几行再读一遍", () => {
+    const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a") + line("b"));
+    const j = mk(file); expect(j.readShared().records.map((x: any) => x.id)).toEqual(["a", "b"]);
+    chmodSync(file, 0o644); chmodSync(file, 0o600);   // 只改 ctime、size 不变：下一次读走全量路径
+    journalTestHooks.afterFullStat = () => { journalTestHooks.afterFullStat = undefined; appendFileSync(file, line("c")); };
+    try { expect(j.readShared().records.map((x: any) => x.id)).toEqual(["a", "b", "c"]); } finally { journalTestHooks.afterFullStat = undefined; }
+    expect(j.cacheToken().split(":")[2]).toBe(String(statSync(file).size));
+    appendFileSync(file, line("d"));
+    expect(j.readShared().records.map((x: any) => x.id)).toEqual(["a", "b", "c", "d"]);
+  });
+  test("增量尾读兜底：尾巴里出现已缓存的记录就退回全量，缓存里不会有重复", () => {
+    const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a"));
+    const j = mk(file); j.readShared();
+    appendFileSync(file, line("a") + line("b"));   // 文件里真有重复时，全量结果照实反映（这里只保证增量路径不自己造重复）
+    const ids = j.readShared().records.map((x: any) => x.id);
+    expect(ids).toEqual(["a", "a", "b"]);
+  });
+  test("rewrite：base 之后别人追加的记录在锁内补到 next 后面，keepTail 过滤", () => {
+    const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a") + line("b") + line("c"));
+    const j = mk(file), base = j.readStrict(), next = base.filter((x: any) => x.id !== "a");
+    appendFileSync(file, line("d") + line("a2"));   // 读完之后 Runner 又追加了两条
+    j.rewrite(base, next, (x: any) => x.id !== "a2");
+    expect(readFileSync(file, "utf8")).toBe(line("b") + line("c") + line("d"));
+    expect(mk(file).readShared().records.map((x: any) => x.id)).toEqual(["b", "c", "d"]);
+  });
+  test("rewrite：base 之后文件被换过（前缀对不上）就不重写", () => {
+    const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a") + line("b"));
+    const j = mk(file), base = j.readStrict();
+    writeFileSync(file + ".new", line("x")); renameSync(file + ".new", file);
+    expect(() => j.rewrite(base, [])).toThrow("前缀对不上");
+    expect(readFileSync(file, "utf8")).toBe(line("x"));
+  });
+  test("rewrite 和追加用同一把写锁：锁被活着的进程占着时 rewrite 等不到就放弃，不会绕过去写", () => {
+    const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a"));
+    const j = mk(file), base = j.readStrict();
+    writeFileSync(`${file}.write.lock`, JSON.stringify({ pid: process.pid, token: "held", at: Date.now() }));
+    expect(() => j.rewrite(base, [])).toThrow();
+    expect(readFileSync(file, "utf8")).toBe(line("a"));
   });
 });

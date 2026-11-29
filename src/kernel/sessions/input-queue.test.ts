@@ -85,6 +85,25 @@ describe("Runner 会话的忙时输入队列", () => {
     } finally { release(); await Bun.sleep(20); server.stop(); }
   });
 
+  test("主线程已答完、只是挂着等后台任务汇报：新消息不排队，直接下发", async () => {
+    // 2026-10-30：后台起了个常驻预览服务器，追问在队列里等了一个多小时（adapter 会把挂起的那轮收尾、同一个 CLI 接着跑）
+    const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void; const held = new Promise<void>((r) => { release = r; });
+    const provider: RunnerProvider = { async *execute(command, input) {
+      const first = seen.push(JSON.parse(input).text) === 1, base = { at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };
+      yield { ...base, eventId: `${command.commandId}:started`, type: "started" } as const;
+      if (first) { yield { ...base, eventId: `${command.commandId}:held`, type: "provider-notice", payload: JSON.stringify({ category: "background_waiting", message: "还有 1 个后台任务在跑" }) } as const; await held; }
+      yield { ...base, eventId: `${command.commandId}:completed`, type: "completed" } as const;
+    } };
+    const server = new RunnerServer(root, () => provider); server.start();
+    try {
+      const service = new KernelSessionService(root, { mode: "runner" });
+      await service.send("task", { text: "第一句" });
+      expect(await until(() => seen.length === 1)).toBeTrue(); await Bun.sleep(50);
+      expect((await service.send("task", { text: "第二句" })).queued).toBe(false);
+      expect(await until(() => seen.length === 2)).toBeTrue();
+    } finally { release(); await Bun.sleep(20); server.stop(); }
+  });
+
   test("多条合并成一帧，斜杠命令仍然独占一帧", async () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();

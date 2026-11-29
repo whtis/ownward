@@ -1,0 +1,60 @@
+/* 笔记 tab 的布局。条目本身的样式（.nt-row / .nt-snip / .nt-banner / .nt-doc / .nt-task / .nt-link / .nt-img / .nt-props …）
+ * 复用旧 web 的 /style.css（新壳已经 <link> 了它），这里只补新壳的两栏骨架和按钮化之后的差异。颜色全取 token。 */
+.nx-main.nx-notes {
+  display: grid; grid-template-columns: clamp(260px, 24vw, 330px) minmax(0, 1fr);
+  padding: 0; overflow: hidden; height: 100%; background: var(--bg-canvas);
+}
+.nt-side { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--surface-1); border-right: 1px solid var(--border-subtle); }
+.nt-side-head { flex: none; display: flex; align-items: center; gap: 4px; padding: 14px 10px 8px 14px; }
+.nt-side-head h1 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+/* 两个类名压过 work.css 的 .nx-search { flex: 1 1 auto }：同权重时后加载的赢，搜索框会被拉成半屏高、把目录树挤没（W8-B2 对拍发现，d092723 就这样） */
+.nt-side .nt-q { flex: none; margin: 0 10px 8px; width: auto; height: 30px; padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); font-size: 13px; }
+.nt-form { flex: none; display: flex; flex-direction: column; gap: 6px; margin: 0 10px 8px; padding: 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-2); }
+.nt-form-acts { display: flex; justify-content: flex-end; gap: 6px; }
+.nt-tree { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 6px 16px; scrollbar-width: thin; display: flex; flex-direction: column; }
+.nt-tree > .nt-side-empty { margin: auto 0; }
+.nt-tree .nt-sec > summary { list-style: none; cursor: pointer; font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--text-tertiary); padding: 6px 6px 4px; }
+.nt-tree .nt-sec > summary::-webkit-details-marker { display: none; }
+.nt-tree .nt-sec[open] > summary::after, .nt-tree .nt-sec:not([open]) > summary::after { content: "▾"; margin-left: 6px; font-weight: 400; }
+.nt-tree .nt-sec:not([open]) > summary::after { content: "▸"; }
+.nt-dir > summary { cursor: pointer; padding: 4px 6px; border-radius: 5px; font-size: 12.5px; color: var(--text-secondary); }
+.nt-dir > summary:hover { background: var(--surface-hover); color: var(--text-primary); }
+.nt-dir > .nt-tree-lvl { margin-left: 12px; }
+.nt-row {
+  display: flex; align-items: baseline; gap: 8px; width: 100%; min-width: 0; padding: 4px 6px 4px 20px; border: 0; border-radius: 5px;
+  background: none; color: var(--text-secondary); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+}
+.nt-row:hover { background: var(--surface-hover); color: var(--text-primary); }
+.nt-row[data-on="true"] { background: var(--surface-active); color: var(--text-primary); font-weight: 500; }
+.nt-row:focus-visible, .nt-snip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nt-snip { display: block; width: calc(100% - 20px); border: 0; background: none; font: inherit; text-align: left; }
+
+.nt-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.nt-main > .nx-state { margin: auto; }
+.nt-bar { flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); background: var(--surface-1); }
+.nt-path { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; color: var(--text-secondary); }
+.nt-back { display: none; }
+.nt-bar .nx-btn[data-on="true"] { color: var(--accent); }
+.nt-outline { background: var(--surface-2); border: 1px solid var(--border-default); border-radius: var(--radius-row); box-shadow: var(--shadow-pop, 0 8px 24px rgba(0,0,0,.14)); }
+.nt-banner { flex: none; background: var(--attention-soft); color: var(--text-primary); font-size: 12.5px; }
+.nt-banner[data-kind="new"] { background: var(--surface-2); }
+.nt-view { flex: 1 1 auto; border-top: 0; }
+.nt-text {
+  flex: 1 1 auto; min-height: 0; width: 100%; resize: none; border: 0; outline: none; padding: 20px 24px 48px;
+  background: var(--bg-canvas); color: var(--text-primary); font-size: 13.5px; line-height: 1.7; tab-size: 2;
+}
+.nt-lightbox { display: grid; place-items: center; cursor: zoom-out; }
+.nt-lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 8px; }
+
+/* 窄屏：目录与编辑器只显示一个（data-mobile-view） */
+@media (max-width: 760px) {
+  .nx-main.nx-notes { grid-template-columns: minmax(0, 1fr); }
+  .nx-notes[data-mobile-view="detail"] .nt-side { display: none; }
+  .nx-notes[data-mobile-view="list"] .nt-main { display: none; }
+  .nt-side { border-right: 0; }
+  .nt-back { display: inline-flex; align-items: center; }
+  .nt-bar { padding: 8px 10px; }
+  .nt-path { flex: 1 1 100%; order: 9; }
+  .nt-text { padding: 14px 14px 36px; }
+}
+.nt-form .nx-search { flex: none; height: 30px; padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); font-size: 13px; }

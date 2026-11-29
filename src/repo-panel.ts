@@ -4,7 +4,8 @@ import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync } from "fs";
 import { join, normalize } from "path";
 import { loadTasks, updateTask } from "./dispatch.ts";
-import { log, run } from "./util.ts";
+import { DATA, log, run } from "./util.ts";
+import { listTurns, turnDiff, type TurnDiff, type TurnSummary } from "./turn-snapshots.ts";
 
 export interface RepoStatus {
   branch: string;
@@ -15,11 +16,18 @@ export interface RepoStatus {
   diffStat: string;
   recentLog: string;
   isWorktree: boolean;
+  /** git status 跑通了没有：false = 不是 git 仓库 / git 出错，dirty 那个 0 不能读成「已全部提交」（规则 9） */
+  gitOk: boolean;
+  /** 当前分支有没有上游：false = 还没推送过，ahead 那个 0 不能读成「没有未推送的提交」 */
+  upstream: boolean;
+  /** 当前分支的 PR（gh pr view）；没装 gh / 没登录 / 没有 PR 都是 null——不算错误，汇报卡就不画 PR 那一行 */
+  pr: { number: number; state: string; url: string; isDraft: boolean; title: string } | null;
 }
 
 function taskCwd(id: string): { cwd: string; projectDir: string } {
   const t = loadTasks().find((x) => x.id === id);
   if (!t) throw new Error("任务不存在");
+  if (t.workspaceKind === "scratch" || t.mainWorkspace === "isolated") throw new Error("这是非代码工作区，没有 Git 仓库");
   if (!existsSync(t.cwd)) throw new Error("工作目录已不存在（可能已清理）");
   return { cwd: t.cwd, projectDir: t.projectDir };
 }
@@ -37,13 +45,19 @@ export async function repoStatus(id: string): Promise<RepoStatus> {
   const { cwd, projectDir } = taskCwd(id);
   const g = (args: string[]) => run(["git", "-C", cwd, ...args], { timeoutMs: 15_000 });
   const base = await diffBase(cwd, id);
-  const [branch, status, diffStat, logR, count] = await Promise.all([
+  const [branch, status, diffStat, logR, count, prR] = await Promise.all([
     g(["branch", "--show-current"]),
     g(["status", "--short"]),
     g(["diff", "--stat", base]),
     g(["log", "--oneline", "-5"]),
     g(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+    run(["gh", "pr", "view", "--json", "number,state,url,isDraft,title"], { timeoutMs: 10_000, cwd }).catch(() => null),
   ]);
+  let pr: RepoStatus["pr"] = null;
+  if (prR?.code === 0) try {
+    const j = JSON.parse(prR.stdout);
+    if (Number.isInteger(j?.number) && typeof j?.url === "string" && /^https:\/\//.test(j.url)) pr = { number: j.number, state: String(j.state || ""), url: j.url, isDraft: j.isDraft === true, title: String(j.title || "").slice(0, 200) };
+  } catch { /* gh 输出不是 JSON：当没有 PR */ }
   const [behind, ahead] = count.code === 0
     ? count.stdout.trim().split(/\s+/).map((n) => parseInt(n, 10) || 0)
     : [0, 0];
@@ -55,6 +69,9 @@ export async function repoStatus(id: string): Promise<RepoStatus> {
     diffStat: diffStat.stdout.split("\n").slice(-3).join("\n").trim(),
     recentLog: logR.stdout.slice(0, 1000),
     isWorktree: cwd !== projectDir,
+    gitOk: status.code === 0,
+    upstream: count.code === 0,
+    pr,
   };
 }
 
@@ -67,6 +84,17 @@ export async function repoDiff(id: string): Promise<string> {
   if (untracked.stdout.trim()) out += `\n\n=== 未跟踪的新文件 ===\n${untracked.stdout}`;
   const CAP = 200 * 1024;
   return out.length > CAP ? out.slice(0, CAP) + "\n…(截断)" : out || "(无改动)";
+}
+
+/** GET /api/dev/repo/turns?id=：按轮的改动（轮次树快照，turn-snapshots.ts）。没有快照的任务（老任务 / 原地 legacy 链路）turns: [] */
+export function repoTurns(id: string): Promise<TurnSummary[]> {
+  if (!loadTasks().some((x) => x.id === id)) throw new Error("任务不存在");
+  return listTurns(DATA, id);
+}
+/** GET /api/dev/repo/diff?id=&turn=<n|commandId>：这一轮自己的 diff；null = 没有这一轮可比的快照（前端退回旧兜底） */
+export function repoTurnDiff(id: string, turn: string): Promise<TurnDiff | null> {
+  if (!loadTasks().some((x) => x.id === id)) throw new Error("任务不存在");
+  return turnDiff(DATA, id, turn);
 }
 
 /** 在 VSCode 打开任务目录（worktree 任务开的就是 worktree）；带 file 时定位到具体文件。
@@ -136,6 +164,8 @@ export async function repoAct(id: string, action: RepoAction, msg?: string): Pro
     }
     const url = r.stdout.trim().split("\n").pop() || "";
     log(`pr created: ${url}`);
+    // 订阅这个 PR：评论和 CI 结果直接回到这个任务（pr-watch-runner.ts）
+    void Promise.all([import("./pr-watch-runner.ts"), import("./pr-watch.ts")]).then(([w, k]) => w.subscribe(id, k.prThreadKey(url))).catch(() => {});
     return url;
   }
   if (action === "clean") {
@@ -145,6 +175,7 @@ export async function repoAct(id: string, action: RepoAction, msg?: string): Pro
     const r = await run(["git", "-C", projectDir, "worktree", "remove", cwd], { timeoutMs: 30_000 });
     if (r.code !== 0) throw new Error(r.stderr.slice(0, 200));
     updateTask(id, { status: "done" });
+    void import("./turn-snapshots.ts").then((m) => m.removeTurnSnapshots(DATA, id)).catch(() => {});
     return "worktree 已清理";
   }
   throw new Error(`未知动作 ${action}`);

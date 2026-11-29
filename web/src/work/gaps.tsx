@@ -1,0 +1,110 @@
+// fix2 工作区的几块界面：行 / 头部的「…」菜单（破坏性项页内确认，不用 confirm()）、抽屉任务页的补充操作、审批页的 Codex 沙箱开关。
+// 动作本身在 task-actions.ts；这里只管画与确认。通用的「…」菜单与页内确认在 ../MoreMenu.tsx（壳也用，随 main.js）。
+import { useEffect, useState } from "preact/hooks";
+import { t } from "../i18n.ts";
+import { safeUrl } from "../conversation/md.ts";
+import { DirPicker } from "../new/DirPicker.tsx";
+import type { DevMessages, WorkItem } from "../types.ts";
+import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome } from "./task-actions.ts";
+import { afterFirstScreen } from "../first-screen.ts";
+import { Entries, MoreMenu, type MenuEntry } from "../MoreMenu.tsx";
+
+/** terminal 任务的收尾 / 接管、飞行记录：头部菜单与抽屉任务页共用一份判断（同旧 web sessionActionBtns） */
+export function taskEntries(id: string): MenuEntry[] {
+  const f = taskFacts(id), out: MenuEntry[] = [];
+  if (f?.mode === "terminal") {
+    if (f.status === "running") out.push({ key: "done", label: "结束并收割", danger: true, run: () => finishTerminal(id),
+      confirm: "结束这个 terminal 任务并收割？不会杀 Terminal 里的进程，窗口请自行关闭。" });
+    out.push({ key: "adopt", label: "接管到引擎", run: () => adoptTerminal(id),
+      confirm: "把这个 terminal 任务的 Claude 会话接管到引擎续聊？Terminal 里还开着会被拒绝（避免两端同时驱动），接管后原任务标为结束。" });
+  }
+  if (f?.flightState === "written") out.push({ key: "flight", label: "飞行记录", run: () => openFlight(id) });
+  return out;
+}
+
+export const pinEntry = (p: { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string }): MenuEntry =>
+  ({ key: "pin", label: isPinned(p.kind, p.ref) ? "取消置顶" : "置顶", run: () => togglePin(p) });
+
+/** 一件事的头部「…」：过程与改动（当前会话的面板过程页）+ 置顶 + terminal 收尾 / 接管 + 飞行记录 */
+export function ItemMenu({ item, sessionId, onOpenProcess }: { item: WorkItem; sessionId: string; onOpenProcess?: () => void }) {
+  useEffect(() => { afterFirstScreen(() => void loadListAux()); }, [sessionId]);
+  if (!sessionId) return null;
+  const entries: MenuEntry[] = [
+    ...(onOpenProcess ? [{ key: "process", label: "过程与改动", run: onOpenProcess }] : []),
+    pinEntry({ kind: "task", ref: sessionId, project: item.who?.project, title: item.title }),
+    ...taskEntries(sessionId),
+  ];
+  return <MoreMenu entries={entries} />;
+}
+
+export const PinMark = () => <span class="nx-pin" title={t("已置顶")} aria-label={t("已置顶")}>📌</span>;
+
+/** 抽屉任务页的补充：追加可写目录、PR 订阅（退订）、terminal 收尾 / 接管、飞行记录 */
+export function TaskExtras({ dev, sessionId }: { dev: DevMessages & { threads?: DevThreadsView }; sessionId: string }) {
+  const [picking, setPicking] = useState(false), [res, setRes] = useState<Outcome | null>(null), [unsub, setUnsub] = useState("");
+  useEffect(() => { setRes(null); setUnsub(""); setPicking(false); }, [sessionId]);
+  const entries = taskEntries(sessionId), th = dev.threads;
+  return (
+    <div class="nx-gaps">
+      <div class="nx-pane-acts">
+        {(dev.extraDirs || []).map((d) => <span key={d} class="nx-tag mono" title={t("追加的可写目录")}>+ {d}</span>)}
+        <button type="button" class="nx-btn sm ghost" data-act="add-dir" title={t("给会话追加可写目录（codex 下一轮生效，claude 立即生效）")} onClick={() => setPicking(true)}>{t("追加目录…")}</button>
+      </div>
+      {picking && <DirPicker start={dev.cwd || null} onClose={() => setPicking(false)} onPick={async (dir) => { setPicking(false); setRes(await addDir(sessionId, dir)); }} />}
+      {res && <div class={res.ok ? "nx-dim" : "nx-decision-err"} role="status">{res.msg}</div>}
+      {th && (th.keys.length > 0 || th.inbox > 0) && <>
+        <div class="nx-pane-sec">{t("跟着的 PR")}</div>
+        <ul class="nx-rule-list nx-threads">
+          {th.keys.map((k) => {
+            const l = threadLink(k), url = safeUrl(l.url);
+            return (
+              <li key={k}>
+                {url ? <a class="mono" href={safeUrl(l.url)} target="_blank" rel="noopener">{l.label}</a> : <span class="mono">{l.label}</span>}
+                {unsub === k ? <span class="nx-pane-acts">
+                    <button type="button" class="nx-btn sm danger" data-act="unsub-confirm" onClick={async () => { setUnsub(""); setRes(await unsubscribeThread(sessionId, k)); }}>{t("确认退订")}</button>
+                    <button type="button" class="nx-btn sm ghost" onClick={() => setUnsub("")}>{t("取消")}</button></span>
+                  : <button type="button" class="nx-btn sm ghost" data-act="unsub" title={t("这个 PR 的评论和 CI 不再进这个任务")} onClick={() => setUnsub(k)}>{t("退订")}</button>}
+              </li>
+            );
+          })}
+        </ul>
+        {th.inbox > 0 && <div class="nx-dim">{t("攒了 {0} 条 PR 动静，你下次说话时一起带给它", th.inbox)}</div>}
+      </>}
+      {entries.length > 0 && <div class="nx-pane-acts"><Entries entries={entries} /></div>}
+    </div>
+  );
+}
+
+/** 审批页：Codex 会话的沙箱开关（Codex 没有审批档位）。切无沙箱先页内确认；结果照实摆（测试模式没 Runner 会 409 / 503） */
+export function SandboxSwitch({ dev, sessionId }: { dev: DevMessages; sessionId: string }) {
+  const on = !!dev.fullAccess;
+  const [ask, setAsk] = useState(false), [busy, setBusy] = useState(false), [res, setRes] = useState<Outcome | null>(null);
+  useEffect(() => { setAsk(false); setRes(null); }, [sessionId]);
+  const flip = async (full: boolean) => {
+    if (full === on || busy) return;
+    if (full && !ask) { setAsk(true); return; }
+    setBusy(true); setAsk(false);
+    setRes(await setAccess(sessionId, full));
+    setBusy(false);
+  };
+  return (
+    <div class="nx-sandbox">
+      <div class="nx-pane-sec">{t("沙箱")}</div>
+      <div class="nx-segctl" role="radiogroup" aria-label={t("沙箱")}>
+        <button type="button" role="radio" data-act="sandbox" aria-checked={!on} data-on={!on ? "true" : undefined} disabled={busy} onClick={() => void flip(false)}>{t("沙箱")}</button>
+        <button type="button" role="radio" data-act="no-sandbox" aria-checked={on} data-on={on ? "true" : undefined} disabled={busy} onClick={() => void flip(true)}>{t("无沙箱")}</button>
+      </div>
+      <div class="nx-dim">{t(on ? "已解除沙箱：codex 可写整个磁盘。下一轮对话生效" : "codex 只能写工作目录与追加的目录")}</div>
+      {ask && (
+        <div class="nx-confirm" role="alertdialog" aria-label={t("确认解除沙箱")}>
+          <div>{t("解除沙箱后 codex 可写整个磁盘（含系统路径），下一轮对话生效。")}</div>
+          <div class="nx-pane-acts">
+            <button type="button" class="nx-btn sm danger" data-act="confirm-no-sandbox" disabled={busy} onClick={() => void flip(true)}>{t("确认解除沙箱")}</button>
+            <button type="button" class="nx-btn sm ghost" onClick={() => setAsk(false)}>{t("取消")}</button>
+          </div>
+        </div>
+      )}
+      {res && <div class={res.ok ? "nx-dim" : "nx-decision-err"} role="status">{res.ok ? res.msg : t("没切成：{0}", res.msg)}</div>}
+    </div>
+  );
+}

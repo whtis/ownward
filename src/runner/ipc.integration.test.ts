@@ -26,6 +26,8 @@ const submit = (commandId: string, extra: Record<string, unknown> = {}) => {
   const { fakePlan, input, ...rest } = extra;
   return { commandId, kind: "start-run", runId: `run-${commandId}`, sessionId: `session-${commandId}`, providerId: "fake", input: input ?? JSON.stringify({ prompt: "secret prompt", ...(fakePlan ? { plan: fakePlan } : {}) }), ...rest };
 };
+
+// 移植自 oss-sync dfad509：等真实事件到齐，避免忙机器上的固定 sleep 假红。
 async function waitFor(condition: () => boolean, timeoutMs = 2_000) {
   const deadline = Date.now() + timeoutMs;
   while (!condition() && Date.now() < deadline) await Bun.sleep(10);
@@ -100,15 +102,40 @@ describe("Runner Unix IPC", () => {
     finally { server.stop(); }
   });
 
-  test("错误 token 拒绝；timeout/断线明确不代表取消，重连可 query", async () => {
-    const r = root(); const child = await spawnRunner(r); const unauthorized = new RunnerClient(r); (unauthorized as any).capability = "0".repeat(64);
-    await expect(unauthorized.request("ping", {})).rejects.toMatchObject({ code: "RUNNER_UNAUTHORIZED" });
-    // Keep the RPC deadline below the provider turn, but leave enough scheduling
-    // headroom for a freshly spawned Runner on a loaded CI worker.
-    const client = new RunnerClient(r, 100); await expect(client.request("submit", submit("slow", { fakePlan: { delayMs: 150, deltas: ["done"] } }), 100)).resolves.toMatchObject({ kind: "accepted" });
-    client.close(); await Bun.sleep(250); const again = new RunnerClient(r); const status = await again.queryCommand("slow");
-    expect(status.body.found).toBe(true); expect((status.body.events as any[]).map((event) => event.type)).toEqual(["dispatching", "started", "delta", "completed"]);
-    const ping = await again.request("ping", {}); expect(ping.body.pid).toBe(child.pid); again.close();
+  test("错误 token 拒绝；durable accepted 后断线不取消，重连可 query", async () => {
+    const r = root(); let entered!: () => void, release!: () => void, disconnected = false, resumedAfterDisconnect = false;
+    const started = new Promise<void>((resolve) => { entered = resolve; }), gate = new Promise<void>((resolve) => { release = resolve; });
+    const server = new RunnerServer(r, () => ({ async *execute(command) {
+      const base = { commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };
+      yield { ...base, eventId: "disconnect:started", type: "started", at: new Date().toISOString() };
+      entered(); await gate; resumedAfterDisconnect = disconnected;
+      yield { ...base, eventId: "disconnect:delta", type: "delta", at: new Date().toISOString(), payload: JSON.stringify({ text: "done" }) };
+      yield { ...base, eventId: "disconnect:completed", type: "completed", at: new Date().toISOString() };
+    } })); server.start();
+    const unauthorized = new RunnerClient(r), client = new RunnerClient(r), again = new RunnerClient(r);
+    (unauthorized as any).capability = "0".repeat(64);
+    try {
+      await expect(unauthorized.request("ping", {})).rejects.toMatchObject({ code: "RUNNER_UNAUTHORIZED" });
+      const body = { ...submit("slow"), providerId: "custom", input: JSON.stringify({ prompt: "controlled disconnect" }) };
+      await expect(client.request("submit", body)).resolves.toMatchObject({ kind: "accepted" });
+      const journal = new RunnerCommandJournal(r), accepted = journal.find(body.commandId), { input, ...identity } = body;
+      expect(accepted).toMatchObject(identity);
+      expect(journal.readInput(accepted!)).toBe(input);
+      await started;
+      expect(new RunnerEventJournal(r).readStrict().map((event) => event.type)).toEqual(["dispatching", "started"]);
+      client.close(); disconnected = true;
+      let status = await again.queryCommand("slow");
+      expect(status.body.found).toBe(true);
+      expect((status.body.events as any[]).map((event) => event.type)).toEqual(["dispatching", "started"]);
+      release();
+      const deadline = performance.now() + 5_000;
+      while (!(status.body.events as any[]).some((event) => event.type === "completed") && performance.now() < deadline) {
+        await Bun.sleep(5); status = await again.queryCommand("slow");
+      }
+      expect((status.body.events as any[]).map((event) => event.type)).toEqual(["dispatching", "started", "delta", "completed"]);
+      expect(resumedAfterDisconnect).toBe(true);
+      expect((await again.request("ping", {})).body.pid).toBe(process.pid);
+    } finally { release(); unauthorized.close(); client.close(); again.close(); await server.shutdown(); }
   });
 
   test("push 只发给已鉴权且 watch 同 command 的连接，query 支持 cursor 分页", async () => {
@@ -192,13 +219,11 @@ describe("Runner Unix IPC", () => {
     finally { server.stop(); }
   });
 
-  // This intentionally writes 5,000 durable journal records. Keep a finite
-  // deadline, but allow macOS hosted runners enough I/O scheduling headroom.
   test("5000 个 best-effort usage 有容量、append latency 与 drop metrics", async () => {
     const r = root(), server = new RunnerServer(r, () => ({ async *execute(command) { yield { eventId: "load-start", type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; for (let i = 0; i < 5_000; i++) yield { eventId: `load-${i}`, type: "usage", durability: "best-effort", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, payload: "{\"inputTokens\":0,\"outputTokens\":0}" }; yield { eventId: "load-done", type: "completed", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; } })); server.start();
     try { const client = new RunnerClient(r, 10_000); await client.request("submit", { ...submit("load"), providerId: "custom" }); client.close(); const probe = new RunnerClient(r, 10_000); const deadline = Date.now() + 15_000; while (Date.now() < deadline && ((await probe.request("ping", {})).body.activeRuns as string[]).includes("load")) await Bun.sleep(20); const events = new RunnerEventJournal(r).readStrict().filter((event) => event.commandId === "load"); expect(events).toHaveLength(5_003); expect(server.metrics).toMatchObject({ observationalAppended: 5_000, observationalDropped: 0, eventsAttempted: 5_002 }); expect(server.metrics.appendLatencyMsMax).toBeGreaterThan(0); expect(statSync(join(r, "runner", "events.jsonl")).size).toBeGreaterThan(100_000); probe.close(); }
     finally { server.stop(); }
-  }, 15_000);
+  }, 15_000); // 移植自 oss-sync 6fd5596：5000 次持久写入单独运行时也保留有限的 I/O 余量。
 
   test("关键 message event 无法落盘会 abort Provider 并以无 payload unknown 收敛", async () => {
     const r = root(); let aborted = 0;

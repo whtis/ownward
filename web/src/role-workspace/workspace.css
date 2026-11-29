@@ -1,0 +1,211 @@
+/* Work: rail | status sidebar | current chat | role matters. */
+.nx-work.nx-role-workspace, .nx-work.nx-role-workspace[data-drawer="true"] { display: block; }
+.nx-role-layout { position: relative; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template-columns: var(--nx-list-w, 288px) minmax(0, 1fr); }
+/* 右栏占一列只在宽屏：轨 64 + 工作列表 288 + 事项 300 + 聊天 ≥480 */
+.nx-role-layout[data-matters-open="true"][data-matters-mode="column"] { grid-template-columns: var(--nx-list-w, 288px) minmax(0, 1fr) var(--nx-matters-w, 300px); }
+.nx-role-list { display: flex; min-height: 0; min-width: 0; flex-direction: column; background: var(--surface-1); }
+.nx-role-list { border-right: 1px solid var(--border-subtle); }
+.nx-rw-sidebar-head { display: flex; align-items: center; justify-content: space-between; flex: none; gap: 8px; min-height: 52px; padding: 10px 16px; border-bottom: 1px solid var(--border-subtle); }
+.nx-rw-sidebar-head strong { font-size: 13px; font-weight: 600; }
+.nx-rw-count { font: 12px var(--font-mono); color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-rw-search { display: flex; gap: 8px; align-items: center; height: 32px; flex: none; margin: 12px 12px 8px; padding: 0 9px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); color: var(--text-tertiary); }
+.nx-rw-search:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-rw-search input { flex: 1; width: 0; border: 0; outline: none; background: transparent; color: var(--text-primary); font: 12.5px var(--font-ui); }
+.nx-rw-search input::placeholder { color: var(--text-tertiary); }
+.nx-rw-session-scroll { flex: 1; overflow-y: auto; min-height: 0; padding: 4px 8px 16px; }
+.nx-rw-role { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 72px; padding: 12px 8px; text-align: left; border: 0; border-radius: var(--radius-row); background: transparent; color: var(--text-primary); font: inherit; cursor: pointer; }
+.nx-rw-role:hover, .nx-rw-session:hover, .nx-rw-pin:hover { background: var(--surface-hover); }
+.nx-rw-role[data-on="true"], .nx-rw-session[data-on="true"], .nx-rw-pin[data-on="true"] { background: var(--surface-active); }
+.nx-rw-role:focus-visible, .nx-rw-pin:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nx-rw-role .nx-av { width: 36px; height: 36px; font-size: 15px; }
+.nx-rw-role-content { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+.nx-rw-role-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.nx-rw-role-top strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.nx-rw-role-top time { flex: none; font-size: 10.5px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-rw-pending { color: var(--attention-ink); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.nx-rw-role-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-tertiary); line-height: 1.45; }
+.nx-rw-assistant { flex: none; padding: 4px 6px; }
+.nx-rw-assistant .nx-rw-role { min-height: 52px; padding: 8px; }
+.nx-rw-sidebar-tabs .nx-ptab { flex: 1; }
+.nx-rw-work-scroll .nx-grp-head { background: var(--surface-1); }
+.nx-rw-work-scroll .nx-grp-chev { opacity: 1; }
+.nx-rw-work-scroll .nx-row { gap: 6px; min-height: 44px; padding: 6px; border-radius: var(--radius-row); }
+.nx-rw-work-scroll .nx-row-me > .nx-row-proj,
+.nx-rw-work-scroll .nx-row-me > .nx-row-role { flex: 0 1 auto; max-width: 32%; overflow: hidden; text-overflow: ellipsis; }
+.nx-rw-work-scroll .nx-row-me > .nx-row-st { flex: 1 1 32%; }
+.nx-rw-work-scroll .nx-row .nx-more { display: none; }
+.nx-rw-roles .nx-rw-role { min-height: 54px; padding: 8px; }
+.nx-rw-role-tools { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
+.nx-rw-role-tools .nx-rw-search { flex: 1; min-width: 0; margin: 0; }
+.nx-rw-role-tools .nx-btn { flex: none; }
+.nx-rw-center { min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
+.nx-rw-center > .nx-item, .nx-rw-center > .nx-item-wrap { flex: 1; min-width: 0; min-height: 0; }
+.nx-rw-center .nx-item-wrap, .nx-rw-center .nx-item-wrap[data-drawer="true"][data-panel="true"] { grid-template-columns: minmax(0, 1fr); }
+.nx-rw-center .nx-head { padding: 16px 24px 12px; }
+.nx-rw-center .nx-head-title { font-size: 16px; }
+.nx-rw-center .nx-drawer { position: absolute; inset: 0 0 0 auto; z-index: 35; width: min(440px, 100%); max-width: 100%; background: var(--surface-popover); box-shadow: var(--shadow-popover); }
+.nx-rw-center .nx-drawer-backdrop { position: absolute; inset: 0; z-index: 34; }
+.nx-rw-session-role { padding: 10px 16px 0; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: 12px; }
+.nx-rw-session.nx-row { display: block; width: 100%; min-height: 72px; padding: 12px 10px; border: 0; border-radius: var(--radius-row); background: transparent; text-align: left; font: inherit; color: var(--text-primary); cursor: pointer; }
+.nx-rw-session.nx-row:hover { background: var(--surface-hover); }
+.nx-rw-session.nx-row[data-on="true"] { background: var(--surface-active); }
+.nx-rw-session-title { display: flex; align-items: center; gap: 6px; }
+.nx-rw-session-title > span:not(.nx-glyph) { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.nx-rw-session-title .nx-glyph { width: 14px; height: 16px; margin: 0; }
+.nx-rw-session-title time { flex: none; color: var(--text-tertiary); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.nx-rw-session-sub { margin: 6px 0 0 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font-size: 12px; line-height: 1.45; }
+.nx-rw-session-sub[data-failed="true"] { color: var(--danger); }
+.nx-rw-session-status[data-tone="wait"] { color: var(--attention-ink); }
+.nx-rw-session-status[data-tone="bad"] { color: var(--danger); }
+/* 一行 + 右侧「⋯」：菜单是行按钮的兄弟节点，不嵌套 button；展开时在行下原地铺开，不浮到滚动区外面被裁掉 */
+.nx-rw-session-row { position: relative; }
+.nx-rw-session-row > .nx-rw-session { padding-right: 40px; }
+.nx-rw-row-more { position: absolute; top: 8px; right: 6px; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-tertiary); font: 14px var(--font-ui); cursor: pointer; }
+.nx-rw-row-more:hover, .nx-rw-row-more[aria-expanded="true"] { background: var(--surface-hover); color: var(--text-primary); }
+.nx-rw-row-more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-rw-row-acts { display: flex; flex-direction: column; gap: 4px; margin: 0 8px 8px; padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-2); }
+.nx-rw-row-acts button { align-self: flex-start; min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-primary); font: 12.5px var(--font-ui); cursor: pointer; }
+.nx-rw-row-acts button:hover:not(:disabled) { background: var(--surface-hover); }
+.nx-rw-row-acts button:disabled { color: var(--text-disabled); cursor: not-allowed; }
+.nx-rw-row-acts button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-rw-row-why { color: var(--text-tertiary); font-size: 11.5px; line-height: 1.45; }
+
+/* ============ 右侧事项栏（默认关；宽屏一列，窄屏浮层） ============ */
+.nx-rw-aside { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-left: 1px solid var(--border-subtle); background: var(--surface-1); }
+.nx-rw-aside-head { display: flex; align-items: center; gap: 8px; flex: none; min-height: 52px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--border-subtle); }
+.nx-rw-aside-title { display: flex; align-items: baseline; gap: 8px; flex: 1; min-width: 0; }
+.nx-rw-aside-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.nx-rw-aside-title .nx-rw-count { flex: none; }
+.nx-rw-aside-tools { display: flex; align-items: center; gap: 6px; flex: none; padding: 10px 12px 2px; }
+.nx-rw-aside-tools .nx-rw-search { flex: 1; min-width: 0; margin: 0; }
+/* 未归档 / 已归档：分段控件（DESIGN §6），默认未归档；两个筛选各自带数量（在栏头写清） */
+.nx-rw-tabs { display: flex; gap: 2px; flex: none; margin: 8px 12px 0; padding: 2px; border-radius: var(--radius-control); background: var(--surface-3); }
+.nx-rw-tabs button { flex: 1; min-height: 28px; border: 0; border-radius: 5px; background: transparent; color: var(--text-secondary); font: 12.5px var(--font-ui); cursor: pointer; }
+.nx-rw-tabs button[aria-selected="true"] { background: var(--surface-2); border: 1px solid var(--border-subtle); color: var(--text-primary); font-weight: 600; }
+.nx-rw-tabs button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nx-rw-aside .nx-rw-session-scroll { padding: 6px 8px 16px; }
+.nx-rw-aside .nx-rw-loading, .nx-rw-aside .nx-state { padding: 24px 12px; }
+.nx-role-layout[data-matters-mode="overlay"][data-matters-open="true"] > .nx-rw-aside {
+  position: absolute; inset: 0 0 0 auto; z-index: 36; width: min(320px, 88%); max-width: 100%;
+  background: var(--surface-popover); box-shadow: var(--shadow-popover);
+}
+.nx-rw-matters-backdrop { position: absolute; inset: 0; z-index: 35; border: 0; background: color-mix(in srgb, var(--text-primary) 20%, transparent); }
+.nx-rw-matters-toggle { display: inline-flex; align-items: center; gap: 4px; flex: none; font-variant-numeric: tabular-nums; }
+.nx-rw-matters-toggle[data-on="true"] { background: var(--surface-active); color: var(--text-primary); }
+.nx-rw-matters-toggle .nx-rw-matters-count { font: 12px var(--font-mono); }
+.nx-rw-matters-toggle[data-error="true"] .nx-rw-matters-count { color: var(--danger); }
+/* 列表刷新 / 翻页失败时，关着的入口也要看得见：保留已知数字，另给原因（title / aria-label）和重试。 */
+.nx-rw-matters-alert { display: inline-flex; align-items: center; gap: 4px; flex: none; height: 24px; padding: 0 7px; border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); border-radius: var(--radius-control); background: transparent; color: var(--danger); font: 11.5px var(--font-ui); white-space: nowrap; cursor: pointer; }
+.nx-rw-matters-alert:hover { background: var(--danger-soft); }
+.nx-rw-matters-alert:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-rw-matters-alert > span { font-weight: 700; }
+
+.nx-role-layout[data-sidebar-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }
+.nx-role-layout[data-sidebar-collapsed="true"][data-matters-open="true"][data-matters-mode="column"] { grid-template-columns: minmax(0, 1fr) var(--nx-matters-w, 300px); }
+.nx-role-layout[data-sidebar-collapsed="true"] > .nx-role-list, .nx-role-layout[data-sidebar-collapsed="true"] > .nx-list-resize { display: none; }
+.nx-role-workspace .nx-list-resize { left: calc(var(--nx-list-w, 288px) - 3px); }
+.nx-rw-toolbar { display: flex; align-items: center; flex: none; gap: 8px; min-height: 42px; padding: 4px 16px; border-bottom: 1px solid var(--border-subtle); color: var(--text-secondary); font-size: 12px; }
+.nx-rw-toolbar > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-rw-toolbar .nx-rw-sidebar-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; padding: 4px; }
+.nx-rw-sidebar-close { display: none; }
+.nx-rw-sidebar-head > strong { flex: 1; }
+.nx-rw-notice, .nx-rw-loading { padding: 8px 12px; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+.nx-rw-notice { color: var(--danger); }
+.nx-rw-load-more { display: flex; margin: 12px auto; }
+.nx-rw-center .nx-rw-drawer-backdrop { position: absolute; inset: 0; z-index: 34; border: 0; background: color-mix(in srgb, var(--text-primary) 12%, transparent); }
+.nx-role-workspace .nx-work-library { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
+.nx-role-workspace .nx-work-library > .nx-list { display: flex; position: static; width: 100%; max-width: none; height: 100%; min-height: 0; transform: none; animation: none; border-right: 0; box-shadow: none; }
+.nx-role-workspace .nx-work-library .nx-list-scroll { min-height: 0; }
+.nx-rw-context { display: flex; align-items: center; flex: none; gap: 8px; padding: 8px 24px; border-bottom: 1px solid var(--border-subtle); font-size: 12px; line-height: 1.5; color: var(--text-tertiary); }
+.nx-rw-context strong { flex: none; font-weight: 500; color: var(--text-secondary); }
+.nx-rw-context > span { flex: 1; }
+/* ============ 输入框上方：当前上下文快捷切换 + 新建事项（不占常驻 chips） ============ */
+/* chunk 到之前先把这一格占住（高度与触发条一致），不让输入框跳一下 */
+.nx-rw-quick-slot { display: flex; flex-direction: column; gap: 6px; min-height: 34px; }
+.nx-rw-quick { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.nx-rw-quick-trigger { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 28px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--radius-control); background: transparent; color: var(--text-secondary); font: 12.5px var(--font-ui); cursor: pointer; }
+.nx-rw-quick-trigger:hover { background: var(--surface-hover); }
+.nx-rw-quick-trigger[aria-expanded="true"] { background: var(--surface-active); color: var(--text-primary); }
+.nx-rw-quick-trigger:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-rw-quick-k { flex: none; color: var(--text-tertiary); }
+.nx-rw-quick-cur { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text-primary); }
+.nx-rw-quick-caret { flex: none; font-size: 10px; color: var(--text-tertiary); }
+.nx-rw-quick-new { margin-left: auto; flex: none; }
+.nx-rw-quick-menu { position: absolute; left: var(--nx-conversation-gutter, 20px); right: var(--nx-conversation-gutter, 20px); bottom: calc(100% - 2px); z-index: 33; display: flex; flex-direction: column; gap: 2px; max-width: 360px; max-height: min(60vh, 420px); overflow-y: auto; padding: 6px; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); box-shadow: var(--shadow-popover); }
+.nx-rw-quick-row { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; }
+.nx-rw-quick-row:hover, .nx-rw-quick-row[data-on="true"] { background: var(--surface-hover); }
+.nx-rw-quick-row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-rw-quick-row:disabled { color: var(--text-disabled); cursor: default; }
+.nx-rw-quick-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+.nx-rw-quick-sub { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font-size: 11.5px; }
+.nx-rw-quick-sub[data-tone="wait"] { color: var(--attention-ink); }
+.nx-rw-quick-sub[data-tone="bad"] { color: var(--danger); }
+.nx-rw-quick-now { flex: none; color: var(--text-tertiary); font-size: 10.5px; }
+.nx-rw-quick-state { padding: 6px 8px; color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.nx-rw-quick-state[role="alert"] { color: var(--danger); }
+.nx-rw-quick-foot { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--border-subtle); }
+.nx-rw-quick-foot .nx-btn { width: 100%; justify-content: flex-start; }
+/* 当前事项被归档：中间会话保留，说清状态并给恢复 */
+.nx-rw-archived { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-3); color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.nx-rw-archived > span { flex: 1; min-width: 0; }
+.nx-rw-archived-err { color: var(--danger); }
+.nx-rw-role-wrap { position: relative; }
+.nx-rw-attention { position: absolute; top: -7px; left: 18px; z-index: 1; display: grid; place-items: center; min-width: 44px; height: 44px; padding: 12px; border: 0; background: transparent; color: var(--text-inverse); font: 600 10.5px var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer; }
+.nx-rw-attention > span { display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 4px; border: 2px solid var(--surface-1); border-radius: 12px; background: var(--attention); }
+.nx-rw-attention:hover > span { outline: 1px solid var(--attention); }
+.nx-rw-attention:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -4px; border-radius: var(--radius-row); }
+@media (max-width: 1099px) {
+  .nx-role-layout { grid-template-columns: minmax(0, 1fr); }
+  .nx-role-workspace .nx-role-list { display: none; }
+  .nx-role-workspace[data-list-open="true"] .nx-role-list { display: flex; position: absolute; inset: 0 auto 0 0; z-index: 35; width: min(var(--nx-list-w, 288px), 90%); background: var(--surface-popover); box-shadow: var(--shadow-popover); }
+  .nx-role-workspace .nx-list-resize { display: none; }
+  .nx-rw-sidebar-close { display: inline-grid; }
+  .nx-rw-sidebar-head .nx-icon-btn, .nx-rw-toolbar .nx-btn, .nx-rw-matters-alert { min-width: 44px; min-height: 44px; }
+}
+@media (max-width: 640px) {
+  /* 英文 + 过期提示时工具栏一行放不下：错误提示独占一行，按钮不缩到文字外溢，恢复/入口/重试都可点。 */
+  .nx-rw-toolbar { flex-wrap: wrap; row-gap: 6px; }
+  .nx-rw-toolbar .nx-btn { flex: none; max-width: 100%; overflow: hidden; }
+  .nx-rw-matters-alert { flex: 0 0 100%; justify-content: center; }
+  .nx-role-workspace:not([data-has-item="true"]) .nx-role-list { display: flex; position: static; grid-column: 1; width: 100%; }
+  .nx-role-workspace:not([data-has-item="true"]) .nx-rw-center, .nx-role-workspace:not([data-has-item="true"]) .nx-rw-sidebar-close { display: none; }
+  .nx-role-workspace:not([data-has-item="true"]) .nx-rw-aside, .nx-role-workspace:not([data-has-item="true"]) .nx-rw-matters-backdrop { display: none; }
+  .nx-role-workspace .nx-list-backdrop { display: block !important; }
+  .nx-rw-sidebar-tabs .nx-ptab { min-height: 44px; }
+  .nx-rw-work-scroll .nx-grp-toggle { min-height: 44px; padding-block: 8px; }
+  .nx-rw-work-scroll .nx-row { min-height: 48px; }
+  .nx-rw-sidebar-head { min-height: 56px; padding: 8px 16px; }
+  .nx-role-workspace:not([data-has-item="true"]) .nx-rw-sidebar-head { padding-right: 54px; }
+  .nx-rw-center .nx-head { padding: 12px 16px; }
+  /* 窄屏：快捷切换那行按钮给足 44 触控高度；菜单左右各留 12px，390px 也不溢出 */
+  .nx-rw-quick { gap: 6px; }
+  .nx-rw-quick-trigger, .nx-rw-quick-new { min-height: 44px; }
+  .nx-rw-context { flex-wrap: wrap; padding: 8px 16px; }
+  .nx-rw-context > span { flex-basis: calc(100% - 80px); }
+  .nx-rw-quick-menu { max-width: none; }
+  .nx-rw-quick-row { min-height: 44px; }
+  .nx-rw-archived { flex-wrap: wrap; }
+  .nx-rw-row-more { width: 44px; height: 44px; top: 4px; right: 0; }
+  .nx-rw-session-row > .nx-rw-session { padding-right: 48px; }
+  .nx-rw-tabs button { min-height: 36px; }
+  .nx-rw-attention { top: -6px; }
+  .nx-rw-attention > span { min-width: 24px; height: 24px; }
+  .nx-rw-aside-head { min-height: 56px; padding: 8px 8px 8px 16px; }
+}
+
+/* 独立角色页：宽屏左侧目录和会话清单并排，手机分两级。 */
+.nx-main.nx-roles-page { display: grid; grid-template-columns: clamp(240px, 28vw, 288px) minmax(0, 1fr); padding: 0; overflow: hidden; }
+.nx-roles-directory h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.nx-rw-roles .nx-rw-role { min-height: 56px; }
+.nx-roles-page .nx-rw-center > .nx-state { padding: 24px; }
+.nx-roles-page .nx-rw-center .nx-rw-session-scroll { padding-inline: 16px; }
+@media (max-width: 1099px) {
+  .nx-rw-role-tools > .nx-btn, .nx-rw-role-tools > .nx-rw-search { min-height: 44px; }
+}
+@media (max-width: 640px) {
+  .nx-main.nx-roles-page { grid-template-columns: minmax(0, 1fr); }
+  .nx-roles-directory { border: 0; }
+  .nx-roles-directory .nx-rw-sidebar-head, .nx-roles-page .nx-head { padding-right: 62px; }
+  .nx-roles-directory h1 { font-size: 24px; }
+  .nx-roles-page:not([data-selected="true"]) .nx-rw-center, .nx-roles-page[data-selected="true"] .nx-roles-directory { display: none; }
+}

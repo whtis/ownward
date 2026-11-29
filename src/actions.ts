@@ -1,7 +1,7 @@
 // Action 状态层：ownward 的一等对象——「需要 owner 行动的事」。
 // 只做确定性准入（不让 AI 猜）；打开≠完成，来源动作真正发生才 resolve。
 // 状态机: open → snoozed(到时回 open) / processing → resolved / dismissed
-import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { createHash } from "crypto";
 import { fsyncSync } from "./fs-durable.ts";
 import { join } from "path";
@@ -41,7 +41,7 @@ export interface StageArtifact {
 export interface Action {
   id: string;              // 确定性 id：来源+实体，天然去重
   kind: ActionKind;
-  source: string;          // 来源标签：lark/github/gmail/dispatch/evolve，Vertical 也可以用自己的。
+  source: string;          // 来源标签:lark/github/gmail/dispatch/evolve,vertical 也可以用自己的(如 desk)
   title: string;
   reason: string;          // 为什么出现在这里——必须展示，误判会摧毁信任
   state: ActionState;
@@ -50,13 +50,27 @@ export interface Action {
   snoozedUntil?: string;
   resolution?: string;     // 怎么完成的（replied/reviewed/applied/harvested/manual）
   /** mail_id 可写成 `<账号邮箱>:<message id>` 指定 Gmail 账号；investigated_at = task_id 是「一键排查」派的 */
-  ref: { chat_id?: string; task_id?: string; url?: string; mail_id?: string; note?: string; investigated_at?: string };
+  ref: { chat_id?: string; task_id?: string; url?: string; mail_id?: string; note?: string; investigated_at?: string; vet_id?: string; role_id?: string /* 打开这个角色的项目候选区 */ };
   stage?: ActionStage;
+  /** 决策卡：人点其中一个。外接扩展开的回调扩展的 /api/verticals/<source>/decision；Kernel 自己开的走 choice-handlers.ts 的处理器 */
+  options?: string[];
   /** 没有来源巡检替它收尾的行动（货架采纳开的那种）到点自动收掉，不然会永远挂着 */
   expiresAt?: string;
 }
 
 const FILE = join(DATA, "actions.json");
+
+// ---- 变更监听：Kernel 的拍板桥（kernel/approval/signoff.ts）挂在这里 ----
+// 依赖方向：actions.ts 是叶子模块，不 import 任何 kernel 代码；Kernel 反过来调 onActionChanged 订阅。
+// 监听器拿到的是快照（改它不影响这里）；抛错只记日志，不影响 Action 本身的落盘（观测通道，规则 10）。
+export type ActionChange = "open" | "update" | "settle";
+type ActionListener = (a: Action, change: ActionChange) => void;
+const listeners = new Set<ActionListener>();
+export function onActionChanged(fn: ActionListener): () => void { listeners.add(fn); return () => { listeners.delete(fn); }; }
+function emit(a: Action, change: ActionChange): void {
+  if (!listeners.size) return;
+  for (const fn of listeners) { try { fn(structuredClone(a), change); } catch (e) { log(`action listener: ${e instanceof Error ? e.message : e}`); } }
+}
 let cache: Action[] | null = null;
 
 function load(): Action[] {
@@ -108,28 +122,32 @@ export function openAction(a: Omit<Action, "state" | "createdAt" | "updatedAt">,
       // 输入变了（reason 换了 / 新一轮复活），已备好的预处理不再可信
       if ((cur.reason !== a.reason || options.revive) && cur.stage?.status === "ready") { cur.stage.status = "stale"; cur.stage.updatedAt = now; }
       cur.title = a.title; cur.reason = a.reason; cur.updatedAt = now;
+      if (Array.isArray(a.options) && a.options.length) cur.options = [...a.options];   // 同一张卡换了一轮（停下 → 待上线）选项跟着换；没给的不动
+      if (a.ref && Object.keys(a.ref).length) cur.ref = { ...cur.ref, ...a.ref };   // 打开方补了新的直达入口（如 role_id）也要跟上；已回填的 task_id 等不丢
       save();
+      emit(cur, "update");
     }
     return;
   }
   list.push({ ...a, state: "open", createdAt: now, updatedAt: now });
   save();
+  emit(list[list.length - 1]!, "open");
   log(`action opened: [${a.kind}] ${a.title}`);
 }
 
 /** 来源动作真实发生 → 完成。findBy 用前缀匹配支持"该实体的所有行动"。 */
 export function resolveAction(idPrefix: string, resolution: string) {
   const list = load();
-  let n = 0;
+  const hit: Action[] = [];
   for (const a of list) {
     if (!a.id.startsWith(idPrefix)) continue;
     if (a.state === "resolved" || a.state === "dismissed") continue;
     a.state = "resolved";
     a.resolution = resolution;
     a.updatedAt = new Date().toISOString();
-    n++;
+    hit.push(a);
   }
-  if (n) { save(); log(`action resolved (${resolution}): ${idPrefix} ×${n}`); }
+  if (hit.length) { save(); log(`action resolved (${resolution}): ${idPrefix} ×${hit.length}`); for (const a of hit) emit(a, "settle"); }
 }
 
 /** Scoped Vertical 只能按精确 id 完成已授权来源的 Action，禁止前缀扩大影响面。 */
@@ -141,6 +159,7 @@ export function resolveActionExact(id: string, resolution: string): boolean {
   action.updatedAt = new Date().toISOString();
   save();
   log(`action resolved (${resolution}): ${id}`);
+  emit(action, "settle");
   return true;
 }
 
@@ -188,6 +207,7 @@ export function setActionState(id: string, state: "snoozed" | "dismissed" | "res
   if (!a) return false;
   applyActionState(a, state, snoozeMin);
   save();
+  emit(a, state === "snoozed" ? "update" : "settle");
   return true;
 }
 
@@ -197,10 +217,10 @@ export function setActionStates(ids: readonly string[], state: "snoozed" | "dism
   const wanted = new Set(ids);
   if (!wanted.size) return 0;
   const list = load();
-  let n = 0;
-  for (const a of list) { if (!wanted.has(a.id)) continue; applyActionState(a, state, snoozeMin); n++; }
-  if (n) { save(); log(`action ${state} (batch): ×${n}`); }
-  return n;
+  const hit: Action[] = [];
+  for (const a of list) { if (!wanted.has(a.id)) continue; applyActionState(a, state, snoozeMin); hit.push(a); }
+  if (hit.length) { save(); log(`action ${state} (batch): ×${hit.length}`); for (const a of hit) emit(a, state === "snoozed" ? "update" : "settle"); }
+  return hit.length;
 }
 
 /** 到期的 snoozed 回到 open；带 expiresAt 的到点收掉；清理 7 天前的终态记录 */
@@ -208,14 +228,17 @@ export function sweepActions() {
   const list = load();
   const now = Date.now();
   let dirty = false;
+  const changed: [Action, ActionChange][] = [];
   for (const a of list) {
     if ((a.state === "open" || a.state === "snoozed") && a.expiresAt && Date.parse(a.expiresAt) <= now) {
       a.state = "resolved"; a.resolution = "expired"; a.updatedAt = new Date().toISOString(); dirty = true;
       log(`action resolved (expired): ${a.id}`);
+      changed.push([a, "settle"]);
       continue;
     }
     if (a.state === "snoozed" && a.snoozedUntil && Date.parse(a.snoozedUntil) <= now) {
       a.state = "open"; a.updatedAt = new Date().toISOString(); dirty = true;
+      changed.push([a, "update"]);
     }
   }
   const before = list.length;
@@ -223,11 +246,12 @@ export function sweepActions() {
   for (const a of list) if (expired(a)) deleteStageArtifact(a.id);
   cache = list.filter((a) => !expired(a));
   if (dirty || cache.length !== before) save();
+  for (const [a, c] of changed) emit(a, c);
 }
 
 /** 「一键排查」只给像故障的行动项：助理货架开的（AI 的建议，不是故障）不算；其余要么是 follow_up，
  *  要么标题/原因里说了 CI·失败·crash。审核/决定类（记忆候选、PR review、草稿）是要人处理的活，派 agent 查「根因」只会空转。
- *  web/today.js 的 tdInvestigable 是同一条规则的前端副本，改要一起改 */
+ *  web/src/today/model.ts 的 investigable（安卓 TodayModel.kt 同表）是同一条规则的前端副本，改要一起改 */
 export function isInvestigable(a: Pick<Action, "kind" | "source" | "title" | "reason">): boolean {
   if (a.source === "assistant") return false;
   const text = `${a.title || ""} ${a.reason || ""}`;
@@ -244,4 +268,16 @@ export function listActions(includeRecentDone = true): Action[] {
   const done = list.filter((a) => ["resolved", "dismissed"].includes(a.state) && Date.parse(a.updatedAt) > dayAgo);
   done.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return [...open, ...done];
+}
+
+/** 严格模式读取 Actions：文件存在但损坏时抛错，避免收件箱采样把损坏当成空列表。 */
+export function listActionsStrict(includeRecentDone = false): Action[] {
+  if (existsSync(FILE)) {
+    try {
+      JSON.parse(readFileSync(FILE, "utf8"));
+    } catch (e) {
+      throw new Error(`actions.json 损坏或格式错误: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return listActions(includeRecentDone);
 }

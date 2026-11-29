@@ -2,6 +2,133 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.0.0] — 2026-11-29
+
+Ownward V4 is a clean-architecture release focused on multi-engine agility, lightweight orchestration, and zero-ceremony extensibility. V3 is archived at the `v3-final` tag.
+
+### Architecture & Active Engine Routing
+
+- **Identity vs. session decoupling**: the main assistant and roles are durable identities (prompts, directory grants, and Markdown memory in your vault) rather than immortal single-engine context windows. The main assistant runs as a rolling session that inherits your active engine, while `role-main`, legacy `/next` & `/verticals` shims, and full-repo release snapshot sagas (`src/release/`) have been removed.
+- **Active Engine First & single-CLI out-of-the-box support**: engine resolution follows explicit per-dispatch overrides → the live top-bar Active Engine profile (`config.json` atomic hot-reload) → role preferences → automatic CLI probing (`agy`, `claude`, `codex`, `codebuddy`). Machines with only a single installed CLI (for example `agy` or `codex` without `claude`) work out of the box across the main assistant, task dispatch, and background JSON helpers.
+- **Unified tri-engine MCP injection**: Ownward's internal tools (`dispatch_task`, `consult_role`, `ask_user`, Topic/Line orchestration, `Shift` scheduling, and plugin tools) are injected uniformly across Claude Code (`--mcp-config`), Antigravity (`agy` ACP `mcpServers`), and Codex (`-c mcp_servers`).
+
+### Orchestration, Shift Scheduling & Plugins
+
+- **Topic × Master orchestration & dual-engine debate**: complex multi-step initiatives can run in dedicated Topic sessions with structured Lines (`dispatchId`, worker session tracking, automatic parent wake-up via `<ownward-dispatch-result>`, read-only Watcher verification against acceptance criteria, and bounded in-place rework) plus inline dual-engine plan debate cards (`debate_plan`).
+- **Unified `Shift` scheduler**: standard `at`, drift-free `every`, and 5-field `cron` (`croner` + IANA timezone) schedules stored in `data/shifts.json`, supporting `isolated` or `persistent` sessions, `silent` / `announce` / `main` delivery, laptop-sleep catch-up, automatic pause after repeated failures, MCP tools (`shift_*`), and a calendar/list UI.
+- **Zero-IPC file-convention plugins (`~/.ownward/plugins/<id>/`)**: replaces out-of-process V3 Vertical hosts with lightweight directory plugins (`plugin.json` + optional `index.ts` + `SKILL.md`) that can register MCP tools, `/api/plugins/<id>/*` HTTP routes, Lark message prefix handlers, role skills, and Shift hooks, managed directly from **Settings → Skills**. Ships with a neutral reference plugin in `examples/plugins/oncall-triage`.
+
+### Clients, Internationalization & Developer Experience
+
+- **Out-of-the-box language & timezone defaults**: `config.default.json` now defaults to `lang: "auto"` (follows browser language) and `timezone: "auto"` (resolves the machine's local IANA timezone at runtime and during `install.sh` bootstrap), and the main assistant replies in the same language as the user's message.
+- **Unified `clients/` layout & 4-tab mobile apps**: optional native clients live under `clients/macos`, `clients/ios`, and `clients/android`. iOS and Android adopt the V4 4-tab navigation (**Chat / Work / Today / More**) with top-bar/sheet engine switching, Topic cards, wider responsive conversation columns on Web, and strict remembered-permission limits on every-time approvals.
+
+## [1.10.1] — 2026-11-18
+
+- Automation settings now expose one role-owned schedule editor. The duplicate document Routine forms for daily, weekly and monthly reports have been removed; saved rules, historical drafts and human review remain intact.
+
+## [1.10.0] — 2026-11-18
+
+- Roles can collaborate through ordinary tasks with durable parent/child tracking, bounded context, and reports delivered to the original conversation. Non-repository roles get isolated persistent workspaces; web and mobile show the same task tree.
+- Role automations support weekly, interval, single-run and exact calendar schedules. Each occurrence reserves its original command before dispatch, never silently replays an uncertain run, and displays runtime outcome separately from the model's business report. A read-only tool supplies verified execution identity; manual trials stay isolated.
+- Role main conversations can mark memory candidates per completed turn. Immutable receipts prevent duplicate issuance; formal memory promotion still requires a person.
+- Offline external-bot review bundles and Anthropic-compatible gateway start/resume canaries support migration through Claude Code harness. GitHub polling and heartbeat can be restricted to named repositories.
+- Paired release installation supports explicit cold recovery only when both old services are disabled and unloaded. Durable ownership checks protect active or externally replaced services during rollback.
+
+### Mobile 1.9.0-alpha.20261107 — 2026-11-07 (package version 1.9.0)
+
+- iOS and Android catch up with the web assistant: an `ask_user` card renders as a tappable card (one card, up to four questions, recommended options pre-selected, one Submit; answering by typing still works), each question shows a "consulted roles" card (who was asked, running / answered / timed out / late answer, expandable answers) with an "asking …" line above the input, and a "simple mode" chip when the assistant falls back to one-shot dispatch.
+- Assistant replies and returned conclusions render as markdown and can be long-pressed to select text on both platforms.
+- Android: at 200% font size the assistant header no longer grows into a large blurred blank area; the filter row scrolls horizontally.
+- Build 202611072: tap any image (task and session screenshots, attachments, AI chat images, unsent attachment previews) to open a full-screen viewer — pinch to zoom up to 5×, double-tap to zoom, pan, swipe between images, swipe down to close, and share (save to Photos from the share sheet on iOS).
+
+### Feishu DM → main assistant — 2026-11-05
+
+- With `assistant.lark.enabled`, a text message you send to the bot in a private chat goes to the main assistant (`prompts/assistant.md`), and every reply comes back to that chat quoting your original message (a failed quote is only logged, not re-sent unquoted, so a timeout cannot produce two copies): a plain line for answers and failures, a card with "Open task" when work is dispatched or followed up, a role-picker card with buttons when the assistant is unsure who should take it (the buttons use the same entry as the web picker), and the task's conclusion as full markdown text when it comes back (up to 6000 characters, with a sign-off line naming the role and linking the task) so it can be forwarded as-is. Only your own private messages are relayed; "排查 …" / "纠正 …" still go to the support assistant when it is on, non-text messages get a short "text only" reply, and relayed messages are no longer triaged or counted as unread. The staging overlay switches it off. (`src/lark-assistant.ts`)
+
+### V3 — 2026-11-04 (package version unchanged: 1.8.1)
+
+V3 is a refactor of how Ownward decides, projects and shows things: approvals, the work list, your decisions and the coding pipeline each have one place where they are decided and one shape every client reads. V2 is frozen at the local git tag `v2-final` (`fcf099e`, the last V2 production commit); V3 does not keep compatibility with it. To run V2 again, check out `v2-final` in the production checkout and run `bash install.sh`, after backing up `data/` and the vault. The architecture is described in `docs/architecture-v3.md`; the file-by-file map and a "where is X" index are in `SELF.md`.
+
+#### Approvals
+
+- Every approval is one Decision with a policy verdict and the reason it asks you (`src/kernel/approval/`). What the session mode, the policy or a remembered rule can answer is answered on the spot and never shown to you.
+- There is one way for a person to answer: `POST /api/decisions/:id`. The old `POST /api/dev/decision` and Feishu card buttons forward to it. An approval answered elsewhere returns 409 and every client shows "handled elsewhere" instead of an error.
+- `GET /api/decisions` (filter by state and task, `limit`) and the SSE `decision` event carry each Decision with `rememberLimit`, so clients know which "remember" choices are allowed without asking the session.
+- Remembered rules record which piece of work they were approved in; Settings → Approvals lists them and can export and clear old rules in one step (`POST /api/approvals/revoke-many`, backed up first). High-risk commands can only be remembered for the current task.
+
+#### One thing at a time (work items)
+
+- The server builds the work list (`GET /api/work/items`, SSE `work`): which column a task, thread, question or pull request belongs in, its title, a short headline, and families of repeated requests. Web, iOS, Android and Feishu cards read the same list instead of computing their own.
+- `GET /api/work/items?since=` returns only what changed; the SSE frame carries `since` so clients can merge.
+- `GET /api/work/items/:id` gives one item's conclusion, the output of each pipeline stage and its timeline. `POST /api/work/items/:id/note` adds a remark for the agent.
+- Your decisions about a piece of work reach its agent: when you restart a pipeline stage, mark work as shipped, pick an option on a decision card or give a reason for denying an approval, Ownward records it and puts it at the top of the agent's next turn as "【用户的决定】" (`src/kernel/approval/notices.ts`). It is sent once; if the send is rejected it is kept for the next turn.
+
+#### New web frontend
+
+- The workbench at `/` is a new frontend in `web/` (Preact and signals, bundled by Bun into `web/dist`; the installer builds it). Its design rules live in `web/DESIGN.md`.
+- Work page: a list grouped by status or project with a peek view, the main area as a header card plus the conversation, a request dock above the composer that replaces approval cards in the conversation, and a side panel with Process, Changes, Task and Checks pages.
+- Today page rebuilt as a view of the day: what needs you, drafts waiting for review, assistant observations, schedule, projects and what was closed today.
+- Sources (Feishu, mail, notification feed), Notes, Roles, Pull requests, plan review (Vet), share images, the ⌘K palette, Settings (run, approvals, engines, connectors, Routines, Skills, interface, extensions, worktrees) and extension pages are all in the new frontend. Settings → Skills → Operation log can now review and run a recovery plan for a committed Skill transaction.
+- Keyboard shortcuts (press `?`), focus handling for dialogs, and the interface language from `config.lang` (`zh`, `en` or `auto`).
+- Old addresses such as `/?tab=tasks&session=<id>` from Feishu cards and bookmarks are translated to the new routes. `/next/` redirects to `/` for one more version.
+
+#### Mobile
+
+- iOS and Android answer approvals through Decisions, with a capsule bar for quick approvals; they have a Work tab that reads the server's work list, a one-thing page (conclusion, conversation, process), ＋ New, the main assistant and `ownward://` deep links. Feishu cards can show an "Open in app" button (`notify.appLinks`).
+- Both apps settle on three tabs: Work, Today and Chat. Today replaces the inbox; the sidebar has New, Roles, Sources, Extensions and Settings.
+- English interface text with a language switch in Settings, plus Dynamic Type, VoiceOver and reduced motion on iOS and large text and TalkBack on Android.
+- Pure logic shared with the web (approval cards, work list, assistant, contacts, today, sources, conversation folding, deep links) is tested against the same expected-value tables on all three clients.
+
+#### Pipelines
+
+- The coding pipeline's route is a script, `prompts/pipelines/coding.js`: it lists the stages and decides the next step with `run`, `stop`, `answered` and `ship`. The engine replays the script on every sweep, so editing the file changes the route from the next turn; a broken script stops the pipeline with the file and error instead of guessing.
+
+#### Contract
+
+- `src/contract/` holds the request, response and SSE types shared by web, mobile and Feishu cards. `verify.sh` step 7 starts an isolated daemon and compares every read-only route with `test/contract/*.shape.json` and the payload samples in `test/contract/payloads/`, which the iOS and Android decoding tests also read. Regenerate them with `bun scripts/contract-snapshot.ts --update --payload` when a response changes on purpose.
+- `/api/state` reports `version`, `build`, `timezone`, `lang` and whether the instance is the staging one.
+
+#### Removed
+
+- The V2 static workbench (`web/*.js`), the `/legacy/` route and its banner. Files it alone served, such as `/tasks.js`, now return 404.
+- The old approval cards and inbox approvals on iOS and Android, and the Agent tab.
+- Tests that only covered the old web code; their expected-value tables live on in the web, iOS and Android columns.
+
+#### Known limitations
+
+- The iOS app has not been verified on a simulator for this release; the shared logic tables can be run on macOS through a temporary Swift package, as described in `SELF.md`.
+- Neither app fetches in the background or posts local notifications; notifications arrive only through Feishu cards with deep links.
+- Against an older daemon without `/api/decisions`, the phones cannot show approvals.
+- The Codex provider's interrupt test fails now and then.
+- Text sent by the server (summaries, reasons, error messages) is not translated in the English interface.
+
+### V2 — workbench redesign (2026-10-29)
+
+This is the start of Ownward V2, a redesign of the workbench. V1 is frozen at the git tag `v1-final` and is no longer maintained; V2 does not keep compatibility with it. To run V1 again, check out `v1-final` in the production checkout and run `bash install.sh`.
+
+#### Changed
+
+- The web workbench has a new desktop layout. On screens 1024 px and wider, the top navigation becomes a vertical bar on the left with icons and short labels, and the Tasks tab comes first. Recent sessions are listed like a chat app: an avatar in the role's color, the session title, who is working on it and the last line, with a warm badge when something waits for your approval and a pulsing dot while the agent works. The list is ordered by latest activity only; pinned sessions keep their place and carry a small pin mark.
+- A session now shows only inputs and outputs: what you said, the agent's answer at the end of each turn, screenshots, real errors and the cards that need you. Thinking, tool calls, interim narration, system messages, the plan, and the session readouts and actions move to a drawer on the right with Process and Task tabs (⌘J toggles it). Each finished turn leaves a one-line entry with the number of thinking steps, tool steps, time taken and failures; a running turn shows a status line with the current step instead. Failure counts are always visible on the entry, the status line and the drawer tab. The Process tab shows one turn at a time, in order from top to bottom: the turn whose entry you clicked, or the latest turn if you opened the drawer another way. Closing the drawer returns it to the latest turn.
+- The built-in light and dark skins are now Paper (warm paper and ink) and Graphite (neutral dark gray). The skin ids are unchanged, so anyone using the native skins gets the new colors automatically. A single warm color is reserved for things that need you.
+- Deep links: `/?tab=tasks&session=<task id>&drawer=process|task` opens a session, optionally with the drawer.
+- Approval cards offer five choices: allow once, this task, for 2 hours, always allow, and deny. "For 2 hours" allows the same kind of action in every session and expires on its own; the System page lists remembered rules with their scope and remaining time.
+- The context usage and subscription quota are back in the composer bar.
+- When the last turn of a session finished and changed files, a report card under the answer lists the changed files with buttons to view all changes or commit and open a pull request. Each turn's process entry also says how many files it changed.
+- The session list has a third view, By role, that groups sessions by the role that handled them. A role's page lists its recent sessions.
+- A main assistant, Ownward, sits at the top of the session list. Tell it what needs doing and it hands the work to the right role: it dispatches a new task, or adds your message to that role's existing session, and only asks you to pick a role when it can't tell who should take it. It doesn't do the work itself. Each dispatched task shows up as a card with its live status, and when its first turn finishes, the conclusion comes back to this conversation with a link to the full session. Anything you discuss afterwards in that session stays there. The routing rules are in `prompts/assistant.md`.
+- On wide screens the row of open session tabs above a session is no longer shown; the chat-style session list on the left is the switcher. Narrow screens keep the tabs.
+- The report card now shows whether the turn's tests and checks passed, and the state of the repository: uncommitted files, unpushed commits, a branch that was never pushed, and the pull request (draft, open, merged or closed). Ownward reads results from the command's exit status, not from its output text, and only counts commands that actually run a test, so reading `verify.sh` or a commit message that mentions `bun test` doesn't count. When the exit status can't be trusted, the card says the result is unknown: for example, the command was piped into another command without `pipefail`, was followed by `||` or `;`, timed out, or was sent to the background. A failing full run and a later passing run of a single file are listed separately. If Ownward doesn't recognize any test or check in that turn, the card says so.
+- A repository with several unrelated domains can now have a separate domain role for each one you actually work on. Create a domain role whose directory is the repository. Tasks sent to that repository are matched against those roles by description and go to the repository's Owner when they don't belong to one, when the match is unsure, or when the model hasn't answered, and the dispatch result says so in the last two cases. These tasks start from the latest origin default branch instead of the checkout's current branch, and you're told when the latest couldn't be fetched. Repositories with no such role behave as before.
+- In the By role view, clicking a role opens its timeline: the role's six most recent tasks in one conversation, oldest first, each showing only your input and the final answer, with a divider per task that opens the full session. The composer continues the task in progress (running, or active in the last two hours) and otherwise starts a new task for that role. If more than one task is in progress, you choose which one to send to. A role's page links to the same timeline.
+- Pilot, off by default: a role can have a main session (`roles.mainSession` in `config.json`). In the By role view, clicking the role opens one long-running conversation with it. It answers simple questions itself, and when code needs to change it starts a task or continues one of its existing tasks. A task's conclusion appears directly in the main session without being rephrased by the model, and the main session learns it the next time you speak. Main sessions run on Claude only.
+
+#### Fixed
+
+- Saving a monthly draft no longer fails with "no draft" on the last day of a month when the machine's time zone differs from the configured one.
+- Command timeouts now hold when a child process keeps the output open. A `git fetch` to an unreachable host could block for over a minute past its timeout.
+
 ## [1.8.1] - 2026-10-17
 
 ### Fixed

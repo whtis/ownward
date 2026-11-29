@@ -6,13 +6,13 @@
 //     其余（限流/登录过期/API 错）是必须透出的真错误——别一刀切丢；
 //   toolUseResult 为 string → 用户拒绝 sentinel。
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "fs";
-import { homedir } from "os";
 import { isAbsolute, join, normalize, relative, sep } from "path";
 import { stripRoleContext } from "./role-context.ts";
+import { humanText, projectFromHashDir, sessionTitle } from "./session-head.ts";
 import { saveContentImages } from "./runner/agent-images.ts";
 import { DATA } from "./util.ts";
+import { claudeProjectsDir } from "./host-homes.ts";
 
-const PROJECTS = join(homedir(), ".claude", "projects");
 
 export interface CcSessionMeta {
   id: string;         // "<hashDir>/<uuid>"，API 引用键
@@ -46,18 +46,41 @@ function readBytes(path: string, from: number, len: number): string {
 }
 
 /** 从头部 chunk 提取 cwd / 首条真实 user 文本 / entrypoint（sdk-cli=daemon 决策，cli=真人交互）。
- *  只读 24KB：cwd/entrypoint/首条 user 都在开头几行，读小块才能在几千文件的目录里快速跳过 daemon 会话。
- *  entrypoint 在 user 行里排在 message 后面：首条消息很长（派发任务带着角色记忆、用户贴了大段文本）时
- *  那一行会被窗口截断，sdk-cli 会话就被当成真人会话混进旁观列表——认不出来时再多读一截。 */
-function headMeta(path: string): { cwd: string; firstUser: string; entrypoint: string } {
-  //（只在「被截断的正好是一行 user 消息」时补读：老版本 CC 的 transcript 压根没有 entrypoint，别为它们白读）
-  const size = statSync(path).size;
-  const first = scanHead(readBytes(path, 0, Math.min(24 * 1024, size)));
-  if (first.entrypoint || !first.cutUser || size <= 24 * 1024) return first;
-  return scanHead(readBytes(path, 0, Math.min(256 * 1024, size)));
+ *  先只读 24KB：cwd/entrypoint/首条 user 多半在开头几行，读小块才能在几千文件的目录里快速跳过 daemon 会话。
+ *  读不全时再多读一截（256KB），还缺 cwd / entrypoint 就看尾部（W8 A4，生产实测三种读不全）：
+ *  ① 首条消息很长（派发带角色记忆、贴图的 base64）→ user 行被窗口截断，entrypoint 排在 message 后面；
+ *  ② daemon 的 claude -p 先写一行带整段 prompt 的 queue-operation，24KB 里根本没有 user 行；
+ *  ③ 真人会话开头是 /effort 这类本地命令和 api-request 大行，人话在 24KB 之后。
+ *  头部不可变（transcript 只追加）：认出了人话的结果按路径缓存，同一个文件不重读。 */
+const headCache = new Map<string, { size: number; meta: { cwd: string; firstUser: string; entrypoint: string } }>();
+function headMeta(path: string, fresh = false): { cwd: string; firstUser: string; entrypoint: string } {
+  const size = statSync(path).size, hit = headCache.get(path);
+  if (!fresh && hit && (hit.meta.firstUser || hit.meta.entrypoint === "sdk-cli" || hit.size === size)) return hit.meta;
+  let first = scanHead(readBytes(path, 0, Math.min(24 * 1024, size)));
+  if (size > 24 * 1024 && ((!first.entrypoint && first.cutUser) || !first.firstUser || !first.cwd)) first = scanHead(readBytes(path, 0, Math.min(256 * 1024, size)));
+  let { cwd, entrypoint } = first;
+  if (!cwd || !entrypoint) {
+    // 尾部按原文找：最后几行可能也是被切断的大行，逐行 JSON.parse 不可靠
+    const tail = readBytes(path, Math.max(0, size - 256 * 1024), Math.min(256 * 1024, size));
+    cwd ||= rawField(tail, "cwd"); entrypoint ||= rawField(tail, "entrypoint");
+  }
+  const meta = { cwd, firstUser: first.firstUser, entrypoint };
+  if (headCache.size > 2000) headCache.clear();
+  headCache.set(path, { size, meta });
+  return meta;
 }
 
-function scanHead(head: string): { cwd: string; firstUser: string; entrypoint: string; cutUser: boolean } {
+/** 截断的 JSON 行 / 尾部原文里按字面取一个字符串字段（行太长被读窗切断时，cwd / entrypoint / 第一段 text 往往还在前半截）。
+ *  转义过的 \"cwd\" 出现在正文里不会命中（引号前有反斜杠）。partial：值本身被切断时取到切口为止 */
+export function rawField(text: string, key: string, partial = false): string {
+  const m = new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)${partial ? "" : "\""}`).exec(text);
+  if (!m) return "";
+  try { return JSON.parse(`"${m[1]!.replace(/\\(u[0-9a-fA-F]{0,3})?$/, "")}"`); } catch { return ""; }
+}
+
+/** 头部 chunk → cwd / 首条人话 / entrypoint（纯函数，单测在 cc-sessions.test.ts）。
+ *  cutUser：有一行 user 消息被窗口截断了（解析不了）——调用方据此决定要不要多读。 */
+export function scanHead(head: string): { cwd: string; firstUser: string; entrypoint: string; cutUser: boolean } {
   let cwd = "";
   let firstUser = "";
   let entrypoint = "";
@@ -65,13 +88,19 @@ function scanHead(head: string): { cwd: string; firstUser: string; entrypoint: s
   for (const line of head.split("\n")) {
     if (!line.trim()) continue;
     let e: any;
-    try { e = JSON.parse(line); } catch { cutUser = line.includes('"type":"user"'); continue; }
+    try { e = JSON.parse(line); } catch {
+      // 截断行：type 和第一段 text 在前半截还拿得到；isMeta / isSidechain 拿不到就不冒险当人话
+      if (!line.includes('"type":"user"')) continue;
+      cutUser = true;
+      cwd ||= rawField(line, "cwd"); entrypoint ||= rawField(line, "entrypoint");
+      if (!firstUser && !line.includes('"isMeta":true') && !line.includes('"isSidechain":true')) firstUser = humanText(rawField(line, "text", true) || rawField(line, "content", true)).slice(0, 120);
+      continue;
+    }
     if (!cwd && typeof e.cwd === "string") cwd = e.cwd;
     if (!entrypoint && typeof e.entrypoint === "string") entrypoint = e.entrypoint;
     if (!firstUser && e.type === "user" && !e.isMeta && !e.isSidechain) {
-      // 角色信封只是给 agent 的记忆：认领/标题按用户自己说的那句话来
-      const t = stripRoleContext(extractText(e.message?.content));
-      if (t && !/^</.test(t.trim())) firstUser = t.trim().slice(0, 120);
+      // 角色信封只是给 agent 的记忆、开头的 <command-name> 一类标签是 CC 的脚手架：认领 / 标题按用户自己说的那句话来
+      firstUser = humanText(extractText(e.message?.content)).slice(0, 120);
     }
     if (cwd && firstUser && entrypoint) break;
   }
@@ -96,21 +125,21 @@ function tailSummary(path: string, size: number): string {
  * consults the short UI cache; callers must still bind/compare the file identity. */
 export function inspectCcSessionFile(path: string, id: string): CcSessionMeta {
   const st = statSync(path);
-  const { cwd, firstUser, entrypoint } = headMeta(path);
+  const { cwd, firstUser, entrypoint } = headMeta(path, true);
   if (entrypoint === "sdk-cli") throw new Error("不是可接管的交互式 Claude 会话");
-  const title = tailSummary(path, st.size) || firstUser || id.split("/").pop() || "Claude 会话";
+  const project = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : projectFromHashDir(id.split("/")[0] || "");
   return {
-    id, cwd,
-    project: cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "claude",
-    title, firstUser, mtime: st.mtimeMs, size: st.size,
+    id, cwd, project,
+    title: firstUser ? sessionTitle(firstUser, project) : tailSummary(path, st.size) || sessionTitle("", project), firstUser, mtime: st.mtimeMs, size: st.size,
     active: Date.now() - st.mtimeMs < 120_000,
   };
 }
 
-let listCache: { at: number; items: CcSessionMeta[] } | null = null;
+let listCache: { at: number; dir: string; items: CcSessionMeta[] } | null = null;
 
 export function listCcSessions(limit = 40): CcSessionMeta[] {
-  if (listCache && Date.now() - listCache.at < 15_000) return listCache.items;
+  const PROJECTS = claudeProjectsDir();
+  if (listCache && listCache.dir === PROJECTS && Date.now() - listCache.at < 15_000) return listCache.items;
   if (!existsSync(PROJECTS)) return [];
 
   // 先按 mtime 收集全部 jsonl，再只对前 limit 个做内容解析（stat 便宜，读内容贵）
@@ -140,12 +169,13 @@ export function listCcSessions(limit = 40): CcSessionMeta[] {
     try {
       const { cwd, firstUser, entrypoint } = headMeta(x.path);
       if (entrypoint === "sdk-cli") continue;   // daemon 内部决策/派发引擎任务原始流，不进旁观列表
-      const title = tailSummary(x.path, x.size) || firstUser || x.f.replace(/\.jsonl$/, "");
+      // 标题 = 首问（和工作页标题同一套截法）；没有人话才看 CC 的 summary 行，再没有就「<项目> 的会话」——不露文件名 UUID
+      const project = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : projectFromHashDir(x.dir);
       items.push({
         id: `${x.dir}/${x.f.replace(/\.jsonl$/, "")}`,
         cwd,
-        project: cwd ? cwd.split("/").filter(Boolean).pop() || cwd : x.dir,
-        title,
+        project,
+        title: firstUser ? sessionTitle(firstUser, project) : tailSummary(x.path, x.size) || sessionTitle("", project),
         firstUser,
         mtime: x.mtime,
         size: x.size,
@@ -153,12 +183,13 @@ export function listCcSessions(limit = 40): CcSessionMeta[] {
       });
     } catch { /* 单文件坏不影响列表 */ }
   }
-  listCache = { at: Date.now(), items };
+  listCache = { at: Date.now(), dir: PROJECTS, items };
   return items;
 }
 
 /** id → 物理路径，防目录逃逸 */
 export function ccSessionPath(id: string): string {
+  const PROJECTS = claudeProjectsDir();
   const p = normalize(join(PROJECTS, `${id}.jsonl`));
   const rel = relative(PROJECTS, p);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error("非法会话 id");
@@ -173,7 +204,7 @@ export function ccIdFromTranscript(path: string): string | null {
   if (!path || typeof path !== "string") return null;
   const p = normalize(path);
   if (!p.endsWith(".jsonl")) return null;
-  const rel = relative(PROJECTS, p);
+  const rel = relative(claudeProjectsDir(), p);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
   const segments = rel.replace(/\.jsonl$/, "").split(sep);
   return segments.length === 2 && segments.every(Boolean) ? segments.join("/") : null;

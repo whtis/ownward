@@ -1,0 +1,93 @@
+/* 主助手角色提案：消息里的确认表单，复用 token 与按钮；此文件已在 styles.ts 统一载入。 */
+.nx-as-proposal { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 14px 16px; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-2); overflow-wrap: anywhere; }
+.nx-as-proposal-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
+.nx-as-proposal-head > b { font-size: 16px; font-weight: 600; line-height: 1.3; }
+.nx-as-proposal-status { font-size: 12.5px; color: var(--text-tertiary); }
+.nx-as-proposal[data-status="pending"] .nx-as-proposal-status { color: var(--attention-ink); }
+.nx-as-proposal[data-status="retry"] .nx-as-proposal-status, .nx-as-proposal[data-status="unknown"] .nx-as-proposal-status { color: var(--danger); }
+.nx-as-proposal-fields { display: flex; flex-direction: column; gap: 12px; }
+.nx-as-proposal-fields label { display: flex; flex-direction: column; gap: 4px; color: var(--text-secondary); font-size: 13px; line-height: 1.45; }
+.nx-as-proposal-fields input, .nx-as-proposal-fields textarea, .nx-as-proposal-fields select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 28px; padding: 4px 8px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); color: var(--text-primary); font: inherit; }
+.nx-as-proposal-fields textarea { resize: vertical; line-height: 1.65; }
+.nx-as-proposal-fields :is(input, textarea, select):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.nx-as-proposal-fields :disabled { opacity: .6; }
+.nx-as-proposal-result { font-size: 14px; line-height: 1.65; }
+.nx-as-proposal-result p { margin: 4px 0; white-space: pre-wrap; }
+.nx-as-proposal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.nx-as-proposal-actions:empty { display: none; }
+@media (pointer: coarse), (max-width: 640px) {
+  .nx-as-proposal { padding: 12px; }
+  .nx-as-proposal .nx-btn, .nx-as-proposal-actions .nx-link, .nx-as-proposal-fields :is(input, select) { min-width: 44px; min-height: 44px; }
+  .nx-as-proposal-actions .nx-link { display: inline-flex; align-items: center; }
+}
+
+/* Personal daily brief: a paper sheet, one actionable block, then quiet ruled lists.
+ * Ownward tokens and shared Today controls remain the source of visual semantics. */
+.nx-assistant-today { overflow: hidden; container: assistant-today / inline-size; }
+.nx-ab-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.nx-ab-sheet { width: 100%; max-width: 900px; box-sizing: border-box; margin: 0 auto; padding: 28px 32px 24px; }
+.nx-ab-head { margin-bottom: 24px; }
+.nx-ab-eyebrow { display: flex; align-items: center; gap: 12px; color: var(--text-tertiary); font-size: 11.5px; line-height: 1.5; }
+.nx-ab-eyebrow > span + span { padding-left: 12px; border-left: 1px solid var(--border-default); }
+.nx-ab-title-row { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.nx-ab-title-row h1 { flex: 1; min-width: 0; margin: 0; color: var(--text-primary); font-size: 24px; font-weight: 600; line-height: 1.35; font-variant-numeric: tabular-nums; }
+.nx-ab-chat { flex: none; gap: 8px; }
+.nx-ab-lead { margin: 8px 0 0; color: var(--text-secondary); font-size: 13px; line-height: 1.6; }
+.nx-ab-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; min-width: 0; }
+.nx-ab-tools .nx-td-note { flex: 1 1 100%; min-width: 0; margin: 0; }
+.nx-ab-tools .nx-td-note .nx-search { flex: 1; min-width: 0; width: auto; }
+.nx-ab-next { display: flex; flex: 1; min-width: 0; justify-content: flex-end; gap: 4px 12px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11.5px; line-height: 1.5; }
+.nx-ab-next > span { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-ab-priority #nx-td-needs { gap: 0; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-2); }
+.nx-ab-priority #nx-td-needs > .nx-td-h2 { flex-wrap: wrap; padding: 8px 12px; min-height: 24px; }
+.nx-ab-priority .nx-td-card { border: 0; border-top: 1px solid var(--border-subtle); border-radius: 0; padding: 12px; background: transparent; }
+.nx-ab-priority .nx-td-pickbar { position: static; border: 0; border-top: 1px solid var(--border-subtle); border-radius: 0; }
+.nx-ab-priority .nx-td-empty { padding: 4px 12px 12px; font-size: 12.5px; }
+.nx-ab-priority .nx-td-fold { padding: 0 12px 8px; gap: 0; }
+.nx-ab-priority .nx-state { padding: 12px; text-align: left; }
+.nx-ab-priority .nx-td-h2-note { font-size: 11px; }
+.nx-ab-priority .nx-td-acts { margin-top: 8px; }
+.nx-ab-priority .nx-td-ti { font-size: 13px; }
+.nx-ab-priority .nx-td-why { font-size: 12px; }
+.nx-ab-agenda { margin-top: 24px; }
+.nx-ab-drafts:not(:empty), .nx-ab-progress, .nx-ab-support:not(:empty) { margin-top: 28px; }
+.nx-ab-drafts > .nx-td-sec { gap: 0; }
+.nx-ab-drafts .nx-td-card, .nx-ab-support .nx-td-card { padding: 12px 0; border: 0; border-bottom: 1px solid var(--border-subtle); border-radius: 0; background: transparent; }
+.nx-ab-drafts .nx-td-card:last-child, .nx-ab-support .nx-td-card:last-child { border-bottom: 0; }
+.nx-ab-sheet .nx-td-h2 { font-size: 12px; letter-spacing: 0; }
+.nx-ab-sheet > :not(.nx-ab-priority) .nx-td-bar { display: none; }
+.nx-ab-sheet .nx-td-ev { padding: 10px 0; }
+.nx-ab-sheet .nx-td-ev-ti { white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
+.nx-ab-sheet .nx-td-ev-me { white-space: normal; line-height: 1.5; }
+.nx-ab-sheet .nx-td-ev-t { font-weight: 500; }
+.nx-ab-sheet .nx-td-ev-note { padding: 8px 0; }
+.nx-ab-sheet #nx-td-schedule .nx-td-ev { grid-template-columns: 52px minmax(0, 1fr); gap: 12px; }
+.nx-ab-progress, .nx-ab-support { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+.nx-ab-ongoing .nx-td-ev { grid-template-columns: 8px minmax(0, 1fr) auto; gap: 12px; }
+.nx-ab-running { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); align-self: start; margin-top: 7px; }
+.nx-ab-sheet .nx-ab-ongoing .nx-td-ev-body { grid-column: 2; }
+.nx-ab-arrow { color: var(--text-tertiary); font-size: 13px; }
+.nx-ab-error { margin: 8px 0 0; color: var(--danger); font-size: 12px; line-height: 1.5; }
+.nx-ab-foot { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--border-subtle); font-size: 11px; line-height: 1.5; color: var(--text-tertiary); }
+@container assistant-today (min-width: 720px) {
+  .nx-ab-progress:has(.nx-ab-ongoing) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 32px; }
+}
+@container assistant-today (max-width: 520px) {
+  .nx-ab-sheet { padding: 20px 16px 24px; }
+  .nx-ab-title-row { align-items: flex-start; flex-wrap: wrap; gap: 4px 8px; }
+  .nx-ab-title-row h1 { font-size: 22px; }
+  .nx-ab-chat { padding-left: 0; }
+  .nx-ab-head { margin-bottom: 20px; }
+  .nx-ab-next { flex-basis: 100%; justify-content: flex-start; margin-top: 4px; }
+  .nx-ab-sheet .nx-btn { min-height: 36px; }
+  .nx-ab-priority #nx-td-needs > .nx-td-h2 .nx-td-h2-note { flex-basis: 100%; order: 1; }
+}
+.nx-ab-sheet .nx-ab-expand-needs { align-self: stretch; border: 0; border-top: 1px solid var(--border-subtle); border-radius: 0; min-height: 36px; padding: 8px 12px; color: var(--accent); text-align: left; justify-content: flex-start; }
+.nx-ab-sheet .nx-td-request-source { margin-top: 6px; color: var(--text-tertiary); font-size: 11px; line-height: 1.5; }
+.nx-ab-sheet .nx-td-request-source summary { cursor: pointer; }
+.nx-ab-sheet .nx-td-request-source code { display: block; padding-top: 4px; overflow-wrap: anywhere; font-family: var(--font-mono); }
+@media (pointer: coarse), (max-width: 640px) {
+  .nx-ab-sheet .nx-btn { min-height: 44px; min-width: 44px; }
+  .nx-ab-sheet .nx-td-ev-btn, .nx-ab-sheet .nx-td-fold-t { min-height: 44px; }
+  .nx-ab-sheet .nx-td-request-source summary { min-height: 44px; display: flex; align-items: center; }
+}

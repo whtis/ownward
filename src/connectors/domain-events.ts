@@ -16,6 +16,7 @@ import { createHash } from "crypto";
 import { dirname, join } from "path";
 import { listActions, openAction, resolveAction } from "../actions.ts";
 import { isPrIgnored } from "../github-pr.ts";
+import { subscribedKeys } from "../pr-watch-runner.ts";
 
 export function githubActionId(threadId: unknown, _observation?: unknown): string { return `gh:${String(threadId)}`; }
 export function githubActionThreadId(actionId: string): string { return actionId.slice(3).split(":",1)[0]!; }
@@ -307,6 +308,11 @@ async function projectOne(event: OwnwardEvent, deps: ProjectDeps) {
       resolveAction(id, "ignored");
       return;
     }
+    // 有任务订阅着这个 PR：动静直接进那个任务（pr-watch-runner.ts），不再开一张重复的「待 review」
+    if (ref && subscribedKeys().has(`github:${ref.repo}#${ref.number}`)) {
+      resolveAction(id, "subscribed");
+      return;
+    }
     openAction({
       id,
       kind: "review",
@@ -330,10 +336,15 @@ async function projectOne(event: OwnwardEvent, deps: ProjectDeps) {
     await (await import("./lark-policy.ts")).projectDailyLarkFacts(p);
     return;
   }
-  // 排查助手：你本人私聊「排查 …」由 support 接管（确定性准入；没开 support 时连模块都不加载）
-  if (cfg.support?.enabled === true && p?.chat_type === "p2p") {
-    const { handleSupportIntake } = await import("../support.ts");
-    if (await handleSupportIntake(p)) return;
+  // 外部插件飞书指令（如「排查 …」「纠正 …」）：你本人私聊优先交给已启用插件处理，不强制依赖 assistant.lark.enabled
+  if (p?.chat_type === "p2p") {
+    const { handlePluginLarkIntake } = await import("../plugins/loader.ts");
+    if (await handlePluginLarkIntake(p)) return;
+  }
+  // 主助手：你本人私聊机器人的话交给主助手分派，回话发回飞书（lark-assistant.ts）
+  if (cfg.assistant?.lark?.enabled === true && p?.chat_type === "p2p") {
+    const { handleAssistantIntake } = await import("../lark-assistant.ts");
+    if (await handleAssistantIntake(p)) return;
   }
   if (p?.chat_id)
     (deps.touchLark ?? touchChat)(p.chat_id, {

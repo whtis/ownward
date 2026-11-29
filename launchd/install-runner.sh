@@ -19,7 +19,7 @@ parse_health() { "$BUN" -e 'const x=JSON.parse(process.argv[1]);if(x.ok!==true||
 # REQUIRED_PROVIDERS 来自【新】配置，只能用来验证【重启后】的新 Runner。
 # 升级前的探针面对的是按旧配置启动的旧 Runner——新启用一个 provider（如 codex 从 disabled 改 enabled）时
 # 旧 Runner 必然没注册它，若在此强求就会「任何新增 provider 都被自己卡死」，还误报成「Runner 不可达」
-# 故 providers 与 expected-build 一样只在 strict 阶段生效。
+# （2026-08-21 在独立测试机实测验证）。故 providers 与 expected-build 一样只在 strict 阶段生效。
 strict_args() { [ "$STRICT_EXPECT" = 0 ] && return 0;printf '%s\n' --expected-build "$BUILD_IDENTITY";for provider in $REQUIRED_PROVIDERS;do printf '%s\n' --required-provider "$provider";done; }
 health_json() { local args=(); while IFS= read -r value; do args+=("$value"); done < <(strict_args); (cd "$ROOT" && OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts "$@" ${args[@]+"${args[@]}"}) 2>/dev/null; }
 health_probe() { local args=(); while IFS= read -r value; do args+=("$value"); done < <(strict_args); (cd "$ROOT" && OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts "$@" ${args[@]+"${args[@]}"}) 2>&1; }
@@ -48,8 +48,8 @@ PROGRAM_ARGUMENTS_JSON="$("$BUN" -e 'console.log(JSON.stringify([process.argv[1]
 plutil -replace ProgramArguments -json "$PROGRAM_ARGUMENTS_JSON" "$TMP_PLIST"
 plutil -replace WorkingDirectory -string "$ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.HOME -string "$HOME" "$TMP_PLIST"
-# /usr/sbin：codebuddy 等 CLI 的系统探测（ioreg）在这里，缺了只会刷 stderr 噪音
-plutil -replace EnvironmentVariables.PATH -string "$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$TMP_PLIST"
+LAUNCHD_PATH="$(ownward_build_launchd_path)"
+plutil -replace EnvironmentVariables.PATH -string "$LAUNCHD_PATH" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.OWNWARD_DATA_ROOT -string "$DATA_ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.OWNWARD_SOURCE_ROOT -string "$SOURCE_ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.OWNWARD_CONFIG_ROOT -string "$CONFIG_ROOT" "$TMP_PLIST"

@@ -1,6 +1,8 @@
 // 角色信封：拆不开就原样展示（宁可露出原文也不吞用户的话），拆得开就绝不把记忆当成用户说的话
 import { describe, expect, test } from "bun:test";
-import { roleContextNotice, splitRoleContext, stripRoleContext, wrapRoleContext } from "./role-context.ts";
+import { roleContextNotice, splitEnvelopes, splitRoleContext, stripRoleContext, wrapRoleContext } from "./role-context.ts";
+import { askText, workItemTitle } from "./work-items.ts";
+import { previewText } from "./session-index.ts";
 
 const META = { id: "owner-ownward", name: "ownward Owner", projects: ["ownward", "internal"] };
 
@@ -38,5 +40,23 @@ describe("角色信封", () => {
   test("会话里的那一行提示说清带上了谁、哪些项目", () => {
     expect(roleContextNotice(META)).toBe("已带上角色「ownward Owner」的记忆（项目：ownward、internal）");
     expect(roleContextNotice({ ...META, projects: [] })).toBe("已带上角色「ownward Owner」的记忆");
+  });
+
+  test("历史 ownward-consult 与 worker-wakeup 内部报文不产生用户任务行或预览泄漏，用户自己讨论标签则保留", () => {
+    const consultMsg = '<ownward-consult>{"id":"c1","from":"TIS.ME"}\n只读规则\n</ownward-consult>\n\n现在线上什么状态？';
+    const env = splitEnvelopes(wrapRoleContext(META, "记忆") + consultMsg);
+    expect(env.consult).toEqual({ id: "c1", from: "TIS.ME" });
+    expect(env.rest).toBe("现在线上什么状态？");
+    expect(askText(consultMsg)).toBeNull();
+    expect(previewText("user", consultMsg)).toBeNull();
+    expect(workItemTitle({ title: '<ownward-consult>{"id"', kind: "role-main" })).toBe("");
+
+    const wakeupMsg = '<ownward-worker-wakeup request_id="r1">\n子任务回报\n</ownward-worker-wakeup>';
+    expect(askText(wakeupMsg)).toBeNull();
+    expect(previewText("user", wakeupMsg)).toBeNull();
+
+    const humanDiscuss = "为什么以前列表里会出现 <ownward-consult> 这个标签？";
+    expect(askText(humanDiscuss)).toBe(humanDiscuss);
+    expect(previewText("user", humanDiscuss)).toBe(humanDiscuss);
   });
 });

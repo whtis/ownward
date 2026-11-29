@@ -1,0 +1,137 @@
+/* 来源页（W4）：飞书 / 邮件是「左列表 + 右详情」，通知流是一条时间线。颜色全取 /style.css 的 token，不定义新颜色。 */
+.nx-src { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
+.nx-src-head { display: flex; align-items: center; gap: 14px; padding: 18px 24px 12px; flex: none; }
+.nx-src-head h1 { font-size: 20px; font-weight: 600; line-height: 1.3; color: var(--text-primary); margin: 0; }
+.nx-src-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border-subtle); }
+
+.nx-src-split { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); }
+.nx-src-list { display: flex; flex-direction: column; gap: 8px; min-height: 0; padding: 12px; border-right: 1px solid var(--border-subtle); background: var(--bg-subtle); }
+.nx-src-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.nx-src-tools .nx-btn[data-on="true"] { background: var(--surface-active); }
+.nx-src-rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; margin: 0 -4px; padding: 0 4px; }
+.nx-src-rows .nx-pane-sec { margin: 8px 4px 2px; }
+.nx-src-row { display: flex; align-items: stretch; border-radius: var(--radius-row); }
+.nx-src-row[data-on="true"] { background: var(--surface-active); }
+.nx-src-row:hover:not([data-on="true"]) { background: var(--surface-hover); }
+.nx-src-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: var(--radius-row); }
+.nx-src-row-main:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nx-src-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; }
+.nx-src-row-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.nx-src-row[data-unread="true"] .nx-src-row-name, .nx-src-mail[data-unread="true"] .nx-src-row-subj { font-weight: 600; }
+.nx-src-row-sub, .nx-src-row-subj { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-src-row-sub { color: var(--text-tertiary); }
+.nx-src-row-x { flex: none; align-self: center; opacity: 0; width: 26px; height: 26px; font-size: 11px; }
+.nx-src-row:hover .nx-src-row-x, .nx-src-row-x:focus-visible { opacity: 1; }
+.nx-src-tag { flex: none; align-self: center; font-size: 10.5px; padding: 0 5px; border-radius: 4px; background: var(--surface-3); color: var(--text-tertiary); line-height: 17px; }
+/* 未读数：中性芯片（红只给失败，暖色只给「需要你」，DESIGN §1.2 / §1.5）；加粗的会话名已经说明「有新的」 */
+.nx-src-unread { flex: none; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--surface-3); color: var(--text-primary); font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
+.nx-src-mail .dot { flex: none; width: 7px; height: 7px; }
+
+.nx-src-meet { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-1); }
+.nx-src-meet-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; min-width: 0; }
+.nx-src-meet-when { flex: none; font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--attention-soft); color: var(--attention-ink); line-height: 18px; }
+.nx-src-meet-row[data-live="true"] .nx-src-meet-when { background: var(--accent); color: var(--text-inverse); }
+.nx-src-meet-t { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.nx-src-meet-t b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.nx-src-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.nx-src-none { align-items: center; justify-content: center; }
+.nx-src-dhead { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 8px 16px; border-bottom: 1px solid var(--border-subtle); flex: none; }
+.nx-src-dhead .nx-back { display: none; }
+.nx-src-dtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; color: var(--text-primary); }
+.nx-src-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 10px; }
+.nx-src-msg { display: flex; flex-direction: column; gap: 3px; max-width: min(640px, 86%); align-self: flex-start; }
+.nx-src-msg[data-mine="true"] { align-self: flex-end; align-items: flex-end; }
+.nx-src-msg[data-pending="true"] { opacity: .65; }
+.nx-src-who { font-size: 11.5px; color: var(--text-tertiary); }
+.nx-src-bubble { padding: 8px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border-subtle); font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.nx-src-msg[data-mine="true"] .nx-src-bubble { background: var(--accent-soft, var(--surface-active)); }
+.nx-src-docs { display: flex; flex-direction: column; gap: 4px; }
+.nx-src-doc { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px; border: 1px solid var(--border-default); border-radius: 7px; font-size: 12px; background: var(--surface-1); }
+.nx-src-doc-ex { flex-basis: 100%; }
+.nx-src-doc-k { margin-right: 6px; font-size: 11.5px; font-weight: 600; color: var(--text-tertiary); }
+
+.nx-src-compose { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 10px 16px 14px; border-top: 1px solid var(--border-subtle); }
+.nx-src-compose-box { display: flex; align-items: flex-end; gap: 8px; }
+.nx-src-input { min-height: 56px; flex: 1 1 auto; }
+.nx-src-confirm { border-color: var(--border-default); }
+.nx-src-quote { margin: 0; padding: 6px 10px; border-left: 2px solid var(--border-strong); background: var(--surface-1); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow-y: auto; font-size: 13px; }
+.nx-src-draft { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.nx-src-err { color: var(--danger); font-size: 12px; }
+
+.nx-src-digest { display: flex; flex-direction: column; gap: 10px; }
+.nx-src-digest-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.nx-src-digest-grp { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); }
+.nx-src-digest-h { height: auto; gap: 8px; }
+.nx-src-digest-msg { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0 4px 18px; font-size: 13px; cursor: pointer; }
+.nx-src-digest-msg input { margin-top: 3px; }
+.nx-src-digest-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+
+.nx-src-mailmeta { grid-template-columns: 56px minmax(0, 1fr); }
+.nx-src-mailbody { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 13.5px; line-height: 1.65; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.nx-src .nx-form { display: flex; flex-direction: column; gap: 10px; }
+
+/* 通知流 */
+.nx-feed { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.nx-feed-filters { padding: 10px 24px; align-items: center; border-bottom: 1px solid var(--border-subtle); flex: none; }
+.nx-feed-div { width: 1px; height: 18px; background: var(--border-subtle); margin: 0 4px; }
+/* 筛选芯片上的来源标记：8px 方块，和行内 .nx-feed-sq 同一个形状（DESIGN §1.4 / §6） */
+.nx-feed-sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; vertical-align: 0; }
+.nx-feed-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px 12px 24px; }
+.nx-feed-scroll > .nx-state { margin-top: 12vh; }
+.nx-feed-newbtn { position: sticky; top: 4px; z-index: 2; display: block; margin: 0 auto 6px; }
+.nx-feed-list { list-style: none; margin: 0; padding: 0; }
+/* 一行：字形 16 · mono 时间 · 来源方块 + 一句话（第二行次级说明）· ×n · 已通知 / 记录 · 详情（DESIGN §6 列表行的 padding / 圆角） */
+.nx-feed-item { position: relative; display: grid; grid-template-columns: 16px 82px minmax(0, 1fr) auto auto auto; align-items: start; gap: 2px 10px; padding: 7px 8px 7px 10px; border-radius: var(--radius-row); font-size: 13px; line-height: 1.45; }
+.nx-feed-item:hover { background: var(--surface-hover); }
+.nx-feed-item[data-new="true"] { animation: nx-feed-in 1.6s ease-out; }
+@keyframes nx-feed-in { from { background: var(--surface-active); } to { background: transparent; } }
+@media (prefers-reduced-motion: reduce) { .nx-feed-item[data-new="true"] { animation: none; } }
+.nx-feed-item > .nx-glyph { margin-top: 1px; }
+.nx-feed-time { font-size: 12px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: nowrap; padding-top: 1px; }
+.nx-feed-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.nx-feed-text { min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.nx-feed-text a { color: inherit; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 2px; }
+.nx-feed-text a:hover { color: var(--accent); text-decoration-color: currentColor; }
+.nx-feed-item[data-kind="log"] .nx-feed-text { color: var(--text-secondary); }
+.nx-feed-sq { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 7px; vertical-align: 1px; }
+.nx-feed-tag { display: inline-block; max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: -3px; height: 18px; line-height: 18px; padding: 0 6px; margin: 0 2px; border-radius: 9px; background: var(--surface-3); color: var(--text-secondary); font-size: 11.5px; font-weight: 500; }
+.nx-feed-sub { font-size: 12.5px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-feed-n { height: 20px; padding: 0 7px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.nx-feed-n[aria-expanded="true"] { background: var(--surface-active); color: var(--text-primary); }
+.nx-feed-flag { font-size: 12px; color: var(--text-tertiary); white-space: nowrap; padding-top: 1px; }
+.nx-feed-flag[data-on="true"] { color: var(--text-secondary); }
+.nx-feed-more { height: 22px; margin-top: -2px; }
+.nx-feed-detail { grid-column: 3 / -1; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; color: var(--text-secondary); padding: 4px 0 2px; }
+.nx-feed-times { grid-column: 3 / -1; list-style: none; margin: 4px 0 2px; padding: 6px 0 0; border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 3px; }
+.nx-feed-times li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; font-size: 12px; color: var(--text-tertiary); }
+.nx-feed-times li > .nx-feed-sub { flex: 1 1 0; min-width: 0; }
+.nx-feed-times li > .nx-feed-detail { flex-basis: 100%; padding-left: 26px; }
+.nx-feed-occ-link { font-size: 12px; }
+.nx-feed-times .mono { flex: none; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 760px) {
+  .nx-src-head { padding: 12px 16px 10px; }
+  .nx-src-split { grid-template-columns: minmax(0, 1fr); }
+  .nx-src-list { border-right: 0; }
+  .nx-src-split[data-view="detail"] .nx-src-list { display: none; }
+  .nx-src-split[data-view="list"] .nx-src-detail { display: none; }
+  .nx-src-dhead .nx-back { display: inline-flex; }
+  .nx-src-row-x { opacity: 1; }
+  .nx-src-msg { max-width: 92%; }
+  .nx-feed-filters { padding: 8px 12px; }
+  .nx-feed-scroll { padding: 4px 4px 20px; }
+  .nx-feed-item { grid-template-columns: 16px minmax(0, 1fr) auto; padding: 8px; }
+  .nx-feed-item > .nx-glyph { grid-row: 1 / span 2; }
+  .nx-feed-main { grid-column: 2; grid-row: 1; }
+  .nx-feed-time { grid-column: 2; grid-row: 2; }
+  .nx-feed-n { grid-column: 3; grid-row: 1; }
+  .nx-feed-flag { grid-column: 3; grid-row: 2; text-align: right; }
+  .nx-feed-item > span:empty:not(.nx-glyph) { display: none; }
+  .nx-feed-more { grid-column: 3; grid-row: 3; }
+  .nx-feed-detail, .nx-feed-times { grid-column: 2 / -1; }
+}
+
+/* 列表顶上的搜索框：.nx-search 本来是放在 .nx-search-box 壳里的（flex: 1 撑满），直接放进竖排的列表栏会被拉成半屏高（W8-B1 对拍时发现） */
+.nx-src-list > .nx-search, .nx-src-list form > .nx-search { flex: none; height: 30px; padding: 0 10px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-2); font-size: 13px; }
+.nx-src-list > .nx-search:focus-visible, .nx-src-list form > .nx-search:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; border-color: transparent; }

@@ -37,13 +37,14 @@
 
 **notify（打扰用户）**——需要用户今天行动的事：
 - lark：单聊真人消息；群聊中 @用户 / 点名 / 直接向用户提问；用户负责的事被催
-- github：用户的 PR 被 request changes / CI 失败；有等用户 review 的 PR
+- github：只有三种——①用户自己的 PR（payload `reason` 为 author / assign）被 request changes 或 CI 失败（`reason=ci_activity` 只在失败的是用户自己 PR 的分支时算）；②明确指派用户 review 的 PR（`reason=review_requested`）；③直接 @用户（`reason=mention`）。其余 GitHub 事件都不进 notifications，见下方 log
 - gmail：真人来信在等回复；安全与账务告警（异常登录、扣款失败）；时效性验证码
 - stock：明显异动（大幅涨跌、盘中急拉急跌），日常波动不算
 - vertical:<id>（用户装的扩展上报的业务事件，`key` 是事件类型）：按 payload 描述的事实判断是否需要用户今天行动，标准与上面一致；例行汇总、状态快照只 log
 
 **log（只存档，不打扰）**：
 - FYI 类群消息、通知类邮件、PR 正常 merged、CI 通过、日常行情波动
+- github 只 log、绝不 notify：`reason` 为 subscribed / state_change / team_mention 的订阅动态；不是指派给用户的 PR 的状态变化（开 / 关 / 合并 / 打标签）；公共分支（integration、release、main / master 等）的构建失败——看着再严重也不要推测「可能影响用户」而升级
 - `detail` 只在原文本身有存档价值时给（重要邮件正文、关键讨论），否则省略
 
 **丢弃（两边都不出现）**：营销邮件、bot 闲聊/例行播报、纯噪音
@@ -59,10 +60,10 @@
 - lark：payload 里的 chat_id（oc_/ou_ 开头）填 `chat_id`
 - gmail：payload.id 填 `mail_id`
 
-示例（输入 3 条事件 → 输出）：
-输入：① lark 群消息 @用户「数据口径今天能定吗」；② github PR #42 正常 merged；③ 营销邮件
+示例（输入 4 条事件 → 输出）：
+输入：① lark 群消息 @用户「数据口径今天能定吗」；② github PR #42 正常 merged；③ 营销邮件；④ github `reason=subscribed` 的 release 分支 PR #96 CI 失败（反例：不是用户的 PR，只 log）
 输出：
-{"notifications":[{"source":"lark","text":"xx 群 @你：数据口径今天能定吗——在等你答复","chat_id":"oc_xxx"}],"log":[{"source":"github","summary":"PR #42 已合并","link":"https://github.com/O/R/pull/42"}]}
+{"notifications":[{"source":"lark","text":"xx 群 @你：数据口径今天能定吗——在等你答复","chat_id":"oc_xxx"}],"log":[{"source":"github","summary":"PR #42 已合并","link":"https://github.com/O/R/pull/42"},{"source":"github","summary":"release PR #96 CI 失败（订阅动态，不是你的 PR）","link":"https://github.com/O/R/pull/96"}]}
 
 ## Heartbeat 任务（输入为 HEARTBEAT 上下文包时）
 

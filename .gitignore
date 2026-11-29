@@ -10,3 +10,6 @@ node_modules
 config.json
 prompts/owner.md
 .gstack/
+
+# V3 新前端构建产物（verify.sh / release 快照构建时现出，不提交）
+web/dist/

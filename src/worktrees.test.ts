@@ -198,4 +198,42 @@ describe("worktree cleanup", () => {
       expect(r.left).toBe(6);
     } finally { rmSync(f.base, { recursive: true, force: true }); }
   });
+  test("关联任务的活动时间（endedAt/startedAt/launchAcceptedAt）刷新 lastActiveAt，防长周期会话被误判超期", async () => {
+    const f = fixture();
+    try {
+      // wt-clean 关联任务 t-clean，将其 endedAt 设为当前时刻，即使目录 mtime 在过去，lastActiveAt 也是最新时间
+      const r = await inProcess(f, `
+        const { entries } = await W.listWorktrees({ withSize: false });
+        const clean = entries.find(e => e.name === "wt-clean");
+        console.log(JSON.stringify({ lastActiveAt: clean?.lastActiveAt }));
+      `);
+      expect(r.lastActiveAt).toBeGreaterThan(Date.now() - 60_000);
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
+
+  test("关联置顶（pinned）任务的 clean worktree 批量清理时跳过，且记入 skipped.pinned", async () => {
+    const f = fixture();
+    try {
+      // 将 t-clean 置顶
+      writeFileSync(join(f.data, "pinned-sessions.json"), JSON.stringify([
+        { kind: "task", ref: "t-clean", pinnedAt: Date.now() }
+      ]));
+      const r = await inProcess(f, `
+        const { entries } = await W.listWorktrees({ withSize: false });
+        const clean = entries.find(e => e.name === "wt-clean");
+        const done = await W.cleanupWorktrees({});
+        console.log(JSON.stringify({
+          pinned: clean?.pinned,
+          reason: clean?.reason,
+          removed: done.results.filter(x => x.ok).map(x => x.name),
+          skipped: done.skipped,
+        }));
+      `);
+      expect(r.pinned).toBeTrue();
+      expect(r.reason).toContain("置顶");
+      // wt-clean 因为置顶被保护，只有 wt-auto 被删
+      expect(r.removed).toEqual(["wt-auto"]);
+      expect(r.skipped.pinned).toBe(1);
+    } finally { rmSync(f.base, { recursive: true, force: true }); }
+  });
 });

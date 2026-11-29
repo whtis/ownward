@@ -6,7 +6,7 @@
 // 内容寻址（sha256 前 16 位做文件名）+ wx 独占写 + EEXIST 容忍 = 跨进程幂等，无需锁；
 // 与 Runner 的 inputs/payloads blob 维护锁体系完全隔离（独立目录、自带配额 GC，不碰那套锁序）。
 // 安全边界同 chat-images：扩展名来自魔数嗅探（不信声明），key/file 严格正则 + 路径包含校验。
-// 观测数据（至多一次）：落盘失败/被 GC 只是看不到图，绝不阻塞事件流。
+// 观测数据（至多一次，SELF.md 守则 10）：落盘失败/被 GC 只是看不到图，绝不阻塞事件流。
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { join, resolve, sep } from "path";

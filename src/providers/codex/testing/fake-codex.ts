@@ -16,7 +16,20 @@ if (fakePrompt === "LOCK_CONFLICT") { process.stderr.write("ERROR codex_core::se
 if (fakePrompt === "BAD_LINES") { process.stdout.write("bad\nbad\nbad\n"); await Bun.sleep(20); process.exit(2); }
 if (fakePrompt === "GIANT_HALF") { process.stdout.write("x".repeat(4096)); await Bun.sleep(20); process.exit(2); }
 if (fakePrompt === "EOF") { send({ type: "thread.started", thread_id: native }); process.stderr.write("secret-stderr-" + "S".repeat(2000)); process.exit(7); }
+// 真 codex 起进程到吐第一行要一两秒（读配置 / 鉴权）：SILENT_LONG 模拟这段静默，用户在这时点停
+if (fakePrompt === "SILENT_LONG") { await Bun.sleep(30_000); process.exit(0); }
 send({ type: "thread.started", thread_id: native }); send({ type: "turn.started" });
+if (fakePrompt === "AUTH_STDERR_COMPLETED" || fakePrompt === "RATE_LIMIT_ERROR") {
+  process.stderr.write("Credentials have expired: retrying with a refreshed credential\n");
+  await Bun.sleep(30);
+  if (fakePrompt === "RATE_LIMIT_ERROR") {
+    send({ type: "error", message: "unexpected status 429" });
+    send({ type: "turn.failed" });
+    process.exit(1);
+  }
+  send({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+  process.exit(0);
+}
 // 真 codex 0.162 实录：stdin 不是终端时 stderr 先说一句 Reading additional input…；config.toml 里有不认识的键时
 // 连发两条 item.type=error 的警告（非致命，本轮照常继续）。_DIE = 本轮跑到一半被外部 SIGTERM（exit 143）
 if (fakePrompt === "CONFIG_WARNING" || fakePrompt === "CONFIG_WARNING_DIE") {

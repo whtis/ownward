@@ -61,6 +61,12 @@ export interface PrDetail {
 
 let listCache: { at: number; items: PrItem[] } | null = null;
 
+/** 列表缓存（不触发 gh）：工作看板的服务端投影只读它，过期了在后台另刷（work-items.ts），不让 gh 的几秒卡住投影 */
+export function prListCached(): PrItem[] | null { return listCache?.items ?? null; }
+/** PR 缓存的时间戳：看板 tick 的便宜签名用（变了才重算） */
+export function prListCachedAt(): number { return listCache?.at ?? 0; }
+export function prListStale(maxAgeMs = 60_000): boolean { return !listCache || Date.now() - listCache.at >= maxAgeMs; }
+
 async function ghJson(args: string[], timeoutMs = 30_000): Promise<any> {
   const r = await run(["gh", ...args], { timeoutMs });
   if (r.code !== 0) throw new Error(r.stderr.slice(0, 200) || "gh 命令失败");
@@ -106,6 +112,32 @@ export async function listPrs(force = false): Promise<PrItem[]> {
   return items;
 }
 
+export interface CheckRollup { state: "pass" | "fail" | "pending" | "none"; failed: string[]; pending: boolean }
+/** PR 的 statusCheckRollup 怎么读（PR 工作台和编码流水线的 CI 段同一口径）：
+ *  FAILURE / ERROR / TIMED_OUT / CANCELLED / STARTUP_FAILURE / ACTION_REQUIRED 算没过；PENDING / IN_PROGRESS / QUEUED / EXPECTED（没结论的也算）算还在跑；
+ *  有没过的就是 fail（不等别的跑完：同一个 PR 修完再推会重跑），没有检查是 none。
+ *  同一个检查（工作流 + 名字）在同一个提交上重跑过（编辑描述、关了再开、手动 rerun 都会多一条），只看最近那一次——
+ *  否则修好之后旧的那条 FAILURE 永远挂着（2026-11-10 #53：分支检查放行后重跑通过，前三次失败仍把它判成没过） */
+export function checkRollup(rollup: unknown): CheckRollup {
+  const list = latestChecks(Array.isArray(rollup) ? rollup : []);
+  const failed = list.filter((c: any) => ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(String(c?.conclusion || c?.state || "").toUpperCase()))
+    .map((c: any) => String(c?.name || c?.context || "（没有名字的检查）"));
+  const pending = list.some((c: any) => ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(String(c?.conclusion || c?.state || "PENDING").toUpperCase()));
+  return { state: !list.length ? "none" : failed.length ? "fail" : pending ? "pending" : "pass", failed, pending };
+}
+/** 每个检查只留最近一次：按（工作流名, 检查名 / context）分组，取 startedAt（没有就 completedAt / createdAt）最晚的；都没时间按出现顺序取后一条 */
+function latestChecks(list: any[]): any[] {
+  const at = (c: any) => String(c?.startedAt || c?.completedAt || c?.createdAt || "");
+  const latest = new Map<string, { c: any; i: number }>();
+  list.forEach((c, i) => {
+    const id = c?.name || c?.context;
+    const key = id ? `${c?.workflowName ?? ""}\u0000${id}` : `#${i}`;   // 没名字的认不出是不是同一个，各算各的
+    const prev = latest.get(key);
+    if (!prev || at(c) >= at(prev.c)) latest.set(key, { c, i });
+  });
+  return [...latest.values()].sort((a, b) => a.i - b.i).map((x) => x.c);
+}
+
 // 每个 PR 的可动性状态：单独 gh pr view 拉（并发 6、120s 缓存——列表刷新不重拉没变化的）
 const stateCache = new Map<string, { at: number; state: PrItem["state"] }>();
 
@@ -121,10 +153,8 @@ async function enrichStates(items: PrItem[]) {
       try {
         const d = await ghJson(["pr", "view", String(p.number), "-R", p.repo,
           "--json", "reviewDecision,mergeable,statusCheckRollup"], 20_000);
-        const checksFail = (d.statusCheckRollup || []).some((c: any) =>
-          ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED"].includes((c.conclusion || c.state || "").toUpperCase()));
-        const checksPending = (d.statusCheckRollup || []).some((c: any) =>
-          ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes((c.conclusion || c.state || "PENDING").toUpperCase()));
+        const rollup = checkRollup(d.statusCheckRollup);
+        const checksFail = rollup.failed.length > 0, checksPending = rollup.pending;
         p.state =
           checksFail ? "ci-fail"
           : d.mergeable === "CONFLICTING" ? "conflict"

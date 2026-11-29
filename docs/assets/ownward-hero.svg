@@ -73,7 +73,7 @@
       <circle cx="490" cy="309.5" r="5" fill="#5cc3ff"/>
       <text x="505" y="314" font-size="11" font-weight="700" letter-spacing="1.4" fill="#a4d8ff">OWNWARD DAEMON</text>
       <text x="474" y="367" font-size="26" font-weight="750" fill="#f1f7ff">Make every turn count.</text>
-      <text x="474" y="394" font-size="14" fill="#9db4d6">Kernel keeps sessions, tasks, actions and approvals together.</text>
+      <text x="474" y="394" font-size="14" fill="#9db4d6">Kernel keeps roles, topics, shifts, and approvals together.</text>
       <g>
         <rect x="474" y="430" width="146" height="83" rx="12" fill="#172f52" stroke="#35639b"/>
         <text x="491" y="457" font-size="14" font-weight="700" fill="#deeeff">Task</text>
@@ -109,20 +109,20 @@
       <g>
         <rect x="1064" y="424" width="202" height="55" rx="11" fill="#182b49" stroke="#31527e"/>
         <circle cx="1085" cy="451" r="10" fill="#4b77ff"/>
-        <text x="1104" y="447" font-size="14" font-weight="700" fill="#eaf3ff">Claude Code</text>
+        <text x="1104" y="447" font-size="14" font-weight="700" fill="#eaf3ff">Antigravity / Claude</text>
         <text x="1104" y="465" font-size="11" fill="#86a6cf">stream · tools · resume</text>
       </g>
       <g>
         <rect x="1280" y="424" width="202" height="55" rx="11" fill="#182b49" stroke="#31527e"/>
         <circle cx="1301" cy="451" r="10" fill="#58b5ff"/>
         <text x="1320" y="447" font-size="14" font-weight="700" fill="#eaf3ff">Codex / CodeBuddy</text>
-        <text x="1320" y="465" font-size="11" fill="#86a6cf">same task · next turn</text>
+        <text x="1320" y="465" font-size="11" fill="#86a6cf">handoff · same workspace</text>
       </g>
       <g>
         <rect x="1064" y="495" width="418" height="52" rx="11" fill="#192b43" stroke="#3b5d86"/>
         <path d="M1084 513h18l8 8-8 8h-18l-8-8z" fill="url(#violet)"/>
         <text x="1123" y="519" font-size="14" font-weight="700" fill="#eaf3ff">Vault / Markdown</text>
-        <text x="1123" y="537" font-size="11" fill="#86a6cf">run facts · project log · memory</text>
+        <text x="1123" y="537" font-size="11" fill="#86a6cf">roles · project log · flight records</text>
       </g>
     </g>
 

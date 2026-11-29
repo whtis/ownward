@@ -1,0 +1,17 @@
+{
+  "id": "oncall-triage",
+  "name": "线上工单初筛助手",
+  "version": "1.0.0",
+  "description": "承接飞书私聊「排查 …」「纠正 …」与主助手诊断工具，按服务关键词路由至对应工作角色执行只读沙箱核查，并将人工纠偏写入角色候选记忆。",
+  "entry": "index.ts",
+  "enabled": true,
+  "larkPrefixes": ["排查", "纠正"],
+  "roles": [
+    "owner-api-gateway",
+    "owner-billing-service",
+    "owner-web-portal",
+    "domain-erp",
+    "domain-sre"
+  ],
+  "allowedCommands": ["ops-cli", "kubectl"]
+}

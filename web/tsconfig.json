@@ -1,0 +1,21 @@
+{
+  // 前端 web/ 自己的类型检查门（verify.sh 第 6 步 tsc -p web/tsconfig.json）。
+  // 根 tsconfig 只有 ESNext lib、没有 DOM，不能把这里混进去；反过来这里也不带 bun 类型——
+  // 前端代码碰不到 Bun.*，写了就该在这一步红。
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "target": "ES2022",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "preact",
+    "types": []
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"],
+  // 测试文件引 bun:test（这里故意不带 bun 类型），由 bun test 自己跑，不进这道类型门
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
+}

@@ -1,0 +1,316 @@
+// Ownward 主会话（org-main.ts）：全局只建一条、建失败回滚；工具的 id 只认服务端查表；派发限额与去重；
+// 「这一轮是哪句 user」的解法（userMsgIdOf，包 B 的 consult_role 同一规则）；指令信封与未读结论。
+// 依赖整份注入（useOrgMainDepsForTest），不碰真实 tasks.json / Runner / vault。
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import type { WorkTask } from "./dispatch.ts";
+import type { AssistantMsg, RoleBrief } from "./assistant.ts";
+import { agentToolNamesFor, loadAgentTools } from "./agent-tool-registry.ts";
+import { appendLedger, readLedger, type ToolCaller } from "./agent-mcp.ts";
+import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
+import { roleProposal } from "./role-proposals.ts";
+import { cfg } from "./util.ts";
+
+const roots: string[] = [];
+const tmp = () => { const r = mkdtempSync(join(tmpdir(), "ownward-org-main-")); roots.push(r); return r; };
+afterAll(() => { useOrgMainDepsForTest(null); for (const r of roots) rmSync(r, { recursive: true, force: true }); });
+let restoreDefaults: (() => void) | null = null;
+afterEach(() => { useOrgMainDepsForTest(null); restoreDefaults?.(); restoreDefaults = null; });
+
+const roles: RoleBrief[] = [
+  { id: "owner-internal", name: "ownward Owner", type: "project", primaryProject: "internal", dir: "/w/internal" },
+  { id: "owner-voice-bot", name: "voice-bot Owner", type: "project", primaryProject: "voice-bot", dir: "/w/voice-bot" },
+];
+const NOW = new Date().toISOString();
+const task = (id: string, extra: Partial<WorkTask> = {}): WorkTask => ({ id, project: "p", projectDir: "/w", cwd: "/w", task: `任务 ${id}`, mode: "claude-bg", engine: true, startedAt: NOW, status: "exited", ...extra });
+const ORG = task("org-1", { kind: "org-main", cwd: "/vault", projectDir: "/vault" });
+const user = (id: string, text: string, extra: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role: "user", text, ts: NOW, ...extra });
+const turn = (mutationId: string, terminal = false, createdAt = NOW) => ({ commandId: `c-${mutationId}`, runId: "r", taskId: ORG.id, sessionId: "s-org", providerId: "claude", kind: "resume-run" as const, inputHash: "h", clientMutationId: mutationId, cursor: 0, terminal, createdAt });
+
+/** 一套内存里的世界：任务表、会话、派发记录、发出去的话 */
+function world(over: Partial<OrgMainDeps> & { list?: WorkTask[]; users?: AssistantMsg[]; current?: string } = {}) {
+  const root = tmp();
+  const list: WorkTask[] = over.list ?? [ORG];
+  const users = over.users ?? [];
+  const dispatched: { dir?: string; prompt: string; role: string; images?: unknown[] }[] = [], sent: { taskId: string; input: any }[] = [], patches: { id: string; patch: Partial<WorkTask> }[] = [];
+  let seq = 0;
+  const deps: Partial<OrgMainDeps> = {
+    root, tasks: () => list, addTask: (t) => { list.push(t); }, removeTask: (id) => { const i = list.findIndex((t) => t.id === id); if (i >= 0) list.splice(i, 1); },
+    updateTask: (id, patch) => { patches.push({ id, patch }); const t = list.find((x) => x.id === id); if (t) Object.assign(t, patch); },
+    vaultRoot: () => "/vault", sessionOf: (id) => (id === ORG.id || list.some((t) => t.id === id && t.kind === "org-main") ? { id: "s-org", nativeRef: null } : null),
+    roles: async () => roles,
+    consultable: async (id) => !id.startsWith("domain-"),
+    commands: () => (over.current ? [turn(`assistant:${over.current}`)] : []),
+    userMsg: async (id) => users.find((u) => u.id === id),
+    images: async (m) => (m?.images ?? []).map(() => ({ media_type: "image/png", data: "AA==" })),
+    dispatch: async (input) => { dispatched.push(input); const t = task(`t-${++seq}`, { roleId: input.role, status: "running" }); list.push(t); return t; },
+    pipelineFollowUp: async () => null,
+    send: async (taskId, input) => { sent.push({ taskId, input }); return { queued: false }; },
+    archived: () => false, snapshot: async () => ({ turn: "running" }),
+    detectedClis: () => null,
+    ...over,
+  };
+  useOrgMainDepsForTest(deps);
+  return { root, list, dispatched, sent, patches };
+}
+const caller = (live = true): ToolCaller => ({ mainTask: ORG, sessionLive: live, kind: "org-main" });
+
+describe("ensureOrgMain", () => {
+  test("并发两句首发只建一条：串行、addTask 一次、会话一次；已存在的只重发授权", async () => {
+    // 这条验证旧 Claude 会话的串行行为，不继承开发机选的默认引擎。
+    const defaults = cfg.dispatch.defaults, prevActive = cfg.activeEngine;
+    cfg.activeEngine = { provider: "", model: "", effort: "" };
+    cfg.dispatch.defaults = { ...defaults, provider: "claude", model: "", effort: "" };
+    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = prevActive; };
+    let created = 0; const granted: string[] = [];
+    const w = world({
+      list: [], sessionOf: (id) => (created && id ? { id: "s-org", nativeRef: null } : null),
+      createSession: async () => { await Bun.sleep(20); created++; return { id: "s-org" }; },
+      grant: async (sid) => { granted.push(sid); },
+    });
+    const [a, b] = await Promise.all([ensureOrgMain(), ensureOrgMain()]);
+    expect(a.id).toBe(b.id);
+    expect(w.list.filter((t) => t.kind === "org-main")).toHaveLength(1);
+    expect(created).toBe(1);
+    expect(granted).toEqual(["s-org", "s-org"]);
+    expect(a).toMatchObject({ kind: "org-main", cwd: "/vault", projectDir: "/vault", mode: "claude-bg", engine: true, modelInput: true, harvested: true, status: "exited" });
+    expect(a.model).toBeTruthy();
+    expect(a.title).toContain("主会话");
+  });
+  test("建会话失败：回滚任务、错误抛给调用方（降级到老路径）；下次再建", async () => {
+    let fail = true;
+    const w = world({ list: [], sessionOf: () => null, createSession: async () => { if (fail) throw new Error("Runner 不在"); return { id: "s-org" }; }, grant: async () => {} });
+    await expect(ensureOrgMain()).rejects.toThrow("Runner 不在");
+    expect(w.list).toHaveLength(0);
+    fail = false;
+    await ensureOrgMain();
+    expect(w.list).toHaveLength(1);
+  });
+  test("工具超时 = consultTimeoutSec × 1000 + 30 秒；没配用 300 秒", () => {
+    expect(orgMainToolTimeoutMs({ assistant: { consultTimeoutSec: 60 } })).toBe(90_000);
+    expect(orgMainToolTimeoutMs({})).toBe(330_000);
+    expect(orgMainToolTimeoutMs({ assistant: { consultTimeoutSec: "x" } })).toBe(330_000);
+  });
+});
+
+describe("userMsgIdOf（包 B consult_role 同一规则）", () => {
+  test("取没终结的回合命令里最新的一条，assistant:<id> 解出 id", () => {
+    expect(userMsgIdOf([turn("assistant:u1", true, "2026-11-06T01:00:00Z"), turn("assistant:u2", false, "2026-11-06T01:01:00Z")])).toBe("u2");
+    expect(userMsgIdOf([turn("assistant:u1", false, "2026-11-06T01:00:00Z"), turn("assistant:u2", false, "2026-11-06T01:01:00Z")])).toBe("u2");
+  });
+  test("万一有两条没终结的（绕过忙时队列）：先认已经有事件的那条，不把卡挂到还没开跑的下一句（评审 L3）", () => {
+    const running = { ...turn("assistant:u1", false, "2026-11-06T01:00:00Z"), cursor: 7 }, next = { ...turn("assistant:u2", false, "2026-11-06T01:01:00Z"), cursor: 0 };
+    expect(userMsgIdOf([running, next])).toBe("u1");
+    // 都还没事件：照旧取最新
+    expect(userMsgIdOf([{ ...running, cursor: 0 }, next])).toBe("u2");
+  });
+  test("同一句话引出的补充轮 assistant:<id>:<后缀> 也归那句", () => {
+    expect(userMsgIdOf([turn("assistant:mhx1-ab3:append-1")])).toBe("mhx1-ab3");
+  });
+  test("没有在跑的、最新一条不是用户的话、不是回合命令：null", () => {
+    expect(userMsgIdOf([])).toBeNull();
+    expect(userMsgIdOf([turn("assistant:u1", true)])).toBeNull();
+    expect(userMsgIdOf([turn("assistant:u1", false, "2026-11-06T01:00:00Z"), turn("dispatch:t9", false, "2026-11-06T01:01:00Z")])).toBeNull();
+    expect(userMsgIdOf([{ ...turn("assistant:u1"), kind: "interrupt" as const }])).toBeNull();
+    expect(userMsgIdOf([turn("main:mreq-1")])).toBeNull();
+  });
+});
+
+describe("角色提案追溯原始请求", () => {
+  test.each(["original", "missing", "cycle", "dispatched"])("multiple clarification turns: %s", async (scenario) => {
+    const original = user("u0", "原始指令及附件", { images: [{ file: "u0-0.png", mediaType: "image/png" }] });
+    const answer = user("u1", "只读整理，先不更新资料", { answers: { askId: "q1", picks: [{ id: "choice", labels: ["继续找人"] }] } });
+    const choice = user("u2", "第二轮问题的选项", { answers: { askId: "q2", picks: [{ id: "role", labels: ["都不合适，建新角色"] }] } });
+    const w = world({ users: [original, answer, choice], current: choice.id });
+    mkdirSync(join(w.root, "assistant"));
+    const card = (id: string, replyTo: string) => ({ id, role: "assistant", ts: NOW, text: id, replyTo, askUser: { id, questions: [] } });
+    const parent = scenario === "cycle" ? choice.id : scenario === "missing" ? "missing" : original.id;
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), [card("q1", parent), card("q2", answer.id)].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    if (scenario === "dispatched") appendLedger({ ev: "requested", id: "request-u1", kind: "start", mainTaskId: ORG.id, roleId: roles[0].id, userMsgId: answer.id, text: answer.text, at: NOW }, w.root);
+    const proposal = proposeRoleTool(caller(), { kind: "domain", name: "素材整理", description: "归档交付素材", dispatch: true });
+    if (scenario === "original") {
+      expect(await proposal).toMatchObject({ proposal_id: original.id, status: "pending" });
+      expect(roleProposal(original.id, w.root)?.id).toBe(original.id);
+      const frozen = JSON.parse(readFileSync(join(w.root, "assistant", "role-proposals", `${original.id}.json`), "utf8"));
+      expect(frozen.request.text).toContain(original.text);
+      expect(frozen.request.text).toContain(answer.text);
+      expect(frozen.request.text).toContain(choice.text);
+      expect(frozen.request.text.indexOf(answer.text)).toBeLessThan(frozen.request.text.indexOf(choice.text));
+      expect(frozen.request.modelInput).toBe(true);
+      expect(frozen.request.images).toEqual(original.images);
+    } else {
+      await expect(proposal).rejects.toThrow(scenario === "dispatched" ? "已经尝试派发" : "没有可关联的原始用户消息");
+      expect(roleProposal(original.id, w.root)).toBeUndefined();
+    }
+    expect(roleProposal(answer.id, w.root)).toBeUndefined();
+    expect(w.dispatched).toHaveLength(0);
+  });
+});
+
+describe("工具：id 只认服务端查表", () => {
+  test("登记在 org-main 名下，角色主会话看不到；org-main 也看不到角色主会话的三个", async () => {
+    await loadAgentTools();
+    const names = agentToolNamesFor("org-main");
+    for (const n of ["list_roles", "list_tasks", "dispatch_task", "follow_task"]) expect(names).toContain(n);
+    expect(names).not.toContain("start_task");
+    expect(agentToolNamesFor("role-main")).not.toContain("dispatch_task");
+  });
+  test("dispatch_task：编出来的角色不派，报错让它先 list_roles", async () => {
+    const w = world();
+    await expect(dispatchTaskTool(caller(), { role: "owner-made-up", instruction: "x" })).rejects.toThrow("list_roles");
+    expect(w.dispatched).toHaveLength(0);
+  });
+  test("follow_task：不存在 / 主会话 / 已归档 / 已上线的任务都不追加", async () => {
+    const w = world({ list: [ORG, task("rm", { kind: "role-main" }), task("arch"), task("rel", { pipeline: { released: true } as any })], archived: (t) => t.id === "arch" });
+    for (const id of ["nope", "rm", "org-1", "arch"]) await expect(followTaskTool(caller(), { task_id: id, message: "x" })).rejects.toThrow("list_tasks");
+    await expect(followTaskTool(caller(), { task_id: "rel", message: "x" })).rejects.toThrow("已经上线");
+    expect(w.sent).toHaveLength(0);
+  });
+  test("list_tasks：编出来的角色报错；排除主会话、routine；只要引擎任务", async () => {
+    world({ list: [ORG, task("a", { roleId: "owner-internal" }), task("b", { kind: "routine" }), task("c", { kind: "role-main", roleId: "owner-internal" }), task("d", { engine: false })] });
+    await expect(listTasksTool(caller(), "nope")).rejects.toThrow("list_roles");
+    const r: any = await listTasksTool(caller());
+    expect(r.tasks.map((t: any) => t.task_id)).toEqual(["a"]);
+    const byRole: any = await listTasksTool(caller(), "owner-voice-bot");
+    expect(byRole.tasks).toEqual([]);
+  });
+  test("list_roles：角色字段原样 + 各自在办的任务（在跑的报进行中）", async () => {
+    world({ list: [ORG, task("a", { roleId: "owner-internal", status: "running", title: "修排序" })], snapshot: async () => null });
+    const r: any = await listRolesTool(caller());
+    expect(r.roles.map((x: any) => x.id)).toEqual(["owner-internal", "owner-voice-bot"]);
+    expect(r.roles[0].tasks).toEqual([{ id: "a", title: "修排序", status: "进行中" }]);
+  });
+  test("list_roles：consultable = 有 git 仓库（能 consult_role），origin 原样带上；判不出来按 false", async () => {
+    const domain: RoleBrief = { id: "domain-erp", name: "ERP 领域", origin: "domain", dir: "/Users/dev/workspace" };
+    world({ roles: async () => [...roles, domain, { id: "broken", name: "坏的" }], consultable: async (id) => { if (id === "broken") throw new Error("git 超时"); return !id.startsWith("domain-"); } });
+    const r: any = await listRolesTool(caller());
+    expect(r.roles.map((x: any) => [x.id, x.consultable])).toEqual([["owner-internal", true], ["owner-voice-bot", true], ["domain-erp", false], ["broken", false]]);
+    expect(r.roles[2].origin).toBe("domain");
+  });
+  test("不是 org-main 调的：拒绝", async () => {
+    world();
+    await expect(listRolesTool({ ...caller(), kind: "role-main" })).rejects.toThrow("Ownward 主会话");
+  });
+});
+
+describe("dispatch_task：限额、去重、台账、红线 4", () => {
+  test("派出去：台账 requested(userMsgId) → task(dispatch:<id>)；模型写的指令打 modelInput；附图转过去", async () => {
+    const w = world({ users: [user("u1", "修一下排序", { images: [{ file: "u1-0.png", mediaType: "image/png" }] })], current: "u1" });
+    const r: any = await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "把派发弹窗最近目录按时间倒序" });
+    expect(r).toMatchObject({ task_id: "t-1", role: "owner-internal" });
+    expect(r.note).toContain("不要轮询");
+    expect(w.dispatched[0]).toMatchObject({ dir: "/w/internal", role: "owner-internal", prompt: "把派发弹窗最近目录按时间倒序" });
+    expect(w.dispatched[0].images).toHaveLength(1);
+    const [q] = readLedger(w.root);
+    expect(q).toMatchObject({ mainTaskId: "org-1", roleId: "owner-internal", kind: "start", userMsgId: "u1", taskId: "t-1", mutationId: "dispatch:t-1" });
+    expect(w.patches.find((p) => p.id === "t-1")?.patch).toMatchObject({ modelInput: true, mainRequestId: q.id });
+  });
+  test("verbatim：用这一轮那句的全文（不受 16000 字限），不算模型改写；这一轮不是用户发起的就报错", async () => {
+    const long = "需求。".repeat(8000);
+    const w = world({ users: [user("u1", long)], current: "u1" });
+    await dispatchTaskTool(caller(), { role: "owner-internal", verbatim: true });
+    expect(w.dispatched[0].prompt).toBe(long);
+    expect(w.patches.find((p) => p.id === "t-1")?.patch.modelInput).toBeUndefined();
+    world({ current: undefined });
+    await expect(dispatchTaskTool(caller(), { role: "owner-internal", verbatim: true })).rejects.toThrow("verbatim");
+  });
+  test("卡上作答的那句照转（verbatim）：正文是模型写的题和选项，任务照样打 modelInput（红线 4）", async () => {
+    const w = world({ users: [user("u1", "我的选择：\n1. 忽略粒度 → 二级问题项", { answers: { askId: "ask-1", picks: [{ id: "q1", labels: ["二级问题项"] }] } } as any)], current: "u1" });
+    await dispatchTaskTool(caller(), { role: "owner-internal", verbatim: true });
+    expect(w.patches.find((p) => p.id === "t-1")?.patch.modelInput).toBe(true);
+  });
+  test("instruction 为空 / 太长：报错，不派", async () => {
+    const w = world();
+    await expect(dispatchTaskTool(caller(), { role: "owner-internal", instruction: "  " })).rejects.toThrow("不能为空");
+    await expect(dispatchTaskTool(caller(), { role: "owner-internal", instruction: "x".repeat(16_001) })).rejects.toThrow("太长");
+    expect(w.dispatched).toHaveLength(0);
+  });
+  test("10 分钟内同角色同指令：返回原任务不再派；换个角色照派", async () => {
+    const w = world();
+    const a: any = await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "修排序" });
+    const b: any = await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "修排序" });
+    expect(b).toMatchObject({ task_id: a.task_id, deduped: true });
+    await dispatchTaskTool(caller(), { role: "owner-voice-bot", instruction: "修排序" });
+    expect(w.dispatched).toHaveLength(2);
+  });
+  test("同角色在办到 3 个：拒绝并列出来；没有每日配额（今天已派过很多次照派）", async () => {
+    const w = world({ list: [ORG, ...["a", "b", "c"].map((id) => task(id, { roleId: "owner-internal", status: "running" }))] });
+    await expect(dispatchTaskTool(caller(), { role: "owner-internal", instruction: "再来一个" })).rejects.toThrow("3 个上限");
+    expect(w.dispatched).toHaveLength(0);
+    for (let i = 0; i < 40; i++) appendLedger({ ev: "requested", id: `old-${i}`, roleId: "x", mainTaskId: "other", kind: "start", text: `t${i}`, at: new Date().toISOString() }, w.root);
+    await dispatchTaskTool(caller(), { role: "owner-voice-bot", instruction: "再来一个" });
+    expect(w.dispatched).toHaveLength(1);
+  });
+  test("这一轮已经被停掉（sessionLive=false）：不派", async () => {
+    const w = world();
+    await expect(dispatchTaskTool(caller(false), { role: "owner-internal", instruction: "x" })).rejects.toThrow("没有进行中的一轮");
+    expect(w.dispatched).toHaveLength(0);
+  });
+  test("派发失败：工具报错带原因；台账记 failed 且已读（它当场就知道了，不在下一句再说）；失败的不算去重", async () => {
+    let boom = true;
+    const w = world({ dispatch: async (input) => { if (boom) throw new Error("目录不在 allowedRoots"); const t = task("t-ok", { roleId: input.role }); return t; } });
+    await expect(dispatchTaskTool(caller(), { role: "owner-internal", instruction: "x" })).rejects.toThrow("allowedRoots");
+    expect(readLedger(w.root)[0]).toMatchObject({ outcome: "failed", read: true });
+    boom = false;
+    expect(await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "x" })).toMatchObject({ task_id: "t-ok" });
+  });
+});
+
+describe("follow_task", () => {
+  test("追加：solo + main:<请求 id>，先打 modelInput 再发；台账 continue 带 userMsgId", async () => {
+    const order: string[] = [];
+    const w = world({ list: [ORG, task("t1", { roleId: "owner-internal" })], users: [user("u1", "刚才那个加个测试")], current: "u1",
+      updateTask: (id) => { order.push(`mark:${id}`); }, send: async (taskId) => { order.push(`send:${taskId}`); return { queued: true }; } });
+    const r: any = await followTaskTool(caller(), { task_id: "t1", message: "给排序加单测" });
+    expect(r).toMatchObject({ task_id: "t1", queued: true });
+    expect(order).toEqual(["mark:t1", "send:t1"]);
+    const [q] = readLedger(w.root);
+    expect(q).toMatchObject({ kind: "continue", taskId: "t1", userMsgId: "u1", mutationId: `main:${q.id}` });
+    // 同一句话 10 分钟内不再发
+    expect(await followTaskTool(caller(), { task_id: "t1", message: "给排序加单测" })).toMatchObject({ deduped: true });
+  });
+  test("发送明确失败：报错，台账 failed；结果未知：不报错、不重发", async () => {
+    const w = world({ list: [ORG, task("t1")], send: async () => { throw new Error("SESSION_CONTROL_REQUIRED"); } });
+    await expect(followTaskTool(caller(), { task_id: "t1", message: "x" })).rejects.toThrow("没发出去");
+    expect(readLedger(w.root)[0].outcome).toBe("failed");
+    world({ list: [ORG, task("t1")], send: async () => { throw Object.assign(new Error("超时"), { outcomeUnknown: true }); } });
+    expect(await followTaskTool(caller(), { task_id: "t1", message: "y" })).toMatchObject({ note: expect.stringContaining("不要重发") });
+  });
+  test("流水线任务走 pipelineFollowUp，不直接发进当前那一段", async () => {
+    const w = world({ list: [ORG, task("p1", { pipeline: { status: "running", runs: [] } as any })], pipelineFollowUp: async () => "已记下，从「修改」重新走" });
+    const r: any = await followTaskTool(caller(), { task_id: "p1", message: "改一下" });
+    expect(r.note).toContain("重新走");
+    expect(w.sent).toHaveLength(0);
+  });
+});
+
+describe("orgMainOutgoing：指令信封与未读结论", () => {
+  const instr = () => "# Ownward 主会话\n规则……";
+  test("首轮带指令信封；commit 记指纹后同样的指令不再带；在忙不带", async () => {
+    const w = world({ list: [{ ...ORG }] });
+    const t = w.list[0];
+    const first = await orgMainOutgoing(t, "你好", { nativeRef: null, busy: false }, w.root, instr);
+    expect(first.text).toContain("# Ownward 主会话");
+    expect(first.text.endsWith("你好")).toBe(true);
+    first.commit();
+    expect(t.mainMemoryHash).toBeTruthy();
+    expect((await orgMainOutgoing(t, "再说一句", { nativeRef: "n1", busy: false }, w.root, instr)).text).toBe("再说一句");
+    expect((await orgMainOutgoing(t, "改了指令", { nativeRef: "n1", busy: false }, w.root, () => "新指令")).text).toContain("新指令");
+    expect((await orgMainOutgoing({ ...t, mainMemoryHash: undefined }, "忙", { nativeRef: null, busy: true }, w.root, instr)).text).toBe("忙");
+  });
+  test("有未读结论就带上，commit 后标已读", async () => {
+    const w = world({ list: [{ ...ORG }] });
+    const t = w.list[0];
+    (await orgMainOutgoing(t, "x", { nativeRef: null, busy: false }, w.root, instr)).commit();
+    appendLedger({ ev: "requested", id: "q1", roleId: "owner-internal", mainTaskId: ORG.id, kind: "start", text: "修排序", at: NOW, taskId: "t1", mutationId: "dispatch:t1" }, w.root);
+    appendLedger({ ev: "reported", id: "q1", outcome: "done", report: "改好了，PR #12", title: "修排序", at: NOW }, w.root);
+    const out = await orgMainOutgoing(t, "下一句", { nativeRef: "n1", busy: false }, w.root, instr);
+    expect(out.text).toContain("改好了，PR #12");
+    expect(out.text).not.toContain("# Ownward 主会话");
+    out.commit();
+    expect(readLedger(w.root)[0].read).toBe(true);
+    expect((await orgMainOutgoing(t, "再下一句", { nativeRef: "n1", busy: false }, w.root, instr)).text).toBe("再下一句");
+  });
+});

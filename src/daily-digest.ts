@@ -9,9 +9,18 @@ import { readFeed } from "./feed.ts";
 import { hasLarkDaily, larkDailyFor, selectedLarkForDigest } from "./lark-digest.ts";
 import { llmJson } from "./llm.ts";
 import { notify } from "./notify.ts";
-import { dailyDir, inboxDir } from "./paths.ts";
+import { dailyDir, inboxDir, WORK_SCOPE } from "./paths.ts";
+import { configuredRoutes, routesGuide } from "./project-routes.ts";
 import { cfg, ensureDir, fmt, loadState, log, updateState } from "./util.ts";
 import { connectorEnabled } from "./connector-config.ts";
+
+/** 项目决策自动记入的证据（红线 4 的例外）：只能是人自己的话。收到过模型输入的任务（主会话开的、或主会话追加过的）
+ *  t.task 不算；它们的收割条目也不算——inbox 是 LLM 写的自由文本，事后认不出谁说的，只能按「来源」那行整条排除，条目本身仍留在日志和日报素材里 */
+export function ownWorkEvidence(inbox: string, tasks: { project: string; task: string; modelInput?: boolean }[], all: { id: string; modelInput?: boolean }[]): string {
+  const excluded = all.filter((t) => t.modelInput).map((t) => `\`${t.id}\``);
+  const kept = !excluded.length ? inbox : inbox.split(/(?=^## )/m).filter((entry) => !(/来源: Ownward 任务/.test(entry) && excluded.some((id) => entry.includes(id)))).join("");
+  return [kept, ...tasks.filter((t) => !t.modelInput).map((t) => `[${t.project}] ${t.task}`)].join("\n");
+}
 
 export const DIGEST_MAX_ATTEMPTS = 8;
 export const DIGEST_RETRY_UNTIL = "10:00";   // 本地时间；过了这点还没成就放弃，等手动 POST /api/digest/run?date=
@@ -55,7 +64,7 @@ export async function runDailyDigest(force = false, dateOverride?: string): Prom
   const { existsSync, readFileSync } = await import("fs");
   const inboxFile = join(inboxDir(), `${today}.md`);
   const inbox = existsSync(inboxFile) ? readFileSync(inboxFile, "utf8").slice(0, 20_000) : "";
-  const tasks = loadTasks().filter((t) => fmt(new Date(t.startedAt), "date") === today && !isPersonal(t.project));
+  const tasks = loadTasks().filter((t) => t.kind !== "role-main" && t.kind !== "org-main" && fmt(new Date(t.startedAt), "date") === today && !isPersonal(t.project));
   const doneActions = listActions().filter((a) => a.state === "resolved" && fmt(new Date(a.updatedAt), "date") === today);
   // 飞书夜间收割的当天消息（默认全纳入，AI 判相关；用户取消勾选的已排除）。
   // 手动触发时目标日是「今天」，桶要到明晚才结算——先即时收割一把今天的，别回退去拿昨天的旧料。
@@ -80,6 +89,8 @@ export async function runDailyDigest(force = false, dateOverride?: string): Prom
     "根据下面的活动记录，写今天的工作日报（第一人称「我」视角）。输出严格 JSON（不要代码块）：",
     `【红线】只写公司工作；以下私人项目即使出现在素材里也不能写：${personal.join("、")}。`,
     memoryPack("digest"),
+    // 项目口径：收割条目标题里的项目名按碰过的仓库判，业务拆仓后会是旧名，写稿按配置的归属和叫法来
+    routesGuide(configuredRoutes(WORK_SCOPE)),
     `{"summary": "<两三句话的当日概览>",`,
     ` "coding": "<编码工作：做了什么项目/任务，1-3 条，无则空字符串>",`,
     ` "comms": "<协作沟通：处理了什么消息/邮件/PR，无则空字符串>",`,
@@ -134,9 +145,12 @@ export async function runDailyDigest(force = false, dateOverride?: string): Prom
   log(`digest → ${file}`);
 
   // 顺带提取候选记忆（只进 _candidates/，人工确认后合并进正式记忆）
-  extractCandidates(prompt).then(({ file: f, routed }) => {
-    const where = [f ? "笔记 tab → memory/_candidates" : "", routed ? `角色页（${routed} 条决策已分给对应项目）` : ""].filter(Boolean).join("；");
-    if (where) notify(`🧠 今日记忆候选已生成，去确认：${where}`, { source: "heartbeat", level: "fyi", key: "memory-candidates" });
+  // ownWork 只放第一人称证据（会话收割 + 任务）：证据出自这里的项目决策自动记入，飞书里别人说的仍走候选
+  const ownWork = ownWorkEvidence(inbox, tasks, loadTasks());
+  extractCandidates(prompt, ownWork).then(({ file: f, routed, recorded }) => {
+    const where = [f ? "笔记 tab → memory/_candidates" : "", routed ? `角色页（${routed} 条决策待确认）` : ""].filter(Boolean).join("；");
+    if (where) notify(`🧠 今日记忆候选已生成，去确认：${where}${recorded ? `（另有 ${recorded} 条自己的决策已自动记入）` : ""}`, { source: "heartbeat", level: "fyi", key: "memory-candidates" });
+    else if (recorded) log(`digest: ${recorded} 条自己的决策已自动记入项目记忆`);
   }).catch((e) => log(`memory candidates failed: ${e}`));
   return file;
 }

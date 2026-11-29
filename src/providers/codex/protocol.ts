@@ -74,11 +74,12 @@ export function withCodexOptions(options: CodexOptions, patch: CodexSetOptionsIn
 }
 export function parseCodexNewSession(input: string): void { const v = JSON.parse(input); if (!plain(v) || Object.keys(v).length) throw new Error("new-session input 必须为空对象"); }
 
-export function buildCodexArgs(command: readonly string[], options: CodexOptions, prompt: string, imagePaths: readonly string[], nativeRef?: string): string[] {
+export function buildCodexArgs(command: readonly string[], options: CodexOptions, prompt: string, imagePaths: readonly string[], nativeRef?: string, extraConfigArgs: readonly string[] = []): string[] {
   // sandbox/add-dir 属于 exec 父命令；放到 `resume` 后会被 resume parser 拒绝。
   const args = [...command, "exec"];
   if (options.model) args.push("--model", options.model);
   if (options.effort) args.push("--config", `model_reasoning_effort=${JSON.stringify(options.effort)}`);
+  if (extraConfigArgs.length) args.push(...extraConfigArgs);
   if (options.access === "full-access") args.push("--dangerously-bypass-approvals-and-sandbox");
   else args.push("--sandbox", "workspace-write");
   for (const dir of options.extraDirs) args.push("--add-dir", dir);

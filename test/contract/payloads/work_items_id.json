@@ -1,0 +1,121 @@
+{
+  "ok": true,
+  "item": {
+    "id": "20261104-ctrt",
+    "title": "契约快照预置任务",
+    "task": "契约快照预置任务",
+    "roleName": "fixture",
+    "roleId": "fixture",
+    "project": "project",
+    "projectDir": "/fixture/workspace/project",
+    "branch": "",
+    "kind": "",
+    "status": "exited",
+    "exitCode": 0,
+    "startedAt": "2026-11-04T08:59:00.000Z",
+    "endedAt": "2026-11-04T08:59:30.000Z",
+    "pending": 0,
+    "turn": "idle",
+    "final": "契约快照预置回答",
+    "pipeline": null
+  },
+  "card": {
+    "id": "20261104-ctrt",
+    "kind": "task",
+    "title": "契约快照预置任务",
+    "headline": "契约快照预置任务",
+    "who": {
+      "roleId": "fixture",
+      "roleName": "fixture",
+      "project": "project",
+      "color": "#3a7bd5"
+    },
+    "pending": 0,
+    "nodes": [
+      {
+        "label": "判断",
+        "state": "done"
+      },
+      {
+        "label": "办理",
+        "state": "done"
+      }
+    ],
+    "conclusion": "契约快照预置回答",
+    "lastAt": 1793782770000,
+    "startedAt": "2026-11-04T08:59:00.000Z",
+    "links": {
+      "sessionId": "20261104-ctrt"
+    },
+    "column": "running",
+    "reason": "等待 1 项协作回报",
+    "acts": [
+      "seen"
+    ],
+    "seen": false,
+    "fresh": false,
+    "diffstat": {
+      "files": 1,
+      "add": 1,
+      "del": 0
+    },
+    "collaboration": {
+      "rootTaskId": "20261104-ctrt",
+      "total": 2,
+      "running": 1,
+      "needsAttention": 0,
+      "reported": 0,
+      "ownColumn": "done",
+      "ownFailed": false
+    }
+  },
+  "ask": "契约快照预置任务",
+  "report": "",
+  "thread": null,
+  "notices": [],
+  "collaboration": {
+    "rootTaskId": "20261104-ctrt",
+    "nodes": [
+      {
+        "id": "20261104-ctrt",
+        "taskId": "20261104-ctrt",
+        "parentTaskId": null,
+        "depth": 0,
+        "title": "契约快照预置任务",
+        "roleName": "fixture",
+        "purpose": "work",
+        "state": "ended",
+        "summary": "契约快照预置回答",
+        "prUrl": ""
+      },
+      {
+        "id": "20261104-ctpl",
+        "taskId": "20261104-ctpl",
+        "parentTaskId": "20261104-ctrt",
+        "depth": 1,
+        "title": "契约快照流水线任务",
+        "roleName": "原角色已不在",
+        "purpose": "work",
+        "state": "running",
+        "summary": "契约快照预置回答",
+        "prUrl": ""
+      }
+    ],
+    "truncated": false,
+    "lastAt": 1793782770000,
+    "running": 1,
+    "needsAttention": 0,
+    "reported": 0
+  },
+  "roleSkill": {
+    "eligible": true,
+    "receipt": {
+      "sourceTaskId": "20261104-ctrt",
+      "skillId": "rskill_contract-fixture",
+      "versionId": "rskillv_contract-fixture",
+      "revision": 1,
+      "undone": false,
+      "name": "整理预置资料"
+    }
+  }
+}

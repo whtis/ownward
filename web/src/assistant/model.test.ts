@@ -1,0 +1,188 @@
+// 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
+import { describe, expect, test } from "bun:test";
+import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, elapsedText, questionHead, reportFold, runningRoles, askWaiting } from "./model.ts";
+
+const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
+const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
+const ST: AssistantState = { busy: ["u3"], orphans: ["u5"], resolvedAsks: [], messages: [
+  m("u1", "user", NOW - 1.5 * H), m("a1", "assistant", NOW - 1.4 * H, { replyTo: "u1", dispatch: { taskId: "run1", roleName: "ERP", mode: "new" } }),
+  m("u2", "user", NOW - 2 * H), m("a2", "assistant", NOW - 2 * H + 60_000, { replyTo: "u2" }),
+  m("u3", "user", NOW - 0.1 * H),
+  m("u4", "user", NOW - 0.5 * H), m("a4", "assistant", NOW - 0.5 * H + 1000, { replyTo: "u4", ask: { instruction: "改日报编号", options: [{ roleId: "erp", name: "ERP" }] } }),
+  m("u5", "user", NOW - 3 * H),
+  m("a6", "assistant", NOW - 4 * H, { replyTo: "gone", dispatch: { taskId: "t6", mode: "new" } }),
+  m("r6", "assistant", NOW - 0.2 * H, { replyTo: "gone", reportFor: "a6", report: { taskId: "t6", outcome: "done" } }),
+] };
+
+describe("asThreads（旧 web/tasks.js）", () => {
+  test("一问一块：回复按 replyTo 收进那一问；问题不在窗口里的单独成块；按最近动静排", () => {
+    const th = asThreads(ST);
+    expect(th.map((g) => g.key)).toEqual(["u5", "u2", "u1", "u4", "gone", "u3"]);
+    expect(th.find((g) => g.key === "u1")!.items.map((x) => x.id)).toEqual(["a1"]);
+    const gone = th.find((g) => g.key === "gone")!;
+    expect(gone.user).toBeNull();
+    expect(gone.items.map((x) => x.id)).toEqual(["a6", "r6"]);
+    expect(gone.lastTs).toBe(iso(NOW - 0.2 * H));
+    expect(asThreads(null)).toEqual([]);
+  });
+
+  test("每块的状态：正在安排 > 没处理完 > 等你选角色 > 派出去等批准 > 在跑 > 结论", () => {
+    const by = Object.fromEntries(asThreads(ST).map((g) => [g.key, asThreadState(g, ST, (id) => (id === "run1" ? "running" : ""))]));
+    expect(Object.fromEntries(Object.entries(by).map(([k, v]) => [k, v.key + ":" + v.label]))).toEqual({
+      u3: "run:正在安排", u5: "bad:没处理完", u4: "ask:等你选角色", u1: "run:在跑", u2: "done:已回复", gone: "done:有结论",
+    });
+    const g1 = asThreads(ST).find((g) => g.key === "u1")!;
+    expect(asThreadState(g1, ST, () => "pending")).toEqual({ key: "ask", label: "等你处理" });
+    // 选过角色的卡不再算等你
+    const g4 = asThreads(ST).find((g) => g.key === "u4")!;
+    expect(asThreadState(g4, { ...ST, resolvedAsks: ["a4"] }).key).toBe("done");
+    // 结论不是 done：照 outcome 说
+    const bad = { key: "x", user: null, lastTs: "", items: [m("d", "assistant", NOW, { dispatch: { taskId: "t", mode: "new" } }), m("r", "assistant", NOW, { reportFor: "d", report: { taskId: "t", outcome: "interrupted" } })] };
+    expect(asThreadState(bad, ST)).toEqual({ key: "bad", label: "被停掉了" });
+    expect(asThreadState({ ...bad, items: [m("e", "assistant", NOW, { error: true })] }, ST)).toEqual({ key: "bad", label: "出错了" });
+  });
+
+  test("新结论、状态条计数与筛选", () => {
+    const th = asThreads(ST), seen = iso(NOW - H);
+    expect(th.filter((g) => asIsNew(g, seen)).map((g) => g.key)).toEqual(["gone"]);
+    expect(th.some((g) => asIsNew(g, ""))).toBe(false);   // 从没打开过：不标新
+    expect(asCounts(th, ST, seen)).toEqual({ all: 6, run: 2, ask: 1, new: 1 });
+    expect(asFiltered(th, ST, "run", seen).map((g) => g.key)).toEqual(["u1", "u3"]);
+    expect(asFiltered(th, ST, "new", seen).map((g) => g.key)).toEqual(["gone"]);
+    expect(asFiltered(th, ST, "all", seen)).toHaveLength(6);
+  });
+
+  test("结论折叠：只露第一段；ask 卡 id → 块 key", () => {
+    expect(reportFold("第一段\n\n第二段")).toEqual({ short: "第一段", folded: true });
+    expect(reportFold("只有一段")).toEqual({ short: "只有一段", folded: false });
+    expect(reportFold("x".repeat(500)).short).toHaveLength(401);
+    expect(askKeyOf("as:u4")).toBe("u4");
+    expect(askKeyOf("20261104-abcd")).toBe("");
+  });
+});
+
+test("role proposal states remain actionable until confirmed; preparing and unknown stay explicit", () => {
+  const cases = { pending: "ask:等你确认角色", preparing: "run:正在准备角色", retry: "ask:等你重试交办", unknown: "bad:派发结果未知", created: "done:已回复", dispatched: "done:已回复", dismissed: "done:已回复" };
+  for (const [status, expected] of Object.entries(cases)) {
+    const st: AssistantState = { messages: [m("u", "user", NOW), m("p", "assistant", NOW + 1000, { replyTo: "u", roleProposal: {
+      id: "p", kind: "domain", name: "素材", description: "整理素材", scopes: ["work", "private"], dispatch: true, status: status as NonNullable<AssistantMsg["roleProposal"]>["status"],
+    } })] };
+    const groups = asThreads(st), got = asThreadState(groups[0], st);
+    expect(`${got.key}:${got.label}`).toBe(expected);
+    expect(asFiltered(groups, st, "ask", "").length).toBe(status === "pending" || status === "retry" ? 1 : 0);
+  }
+});
+
+// 多角色编排阶段 1：「正在了解情况」。三端共享表（规则 12）：移动端照抄下面三张表——ACT 夹具 + 挂哪块、状态字、计时文字
+const act = (id: string, replyTo: string, startMin: number, o: Partial<AssistantActivity> = {}): AssistantActivity =>
+  ({ id, kind: "consult", roleId: id.toLowerCase(), roleName: id, question: `问 ${id}`, state: "answered", startedAt: iso(NOW + startMin * 60_000), replyTo, ...o });
+const ACT: AssistantActivity[] = [   // 服务端给的顺序：新的在前
+  act("late", "u1", 30, { state: "timeout", late: true, outcome: "done" }),
+  act("orphan", "", 20, { state: "running" }),          // replyTo 解不出 → 「其他了解情况」块（不借 busy 的 u3）
+  act("ERP2", "u1", 10, { state: "timeout" }),
+  act("gone2", "nope", 5, { state: "failed" }),         // 那一问不在窗口里、也没有回话 → 「其他了解情况」块，失败的也照画
+  act("ERP", "u1", 0, { state: "answered" }),
+  act("old", "gone", -60),                              // 问题不在窗口里但块在（回话挂着）→ 挂那一块
+];
+
+describe("了解情况（activity）", () => {
+  test("挂哪块：replyTo = 块 key；空串和对不上的进「其他了解情况」；都按 startedAt 正序", () => {
+    const { byThread, other } = activityByThread({ ...ST, activity: ACT }, NOW);
+    expect(Object.fromEntries([...byThread].map(([k, l]) => [k, l.map((a) => a.id)]))).toEqual({ u1: ["ERP", "ERP2", "late"], gone: ["old"] });
+    expect(other.map((a) => a.id)).toEqual(["gone2", "orphan"]);
+    // 和 busy 无关：那句忙完了（busy 清空），replyTo 空的照样在「其他」里，不会消失
+    expect(activityByThread({ ...ST, busy: [], activity: ACT }, NOW).other.map((a) => a.id)).toEqual(["gone2", "orphan"]);
+    expect(activityByThread({ ...ST, busy: ["u4", "u3"], activity: [act("x", "", 0, { state: "running" })] }, NOW).byThread.size).toBe(0);
+    // 老 daemon：没有 activity 字段 / 不是数组 → 空
+    for (const st of [ST, { ...ST, activity: "x" as unknown as AssistantActivity[] }, null]) {
+      const r = activityByThread(st, NOW);
+      expect([r.byThread.size, r.other.length]).toEqual([0, 0]);
+    }
+  });
+
+  test("「其他了解情况」限时间窗（= 服务端 LATE_GIVE_UP_MS 2 小时）：在跑的不管多久都收；已结束的按 endedAt（没有就 startedAt）算；按块挂上的不受影响", () => {
+    expect(OTHER_WINDOW_MS).toBe(2 * H);
+    const list: AssistantActivity[] = [
+      act("fresh", "", -100, { state: "answered", endedAt: iso(NOW - 1.5 * H) }),        // 2 小时内结束 → 收
+      act("edge", "nope", -200, { state: "failed", endedAt: iso(NOW - 2 * H) }),         // 正好 2 小时 → 收
+      act("stale", "", -200, { state: "answered", endedAt: iso(NOW - 2 * H - 60_000) }), // 超 2 小时且已结束 → 不收
+      act("staleStart", "nope", -180, { state: "timeout" }),                              // 没 endedAt，按 startedAt（3 小时前）→ 不收
+      act("lateDone", "", -300, { state: "timeout", late: true, outcome: "done", endedAt: iso(NOW - 4 * H), lateAt: iso(NOW - 3 * H) }), // 迟到答复也早过了窗口 → 不收
+      act("lateFresh", "", -240, { state: "timeout", late: true, outcome: "done", endedAt: iso(NOW - 3.9 * H), lateAt: iso(NOW - 1.9 * H) }), // 超时 3.9 小时前，答复 1.9 小时前才到 → 按 lateAt 收
+      act("longRun", "", -600, { state: "running" }),                                    // 在跑，10 小时前开始 → 照收
+      act("oldThread", "u1", -600, { state: "answered", endedAt: iso(NOW - 9 * H) }),    // 对得上块 → 挂块，不看时间
+    ];
+    const { byThread, other } = activityByThread({ ...ST, activity: list }, NOW);
+    expect(other.map((a) => a.id)).toEqual(["longRun", "lateFresh", "edge", "fresh"]);   // 照旧按 startedAt 正序
+    expect(byThread.get("u1")?.map((a) => a.id)).toEqual(["oldThread"]);
+    // 同一批数据，晚 3 小时再看：结束的都掉出去，在跑的还在
+    expect(activityByThread({ ...ST, activity: list }, NOW + 3 * H).other.map((a) => a.id)).toEqual(["longRun"]);
+  });
+
+  test("状态字：running 前缀 + 计时；失败 / 没等到是 bad（危险色），超时不用暖色；按 outcome 分", () => {
+    const table: [Partial<AssistantActivity>, string, string][] = [
+      [{ state: "running" }, "run", "正在问"],
+      [{ state: "answered" }, "done", "已答"],
+      [{ state: "answered", late: true }, "done", "超时后已答"],
+      [{ state: "answered", late: true, outcome: "done" }, "done", "超时后已答"],
+      [{ state: "timeout" }, "done", "超时，答复会稍后送到"],
+      [{ state: "timeout", late: true, outcome: "done" }, "done", "超时后已答"],
+      [{ state: "timeout", late: true, outcome: "failed" }, "bad", "没等到"],        // 含「等太久不再等了」（gaveUp）
+      [{ state: "timeout", late: true, outcome: "interrupted" }, "bad", "没等到"],
+      [{ state: "timeout", late: true }, "bad", "没等到"],                           // 没判出 outcome 的不当成答上了
+      [{ state: "failed" }, "bad", "失败"],
+      [{ state: "failed", late: true, outcome: "failed" }, "bad", "失败"],
+    ];
+    for (const [a, tone, label] of table) expect(consultStatus(a as AssistantActivity)).toEqual({ tone: tone as "run", label });
+    // 答复按 markdown 画：答上了的、超时后迟到的；其余是一句原因（纯文本）
+    const md: [Partial<AssistantActivity>, boolean][] = [
+      [{ state: "answered" }, true], [{ state: "timeout", late: true, outcome: "done" }, true], [{ state: "timeout", late: true, outcome: "failed" }, true],
+      [{ state: "timeout" }, false], [{ state: "failed" }, false], [{ state: "running" }, false],
+    ];
+    for (const [a, yes] of md) expect(consultAnswerIsMd(a as AssistantActivity)).toBe(yes);
+    // 折起来那一行的计数：没等到算进失败，迟到已答不再算超时
+    expect(consultTally([{ state: "failed" }, { state: "timeout", late: true, outcome: "failed" }, { state: "timeout" }, { state: "timeout", late: true, outcome: "done" }, { state: "answered" }])).toEqual({ bad: 2, timeout: 1 });
+  });
+
+  test("计时：running 用 now - startedAt；结束的用 endedAt - startedAt；解析不出给 0", () => {
+    const s = iso(NOW);
+    expect(consultElapsed({ state: "running", startedAt: s }, NOW + 80_000)).toBe(80_000);
+    expect(consultElapsed({ state: "answered", startedAt: s, endedAt: iso(NOW + 5000) }, NOW + 999_999)).toBe(5000);
+    expect(consultElapsed({ state: "failed", startedAt: s }, NOW)).toBe(0);
+    expect(consultElapsed({ state: "running", startedAt: "坏" }, NOW)).toBe(0);
+    expect(consultElapsed({ state: "running", startedAt: iso(NOW + 5000) }, NOW)).toBe(0);   // 时钟漂移：不出负数
+    const table: [number, string][] = [[0, "0 秒"], [59_999, "59 秒"], [60_000, "1 分 0 秒"], [80_000, "1 分 20 秒"], [3_599_000, "59 分 59 秒"], [3_600_000, "1 小时 0 分"], [3_900_000, "1 小时 5 分"]];
+    for (const [ms, text] of table) expect(elapsedText(ms)).toBe(text);
+  });
+
+  test("问题前一子句、角色名去重、输入框上方「正在问」", () => {
+    expect(questionHead("客户 A 的合同到哪一步了，顺便看下回款")).toBe("客户 A 的合同到哪一步了");
+    expect(questionHead("web-portal 的登录页谁在改?还有别的吗")).toBe("web-portal 的登录页谁在改");
+    expect(questionHead("问 ERP：合同状态")).toBe("问 ERP：合同状态");   // 冒号不切
+    expect(questionHead("，开头就是标点")).toBe("，开头就是标点");
+    expect(consultRoles([{ roleName: "ERP", roleId: "erp" }, { roleName: "web-portal", roleId: "w" }, { roleName: "ERP", roleId: "erp" }, { roleName: "", roleId: "x" }])).toEqual(["ERP", "web-portal", "x"]);
+    const run = [act("B", "u1", 5, { state: "running" }), act("A", "u1", 0, { state: "running" }), act("C", "u1", 1, { state: "answered" })];
+    expect(runningRoles({ activity: run })).toEqual(["A", "B"]);   // 先问的在前
+    expect(runningRoles({})).toEqual([]);
+  });
+});
+
+describe("ask_user 卡还在不在等你（src/work-items.ts askWaiting 同口径）", () => {
+  const card = { id: "ask-1", modelInput: true as const, questions: [{ id: "q1", question: "范围？", options: [{ label: "a", description: "x" }, { label: "b", description: "y" }] }] };
+  const st = (extra: AssistantMsg[] = []): AssistantState => ({ messages: [m("u7", "user", NOW - H), m("a7", "assistant", NOW - H + 5000, { replyTo: "u7", askUser: card }), ...extra] });
+  test("没答、之后也没再说话 = 等你回答；卡上提交过、或之后直接打字回了 = 不再等", () => {
+    const g = () => asThreads(st()).find((x) => x.key === "u7")!;
+    expect(askWaiting(st().messages[1], st().messages)).toBe(true);
+    expect(asThreadState(g(), st())).toEqual({ key: "ask", label: "等你回答" });
+    const typed = st([m("u8", "user", NOW - 0.5 * H)]);
+    expect(askWaiting(typed.messages[1], typed.messages)).toBe(false);
+    for (const delivery of ["withdrawn", "breaker-rejected"] as const) {
+      const unsent = st([m("u8", "user", NOW - 0.5 * H, { delivery })]);
+      expect(asThreadState(g(), unsent)).toEqual({ key: "ask", label: "等你回答" });
+    }
+    const answered = { messages: st().messages.map((x) => x.askUser ? { ...x, askUser: { ...card, answer: { msgId: "u8", ts: iso(NOW), picks: [] } } } : x) };
+    expect(asThreadState(asThreads(answered).find((x) => x.key === "u7")!, answered)).toEqual({ key: "done", label: "已回复" });
+    expect(askWaiting(m("a0", "assistant", NOW), [])).toBe(false);
+  });
+});

@@ -1,67 +1,68 @@
 # Public release maintenance
 
-Ownward's public repository is updated from a reviewed `oss-*` worktree. A
-release is a source snapshot, so its semantic version and changelog are part
-of the public contract.
+Ownward's public repository (`https://github.com/whtis/ownward`) is updated from a
+reviewed export snapshot. A release is a source snapshot, so its semantic
+version, client version metadata, and changelog are part of the public contract.
 
 ## Version parity
 
-The public repository carries the **same version as the internal repository**.
-Do not open a separate public patch line: when a fix ships internally as
-`x.y.z`, the public snapshot that carries it is `x.y.z` too. This keeps the two
-histories comparable and removes the bookkeeping that a divergent public
-version required.
+The public repository carries the **same version as the primary development tree**.
+Do not open a separate public patch line: when a release ships as `x.y.z`, the
+public snapshot that carries it is `x.y.z` too.
 
-## Release metadata
+### Version-line tags
 
-Keep these three values identical for every public release:
+Historical generations are preserved as annotated tags for comparison and
+rollback (back up `data/` and the vault before rolling back across major
+generations):
+
+- `v1-final` — last production commit before the V2 desktop redesign.
+- `v2-final` → `fcf099e` — last V2 production commit (`master` on 2026-11-04).
+- `v3-final` — last V3 commit prior to the Ownward V4 cutover (`d7ff927`).
+
+## Repository layout (V4)
+
+The directories a maintainer verifies when cutting a public release:
+
+- `ARCHITECTURE.md` — single source of truth for Ownward V4 architecture and
+  subsystem boundaries.
+- `src/` — daemon, Kernel, Runner (`src/runner/`), dynamic engine router &
+  CLI probe (`src/config/`), Topic × Master orchestrator (`src/orchestrator/`),
+  unified `Shift` scheduler (`src/shift/`), file-convention plugin loader
+  (`src/plugins/`), and providers (`claude-code`, `codex`, `agy`).
+- `web/` — Preact + signals workbench (`web/src/`, `web/public/`,
+  `web/index.html`, `web/DESIGN.md`). `web/dist/` is build output
+  (`bun run build:web`) and is never committed.
+- `clients/macos/` — zero-dependency Swift WKWebView desktop shell
+  (`clients/macos/build.sh`).
+- `clients/ios/`, `clients/android/` — optional 4-tab mobile clients sharing
+  pure-logic expected-value tables with `web/src` (see `SELF.md` rule 12).
+- `examples/plugins/oncall-triage/` — reference company-neutral V4
+  file-convention plugin (`plugin.json` + `index.ts` + `SKILL.md`).
+
+## Release metadata & export checklist
+
+Keep these version strings aligned for every public release:
 
 - `package.json` → `version`
-- `src/kernel/extensions/contracts.ts` → `KERNEL_VERSION`
-- the first `## [x.y.z]` entry in `CHANGELOG.md`
+- `clients/ios/project.yml` → `MARKETING_VERSION` (pure `X.Y.Z`) and
+  `OwnwardVersionName` (plus `Ownward/Resources/Info.plist` synced via
+  `xcodegen generate`)
+- `clients/android/app/build.gradle.kts` → `versionName`
+- the top `## [x.y.z]` entry in `CHANGELOG.md`
 
-Validate a candidate before exporting it:
+Before tagging a public release (`vX.Y.Z`):
 
-```bash
-bun scripts/release-metadata.ts check /path/to/ownward-oss-sync /path/to/ownward-public
-```
-
-The optional second path is the current public checkout. It compares only its
-package version, so the first release that introduces `CHANGELOG.md` can still
-be checked. The candidate version must be strictly greater than the public
-baseline. Use patch releases for compatible fixes and documentation, minor
-releases for additive Kernel capabilities, and a major release only for a
-breaking contract. Increment `KERNEL_API_VERSION` only when an existing
-extension contract becomes incompatible.
-
-## Desk lock contract
-
-Desk locks to the **internal** repository, not to the public snapshot — the
-public repository is a mirror and an Android release channel, not Desk's
-dependency source. Update Desk's `ownward.lock.json` when Desk should pick up a
-new Ownward build:
-
-- `repository` is the internal slug the private Ownward repository;
-- `commit` is the internal `master` commit Desk is built against;
-- `version` must equal that checkout's `package.json` version.
-
-The Desk packager enforces `commit` and `version` against the `OWNWARD_ROOT`
-checkout it builds from; it does not read `repository`, so that field is
-documentation for humans.
-
-Keep Desk's `minKernelVersion` unchanged when it does not use a newly added
-Kernel capability. Raise it when the Desk manifest starts depending on the new
-release; a compatible Kernel release does not by itself require a Desk
-manifest change. Desk's manifest version is independent and may remain the
-same when only its lock target changes.
-
-The export gate must run `release-metadata.ts check` against the exact archived
-candidate and the public baseline before creating a public commit. Tag the
-published commit as `vX.Y.Z` after review. Do not copy private Git history,
-runtime data, credentials, local paths, or organization-specific text into the
-public snapshot. The author credit in the mobile Settings footer (`Tis Wu`) and
-the repository / homepage links are **not** organization-specific text: keep
-them verbatim (see `docs/app-guidelines.md`). Fixes made directly in the public
-checkout must be backported to the internal repository before the next export,
-otherwise the export overwrites them (2026-09: the Pages release channel in
-`OwnwardClient.kt` had drifted this way).
+1. Run `./verify.sh` at the repository root (bundling, TypeScript checks, all
+   server & web unit tests including the internal-name leak guard in
+   `src/install-readiness.test.ts`, `<3s` clean-directory cold boot, API probes,
+   and web bundle size budget).
+2. Run iOS unit tests (`cd clients/ios && ./build.sh --test`) and Android unit
+   tests (`cd clients/android && ./gradlew :app:testReleaseUnitTest :app:assembleDebug`).
+3. Do **not** copy private Git history, runtime `data/`, `config.json`,
+   credentials, `~/.ownward/plugins/*`, or organization-specific text into the
+   public snapshot.
+4. Preserve author credit and public links verbatim: keep `Tis Wu`, `whtis`,
+   `https://github.com/whtis/ownward`, and `https://whtis.github.io/ownward/`
+   unchanged across Settings footers and documentation (see
+   `docs/app-guidelines.md` §3).

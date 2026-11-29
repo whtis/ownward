@@ -1,0 +1,97 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "text": "契约快照预置：推一下",
+      "ts": "2026-11-04T08:59:20.000Z"
+    }
+  ],
+  "turnEnds": [],
+  "turn": "running",
+  "alive": true,
+  "partial": "",
+  "pending": [
+    {
+      "requestId": "approval-request",
+      "at": "2026-11-04T08:59:22.000Z",
+      "kind": "bash",
+      "toolName": "Bash",
+      "input": {
+        "command": "git push origin master"
+      },
+      "brief": "Bash: git push origin master",
+      "remember": {
+        "kind": "bash",
+        "pattern": "git push",
+        "risky": true
+      },
+      "decisionId": "20261104-ctap:approval-request",
+      "policy": {
+        "verdict": "ask",
+        "why": "推到受保护分支 master"
+      },
+      "rememberLimit": "none"
+    },
+    {
+      "requestId": "approval-question",
+      "at": "2026-11-04T08:59:23.000Z",
+      "kind": "question",
+      "question": "空号率的分母用哪个？",
+      "options": [
+        {
+          "label": "拨打总数",
+          "description": "含未接通"
+        },
+        {
+          "label": "接通数"
+        }
+      ],
+      "multiSelect": false,
+      "toolName": "AskUserQuestion",
+      "brief": "空号率的分母用哪个？",
+      "input": {
+        "questions": [
+          {
+            "question": "空号率的分母用哪个？",
+            "options": []
+          }
+        ]
+      },
+      "decisionId": "20261104-ctap:approval-question",
+      "policy": null,
+      "rememberLimit": "none"
+    }
+  ],
+  "resume": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "tool": "claude",
+    "cmd": "cd '/fixture/workspace/project' && claude --resume '00000000-0000-4000-8000-000000000004'"
+  },
+  "backend": "claude",
+  "providerId": "claude",
+  "control": "ownward",
+  "queued": [],
+  "plan": [],
+  "tokens": {},
+  "lastActivityAt": 1793782763000,
+  "operability": "active",
+  "fullAccess": false,
+  "approvalMode": "ask",
+  "lineage": [
+    {
+      "sessionId": "20261104-ctap",
+      "providerId": "claude",
+      "cwd": "/fixture/workspace/project",
+      "nativeRef": "00000000-0000-4000-8000-000000000004",
+      "resume": {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "tool": "claude",
+        "cmd": "cd '/fixture/workspace/project' && claude --resume '00000000-0000-4000-8000-000000000004'"
+      },
+      "createdAt": "2026-11-04T09:00:00.000Z",
+      "current": true
+    }
+  ],
+  "cwd": "/fixture/workspace/project",
+  "extraDirs": []
+}

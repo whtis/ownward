@@ -1,0 +1,137 @@
+{
+  "messages": [
+    {
+      "id": "fixture-1",
+      "role": "user",
+      "text": "契约快照预置的一问",
+      "ts": "2026-11-04T09:00:00.000Z",
+      "cid": "contract-fixture"
+    },
+    {
+      "id": "fixture-2",
+      "role": "assistant",
+      "ts": "2026-11-04T09:00:00.000Z",
+      "replyTo": "fixture-1",
+      "mode": "simple",
+      "text": "分派引擎这次没给出结果，你直接选交给谁：",
+      "ask": {
+        "options": [
+          {
+            "roleId": "fixture",
+            "name": "fixture"
+          }
+        ],
+        "instruction": "契约快照预置的一问"
+      }
+    },
+    {
+      "id": "contract-role-domain",
+      "role": "user",
+      "text": "契约快照预置：创建契约设备支持",
+      "ts": "2026-11-04T08:59:50.000Z"
+    },
+    {
+      "id": "role-proposal-contract-role-domain",
+      "role": "assistant",
+      "replyTo": "contract-role-domain",
+      "ts": "2026-11-04T08:59:51.000Z",
+      "text": "角色建议：契约设备支持。处理契约预置领域的事务\n\n请在[工作台](https://workbench.example.invalid/?tab=work)确认是否创建角色并交办。",
+      "roleProposal": {
+        "id": "contract-role-domain",
+        "kind": "domain",
+        "name": "契约设备支持",
+        "description": "处理契约预置领域的事务",
+        "scope": "",
+        "scopes": [
+          ""
+        ],
+        "dispatch": true,
+        "status": "pending"
+      }
+    },
+    {
+      "id": "contract-role-owner",
+      "role": "user",
+      "text": "契约快照预置：创建契约项目负责人",
+      "ts": "2026-11-04T08:59:50.000Z"
+    },
+    {
+      "id": "role-proposal-contract-role-owner",
+      "role": "assistant",
+      "replyTo": "contract-role-owner",
+      "ts": "2026-11-04T08:59:51.000Z",
+      "text": "角色建议：契约项目负责人。处理契约预置领域的事务\n\n请在[工作台](https://workbench.example.invalid/?tab=work)确认是否创建角色。",
+      "roleProposal": {
+        "id": "contract-role-owner",
+        "kind": "owner",
+        "name": "契约项目负责人",
+        "description": "处理契约预置领域的事务",
+        "scope": "",
+        "scopes": [
+          ""
+        ],
+        "project": "project",
+        "directory": "/fixture/workspace/project",
+        "dispatch": false,
+        "status": "pending"
+      }
+    },
+    {
+      "id": "contract-ask-u1",
+      "role": "user",
+      "text": "契约快照预置：改一下登录页",
+      "ts": "2026-11-04T09:00:00.000Z"
+    },
+    {
+      "id": "fixture-3",
+      "role": "assistant",
+      "ts": "2026-11-04T09:00:00.000Z",
+      "replyTo": "contract-ask-u1",
+      "text": "开工前有几件事需要你定（可以直接回复）：\n\n1. **范围** 契约快照预置：改动范围多大？\n   - 只改网页（推荐）：移动端不动\n   - 三端一起：iOS / Android 同步改\n\n2. 契约快照预置：怎么上线？（可多选）\n   - 预发布（推荐）：先上 4519\n   - 直接上生产：跳过预发布",
+      "askUser": {
+        "id": "ask-contractfixture",
+        "questions": [
+          {
+            "id": "q1",
+            "question": "契约快照预置：改动范围多大？",
+            "header": "范围",
+            "options": [
+              {
+                "label": "只改网页",
+                "description": "移动端不动",
+                "recommended": true
+              },
+              {
+                "label": "三端一起",
+                "description": "iOS / Android 同步改"
+              }
+            ]
+          },
+          {
+            "id": "q2",
+            "question": "契约快照预置：怎么上线？",
+            "multiSelect": true,
+            "options": [
+              {
+                "label": "预发布",
+                "description": "先上 4519",
+                "recommended": true
+              },
+              {
+                "label": "直接上生产",
+                "description": "跳过预发布"
+              }
+            ]
+          }
+        ],
+        "modelInput": true
+      }
+    }
+  ],
+  "busy": [],
+  "orphans": [],
+  "resolvedAsks": [],
+  "name": "Ownward",
+  "mode": "session",
+  "activity": []
+}

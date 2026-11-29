@@ -12,6 +12,21 @@ export type VaultIndex = { files: VaultFile[]; assets: Map<string, string[]> };
 export type LineHit = { line: number; text: string };
 export type NoteHits = VaultFile & { matches: LineHit[] };
 
+/** GET /api/vault/list 的紧凑形状（W8-B2）：原来每篇都带绝对路径（1915 篇回 390KB，路径占一半以上），现在目录只写一次。
+ *  files 每条 = [dirs 下标, 文件名（不含 .md）, mtime 秒]，mtime 倒序；绝对路径 = root + "/" + (dir ? dir + "/" : "") + name + ".md"
+ *  ——和 scanVault 的 join(root, rel) 拼法一致，前端拼出来的就是 /api/vault/file、backlinks、prefs 认的那个绝对路径。
+ *  mtime 只给「最近更新」排序与「3h 前」用（保存的冲突基线走 /api/vault/file 回的毫秒 mtime），秒够了。 */
+export interface VaultListCompact { root: string; dirs: string[]; files: [number, string, number][] }
+export function compactVaultList(root: string, files: Pick<VaultFile, "name" | "dir" | "mtime">[]): VaultListCompact {
+  const dirs: string[] = [], at = new Map<string, number>();
+  const rows = files.map((f): [number, string, number] => {
+    let i = at.get(f.dir);
+    if (i === undefined) { i = dirs.length; dirs.push(f.dir); at.set(f.dir, i); }
+    return [i, f.name, Math.round(f.mtime / 1000)];
+  });
+  return { root: normalize(root).replace(/\/+$/, "") || "/", dirs, files: rows };
+}
+
 /** /api/vault/list 最多回多少篇（按修改时间倒序）；超出的仍能被全文搜索和反链扫到 */
 export const VAULT_LIST_CAP = 2000;
 /** 单篇超过这个大小不进全文搜索/反链：读一次就要阻塞事件循环，跳过的篇数会如实回给客户端 */

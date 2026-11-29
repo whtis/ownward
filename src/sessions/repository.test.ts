@@ -19,6 +19,18 @@ function json(root: string, rel: string, value: unknown) {
 function task(id: string, mode: string, startedAt?: string) { return { id, mode, cwd: `/${id}`, startedAt }; }
 
 describe("SessionRepository dual read", () => {
+  test("remove：删掉一条会话记录、别的不动、重复删回 false；接力链上的拒绝", () => {
+    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
+    const repo = new SessionRepository(root), a = repo.reserve({ taskId: "a", providerId: "claude", cwd }), b = repo.reserve({ taskId: "b", providerId: "claude", cwd });
+    expect(repo.remove(a.id)).toBe(true);
+    expect(new SessionRepository(root).list().map((s) => s.id)).toEqual([b.id]);
+    expect(repo.getByTaskId("a")).toBeNull();
+    expect(repo.remove(a.id)).toBe(false);
+    const moved = repo.handoff({ taskId: "b", expectedSessionId: b.id, providerId: "codex", reason: "quota" });
+    expect(() => repo.remove(moved.previous.id)).toThrow("SESSION_REMOVE_LINKED");
+    expect(() => repo.remove(moved.current.id)).toThrow("SESSION_REMOVE_LINKED");
+    expect(new SessionRepository(root).list()).toHaveLength(2);
+  });
   test("history reset is durable two-phase and idempotent",()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);const repo=new SessionRepository(root);repo.bind({taskId:"reset",providerId:"claude",nativeRef:"old-ref",cwd});expect(repo.beginHistoryReset("reset","command-reset").pendingHistoryReset).toMatchObject({commandId:"command-reset",previousNativeRef:"old-ref"});expect(()=>repo.beginHistoryReset("reset","other-command")).toThrow("SESSION_HISTORY_RESET_PENDING");expect(repo.finishHistoryReset("reset","command-reset",true)).toMatchObject({nativeRef:null,historyResetCommandId:"command-reset",previousRefs:["old-ref"]});expect(repo.finishHistoryReset("reset","command-reset",true).nativeRef).toBeNull();});
   test("legacy sessions.json is a read-only fallback and all new writes go to the Kernel primary", () => {
     const root=fresh(),stamp="2026-01-01T00:00:00.000Z";

@@ -44,7 +44,7 @@ export function nextBootState(previous: BootState | null, now: number, pid: numb
 
 export class CrashGuard {
   readonly file: string;
-  constructor(dataRoot: string) { mkdirSync(dataRoot, { recursive: true }); this.file = join(dataRoot, "boots.json"); }
+  constructor(dataRoot: string, filename = "boots.json") { mkdirSync(dataRoot, { recursive: true }); this.file = join(dataRoot, filename); }
 
   private write(state: BootState) {
     const tmp = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;

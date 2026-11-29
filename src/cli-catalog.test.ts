@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { claudeAdditionalModels, parseHelpEfforts, parseHelpModels, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
+import { resetAgyCatalogCache } from "./agy-catalog.ts";
 import { providerCatalog } from "./provider-catalog.ts";
 import { cfg } from "./util.ts";
 
@@ -82,12 +83,13 @@ describe("provider catalog enabled 标记", () => {
       (cfg as any).providers = { "claude-code": { command: ["claude"] }, codex: { command: ["codex"], enabled: false }, codebuddy: { command: ["codebuddy"] } };
       resetCliHelpCache();
       const off = await providerCatalog();
-      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false });
+      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false, agy: false });
 
-      (cfg as any).providers = { "claude-code": { enabled: false }, codex: {}, codebuddy: { enabled: true, command: ["codebuddy"] } };
+      (cfg as any).providers = { "claude-code": { enabled: false }, codex: {}, codebuddy: { enabled: true, command: ["/nonexistent/codebuddy"] }, agy: { enabled: true, command: ["/nonexistent/agy"] } };
       resetCliHelpCache();
+      resetAgyCatalogCache();
       const on = await providerCatalog();
-      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true });
-    } finally { (cfg as any).providers = previous; resetCliHelpCache(); }
+      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true, agy: true });
+    } finally { (cfg as any).providers = previous; resetCliHelpCache(); resetAgyCatalogCache(); }
   });
 });

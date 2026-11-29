@@ -1,6 +1,6 @@
 // 忙时输入队列合并的单测：/btw 识别 + 合并顺序（补充背景前置、普通消息顺序拼接）+ 斜杠命令独占一帧。
 import { describe, expect, test } from "bun:test";
-import { mergeQueued, parseQueued, sliceQueue } from "./agent-session.ts";
+import { mergeQueued, parseQueued, sliceQueue } from "./kernel/sessions/input-queue.ts";
 
 describe("parseQueued /btw 识别", () => {
   test("/btw 前缀去掉并打标记", () => {
@@ -12,7 +12,7 @@ describe("parseQueued /btw 识别", () => {
     // 不带空格的 /btwxxx 不算指令
     expect(parseQueued("/btwno-space", []).btw).toBe(false);
   });
-  // 撤回按 id 认人：同文本的两条也必须是两个身份，否则撤一条会撤掉另一条
+  // 撤回按 id 认人（SELF.md 规则 11）：同文本的两条也必须是两个身份，否则撤一条会撤掉另一条
   test("每条都拿到互不相同的 id", () => {
     const ids = new Set(Array.from({ length: 50 }, () => parseQueued("同一句话", []).id));
     expect(ids.size).toBe(50);

@@ -202,7 +202,7 @@ export async function pullDailyLark(opts: { today?: boolean; project?:boolean; c
       if (!prev || parseLarkTs(m.create_time) >= parseLarkTs(prev.create_time)) p2pLast.set(m.chat_id, {...m,mine});
     }
     // 会话预览素材（不算未读，避免夜里角标炸）——我发的也要进：只喂对方消息
-    // 会让 p2p 预览停在旧消息上（自己发送的消息也要刷新），投影层统一 touchChat。
+    // 会让 p2p 预览停在旧消息上（cockpit 语义是「我: xxx」也刷新），投影层统一 touchChat
     previews.push({ chat_id: m.chat_id, text: previewText(m.content), ts: m.create_time, sender: mine ? "我" : (m.sender?.name || "") });
     if (mine) continue;  // 自己发的不进清单
     out.push({

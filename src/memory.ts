@@ -103,15 +103,29 @@ export function routeCandidates(cands: any[], owned: Set<string>): { toProject: 
   return { toProject, rest };
 }
 
-/** 日报后跑：从当天工作记录提取候选记忆（只进 _candidates，人工确认后合并）。
- *  返回当日候选文件（没有就 null）和分进项目候选的条数——两处都要人审，通知时都得说 */
-export async function extractCandidates(material: string): Promise<{ file: string | null; routed: number }> {
+/** 证据是不是出自「我自己的开发记录」（当天会话收割 + 任务）：模型给的证据按标点切段，够长的段一半以上
+ *  能在 ownWork 里逐字找到才算。确定性判断，不让模型自己说「这是我做的」——飞书消息也在日报素材里，
+ *  别人说的话不能免审进项目决策。改写过的证据找不到原文就退回候选，宁可多审一条 */
+export function evidenceInOwnWork(evidence: string, ownWork: string): boolean {
+  const norm = (t: string) => t.replace(/[\s「」“”"'`]/g, "");
+  const hay = norm(ownWork);
+  const frags = String(evidence ?? "").split(/…|\.\.\.|[。；;！!？?\n]/).map(norm).filter((f) => [...f].length >= 8);
+  if (!hay || !frags.length) return false;
+  const found = frags.filter((f) => hay.includes(f)).length;
+  return found >= Math.ceil(frags.length / 2);
+}
+
+/** 日报后跑：从当天工作记录提取候选记忆。
+ *  有负责角色的项目的决策：证据出自我自己的开发记录（ownWork）就直接记入 decisions.md（自动、去重、可撤销），
+ *  否则进项目候选；其余（人物/承诺/目标/说不清归属的）进当日 _candidates 等人合。
+ *  返回当日候选文件（没有就 null）、分进项目候选的条数、自动记入的条数 */
+export async function extractCandidates(material: string, ownWork = ""): Promise<{ file: string | null; routed: number; recorded: number }> {
   ensureSeed();
   const today = fmt(new Date(), "date");
   const file = join(MEM, "_candidates", `${today}.md`);
   // 每天只提一次：当日文件在、或者当天已经提过（全部分给了项目、一份当日文件都没写）都算。
   // 只认文件的话，全分出去的那天每次手动重跑日报都会再分一遍，项目候选里攒出一模一样的重复条目
-  if (existsSync(file) || loadState().memoryCandidatesDay === today) return { file: null, routed: 0 };
+  if (existsSync(file) || loadState().memoryCandidatesDay === today) return { file: null, routed: 0, recorded: 0 };
   // 有负责角色的项目：决策直接分给它（候选门不变，只是换了个审的地方）
   const { listRoles } = await import("./roles.ts");
   const ownedRoles = listRoles().filter((r) => r.scope === WORK_SCOPE && r.type === "project" && !r.conflict && r.primaryProject);
@@ -136,23 +150,30 @@ export async function extractCandidates(material: string): Promise<{ file: strin
   ].join("\n"));
 
   const all = res?.candidates;
-  if (!Array.isArray(all)) { log("memory: 候选记忆没提出来（模型没给结果），下次日报再试"); return { file: null, routed: 0 }; }
+  if (!Array.isArray(all)) { log("memory: 候选记忆没提出来（模型没给结果），下次日报再试"); return { file: null, routed: 0, recorded: 0 }; }
   updateState((s) => { s.memoryCandidatesDay = today; });
-  if (!all.length) { log("memory: 今天没有候选记忆"); return { file: null, routed: 0 }; }
+  if (!all.length) { log("memory: 今天没有候选记忆"); return { file: null, routed: 0, recorded: 0 }; }
 
   const { toProject, rest } = routeCandidates(all.slice(0, 8), owned);
-  let routed = 0;
-  const { createProjectCandidate } = await import("./project-memory.ts");
+  let routed = 0, recorded = 0;
+  const { createProjectCandidate, appendProjectDecision } = await import("./project-memory.ts");
   for (const { slug, c } of toProject) {
+    // 我自己做的决定（证据在我的会话/任务记录里）：直接记入，不让人再审一遍自己的决定
+    if (evidenceInOwnWork(String(c.evidence ?? ""), ownWork)) {
+      const a = appendProjectDecision(slug, WORK_SCOPE, { text: String(c.text ?? "").slice(0, 1000), evidence: String(c.evidence ?? "").slice(0, 2000), sourceDate: today });
+      if (a.ok) { if (a.appended) recorded++; else log(`memory: ${slug} ${a.msg}`); continue; }
+      log(`memory: 决策自动记入 ${slug} 没成功，退回候选：${(a as { msg: string }).msg}`);
+    }
     const r = createProjectCandidate(slug, WORK_SCOPE, {
       text: String(c.text ?? "").slice(0, 1000), evidence: String(c.evidence ?? "").slice(0, 2000), sourceChatId: `digest:${today}`,
     });
     if (r.ok) routed++;
     else { log(`memory: 决策候选分给 ${slug} 没成功，留在当日候选里：${(r as { msg: string }).msg}`); rest.push(c); }
   }
+  if (recorded) log(`memory: ${recorded} 条自己开发记录里的决策自动记入了项目 decisions.md（角色页可撤销）`);
   if (routed) log(`memory: ${routed} 条决策候选分进了项目候选（角色页审）`);
   const cands = rest;
-  if (!cands.length) return { file: null, routed };
+  if (!cands.length) return { file: null, routed, recorded };
 
   const md = [
     "---", `date: ${today}`, "status: pending_review", "---", "",
@@ -169,7 +190,7 @@ export async function extractCandidates(material: string): Promise<{ file: strin
   mkdirSync(join(MEM, "_candidates"), { recursive: true });
   writeFileSync(file, md);
   log(`memory: ${cands.length} 条候选 → ${file}`);
-  return { file, routed };
+  return { file, routed, recorded };
 }
 
 /** 工作/私人项目范围：公司文档（站会/周会/owner 周报/日报）绝不能出现私人项目。
@@ -239,13 +260,14 @@ export async function sweepMemoryChores() {
   try {
     const { listRoles } = await import("./roles.ts");
     const { listProjectCandidates, isBackfilledCandidate } = await import("./project-memory.ts");
-    let n = 0, newest = "", backfilled = 0;
+    let n = 0, newest = "", backfilled = 0, top = { id: "", n: 0 };
     const names: string[] = [];
     for (const r of listRoles()) {
       if (r.type !== "project" || !r.primaryProject || r.conflict) continue;
       const c = listProjectCandidates(r.primaryProject, r.scope);
       if (!c.ok || !c.candidates.length) continue;
       n += c.candidates.length; names.push(r.name);
+      if (c.candidates.length > top.n) top = { id: r.id, n: c.candidates.length };
       backfilled += c.candidates.filter(isBackfilledCandidate).length;
       // 批次标记用最新一条的创建时刻（ISO，按字符串比就是按时间比）——候选 id 是「日期-随机串」，同一天的谁大谁小是随机的
       for (const x of c.candidates) if (x.createdAt > newest) newest = x.createdAt;
@@ -267,9 +289,10 @@ export async function sweepMemoryChores() {
         id, kind: "decide", source: "dispatch",
         title: `项目记忆候选待审（${n} 条）`,
         // 回填的旧账单独点出来：混在日常计数里，看着像每天新攒了几十条，其实是一次性的历史，按来源日期筛出来批量丢就行
-        reason: `在「角色」页对应角色下逐条晋升或丢弃：${names.slice(0, 5).join("、")}${names.length > 5 ? ` 等 ${names.length} 个角色` : ""}` +
+        reason: `点「去审候选」直接打开（角色列表上带数字角标的都有待审）：${names.slice(0, 5).join("、")}${names.length > 5 ? ` 等 ${names.length} 个角色` : ""}` +
           (backfilled ? `；其中 ${backfilled} 条是回填的旧日报决策，可在角色页筛「更早来源」批量丢弃` : ""),
-        ref: {},
+        // 直达候选最多的那个角色的候选区（以前 ref 是空的，只能自己去角色页翻）
+        ref: top.id ? { role_id: top.id } : {},
       });
     }
   } catch (e) { log(`memory: 项目记忆候选巡检失败：${e}`); }

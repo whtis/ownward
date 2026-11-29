@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="cache" path="." />
+    <!-- 看图页分享出去的图（ImageViewer.shareImage）；FileProvider 取最长匹配，分享 URI 落在这个子目录名下 -->
+    <cache-path name="shared_images" path="shared_images/" />
+</paths>

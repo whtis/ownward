@@ -1,7 +1,8 @@
 // 今日会议：lark-cli calendar +agenda（user 身份）。列表 5min 缓存；
 // daemon 每分钟查一次"10 分钟内要开的会"推提醒（按 event_id 去重，跨重启无所谓——会只提醒当天）。
+import { connectorEnabled } from "./connector-config.ts";
 import { notify } from "./notify.ts";
-import { log, run, fmt } from "./util.ts";
+import { cfg, log, run, fmt } from "./util.ts";
 
 export interface Meeting {
   id: string;
@@ -16,6 +17,7 @@ export interface Meeting {
 let cache: { at: number; items: Meeting[] } | null = null;
 
 export async function todayMeetings(force = false): Promise<Meeting[]> {
+  if (!connectorEnabled(cfg, "lark")) return [];
   if (!force && cache && Date.now() - cache.at < 300_000) return cache.items;
   const r = await run(["lark-cli", "calendar", "+agenda", "--as", "user", "--format", "json"], { timeoutMs: 30_000 });
   let data: any[] = [];
@@ -40,6 +42,7 @@ const reminded = new Set<string>();
 
 /** 每分钟由 daemon 调：会前 10 分钟提醒一次 */
 export async function sweepMeetingReminders() {
+  if (!connectorEnabled(cfg, "lark")) return;
   try {
     const now = Date.now();
     for (const m of await todayMeetings()) {

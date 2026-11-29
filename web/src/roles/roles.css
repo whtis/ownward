@@ -1,0 +1,44 @@
+/* 角色页（W4）：列表 / 角色页 / 表单。颜色全走皮肤 token；角色自配色只用于头像（--rc，已过白名单） */
+.nx-roles .nx-rl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 20px; border-bottom: 1px solid var(--border-subtle); }
+.nx-roles .nx-rl-bar .nx-search { flex: 1 1 200px; min-width: 0; }
+.nx-rl-body { display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 32px; max-width: 860px; }
+.nx-rl-sec { display: flex; flex-direction: column; gap: 2px; }
+/* 分组头（DESIGN §6）：2px×12px 竖条 · 11.5/600 名字 · 计数 tertiary；说明靠右 */
+.nx-rl-sec > .nx-picker-sec { justify-content: flex-start; align-items: center; gap: 8px; padding: 8px 8px 6px 4px; }
+.nx-rl-sec > .nx-picker-sec::before { content: ""; flex: none; width: 2px; height: 12px; border-radius: 1px; background: var(--border-strong); }
+.nx-rl-sec > .nx-picker-sec .mono { font-weight: 400; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nx-rl-hint { margin-left: auto; font-weight: 400; font-size: 12px; letter-spacing: 0; }
+.nx-rl-row { width: 100%; text-align: left; }
+.nx-rl-row[data-archived="true"] { opacity: .6; }
+.nx-rl-row .nx-contact-n { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.nx-rl-row .nx-contact-s[data-warn="true"] { color: var(--danger); }
+.nx-tag[data-tone="warn"] { color: var(--attention-ink); }
+.nx-tag[data-tone="bad"] { color: var(--danger); }
+/* 「启用中 / 受管」是平常状态，不是可交互也不是选中：中性色（DESIGN §1.3，强调色只给可交互与选中） */
+.nx-tag[data-tone="ok"] { color: var(--text-secondary); }
+.nx-rl-av { flex: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 9px; background: color-mix(in srgb, var(--rc) 16%, transparent); color: var(--rc); }
+.nx-rl-ic { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.nx-rl-domain, .nx-rl-suggest { display: flex; flex-direction: column; gap: 8px; }
+.nx-rl-suggest-item { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--border-subtle); }
+.nx-rl-card .nx-chips { gap: 4px; }
+.nx-rl-kv { grid-template-columns: 72px minmax(0, 1fr); }
+.nx-rl-prose { white-space: pre-wrap; font-size: 13.5px; line-height: 1.6; color: var(--text-primary); }
+.nx-rl-block { display: flex; flex-direction: column; gap: 8px; }
+.nx-rl-block-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.nx-rl-block-h .nx-link { margin-left: auto; }
+.nx-rl-pcbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.nx-rl-cands { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.nx-rl-cand { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); font-size: 13.5px; }
+.nx-rl-cand-t { display: flex; gap: 8px; align-items: flex-start; }
+.nx-rl-cand-t input { margin-top: 3px; }
+.nx-rl-cand-f { display: flex; align-items: center; gap: 8px; }
+.nx-rl-cand-f .nx-btn { margin-left: auto; }
+.nx-rl-ev summary, .nx-rl-auto summary { cursor: pointer; font-size: 12px; color: var(--text-tertiary); }
+.nx-rl-ev div { margin-top: 4px; padding-left: 10px; border-left: 2px solid var(--border-default); white-space: pre-wrap; color: var(--text-secondary); font-size: 12.5px; }
+.nx-rl-auto { display: flex; flex-direction: column; gap: 8px; }
+.nx-rl-form { padding: 16px 20px 32px; max-width: 720px; }
+.nx-rl-iconopt { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border-subtle); border-radius: 8px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.nx-rl-iconopt[data-on="true"] { border-color: var(--accent); color: var(--accent); background: var(--surface-active); }
+.nx-rl-coloropt { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; background: var(--rc); cursor: pointer; }
+.nx-rl-coloropt[data-on="true"] { border-color: var(--text-primary); }
+@media (max-width: 760px) { .nx-rl-body, .nx-rl-form { padding: 12px 16px 24px; } .nx-roles .nx-rl-bar { padding: 8px 16px; } }

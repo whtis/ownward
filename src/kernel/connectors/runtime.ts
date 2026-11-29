@@ -11,8 +11,8 @@ import {
 } from "./contracts.ts";
 import { ConnectorDataError, ConnectorStore } from "./storage.ts";
 import { ConnectorHostClient } from "./host-client.ts";
-import { LifecycleCapability } from "../extensions/lifecycle.ts";
-import { runExtensionMigration } from "../extensions/migration.ts";
+import { LifecycleCapability } from "./lifecycle.ts";
+import { runExtensionMigration } from "./migration.ts";
 import { emitCoreLog } from "../observability/contracts.ts";
 import { connectorConfig } from "../../connector-config.ts";
 

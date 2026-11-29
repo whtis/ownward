@@ -1,0 +1,425 @@
+// Ownward 主会话（org-main，多角色编排阶段 1 工作包 A）：主助手从一次性 llmJson 分派器换成一条长期存在的 Runner 会话。
+// 全局只有一条（tasks.json 里 kind: "org-main"），第一次说话时才建；cwd 是 vault 根，不开 worktree、永远没有 shell，
+// 只靠 Read / Grep / Glob 看各角色与项目的记忆，靠本文件登记的工具（/mcp/agent）看在岗角色和任务、派活、追加。
+// 和用户的对话仍然只在 data/assistant/thread.jsonl：assistant.ts 把每句话发进来（clientMutationId = assistant:<那句 id>，solo），
+// 再按命令终态把这一轮的最后一句和派发卡投影回线程（sweepOrgMainTurns）；`/api/assistant` 契约不变，只是改成投影。
+//
+// 红线：模型给的 role / task id 只认服务端查表（对不上报错让它先调 list_*，不猜）；模型写的话打 modelInput（红线 4）；
+// 外发永远人工点（它不碰飞书 / 上线 / 合主干，派出去的任务照常逐条审批）。
+// 派发 / 追加记进 data/roles/main-requests.jsonl（同角色主会话一份台账，多一个 userMsgId）：role-main.ts 的 sweepRequests
+// 按命令终态写 reported，assistant.ts 把它投影成主对话里的结论，orgMainOutgoing 在下一句话前告诉 org-main。
+import { readFileSync } from "fs";
+import { basename, join } from "path";
+import { DATA, ROOT, cfg, fmt, log } from "./util.ts";
+import { addTask, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
+import { activeVault } from "./roles.ts";
+import { isArchived } from "./archived-sessions.ts";
+import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/bridge-store.ts";
+import type { SessionInput, SessionMutationResult } from "./kernel/sessions/contracts.ts";
+import type { AssistantMsg, RoleBrief } from "./assistant.ts";
+import { registerAgentTool, loadAgentTools, type ToolCaller } from "./agent-tool-registry.ts";
+import { wrapRoleContext } from "./role-context.ts";
+import { DEDUPE_MS, MainError, ROLE_ACTIVE_LIMIT, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
+import { assistantName } from "./assistant-name.ts";
+import { SessionRepository } from "./sessions/repository.ts";
+import { probeInstalledClis } from "./config/cli-probe.ts";
+import { resolveEngineSpec, type DetectedClisInput } from "./engine-router.ts";
+import { registerRoleProposal, roleProposal, serialRoleProposal } from "./role-proposals.ts";
+
+/** 串行键：和角色 id 不会撞（角色 id 不含 NUL） */
+const ORG_KEY = "\0org-main";
+/** 一条指令的上限（verbatim 不受它限，受 assistant.ts 的 MAX_TEXT） */
+export const INSTRUCTION_MAX = 16_000;
+
+export function orgMainModel(c: { assistant?: { model?: unknown } } = cfg): string {
+  return typeof c.assistant?.model === "string" && c.assistant.model.trim() ? c.assistant.model.trim() : "opus";
+}
+/** CLI 等一次 MCP 工具调用的上限：同步 consult_role 最长 consultTimeoutSec，再留 30 秒给返回 */
+export function orgMainToolTimeoutMs(c: { assistant?: { consultTimeoutSec?: unknown } } = cfg): number {
+  const s = Number(c?.assistant?.consultTimeoutSec);
+  return (Number.isFinite(s) && s > 0 ? s : 300) * 1000 + 30_000;
+}
+export function orgMainTask(tasks: WorkTask[]): WorkTask | undefined {
+  return tasks.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasks.findLast((t) => t.kind === "org-main");
+}
+
+// ---- 依赖（生产走真实实现；单测整份替换，不碰真实 tasks.json / Runner） ----
+export interface OrgMainDeps {
+  root: string;
+  tasks: () => WorkTask[];
+  addTask: (t: WorkTask) => void;
+  removeTask: (id: string) => void;
+  updateTask: (id: string, patch: Partial<WorkTask>) => void;
+  vaultRoot: () => string;
+  sessionOf: (taskId: string) => { id: string; nativeRef: string | null } | null;
+  /** providerId 可选：没给就按引擎缺省回退（生产 realDeps 恒取 roleEngineOf 的结果，注入测试可忽略） */
+  createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" }) => Promise<{ id: string }>;
+  grant: (sessionId: string) => Promise<void>;
+  /** 在岗、无冲突的角色（字段同 assistant.ts roleBriefs） */
+  roles: () => Promise<RoleBrief[]>;
+  /** 能不能 consult_role：有 git 仓库才有主会话（role-main.ts roleRepoDir，和 ensureRoleMain 同一判法） */
+  consultable: (roleId: string) => Promise<boolean>;
+  commands: (sessionId: string) => BridgeCommand[];
+  userMsg: (id: string) => Promise<AssistantMsg | undefined>;
+  images: (m: AssistantMsg | undefined) => Promise<{ media_type: string; data: string }[]>;
+  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
+  /** 流水线任务的追加：不是流水线返回 null；已上线抛错 */
+  pipelineFollowUp: (taskId: string, text: string) => Promise<string | null>;
+  send: (taskId: string, input: SessionInput) => Promise<SessionMutationResult>;
+  archived: (t: WorkTask) => boolean;
+  snapshot: (t: WorkTask) => Promise<any>;
+  detectedClis: () => DetectedClisInput | null;
+}
+const realDeps: OrgMainDeps = {
+  root: DATA,
+  tasks: () => loadTasks(),
+  addTask: (t) => addTask(t),
+  removeTask: (id) => removeTask(id),
+  updateTask: (id, patch) => { updateTask(id, patch); },
+  vaultRoot: () => activeVault().root,
+  sessionOf: (taskId) => { const s = new SessionRepository(DATA).getByTaskId(taskId); return s ? { id: s.id, nativeRef: s.nativeRef ?? null } : null; },
+  createSession: async ({ taskId, cwd, model, effort, providerId }) => {
+    const { createNewSessionService } = await import("./session-service.ts");
+    // providerId 由 ensureOrgMain 经 roleEngineOf 解析后传入；注入的测试 deps 不带就回退到旧缺省值
+    return createNewSessionService([cwd]).create({ taskId, providerId: providerId ?? "claude", cwd, control: "ownward", extraDirs: [], model, ...(effort ? { effort } : {}) }, { roots: [cwd], access: "workspace" });
+  },
+  grant: async (sessionId) => { await loadAgentTools(); grantAgentTools(sessionId, DATA, true, { kind: "org-main", toolTimeoutMs: orgMainToolTimeoutMs() }); },
+  roles: async () => (await import("./assistant.ts")).roleBriefs(),
+  consultable: async () => false,
+  commands: (sessionId) => new SessionRunnerBridgeStore(DATA).list(sessionId),
+  userMsg: async (id) => (await import("./assistant.ts")).assistantUserMsg(id),
+  images: async (m) => (await import("./assistant.ts")).loadAssistantImages(m),
+  dispatch: async (input) => (await import("./dispatch.ts")).dispatchTask({ ...input, ordinary: true }),
+  pipelineFollowUp: async (taskId, text) => { const PR = await import("./pipeline-runner.ts"); const r = PR.pipelineFollowUp(taskId, text); return r ? PR.followUpMessage(r) : null; },
+  send: async (taskId, input) => { const { createSessionService } = await import("./session-service.ts"); return createSessionService(taskId, cfg.architecture?.allowedRoots ?? []).send(taskId, input); },
+  archived: (t) => isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0),
+  snapshot: async (t) => (await import("./command-report.ts")).taskSnapshot(t),
+  detectedClis: () => probeInstalledClis(),
+};
+let deps: OrgMainDeps = realDeps;
+export const orgMainDeps = (): OrgMainDeps => deps;
+export function useOrgMainDepsForTest(patch: Partial<OrgMainDeps> | null): void { deps = patch ? { ...realDeps, ...patch } : realDeps; }
+
+// ---- 建主会话 ----
+/** 全局一条，第一次说话时才建：不发消息、不花 token。已存在就重发一次授权文件（模型 / 超时改了，下次 spawn 生效） */
+export function ensureOrgMain(): Promise<WorkTask> {
+  return serial(ORG_KEY, async () => {
+    const today = fmt(new Date(), "date");
+    const existing = deps.tasks().findLast((t) => t.kind === "org-main" && !(t as any).orgRetired);
+    if (existing) {
+      const s = deps.sessionOf(existing.id);
+      const startedMs = existing.startedAt ? Date.parse(existing.startedAt) : NaN;
+      const startedDay = Number.isFinite(startedMs) ? fmt(new Date(startedMs), "date") : today;
+      const busyNow = s ? deps.commands(s.id).some((c) => !c.terminal && TURN_KINDS.has(c.kind)) : false;
+      if (startedDay === today || busyNow) {
+        if (s) { await deps.grant(s.id); return existing; }
+        const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : "claude";
+        const session = await deps.createSession({ taskId: existing.id, cwd: existing.cwd, model: existing.model, effort: existing.effort, providerId });
+        await deps.grant(session.id);
+        return existing;
+      }
+      deps.updateTask(existing.id, { orgRetired: true } as any);
+      log(`org main rotated for ${today}: retired [${existing.id}] (${startedDay})`);
+    }
+    const spec = resolveEngineSpec({ activeEngine: cfg.activeEngine, dispatchDefaults: cfg.dispatch?.defaults, legacyFallback: { model: orgMainModel() }, detectedClis: deps.detectedClis() });
+    const root = deps.vaultRoot(), model = spec.model, name = assistantName();
+    const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
+    const t: WorkTask = {
+      id, project: basename(root) || "vault", projectDir: root, cwd: root, task: `${name} 主会话`, title: `${name} 主会话`, mode: `${spec.providerId}-bg`, engine: true, kind: "org-main", model, ...(spec.effort ? { effort: spec.effort } : {}),
+      modelInput: true, startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
+    };
+    deps.addTask(t);
+    try {
+      const session = await deps.createSession({ taskId: id, cwd: root, model, ...(spec.effort ? { effort: spec.effort } : {}), providerId: spec.providerId });
+      await deps.grant(session.id);
+    } catch (e) { deps.removeTask(id); throw e; }
+    log(`org main created: [${id}] cwd=${root} model=${model}`);
+    return t;
+  });
+}
+
+// ---- 触发这一轮的那句 user ----
+const TURN_KINDS = new Set(["start-run", "resume-run", "send-input"]);
+const USER_MUTATION = /^assistant:([A-Za-z0-9-]{1,80})(?::[A-Za-z0-9._:-]*)?$/;
+/**
+ * 纯函数：org-main 会话的 bridge 命令 → 正在跑的这一轮是哪句 user 发起的（AssistantMsg.id）。
+ * 规则：取没终结的回合命令（start-run / resume-run / send-input）里最新的一条；它的 clientMutationId 是
+ * `assistant:<id>`（或 `assistant:<id>:<后缀>`，同一句话引出的补充轮）就回 <id>，否则（不是用户的话引起的、没有在跑的）回 null。
+ * consult_role（包 B）用同一规则解 replyTo。
+ */
+export function userMsgIdOf(commands: readonly (Pick<BridgeCommand, "kind" | "terminal" | "clientMutationId" | "createdAt"> & { cursor?: number })[]): string | null {
+  const all = commands.filter((c) => !c.terminal && TURN_KINDS.has(c.kind));
+  if (!all.length) return null;
+  // 主会话的话都是 solo 帧，正常同一时刻只有一条没终结的回合命令。万一有两条（绕过忙时队列的重发），先认已经产出事件的那条：
+  // 调工具（派活 / ask_user）的那一轮一定已经有事件，刚提交、还没开跑的那条 cursor 还是 0——取最新的会把卡挂到下一句名下（评审 L3）
+  const started = all.filter((c) => (c.cursor ?? 0) > 0), live = started.length ? started : all;
+  const cur = live.reduce((a, b) => ((Date.parse(b.createdAt) || 0) >= (Date.parse(a.createdAt) || 0) ? b : a));
+  return USER_MUTATION.exec(cur.clientMutationId || "")?.[1] ?? null;
+}
+export async function turnUser(c: ToolCaller): Promise<AssistantMsg | undefined> {
+  const s = deps.sessionOf(c.mainTask.id);
+  const id = s ? userMsgIdOf(deps.commands(s.id)) : null;
+  if (!id) return undefined;
+  const m = await deps.userMsg(id);
+  return m?.role === "user" ? m : undefined;
+}
+
+// ---- 工具 ----
+const RECENT_MS = 7 * 86400_000;
+export const oneLine = (s: unknown, n: number) => String(s ?? "").split("\n")[0].slice(0, n);
+/** 跨角色的「活」：排除主会话（角色的、Ownward 的）、routine、evolve，只要引擎任务 */
+export const isActivity = (t: WorkTask) => !!t.engine && isWorkTask(t) && t.kind !== "routine" && t.kind !== "evolve";
+const recent = (t: WorkTask, now: number) => t.status === "running" || now - (Date.parse(t.endedAt || t.startedAt) || 0) <= RECENT_MS;
+async function statusOf(t: WorkTask): Promise<string> {
+  let s: any = null;
+  if (t.status === "running" && !t.pipeline) { try { s = await deps.snapshot(t); } catch { /* 读不到就只报任务表里的 */ } }
+  const st = taskStatus(t, s);
+  return st === "空闲" && t.status === "running" && !s ? "进行中" : st;
+}
+export async function roleOf(id: unknown): Promise<RoleBrief> {
+  const roles = await deps.roles(), role = roles.find((r) => r.id === id);
+  if (!role) throw new MainError(`没有在岗角色「${String(id ?? "").slice(0, 64)}」。先调 list_roles，role 原样照抄那里的 id。`);
+  return role;
+}
+const caller = (c: ToolCaller) => { if (c.kind !== "org-main" || c.mainTask.kind !== "org-main") throw new MainError("这个工具只给 Ownward 主会话"); return c; };
+
+export async function listRolesTool(c: ToolCaller): Promise<unknown> {
+  caller(c);
+  const now = Date.now(), tasks = deps.tasks().filter((t) => isActivity(t) && recent(t, now));
+  const roles = await deps.roles();
+  return { roles: await Promise.all(roles.map(async (r) => ({
+    ...r,
+    consultable: await deps.consultable(r.id).catch(() => false),
+    tasks: await Promise.all(tasks.filter((t) => t.roleId === r.id).slice(-5).reverse().map(async (t) => ({ id: t.id, title: oneLine(t.title || t.task, 80), status: await statusOf(t) }))),
+  }))) };
+}
+
+export async function listTasksTool(c: ToolCaller, role?: unknown): Promise<unknown> {
+  caller(c);
+  const r = role === undefined || role === null || role === "" ? null : await roleOf(role);
+  const now = Date.now();
+  const list = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && (!r || t.roleId === r.id) && !deps.archived(t)).slice(-25).reverse();
+  return { tasks: await Promise.all(list.map(async (t) => ({
+    task_id: t.id, title: oneLine(t.title || t.task, 80), role: t.roleId || "", role_name: t.roleName || "", project: t.project, branch: t.branch || "", status: await statusOf(t), started_at: t.startedAt,
+  }))) };
+}
+
+/** verbatim：用触发这一轮的那句 user 全文；否则用模型写的 instruction（≤ INSTRUCTION_MAX） */
+export async function textFor(c: ToolCaller, raw: unknown, verbatim: unknown, field: string): Promise<{ text: string; user?: AssistantMsg }> {
+  const user = await turnUser(c);
+  if (verbatim === true) {
+    if (!user) throw new MainError("verbatim 只能原文照转用户这一轮说的话；这一轮不是用户的一句话引起的，请自己写 " + field + "。");
+    return { text: user.text, user };
+  }
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) throw new MainError(`${field} 不能为空`);
+  if (text.length > INSTRUCTION_MAX) throw new MainError(`${field} 太长（上限 ${INSTRUCTION_MAX} 字）。长材料用 verbatim: true 原文照转`);
+  return { text, user };
+}
+// 卡上作答的那句（user.answers）正文是「模型写的题 → 模型写的选项」：照转了也算模型写的，不能当人的原话（红线 4）
+export const isModelWritten = (text: string, user?: AssistantMsg) => !!user?.answers || text.trim() !== (user?.text ?? "").trim();
+export const sameRequest = (r: MainRequest, org: string, kind: MainRequest["kind"], text: string, now: number, extra: (r: MainRequest) => boolean) =>
+  r.mainTaskId === org && r.kind === kind && r.text === text && r.outcome !== "failed" && extra(r) && now - (Date.parse(r.at) || 0) < DEDUPE_MS;
+
+async function roleRequestChain(user?: AssistantMsg): Promise<{ original: AssistantMsg; ids: Set<string>; messages: AssistantMsg[] } | undefined> {
+  if (!user) return;
+  const ids = new Set([user.id]), messages = [user];
+  if (!user.answers) return { original: user, ids, messages };
+  const { readThread } = await import("./assistant.ts");
+  const cards = readThread(deps.root).filter((m) => m.role === "assistant" && m.askUser);
+  while (user.answers) {
+    const { askId } = user.answers;
+    const parent = cards.find((card) => card.askUser?.id === askId)?.replyTo;
+    if (!parent || ids.has(parent)) return;
+    const message = await deps.userMsg(parent);
+    if (message?.role !== "user" || message.id !== parent) return;
+    ids.add(parent);
+    messages.unshift(message);
+    user = message;
+  }
+  return { original: user, ids, messages };
+}
+async function serialRoute<T>(user: AssistantMsg | undefined, run: () => Promise<T>): Promise<T> {
+  const original = (await roleRequestChain(user))?.original;
+  if (!original) return run();
+  return serialRoleProposal(original.id, deps.root, async () => {
+    if (roleProposal(original.id, deps.root)) throw new MainError("这件事已提出角色建议。请等用户确认，不要另行派发或追加。");
+    return run();
+  });
+}
+export async function proposeRoleTool(c: ToolCaller, args: Record<string, unknown>): Promise<unknown> {
+  caller(c);
+  const turn = await turnUser(c), request = await roleRequestChain(turn);
+  if (!request || !turn) throw new MainError("没有可关联的原始用户消息。不能替用户猜一件事来创建角色。");
+  if (turn.answers && !turn.answers.picks.some((p) => p.labels.includes("都不合适，建新角色"))) throw new MainError("用户未在候选里选择建新角色");
+  const { original: user, ids } = request;
+  return serialRoleProposal(user.id, deps.root, async () => {
+    await guard(c);
+    await deps.roles(); // 目录读失败不能当作没有角色。
+    if (readLedger(deps.root).some((r) => r.mainTaskId === c.mainTask.id && r.userMsgId && ids.has(r.userMsgId))) throw new MainError("这件事已经尝试派发或追加，不能再提建角色并交办");
+    const existing = roleProposal(user.id, deps.root);
+    const p = existing ?? registerRoleProposal(user, c.mainTask.id, args, deps.root, undefined, undefined, request.messages);
+    return { proposal_id: p.id, status: p.status, note: "建议已交给用户确认，不会直接建角色或派活。结束本轮，等用户点卡。" };
+  });
+}
+
+export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unknown>): Promise<unknown> {
+  caller(c);
+  const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const rawRole = optStr(args.role);
+  const zeroRole = !rawRole || rawRole === "none";
+  const role = zeroRole
+    ? { id: "none", name: "直派执行器", dir: optStr(args.dir) }
+    : await roleOf(rawRole);
+  if (optStr(args.dir)) role.dir = optStr(args.dir);
+  const { text, user } = await textFor(c, args.instruction, args.verbatim, "instruction");
+  return serialRoute(user, () => serial(role.id, async () => {
+    await guard(c);
+    const org = c.mainTask.id, now = Date.now(), root = deps.root;
+    const seen = readLedger(root).find((r) => sameRequest(r, org, "start", text, now, (x) => x.roleId === role.id));
+    if (seen?.taskId) return { task_id: seen.taskId, role: role.id, deduped: true, note: "10 分钟内给这个角色开过同样的任务，返回原任务。结论会直接显示给用户，不要轮询" };
+    if (!zeroRole) {
+      const active = deps.tasks().filter((t) => t.roleId === role.id && isActivity(t) && t.status === "running");
+      if (active.length >= ROLE_ACTIVE_LIMIT) throw new MainError(`${role.name} 同时在办已到 ${ROLE_ACTIVE_LIMIT} 个上限：${active.map((t) => `${t.id}「${oneLine(t.title || t.task, 30)}」`).join("、")}。能接着做的用 follow_task，否则告诉用户等一等。`);
+    }
+    const id = newRequestId();
+    appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(user ? { userMsgId: user.id } : {}) }, root);
+    let task: WorkTask;
+    try {
+      const images = await deps.images(user);
+      // 评审 M3：request id 和 modelInput 在建任务时一次写好（透传到 startWork），不是开出来再补——中间崩了 sweep 查不回、红线 4 也漏
+      const explicitEngine = optStr(args.engine) as "claude" | "codex" | "agy" | undefined;
+      const explicitModel = optStr(args.model);
+      const explicitEffort = optStr(args.effort);
+      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...(explicitEngine ? { provider: explicitEngine } : {}), ...(explicitModel ? { model: explicitModel } : {}), ...(explicitEffort ? { effort: explicitEffort } : {}), ...(images.length ? { images } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
+    } catch (e) {
+      const msg = `没派出去（${role.name}）：${String((e as Error)?.message || e).slice(0, 300)}`;
+      // 工具报错它当场就知道了：台账同时记成已读，不在下一句话里再说一遍
+      appendLedger({ ev: "reported", id, outcome: "failed", report: msg, at: new Date().toISOString() }, root);
+      appendLedger({ ev: "read", ids: [id], at: new Date().toISOString() }, root);
+      throw new MainError(msg);
+    }
+    // 老的派发入口（测试注入的 deps）没写上就补一次：生产走 startWork 已经带上了
+    if (task.mainRequestId !== id) deps.updateTask(task.id, { mainRequestId: id, ...(isModelWritten(text, user) ? { modelInput: true } : {}) });
+    appendLedger({ ev: "task", id, taskId: task.id, mutationId: `dispatch:${task.id}`, at: new Date().toISOString() }, root);
+    return { task_id: task.id, role: role.id, note: "结论会直接显示给用户，不要轮询" };
+  }));
+}
+
+export async function followTaskTool(c: ToolCaller, args: Record<string, unknown>): Promise<unknown> {
+  caller(c);
+  const taskId = String(args.task_id ?? "");
+  // 评审 L8：和 list_tasks 同口径（活、7 天内或在跑、未归档），不许往陈年任务 / 接管的会话里追加并打上不可撤销的 modelInput
+  const t = deps.tasks().find((x) => x.id === taskId && isActivity(x) && recent(x, Date.now()));
+  if (!t || deps.archived(t)) throw new MainError(`任务「${taskId.slice(0, 64)}」不存在、已归档、太久没动或不能追加。先调 list_tasks，task_id 原样照抄。`);
+  if (t.pipeline?.released) throw new MainError(`任务 ${t.id} 已经上线，不能再改。新需求用 dispatch_task 开新任务。`);
+  const { text, user } = await textFor(c, args.message, args.verbatim, "message");
+  return serialRoute(user, () => serial(t.roleId || ORG_KEY, async () => {
+    await guard(c);
+    const org = c.mainTask.id, now = Date.now(), root = deps.root;
+    const seen = readLedger(root).find((r) => sameRequest(r, org, "continue", text, now, (x) => x.taskId === t.id));
+    if (seen) return { task_id: t.id, deduped: true, note: "10 分钟内给这个任务发过同样的话，没有再发" };
+    const id = newRequestId(), mutationId = `main:${id}`, at = new Date().toISOString();
+    appendLedger({ ev: "requested", id, roleId: t.roleId || "", mainTaskId: org, kind: "continue", text, at, taskId: t.id, mutationId, ...(user ? { userMsgId: user.id } : {}) }, root);
+    const fail = (msg: string) => { appendLedger({ ev: "reported", id, outcome: "failed", report: msg, title: t.title, at: new Date().toISOString() }, root); appendLedger({ ev: "read", ids: [id], at: new Date().toISOString() }, root); return new MainError(msg); };
+    // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
+    if (isModelWritten(text, user)) deps.updateTask(t.id, { modelInput: true });
+    if (t.pipeline) {
+      try {
+        const note = await deps.pipelineFollowUp(t.id, text);
+        if (note) return { task_id: t.id, note: `${note}${user?.images?.length ? "（流水线追加只收文字，用户附的图没转过去，要告诉用户）" : ""}。走完会直接显示给用户，不要轮询。` };
+      } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
+    }
+    let images: { media_type: string; data: string }[] = [];
+    try { images = await deps.images(user); } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
+    try {
+      const r = await deps.send(t.id, { text, images, clientMutationId: mutationId, solo: true });
+      return { task_id: t.id, queued: !!r?.queued, note: r?.queued ? "对方在忙，已排队，这一轮结束就发出。结论会直接显示给用户，不要轮询。" : "已发送。结论会直接显示给用户，不要轮询。" };
+    } catch (e: any) {
+      if (e?.outcomeUnknown === true) return { task_id: t.id, note: "发送结果未知，不要重发。结论会照常显示。" };
+      throw fail(`没发出去：${String(e?.message || e).slice(0, 300)}`);
+    }
+  }));
+}
+
+// ---- 发话：信封 + 未读结论 ----
+/** 指令：prompts/assistant.md 全文 + 界面上的名字。读不到就抛：没有指令的主会话不该收话（调用方降级到老路径） */
+export function orgMainInstructions(name = assistantName(), read: () => string = () => readFileSync(join(ROOT, "prompts", "assistant.md"), "utf8")): string {
+  const body = read().trim();
+  if (!body) throw new MainError("prompts/assistant.md 是空的");
+  return `${body}\n\n你在界面上的名字是「${name}」（用户可能这样称呼你）。`;
+}
+/** 主会话的话发出去之前：第一轮 / 指令或名字变了带指令信封；有未读结论就带上，commit 时标已读。
+ *  在忙就不带：排队的话会合并成一帧，信封只能在开头；未读留到下一句 */
+function recentCarryOverDigest(root: string): string {
+  try {
+    const raw = readFileSync(join(root, "assistant", "thread.jsonl"), "utf8");
+    const lines = raw.split("\n").filter(Boolean).slice(-12);
+    const items: string[] = [];
+    for (const line of lines) {
+      try {
+        const m = JSON.parse(line);
+        if (!m || typeof m.text !== "string" || m.divider) continue;
+        const tag = m.role === "user" ? "用户" : "主助手";
+        items.push(`- ${tag}：${m.text.replace(/\s+/g, " ").trim().slice(0, 140)}`);
+      } catch { /* skip */ }
+    }
+    if (items.length <= 1) return "";
+    return ["近期主对话摘要（按日轮转续接，仅供背景参考）：", ...items.slice(0, -1)].join("\n");
+  } catch {
+    return "";
+  }
+}
+
+export async function orgMainOutgoing(t: WorkTask, text: string, state: { nativeRef: string | null; busy: boolean }, root = DATA, instructions = orgMainInstructions): Promise<{ text: string; commit: () => void }> {
+  if (state.busy || /^\/\S/.test(text.trim())) return { text, commit: () => {} };
+  const name = assistantName(), body = instructions(name);
+  const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 16);
+  const fresh = !state.nativeRef || t.mainMemoryHash !== hash, unread = unreadReports(t.id, root);
+  if (!fresh && !unread.length) return { text, commit: () => {} };
+  const carry = fresh && !state.nativeRef ? recentCarryOverDigest(root) : "";
+  const parts = [...(fresh ? [body] : []), ...(carry ? [carry] : []), reportsBlock(unread)].filter(Boolean);
+  return {
+    text: wrapRoleContext({ id: "org-main", name, projects: [] }, parts.join("\n\n")) + text,
+    commit: () => {
+      if (fresh) deps.updateTask(t.id, { mainMemoryHash: hash });
+      if (unread.length) appendLedger({ ev: "read", ids: unread.map((r) => r.id), at: new Date().toISOString() }, root);
+    },
+  };
+}
+
+// ---- 登记（模块加载时；/mcp/agent 的 tools/list、tools/call 读注册表） ----
+const RO = { readOnlyHint: true };
+registerAgentTool({ name: "list_roles", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述、consultable（true = 有代码仓库，能 consult_role），以及每个角色在办和最近 7 天的任务（id、标题、状态）。派活、追加、问角色之前先调它，role 只能用这里的 id。",
+  handler: (c) => listRolesTool(c) });
+registerAgentTool({ name: "list_tasks", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: { role: { type: "string", description: "只看这个角色的（list_roles 里的 id）；不填看全部" } }, additionalProperties: false },
+  description: "列出最近的任务（在办和最近 7 天，新的在前）：task_id、标题、角色、项目、分支、状态（进行中 / 等用户批准 / 空闲 / 流水线状态…）。用户说「刚才那个」「那个任务」时先调它找 task_id。",
+  handler: (c, a) => listTasksTool(c, a.role) });
+registerAgentTool({ name: "propose_role", kinds: ["org-main"],
+  inputSchema: { type: "object", properties: {
+    kind: { type: "string", enum: ["domain", "owner"] }, name: { type: "string", maxLength: 30 }, description: { type: "string", maxLength: 200 },
+    scope: { type: "string", enum: ["work", "private"] }, dispatch: { type: "boolean" }, project_dir: { type: "string" },
+  }, required: ["kind", "name", "description", "dispatch"], additionalProperties: false },
+  description: "只提交一份待确认的角色建议，不创建角色、不派活。仅确有长期缺口、用户明确要建，或用户在候选里选择「都不合适，建新角色」时调用。领域角色用 domain，scope 不明则省略；明确的 Git 仓库 Owner 用 owner，project_dir 必须是已知的授权仓库路径。dispatch=true 给创建并交办/只做这次的选项；只要建角色用 false。调用后结束本轮，等用户点卡。",
+  handler: (c, a) => proposeRoleTool(c, a) });
+registerAgentTool({ name: "dispatch_task", kinds: ["org-main"],
+  inputSchema: { type: "object", properties: {
+    role: { type: "string", description: "接活的角色 id（list_roles 原样照抄；Day-1 尚无角色时可传 'none' 配合 dir 直接执行）" },
+    dir: { type: "string", description: "可选：工作目录绝对路径（role='none' 开箱直跑或覆盖角色默认目录时使用）" },
+    instruction: { type: "string", description: "写给角色的任务说明：背景、要做到什么、怎么算做完。对方看不到你们的对话。上限 16000 字" },
+    verbatim: { type: "boolean", description: "true = 把用户这一轮的原话一字不改转过去（长材料用它，不要概括），instruction 可省略" },
+    engine: { type: "string", enum: ["agy", "claude", "codex"], description: "可选：单次显式指定执行引擎（覆盖全局活跃档位与角色默认；未指定时自动跟随当前活跃引擎）" },
+    model: { type: "string", description: "可选：单次显式指定模型（如 opus / sonnet / gemini-4-carbon / gpt-5.6-sol）" },
+    effort: { type: "string", description: "可选：单次显式指定思考深度（low / medium / high / xhigh / max）" },
+  }, additionalProperties: false },
+  description: "给一个角色派新任务：独立会话，git 仓库照常开 worktree；权限档跟派发默认值（bypass 且 allowFullAccess 开着就全放行，不逐条审批）。用户这一轮附的图会自动转过去。立刻返回 task_id。结论会直接显示给用户，用户下次说话时你也会知道，不要轮询、不要等。同一角色同时在办最多 3 个。",
+  handler: (c, a) => dispatchTaskTool(c, a) });
+registerAgentTool({ name: "follow_task", kinds: ["org-main"],
+  inputSchema: { type: "object", properties: {
+    task_id: { type: "string", description: "已有任务的 id（list_tasks / list_roles 原样照抄）" },
+    message: { type: "string", description: "追加给它的话，上限 16000 字" },
+    verbatim: { type: "boolean", description: "true = 把用户这一轮的原话一字不改转过去，message 可省略" },
+  }, required: ["task_id"], additionalProperties: false },
+  description: "把一句话追加到已有任务（用户明确在说那个任务：「刚才那个再加个测试」）。对方在忙就排队；流水线任务从「修改」重新走，已上线的不能再改（开新任务）。立刻返回，结论直接显示给用户，不要轮询。",
+  handler: (c, a) => followTaskTool(c, a) });

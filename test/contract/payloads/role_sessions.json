@@ -1,0 +1,178 @@
+{
+  "ok": true,
+  "items": [
+    {
+      "id": "20261104-ctmq",
+      "project": "project",
+      "title": "Multi ask fixture",
+      "askTitle": "Multi ask fixture",
+      "roleName": "fixture",
+      "kind": "role-main",
+      "mode": "claude-bg",
+      "backend": "claude",
+      "providerId": "claude",
+      "status": "exited",
+      "exitCode": 0,
+      "uncertain": false,
+      "runnerState": {
+        "pending": [],
+        "turn": "idle"
+      },
+      "startedAt": "2026-11-04T08:59:15.000Z",
+      "lastAt": 1793782780000,
+      "msgs": 4,
+      "userMsgs": 2,
+      "last": "第 2 问的回答",
+      "archived": false,
+      "roleColor": "#3a7bd5"
+    },
+    {
+      "id": "20261104-ctrt",
+      "project": "project",
+      "title": "契约快照预置任务",
+      "askTitle": "契约快照预置任务",
+      "roleName": "fixture",
+      "roleId": "fixture",
+      "mode": "claude-bg",
+      "backend": "claude",
+      "providerId": "claude",
+      "status": "exited",
+      "exitCode": 0,
+      "uncertain": false,
+      "runnerState": {
+        "pending": [],
+        "turn": "idle"
+      },
+      "startedAt": "2026-11-04T08:59:00.000Z",
+      "lastAt": 1793782770000,
+      "msgs": 2,
+      "userMsgs": 1,
+      "last": "契约快照预置回答",
+      "archived": false,
+      "roleColor": "#3a7bd5"
+    },
+    {
+      "id": "20261104-ctpl",
+      "project": "project",
+      "title": "契约快照流水线任务",
+      "askTitle": "契约快照流水线任务",
+      "mode": "claude-bg",
+      "backend": "claude",
+      "providerId": "claude",
+      "status": "running",
+      "uncertain": false,
+      "runnerState": {
+        "pending": [],
+        "turn": "running"
+      },
+      "startedAt": "2026-11-04T08:59:10.000Z",
+      "lastAt": 1793782750000,
+      "msgs": 2,
+      "userMsgs": 1,
+      "last": "契约快照预置回答",
+      "pipeline": {
+        "status": "running",
+        "nodes": [
+          {
+            "stage": "triage",
+            "label": "判断",
+            "state": "running",
+            "n": 1,
+            "model": "sonnet"
+          },
+          {
+            "stage": "plan",
+            "label": "方案",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "planReview",
+            "label": "方案评审",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "implement",
+            "label": "实现",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "test",
+            "label": "自测",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "review",
+            "label": "评审",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "fix",
+            "label": "修改",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "verify",
+            "label": "verify",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "ship",
+            "label": "推分支 / PR",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "ci",
+            "label": "CI",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "stage",
+            "label": "预发布",
+            "state": "pending",
+            "n": 0
+          },
+          {
+            "stage": "release",
+            "label": "待上线",
+            "state": "pending",
+            "n": 0
+          }
+        ]
+      },
+      "archived": false
+    }
+  ],
+  "nextCursor": null,
+  "total": 3,
+  "independentTotal": 2,
+  "roles": [
+    {
+      "roleId": "",
+      "roleName": "",
+      "total": 2,
+      "running": 1,
+      "pending": 0,
+      "lastAt": 1793782780000,
+      "last": "第 2 问的回答",
+      "activeTaskId": "20261104-ctpl"
+    },
+    {
+      "roleId": "fixture",
+      "roleName": "fixture",
+      "total": 1,
+      "running": 0,
+      "pending": 0,
+      "lastAt": 1793782770000,
+      "last": "契约快照预置回答"
+    }
+  ]
+}

@@ -1,0 +1,499 @@
+package ai.ownward.app
+
+import ai.ownward.app.data.DEFAULT_TOP_LEVEL_ROOT
+import ai.ownward.app.data.ServerConfig
+import ai.ownward.app.data.normalizeTopLevelRoot
+import ai.ownward.app.ui.ApprovalBar
+import ai.ownward.app.ui.ApprovalBottomSheet
+import ai.ownward.app.ui.ApprovalCenter
+import ai.ownward.app.ui.AssistantScreen
+import ai.ownward.app.ui.DispatchScreen
+import ai.ownward.app.ui.DraftScreen
+import ai.ownward.app.ui.LocalBottomBarPadding
+import ai.ownward.app.ui.LocalHazeState
+import ai.ownward.app.ui.MoreScreen
+import ai.ownward.app.ui.NewPickerSheet
+import ai.ownward.app.ui.NoteDetailScreen
+import ai.ownward.app.ui.NotesScreen
+import ai.ownward.app.ui.ObserveScreen
+import ai.ownward.app.ui.Poller
+import ai.ownward.app.ui.RoleHubScreen
+import ai.ownward.app.ui.RolesScreen
+import ai.ownward.app.ui.SettingsScreen
+import ai.ownward.app.ui.SetupScreen
+import ai.ownward.app.ui.SourcesScreen
+import ai.ownward.app.ui.TaskDetailScreen
+import ai.ownward.app.ui.TodayScreen
+import ai.ownward.app.ui.WorkScreen
+import ai.ownward.app.ui.glassBar
+import ai.ownward.app.ui.needsYouBadgeCount
+import ai.ownward.app.ui.theme.OwnwardTheme
+import ai.ownward.app.ui.tr
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Today
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private val pendingLink = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) pendingLink.value = intent?.data?.toString()
+        setContent {
+            OwnwardTheme {
+                Root(
+                    restoringActivityState = savedInstanceState != null,
+                    link = pendingLink.value,
+                    onLinkConsumed = { pendingLink.value = null },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.toString()?.let { pendingLink.value = it }
+    }
+}
+
+@Composable
+private fun Root(restoringActivityState: Boolean, link: String?, onLinkConsumed: () -> Unit) {
+    val app = LocalContext.current.applicationContext as App
+    val config by app.settings.config.collectAsState(initial = null)
+    var topLevelRoot by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(app.settings) {
+        if (topLevelRoot == null) topLevelRoot = app.settings.topLevelRoot.first()
+    }
+    when {
+        config == null || topLevelRoot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        !config!!.configured -> SetupScreen(app.settings)
+        else -> MainShell(app, config!!, topLevelRoot!!, restoringActivityState, link, onLinkConsumed)
+    }
+}
+
+private data class Tab(val route: String, val label: String, val icon: @Composable () -> Unit)
+
+/** V4 定稿的底部四个 tab：主对话（默认首页）/ 事项 / 今日 / 更多 */
+internal val TAB_ROUTES = listOf("assistant", "work", "today", "more")
+
+internal fun topLevelRootForRoute(route: String?): String? = when (route) {
+    "assistant", ASSISTANT_ROUTE -> "assistant"
+    "work", "dispatch", "dispatchRole/{role}",
+    "task/{id}", TASK_ROUTE, "observe?id={id}&task={task}", DRAFT_ROUTE -> "work"
+    "today" -> "today"
+    "more", "roles", "roleHub/{role}", "notes", "noteDetail?path={path}", "sources", "settings" -> "more"
+    else -> null
+}
+
+internal const val TASK_ROUTE = "task/{id}?thread={thread}&view={view}&focus={focus}"
+internal const val ASSISTANT_ROUTE = "assistant?focus={focus}"
+internal const val DRAFT_ROUTE = "draft?target={target}&name={name}&sub={sub}"
+
+internal fun navigationGraphRoot(initialTopLevelRoot: String): String =
+    normalizeTopLevelRoot(initialTopLevelRoot)
+
+@Composable
+private fun MainShell(
+    app: App,
+    config: ServerConfig,
+    initialTopLevelRoot: String,
+    @Suppress("UNUSED_PARAMETER") restoringActivityState: Boolean,
+    link: String?,
+    onLinkConsumed: () -> Unit,
+) {
+    val nav: NavHostController = rememberNavController()
+    val client = app.client(config)
+    val graphRoot = navigationGraphRoot(initialTopLevelRoot)
+    val approvalCenter = remember(client) { ApprovalCenter(client) }
+    var workBadgeCount by remember { mutableStateOf(0) }
+    val pendingSessionIds = remember(approvalCenter.pending) {
+        approvalCenter.pending.map { it.sessionId.ifEmpty { it.taskId } }
+    }
+    val totalNeeds = maxOf(workBadgeCount, pendingSessionIds.filter { it.isNotEmpty() }.toSet().size)
+
+    val tabs = listOf(
+        Tab("assistant", tr("主对话", "Assistant")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
+        Tab("work", tr("事项", "Work")) {
+            BadgedBox(badge = { if (totalNeeds > 0) Badge { Text(totalNeeds.toString()) } }) {
+                Icon(Icons.Filled.Work, null)
+            }
+        },
+        Tab("today", tr("今日", "Today")) { Icon(Icons.Filled.Today, null) },
+        Tab("more", tr("更多", "More")) { Icon(Icons.Filled.Apps, null) },
+    ).also { check(it.map(Tab::route) == TAB_ROUTES) }
+
+    LaunchedEffect(link) {
+        val l = link ?: return@LaunchedEffect
+        val route = parseAppLink(l)?.let(::appRouteNav)
+        if (route in TAB_ROUTES) nav.navigate(route!!) {
+            popUpTo(graphRoot) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        } else if (route != null) nav.navigate(route)
+        onLinkConsumed()
+    }
+
+    val backStack by nav.currentBackStackEntryAsState()
+    val currentRoute = backStack?.destination?.route
+    val currentTopLevelRoot = topLevelRootForRoute(currentRoute)
+    LaunchedEffect(currentTopLevelRoot) {
+        currentTopLevelRoot?.let { app.settings.saveTopLevelRoot(it) }
+    }
+    val showBottomBar = currentRoute in tabs.map { it.route }
+    val hazeState = remember { HazeState() }
+    val scope = rememberCoroutineScope()
+    var showApprovalSheet by remember { mutableStateOf(false) }
+    var showNewSheet by remember { mutableStateOf(false) }
+    var focusWorkId by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+
+    Poller(key = "main-approval-center") { approvalCenter.tick() }
+    Poller(key = "main-work-badge") {
+        runCatching { client.workItems() }.onSuccess { payload ->
+            workBadgeCount = needsYouBadgeCount(payload.items, pendingSessionIds)
+        }
+        30_000L
+    }
+
+    val suppressedTaskId = if (currentRoute == TASK_ROUTE) backStack?.arguments?.getString("id") else null
+    val visibleApprovals = remember(approvalCenter.pending, suppressedTaskId) {
+        approvalCenter.pending.filter { it.taskId != suppressedTaskId && it.sessionId != suppressedTaskId }
+    }
+    val currentSuppressed by androidx.compose.runtime.rememberUpdatedState(suppressedTaskId)
+    LaunchedEffect(client) {
+        while (true) {
+            try {
+                client.events().collect { (ev, data) ->
+                    if (ev != "decision") return@collect
+                    val fresh = approvalCenter.onDecisionEvent(data) ?: return@collect
+                    if (fresh.taskId == currentSuppressed || fresh.sessionId == currentSuppressed) return@collect
+                    notifyNewDecision(context, ai.ownward.app.ui.pendingSentence(fresh))
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            kotlinx.coroutines.delay(3000)
+        }
+    }
+
+    CompositionLocalProvider(LocalHazeState provides hazeState) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                if (showBottomBar) NavigationBar(
+                    containerColor = Color.Transparent,
+                    modifier = Modifier.glassBar(),
+                ) {
+                    tabs.forEach { tab ->
+                        NavigationBarItem(
+                            selected = currentRoute == tab.route,
+                            onClick = {
+                                if (currentRoute != tab.route) nav.navigate(tab.route) {
+                                    popUpTo(graphRoot) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
+                            icon = tab.icon,
+                            label = { Text(tab.label) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                        )
+                    }
+                }
+            },
+        ) { padding ->
+            CompositionLocalProvider(LocalBottomBarPadding provides padding.calculateBottomPadding()) {
+                Column(Modifier.fillMaxSize()) {
+                    ApprovalBar(
+                        items = visibleApprovals,
+                        canQuickApprove = approvalCenter::canQuickApprove,
+                        onQuickApprove = { d ->
+                            scope.launch {
+                                approvalCenter.quickApprove(d)?.let { msg ->
+                                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        onExpand = { showApprovalSheet = true },
+                        modifier = Modifier.statusBarsPadding(),
+                    )
+                    Box(Modifier.weight(1f)) {
+                        NavHost(
+                            navController = nav,
+                            startDestination = graphRoot,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            composable("assistant") {
+                                AssistantScreen(
+                                    client = client,
+                                    focusKey = null,
+                                    onBack = null,
+                                    onOpenTask = { nav.navigate(taskRoute(it)) },
+                                    onSelfDispatch = { nav.navigate("dispatch") },
+                                    onNewTask = { showNewSheet = true },
+                                )
+                            }
+                            composable("work") {
+                                WorkScreen(
+                                    client = client,
+                                    onOpenTask = { nav.navigate("task/$it") },
+                                    onNewTask = { showNewSheet = true },
+                                    onOpenAssistant = { key -> nav.navigate(if (key.isEmpty()) "assistant" else "assistant?focus=" + navEnc(key)) },
+                                    pendingSessionIds = pendingSessionIds,
+                                    highlightId = focusWorkId,
+                                    onHighlightShown = { focusWorkId = null },
+                                    onOpenThread = { id, n -> nav.navigate("task/$id?thread=$n") },
+                                )
+                            }
+                            composable("today") {
+                                TodayScreen(
+                                    client = client,
+                                    onOpenTask = { nav.navigate(taskRoute(it)) },
+                                    onOpenSettings = { nav.navigate("settings") },
+                                )
+                            }
+                            composable("more") {
+                                MoreScreen(
+                                    onOpenRoles = { nav.navigate("roles") },
+                                    onOpenNotes = { nav.navigate("notes") },
+                                    onOpenSources = { nav.navigate("sources") },
+                                    onOpenSettings = { nav.navigate("settings") },
+                                )
+                            }
+                            composable("notes") {
+                                NotesScreen(
+                                    client = client,
+                                    onBack = { nav.popBackStack() },
+                                    onOpenNote = { p -> nav.navigate("noteDetail?path=" + Uri.encode(p)) },
+                                )
+                            }
+                            composable(
+                                "noteDetail?path={path}",
+                                arguments = listOf(navArgument("path") { type = NavType.StringType; nullable = true; defaultValue = null }),
+                            ) { entry ->
+                                NoteDetailScreen(
+                                    client = client,
+                                    path = entry.arguments?.getString("path").orEmpty(),
+                                    onBack = { nav.popBackStack() },
+                                )
+                            }
+                            composable("sources") {
+                                SourcesScreen(
+                                    client = client,
+                                    onBack = { nav.popBackStack() },
+                                    onOpenObserve = { ccId, taskId ->
+                                        val q = buildList {
+                                            if (!ccId.isNullOrEmpty()) add("id=${Uri.encode(ccId)}")
+                                            if (!taskId.isNullOrEmpty()) add("task=${Uri.encode(taskId)}")
+                                        }.joinToString("&")
+                                        nav.navigate("observe" + if (q.isEmpty()) "" else "?$q")
+                                    },
+                                )
+                            }
+                            composable("roles") {
+                                RolesScreen(
+                                    client = client,
+                                    onBack = { nav.popBackStack() },
+                                    onDispatchRole = { nav.navigate("roleHub/${Uri.encode(it)}") },
+                                )
+                            }
+                            composable("roleHub/{role}") { entry ->
+                                RoleHubScreen(
+                                    client = client,
+                                    roleId = entry.arguments?.getString("role").orEmpty(),
+                                    onBack = { nav.popBackStack() },
+                                    onOpenTask = { nav.navigate(taskRoute(it)) },
+                                    onOpenDispatchRole = { r -> nav.navigate("dispatchRole/${Uri.encode(r)}") },
+                                )
+                            }
+                            composable("dispatchRole/{role}") { entry ->
+                                DispatchScreen(
+                                    client = client,
+                                    onBack = { nav.popBackStack() },
+                                    onDispatched = { id ->
+                                        nav.navigate("task/$id") { popUpTo("dispatchRole/{role}") { inclusive = true } }
+                                    },
+                                    initialRole = entry.arguments?.getString("role"),
+                                )
+                            }
+                            composable(
+                                "observe?id={id}&task={task}",
+                                arguments = listOf("id", "task").map { k ->
+                                    navArgument(k) { type = NavType.StringType; nullable = true; defaultValue = null }
+                                },
+                            ) { entry ->
+                                ObserveScreen(
+                                    client = client,
+                                    ccId = entry.arguments?.getString("id"),
+                                    taskId = entry.arguments?.getString("task"),
+                                    onBack = { nav.popBackStack() },
+                                    onAdopted = { id ->
+                                        nav.navigate("task/$id") { popUpTo("observe?id={id}&task={task}") { inclusive = true } }
+                                    },
+                                )
+                            }
+                            composable("dispatch") {
+                                DispatchScreen(
+                                    client = client,
+                                    onBack = { nav.popBackStack() },
+                                    onDispatched = { id ->
+                                        nav.navigate("task/$id") { popUpTo("dispatch") { inclusive = true } }
+                                    },
+                                )
+                            }
+                            composable(
+                                TASK_ROUTE,
+                                arguments = listOf("thread", "view", "focus").map { k ->
+                                    navArgument(k) { type = NavType.StringType; nullable = true; defaultValue = null }
+                                },
+                            ) { entry ->
+                                androidx.compose.runtime.key(entry.arguments?.getString("id"), entry.arguments?.getString("view"), entry.arguments?.getString("focus")) {
+                                    TaskDetailScreen(
+                                        client = client,
+                                        taskId = entry.arguments?.getString("id") ?: "",
+                                        onBack = { nav.popBackStack() },
+                                        threadIndex = entry.arguments?.getString("thread")?.toIntOrNull(),
+                                        initialView = entry.arguments?.getString("view"),
+                                        focusRequestId = entry.arguments?.getString("focus"),
+                                    )
+                                }
+                            }
+                            composable(
+                                ASSISTANT_ROUTE,
+                                arguments = listOf(navArgument("focus") { type = NavType.StringType; nullable = true; defaultValue = null }),
+                            ) { entry ->
+                                AssistantScreen(
+                                    client = client,
+                                    focusKey = entry.arguments?.getString("focus"),
+                                    onBack = { nav.popBackStack() },
+                                    onOpenTask = { nav.navigate(taskRoute(it)) },
+                                    onSelfDispatch = { nav.navigate("dispatch") },
+                                )
+                            }
+                            composable(
+                                DRAFT_ROUTE,
+                                arguments = listOf("target", "name", "sub").map { k ->
+                                    navArgument(k) { type = NavType.StringType; nullable = true; defaultValue = null }
+                                },
+                            ) { entry ->
+                                val target = entry.arguments?.getString("target") ?: "assistant"
+                                DraftScreen(
+                                    client = client,
+                                    target = target,
+                                    name = entry.arguments?.getString("name") ?: "Ownward",
+                                    sub = entry.arguments?.getString("sub").orEmpty(),
+                                    onBack = { nav.popBackStack() },
+                                    onSent = { id ->
+                                        focusWorkId = id ?: ""
+                                        if (!nav.popBackStack("work", false)) nav.navigate("work") {
+                                            popUpTo(graphRoot) { saveState = true }
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                )
+                            }
+                            composable("settings") {
+                                SettingsScreen(app = app, config = config, onBack = { nav.popBackStack() })
+                            }
+                        }
+                    }
+                }
+            }
+            if (showApprovalSheet) {
+                ApprovalBottomSheet(
+                    center = approvalCenter,
+                    items = visibleApprovals,
+                    onOpenTask = { d ->
+                        showApprovalSheet = false
+                        nav.navigate(taskRoute(d.taskId.ifEmpty { d.sessionId }, focus = d.requestId))
+                    },
+                    onDismiss = { showApprovalSheet = false },
+                )
+            }
+            if (showNewSheet) {
+                NewPickerSheet(
+                    client = client,
+                    onPick = { c ->
+                        showNewSheet = false
+                        when {
+                            c.key == "assistant" -> nav.navigate("assistant") {
+                                popUpTo(graphRoot) { saveState = true }
+                                launchSingleTop = true
+                            }
+                            c.key == "dir" -> nav.navigate("dispatch")
+                            else -> nav.navigate("draft?target=" + navEnc(c.key) + "&name=" + navEnc(c.name) + "&sub=" + navEnc(c.sub))
+                        }
+                    },
+                    onDismiss = { showNewSheet = false },
+                )
+            }
+        }
+    }
+}
+
+private fun notifyNewDecision(context: android.content.Context, text: String) {
+    runCatching {
+        val vib = if (android.os.Build.VERSION.SDK_INT >= 31)
+            (context.getSystemService(android.content.Context.VIBRATOR_MANAGER_SERVICE) as android.os.VibratorManager).defaultVibrator
+        else @Suppress("DEPRECATION") (context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator)
+        if (android.os.Build.VERSION.SDK_INT >= 26) vib.vibrate(android.os.VibrationEffect.createOneShot(60, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+        else @Suppress("DEPRECATION") vib.vibrate(60)
+    }
+    android.widget.Toast.makeText(context, text.ifEmpty { tr("有一条新的审批等你", "A new approval is waiting for you") }, android.widget.Toast.LENGTH_SHORT).show()
+}

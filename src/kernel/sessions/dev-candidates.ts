@@ -1,9 +1,10 @@
 import { randomBytes } from "crypto";
 import { realpathSync, statSync } from "fs";
 import { inspectCcSessionFile, type CcSessionMeta } from "../../cc-sessions.ts";
-import { inspectCodexSessionFile, type CodexMeta } from "../../codex-sessions.ts";
+import { findCodexSessionFresh, type CodexMeta } from "../../codex-sessions.ts";
+import { findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
 
-export type CandidateProvider = "claude" | "codex" | "codebuddy";
+export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy";
 type FileIdentity = { dev: number; ino: number; mtimeMs: number; size: number };
 type PrivateCandidate = {
   token: string; provider: CandidateProvider; nativeId: string; path: string; home?: string;
@@ -26,10 +27,16 @@ const sameIdentity = (a: FileIdentity, b: FileIdentity) => a.dev === b.dev && a.
  * Raw provider homes, native ids and transcript paths never cross this boundary. */
 export class DevSessionCandidateAuthority {
   private readonly entries = new Map<string, PrivateCandidate>();
-  constructor(private readonly ttlMs = 120_000, private readonly now = () => Date.now()) {}
+  constructor(
+    private readonly ttlMs = 120_000,
+    private readonly now = () => Date.now(),
+    private readonly resolveCodex = findCodexSessionFresh,
+    private readonly resolveAgy = findAgySessionFresh,
+  ) {}
 
   issueClaude(meta: CcSessionMeta, path: string): string { return this.issue("claude", meta.id.split("/").pop() || "", path, undefined, meta); }
   issueCodex(meta: CodexMeta, path: string): string { return this.issue("codex", meta.rolloutId, path, meta.home, meta); }
+  issueAgy(meta: AgyMeta, path: string): string { return this.issue("agy", meta.conversationId, path, undefined, meta); }
 
   private issue(provider: CandidateProvider, nativeId: string, rawPath: string, home: string | undefined, meta: CcSessionMeta): string {
     const path = realpathSync(rawPath), file = identity(path), now = this.now();
@@ -51,15 +58,31 @@ export class DevSessionCandidateAuthority {
     try {
       before = identity(entry.path);
       if (!sameIdentity(before, entry.identity)) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话文件已变化，请刷新后重试");
-      fresh = entry.provider === "claude" ? inspectCcSessionFile(entry.path, entry.nativeId) : inspectCodexSessionFile(entry.path, entry.home || "");
+      if (entry.provider === "codex") {
+        const latest = this.resolveCodex(`cdx:${entry.home}:${entry.nativeId}`);
+        if (latest?.meta.active) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话正被其他端驱动，空闲后再接管");
+        if (!latest || realpathSync(latest.path) !== entry.path) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话状态已变化，请刷新后重试");
+        fresh = latest.meta;
+      } else if (entry.provider === "agy") {
+        const latest = this.resolveAgy(`agy:${entry.nativeId}`);
+        if (latest?.meta.active) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "该 Antigravity 会话正在其他终端运行，等本轮结束后再接管");
+        if (!latest || realpathSync(latest.path) !== entry.path) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话状态已变化，请刷新后重试");
+        fresh = latest.meta;
+      } else {
+        fresh = inspectCcSessionFile(entry.path, entry.nativeId);
+      }
       after = identity(entry.path);
     } catch (error) {
       if (error instanceof DevSessionCandidateError) throw error;
       throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话状态已变化，请刷新后重试");
     }
-    if (!sameIdentity(before, after) || !sameIdentity(after, entry.identity) || fresh.cwd !== entry.cwd || fresh.active !== entry.active || fresh.active)
-      throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", fresh.active ? "会话正被其他端驱动，空闲后再接管" : "会话状态已变化，请刷新后重试");
-    const nativeId = entry.provider === "codex" ? (fresh as CodexMeta).rolloutId : fresh.id.split("/").pop() || "";
+    if (!sameIdentity(before, after) || !sameIdentity(after, entry.identity) || fresh.cwd !== entry.cwd || fresh.active !== entry.active || fresh.active) {
+      const activeMsg = entry.provider === "agy" ? "该 Antigravity 会话正在其他终端运行，等本轮结束后再接管" : "会话正被其他端驱动，空闲后再接管";
+      throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", fresh.active ? activeMsg : "会话状态已变化，请刷新后重试");
+    }
+    const nativeId = entry.provider === "codex" ? (fresh as CodexMeta).rolloutId
+      : entry.provider === "agy" ? (fresh as AgyMeta).conversationId
+      : fresh.id.split("/").pop() || "";
     if (!nativeId || nativeId !== entry.nativeId) throw new DevSessionCandidateError("DEV_SESSION_DISCOVERY_STALE", "会话身份已变化，请刷新后重试");
     return Object.freeze({ provider: entry.provider, nativeId, cwd: entry.cwd, ...(entry.home ? { home: entry.home } : {}), project: fresh.project, title: fresh.title });
   }

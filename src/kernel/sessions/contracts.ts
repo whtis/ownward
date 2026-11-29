@@ -7,7 +7,7 @@ export function parseSessionMigrationMode(value: unknown): "off" | "runner" { if
 /** Runner canary is stable by persisted task identity. Empty allowlist means all tasks when mode=runner. */
 export function validateSessionRunnerTaskIds(value: unknown): string[] { if (value === undefined) return []; if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !id)) throw new Error("sessionRunnerTaskIds 必须是字符串数组"); return [...new Set(value)]; }
 export function effectiveSessionMigrationMode(value: unknown, identities: string | readonly string[], allowlist: unknown): "off" | "runner" { const mode = parseSessionMigrationMode(value), ids = Array.isArray(identities) ? identities : [identities], allowed = validateSessionRunnerTaskIds(allowlist); if (mode !== "runner") return mode; if (!allowed.length) return "runner"; return ids.some((id) => allowed.includes(id)) ? "runner" : "off"; }
-export interface SessionInput { text: string; images?: DevImage[]; clientMutationId?: string; }
+export interface SessionInput { text: string; images?: DevImage[]; clientMutationId?: string; /** 独占一帧、不接走挂起的回合：要能按 clientMutationId 查到它对应的那条命令 */ solo?: boolean; }
 export interface KernelSessionGrants { roots: string[]; access: KernelGrantedAccess; }
 export interface KernelSessionDto {
   id: string; providerId: SessionProviderId; nativeRef: string | null; cwd: string;
@@ -30,6 +30,10 @@ export interface KernelSessionState {
   resume: { id: string; tool: string; cmd: string } | null;
   queued?: unknown[]; plan?: unknown[]; tokens?: unknown; model?: string; effort?: string; commands?: string[];
   ctxTokens?: number; ctxWindow?: number; lastActivityAt?: number; fullAccess?: boolean;
+  /** 主线程已答完、挂着等后台子代理汇报（看门狗不能当卡住打断，打断会连后台任务一起停掉） */
+  awaitingBackground?: boolean;
+  /** 会话审批档位（kernel/approval）：ask = 策略能答的策略答、其余问人；never = 每条都问人；all-access = CLI 级全部放行（同 fullAccess） */
+  approvalMode?: "ask" | "never" | "all-access";
   stale?: boolean; errorCode?: string;
   operability?: "active" | "read-only"; archiveState?: "orphaned-task-link";
   handoff?: { predecessorId?: string; at: string; reason?: string; currentProviderId: SessionProviderId };
@@ -43,13 +47,13 @@ export interface SessionService {
   adopt(input: { taskId: string; providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd: string; control?: AgentControl }, grants: KernelSessionGrants): Promise<KernelSessionDto>;
   state(id: string): Promise<KernelSessionState>;
   send(id: string, input: SessionInput): Promise<SessionMutationResult>;
-  /** 撤回一条还没发出的排队消息（按稳定 id，绝不按下标）。 */
+  /** 撤回一条还没发出的排队消息（按稳定 id，绝不按下标——见 SELF.md 规则 11） */
   removeQueued(id: string, queueId: string): Promise<{ removed: boolean; queued: unknown[] }>;
   resume(id: string, input: SessionInput): Promise<SessionMutationResult>;
-  interrupt(id: string): Promise<SessionMutationResult | void>;
-  respondApproval(id: string, requestId: string, response: { allow: boolean; message?: string; remember?: "session" | "global" | null }): Promise<SessionMutationResult | void>;
+  interrupt(id: string, expectedActiveId?: string): Promise<SessionMutationResult | void>;
+  respondApproval(id: string, requestId: string, response: { allow: boolean; message?: string; remember?: "session" | "global" | "window" | null }): Promise<SessionMutationResult | void>;
   addDirectory(id: string, dir: string): Promise<SessionMutationResult | void>;
-  acquireControl(id: string, owner: "ownward" | "observing"): Promise<{ sessionId: string; control: AgentControl }>;
+  acquireControl(id: string, owner: "ownward" | "observing"): Promise<{ sessionId: string; control: AgentControl; released?: boolean; deferred?: boolean }>;
   /** running = 切换时本轮还在跑；approved = 切到全部放行时当场放行的待批工具请求数（claude/codebuddy） */
   setAccess(id: string, access: KernelGrantedAccess): Promise<(SessionMutationResult & { providerId: SessionProviderId; running: boolean; approved?: number }) | void>;
   newSession(id: string): Promise<string>;

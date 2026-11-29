@@ -1,6 +1,10 @@
+import { writeFileAtomic } from "./fs-durable.ts";
 // 项目知识层：<scope>/projects/<slug>/ 是项目的唯一真相（README/decisions/operations），
 // 项目专家在对话里得出的结论只能落成候选 <scope>/projects/<slug>/_candidates/<id>.md，
 // 由人点「晋升」才追加进正式 markdown。与 roles.ts 的候选门是同一条规矩，两处都不许自动化掉。
+// 唯一例外（2026-10-25 用户拍板）：日报从「我自己的开发记录」里提出的项目决策——证据能在当天会话收割/任务里
+// 逐字找到——直接记入 decisions.md（带 auto 标记、按相似度去重、角色页可一键撤销）。人自己做的决定不该再审一遍；
+// 别人的消息、对话里存的、排查纠正、README 现状，仍然只能走候选。见 appendProjectDecision。
 //
 // 为什么单独一个文件而不是塞进 roles.ts：候选归属不同（项目 ≠ 角色）、目标文件不同、
 // 路径根不同。共用的只有"人工晋升门"这条规矩和 vault 根（activeVault，单测注入同一个根）。
@@ -8,7 +12,8 @@
 // 三条硬约束（与 roles.ts 同源）：
 //   1. scope 物理隔离——项目候选只落在调用方给定 scope 的 projects/ 下；
 //   2. 路径白名单——slug / candidateId 先过正则，落盘前再复核 startsWith(<scope>/projects/ + "/")；
-//   3. 人工晋升门——LLM/对话只能写 _candidates/，正式 markdown 只有人点晋升才被追加。
+//   3. 人工晋升门——LLM/对话只能写 _candidates/，正式 markdown 只有人点晋升才被追加
+//      （例外只有上面那一条：自己开发记录里有原文证据的决策，自动记入且可撤销）。
 import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -92,7 +97,7 @@ function projectHome(slug: string, scope: Scope): { ok: true; dir: string } | Fa
 /** 给自动角色用：项目目录不存在就建出 README 骨架（与收割建的同一份），已存在一律不碰。
  *  自动建的 Owner 一出生就能存项目候选——候选写入要求项目目录已存在（见 projectHome），
  *  而第一次收割要等任务结束，这中间对话里点「存为项目候选」会莫名 404。 */
-export function ensureProjectHome(slug: string, scope: Scope): { ok: true; dir: string; created: boolean } | Fail {
+export function ensureProjectHome(slug: string, scope: Scope, initialReadme?: string): { ok: true; dir: string; created: boolean } | Fail {
   const s = String(slug ?? "").trim().toLowerCase();
   if (!SLUG_RE.test(s)) return fail("invalid", `项目 slug 不合法：${String(slug).slice(0, 40)}`);
   const { root, scopes } = activeVault();
@@ -106,7 +111,7 @@ export function ensureProjectHome(slug: string, scope: Scope): { ok: true; dir: 
   }
   try {
     mkdirSync(join(dir, "log"), { recursive: true });
-    writeFileSync(join(dir, "README.md"), projectReadmeSkeleton(s, scope, fmt(new Date(), "date")), { flag: "wx" });
+    writeFileSync(join(dir, "README.md"), initialReadme ?? projectReadmeSkeleton(s, scope, fmt(new Date(), "date")), { flag: "wx" });
   } catch (e: any) {
     if (e?.code !== "EEXIST") return fail("conflict", `建项目目录失败：${String(e).slice(0, 120)}`);
   }
@@ -130,6 +135,7 @@ export function createProjectCandidate(
   slug: string,
   scope: Scope,
   input: { text?: string; evidence?: string; sourceChatId?: string; sourceRoleId?: string },
+  internal?: { candidateId: string },
 ): Result<{ candidate: ProjectCandidate }> {
   const home = projectHome(slug, scope);
   if (isFail(home)) return home;
@@ -157,9 +163,13 @@ export function createProjectCandidate(
     const f = candidateFile(home.dir, scope, cid);
     if (f && !existsSync(f)) file = f;
   }
+  if (internal) {
+    cid = internal.candidateId; file = candidateFile(home.dir, scope, cid) || "";
+    if (!file || existsSync(file)) return fail("conflict", "稳定候选标识无效或已发行，不重复创建");
+  }
   if (!file) return fail("conflict", "候选 id 生成失败，请重试");
 
-  writeFileSync(file, [
+  writeFileAtomic(file, [
     "---",
     `project: ${project}`,
     `source_chat: ${sourceChat}`,
@@ -171,7 +181,7 @@ export function createProjectCandidate(
     text,
     "",
     ...(evidence ? [`> 证据：${evidence}`, ""] : []),
-  ].join("\n"));
+  ].join("\n"), { mode: 0o600 });
   log(`project-memory: candidate ${scope ? scope + "/" : ""}${project}/${cid}（待人工晋升）`);
   return {
     ok: true,
@@ -242,33 +252,10 @@ export function promoteProjectCandidate(
   if (!src) return fail("invalid", "候选 id 不合法");
   if (!existsSync(src)) return fail("not_found", "候选不存在（可能已被晋升或丢弃）");
 
-  const dest = join(home.dir, `${target}.md`);
-  const { root } = activeVault();
-  if (!isStrictlyWithin(projectsDir(scope, root), dest)) return fail("invalid", "目标路径越界");
-  const tmp = `${dest}.tmp`;
-
   const cand = parseCandidate(String(candidateId), project, scope, readFileSync(src, "utf8"));
   const date = fmt(new Date(), "date");
-  const entry = [
-    `- ${cand.text.replace(/\n+/g, " ").trim()}`,
-    `  - 来源：对话 ${cand.sourceChat}${cand.sourceRole !== "-" ? ` · 角色 ${cand.sourceRole}` : ""} · 晋升于 ${date}`,
-    ...(cand.evidence ? [`  - 证据：「${cand.evidence.replace(/\n+/g, " ").trim()}」`] : []),
-    "",
-  ].join("\n");
-  // README 通常由收割建好；decisions/operations 第一次晋升时才出现，给个标题骨架
-  const body = existsSync(dest)
-    ? readFileSync(dest, "utf8").replace(/\s*$/, "\n")
-    : ["---", "type: project_memory", `project: ${project}`, ...(scope ? [`scope: ${scope}`] : []), `updated_at: ${date}`, "---", "",
-       `# ${project} · ${TARGET_TITLE[target as ProjectPromoteTarget]}`, ""].join("\n");
-  // 临时文件 + rename：崩在半路时项目 README 要么是旧全文、要么是新全文，不会剩半份
-  try {
-    writeFileSync(tmp, `${body}\n${entry}`);
-    renameSync(tmp, dest);
-  } catch (e) {
-    try { rmSync(tmp, { force: true }); } catch { /* 清不掉就留着，正式文件没被动过 */ }
-    log(`project-memory: 晋升写入失败 ${project}/${target}.md: ${e}`);
-    return fail("conflict", `写 ${project}/${target}.md 失败（候选还在，可重试）：${String(e).slice(0, 120)}`);
-  }
+  const wrote = appendToProjectDoc(home.dir, project, scope, target as ProjectPromoteTarget, entryLines(cand.text, `对话 ${cand.sourceChat}${cand.sourceRole !== "-" ? ` · 角色 ${cand.sourceRole}` : ""} · 晋升于 ${date}`, cand.evidence));
+  if (wrote) return { ...wrote, msg: wrote.msg.replace("（可重试）", "（候选还在，可重试）") };
   // 删候选失败不当成功报：不然下次晋升会把同一条再追加一遍
   try { rmSync(src); } catch (e) {
     log(`project-memory: 候选删除失败 ${project}/${candidateId}: ${e}`);
@@ -320,4 +307,179 @@ export function dismissProjectCandidates(slug: string, scope: Scope, ids: unknow
   log(`project-memory: dismissed ${scope ? scope + "/" : ""}${project} ×${dismissed}（批量${missing.length ? `，${missing.length} 条已不在` : ""}）`);
   if (!dismissed) return fail("not_found", "选中的候选都已不在（可能已被晋升或丢弃）");
   return { ok: true, dismissed, missing, msg: missing.length ? `已丢弃 ${dismissed} 条（另 ${missing.length} 条已不在）` : `已丢弃 ${dismissed} 条` };
+}
+
+/** 一条正式记忆的 markdown：首行 bullet（可带 auto 标记），下面缩进的来源/证据 */
+function entryLines(text: string, source: string, evidence: string, autoId?: string): string {
+  return [
+    `- ${text.replace(/\n+/g, " ").trim()}${autoId ? ` <!-- auto:${autoId} -->` : ""}`,
+    `  - 来源：${source}`,
+    ...(evidence ? [`  - 证据：「${evidence.replace(/\n+/g, " ").trim()}」`] : []),
+    "",
+  ].join("\n");
+}
+
+/** 原子地把一条追加进项目正式 markdown。两个写入风险都在这里处理：
+ *  读-改-写整份重写，中途崩会把项目 README（项目唯一真相）截断成半份 → 临时文件 + rename（同文件系统内原子）。
+ *  成功返回 null，失败返回 Fail（正式文件没被动过）。 */
+function appendToProjectDoc(dir: string, project: string, scope: Scope, target: ProjectPromoteTarget, entry: string): Fail | null {
+  const dest = join(dir, `${target}.md`);
+  const { root } = activeVault();
+  if (!isStrictlyWithin(projectsDir(scope, root), dest)) return fail("invalid", "目标路径越界");
+  const tmp = `${dest}.tmp`, date = fmt(new Date(), "date");
+  // README 通常由收割建好；decisions/operations 第一次写入时才出现，给个标题骨架
+  const body = existsSync(dest)
+    ? readFileSync(dest, "utf8").replace(/\s*$/, "\n")
+    : ["---", "type: project_memory", `project: ${project}`, ...(scope ? [`scope: ${scope}`] : []), `updated_at: ${date}`, "---", "",
+       `# ${project} · ${TARGET_TITLE[target]}`, ""].join("\n");
+  return writeAtomic(dest, tmp, `${body}\n${entry}`, `${project}/${target}.md`);
+}
+
+function writeAtomic(dest: string, tmp: string, content: string, label: string): Fail | null {
+  try {
+    writeFileSync(tmp, content);
+    renameSync(tmp, dest);
+    return null;
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* 清不掉就留着，正式文件没被动过 */ }
+    log(`project-memory: 写入失败 ${label}: ${e}`);
+    return fail("conflict", `写 ${label} 失败（可重试）：${String(e).slice(0, 120)}`);
+  }
+}
+
+// ---- 自动记入的决策（自己开发记录里来的）----
+const AUTO_ID_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const AUTO_MARK_RE = /\s*<!-- auto:([a-z0-9-]+) -->\s*$/;
+/** 相似度够高就算同一条决策：日报每天各提一遍同一件事（10-23、10-24 两条「驾驶舱台账」就是这么来的） */
+export const DUPLICATE_SIMILARITY = 0.6;
+
+const normText = (s: string) => s.toLowerCase().replace(/[\s「」“”"'`（）()，,。.；;：:、!！?？\-—_*]/g, "");
+function bigrams(s: string): Set<string> {
+  const t = [...normText(s)], out = new Set<string>();
+  for (let i = 0; i < t.length - 1; i++) out.add(t[i] + t[i + 1]);
+  return out;
+}
+/** 字符二元组的重叠度（以较短那条为分母）：一条是另一条的改写/扩写也认得出来 */
+export function decisionSimilarity(a: string, b: string): number {
+  const x = bigrams(a), y = bigrams(b);
+  if (!x.size || !y.size) return normText(a) === normText(b) && !!normText(a) ? 1 : 0;
+  let hit = 0;
+  for (const g of x) if (y.has(g)) hit++;
+  return hit / Math.min(x.size, y.size);
+}
+
+/** decisions.md 里已有的决策正文：顶格 bullet 行，去掉 auto 标记 */
+function existingDecisions(dir: string): string[] {
+  const f = join(dir, "decisions.md");
+  if (!existsSync(f)) return [];
+  return readFileSync(f, "utf8").split("\n").filter((l) => l.startsWith("- ")).map((l) => l.slice(2).replace(AUTO_MARK_RE, "").trim());
+}
+
+/** 和已有决策重复就返回那一条（截短），否则 null */
+function duplicateOf(dir: string, text: string): string | null {
+  for (const d of existingDecisions(dir)) if (decisionSimilarity(text, d) >= DUPLICATE_SIMILARITY) return d.slice(0, 80);
+  return null;
+}
+
+/** 日报里「我自己的开发记录」提出的项目决策：直接记入 decisions.md，不进候选。
+ *  只许 memory.ts 的日报提取在证据核对通过后调用——别的来源（别人消息/对话存的/排查纠正）一律走候选。
+ *  带 `<!-- auto:id -->` 标记：角色页「最近自动记入」能列出来、一键撤销。重复的不写。 */
+export function appendProjectDecision(
+  slug: string, scope: Scope, input: { text: string; evidence?: string; sourceDate: string },
+): Result<{ appended: boolean; id?: string; duplicate?: string; msg: string }> {
+  const home = projectHome(slug, scope);
+  if (isFail(home)) return home;
+  const project = String(slug).trim().toLowerCase();
+  const text = String(input?.text ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return fail("invalid", "决策内容为空");
+  if (len(text) > MAX_TEXT) return fail("invalid", `决策内容最多 ${MAX_TEXT} 字`);
+  const dup = duplicateOf(home.dir, text);
+  if (dup) return { ok: true, appended: false, duplicate: dup, msg: `已有相同决策，未重复记入：${dup}` };
+  const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 8)}`;
+  const evidence = String(input?.evidence ?? "").trim().slice(0, MAX_EVIDENCE);
+  const source = `日报 ${String(input.sourceDate).slice(0, 10)}（我的开发记录）· 自动记入于 ${fmt(new Date(), "date")}`;
+  const wrote = appendToProjectDoc(home.dir, project, scope, "decisions", entryLines(text, source, evidence, id));
+  if (wrote) return wrote;
+  log(`project-memory: auto ${scope ? scope + "/" : ""}${project}/decisions.md ← ${id}`);
+  return { ok: true, appended: true, id, msg: `已记入 ${project}/decisions.md` };
+}
+
+export interface AutoDecision { id: string; text: string; source: string; addedAt: string }
+/** 角色页「最近自动记入」：decisions.md 里带 auto 标记的条目，新的在前（只看最近 days 天，更早的就是正式记忆了） */
+export function listAutoDecisions(slug: string, scope: Scope, days = 14): Result<{ decisions: AutoDecision[] }> {
+  const home = projectHome(slug, scope);
+  if (isFail(home)) return home;
+  const f = join(home.dir, "decisions.md");
+  if (!existsSync(f)) return { ok: true, decisions: [] };
+  const lines = readFileSync(f, "utf8").split("\n"), out: AutoDecision[] = [];
+  const since = fmt(new Date(Date.now() - days * 86_400_000), "date");
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].startsWith("- ") ? lines[i].match(AUTO_MARK_RE) : null;
+    if (!m) continue;
+    const src = lines[i + 1]?.startsWith("  - 来源：") ? lines[i + 1].slice("  - 来源：".length) : "";
+    const addedAt = src.match(/自动记入于 (\d{4}-\d{2}-\d{2})/)?.[1] ?? "";
+    if (addedAt && addedAt < since) continue;
+    out.push({ id: m[1], text: lines[i].slice(2).replace(AUTO_MARK_RE, "").trim(), source: src, addedAt });
+  }
+  return { ok: true, decisions: out.reverse() };
+}
+
+/** 撤销一条自动记入：删掉那条 bullet 和它缩进的来源/证据行（人点的；手写的条目没有标记，碰不到） */
+export function undoAutoDecision(slug: string, scope: Scope, autoId: string): Result<{ msg: string }> {
+  const home = projectHome(slug, scope);
+  if (isFail(home)) return home;
+  const id = String(autoId ?? "");
+  if (!AUTO_ID_RE.test(id)) return fail("invalid", "条目 id 不合法");
+  const f = join(home.dir, "decisions.md");
+  if (!existsSync(f)) return fail("not_found", "decisions.md 不存在");
+  const lines = readFileSync(f, "utf8").split("\n");
+  const at = lines.findIndex((l) => l.startsWith("- ") && l.match(AUTO_MARK_RE)?.[1] === id);
+  if (at < 0) return fail("not_found", "这条已经不在了（可能已撤销或在笔记里改过）");
+  let end = at + 1;
+  while (end < lines.length && lines[end].startsWith("  ")) end++;
+  if (end < lines.length && !lines[end].trim()) end++;
+  lines.splice(at, end - at);
+  const wrote = writeAtomic(f, `${f}.tmp`, lines.join("\n"), `${slug}/decisions.md`);
+  if (wrote) return wrote;
+  log(`project-memory: undo auto ${scope ? scope + "/" : ""}${slug}/decisions.md ← ${id}`);
+  return { ok: true, msg: "已撤销" };
+}
+
+/** 批量记入决策：人在角色页勾选后一次记进 decisions.md（人点的，仍是那道门）。重复的直接清掉候选，不再写一遍 */
+export function acceptProjectCandidates(slug: string, scope: Scope, ids: unknown): Result<{ accepted: number; duplicates: number; missing: string[]; msg: string }> {
+  if (!Array.isArray(ids) || !ids.length) return fail("invalid", "没有选中任何候选");
+  if (ids.length > MAX_BATCH_DISMISS) return fail("invalid", `一次最多 ${MAX_BATCH_DISMISS} 条`);
+  const home = projectHome(slug, scope);
+  if (isFail(home)) return home;
+  const project = String(slug).trim().toLowerCase();
+  const files: Array<{ cid: string; f: string }> = [];
+  for (const id of ids) {
+    const cid = String(id ?? "");
+    const f = candidateFile(home.dir, scope, cid);
+    if (!f) return fail("invalid", `候选 id 不合法：${cid.slice(0, 40)}`);
+    files.push({ cid, f });
+  }
+  let accepted = 0, duplicates = 0;
+  const missing: string[] = [], date = fmt(new Date(), "date");
+  for (const { cid, f } of files) {
+    if (!existsSync(f)) { missing.push(cid); continue; }
+    const cand = parseCandidate(cid, project, scope, readFileSync(f, "utf8"));
+    if (duplicateOf(home.dir, cand.text)) { rmSync(f); duplicates++; continue; }
+    const source = cand.sourceChat.startsWith("digest:") ? `日报 ${cand.sourceDate}` : `对话 ${cand.sourceChat}`;
+    const wrote = appendToProjectDoc(home.dir, project, scope, "decisions", entryLines(cand.text, `${source} · 晋升于 ${date}`, cand.evidence));
+    if (wrote) return { ...wrote, msg: `${wrote.msg}（已记入 ${accepted} 条，其余候选还在）` };
+    rmSync(f);
+    accepted++;
+  }
+  log(`project-memory: accepted ${scope ? scope + "/" : ""}${project} ×${accepted}（重复 ${duplicates}）→ decisions.md`);
+  if (!accepted && !duplicates) return fail("not_found", "选中的候选都已不在（可能已被晋升或丢弃）");
+  const parts = [`已记入决策 ${accepted} 条`, ...(duplicates ? [`${duplicates} 条与已有决策重复，已清掉`] : []), ...(missing.length ? [`${missing.length} 条已不在`] : [])];
+  return { ok: true, accepted, duplicates, missing, msg: parts.join("；") };
+}
+
+/** 待审候选条数（角色列表的角标）：只数文件，不解析；项目目录不在就算 0 */
+export function countProjectCandidates(slug: string, scope: Scope): number {
+  const home = projectHome(slug, scope);
+  if (isFail(home)) return 0;
+  try { return readdirSync(candidatesDir(home.dir)).filter((f) => f.endsWith(".md") && CANDIDATE_ID_RE.test(f.slice(0, -3))).length; } catch { return 0; }
 }

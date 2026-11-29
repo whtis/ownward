@@ -37,5 +37,5 @@ Session Service 已成为会话身份的唯一 owner，但 canonical store 仍�
 
 - 不迁移全部 `data/kernel/*` 或 Provider artifacts；目标布局只是候选，其他 owner 未稳定前不为整洁搬目录。
 - 不读取 Provider transcript 正文来猜 WorkTask。
-- 不把任何具体领域 Vertical 的完整迁移并入 Phase 6。
+- 不把完整 Desk 迁移并入 Phase 6。
 - 不把 `recoverable=true` 解释为可运行；归档 Session 即使保留 native ref 也只能读取。

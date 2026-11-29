@@ -1,0 +1,97 @@
+// ⌘K 面板的纯逻辑（palette/model.test.ts 直接测）：候选项怎么来、怎么筛、怎么混排、查询词怎么高亮。
+// 移植 旧 web/app.js 的 palette：本地项（页面 / 设置分节 / 动作 / 一件事 / 扩展页）按子串过滤排前面，
+// 远端项（会话全文 /api/search、笔记 /api/vault/search）输入 ≥2 字才查，排后面，每个会话只留第一条命中。
+// 2026-11-09 加「设置项」：单个设置（输「评审」直达「跳过的段」），数据由 settings-index.ts 在面板打开后懒加载，
+// 设置项单独限 5 条、排在一件事后面（评审 M1：「派发」「模型」「启用」这类词能命中几十个设置项，曾把一件事全挤出前 20）；
+// 输入不到 2 个字不列；terms 是不显示、只参与匹配的字（选项名、分组名、英文译文），pointer 只在输入以 / 开头时参与匹配。
+import type { SearchHit, VerticalNavItem, WorkItem } from "../types.ts";
+import { noteRelPath, noteRoute } from "../notes/path.ts";
+import { TODAY_CALENDAR, type Route } from "../route.ts";
+
+export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "note";
+export type PalTarget = { route: Partial<Route> } | { action: string } | { href: string };
+export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
+
+export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["sources", "来源"], ["notes", "笔记"], ["settings", "设置"]];
+export const ACTIONS: [string, string][] = [["new", "新建"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
+
+type Tr = (k: string, ...a: Array<string | number>) => string;
+const id: Tr = (k, ...a) => k.replace(/\{(\d+)\}/g, (m, i) => (a[Number(i)] !== undefined ? String(a[Number(i)]) : m));
+
+/** 静态项 + 一件事：面板一打开就有，不等网络 */
+export function localItems(p: { sections: readonly { id: string; label: string; desc: string }[]; work: readonly WorkItem[]; verticals?: readonly VerticalNavItem[]; settings?: readonly PalItem[] }, t: Tr = id): PalItem[] {
+  const out: PalItem[] = [];
+  for (const [tab, name] of PAGES) out.push({ key: `page:${tab}`, group: "page", label: t("去 · {0}", t(name)), hint: t("页面"), target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}) } } });
+  out.push({ key: "page:calendar", group: "page", label: t("去 · {0}", t("日历")), hint: t("今日"), target: { route: { ...TODAY_CALENDAR, item: null } } });
+  for (const s of p.sections) out.push({ key: `set:${s.id}`, group: "page", label: t("设置 · {0}", t(s.label)), hint: t(s.desc), target: { route: { tab: "settings", item: s.id } } });
+  for (const [a, name] of ACTIONS) out.push({ key: `act:${a}`, group: "action", label: t(name), hint: t("动作"), target: { action: a } });
+  for (const w of p.work) out.push({ key: `item:${w.id}`, group: "item", label: w.title || w.id, hint: [w.who?.roleName || w.who?.project, w.reason].filter(Boolean).join(" · "), target: { route: { tab: "work", item: w.id } } });
+  out.push(...(p.settings || []));
+  return out;
+}
+
+/** 设置项最多几条（排在最后，不挤别的组） */
+export const MAX_SETTING_HITS = 5;
+/** 本地过滤：标签 + 提示 + terms 的子串（不分大小写），最多 20 条；空查询时一件事只露前 8 件。
+ *  设置项：不到 2 个字不列，最多 MAX_SETTING_HITS 条、总排在最后，pointer 只在输入以 / 开头时算 */
+export function filterLocal(items: readonly PalItem[], q: string): PalItem[] {
+  const s = q.trim().toLowerCase();
+  if (!s) {
+    let n = 0;
+    return items.filter((x) => x.group !== "setting" && (x.group !== "item" || n++ < 8)).slice(0, 20);
+  }
+  const hit = (x: PalItem) => `${x.label} ${x.hint} ${x.terms || ""} ${s.startsWith("/") ? x.ptr || "" : ""}`.toLowerCase().includes(s);
+  const sets = s.length >= 2 ? items.filter((x) => x.group === "setting" && hit(x)).slice(0, MAX_SETTING_HITS) : [];
+  return [...items.filter((x) => x.group !== "setting" && hit(x)).slice(0, 20 - sets.length), ...sets];
+}
+
+/** 会话全文命中：每个任务只留第一条，免得一个会话刷满面板 */
+export function sessionItems(hits: readonly SearchHit[], t: Tr = id): PalItem[] {
+  const seen = new Set<string>(), out: PalItem[] = [];
+  for (const h of hits) {
+    if (!h?.taskId || seen.has(h.taskId)) continue;
+    seen.add(h.taskId);
+    out.push({ key: `ses:${h.taskId}`, group: "session", label: String(h.snippet || h.title || h.taskId).replace(/\s+/g, " ").slice(0, 120), hint: [h.project, h.title || h.taskId].filter(Boolean).join(" · ") + (h.archived ? ` · ${t("已归档")}` : ""), target: { route: { tab: "work", item: h.taskId } } });
+  }
+  return out;
+}
+export function noteItems(hits: readonly { path: string; name?: string; dir?: string }[], vaultRoot = ""): PalItem[] {
+  return hits.filter((h) => typeof h?.path === "string").slice(0, 20).map((h) => {
+    const label = h.name || h.path.split("/").pop() || h.path;
+    const file = /\.md$/i.test(label) ? label : `${label}.md`;
+    const relFromMeta = h.dir !== undefined ? (h.dir ? `${h.dir}/${file}` : file) : "";
+    const rel = noteRelPath(vaultRoot, h.path) || noteRelPath("", relFromMeta);
+    return {
+      key: `note:${h.path}`, group: "note" as const, label, hint: h.dir || "",
+      target: { route: rel ? { tab: "notes" as const, path: rel, item: null } : noteRoute(vaultRoot, h.path) },
+    };
+  });
+}
+
+/** 混排：本地在前；远端结果只在它对应的就是当前查询时才拼上（打字快时旧查询的回包不能混进来）；总数封顶 40 */
+export function mixResults(local: readonly PalItem[], remote: { q: string; items: readonly PalItem[] }, q: string): PalItem[] {
+  const s = q.trim().toLowerCase();
+  const tail = s.length >= 2 && remote.q === s ? remote.items : [];
+  const keys = new Set(local.map((x) => x.key));
+  return [...local, ...tail.filter((x) => !keys.has(x.key))].slice(0, 40);
+}
+
+/** 查询词高亮：切成 [文本, 是否命中] 段，不分大小写，按原文大小写输出。不用 innerHTML，组件逐段画 <mark> */
+export function highlight(text: string, q: string): [string, boolean][] {
+  const s = q.trim();
+  if (!s) return [[text, false]];
+  const lower = text.toLowerCase(), needle = s.toLowerCase(), out: [string, boolean][] = [];
+  let i = 0;
+  for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, i)) {
+    if (at > i) out.push([text.slice(i, at), false]);
+    out.push([text.slice(at, at + needle.length), true]);
+    i = at + needle.length;
+  }
+  if (i < text.length) out.push([text.slice(i), false]);
+  return out.length ? out : [[text, false]];
+}
+
+/** ↑↓ 循环不越界：到头停住（同旧 web） */
+export function moveSel(sel: number, delta: number, n: number): number {
+  return n ? Math.max(0, Math.min(sel + delta, n - 1)) : 0;
+}

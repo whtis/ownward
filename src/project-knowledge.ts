@@ -12,6 +12,7 @@ import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "fs";
 import { join } from "path";
 import type { Scope } from "./paths.ts";
+import { coreSections, minHits, pickRelevant, queryTokens, relevance, splitEntries } from "./memory-select.ts";
 
 /** 收割建 README 时的占位行。改它要同时想到：旧 vault 里成百上千份 README 还是旧文本 */
 export const PROJECT_README_PLACEHOLDER = "(项目当前状态、入口、未决问题——人和 AI 共同维护，这是项目唯一真相)";
@@ -52,7 +53,7 @@ export function isSkeletonReadme(text: string): boolean {
   });
 }
 
-/** markdown 里「有没有实质条目」：顶格非标题非引导语的行（同 web/roles.js 的 docEntries） */
+/** markdown 里「有没有实质条目」：顶格非标题非引导语的行（V2 旧 web/roles.js docEntries 的同口径） */
 export function hasEntries(text: string): boolean {
   return stripFrontmatter(text).split("\n").some((raw) => raw.trim() && !/^\s/.test(raw) && !/^[>#]/.test(raw.trim()));
 }
@@ -165,7 +166,7 @@ export function projectMemoryDigest(projectsBase: string, slug: string, opts: Di
   // 晋升建出来的文件自带「# x · 项目决策」一级标题：外面已经有段落标题了，去掉免得重复
   const docBody = (t: string) => stripFrontmatter(t).trim().replace(/^#\s[^\n]*\n+/, "");
   const decisions = readText(join(dir, "decisions.md"));
-  if (hasEntries(decisions)) take("项目决策", docBody(decisions), 0.2);
+  if (hasEntries(decisions)) take("项目决策", docBody(decisions).replace(/ ?<!-- auto:[a-z0-9-]+ -->/g, ""), 0.2);   // 自动记入的撤销标记对 agent 是噪音
   const ops = readText(join(dir, "operations.md"));
   if (hasEntries(ops)) take("部署与排障", docBody(ops), 0.15);
 
@@ -197,5 +198,44 @@ export function projectMemoryDigest(projectsBase: string, slug: string, opts: Di
     parts.push("（README 还是空模板，也还没有工作日志——这个项目的记忆是空的）");
   }
   if (opts.pointer) parts.push(`（完整记忆在 ${dir}/ ——log/ 按月归档；需要细节直接读，只读：结论写进最后的回复，别改这些文件）`);
+  return `### ${opts.label}：${slug}\n${parts.join("\n\n")}`;
+}
+
+/**
+ * 一个项目的「核心」记忆（P3）：README 的现状和已知陷阱 + 和这件事相关的决策 / 排障 / 日志，其余只给目录和路径。
+ * 和 projectMemoryDigest 的区别：那个不管问什么都按固定顺序塞满预算；这个只带相关的，没命中就不带。
+ */
+export function projectMemoryCore(projectsBase: string, slug: string, opts: { query: string; budget: number; label: string; secondary?: boolean }): string {
+  const dir = join(projectsBase, slug);
+  if (!isStrictlyWithin(projectsBase, dir) || !existsSync(dir)) return "";
+  try { if (!isStrictlyWithin(realpathSync(projectsBase), realpathSync(dir))) return ""; } catch { return ""; }
+  const tokens = queryTokens(opts.query), parts: string[] = [], index: string[] = [];
+  const readme = readText(join(dir, "README.md"));
+  // 次要项目不带现状和陷阱：有相关条目才出段落，没有就只留一个路径（主项目的现状和陷阱不管问什么都带）
+  if (!opts.secondary && readme && !isSkeletonReadme(readme)) { const core = coreSections(readme, Math.floor(opts.budget * 0.45)); if (core) parts.push(core); }
+  const pickDoc = (file: string, title: string, share: number) => {
+    const text = readText(join(dir, file));
+    if (!hasEntries(text)) return;
+    const entries = splitEntries(stripFrontmatter(text).replace(/^#\s[^\n]*\n+/, ""));
+    const { picked, rest } = pickRelevant(entries, tokens, Math.floor(opts.budget * share), 4);
+    if (picked.length) parts.push(`**${title}（相关的 ${picked.length} 条）**\n${picked.join("\n")}`);
+    if (rest) index.push(`${file}（${picked.length ? "另有 " : ""}${rest} 条）`);
+  };
+  pickDoc("decisions.md", "项目决策", 0.25);
+  pickDoc("operations.md", "部署与排障", 0.15);
+  const logDir = join(dir, "log");
+  const months = (() => { try { return readdirSync(logDir).filter((f) => LOG_FILE_RE.test(f)).sort().reverse(); } catch { return []; } })();
+  const entries = months.slice(0, 6).flatMap((f) => parseLogEntries(f.slice(0, 7), readText(join(logDir, f))));
+  const need = minHits(tokens);
+  const hits = entries.map((e, i) => ({ e, i, s: relevance(`${e.head} ${e.problem ?? ""} ${e.solution ?? ""} ${e.failed ?? ""}`, tokens) })).filter((x) => x.s >= need).sort((a, b) => b.s - a.s || a.i - b.i).slice(0, 2);
+  // 日志每条压成一行：问题 / 结论 / 踩坑各一句（命中往往在「问题」里，丢了它就看不出为什么挑了这条）。要细节去 log/ 读原文
+  if (hits.length) parts.push(`**相关工作日志**\n${hits.map(({ e }) => `- [${e.month} ${e.head}]${e.problem ? ` 问题：${clip(e.problem, 80)}` : ""}${e.solution ? ` 结论：${clip(e.solution, 140)}` : ""}${e.failed ? ` 踩坑：${clip(e.failed, 80)}` : ""}`).join("\n")}`);
+  if (months.length) index.push(`log/（${months.slice(0, 3).join("、")}${months.length > 3 ? " 等" : ""}，近半年 ${entries.length} 条）`);
+  const others = (() => { try { return readdirSync(dir).filter((f) => DOC_FILE_RE.test(f) && !CORE_DOCS.has(f)).sort(); } catch { return []; } })();
+  if (others.length) index.push(`其它文档：${others.slice(0, 12).join("、")}${others.length > 12 ? ` 等 ${others.length} 份` : ""}`);
+  if (opts.secondary && !parts.length) return `### ${opts.label}：${slug}\n（和这件事没找到相关的记录；完整记忆在 ${dir}/，需要时用 Read 读）`;
+  if (!parts.length && !index.length) return "";
+  if (index.length) parts.push(`**没带进来的**：${index.join("；")}`);
+  parts.push(`（完整记忆在 ${dir}/ ——要细节就用 Read 按路径读，只读，别改这些文件）`);
   return `### ${opts.label}：${slug}\n${parts.join("\n\n")}`;
 }

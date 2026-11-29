@@ -1,0 +1,134 @@
+// 「工作」页的列表数据：看板投影（GET /api/work/items + SSE work 整份推送）、「全部」模式补的会话（/api/dev/recent）、
+// 列表的筛选状态与壳状态（分组方式、组的开合、家族展开、peek、窄窗口的列表抽屉）。SSE 是主路，REST 只在首屏、SSE 断着、自己刚改过东西时拉。
+// 壳状态只进 localStorage，不进地址（DESIGN §7：地址只有 tab / item / drawer）。
+import { signal } from "@preact/signals";
+import { getJSON, postResult, type ApiError } from "../api.ts";
+import type { DevRecentItem, WorkItemsPayload } from "../types.ts";
+import type { GroupMode, ListFilter } from "../work/list-model.ts";
+import { toast } from "./toast.ts";
+import { sseRetryDelayMs } from "../backoff.ts";
+
+export const workItems = signal<WorkItemsPayload | null>(null);
+export const workError = signal<string>("");
+export const recent = signal<DevRecentItem[]>([]);
+export const listFilter = signal<ListFilter>({ query: "", role: "", project: "", mode: "inbox" });
+
+/* ---------------- 壳状态（跟人走：localStorage；坏了 / 隐私模式就只管本次） ---------------- */
+function readLS<T>(key: string, ok: (v: unknown) => v is T, fallback: T): T {
+  try { const v = JSON.parse(localStorage.getItem(key) || "null"); return ok(v) ? v : fallback; } catch { return fallback; }
+}
+function writeLS(key: string, v: unknown) { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* 存不住 */ } }
+
+/** 分组方式：按状态 / 按项目 / 按角色（⌘G 轮换） */
+const GROUP_KEY = "ownward-next-work-group";
+export const groupMode = signal<GroupMode>(readLS(GROUP_KEY, (v): v is GroupMode => v === "status" || v === "project" || v === "role", "status"));
+export function setGroupMode(m: GroupMode) { groupMode.value = m; writeLS(GROUP_KEY, m); }
+export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : groupMode.value === "project" ? "role" : "status");
+
+/** 组的开合：没记过的按默认（已完成、7 天没动静的 PR 折叠，其余展开） */
+const OPEN_KEY = "ownward-next-work-groups-open";
+export const groupsOpen = signal<Record<string, boolean>>(readLS(OPEN_KEY, (v): v is Record<string, boolean> => !!v && typeof v === "object" && !Array.isArray(v), {}));
+export const groupOpen = (key: string): boolean => groupsOpen.value[key] ?? (key !== "done" && key !== "pr");
+export function toggleGroup(key: string) {
+  const next = { ...groupsOpen.value, [key]: !groupOpen(key) };
+  groupsOpen.value = next;
+  writeLS(OPEN_KEY, next);
+}
+
+/** 展开了的家族（×n 芯片点过的）：本次会话内有效 */
+export const expandedFamilies = signal<string[]>([]);
+export function toggleFamily(key: string) {
+  expandedFamilies.value = expandedFamilies.value.includes(key) ? expandedFamilies.value.filter((k) => k !== key) : [...expandedFamilies.value, key];
+}
+
+/** 原地 peek 的那一行（Space / 点第二行的状态文字）；同一时刻只开一个 */
+export const peekItem = signal<string | null>(null);
+export const sidebarPeek = signal(false);
+export function togglePeek(id: string | null | undefined, sidebar = false) {
+  const next = id && (peekItem.value !== id || sidebarPeek.value !== sidebar) ? id : null;
+  sidebarPeek.value = sidebar;
+  peekItem.value = next;
+}
+export function closePeek() { peekItem.value = null; }
+
+/** 窗口 < 1100 时列表折成抽屉（⌘1）；选了一件事就收起 */
+export const listOpen = signal(false);
+const SIDEBAR_KEY = "ownward-role-sidebar-collapsed";
+function readSidebarCollapsed() { try { return localStorage.getItem(SIDEBAR_KEY) === "true"; } catch { return false; } }
+export const sidebarCollapsed = signal(readSidebarCollapsed());
+export const v4ShellActive = signal(false);
+export const toggleList = () => {
+  if (typeof matchMedia === "function" && matchMedia("(min-width: 1100px)").matches) {
+    sidebarCollapsed.value = !sidebarCollapsed.value;
+    try { localStorage.setItem(SIDEBAR_KEY, String(sidebarCollapsed.value)); } catch { /* Storage may be unavailable. */ }
+  } else listOpen.value = !listOpen.value;
+};
+
+/** 右侧「事项」栏：默认关，单独记人的开合（不复用左侧事项展开 map——那个默认按角色展开，会把它一进来就撑开）。
+ *  宽屏是一列，窄屏是右侧浮层；开合不进地址，所以换角色 / 刷新 / 改窗口都不动当前任务。 */
+const MATTERS_KEY = "ownward-role-matters-open";
+function readMattersOpen() { try { return localStorage.getItem(MATTERS_KEY) === "true"; } catch { return false; } }
+export const mattersOpen = signal(readMattersOpen());
+/** 挂载时从 localStorage 取一次：刷新 / 换 tab 回来沿用上次开合，和「刷新记忆」同一条路。 */
+export function syncMattersPreference() { mattersOpen.value = readMattersOpen(); }
+export function setMattersOpen(open: boolean) {
+  mattersOpen.value = open;
+  try { localStorage.setItem(MATTERS_KEY, String(open)); } catch { /* Storage may be unavailable. */ }
+}
+
+export function setWorkItems(p: unknown) {
+  const d = p as WorkItemsPayload;
+  if (!d || !Array.isArray(d.items)) return;
+  workItems.value = d; workError.value = ""; clearStale();
+  if (listFilter.value.mode === "all" || listFilter.value.query.trim()) void refreshRecent();
+}
+
+/** 手里已经有一份看板、这次刷新失败：不能不吭声地摆旧数据（规则 9 / 评审 L2）。workStale 非空 = 列表顶上那条「可能过期，正在重试」；
+ *  失败后按 3s×n 封顶 30s 自己重拉，成功一次（REST 或 SSE work 推送）就清掉 */
+export const workStale = signal<string>("");
+let staleTries = 0, staleTimer: ReturnType<typeof setTimeout> | undefined;
+function clearStale() { workStale.value = ""; staleTries = 0; clearTimeout(staleTimer); staleTimer = undefined; }
+
+let workInflight: Promise<void> | null = null;
+/** 拉一份看板。同一时刻只发一个（首屏 startLive 与 WorkPage 挂载各叫一次，4519 实测发了两遍）：在飞的那个就是答案 */
+export function refreshWork(): Promise<void> {
+  if (workInflight) return workInflight;
+  workInflight = doRefreshWork().finally(() => { workInflight = null; });
+  return workInflight;
+}
+async function doRefreshWork() {
+  try { setWorkItems(await getJSON<WorkItemsPayload>("/api/work/items")); }
+  catch (e) {
+    const msg = (e as ApiError).message || "看板暂时载入不了";
+    if (!workItems.value) { workError.value = msg; return; }
+    workStale.value = msg;
+    clearTimeout(staleTimer);
+    staleTimer = setTimeout(() => void refreshWork(), sseRetryDelayMs(++staleTries));
+  }
+}
+
+let recentAt = 0, recentInflight: Promise<void> | null = null;
+/** 「全部」模式才拉；SSE work 一推就跟着刷，但 5 秒内不重复拉（一次 recent 要读每个会话的尾部） */
+export function refreshRecent(force = false): Promise<void> {
+  if (recentInflight) return recentInflight;
+  if (!force && Date.now() - recentAt < 5_000) return Promise.resolve();
+  recentInflight = getJSON<DevRecentItem[]>("/api/dev/recent").then((r) => { recent.value = Array.isArray(r) ? r : []; recentAt = Date.now(); })
+    .catch((e) => { toast(`会话列表没拉到：${(e as ApiError).message}`, "bad"); })
+    .finally(() => { recentInflight = null; });
+  return recentInflight;
+}
+
+export function setFilter(patch: Partial<ListFilter>) {
+  listFilter.value = { ...listFilter.value, ...patch };
+  if (patch.mode === "all" || (patch.query && patch.query.trim())) void refreshRecent(patch.mode === "all");
+}
+
+/** 标看过：先在本地标上（界面立刻收起），服务端回来再以 SSE / 重拉为准；一张都没对上（409 WORK_ITEM_GONE）不算错 */
+export async function markSeen(ids: string[]) {
+  if (!ids.length) return;
+  const cur = workItems.value;
+  if (cur) workItems.value = { ...cur, items: cur.items.map((it) => (ids.includes(it.id) ? { ...it, seen: true, fresh: false } : it)) };
+  const r = await postResult<{ marked: string[]; missing: string[] }>("/api/work/items/seen", { ids });
+  if (!r.ok && r.errorCode !== "WORK_ITEM_GONE") toast(r.msg || "没标上", "bad");
+  await refreshWork();
+}

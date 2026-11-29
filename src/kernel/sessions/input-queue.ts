@@ -1,15 +1,16 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { fsyncSync } from "../../fs-durable.ts";
 import { dirname, join } from "path";
+import { withRunnerFileLock } from "../../runner/durable-journal.ts";
 import type { DevImage } from "./types.ts";
 
 // 忙时输入队列：agent 在跑时用户发来的消息先存这里，本轮结束合并发出。
 // btw=true 表示 /btw 补充——不打断当前轮，仅作为下一轮的前置背景。
 // id 是这条排队消息的稳定身份。客户端手里的队列是轮询快照，撤回只能按 id 认人：
-// 按下标撤会在快照过期时删掉另一条，而且神不知鬼不觉。
+// 按下标撤会在快照过期时删掉另一条，而且神不知鬼不觉（SELF.md 规则 11）。
 // clientMutationId 只用来防重复入队（客户端重试同一条消息），不带进下发的 turn——
-// 一次 flush 会把多条合并成一帧，多个 id 无法对应到同一个 command。
-export interface QueuedItem { id: string; text: string; images: DevImage[]; btw: boolean; clientMutationId?: string; }
+// 一次 flush 会把多条合并成一帧，多个 id 无法对应到同一个 command。例外 solo：独占一帧，id 跟着带下去。
+export interface QueuedItem { id: string; text: string; images: DevImage[]; btw: boolean; clientMutationId?: string; solo?: boolean; }
 // 回传客户端的精简视图（不含 base64 图片体，只给张数）
 export interface QueuedView { id: string; text: string; btw: boolean; images: number; }
 
@@ -18,16 +19,16 @@ let queuedSeq = 0;
 export function newQueuedId(): string { return `q${Date.now().toString(36)}-${(queuedSeq++).toString(36)}`; }
 
 /** 忙时消息进队列的统一处理：识别 /btw 前缀（去前缀 + 打标记），并发一个稳定 id */
-export function parseQueued(text: string, images: DevImage[] = [], clientMutationId?: string): QueuedItem {
+export function parseQueued(text: string, images: DevImage[] = [], clientMutationId?: string, solo?: boolean): QueuedItem {
   const btw = /^\/btw\s+/i.test(text);
-  return { id: newQueuedId(), text: btw ? text.replace(/^\/btw\s+/i, "") : text, images, btw, ...(clientMutationId ? { clientMutationId } : {}) };
+  return { id: newQueuedId(), text: btw ? text.replace(/^\/btw\s+/i, "") : text, images, btw, ...(clientMutationId ? { clientMutationId } : {}), ...(solo ? { solo: true } : {}) };
 }
 
 /** 从队列头切出「这一轮要发的一段」。
  *  斜杠命令必须独占一帧——CC 只在整条消息就是命令时才解释它，混进合并文本里就退化成普通文字。
  *  切法：队首是命令就只发它；否则发到下一条命令之前为止。剩下的留在队列里，下一轮继续发。 */
 export function sliceQueue(items: QueuedItem[]): { batch: QueuedItem[]; rest: QueuedItem[] } {
-  const isCmd = (i: QueuedItem) => !i.btw && /^\/\S/.test(i.text.trim());
+  const isCmd = (i: QueuedItem) => i.solo === true || (!i.btw && /^\/\S/.test(i.text.trim()));
   if (!items.length) return { batch: [], rest: [] };
   if (isCmd(items[0])) return { batch: [items[0]], rest: items.slice(1) };
   const n = items.findIndex(isCmd);
@@ -53,7 +54,8 @@ export const QUEUE_VIEW = (items: readonly QueuedItem[]): QueuedView[] =>
 /** 单会话排队上限：正常人排不到这个数，到了多半是客户端在打转，宁可报错也不无声吃掉 */
 export const QUEUE_MAX_ITEMS = 100;
 
-interface QueueFile { schemaVersion: 1; queues: { sessionId: string; items: QueuedItem[] }[] }
+interface PendingBatch { commandId: string; ownerPid: number; items: QueuedItem[]; }
+interface QueueFile { schemaVersion: 1; queues: { sessionId: string; items: QueuedItem[]; pendingBatch?: PendingBatch }[] }
 const pathFor = (root: string) => join(root, "session-input-queue.json");
 
 /**
@@ -72,14 +74,16 @@ export class SessionInputQueueStore {
     if (raw?.schemaVersion !== 1 || !Array.isArray(raw.queues)) throw new Error("session input queue 文件非法");
     for (const q of raw.queues) {
       if (!q || typeof q.sessionId !== "string" || !q.sessionId || !Array.isArray(q.items)) throw new Error("session input queue 条目非法");
-      for (const i of q.items) if (!i || typeof i.id !== "string" || !i.id || typeof i.text !== "string" || typeof i.btw !== "boolean"
+      if (q.pendingBatch !== undefined && (!q.pendingBatch || typeof q.pendingBatch.commandId !== "string" || !q.pendingBatch.commandId || !Number.isSafeInteger(q.pendingBatch.ownerPid) || q.pendingBatch.ownerPid <= 0 || !Array.isArray(q.pendingBatch.items) || !q.pendingBatch.items.length)) throw new Error("session input queue 批次非法");
+      for (const i of [...q.items, ...(q.pendingBatch?.items ?? [])]) if (!i || typeof i.id !== "string" || !i.id || typeof i.text !== "string" || typeof i.btw !== "boolean"
         || (i.clientMutationId !== undefined && (typeof i.clientMutationId !== "string" || !i.clientMutationId))
+        || (i.solo !== undefined && typeof i.solo !== "boolean")
         || !Array.isArray(i.images) || i.images.some((im: any) => !im || typeof im.media_type !== "string" || typeof im.data !== "string")) throw new Error("session input queue 消息非法");
     }
     return raw;
   }
   private write(value: QueueFile): void {
-    value.queues = value.queues.filter((q) => q.items.length);
+    value.queues = value.queues.filter((q) => q.items.length || q.pendingBatch);
     const file = pathFor(this.dataRoot);
     // 全空就把文件删掉：绝大多数会话从不排队，empty() 一个 existsSync 就能在热路径上短路掉整次读盘
     if (!value.queues.length) { if (existsSync(file)) unlinkSync(file); return; }
@@ -91,6 +95,9 @@ export class SessionInputQueueStore {
     renameSync(tmp, file);
     const dfd = openSync(dirname(file), "r"); try { fsyncSync(dfd); } finally { closeSync(dfd); }
   }
+  private mutate<T>(apply: () => T): T {
+    return withRunnerFileLock(`${pathFor(this.dataRoot)}.lock`, apply);
+  }
   /** 热路径快速判空：整个 daemon 绝大多数时候一条都没排 */
   empty(): boolean { return !existsSync(pathFor(this.dataRoot)); }
   list(sessionId: string): QueuedItem[] {
@@ -98,37 +105,71 @@ export class SessionInputQueueStore {
     return structuredClone(this.read().queues.find((q) => q.sessionId === sessionId)?.items ?? []);
   }
   view(sessionId: string): QueuedView[] { return QUEUE_VIEW(this.list(sessionId)); }
+  pendingBatch(sessionId: string): PendingBatch | undefined {
+    return this.empty() ? undefined : this.read().queues.find((q) => q.sessionId === sessionId)?.pendingBatch;
+  }
   sessions(): string[] { return this.empty() ? [] : this.read().queues.map((q) => q.sessionId); }
   push(sessionId: string, item: QueuedItem): void {
-    const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId) ?? (store.queues.push({ sessionId, items: [] }), store.queues.at(-1)!);
-    // 客户端重试同一条消息不该排两遍（bridge 那边对已下发的 turn 也是按 clientMutationId 去重）
-    if (item.clientMutationId && queue.items.some((i) => i.clientMutationId === item.clientMutationId)) return;
-    if (queue.items.length >= QUEUE_MAX_ITEMS) throw Object.assign(new Error(`排队消息已达上限 ${QUEUE_MAX_ITEMS} 条`), { code: "SESSION_QUEUE_FULL" });
-    queue.items.push(item); this.write(store);
+    return this.mutate(() => {
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId) ?? (store.queues.push({ sessionId, items: [] }), store.queues.at(-1)!);
+      // 客户端重试同一条消息不该排两遍（bridge 那边对已下发的 turn 也是按 clientMutationId 去重）
+      if (item.clientMutationId && [...queue.items, ...(queue.pendingBatch?.items ?? [])].some((i) => i.clientMutationId === item.clientMutationId)) return;
+      if (queue.items.length + (queue.pendingBatch?.items.length ?? 0) >= QUEUE_MAX_ITEMS) throw Object.assign(new Error(`排队消息已达上限 ${QUEUE_MAX_ITEMS} 条`), { code: "SESSION_QUEUE_FULL" });
+      queue.items.push(item); this.write(store);
+    });
+  }
+  /** Claim one batch before IPC; only proof of rejection lets us restore it. */
+  beginBatch(sessionId: string, commandId: string): QueuedItem[] {
+    return this.mutate(() => {
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
+      if (!queue?.items.length || queue.pendingBatch) return [];
+      const { batch, rest } = sliceQueue(queue.items);
+      queue.items = rest;
+      queue.pendingBatch = { commandId, ownerPid: process.pid, items: batch };
+      this.write(store);
+      return batch;
+    });
+  }
+  settleBatch(sessionId: string, commandId: string, restore: boolean): void {
+    return this.mutate(() => {
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
+      if (queue?.pendingBatch?.commandId !== commandId) return;
+      if (restore) queue.items = [...queue.pendingBatch.items, ...queue.items];
+      delete queue.pendingBatch;
+      this.write(store);
+    });
   }
   /** 取出「这一轮要发的一段」并从存储里摘掉（发送失败由调用方 unshift 放回队首） */
   take(sessionId: string): QueuedItem[] {
-    const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
-    if (!queue?.items.length) return [];
-    const { batch, rest } = sliceQueue(queue.items);
-    queue.items = rest; this.write(store); return batch;
+    return this.mutate(() => {
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
+      if (!queue?.items.length) return [];
+      const { batch, rest } = sliceQueue(queue.items);
+      queue.items = rest; this.write(store); return batch;
+    });
   }
   /** 发送失败时原样放回队首：顺序是用户说话的顺序，不能因为一次失败被打乱 */
   unshift(sessionId: string, items: QueuedItem[]): void {
-    if (!items.length) return;
-    const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId) ?? (store.queues.push({ sessionId, items: [] }), store.queues.at(-1)!);
-    queue.items = [...items, ...queue.items]; this.write(store);
+    return this.mutate(() => {
+      if (!items.length) return;
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId) ?? (store.queues.push({ sessionId, items: [] }), store.queues.at(-1)!);
+      queue.items = [...items, ...queue.items]; this.write(store);
+    });
   }
-  /** 撤回一条：找不到如实回 false，绝不静默当成撤成功。 */
+  /** 撤回一条：找不到如实回 false，绝不静默当成撤成功（SELF.md 规则 9） */
   remove(sessionId: string, queueId: string): boolean {
-    const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
-    const at = queue?.items.findIndex((i) => i.id === queueId) ?? -1;
-    if (!queue || at < 0) return false;
-    queue.items.splice(at, 1); this.write(store); return true;
+    return this.mutate(() => {
+      const store = this.read(), queue = store.queues.find((q) => q.sessionId === sessionId);
+      const at = queue?.items.findIndex((i) => i.id === queueId) ?? -1;
+      if (!queue || at < 0) return false;
+      queue.items.splice(at, 1); this.write(store); return true;
+    });
   }
   clear(sessionId: string): void {
-    const store = this.read(); const queue = store.queues.find((q) => q.sessionId === sessionId);
-    if (!queue?.items.length) return;
-    queue.items = []; this.write(store);
+    return this.mutate(() => {
+      const store = this.read(); const queue = store.queues.find((q) => q.sessionId === sessionId);
+      if (!queue?.items.length) return;
+      queue.items = []; this.write(store);
+    });
   }
 }

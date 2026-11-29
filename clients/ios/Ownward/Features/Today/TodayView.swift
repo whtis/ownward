@@ -1,0 +1,759 @@
+// 「今日」（原收件箱）：口径与 web today/ 一致——只放非任务类的「需要你处理」，审批只走胶囊条与工作页。
+// 区块：会议条 → agent 状态（卡住 / 待收尾，点了按 Route 跳那件事）→ 方案论证 → 例行 → 行动卡（含预制草稿）→ 本周目标 → 项目健康。
+// 数据：web today/store.ts 同一批接口（/api/actions /api/attention /api/routines /api/goals /api/roles/stewards，
+// 会议单独走 /api/calendar/today，lark-cli 没配时要等超时，不能拖住主栏）；方案论证只有 /api/inbox 的 vets 有，只读它这一段
+// （approvals 不再读）。SSE `inbox` / `feed` 到了刷新；下拉刷新；页面开着每 60s 兜底。
+// 加载失败要和「空」分开：任一来源没拿到，页头不说「都处理完了」。
+import SwiftUI
+
+/// 并发拉几张表时各自成败：一张失败不拖累其他
+private func attempt<T: Sendable>(_ f: () async throws -> T) async -> Result<T, Error> {
+    do { return .success(try await f()) } catch { return .failure(error) }
+}
+
+@MainActor @Observable
+final class TodayStore {
+    let client: OwnwardClient
+    var meetings: [Meeting] = []
+    var actions: [ActionItem] = []
+    var attention: [AttentionItem] = []
+    var goals: GoalsSummary?
+    var stewards: [StewardInfo] = []
+    var workItems: [WorkItem] = []
+    var shifts: [ShiftJobItem] = []
+    var busyShiftIds: Set<String> = []
+    /// actions / attention：哪一块没加载出来（显示原因，不当空）
+    var errors: [String: String] = [:]
+    var timezone: String?
+    var loadedOnce = false
+    private var seq = 0
+    private var poked: Task<Void, Never>?
+
+    init(client: OwnwardClient) { self.client = client }
+
+    var visibleActions: [ActionItem] { todayActions(actions) }
+    var pendingCount: Int { todayPendingCount(actions: actions, attention: attention) }
+    var failed: Bool { errors["actions"] != nil || errors["attention"] != nil }
+    var isEmpty: Bool {
+        loadedOnce && !failed && visibleActions.isEmpty && attention.isEmpty && routineReports(workItems).isEmpty && shifts.isEmpty
+    }
+
+    func refresh() async {
+        seq += 1
+        let my = seq
+        if timezone == nil, let s = try? await client.state() { timezone = s.timezone }
+        async let a = attempt { try await client.actions() }
+        async let at = attempt { try await client.attention() }
+        async let g = try? await client.goals()
+        async let st = try? await client.stewards()
+        async let wi = try? await client.workItems()
+        async let sh = try? await client.shifts()
+        let (ra, rat, rg, rst, rwi, rsh) = await (a, at, g, st, wi, sh)
+        guard my == seq else { return }   // 期间又发了一次：以后到的为准，别拿旧快照盖回去
+        var errs: [String: String] = [:]
+        switch ra { case .success(let v): actions = v; case .failure(let e): actions = []; errs["actions"] = e.userMessage }
+        switch rat { case .success(let v): attention = v; case .failure(let e): attention = []; errs["attention"] = e.userMessage }
+        // 目标、项目健康、例行回报、排班是锦上添花：取不到就安静地不显示
+        goals = rg.flatMap { $0.goals.isEmpty ? nil : $0 }
+        stewards = rst ?? []
+        if let rwi { workItems = rwi.items }
+        if let rsh, rsh.ok { shifts = rsh.shifts }
+        errors = errs
+        loadedOnce = true
+    }
+
+    /// SSE 帧到了：去抖 800ms 再整拉（feed 一阵能推好几条，别每条都打六个接口）
+    func poke() {
+        poked?.cancel()
+        poked = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.refresh()
+        }
+    }
+
+    func refreshMeetings() async {
+        if let m = try? await client.calendarToday() { meetings = m }
+    }
+
+    /// 完成 / 暂缓 / 忽略：先从界面拿掉，失败把服务端 msg 交给浮条
+    func act(_ a: ActionItem, state: String) async -> String? {
+        withOWAnimation(.snappy) { actions.removeAll { $0.id == a.id } }
+        var msg: String?
+        do { _ = try await client.actionState(id: a.id, state: state, snoozeMin: state == "snoozed" ? 120 : nil) }
+        catch { msg = error.userMessage; Haptics.error() }
+        await refresh()
+        return msg
+    }
+
+    /// 勾目标：本地先翻，服务端没写进去就翻回来；409 = goals.md 在别处被改过，提示并重新拉
+    func toggleGoal(_ id: String, done: Bool) async -> String? {
+        if let g = goals { goals = applyGoal(g, id: id, done: done) }
+        do {
+            _ = try await client.goalToggle(id: id, done: done)
+            return nil
+        } catch {
+            if let g = goals { goals = applyGoal(g, id: id, done: !done) }
+            let code = (error as? ApiError)?.code ?? 0
+            if goalToggleOutcome(ok: false, status: code) == "conflict" {
+                await refresh()
+                return tr("目标已在别处改过，已重新载入，请再勾一次", "The goal was changed elsewhere and has been reloaded. Please check it again.")
+            }
+            return error.userMessage
+        }
+    }
+
+    func runShiftNow(_ s: ShiftJobItem) async -> String {
+        guard !busyShiftIds.contains(s.id) else { return "" }
+        busyShiftIds.insert(s.id)
+        defer { busyShiftIds.remove(s.id) }
+        do {
+            let r = try await client.runShift(id: s.id)
+            if !r.ok { Haptics.error(); return r.msg.isEmpty ? tr("触发失败", "Trigger failed") : r.msg }
+            if let updated = r.shift, let idx = shifts.firstIndex(where: { $0.id == s.id }) { shifts[idx] = updated }
+            Haptics.success()
+            await refresh()
+            return tr("已触发「\(s.name.isEmpty ? s.id : s.name)」", "Triggered “\(s.name.isEmpty ? s.id : s.name)”")
+        } catch {
+            Haptics.error()
+            return error.userMessage
+        }
+    }
+
+    func toggleShiftEnabled(_ s: ShiftJobItem) async -> String {
+        guard !busyShiftIds.contains(s.id) else { return "" }
+        busyShiftIds.insert(s.id)
+        defer { busyShiftIds.remove(s.id) }
+        let target = !s.enabled
+        do {
+            let r = try await client.setShiftEnabled(id: s.id, enabled: target)
+            if !r.ok { Haptics.error(); return r.msg.isEmpty ? tr("操作失败", "Action failed") : r.msg }
+            if let updated = r.shift, let idx = shifts.firstIndex(where: { $0.id == s.id }) { shifts[idx] = updated }
+            Haptics.selection()
+            await refresh()
+            return target ? tr("已恢复排班", "Shift resumed") : tr("已暂停排班", "Shift paused")
+        } catch {
+            Haptics.error()
+            return error.userMessage
+        }
+    }
+}
+
+struct TodayView: View {
+    let client: OwnwardClient
+    let openRoute: (Route) -> Void
+    let openSettings: () -> Void
+    @State private var store: TodayStore
+    @State private var toast: String?
+    @State private var healthOpen = false
+    @State private var reportsExpanded = false
+    @State private var shiftsExpanded = false
+    @Environment(AppSettings.self) private var settings
+
+    init(client: OwnwardClient, openRoute: @escaping (Route) -> Void, openSettings: @escaping () -> Void) {
+        self.client = client; self.openRoute = openRoute; self.openSettings = openSettings
+        _store = State(initialValue: TodayStore(client: client))
+    }
+
+    private func openTask(_ id: String) { if let r = itemRoute(id, view: .chat) { openRoute(r) } }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                header
+                if !store.meetings.isEmpty { MeetingStrip(meetings: store.meetings, timezone: store.timezone) }
+
+                // agent 状态：卡住的进对话，待收尾的进结论
+                if !store.attention.isEmpty || store.errors["attention"] != nil {
+                    SectionHeader(text: tr("agent 状态", "Agent status"))
+                    if let err = store.errors["attention"] { SectionErrorRow(text: err) }
+                    ForEach(store.attention) { item in
+                        AttentionRow(item: item) {
+                            if let r = itemRoute(item.taskId, view: item.kind == "stuck" ? .chat : .conclusion) { openRoute(r) }
+                        }
+                    }
+                }
+
+                // 例行回报（V4 Shift / Cron 自动任务归并摘要，×N 折叠）
+                let reports = routineReports(store.workItems)
+                if !reports.isEmpty {
+                    HStack {
+                        SectionHeader(text: tr("例行回报", "Routine reports"))
+                        Spacer()
+                        Text(String(reports.count)).font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
+                    }
+                    let shownReports = reportsExpanded ? reports : Array(reports.prefix(5))
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(shownReports) { entry in
+                            RoutineReportRow(entry: entry, timezone: store.timezone) {
+                                Haptics.tap()
+                                openTask(entry.item.id)
+                            }
+                        }
+                        if reports.count > 5 {
+                            Button(reportsExpanded ? tr("收起", "Collapse") : tr("展开其余 \(String(reports.count - 5)) 项", "Show \(String(reports.count - 5)) more")) {
+                                Haptics.tap()
+                                withOWAnimation(.snappy) { reportsExpanded.toggle() }
+                            }
+                            .font(.owLabel).foregroundStyle(OW.accent).buttonStyle(.plain).padding(10)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+                }
+
+                // 排班（V4 Shift 快捷启停与立即运行）
+                if !store.shifts.isEmpty {
+                    HStack {
+                        SectionHeader(text: tr("排班", "Shifts"))
+                        Spacer()
+                        Text(String(store.shifts.count)).font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
+                    }
+                    let shownShifts = shiftsExpanded ? store.shifts : Array(store.shifts.prefix(5))
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(shownShifts) { sh in
+                            ShiftControlRow(
+                                shift: sh,
+                                busy: store.busyShiftIds.contains(sh.id),
+                                timezone: store.timezone,
+                                onOpenRunning: {
+                                    if let tid = sh.state.runningTaskId, !tid.isEmpty { openTask(tid) }
+                                },
+                                onRunNow: {
+                                    Task {
+                                        let m = await store.runShiftNow(sh)
+                                        if !m.isEmpty { toast = m }
+                                    }
+                                },
+                                onToggleEnabled: {
+                                    Task {
+                                        let m = await store.toggleShiftEnabled(sh)
+                                        if !m.isEmpty { toast = m }
+                                    }
+                                }
+                            )
+                        }
+                        if store.shifts.count > 5 {
+                            Button(shiftsExpanded ? tr("收起", "Collapse") : tr("展开其余 \(String(store.shifts.count - 5)) 项", "Show \(String(store.shifts.count - 5)) more")) {
+                                Haptics.tap()
+                                withOWAnimation(.snappy) { shiftsExpanded.toggle() }
+                            }
+                            .font(.owLabel).foregroundStyle(OW.accent).buttonStyle(.plain).padding(10)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+                }
+
+                // 行动卡
+                let actions = store.visibleActions
+                if !actions.isEmpty || store.errors["actions"] != nil {
+                    SectionHeader(text: tr("行动卡", "Action cards"))
+                    if let err = store.errors["actions"] { SectionErrorRow(text: err) }
+                    ForEach(actions) { a in
+                        TodayActionCard(action: a, client: client, openTask: openTask,
+                                        onState: { st in Task { if let m = await store.act(a, state: st) { toast = m } } },
+                                        onToast: { toast = $0 },
+                                        onChanged: { Task { await store.refresh() } })
+                    }
+                }
+
+                // 本周目标
+                if let g = store.goals {
+                    let w = goalsWeek(g)
+                    HStack {
+                        SectionHeader(text: tr("本周目标", "This week's goals"))
+                        Spacer()
+                        Text((w.week.isEmpty ? "" : w.week + " · ") + tr("已完成 \(String(w.done))/\(String(w.total))", "Done \(String(w.done))/\(String(w.total))"))
+                            .font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(g.goals) { x in
+                            GoalRow(goal: x) { done in
+                                Haptics.selection()
+                                Task { if let m = await store.toggleGoal(x.id, done: done) { Haptics.error(); toast = m } }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+                }
+
+                // 项目健康
+                if !store.stewards.isEmpty {
+                    let h = healthSplit(store.stewards)
+                    HStack {
+                        SectionHeader(text: tr("项目健康", "Project health"))
+                        Spacer()
+                        Text("\(String(h.active))/\(String(store.stewards.count))").font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 16)
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        if h.shown.isEmpty { Text(tr("项目都很安静", "All projects are quiet")).caption().padding(10) }
+                        ForEach(h.shown) { HealthRow(steward: $0) }
+                        if healthOpen { ForEach(h.rest) { HealthRow(steward: $0) } }
+                        if !h.rest.isEmpty {
+                            Button(healthOpen ? tr("收起", "Collapse") : tr("+\(String(h.rest.count)) 个项目", "+\(String(h.rest.count)) projects")) { Haptics.tap(); withOWAnimation(.snappy) { healthOpen.toggle() } }
+                                .font(.owLabel).foregroundStyle(OW.accent).buttonStyle(.plain).padding(10)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    .padding(.horizontal, 12).padding(.vertical, 3)
+                }
+
+                if store.isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }
+                Spacer(minLength: 24)
+            }
+            .padding(.top, 4)
+            .owAnimation(.snappy, value: store.actions)
+        }
+        .background(OW.bg)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) { Text(tr("今日", "Today")).font(.headline) }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { openSettings() } label: {
+                    Image(systemName: "gearshape")
+                        .overlay(alignment: .topTrailing) {
+                            if settings.updateAvailable { Circle().fill(OW.danger).frame(width: 7, height: 7).offset(x: 3, y: -3) }
+                        }
+                }
+                .accessibilityLabel(tr("设置", "Settings"))
+            }
+        }
+        .toast($toast)
+        .refreshable { Haptics.tap(); async let m: Void = store.refreshMeetings(); await store.refresh(); await m }
+        .poll(id: "today-meetings") { await store.refreshMeetings(); return .seconds(300) }
+        .poll(id: "today") { await store.refresh(); return .seconds(60) }
+        .task {
+            // SSE：inbox（行动项变了）与 feed（来源有新事件，行动项多半跟着变）都刷；一阵帧合并成一次
+            while !Task.isCancelled {
+                do {
+                    for try await ev in client.events() {
+                        if Task.isCancelled { break }
+                        if ev.event == "inbox" || ev.event == "feed" { store.poke() }
+                    }
+                } catch {}
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    /// 页头：问候（daemon 时区的钟点）+ 「N 件待办」+ 日期
+    private var header: some View {
+        let now = Date()
+        return VStack(alignment: .leading, spacing: 2) {
+            if store.loadedOnce {
+                Text(todayHeadline(hour: TimeFormat.hour(now, timezone: store.timezone), count: store.pendingCount, failed: store.failed))
+                    .font(.owTitleM).foregroundStyle(store.pendingCount > 0 ? OW.text : (store.failed ? OW.warn : OW.textDim))
+            } else {
+                Text(tr("正在整理今天的工作台…", "Putting today together…")).font(.owTitleM).foregroundStyle(OW.textDim)
+            }
+            Text(TimeFormat.dayLabel(now, timezone: store.timezone)).caption()
+        }
+        .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private struct GoalRow: View {
+    let goal: ActiveGoal
+    let onToggle: (Bool) -> Void
+    var body: some View {
+        Button { onToggle(!goal.done) } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: goal.done ? "checkmark.square.fill" : "square").foregroundStyle(goal.done ? OW.success : OW.textDim)
+                if let p = goal.project, !p.isEmpty { Text(p).font(.owLabelS).foregroundStyle(OW.accent) }
+                Text(goal.text).font(.owBodyS).foregroundStyle(goal.done ? OW.textDim : OW.text).strikethrough(goal.done)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(goal.done ? .isSelected : [])
+    }
+}
+
+private struct RoutineReportRow: View {
+    let entry: RoutineReportEntry
+    let timezone: String?
+    let onTap: () -> Void
+
+    var body: some View {
+        let it = entry.item
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let dotColor: Color = it.column == "running" ? OW.accent : (failedUnseen(it) ? OW.danger : OW.success)
+        let title = it.title.isEmpty ? it.id : it.title
+        let summary = it.conclusion.isEmpty ? itemStatus(it).text : it.conclusion
+        let who = whoName(it)
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    StatusDot(color: dotColor)
+                    Text(title).font(.owBodyS.weight(.medium)).foregroundStyle(OW.text).lineLimit(1)
+                    if entry.count > 1 {
+                        Text("×\(String(entry.count))")
+                            .font(.owLabelS).foregroundStyle(OW.accent)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(OW.accent.opacity(0.14), in: Capsule())
+                    }
+                    Spacer(minLength: 4)
+                    Text(workTimeLabel(ms: it.lastAt, now: nowMs, timezone: timezone))
+                        .font(.owLabelS).foregroundStyle(OW.textDim)
+                }
+                Text((who.isEmpty ? "" : who + " · ") + summary)
+                    .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
+                    .padding(.leading, 14)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private func shiftScheduleLabel(_ s: ShiftJobItem) -> String {
+    switch s.schedule.kind {
+    case "every":
+        let ms = s.schedule.everyMs ?? 0
+        if ms >= 3_600_000 {
+            let h = max(1, Int(ms / 3_600_000))
+            return tr("每 \(String(h)) 小时", "Every \(String(h))h")
+        }
+        let m = max(1, Int(ms / 60_000))
+        return tr("每 \(String(m)) 分钟", "Every \(String(m))m")
+    case "at":
+        return s.schedule.at ?? tr("单次定时", "One-off")
+    default:
+        return s.schedule.expr ?? "cron"
+    }
+}
+
+private struct ShiftControlRow: View {
+    let shift: ShiftJobItem
+    let busy: Bool
+    let timezone: String?
+    let onOpenRunning: () -> Void
+    let onRunNow: () -> Void
+    let onToggleEnabled: () -> Void
+
+    var body: some View {
+        let isRunning = shift.state.runningAtMs != nil
+        let hasError = !(shift.state.lastError ?? "").isEmpty
+        let dotColor: Color = isRunning ? OW.accent : (!shift.enabled ? OW.textDim.opacity(0.4) : (hasError ? OW.danger : OW.success))
+        let name = shift.name.isEmpty ? shift.id : shift.name
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                StatusDot(color: dotColor)
+                Button(action: onOpenRunning) {
+                    Text(name)
+                        .font(.owBodyS.weight(.medium))
+                        .foregroundStyle(shift.enabled ? OW.text : OW.textDim)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled((shift.state.runningTaskId ?? "").isEmpty)
+
+                if isRunning {
+                    Text(tr("运行中", "Running"))
+                        .font(.owLabelS).foregroundStyle(OW.accent)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(OW.accent.opacity(0.14), in: Capsule())
+                } else if !shift.enabled {
+                    Text(tr("已暂停", "Paused"))
+                        .font(.owLabelS).foregroundStyle(OW.textDim)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(OW.surface2, in: Capsule())
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    Button(tr("立即运行", "Run now"), action: onRunNow)
+                        .font(.owLabelS)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(busy || isRunning)
+                    Button(shift.enabled ? tr("暂停", "Pause") : tr("恢复", "Resume"), action: onToggleEnabled)
+                        .font(.owLabelS)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(busy)
+                }
+            }
+
+            let sched = shiftScheduleLabel(shift)
+            let timing: String = {
+                if let last = shift.state.lastRunAtMs, last > 0 {
+                    return tr("上次 \(workTimeLabel(ms: last, now: nowMs, timezone: timezone))", "Last \(workTimeLabel(ms: last, now: nowMs, timezone: timezone))")
+                }
+                return ""
+            }()
+            Text([sched, timing].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.owLabelS).foregroundStyle(OW.textDim).padding(.leading, 14)
+
+            if let err = shift.state.lastError, !err.isEmpty {
+                Text(err).font(.owLabelS).foregroundStyle(OW.danger).lineLimit(2).padding(.leading, 14)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+    }
+}
+
+private struct HealthRow: View {
+    let steward: StewardInfo
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        let st = stewardStatus(steward), parts = stewardParts(steward)
+        let lines = typeSize.isAccessibilitySize ? 3 : 1
+        AdaptiveStack(spacing: 10) {
+            HStack(spacing: 10) {
+                StatusDot(color: st == "running" ? OW.success : st == "attention" ? OW.warn : OW.textDim.opacity(st == "ok" ? 0.4 : 0.8))
+                Text(steward.name).font(.owBodyS).foregroundStyle(OW.text).lineLimit(lines)
+            }
+            Spacer(minLength: 8)
+            Text(parts.isEmpty ? tr("暂无阻塞", "Nothing blocked") : parts.map { fillCount($0.0, $0.1) }.joined(separator: " · "))
+                .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(lines)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 行动卡：kind · 来源 · 标题 · 理由（必须显示——误判会摧毁信任）；预制草稿在卡上折叠 / 展开，「发送」永远要人点（红线 4：不替人对外说话）
+private struct TodayActionCard: View {
+    let action: ActionItem
+    let client: OwnwardClient
+    let openTask: (String) -> Void
+    let onState: (_ state: String) -> Void
+    let onToast: (String) -> Void
+    let onChanged: () -> Void
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var expanded = false
+    @State private var art: StageArtifact?
+    @State private var text = ""
+    @State private var loadError: String?
+    @State private var busy = false
+
+    var body: some View {
+        let a = action
+        let badge = stageBadge(a)
+        let preview = stagePreview(a)
+        VStack(alignment: .leading, spacing: 4) {
+            // 头一行：种类 · 来源 · 草稿徽标 · 已暂缓。辅助功能字号下竖排（不裁字）；VoiceOver 合成一句读
+            AdaptiveStack(spacing: 6) {
+                Text(actionKindLabel[a.kind] ?? a.kind).font(.owLabelS).foregroundStyle(OW.accent)
+                Text(a.source).font(.owLabelS).foregroundStyle(OW.textDim)
+                if let badge {
+                    Text(badge.text).font(.owLabelS).foregroundStyle(tone(badge.tone))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(tone(badge.tone).opacity(0.12), in: Capsule())
+                }
+                Spacer(minLength: 0)
+                if a.state == "snoozed" { Text(tr("已暂缓", "Snoozed")).font(.owLabelS).foregroundStyle(OW.warn) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(badge?.title ?? "")
+            Text(a.title).listBody()
+            if !a.reason.isEmpty { Text(a.reason).caption() }
+            if let badge, !badge.toggle, !badge.title.isEmpty, badge.tone == "bad" { Text(badge.title).font(.owBodyS).foregroundStyle(OW.danger) }
+
+            if badge?.toggle == true {
+                stagePanel(preview: preview)
+            }
+
+            // 操作：普通字号一行横滑；辅助功能字号竖排、每颗整行可点。触控目标一律 ≥ 44pt
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 0) { actionButtons(a) }
+                    .font(.owLabel).buttonStyle(.plain)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) { actionButtons(a) }
+                        .font(.owLabel).buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l))
+        .padding(.horizontal, 12).padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private func actionButtons(_ a: ActionItem) -> some View {
+        if let id = a.ref.task_id { Button(a.ref.investigated_at != nil ? tr("看排查任务", "View investigation") : tr("看任务", "View task")) { openTask(id) }.tapTarget() }
+        if let s = a.ref.url, s.hasPrefix("http"), let u = URL(string: s) { Button(tr("打开链接", "Open link")) { openURL(u) }.tapTarget() }
+        if !typeSize.isAccessibilitySize { Spacer(minLength: 12) }
+        Button(tr("完成", "Done")) { Haptics.success(); onState("resolved") }.foregroundStyle(OW.success).tapTarget()
+            .accessibilityHint(tr("标为已处理，从今日移走", "Marks it handled and removes it from Today"))
+        Button(tr("暂缓 2 小时", "Snooze 2 hours")) { Haptics.tap(); onState("snoozed") }.tapTarget()
+        Button(tr("忽略", "Dismiss")) { Haptics.tap(); onState("dismissed") }.foregroundStyle(OW.textDim).tapTarget()
+    }
+
+    private func tone(_ t: String) -> Color {
+        switch t { case "accent": OW.accent; case "warn": OW.warn; case "bad": OW.danger; default: OW.textDim }
+    }
+
+    /// 草稿：收起态是一段预览（点开看全文、可改），展开态是可编辑全文 + 发送 / 复制；发送失败把服务端 msg 原样上浮条
+    @ViewBuilder
+    private func stagePanel(preview: String) -> some View {
+        let a = action
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Haptics.tap()
+                withOWAnimation(.snappy) { expanded.toggle() }
+                if expanded && art == nil { Task { await load() } }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.owLabelS)
+                    Text(tr("草稿预览", "Draft preview")).font(.owLabelS)
+                    Spacer()
+                }
+                .foregroundStyle(OW.accent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? tr("收起草稿", "Hide draft") : tr("展开草稿", "Show draft"))
+
+            if !expanded {
+                if !preview.isEmpty { Text(preview).font(.owBodyS).foregroundStyle(OW.text).lineLimit(3) }
+            } else if let loadError {
+                Text(loadError).font(.owBodyS).foregroundStyle(OW.danger)
+            } else if let art {
+                let plan = stageSendPlan(a, artKind: art.kind)
+                if a.stage?.status == "stale" { Text(tr("草稿生成后又有新动态，核对后再用", "There's been new activity since the draft was written. Check it before using.")).font(.owBodyS).foregroundStyle(OW.warn) }
+                if !art.basis.isEmpty {
+                    Text(tr("基于：", "Based on: ") + art.basis.map { $0.label + ($0.at.map { " (\($0))" } ?? "") }.joined(separator: "；")).caption()
+                }
+                ForEach(art.caveats, id: \.self) { Text("· " + $0).font(.owBodyS).foregroundStyle(OW.warn) }
+                TextEditor(text: $text)
+                    .font(.owBodyS).frame(minHeight: 96)
+                    .scrollContentBackground(.hidden)
+                    .padding(6).background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s))
+                    .disabled(busy)
+                HStack(spacing: 14) {
+                    switch plan {
+                    case .copy:
+                        Button(tr("复制意见", "Copy comments")) { copy(art) }.disabled(busy)
+                    case .none(let why):
+                        Text(why).font(.owBodyS).foregroundStyle(OW.textDim)
+                    case .lark, .mail:
+                        Button(busy ? tr("发送中…", "Sending…") : (a.source == "gmail" ? tr("发送邮件回复", "Send email reply") : tr("发送回复", "Send reply"))) { send(art, plan: plan) }
+                            .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    Spacer()
+                }
+                .font(.owLabel).buttonStyle(.borderless)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(8)
+        .background(OW.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: OWRadius.m))
+    }
+
+    private func load() async {
+        loadError = nil
+        do {
+            let r = try await client.actionStage(id: action.id)
+            art = r; text = r.body
+        } catch {
+            loadError = tr("草稿读取失败：", "Couldn't load the draft: ") + error.userMessage
+        }
+    }
+
+    private func send(_ art: StageArtifact, plan: StageSendPlan) {
+        guard !busy, let req = stageSendRequests(action, plan: plan, text: text, original: art.body) else { return }
+        busy = true
+        Haptics.action()
+        Task {
+            do {
+                let r = try await client.stageSend(req)
+                Haptics.success()
+                onToast(r.msg.isEmpty ? tr("已发送", "Sent") : r.msg)
+                expanded = false
+                onChanged()
+            } catch {
+                Haptics.error()
+                onToast(error.userMessage)
+            }
+            busy = false
+        }
+    }
+
+    private func copy(_ art: StageArtifact) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { onToast(tr("意见内容为空", "The comments are empty")); return }
+        UIPasteboard.general.string = t
+        Haptics.success()
+        onToast(tr("已复制 Review 意见", "Review comments copied"))
+        let id = action.id, outcome = stageOutcome(text, body: art.body)
+        Task { _ = try? await client.post("/api/actions/stage/feedback", ["id": .string(id), "outcome": .string(outcome)]) as OkMsg }
+    }
+}
+
+private struct SectionErrorRow: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle().fill(OW.warn).frame(width: 3)
+            Text(tr("这一块没加载出来：\(text)", "This section didn't load: \(text)")).font(.owBodyS).foregroundStyle(OW.warn).lineLimit(2)
+            Spacer()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 4)
+    }
+}
+
+private struct MeetingStrip: View {
+    let meetings: [Meeting]
+    let timezone: String?
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(meetings.enumerated()), id: \.offset) { _, m in
+                    Button {
+                        if let s = m.meetingUrl, let u = URL(string: s) { Haptics.tap(); openURL(u) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(TimeFormat.clock(m.start, timezone: timezone))–\(TimeFormat.clock(m.end, timezone: timezone))").font(.owLabelS).foregroundStyle(OW.accent)
+                            Text(m.title).font(.owBodyS).foregroundStyle(OW.text).lineLimit(1)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(m.meetingUrl?.isEmpty ?? true)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+        }
+    }
+}
+
+private struct AttentionRow: View {
+    let item: AttentionItem
+    let onOpen: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        Button { Haptics.tap(); onOpen() } label: {
+            HStack(spacing: 10) {
+                StatusDot(color: item.kind == "stuck" ? OW.warn : OW.success)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(item.kind == "stuck" ? tr("卡住", "Stuck") : tr("待收尾", "Wrapping up")) · \(item.project) · \(item.title)").listBody().foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 4 : 1)
+                    Text(item.detail).caption().lineLimit(typeSize.isAccessibilitySize ? 6 : 2)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+            .padding(.horizontal, 12).padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+    }
+}
+

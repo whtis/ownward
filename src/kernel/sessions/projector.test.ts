@@ -48,6 +48,16 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(s.messages[0].text).toContain("total 8");
   });
 
+  test("等后台汇报：background_waiting 置位；后台 notice / usage 不清，正文或收尾才清（看门狗据此不误打断）", () => {
+    const wait = { type: "provider-notice", body: { category: "background_waiting", message: "还有 2 个后台任务在跑" } };
+    const started = { type: "started" };
+    expect((project([started, wait]) as any).awaitingBackground).toBe(true);
+    expect((project([started, wait, { type: "provider-notice", body: { category: "background_task", message: "后台任务 a → completed：x" } }, { type: "usage", body: { inputTokens: 1 } }]) as any).awaitingBackground).toBe(true);
+    expect((project([started, wait, { type: "message-completed", body: { role: "assistant", text: "汇报来了" } }]) as any).awaitingBackground).toBeUndefined();
+    expect((project([started, wait, { type: "completed" }]) as any).awaitingBackground).toBeUndefined();
+    expect((project([started]) as any).awaitingBackground).toBeUndefined();
+  });
+
   test("provider-notice 透出：限流/压缩中/压缩失败", () => {
     const s = project([
       { type: "provider-notice", body: { category: "rate_limited", message: "hit limit" } },
@@ -93,6 +103,11 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(s.tokens).toMatchObject({ input: 150, output: 25, total: 175 });
   });
 
+  test("usage 的新字段（模型 / 缓存拆分 / 费用 / models 数组）不进 tokens：那是统计台账读 journal 用的，会话状态只留老键", () => {
+    const s = project([{ type: "usage", body: { scope: "turn", inputTokens: 9, outputTokens: 1, contextTokens: 9, contextWindow: 1_000_000, directInputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 4, model: "m", costUsd: 0.05, durationMs: 1, durationApiMs: 1, numTurns: 1, models: [{ model: "m", inputTokens: 3, cacheReadTokens: 2, cacheCreateTokens: 4, outputTokens: 1, costUsd: 0.05 }] } }]);
+    expect(s.tokens).toEqual({ scope: "turn", inputTokens: 9, outputTokens: 1, contextTokens: 9, contextWindow: 1_000_000, input: 9, output: 1, total: 10 });
+  });
+
   test("审批卡兼容投影：question 重建 legacy 形状（toolName/brief/input.questions），tool 补 brief", () => {
     const s = project([
       { type: "approval-requested", body: { kind: "question", question: "走哪边？", options: ["左", "右"] } },
@@ -104,7 +119,7 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(q.input.questions[0].options).toEqual([{ label: "左" }, { label: "右" }]);
     expect(t).toMatchObject({ toolName: "Bash", brief: "Bash: git push" });
     // 卡片要能说清「总是」记住的是哪一类：提问不记
-    expect(t.remember).toEqual({ kind: "bash", pattern: "git push" });
+    expect(t.remember).toEqual({ kind: "bash", pattern: "git push", risky: true });
     expect(q.remember).toBeUndefined();
   });
 
@@ -116,9 +131,37 @@ describe("RunnerAgentStateProjector 消息展开", () => {
       { type: "message-completed", body: { role: "thinking", type: "reasoning", item: { text: "想一下" } } },
       { type: "message-completed", body: { role: "plan", type: "todo_list", item: { items: [{ text: "步骤一", completed: false }] } } },
     ], "codex");
-    expect(s.messages.map((m: any) => [m.role, m.name ?? ""])).toEqual([["tool", "$"], ["tool", "✎ 文件"], ["tool", "🔎 搜索"], ["thinking", ""]]);
+    // bun test 是验证类命令：$ 行后面紧跟一条带结论的「验证」（汇报卡用）
+    expect(s.messages.map((m: any) => [m.role, m.name ?? ""])).toEqual([["tool", "$"], ["tool", "验证"], ["tool", "✎ 文件"], ["tool", "🔎 搜索"], ["thinking", ""]]);
+    expect(s.messages[1].verify).toEqual({ label: "bun test", scope: "bun test", ok: true, trust: "exit" });
     expect(s.messages[0].text).toBe("bun test\n3 pass");
     expect(s.plan).toEqual([{ text: "步骤一", status: "pending" }]);  // 归一化成 legacy {text,status}
+  });
+
+  test("验证结论只来自结构化退出状态：Claude 适配层配好的 verification 原样投影；codex 按 exit_code，管道吞掉的不下结论", () => {
+    const c = project([{ type: "message-completed", body: { role: "verification", results: [
+      { label: "bun test", scope: "bun test $PWD/src/a.test.ts", command: "bun test $PWD/src/a.test.ts", trust: "exit", ok: false },
+      { label: "verify.sh", scope: "./verify.sh", command: "./verify.sh 2>&1 | tail", trust: "none", ok: null },
+      { label: "tsc --noEmit", command: "bunx tsc --noEmit", trust: "exit", ok: true },   // 没带 scope（旧 Runner）：用 label 兜
+      { command: "缺 label 的丢掉" },
+    ] } }]);
+    expect(c.messages.map((m: any) => [m.name, m.text, m.verify])).toEqual([
+      ["验证", "bun test $PWD/src/a.test.ts", { label: "bun test", scope: "bun test $PWD/src/a.test.ts", ok: false, trust: "exit" }],
+      ["验证", "./verify.sh 2>&1 | tail", { label: "verify.sh", scope: "./verify.sh", ok: null, trust: "none" }],
+      ["验证", "bunx tsc --noEmit", { label: "tsc --noEmit", scope: "tsc --noEmit", ok: true, trust: "exit" }],
+    ]);
+    const x = project([
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { command: "pytest -q", aggregated_output: "1 failed", exit_code: 1 } } },
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { command: "go test ./... | tee out.log", aggregated_output: "", exit_code: 0 } } },
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { command: "ls", aggregated_output: "a", exit_code: 0 } } },
+      // codex 的命令都包一层 shell：拆开认里面那段；只是读脚本的不算跑过
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { command: "/bin/zsh -lc 'cd /w && bun test src/a.test.ts'", aggregated_output: "", exit_code: 0 } } },
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { command: "/bin/zsh -lc 'sed -n 1,40p verify.sh'", aggregated_output: "", exit_code: 0 } } },
+    ], "codex");
+    expect(x.messages.filter((m: any) => m.verify).map((m: any) => m.verify)).toEqual([
+      { label: "pytest", scope: "pytest -q", ok: false, trust: "exit" }, { label: "go test", scope: "go test ./...", ok: null, trust: "none" },
+      { label: "bun test", scope: "bun test src/a.test.ts", ok: true, trust: "exit" },
+    ]);
   });
 
   test("codex 非零退出码标注 (exit N)", () => {
@@ -180,7 +223,23 @@ describe("notice 分类不许被吞", () => {
     const s = project([{ type: "provider-notice", body: { category: "background_task", message: "上一轮的后台任务 bg-1 → stopped：No completion record was found" } }]);
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0].text).toContain("bg-1");
-    expect(s.messages[0].name).toBe("error");
+    // 要让人看见，但不是本轮失败：标 warning（黄条，没有「重试」）
+    expect(s.messages[0]).toMatchObject({ name: "warning", text: "⚠️ 上一轮的后台任务 bg-1 → stopped：No completion record was found" });
+  });
+  test("本轮后台任务的状态变化（包括 → failed）是过程，不是失败：name=background、不带 ⚠️，也不顶掉本轮真正的失败原因", () => {
+    // 2026-11-06 实撞：agent 后台跑的测试挂了（→ failed），被画成失败红条带「重试」，点了把人的消息原样又发一遍
+    const s = project([{ type: "started" }, { type: "provider-notice", body: { category: "background_task", message: "后台任务 ba2fgimuv → failed：Run new PG tests" } }]);
+    expect(s.messages).toEqual([expect.objectContaining({ role: "system", name: "background", text: "后台任务 ba2fgimuv → failed：Run new PG tests" })]);
+    const done = project([{ type: "started" }, { type: "provider-notice", body: { category: "background_task", message: "后台任务 b1 → completed：ok" } }]);
+    expect(done.messages[0]).toMatchObject({ name: "background", text: "后台任务 b1 → completed：ok" });
+    const thenDied = project([{ type: "started" }, { type: "message-completed", body: { role: "assistant", text: "在跑" } }, { type: "provider-notice", body: { category: "background_task", message: "后台任务 b1 → failed：x" } }, { type: "failed", reason: "provider_exit", exitCode: 143 }]);
+    expect(thenDied.messages.at(-1)).toMatchObject({ name: "error", text: "⚠️ 这一轮中途退出：provider_exit（exit 143）" });
+  });
+  test("adapter 判的「一直不汇报 / 结束了没汇报」：warning，不是本轮失败", () => {
+    for (const message of ["后台任务 30 分钟仍未汇报，已停止", "后台任务已结束，但没有收到汇报"]) {
+      const s = project([{ type: "provider-notice", body: { category: "background_task", message } }]);
+      expect(s.messages[0]).toMatchObject({ name: "warning", text: `⚠️ ${message}` });
+    }
   });
   test("表里没有的分类原样透出，不静默丢弃", () => {
     const s = project([{ type: "provider-notice", body: { category: "brand_new_failure_mode", tail: "провал" } }]);
@@ -253,5 +312,6 @@ describe("失败的 turn 不许在界面上无声无息", () => {
   test("completed 与用户自己按的 interrupted 不加噪音", () => {
     expect(project([{ type: "completed" }]).messages).toHaveLength(0);
     expect(project([{ type: "interrupted", reason: "user_interrupt" }]).messages).toHaveLength(0);
+    expect(project([{ type: "interrupted", reason: "user_interrupt" }]).turnEnds.map((e: any) => e.type)).toEqual(["interrupted"]);   // 没有消息，但这一轮怎么结束的要留下
   });
 });

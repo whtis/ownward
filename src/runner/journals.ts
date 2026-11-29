@@ -169,11 +169,11 @@ export class RunnerEventJournal {
    *  要可变副本的用 read()。 */
   readStrict(): RunnerEventRecord[] {
     const result = this.crossValidate(this.journal.readShared());
-    if (result.diagnostics.length) throw new Error(`events.jsonl 有 ${result.diagnostics.length} 条跨 journal 或 lifecycle 损坏记录`);
+    if (result.diagnostics.length) throw new Error(`events.jsonl 有 ${result.diagnostics.length} 条跨 journal 或 lifecycle 损坏记录（${describeDiagnostics(result.diagnostics)}）`);
     return result.records;
   }
   /** 只给归档压缩用：整体重写热 journal。调用方必须保证 records 仍满足全部不变量。 */
-  rewriteRetained(records: readonly RunnerEventRecord[]): void { this.journal.rewrite(records); }
+  rewriteRetained(base: readonly RunnerEventRecord[], records: readonly RunnerEventRecord[], keepTail?: (record: RunnerEventRecord) => boolean): void { this.journal.rewrite(base, records, keepTail); }
   repairTruncatedTail(): JournalTailRepair { return this.journal.repairTruncatedTail(); }
   append(event: Omit<RunnerEventRecord, "schemaVersion" | "sequence" | "payloadRef" | "payloadSha256" | "payloadBytes"> & { sequence?: number; payload?: string }) {
     const { payload, ...base } = event;
@@ -270,8 +270,12 @@ export function quarantineRunnerOrphans(dataRoot: string, refs: readonly string[
   });
 }
 
+/** 报错里带上前两条是哪一行、什么原因：以前只有条数，生产出事时看不出是哪条记录（2026-11-08） */
+function describeDiagnostics(diagnostics: readonly JournalDiagnostic[]): string {
+  return diagnostics.slice(0, 2).map((d) => `第 ${d.line} 条：${d.reason}`).join("；") + (diagnostics.length > 2 ? "；…" : "");
+}
 function crossDiagnostic(line: number, identity: string, error: unknown): JournalDiagnostic {
-  return { line, code: "invalid-shape", reason: error instanceof Error ? error.message : String(error), fingerprint: hash(identity).slice(0, 16), unterminated: false };
+  return { line, code: "invalid-shape", reason: `${identity}：${error instanceof Error ? error.message : String(error)}`, fingerprint: hash(identity).slice(0, 16), unterminated: false };
 }
 /** 从 `from` 开始把事件折进 `states`，诊断追加进 `diagnostics`。events 前缀不变时可续算——
  *  这是热路径增量校验的基础（见 RunnerEventJournal.crossValidate）。 */
@@ -314,7 +318,9 @@ function grewInPlace(before: string, after: string): boolean {
  *  从 1 连续，只搬走一半会让留下的部分立刻判为损坏。
  *  为什么只搬已终结的命令：还在跑的命令随时会追加新事件，搬走就等于把活跃会话搞坏。
  *  commands.jsonl 和 payload blob 都不动——归档事件的 payload 仍要能渲染。 */
-export const RUNNER_EVENT_RETENTION_DAYS = 30;
+// 30 → 7（2026-11-06）：实际增速 ~50MB/月（估的是 12MB），30 天热 journal 48MB，daemon 启动与每轮快照全量解析都跟着涨。
+// 归档不删，旧会话照常回读；7 天外的已终结命令才搬。生产数据实测首轮归档 7.9 万条 / 105 个会话 0.5s，热 journal 48MB → 9.5MB
+export const RUNNER_EVENT_RETENTION_DAYS = 7;
 export type RunnerArchiveResult = { archived: number; kept: number; sessions: string[]; skipped: number };
 
 export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: number; now?: Date } = {}): RunnerArchiveResult {
@@ -348,7 +354,8 @@ export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: nu
     try { writeSync(fd, list.map((e) => JSON.stringify(e) + "\n").join("")); fsyncSync(fd); } finally { closeSync(fd); }
     chmodSync(file, 0o600);
   }
-  journal.rewriteRetained(keeping);
+  // base = events：归档读完之后 Runner 追加的事件在锁内补到 keeping 后面（归档的都是已终结命令，不会再有新事件，过滤只是保险）
+  journal.rewriteRetained(events, keeping, (e) => !archivable.has(e.commandId));
   return { archived: moving.length, kept: keeping.length, sessions: [...bySession.keys()], skipped };
 }
 

@@ -5,7 +5,7 @@ import {
   encodeHostFrame,
   HostFrameDecoder,
   type HostEnvelope,
-} from "../extensions/host-protocol.ts";
+} from "./host-protocol.ts";
 
 const socketPath = process.env.OWNWARD_CONNECTOR_SOCKET || "",
   capability = process.env.OWNWARD_CONNECTOR_CAPABILITY || "",

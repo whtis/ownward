@@ -1,0 +1,193 @@
+import { useEffect, useState } from "preact/hooks";
+import { mutationId, postResult } from "../api.ts";
+import { t } from "../i18n.ts";
+import { lazyPage } from "../lazy.tsx";
+import type { RolePage as RolePageType } from "../roles/RolePage.tsx";
+import { roleUsable } from "../roles/model.ts";
+import { roleById } from "../roles/store.ts";
+import { closeRoleHistory, navigate, route } from "../router.ts";
+import { toast } from "../state/toast.ts";
+import { refreshWork, workItems } from "../state/work.ts";
+import { BackButton } from "../work/BackButton.tsx";
+import { headlineOf, recentAsItem } from "../work/list-model.ts";
+import { newWorkItem, roleKey } from "./model.ts";
+import { SessionRow } from "./SessionRow.tsx";
+import { loadRoleEntry, nextRoleTab } from "./store.ts";
+import type { RoleSessionsResponse } from "./types.ts";
+
+const InlineRolePage = lazyPage<Parameters<typeof RolePageType>[0]>(() => import("../roles/RolePage.tsx").then((m) => m.RolePage));
+
+export function RoleChat({ itemId, initial, name, onOpen }: {
+  itemId: string; initial?: RoleSessionsResponse; name?: string; onOpen?: (id: string) => void;
+}) {
+  const roleId = itemId.slice("role-chat:".length);
+  const role = roleById(roleId);
+  const [loaded, setLoaded] = useState<RoleSessionsResponse | null>(null);
+  const history = initial ?? loaded;
+  const [attempt, setAttempt] = useState(0);
+  const [loadError, setLoadError] = useState("");
+  const [tab, setTab] = useState<"sessions" | "profile">(() => {
+    const req = nextRoleTab.value;
+    if (req) { nextRoleTab.value = null; return req; }
+    return "sessions";
+  });
+  const [quickText, setQuickText] = useState("");
+  const [sendMode, setSendMode] = useState<"continue" | "new">("continue");
+  const [sending, setSending] = useState(false);
+  const openSession = onOpen ?? ((id: string) => navigate({ item: id, drawer: null, turn: null }));
+  const onEntry = (signal: AbortSignal) => !signal.aborted && route.value.tab === (onOpen ? "roles" : "work") && route.value.item === itemId;
+
+  useEffect(() => {
+    const req = nextRoleTab.value;
+    if (req) { nextRoleTab.value = null; setTab(req); }
+    else setTab("sessions");
+    setQuickText("");
+    setSendMode("continue");
+  }, [roleId]);
+
+  useEffect(() => {
+    if (initial) return;
+    const controller = new AbortController();
+    setLoadError("");
+    void loadRoleEntry(roleId, controller.signal).then((data) => {
+      if (onEntry(controller.signal)) setLoaded(data);
+    }).catch((error) => {
+      if (onEntry(controller.signal)) setLoadError((error as Error).message);
+    });
+    return () => controller.abort();
+  }, [roleId, attempt, initial]);
+
+  const canCreate = !!role && roleUsable(role);
+  const board = workItems.value?.items || [];
+  const roleLabel = name || role?.name || roleId;
+
+  const activeId = history?.roles.find((r) => r.roleId === roleId)?.activeTaskId || "";
+  const activeRow = activeId ? history?.items.find((r) => r.id === activeId) : undefined;
+  const activeCard = activeId ? board.find((c) => c.id === activeId && c.kind === "task") : undefined;
+  const isMainActive = !!activeId && (activeId === role?.mainTaskId || activeRow?.kind === "role-main");
+  const activeTitle = activeId
+    ? (isMainActive ? t("长期沟通") : (activeCard ? headlineOf(activeCard) : "") || activeRow?.title || activeId)
+    : "";
+
+  // 续聊目标：优先选正在跑的非 role-main V4 会话，否则选最近一条未归档非 role-main 会话（V3 历史主会话保持只读不硬塞）
+  const latestV4Row = history?.items.find((r) => !r.archived && r.kind !== "role-main" && r.id !== role?.mainTaskId);
+  const continuable = activeId && !isMainActive
+    ? { id: activeId, title: activeTitle }
+    : latestV4Row
+      ? { id: latestV4Row.id, title: (board.find((c) => c.id === latestV4Row.id && c.kind === "task") ? headlineOf(board.find((c) => c.id === latestV4Row.id && c.kind === "task")!) : "") || latestV4Row.title || latestV4Row.id }
+      : null;
+  const effMode = continuable && sendMode === "continue" ? "continue" : "new";
+
+  async function sendQuick() {
+    const text = quickText.trim();
+    if (!text || sending || !canCreate) return;
+    setSending(true);
+    try {
+      if (effMode === "continue" && continuable) {
+        const r = await postResult<{ msg?: string }>("/api/dev/send", {
+          id: continuable.id,
+          text,
+          clientMutationId: mutationId(),
+        });
+        if (!r.ok) {
+          toast(t(r.msg || "没发出去"), "bad");
+          return;
+        }
+        setQuickText("");
+        toast(t("已发送到当前会话"));
+        await refreshWork();
+        openSession(continuable.id);
+        return;
+      }
+      const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text });
+      if (!r.ok) {
+        toast(t(r.msg || "没派出去"), "bad");
+        return;
+      }
+      setQuickText("");
+      toast(t(r.msg || "已派出"));
+      await refreshWork();
+      if (r.taskId) openSession(r.taskId);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return <section class="nx-item nx-role-chat-pane" aria-labelledby="nx-role-chat-title">
+    <header class="nx-head">
+      <BackButton destination={onOpen ? { label: "角色", close: closeRoleHistory } : undefined} />
+      <div class="nx-head-main">
+        <h1 class="nx-head-title" id="nx-role-chat-title" tabIndex={onOpen ? -1 : undefined}>{name ? `${name} · ` : ""}{t("会话")}</h1>
+        {role && (
+          <div class="nx-rc-tabs" role="tablist" aria-label={t("角色视图")}>
+            <button type="button" role="tab" class="nx-rc-tab" aria-selected={tab === "sessions"} data-on={tab === "sessions" ? "true" : undefined} onClick={() => setTab("sessions")}>
+              {t("角色对话")}
+            </button>
+            <button type="button" role="tab" class="nx-rc-tab" aria-selected={tab === "profile"} data-on={tab === "profile" ? "true" : undefined} onClick={() => setTab("profile")}>
+              {t("记忆与配置")}
+            </button>
+          </div>
+        )}
+      </div>
+      {role && <div class="nx-head-tools">
+        <button type="button" class="nx-btn sm primary" data-act="new-session" disabled={!canCreate}
+          title={canCreate ? t("为这个角色新建会话") : t("这个角色已归档或暂时不能派发任务")}
+          onClick={() => openSession(newWorkItem(roleKey(roleId)))}>＋ {t("新建会话")}</button>
+        <button type="button" class="nx-btn sm ghost" data-act="role-profile" onClick={() => openSession(`role:${roleId}`)}>{t("角色资料")}</button>
+      </div>}
+    </header>
+    {tab === "profile" && role ? (
+      <div class="nx-rc-inline-profile">
+        <InlineRolePage id={roleId} />
+      </div>
+    ) : (
+      <>
+        {activeId && (
+          <div class="nx-rc-active">
+            <span class="nx-rc-active-l">
+              <span class="nx-rc-active-dot" aria-hidden="true" />
+              <span class="nx-dim">{t("正在推进")}</span>
+              <strong>{activeTitle}</strong>
+            </span>
+            <button type="button" class="nx-btn sm" data-act="continue-active" onClick={() => openSession(activeId)}>
+              {t("继续会话 →")}
+            </button>
+          </div>
+        )}
+        <div class="nx-rw-session-scroll" data-nav-list>
+          {loadError ? <div class="nx-state" data-state="error" role="alert">{t("会话列表没拉到：{0}", loadError)} <button type="button" class="nx-link" onClick={() => { setLoadError(""); setAttempt(attempt + 1); }}>{t("重试")}</button></div>
+            : !history ? <div class="nx-state" data-state="loading" role="status">{t("正在载入…")}</div>
+            : !history.items.length ? <div class="nx-state">{t("还没有会话")}</div>
+            : [...history.items].reverse().map((row) => {
+              const item = board.find((card) => card.id === row.id && card.kind === "task") || recentAsItem(row);
+              return <SessionRow key={row.id} entry={{ item, row }} onOpen={openSession} />;
+            })}
+        </div>
+        {canCreate && (
+          <form class="nx-rc-quick" onSubmit={(e) => { e.preventDefault(); void sendQuick(); }}>
+            {continuable && (
+              <div class="nx-rc-mode" role="group" aria-label={t("发送方式")}>
+                <button type="button" class="nx-rc-mode-btn" data-on={effMode === "continue" ? "true" : undefined} title={continuable.title} onClick={() => setSendMode("continue")}>{t("续聊")}</button>
+                <button type="button" class="nx-rc-mode-btn" data-on={effMode === "new" ? "true" : undefined} onClick={() => setSendMode("new")}>{t("新派")}</button>
+              </div>
+            )}
+            <input
+              type="text"
+              class="nx-rc-quick-in"
+              value={quickText}
+              disabled={sending}
+              placeholder={effMode === "continue" && continuable
+                ? t("接着「{0}」继续追问（Enter 发送）", continuable.title.slice(0, 28))
+                : t("给 {0} 派一件新事（发送后创建新会话）", roleLabel)}
+              aria-label={t("给角色发消息")}
+              onInput={(e) => setQuickText((e.currentTarget as HTMLInputElement).value)}
+            />
+            <button type="submit" class="nx-btn sm primary" disabled={sending || !quickText.trim()}>
+              {sending ? t("发送中…") : t(effMode === "continue" ? "续聊发送" : "新派任务")}
+            </button>
+          </form>
+        )}
+      </>
+    )}
+  </section>;
+}

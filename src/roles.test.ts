@@ -569,7 +569,7 @@ describe("篡改 role.json", () => {
 function seedOrg(scope: Scope = "") {
   const root = freshVault(scope ? ["work", "private"] : [""]);
   seedProject(root, scope, "ownward", "OWNWARD_README_MARKER");
-  seedProject(root, scope, "secondary-project", "SECONDARY_PROJECT_README_MARKER");
+  seedProject(root, scope, "voicebot", "VOICEBOT_README_MARKER");
   ok(createRole({ id: "rd", name: "研发 LD", icon: "code", scope }));
   ok(createRole({
     id: "ownward-dev", name: "ownward 专家", icon: "code", scope,
@@ -658,8 +658,8 @@ describe("挂靠关系（上级）", () => {
     // 跨 scope
     expect(bad(updateRole("ownward-dev", { parentRoleId: "life" })).msg).toContain("跨 scope");
     // 上级是项目专家
-    ok(createRole({ id: "secondary-dev", name: "辅助项目专家", scope: "work", type: "project", primaryProject: "secondary-project" }));
-    expect(bad(updateRole("ownward-dev", { parentRoleId: "secondary-dev" })).msg).toContain("必须是职能负责人");
+    ok(createRole({ id: "ap-dev", name: "voicebot 专家", scope: "work", type: "project", primaryProject: "voicebot" }));
+    expect(bad(updateRole("ownward-dev", { parentRoleId: "ap-dev" })).msg).toContain("必须是职能负责人");
     // 上级已归档
     ok(createRole({ id: "rd2", name: "另一个 LD", scope: "work" }));
     ok(archiveRole("rd2", true));
@@ -669,7 +669,7 @@ describe("挂靠关系（上级）", () => {
 
   test("项目专家不能当上级：把有下属的负责人改成专家会被拒", () => {
     seedOrg();
-    const f = bad(updateRole("rd", { type: "project", primaryProject: "secondary-project" }));
+    const f = bad(updateRole("rd", { type: "project", primaryProject: "voicebot" }));
     expect(f.code).toBe("conflict");
     expect(f.msg).toContain("名下还有");
     expect(getRole("rd")!.type).toBe("lead");
@@ -732,9 +732,9 @@ describe("一个项目只留一个在岗专家", () => {
 
   test("改主项目撞上别人的主项目也拦得住", () => {
     seedOrg();
-    ok(createRole({ id: "secondary-dev", name: "辅助项目专家", type: "project", primaryProject: "secondary-project" }));
-    expect(bad(updateRole("secondary-dev", { primaryProject: "ownward" })).code).toBe("conflict");
-    expect(getRole("secondary-dev")!.primaryProject).toBe("secondary-project");
+    ok(createRole({ id: "ap-dev", name: "voicebot 专家", type: "project", primaryProject: "voicebot" }));
+    expect(bad(updateRole("ap-dev", { primaryProject: "ownward" })).code).toBe("conflict");
+    expect(getRole("ap-dev")!.primaryProject).toBe("voicebot");
   });
 
   test("不同 scope 的同名项目各留一个专家（scope 是物理隔离，不是命名空间借用）", () => {
@@ -775,7 +775,7 @@ describe("归档负责人要先安置下属", () => {
 describe("项目专家的 Context Pack", () => {
   test("主项目强制注入：选择集为空、或只选了别的项目，主项目照样在", () => {
     const root = seedOrg();
-    ok(updateRole("ownward-dev", { projects: ["ownward", "secondary-project"] }));
+    ok(updateRole("ownward-dev", { projects: ["ownward", "voicebot"] }));
     writeFileSync(join(root, "roles", "ownward-dev", "principles.md"), "# 原则\n- EXPERT_PRINCIPLE");
 
     const full = roleMemoryPack("ownward-dev");
@@ -788,12 +788,12 @@ describe("项目专家的 Context Pack", () => {
     // 前端/API 想缩小到空 → 主项目仍在，附加项目没了
     const narrowed = roleMemoryPack("ownward-dev", []);
     expect(narrowed).toContain("OWNWARD_README_MARKER");
-    expect(narrowed).not.toContain("SECONDARY_PROJECT_README_MARKER");
+    expect(narrowed).not.toContain("VOICEBOT_README_MARKER");
     // 只选附加项目 → 主项目还是排头
-    const other = roleMemoryPack("ownward-dev", ["secondary-project"]);
+    const other = roleMemoryPack("ownward-dev", ["voicebot"]);
     expect(other).toContain("OWNWARD_README_MARKER");
-    expect(other).toContain("SECONDARY_PROJECT_README_MARKER");
-    expect(other.indexOf("OWNWARD_README_MARKER")).toBeLessThan(other.indexOf("SECONDARY_PROJECT_README_MARKER"));
+    expect(other).toContain("VOICEBOT_README_MARKER");
+    expect(other.indexOf("OWNWARD_README_MARKER")).toBeLessThan(other.indexOf("VOICEBOT_README_MARKER"));
     // 路径穿越的"主项目"进不来：主项目 slug 与 scope 都是落盘校验过的
     expect(roleMemoryPack("ownward-dev", ["../../etc"])).toContain("OWNWARD_README_MARKER");
   });
@@ -1054,5 +1054,134 @@ describe("V4 领域角色与曾用名：origin=domain / history", () => {
       expect(pack).not.toContain("WORK_SIDE_LEAK");
     }
     expect(roleMemoryPack("dev", undefined, { audience: "task" })).toContain(join(root, "private", "projects", "cockpit"));
+  });
+});
+
+// ---- 批 2「模型无关」：role.json 中性引擎字段 + 旧格式兼容 + 真实 vault 只读回归 ----
+describe("批 2 模型无关：role.json 中性字段／旧格式兼容／真实 vault 只读回归", () => {
+  // 角色目录与角色配置里都不许出现这些模型专属发现文件 / 参数 / 工具名
+  const BANNED = ["CLAUDE.md", "AGENTS.md", ".claude", ".agents", ".codebuddy", "skills", "SKILL.md", "--append-system-prompt", "--add-dir", "mcp__ownward__"];
+
+  test("createRole 原地落盘带中性 engine/model/effort 字段，且不生成任何模型专属文件/参数", () => {
+    const root = freshVault();
+    ok(createRole({ ...NEW_ROLE, engine: "claude", model: "sonnet", effort: "high" }));
+    const back = getRole("dev");   // 落盘后再读回，验证三字段走的是同一套 normalizeFields
+    expect(back?.engine).toBe("claude");
+    expect(back?.model).toBe("sonnet");
+    expect(back?.effort).toBe("high");
+    const raw = readFileSync(join(root, "roles", "dev", "role.json"), "utf8");
+    const m = JSON.parse(raw);
+    expect(m.engine).toBe("claude");
+    expect(m.model).toBe("sonnet");
+    expect(m.effort).toBe("high");
+    for (const s of BANNED) expect(raw).not.toContain(s);
+    // 原地生成：没有新建目录层级、没有 <id>-v2/，目录骨架仍是原来那套
+    expect(existsSync(join(root, "roles", "dev-v2"))).toBe(false);
+    expect(existsSync(join(root, "roles", "dev", "CLAUDE.md"))).toBe(false);
+    expect(existsSync(join(root, "roles", "dev", ".claude"))).toBe(false);
+    expect(readdirSync(join(root, "roles", "dev")).sort()).toEqual(
+      ["README.md", "_candidates", "backlog.md", "decisions.md", "principles.md", "role.json"].sort());
+  });
+
+  test("不传三字段时 role.json 省略它们（旧格式兼容），且不含模型专属字符串", () => {
+    const root = freshVault();
+    ok(createRole({ ...NEW_ROLE }));
+    const raw = readFileSync(join(root, "roles", "dev", "role.json"), "utf8");
+    const m = JSON.parse(raw);
+    expect(m.engine).toBeUndefined();
+    expect(m.model).toBeUndefined();
+    expect(m.effort).toBeUndefined();
+    for (const s of BANNED) expect(raw).not.toContain(s);
+  });
+
+  test("updateRole：改引擎生效；显式传空串才删键（否则旧值留着，界面改回「默认」会改不动）", () => {
+    const root = freshVault();
+    ok(createRole({ ...NEW_ROLE, engine: "claude", model: "sonnet", effort: "high" }));
+    // patch 里没这三个键 = 保留旧值（updateRole 的语义，前端不能靠「不发」来清空）
+    ok(updateRole("dev", { description: "改描述" }));
+    expect(getRole("dev")?.engine).toBe("claude");
+    // 换引擎：型号 / 档位要被一起换掉，不然 codex 继承 sonnet 必炸
+    ok(updateRole("dev", { engine: "codex", model: "gpt-5.6-sol", effort: "high" }));
+    expect(getRole("dev")?.engine).toBe("codex");
+    expect(getRole("dev")?.model).toBe("gpt-5.6-sol");
+    // 显式空串 = 删键，回到默认引擎
+    ok(updateRole("dev", { engine: "", model: "", effort: "" }));
+    const m = JSON.parse(readFileSync(join(root, "roles", "dev", "role.json"), "utf8"));
+    expect(m.engine).toBeUndefined();
+    expect(m.model).toBeUndefined();
+    expect(m.effort).toBeUndefined();
+    expect(getRole("dev")?.description).toBe("改描述");
+  });
+
+  test("非法引擎组合（走 session-options 校验）给清晰 Fail，不静默吞掉", () => {
+    freshVault();
+    const bad1 = createRole({ ...NEW_ROLE, engine: "codex", model: "sonnet", effort: "minimal" });
+    expect(bad1.ok).toBe(false);
+    expect((bad1 as Fail).msg).toContain("codex effort 非法");
+    const bad2 = createRole({ ...NEW_ROLE, engine: "gemini" });
+    expect(bad2.ok).toBe(false);
+    expect((bad2 as Fail).msg).toContain("engine 只能是");
+  });
+
+  test("旧格式 role.json（V1 最小集）能被 getRole() 读出，字段不丢、三字段缺省", () => {
+    const root = freshVault();
+    // 模拟 V1 最小集：没有 type / dirs / origin / history / engine / model / effort
+    writeRoleJson(root, "", "legacy", {
+      name: "老角色", description: "V1", icon: "star", color: "#5b8def",
+      instructions: "老说明", status: "active",
+      createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const role = getRole("legacy");
+    expect(role).not.toBeNull();
+    expect(role!.id).toBe("legacy");
+    expect(role!.name).toBe("老角色");
+    expect(role!.status).toBe("active");
+    expect(role!.type).toBe("lead");       // 旧文件缺 type 按 lead 读
+    expect(role!.projects).toEqual([]);
+    expect(role!.dirs).toEqual([]);
+    expect(role!.origin).toBe("");
+    expect(role!.history).toEqual([]);
+    expect(role!.engine).toBeUndefined();  // 三字段缺省，不丢也不乱造
+    expect(role!.model).toBeUndefined();
+    expect(role!.effort).toBeUndefined();
+  });
+
+  test("只读回归：真实 vault 的 role.json 全部能被同等解析、字段不丢（绝不写回）", () => {
+    const REAL = "/Users/dev/ownward-vault/work-log";
+    const scopes = ["work", "private"] as const;
+    const files: { id: string; raw: any }[] = [];
+    for (const scope of scopes) {
+      const dir = join(REAL, scope, "roles");
+      if (!existsSync(dir)) continue;
+      for (const id of readdirSync(dir)) {
+        const f = join(dir, id, "role.json");
+        if (!existsSync(f)) continue;
+        files.push({ id, raw: JSON.parse(readFileSync(f, "utf8")) });  // 只读：只 readFileSync + JSON.parse，没有任何写回
+      }
+    }
+    if (!files.length) return;   // 路径在测试环境不存在 / 没有角色 → 优雅跳过，不失败
+    // 文件级：每份都能 JSON.parse（上面已做）、字段齐全、不含模型专属内容
+    for (const { raw } of files) {
+      expect(typeof raw.name).toBe("string");
+      expect(["active", "archived"]).toContain(raw.status);
+      const text = JSON.stringify(raw);
+      for (const s of ["mcp__ownward__", "--append-system-prompt", "CLAUDE.md", ".claude/skills", "SKILL.md"]) {
+        expect(text).not.toContain(s);
+      }
+    }
+    // 同等解析：把真实 vault 作为只读根注入，getRole 逐个读回，不抛错、id/name/status 保留。
+    // useVaultForTest 只换内存里的根，不碰磁盘；finally 恢复，避免污染同一文件里的其它用例。
+    useVaultForTest(REAL, ["work", "private"]);
+    try {
+      for (const { id, raw } of files) {
+        let role: ReturnType<typeof getRole> = null;
+        expect(() => { role = getRole(id); }).not.toThrow();
+        if (role) {   // 真有 id 冲突 / 主项目冲突时 getRole 返回 null 也算「不抛错」，字段已由文件级断言覆盖
+          expect(role.id).toBe(raw.id ?? id);
+          expect(role.name).toBe(raw.name);
+          expect(role.status).toBe(raw.status);
+        }
+      }
+    } finally { useVaultForTest(null); }
   });
 });

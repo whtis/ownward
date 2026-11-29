@@ -2,17 +2,14 @@
 // rollout 落盘在 ~/.codex[-alt]/sessions/YYYY/MM/DD/rollout-*.jsonl；
 // 接管续聊用 `codex exec resume <id> --json`——每轮一个进程，事件流回灌消息列表。
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "fs";
-import { homedir } from "os";
 import { join } from "path";
 import type { CcMessage, CcSessionMeta } from "./cc-sessions.ts";
 import { isWithinDataDir } from "./internal-path.ts";
 import { CodexRolloutDecoder, readCodexRolloutWindow } from "./providers/transcript-history.ts";
 import { DATA, log } from "./util.ts";
+import { humanText, sessionTitle } from "./session-head.ts";
+import { codexSessionRoots } from "./host-homes.ts";
 
-const HOMES: [string, string][] = [
-  ["codex", join(homedir(), ".codex", "sessions")],
-  ["codex-alt", join(homedir(), ".codex-alt", "sessions")],
-];
 
 function readBuffer(path: string, from: number, len: number): Buffer {
   const fd = openSync(path, "r");
@@ -35,9 +32,22 @@ export interface CodexMeta extends CcSessionMeta {
   originator: string;  // codex-tui / Codex Desktop = 真人；codex_exec = `codex exec`（Ownward codex-bg 引擎、脚本）
 }
 
-/** 头部抓 session_meta + 首条真实 user 消息作标题 */
-function headMeta(path: string): { id: string; cwd: string; repoUrl: string; title: string; originator: string } {
-  const head = readBytes(path, 0, Math.min(96 * 1024, statSync(path).size));
+/** 头部抓 session_meta + 首条真实 user 消息作标题。
+ *  W8 A4：新版 Codex 开头是几行几十到上百 KB 的 additional_tools / 注入说明 / world_state，人话常在 300KB 之后——
+ *  96KB 读窗里一条 user 都没有，标题只能是「(codex 会话)」；AGENTS.md 说明、<environment_context> 是注入的，不是人话（humanText）。
+ *  缓存绑定文件身份与当前内容版本；同一路径上的替换或改写必须重读头部。 */
+const headCache = new Map<string, { version: string; meta: ReturnType<typeof scanCodexHead> }>();
+function headMeta(path: string, stat = statSync(path)) {
+  const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  const hit = headCache.get(path);
+  if (hit?.version === version) return hit.meta;
+  const meta = scanCodexHead(readBytes(path, 0, Math.min(512 * 1024, stat.size)));
+  if (headCache.size > 2000) headCache.clear();
+  headCache.set(path, { version, meta });
+  return meta;
+}
+/** 头部原文 → session_meta 字段 + 首条人话（纯函数，单测在 codex-sessions.test.ts） */
+export function scanCodexHead(head: string): { id: string; cwd: string; repoUrl: string; title: string; originator: string } {
   let id = "", cwd = "", repoUrl = "", title = "", originator = "";
   const decoder = new CodexRolloutDecoder(120);
   for (const line of head.split("\n")) {
@@ -52,7 +62,7 @@ function headMeta(path: string): { id: string; cwd: string; repoUrl: string; tit
       originator = String(p.originator || "");
     }
     const message = decoder.decode(e);
-    if (!title && message?.role === "user") title = message.text.trim().slice(0, 120);
+    if (!title && message?.role === "user") title = humanText(message.text).slice(0, 120);
     if (id && title) break;
   }
   return { id, cwd, repoUrl, title, originator };
@@ -60,12 +70,12 @@ function headMeta(path: string): { id: string; cwd: string; repoUrl: string; tit
 
 /** Exact rollout inspection for adoption; deliberately bypasses listCache. */
 export function inspectCodexSessionFile(path: string, home: string): CodexMeta {
-  const st = statSync(path), { id, cwd, repoUrl, title, originator } = headMeta(path);
+  const st = statSync(path), { id, cwd, repoUrl, title, originator } = headMeta(path, st);
   if (!id) throw new Error("Codex rollout 缺少 session identity");
   return {
     kind: "codex", id: `cdx:${home}:${id}`, home, rolloutId: id, cwd, repoUrl, originator,
     project: cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex",
-    title: (title || "(codex 会话)").replace(/\s+/g, " ").trim(), firstUser: title,
+    title: sessionTitle(title, cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex"), firstUser: title,
     mtime: st.mtimeMs, size: st.size, active: Date.now() - st.mtimeMs < 120_000,
     // @ts-expect-error private exact-file identity, never serialize
     _path: path,
@@ -74,7 +84,7 @@ export function inspectCodexSessionFile(path: string, home: string): CodexMeta {
 
 /** 按 rolloutId 精确定位 rollout 文件，不受 listCodexSessions「最近 N 个」窗口限制——会话索引给老任务找正文用。
  *  同一 thread resume 一次多一个同 id 文件，取最新的。找不到返回 null（rollout 已清理）。 */
-export function findCodexRolloutPath(rolloutId: string, home = "codex", homes: ReadonlyArray<readonly [string, string]> = HOMES): string | null {
+export function findCodexRolloutPath(rolloutId: string, home = "codex", homes: ReadonlyArray<readonly [string, string]> = codexSessionRoots()): string | null {
   const root = homes.find(([h]) => h === home)?.[1];
   if (!root || !rolloutId || !existsSync(root)) return null;
   let best: { path: string; mtime: number } | null = null;
@@ -85,11 +95,14 @@ export function findCodexRolloutPath(rolloutId: string, home = "codex", homes: R
   return best?.path ?? null;
 }
 
-let listCache: { at: number; items: CodexMeta[] } | null = null;
+let listCache: { at: number; key: string; items: CodexMeta[] } | null = null;
 
-export function listCodexSessions(limit = 30, homes: ReadonlyArray<readonly [string, string]> = HOMES): CodexMeta[] {
-  const cacheable = homes === HOMES;
-  if (cacheable && listCache && Date.now() - listCache.at < 20_000) return listCache.items;
+export function listCodexSessions(limit = 30, homes?: ReadonlyArray<readonly [string, string]>): CodexMeta[] {
+  // 只缓存默认目录（跟着 HOME 走，缓存按目录对上才用）；显式传 homes 的是测试 / 定向查找，不进缓存
+  const cacheable = !homes;
+  homes ??= codexSessionRoots();
+  const key = homes.map(([, root]) => root).join("\0");
+  if (cacheable && listCache && listCache.key === key && Date.now() - listCache.at < 20_000) return listCache.items;
   const files: { home: string; path: string; mtime: number; size: number }[] = [];
   for (const [home, root] of homes) {
     if (!existsSync(root)) continue;
@@ -98,7 +111,7 @@ export function listCodexSessions(limit = 30, homes: ReadonlyArray<readonly [str
       try {
         const full = join(root, f);
         const st = statSync(full);
-        if (st.size < 2000) continue;
+        if (!st.isFile() || !st.size) continue;
         files.push({ home, path: full, mtime: st.mtimeMs, size: st.size });
       } catch { /* race */ }
     }
@@ -125,7 +138,7 @@ export function listCodexSessions(limit = 30, homes: ReadonlyArray<readonly [str
         rolloutId: id,
         cwd, repoUrl, originator,
         project: cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex",
-        title: (title || "(codex 会话)").replace(/\s+/g, " ").trim(),  // title 里可能带换行，压平
+        title: sessionTitle(title, cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex"),  // 首问第一子句按标题规则截；没有人话 →「<项目> 的会话」
         firstUser: title,
         mtime: x.mtime,
         size: x.size,
@@ -135,29 +148,33 @@ export function listCodexSessions(limit = 30, homes: ReadonlyArray<readonly [str
       });
     } catch { /* 单文件坏不影响 */ }
   }
-  if (cacheable) listCache = { at: Date.now(), items };
+  if (cacheable) listCache = { at: Date.now(), key, items };
   return items;
 }
 
 export function codexSessionPath(id: string): string {
-  const meta = listCodexSessions(60).find((x) => x.id === id) as any;
-  if (!meta?._path) throw new Error("codex 会话不存在（刷新后再试）");
-  return meta._path;
+  const found = findCodexSessionFresh(id);
+  if (found && !isWithinDataDir(found.meta.cwd, DATA)) return found.path;
+  throw new Error("codex 会话不存在（刷新后再试）");
 }
 
-/** Stable observation id -> exact fresh rollout.  Security-sensitive capability issuance must
- * not consult listCache or the recent-window limit. */
-export function findCodexSessionFresh(stableId: string): { meta: CodexMeta; path: string } | null {
+/** Resolve the newest exact rollout independently of the recent-list window and cache. */
+export function findCodexSessionFresh(stableId: string, homes: ReadonlyArray<readonly [string, string]> = codexSessionRoots()): { meta: CodexMeta; path: string } | null {
   const match = /^cdx:([^:]+):(.+)$/.exec(stableId);
   if (!match) return null;
-  const root = HOMES.find(([home]) => home === match[1]);
+  const root = homes.find(([home]) => home === match[1]);
   if (!root || !existsSync(root[1])) return null;
+  const files: { path: string; mtime: number }[] = [];
   for (const relative of readdirSync(root[1], { recursive: true }) as string[]) {
     if (!relative.endsWith(".jsonl")) continue;
     const path = join(root[1], relative);
+    try { files.push({ path, mtime: statSync(path).mtimeMs }); } catch { /* rollout disappeared during discovery */ }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  for (const { path } of files) {
     try {
       const meta = inspectCodexSessionFile(path, root[0]);
-      if (meta.rolloutId === match[2] && meta.id === stableId) return { meta, path };
+      if (meta.id === stableId) return { meta, path };
     } catch { /* one corrupt/racing rollout cannot hide the rest */ }
   }
   return null;
