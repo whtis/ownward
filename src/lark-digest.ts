@@ -90,8 +90,9 @@ export function selectAllLarkMsgs(date: string, selected: boolean): number {
  *  以兼容「digest 18:30 当天生成」和「24:00/次日重生成」两种时机。返回已勾选的私聊。 */
 export function selectedLarkForDigest(digestDate: string): LarkDailyMsg[] {
   const store = load();
-  const yday = fmt(new Date(new Date(`${digestDate}T00:00:00+08:00`).getTime() - 86400_000), "date");
-  const bucketDate = store[digestDate] ? digestDate : (store[yday] ? yday : null);
+  const baseMs = Date.parse(`${digestDate}T12:00:00Z`);
+  const yday = Number.isFinite(baseMs) ? new Date(baseMs - 86_400_000).toISOString().slice(0, 10) : "";
+  const bucketDate = store[digestDate] ? digestDate : (yday && store[yday] ? yday : null);
   if (!bucketDate) return [];
   // 日报只纳入与本人直接对话的消息；群聊/旁观信息保留在原始收割桶里，
   // 但不再进入日报素材，避免把旁观内容写成自己的工作。
