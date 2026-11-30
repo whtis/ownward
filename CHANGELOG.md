@@ -2,6 +2,12 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.1.2] — 2026-11-30
+
+### Android Launcher Icon Fix
+
+- **3D Shiba adaptive icon & OEM launcher cache invalidation**: replaced the simplified vector foreground on Android with the full 3D Shiba shopkeeper adaptive foreground + multi-density raster mipmaps, renamed the launcher resource (`@mipmap/ic_launcher_baki` with explicit `roundIcon` and `MainActivity` icon override) so OEM Android launchers immediately invalidate cached home-screen icons on in-place APK upgrades, and ensured GitHub Pages `android.json` syncs after APK publication.
+
 ## [4.1.1] — 2026-11-30
 
 ### Brand & Four-Platform App Icon

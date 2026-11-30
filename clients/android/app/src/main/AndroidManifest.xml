@@ -9,13 +9,16 @@
     <application
         android:name=".App"
         android:label="Ownward"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher_baki"
+        android:roundIcon="@mipmap/ic_launcher_baki"
         android:theme="@style/Theme.Ownward"
         android:usesCleartextTraffic="true"
         android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"
+            android:icon="@mipmap/ic_launcher_baki"
+            android:roundIcon="@mipmap/ic_launcher_baki"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
