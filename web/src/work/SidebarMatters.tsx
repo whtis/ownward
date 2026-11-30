@@ -1,7 +1,7 @@
 // V4 左侧 248px 宽栏事项列表（按需加载 chunk，不进首屏 main.js）：
-// - 头部右侧紧凑视角切换（状态 | 项目 | 角色，记住 localStorage，接 ⌘G）；
+// - 头部右侧紧凑视角切换（状态 | 项目，记住 localStorage，接 ⌘G）；
 // - 状态视角：需要你（暖色置顶展开）→ 活跃人工事项（展开）→ 已完成·更早（默认折叠，点开按需拉取合并 /api/dev/recent）→ 自动例行（默认折叠）；
-// - 项目 / 角色视角：原地二级折叠组（按最近活跃排序），点击事项右侧直切会话，左栏全程 248px 不横跳。
+// - 项目视角：原地二级折叠组（按最近活跃排序），点击事项右侧直切会话，左栏全程 248px 不横跳。
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { paneKind } from "../new/route-kinds.ts";
@@ -169,7 +169,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const renderGroup = (g: SidebarMatterGroup) => {
     const open = g.collapsible ? isSidebarGroupOpen(g.key, g.defaultOpen) : true;
     const { shown, remaining } = sliceVisibleGroupItems(g, open, limits[g.key] || SIDEBAR_PAGE_SIZE, currentId);
-    const label = g.kind === "project" || g.kind === "role" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
+    const label = g.kind === "project" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
 
     if (!g.collapsible) {
       return (
@@ -234,7 +234,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
       <div class="nx-sb-sec-hd">
         <span>{t("事项")}</span>
         <div class="nx-sb-views" role="group" aria-label={t("分组方式")} title={t("切换分组视角（⌘G）")}>
-          {(["status", "project", "role"] as const).map((m) => (
+          {(["status", "project"] as const).map((m) => (
             <button
               key={m}
               type="button"
@@ -244,7 +244,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
               aria-pressed={mode === m}
               onClick={() => setGroupMode(m)}
             >
-              {t(m === "status" ? "状态" : m === "project" ? "项目" : "角色")}
+              {t(m === "status" ? "状态" : "项目")}
             </button>
           ))}
         </div>

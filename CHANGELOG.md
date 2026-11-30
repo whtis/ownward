@@ -2,6 +2,16 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.1.1] — 2026-11-30
+
+### Brand & Four-Platform App Icon
+
+- **Shiba shopkeeper app icon**: replaced the legacy chevron emblem with the new Shiba shopkeeper steward icon across Web/PWA (`icon.svg` and inline favicon), macOS (`Ownward.app` `.icns`), iOS (`AppIcon.appiconset`), and Android adaptive + Android 13+ monochrome launcher icons.
+
+### Workbench Sidebar
+
+- **Streamlined Status / Project sidebar grouping**: focused left-sidebar matter grouping on **Status** and **Project** (`⌘G` two-way toggle, with automatic fallback from cached `role` preference) while keeping the Roles page anchored on direct role conversation access.
+
 ## [4.1.0] — 2026-11-30
 
 ### Onboarding & Historical Session Importer

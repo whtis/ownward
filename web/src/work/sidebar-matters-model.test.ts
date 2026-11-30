@@ -46,7 +46,7 @@ const recentRow = (id: string, over: Partial<DevRecentItem> = {}): DevRecentItem
   ...over,
 });
 
-describe("V4 侧栏二级分组模型（状态 / 项目 / 角色）", () => {
+describe("V4 侧栏二级分组模型（状态 / 项目）", () => {
   test("状态视角：空组自动隐藏；活跃人工项不截断 10 条；已完成·更早 与 自动例行 默认折叠；自动任务待批置顶进需要你", () => {
     const autoNeeds = item("auto-err", "needs-you", { automated: true, failed: true, reason: "巡检失败", lastAt: 9_000 });
     const humanNeeds = item("need-1", "needs-you", { pending: 1, reason: "待批准", lastAt: 8_000 });
@@ -102,7 +102,7 @@ describe("V4 侧栏二级分组模型（状态 / 项目 / 角色）", () => {
     ]);
   });
 
-  test("项目与角色视角：按最近活跃排序二级折叠组，组内按紧急度排序", () => {
+  test("项目视角：按最近活跃排序二级折叠组，组内按紧急度排序；历史遗留 role 值安全回退到状态分组", () => {
     const items = [
       item("w1", "done", { seen: true, who: { roleName: "workspace Owner", project: "workspace" }, lastAt: 9_000 }),
       item("i1", "done", { seen: true, who: { roleName: "ownward Owner", project: "internal" }, lastAt: 2_000 }),
@@ -118,8 +118,8 @@ describe("V4 侧栏二级分组模型（状态 / 项目 / 角色）", () => {
     ]);
     expect(projGroups.every((g) => g.collapsible && !g.defaultOpen)).toBe(true);
 
-    const roleGroups = buildSidebarGroups(items, "role");
-    expect(roleGroups.map((g) => g.key)).toEqual(["role:workspace Owner", "role:ownward Owner", `role:${NO_PROJECT}`]);
+    const legacyFallback = buildSidebarGroups(items, "role" as never);
+    expect(legacyFallback.map((g) => g.key)).toEqual(["needs-you", "active", "done"]);
   });
 
   test("当前选中事项保底可见：深链 / ⌘K 打开折叠组内、分页上限之后或超远期历史项时，定位对应组且不裁丢", () => {

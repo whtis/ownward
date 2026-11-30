@@ -16,7 +16,7 @@ import type { DevRecentItem } from "../types.ts";
 import { DraftHead } from "../new/Draft.tsx";
 import { api, fullRoles, loadFullRoles, loadRoleDetail, projectTargets, roleTargets } from "./data.ts";
 import { roleKind } from "./model.ts";
-import { batchIds, candidateSource, PC_RECENT_DAYS, pcFiltered, PROJ_DOCS, PROJ_TARGET_LABEL, projectDocPath, recentForRole, ROLE_DOCS, roleDocPath, roleEngineIsDefault, roleEngineText, roleTypeOf, scopeLabel, TARGET_LABEL, type PcFilter } from "./page-model.ts";
+import { batchIds, candidateSource, PC_RECENT_DAYS, pcFiltered, PROJ_DOCS, PROJ_TARGET_LABEL, projectDocPath, recentForRole, ROLE_DOCS, roleDocPath, roleEngineIsDefault, roleEngineText, roleTimelineProject, roleTypeOf, scopeLabel, TARGET_LABEL, type PcFilter } from "./page-model.ts";
 import { RoleForm } from "./RoleForm.tsx";
 import type { ProjectCandidate, RoleCandidate, RoleDetailResponse } from "./types.ts";
 import { Confirm, RoleBadge } from "./ui.tsx";
@@ -116,7 +116,16 @@ export function RolePage({ id }: { id: string }) {
   });
   const toggleSel = (cid: string, on: boolean) => { const n = new Set(sel); if (on) n.add(cid); else n.delete(cid); setSel(n); };
   const openNote = (path: string) => { if (path) navigate({ tab: "notes", path }); };
-  const timeline = () => { setGroupMode("role"); setSidebarGroupOpen(`role:${role.name || role.id}`, true); navigate({ tab: "work", item: "assistant" }); };
+  const timeline = () => {
+    const project = roleTimelineProject(role);
+    if (project) {
+      setGroupMode("project");
+      setSidebarGroupOpen(`project:${project}`, true);
+    } else {
+      setGroupMode("status");
+    }
+    navigate({ tab: "work", item: "assistant" });
+  };
   return (
     <section class="nx-item nx-roles" aria-labelledby="nx-item-title">
       <DraftHead name={role.name || role.id} sub={`${t(roleKind(role))} · ${role.id}`} av={<RoleBadge icon={role.icon} color={role.color} size={36} />} />

@@ -1,14 +1,14 @@
 // V4 左侧 248px 宽栏事项区的纯逻辑模型：
 // - 状态视角：需要你（置顶展开）→ 进行中/待看（人工活跃项直观展开，取消硬截 10 条）→ 已完成·更早（默认折叠，按需合并 /api/dev/recent）→ 自动例行（默认折叠，收纳 automated 任务）；空组自动隐藏；
-// - 项目 / 角色视角：原地二级折叠组（按最近活跃排序，点击展开/折叠）；
+// - 项目视角：原地二级折叠组（按最近活跃排序，点击展开/折叠）；
 // - 当前选中事项保底可见：深链 / ⌘K / 今日页跳进折叠组或更早历史时，精准定位所在组并确保激活行可见。
 import type { DevRecentItem } from "../types.ts";
-import { bucketOf, headlineOf, mergeAll, NO_PROJECT, roleColor, whoName, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
+import { bucketOf, headlineOf, mergeAll, NO_PROJECT, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
 
 export const SIDEBAR_PAGE_SIZE = 20;
 
 export type SidebarViewMode = GroupMode;
-export type SidebarGroupKind = "needs-you" | "active" | "done" | "auto" | "project" | "role";
+export type SidebarGroupKind = "needs-you" | "active" | "done" | "auto" | "project";
 
 export interface SidebarMatterGroup {
   key: string;
@@ -155,10 +155,9 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
   return out;
 }
 
-/** 「项目」或「角色」视角：按最近活跃时间倒序排列二级折叠组，组内按紧急度与时间排 */
-export function buildDimensionSidebarGroups(
+/** 「项目」视角：按最近活跃时间倒序排列二级折叠组，组内按紧急度与时间排 */
+export function buildProjectSidebarGroups(
   pool: readonly WorkItemX[],
-  mode: "project" | "role",
   selectedId?: string | null,
 ): SidebarMatterGroup[] {
   const waiting = pool.filter((it) => bucketOf(it) === "needs-you");
@@ -167,7 +166,7 @@ export function buildDimensionSidebarGroups(
 
   const byGroup = new Map<string, WorkItemX[]>();
   for (const it of combined) {
-    const name = mode === "project" ? (it.who?.project || NO_PROJECT) : (whoName(it) || NO_PROJECT);
+    const name = it.who?.project || NO_PROJECT;
     let list = byGroup.get(name);
     if (!list) { list = []; byGroup.set(name, list); }
     list.push(it);
@@ -178,16 +177,15 @@ export function buildDimensionSidebarGroups(
     if (!list.length) continue;
     list.sort((a, b) => BUCKET_ORDER[bucketOf(a)] - BUCKET_ORDER[bucketOf(b)] || byTimeDesc(a, b));
     const latestAt = Math.max(0, ...list.map((it) => it.lastAt || 0));
-    const key = `${mode}:${name}`;
     groups.push({
       latestAt,
       group: {
-        key,
+        key: `project:${name}`,
         label: name,
-        kind: mode,
+        kind: "project",
         collapsible: true,
         defaultOpen: false,
-        color: mode === "project" ? roleColor(undefined, name) : roleColor(name),
+        color: roleColor(undefined, name),
         attentionCount: list.filter((it) => bucketOf(it) === "needs-you").length,
         runningCount: list.filter((it) => bucketOf(it) === "running").length,
         items: list,
@@ -204,9 +202,9 @@ export function buildSidebarGroups(
   mode: SidebarViewMode,
   selectedId?: string | null,
 ): SidebarMatterGroup[] {
-  return mode === "status"
-    ? buildStatusSidebarGroups(pool, selectedId)
-    : buildDimensionSidebarGroups(pool, mode, selectedId);
+  return mode === "project"
+    ? buildProjectSidebarGroups(pool, selectedId)
+    : buildStatusSidebarGroups(pool, selectedId);
 }
 
 /** 查找某个事项所在的二级分组（供深链 / ⌘K 跳转时自动展开折叠组） */

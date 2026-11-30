@@ -141,14 +141,13 @@ export function familyCount(it: Pick<WorkItemX, "family">): number {
   return it.family && it.family.count > 1 ? it.family.count : 0;
 }
 
-export type GroupMode = "status" | "project" | "role";
+export type GroupMode = "status" | "project";
 export type Group = {
   /** 状态桶的 key、`project:<名>`，或「全部」 */
   key: Bucket | "all" | `project:${string}`;
   label: string;
   bucket?: Bucket;
   project?: string;
-  role?: string;
   items: WorkItemX[];
   /** 组里总数（已完成折叠时 items 只有前 DONE_SHOWN 条，count 仍是全部） */
   count: number;
@@ -231,26 +230,10 @@ export function groupItems(items: WorkItemX[], recent: DevRecentItem[], f: ListF
     const all = mergeAll(items, recent).filter(passOf(f));
     return [{ key: "all", label: "全部", items: all, count: all.length, hidden: 0 }];
   }
-  return mode === "project" ? groupByProject(items, f) : mode === "role" ? groupByRole(items, f) : groupByStatus(items, f);
-}
-/** 按角色：每个角色（没有角色的按项目）一组，组内 需要你 > 在跑 > 待看 > 已完成 再按时间；组排序同按项目 */
-export function groupByRole(items: WorkItemX[], f: Pick<ListFilter, "query" | "role" | "project" | "source">): Group[] {
-  const pass = passOf(f);
-  const m = new Map<string, WorkItemX[]>();
-  for (const it of listReps(items, pass, !!f.query.trim())) {
-    const r = whoName(it) || NO_PROJECT;
-    if (!m.has(r)) m.set(r, []);
-    m.get(r)!.push(it);
-  }
-  const groups: Group[] = [...m].map(([r, list]) => {
-    list.sort((a, b) => RANK[bucketOf(a)] - RANK[bucketOf(b)] || byTime(a, b));
-    return { key: `project:role:${r}` as Group["key"], label: r, role: r, items: list, count: list.length, hidden: 0 };
-  });
-  const latest = (g: Group) => Math.max(0, ...g.items.map((x) => x.lastAt || 0));
-  return groups.sort((a, b) => RANK[bucketOf(a.items[0]!)] - RANK[bucketOf(b.items[0]!)] || latest(b) - latest(a));
+  return mode === "project" ? groupByProject(items, f) : groupByStatus(items, f);
 }
 /** 主助手没派出去的话（kind=ask，每句一张）：只在按状态分组里露「还要处理的」（需要你 / 在跑 / 待看），看过的不再占已完成；
- *  按项目 / 角色分组里不露——它们属于「对话」区那一行（那一行带「等你」/「正在安排」）。其余照旧 */
+ *  按项目分组里不露——它们属于「对话」区那一行（那一行带「等你」/「正在安排」）。其余照旧 */
 export function visibleForList(items: WorkItemX[], mode: GroupMode): WorkItemX[] {
   return items.filter((it) => it.kind !== "ask" || (mode === "status" && bucketOf(it) !== "done"));
 }

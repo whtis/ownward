@@ -19,13 +19,23 @@ function readLS<T>(key: string, ok: (v: unknown) => v is T, fallback: T): T {
 }
 function writeLS(key: string, v: unknown) { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* 存不住 */ } }
 
-/** 分组方式：按状态 / 按项目 / 按角色（⌘G 轮换） */
+/** 分组方式：按状态 / 按项目（⌘G 切换；旧缓存值 "role" 自动回退为 "status"） */
 const GROUP_KEY = "ownward-next-work-group";
-export const groupMode = signal<GroupMode>(readLS(GROUP_KEY, (v): v is GroupMode => v === "status" || v === "project" || v === "role", "status"));
-export function setGroupMode(m: GroupMode) { groupMode.value = m; writeLS(GROUP_KEY, m); }
-export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : groupMode.value === "project" ? "role" : "status");
+export function normalizeGroupMode(v: unknown): GroupMode {
+  return v === "project" ? "project" : "status";
+}
+export function readGroupMode(): GroupMode {
+  return readLS(GROUP_KEY, (v): v is GroupMode => v === "status" || v === "project", "status");
+}
+export const groupMode = signal<GroupMode>(readGroupMode());
+export function setGroupMode(m: GroupMode) {
+  const safe = normalizeGroupMode(m);
+  groupMode.value = safe;
+  writeLS(GROUP_KEY, safe);
+}
+export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : "status");
 
-/** V4 宽侧栏二级折叠组的开合（已完成·更早 / 自动例行 / 各项目与角色组，默认折叠） */
+/** V4 宽侧栏二级折叠组的开合（已完成·更早 / 自动例行 / 各项目组，默认折叠） */
 const SB_OPEN_KEY = "ownward-v4-sb-groups";
 export const sidebarGroupsOpen = signal<Record<string, boolean>>(readLS(SB_OPEN_KEY, (v): v is Record<string, boolean> => !!v && typeof v === "object" && !Array.isArray(v), {}));
 export const isSidebarGroupOpen = (key: string, defaultOpen = false): boolean => sidebarGroupsOpen.value[key] ?? defaultOpen;
@@ -124,7 +134,7 @@ async function doRefreshWork() {
 export const recentLoaded = signal(false);
 export const recentLoading = signal(false);
 let recentAt = 0, recentInflight: Promise<void> | null = null;
-/** 按需拉取更早历史（点开侧栏「已完成·更早」/「自动例行」或切项目/角色视角时触发）；SSE work 一推就跟着刷，5 秒内防抖 */
+/** 按需拉取更早历史（点开侧栏「已完成·更早」/「自动例行」或切项目视角时触发）；SSE work 一推就跟着刷，5 秒内防抖 */
 export function refreshRecent(force = false): Promise<void> {
   if (recentInflight) return recentInflight;
   if (!force && recentLoaded.value && Date.now() - recentAt < 5_000) return Promise.resolve();

@@ -18,8 +18,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     # 版本约定（dev-guidelines）：CFBundleShortVersionString 只能是纯数字点分（App Store 校验），
     # 渠道+日期（0.1.0-alpha.20260823）放 Info.plist 的 OwnwardVersionName；build = YYYYMMDDN
-    MARKETING_VERSION: "4.1.0"
-    CURRENT_PROJECT_VERSION: "202611301"
+    MARKETING_VERSION: "4.1.1"
+    CURRENT_PROJECT_VERSION: "202611302"
     OWNWARD_BUNDLE_ID: ai.ownward.app
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
@@ -47,7 +47,7 @@ targets:
         CFBundleDisplayName: Ownward
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        OwnwardVersionName: "4.1.0"
+        OwnwardVersionName: "4.1.1"
         UILaunchScreen: {}
         # ownward:// 深链（服务端 src/app-links.ts 定的格式；飞书卡片「在 App 打开」）
         CFBundleURLTypes:

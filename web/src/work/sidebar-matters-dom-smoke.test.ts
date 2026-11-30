@@ -159,10 +159,19 @@ afterAll(() => {
   win.close();
 });
 
-test("V4 宽侧栏：旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、项目视角与深链保底展开", async () => {
+test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、状态/项目双档切换与深链保底展开", async () => {
+  // 模拟老用户 localStorage 里遗留已移除的 "role" 视角：首次加载 state/work.ts 自动平滑回退为 "status"
+  localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
   const { App } = await import("../app.tsx");
   const router = await import("../router.ts");
   const workState = await import("../state/work.ts");
+  expect(workState.groupMode.value).toBe("status");
+  expect(workState.readGroupMode()).toBe("status");
+  expect(workState.normalizeGroupMode("role")).toBe("status");
+  localStorage.setItem("ownward-next-work-group", JSON.stringify("project"));
+  expect(workState.readGroupMode()).toBe("project");
+  localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
+  expect(workState.readGroupMode()).toBe("status");
   workState.resetRecentStateForTests();
   workState.setGroupMode("status");
   workState.sidebarGroupsOpen.value = {};
@@ -182,6 +191,9 @@ test("V4 宽侧栏：旧 item=work-library 兼容跳回主对话、状态二级�
   // 等待按需拆包的 SidebarMatters 与看板数据就绪
   await until(() => root.querySelector('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="active"]'));
   const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
+  // 视角切换只保留「状态 | 项目」两档，不再出现「角色」胶囊
+  expect([...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-view-btn")].map((b) => b.dataset.view)).toEqual(["status", "project"]);
+  expect(sb.querySelector('[data-view="role"]')).toBeNull();
 
   // 2. 状态视角：需要你展开（1 条）、活跃人工项 12 条完整展开（无 10 条断头）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
   expect(sb.querySelectorAll('[data-group="needs-you"] .nx-sb-matter').length).toBe(1);
@@ -227,12 +239,17 @@ test("V4 宽侧栏：旧 item=work-library 兼容跳回主对话、状态二级�
   expect(shell.getAttribute("data-rail")).toBe("wide");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-2"]')?.getAttribute("aria-current")).toBe("true");
 
-  // ⌘G 快捷键轮换视角：project -> role -> status
+  // ⌘G 快捷键在 status ↔ project 两档之间切换（不再经过已移除的 role）
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
     await sleep(20);
   });
-  expect(workState.groupMode.value).toBe("role");
+  expect(workState.groupMode.value).toBe("status");
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
+    await sleep(20);
+  });
+  expect(workState.groupMode.value).toBe("project");
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
     await sleep(20);

@@ -315,7 +315,7 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
         })()`);
         if (wideSb.railMode !== "wide" || wideSb.railWidth !== 248) errors.push(`桌面工作区未保持 248px 稳定宽侧栏（mode=${wideSb.railMode}, width=${wideSb.railWidth}）`);
         if (wideSb.legacyLink) errors.push("侧栏仍残留旧 work-library 跳页入口");
-        if (wideSb.views.join(",") !== "status,project,role") errors.push("侧栏缺少 状态/项目/角色 视角轻切换");
+        if (wideSb.views.join(",") !== "status,project") errors.push("侧栏缺少 状态/项目 视角轻切换");
         if (wideSb.selected !== new URL(baseline.route, base).searchParams.get("item")) errors.push("宽侧栏未保底高亮当前会话事项");
         for (const view of ["project", "status"] as const) {
           if (!await clickVisible(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"]`)) {

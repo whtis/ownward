@@ -127,7 +127,7 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
           <span class="nx-grp-chev">{open ? t("收起") : t("展开 ›")}</span>
         </button>
         {toMark.length > 0 && <button type="button" class="nx-link" onClick={() => void markSeen(toMark)}>{t("全部标为看过")}</button>}
-        {(g.project || g.role) && g.label !== NO_PROJECT && <button type="button" class="nx-link" title={t("只看这一组，其余先不显示")} onClick={() => setFilter(g.project ? { project: g.project } : { role: g.role })}>{t("只看")}</button>}
+        {g.project && g.label !== NO_PROJECT && <button type="button" class="nx-link" title={t("只看这一组，其余先不显示")} onClick={() => setFilter({ project: g.project })}>{t("只看")}</button>}
         {g.project && g.label !== NO_PROJECT && g.label !== assistantName() && <MoreMenu label="项目操作" entries={[{ key: "dismiss", label: "隐藏项目", danger: true, run: () => dismissProject(g.project!), confirm: t("隐藏项目「{0}」？会话保留，有新活动会自动回来", g.project!) }]} />}
       </header>
       {(open || rows.length > 0) && (

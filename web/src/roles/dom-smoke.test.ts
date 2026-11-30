@@ -29,6 +29,8 @@ const reply = (url: string): unknown => {
   const p = url.split("?")[0];
   if (p === "/api/roles") return { ok: true, roles: url.includes("archived=1") ? [...ROLES, { id: "gone", name: "旧角色", status: "archived", type: "lead", scope: "" }] : ROLES, projectTargets: ["README", "decisions", "operations"], targets: ["principles", "decisions", "backlog"] };
   if (p === "/api/roles/erp") return DETAIL;
+  if (p === "/api/roles/arch") return { ...DETAIL, role: { ...ROLES[2], icon: "star", color: "#5b8def", instructions: "跨项目", updatedAt: new Date().toISOString() }, projectCandidates: [], autoDecisions: [] };
+  if (p === "/api/roles/solo") return { ...DETAIL, role: { id: "solo", name: "无项目顾问", status: "active", type: "lead", origin: "", projects: [], dirs: [], scope: "" }, projectCandidates: [], autoDecisions: [] };
   if (p === "/api/roles/suggestions") return { ok: true, suggestions: [] };
   if (p === "/api/roles/projects") return { ok: true, scope: "", scopesOn: false, projects: ["erp", "ops"] };
   if (p === "/api/dev/recent") return [];
@@ -134,5 +136,45 @@ test("编辑表单：引擎 / 模型 / 思考深度三个控件在；换引擎�
   const body = posts("/update").map((c) => c.body)[0] || {};
   expect([body.engine, body.model, body.effort]).toEqual(["codex", "gpt-5.6-sol", "high"]);
   for (const k of ["--append-system-prompt", "--add-dir", "mcp__ownward__"]) expect(JSON.stringify(body)).not.toContain(k);
+  render(null, root);
+});
+
+test("按时间线看 ›：有主项目/关联项目切到 project 视角并展开对应项目组；无关联项目回退 status 视角跳回工作台", async () => {
+  const { RolesPane } = await import("./RolesPane.tsx");
+  const workState = await import("../state/work.ts");
+  const router = await import("../router.ts");
+
+  // 1. 有 primaryProject 的项目专家：切到 project 视角并展开 project:erp
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = {};
+  let root = await mount(h(RolesPane, { itemId: "role:erp" }));
+  await act(async () => { await sleep(30); });
+  const tlBtn = () => [...root.querySelectorAll("button")].find((b) => b.textContent === "按时间线看 ›") as HTMLElement;
+  await act(async () => { tlBtn().click(); await sleep(15); });
+  expect(workState.groupMode.value).toBe("project");
+  expect(workState.sidebarGroupsOpen.value["project:erp"]).toBe(true);
+  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
+  render(null, root);
+
+  // 2. 无 primaryProject 但有 projects[0] 的跨项目角色：同样切到 project 视角并展开 project:erp
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = {};
+  root = await mount(h(RolesPane, { itemId: "role:arch" }));
+  await act(async () => { await sleep(30); });
+  await act(async () => { tlBtn().click(); await sleep(15); });
+  expect(workState.groupMode.value).toBe("project");
+  expect(workState.sidebarGroupsOpen.value["project:erp"]).toBe(true);
+  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
+  render(null, root);
+
+  // 3. 无任何关联项目的角色：切回 status 视角跳回工作台，不产生死状态
+  workState.setGroupMode("project");
+  workState.sidebarGroupsOpen.value = {};
+  root = await mount(h(RolesPane, { itemId: "role:solo" }));
+  await act(async () => { await sleep(30); });
+  await act(async () => { tlBtn().click(); await sleep(15); });
+  expect(workState.groupMode.value).toBe("status");
+  expect(Object.keys(workState.sidebarGroupsOpen.value)).toEqual([]);
+  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
   render(null, root);
 });

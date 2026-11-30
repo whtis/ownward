@@ -1,4 +1,4 @@
-// 全部工作库（DESIGN §6）：搜索、筛选、历史与状态／项目／角色分组。
+// 全部工作库（DESIGN §6）：搜索、筛选、历史与状态／项目分组。
 import { useEffect } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { route } from "../router.ts";
@@ -44,7 +44,7 @@ export function List() {
         </label>
         <div class="nx-list-filters">
           <div class="nx-segctl" role="group" aria-label={t("分组方式")} title={t("分组方式（⌘G）")}>
-            {(["status", "project", "role"] as const).map((m) => <button key={m} type="button" data-on={mode === m ? "true" : undefined} onClick={() => setGroupMode(m)}>{t(m === "status" ? "状态" : m === "project" ? "项目" : "角色")}</button>)}
+            {(["status", "project"] as const).map((m) => <button key={m} type="button" data-on={mode === m ? "true" : undefined} onClick={() => setGroupMode(m)}>{t(m === "status" ? "状态" : "项目")}</button>)}
           </div>
           <span class="nx-spacer" />
           <label class="nx-hist" title={t("看板只收最近 3 天；打开后连更早的会话一起列出（搜索时自动包含）")}>

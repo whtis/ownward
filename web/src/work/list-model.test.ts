@@ -306,11 +306,11 @@ describe("Work sidebar", () => {
     expect(done?.items.at(-1)?.id).toBe("main#1");
     expect(done?.hidden).toBe(1);
   });
-  test("filters human vs automated items consistently across status, project, and role group modes", () => {
+  test("filters human vs automated items consistently across status and project group modes", () => {
     const human = item("h1", "done", { seen: false });
     const auto = item("a1", "done", { seen: false, automated: true });
     const items = [human, auto];
-    for (const mode of ["status", "project", "role"] as const) {
+    for (const mode of ["status", "project"] as const) {
       const onlyHuman = groupItems(items, [], { ...F, source: "human" }, mode).flatMap((g) => g.items.map((x) => x.id));
       const onlyAuto = groupItems(items, [], { ...F, source: "auto" }, mode).flatMap((g) => g.items.map((x) => x.id));
       const all = groupItems(items, [], { ...F, source: "" }, mode).flatMap((g) => g.items.map((x) => x.id));

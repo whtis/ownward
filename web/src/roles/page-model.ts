@@ -117,6 +117,17 @@ export function candidateSource(sourceChat: string | undefined): CandSource {
   return { kind: "unknown" };
 }
 
+/** 角色页「按时间线看 ›」应展开的项目组 slug：优先主项目，其次首个关联项目；无关联项目返回空串（回退到状态视角） */
+export function roleTimelineProject(r: Pick<RoleFull, "primaryProject" | "projects"> | null | undefined): string {
+  const primary = String(r?.primaryProject || "").trim();
+  if (primary) return primary;
+  for (const p of r?.projects || []) {
+    const slug = String(p || "").trim();
+    if (slug) return slug;
+  }
+  return "";
+}
+
 /* ---- 最近会话：这个角色接过的（/api/dev/recent，按 roleId，老会话没 roleId 的按名字）---- */
 export function recentForRole(recent: DevRecentItem[], r: Pick<RoleFull, "id" | "name">, limit = 8): DevRecentItem[] {
   return recent.filter((s) => (s.roleId ? s.roleId === r.id : !!s.roleName && s.roleName === r.name)).sort((a, b) => b.lastAt - a.lastAt).slice(0, limit);

@@ -2429,6 +2429,7 @@ window.I18N_EN = {
 "接着「{0}」说，不用重复前文（Enter 发送，Esc 取消）":"Continue “{0}” without repeating earlier context (Enter to send, Esc to cancel)",
 "已派工":"Dispatched",
 "侧栏切换分组视角（状态 / 项目 / 角色）":"Switch sidebar grouping (Status / Project / Role)",
+"侧栏切换分组视角（状态 / 项目）":"Switch sidebar grouping (Status / Project)",
 "正在合并更早记录…":"Loading earlier history…",
 "展开更多（还有 {0} 条）":"Show more ({0} left)",
 "暂无事项":"No matters",

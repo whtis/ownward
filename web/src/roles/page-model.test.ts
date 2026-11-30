@@ -1,6 +1,6 @@
 // 角色页纯逻辑：分组、候选按来源日期筛 / 批量口径、来源解析、表单提交体、上级候选、最近会话。
 import { describe, expect, test } from "bun:test";
-import { batchIds, candidateSource, formFromRole, parentOptions, pcFiltered, pendingSummary, recentForRole, roleEngineIsDefault, roleEngineText, roleMeta, rolePayload, roleSections, safeColor, safeIcon } from "./page-model.ts";
+import { batchIds, candidateSource, formFromRole, parentOptions, pcFiltered, pendingSummary, recentForRole, roleEngineIsDefault, roleEngineText, roleMeta, rolePayload, roleSections, roleTimelineProject, safeColor, safeIcon } from "./page-model.ts";
 import type { RoleFull } from "./types.ts";
 
 const R = (id: string, x: Partial<RoleFull> = {}): RoleFull => ({ id, name: id, status: "active", ...x });
@@ -113,4 +113,11 @@ test("最近会话：按 roleId，没有 roleId 的老会话按名字；新的�
   const base = { project: "p", title: "t", askTitle: "", providerId: "claude", status: "exited", uncertain: false, runnerState: { pending: [], turn: "idle" }, startedAt: "", msgs: 1, last: "" };
   const rows = [{ ...base, id: "1", roleId: "erp", lastAt: 1 }, { ...base, id: "2", roleName: "ERP Owner", lastAt: 3 }, { ...base, id: "3", roleId: "other", roleName: "ERP Owner", lastAt: 2 }];
   expect(recentForRole(rows, { id: "erp", name: "ERP Owner" }).map((r) => r.id)).toEqual(["2", "1"]);
+});
+
+test("roleTimelineProject：优先主项目，其次首个关联项目，无项目返回空串", () => {
+  expect(roleTimelineProject({ primaryProject: "erp", projects: ["other", "erp"] })).toBe("erp");
+  expect(roleTimelineProject({ primaryProject: "", projects: ["", "alpha", "beta"] })).toBe("alpha");
+  expect(roleTimelineProject({ primaryProject: undefined, projects: [] })).toBe("");
+  expect(roleTimelineProject(null)).toBe("");
 });
