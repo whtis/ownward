@@ -44,18 +44,22 @@ class FeedTest {
     }
 
     @Test
-    fun `图片行断开一段执行，且顺序原样不动`() {
+    fun `图片行与提问卡断开一段执行，且顺序原样不动`() {
         val msgs = listOf(
             tool("Read", "1"), tool("Read", "2"), tool("Read", "3"),
             image(),
             tool("Edit", "4"), tool("Edit", "5"), tool("Edit", "6"),
+            tool("AskUserQuestion", "选哪个？"),
+            tool("Bash", "7"), tool("Bash", "8"), tool("Bash", "9"),
         )
         val feed = foldToolRuns(msgs)
-        assertEquals(3, feed.size)
+        assertEquals(5, feed.size)
         assertEquals(3, (feed[0] as FeedItem.Tools).msgs.size)
         assertEquals("image", (feed[1] as FeedItem.One).msg.name)
         assertEquals(3, (feed[2] as FeedItem.Tools).msgs.size)
-        assertEquals(msgs, flatten(feed)) // 图片没有被挪到组后面
+        assertEquals("AskUserQuestion", (feed[3] as FeedItem.One).msg.name)
+        assertEquals(3, (feed[4] as FeedItem.Tools).msgs.size)
+        assertEquals(msgs, flatten(feed)) // 图片与提问卡没有被挪到组后面
     }
 
     @Test

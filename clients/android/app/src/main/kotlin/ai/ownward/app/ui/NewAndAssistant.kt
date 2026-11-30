@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -238,6 +239,8 @@ fun AssistantScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var filter by rememberSaveable { mutableStateOf("all") }
     var input by rememberSaveable { mutableStateOf("") }
+    var continuingKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var continuingTitle by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     // 这次打开前看到哪了：之后回来的结论标「新结论」（本页内存；进程重启后从「没打开过」算，不标新）
     val seenAt = remember { AssistantSeen.take() }
@@ -305,8 +308,8 @@ fun AssistantScreen(
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID())
-                if (r.ok) { input = ""; filter = "all" } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
+                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = continuingKey)
+                if (r.ok) { input = ""; continuingKey = null; continuingTitle = ""; filter = "all" } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 snackbar.showSnackbar(e.message ?: tr("没发出去", "Not sent"))
@@ -373,9 +376,20 @@ fun AssistantScreen(
                     modifier = Modifier.fillMaxWidth().glassBar().padding(horizontal = 22.dp, vertical = 4.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
+                if (!continuingKey.isNullOrEmpty()) Row(
+                    Modifier.fillMaxWidth().glassBar().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(tr("正在续", "Continuing"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                    Text(continuingTitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { continuingKey = null; continuingTitle = "" }) { Text(tr("取消", "Cancel")) }
+                }
                 OwnwardComposer(
                     input = input, onInput = { input = it }, pendingImages = emptyList(), onRemoveImage = {}, onPickImages = null,
-                    canSend = !sending, busy = sending, placeholder = tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"), onSend = ::send,
+                    canSend = !sending, busy = sending,
+                    placeholder = if (!continuingKey.isNullOrEmpty()) tr("接着「$continuingTitle」说…", "Continue “$continuingTitle”…") else tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"),
+                    onSend = ::send,
                 )
             }
         },
@@ -396,8 +410,12 @@ fun AssistantScreen(
                 val ids = threadDispatchedIds[shown[i].key].orEmpty()
                 val blockTopics = topics.filter { it.masterTaskId in ids }
                 AsBlock(
-                    g = shown[i], st = s, seenAt = seenAt, lookup = lookup, work = work, focus = shown[i].key == focusKey,
+                    g = shown[i], st = s, seenAt = seenAt, lookup = lookup, work = work, focus = shown[i].key == focusKey || shown[i].key == continuingKey,
                     consults = consults.byThread[shown[i].key].orEmpty(), topics = blockTopics, onAnswer = answer,
+                    onContinue = { g ->
+                        continuingKey = g.key
+                        continuingTitle = (g.user?.text ?: g.items.firstOrNull()?.text ?: "").lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(36).orEmpty()
+                    },
                     onOpenTask = onOpenTask,
                     onChoose = { askId, roleId -> post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched")) },
                     // 按 id 重发：m.text 可能是截短版（长材料只下发开头），原文由服务端从线程里取
@@ -453,11 +471,13 @@ private fun AsBlock(
     g: AsThread, st: AssistantState, seenAt: String, lookup: TaskLookup, work: List<WorkItem>, focus: Boolean,
     consults: List<AssistantActivity>, topics: List<ai.ownward.app.data.TopicView>,
     onAnswer: suspend (askId: String, text: String, picks: List<AskUserPick>) -> Boolean,
+    onContinue: (AsThread) -> Unit,
     onOpenTask: (String) -> Unit, onChoose: (String, String) -> Unit, onResend: (AssistantMsg) -> Unit, onSelfDispatch: () -> Unit,
 ) {
     val s = asThreadState(g, st, lookup)
     val tone = when (s.key) { "run" -> ownwardColors.Success; "ask" -> ownwardColors.Warn; "bad" -> ownwardColors.Danger; else -> MaterialTheme.colorScheme.onSurfaceVariant }
     val resolved = st.resolvedAsks.toSet()
+    val turns = if (g.turns.isNotEmpty()) g.turns else listOf(AsTurn(g.key, g.user, g.items, g.lastTs))
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ownwardColors.Surface1,
@@ -465,26 +485,32 @@ private fun AsBlock(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(s.label, style = MaterialTheme.typography.labelSmall, color = tone,
                     modifier = Modifier.background(tone.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
-                if (asIsNew(g, seenAt)) Text(tr("  新结论", "  New result"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                if (asIsNew(g, seenAt)) Text(tr("新结论", "New result"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                if (turns.size > 1) Text(tr("${turns.size} 轮", "${turns.size} turns"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.weight(1f))
                 if (g.lastTs.isNotEmpty()) Text(timeAgoIso(g.lastTs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (g.user != null) TextButton(onClick = { onContinue(g) }) { Text(tr("接着说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
             }
-            val u = g.user
-            if (u != null) {
-                Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
-                    Text(u.text, style = MaterialTheme.typography.bodyMedium, maxLines = 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
-                }
-                if (u.id in st.orphans) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("这句没处理完（daemon 重启了）", "This one wasn't finished (the daemon restarted)"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = { onResend(u) }) { Text(tr("重发", "Resend")) }
-                }
-            } else Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in the recent history)"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (consults.isNotEmpty()) ConsultCard(consults)
             topics.forEach { tp -> TopicCard(tp, work, onOpenTask) }
-            g.items.forEach { m ->
+            turns.forEachIndexed { idx, turn ->
+                if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
+                val u = turn.user
+                if (u != null) {
+                    Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
+                        Text(u.text, style = MaterialTheme.typography.bodyMedium, maxLines = 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    }
+                    if (u.id in st.orphans) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("这句没处理完（daemon 重启了）", "This one wasn't finished (the daemon restarted)"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger, modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { onResend(u) }) { Text(tr("重发", "Resend")) }
+                    }
+                } else if (idx == 0) {
+                    Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in the recent history)"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                turn.items.forEach { m ->
                 when {
                     m.error -> Text(m.text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
                     m.report != null -> AsReport(m, onOpenTask)
@@ -521,6 +547,7 @@ private fun AsBlock(
                                 OutlinedButton(enabled = !done, onClick = onSelfDispatch) { Text(tr("我自己派…", "Dispatch it myself…")) }
                             }
                             if (done) Text(tr("已处理", "Handled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         }
                     }
                 }

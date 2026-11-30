@@ -395,3 +395,70 @@ test("主助手就地操作指定轮次与熔断，恢复后保留输入草稿",
     expect(button("停止本轮").disabled).toBe(true);
   } finally { render(null, root); root.remove(); onPost = undefined; DECISIONS = []; CUR = ST; }
 });
+
+test("一件事一张卡：并行多件事时点卡片「接着说」挂载引用条、发送带 threadId 归入原卡片，前序收口轮自动折叠且可展开", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { pollAssistant } = await import("./store.ts");
+  CUR = {
+    messages: [
+      { id: "m1", role: "user", text: "ownward 手头事项是如何筛选出来的，放侧边栏加二级分类更丝滑？", ts: "2026-11-30T03:45:00Z" },
+      { id: "a1", role: "assistant", text: "目前走了 5 道过滤。改成轻量二级折叠分组 + 视角小切换更丝滑，方向对味说一声我就派给 ownward Owner 改。", ts: "2026-11-30T03:53:00Z", replyTo: "m1" },
+      { id: "m2", role: "user", text: "绘制新版图标", ts: "2026-11-30T04:00:00Z" },
+      { id: "a2", role: "assistant", text: "已交给 ownward Owner", ts: "2026-11-30T04:01:00Z", replyTo: "m2", dispatch: { taskId: "t-icon", roleName: "ownward Owner", mode: "new" } },
+      { id: "r2", role: "assistant", text: "四套图标方案已完成预览页。", ts: "2026-11-30T05:37:00Z", replyTo: "m2", reportFor: "a2", report: { taskId: "t-icon", roleName: "ownward Owner", outcome: "done" } },
+    ],
+  };
+  posts.length = 0;
+  const root = document.createElement("div"); document.body.appendChild(root);
+  try {
+    await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+    for (let i = 0; i < 100 && root.querySelectorAll(".nx-as-block").length < 2; i++) await act(async () => { await sleep(20); });
+    await act(async () => { await pollAssistant(); await sleep(10); });
+
+    const card1 = root.querySelector('[data-key="m1"]')!;
+    const contBtn = card1.querySelector<HTMLButtonElement>('[data-act="continue-thread"]')!;
+    expect(contBtn).not.toBeNull();
+    await act(() => { contBtn.click(); });
+
+    // 输入框上方挂载「正在续」引用条，卡片高亮 data-continuing
+    expect(card1.getAttribute("data-continuing")).toBe("true");
+    const banner = root.querySelector(".nx-as-replying")!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain("ownward 手头事项是如何筛选出来的");
+
+    // 不用复制原话，直接输入「可以开始改」发送
+    const ta = root.querySelector("textarea")!;
+    ta.value = "可以开始改";
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    await act(async () => { (root.querySelector(".nx-send") as HTMLButtonElement).click(); await sleep(30); });
+
+    const sent = posts.filter((p) => p.url.startsWith("/api/assistant/send"));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body).toMatchObject({ text: "可以开始改", threadId: "m1" });
+    expect(root.querySelector(".nx-as-replying")).toBeNull();
+
+    // 续聊派工回来：仍然是 2 张卡（不会裂成第 3 张），m1 有新动静沉到底部，第 1 轮自动折叠成一行摘要
+    CUR = {
+      messages: [
+        ...CUR.messages,
+        { id: "m1-go", role: "user", text: "可以开始改", ts: "2026-11-30T06:39:00Z", threadId: "m1" },
+        { id: "a1-go", role: "assistant", text: "已开任务交给 ownward Owner", ts: "2026-11-30T06:48:00Z", replyTo: "m1-go", threadId: "m1", dispatch: { taskId: "20261130-qqdo", roleName: "ownward Owner", mode: "new" } },
+      ],
+    };
+    await act(async () => { await pollAssistant(); await sleep(20); });
+    const blocks = [...root.querySelectorAll(".nx-as-block")];
+    expect(blocks.map((b) => b.getAttribute("data-key"))).toEqual(["m2", "m1"]);
+    const updated = root.querySelector('[data-key="m1"]')!;
+    expect(updated.querySelector(".nx-as-rounds")?.textContent).toContain("2");
+    const fold = updated.querySelector<HTMLButtonElement>(".nx-as-turn-fold")!;
+    expect(fold).not.toBeNull();
+    expect(fold.textContent).toContain("ownward 手头事项是如何筛选出来的");
+    expect(updated.textContent).toContain("可以开始改");
+    expect(updated.querySelector(".nx-as-card")?.textContent).toContain("ownward Owner");
+
+    // 点开前序折叠轮可查看完整首轮方案
+    await act(() => { fold.click(); });
+    expect(updated.querySelector(".nx-as-turn-fold")).toBeNull();
+    expect(updated.textContent).toContain("目前走了 5 道过滤");
+  } finally { render(null, root); root.remove(); CUR = ST; }
+});

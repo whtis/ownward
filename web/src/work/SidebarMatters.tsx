@@ -1,0 +1,272 @@
+// V4 左侧 248px 宽栏事项列表（按需加载 chunk，不进首屏 main.js）：
+// - 头部右侧紧凑视角切换（状态 | 项目 | 角色，记住 localStorage，接 ⌘G）；
+// - 状态视角：需要你（暖色置顶展开）→ 活跃人工事项（展开）→ 已完成·更早（默认折叠，点开按需拉取合并 /api/dev/recent）→ 自动例行（默认折叠）；
+// - 项目 / 角色视角：原地二级折叠组（按最近活跃排序），点击事项右侧直切会话，左栏全程 248px 不横跳。
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { t } from "../i18n.ts";
+import { paneKind } from "../new/route-kinds.ts";
+import { isArchivedNow } from "../role-workspace/store.ts";
+import { navigate, route, WORK_SIDEBAR } from "../router.ts";
+import { firstPendingFor } from "../state/decisions.ts";
+import { selectedItem } from "../state/selected.ts";
+import {
+  closePeek,
+  groupMode,
+  isSidebarGroupOpen,
+  peekItem,
+  recent,
+  recentLoaded,
+  recentLoading,
+  refreshRecent,
+  setGroupMode,
+  setSidebarGroupOpen,
+  sidebarPeek,
+  toggleSidebarGroup,
+  workError,
+  workItems,
+  workStale,
+} from "../state/work.ts";
+import { formatTime } from "../time.ts";
+import { pendingSentence } from "./decision-model.ts";
+import { bucketOf, familyCount, headlineOf, NO_PROJECT, relAge, type WorkItemX } from "./list-model.ts";
+import { Peek } from "./Peek.tsx";
+import {
+  buildSidebarGroups,
+  groupContainingItem,
+  mergeSidebarPool,
+  SIDEBAR_PAGE_SIZE,
+  sliceVisibleGroupItems,
+  type SidebarMatterGroup,
+} from "./sidebar-matters-model.ts";
+
+function shortAge(lastAt: number | undefined): string {
+  if (!lastAt) return "";
+  return relAge(lastAt, Date.now(), t) || formatTime(lastAt, "short").slice(0, 5);
+}
+
+export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
+  const r = route.value;
+  const mode = groupMode.value;
+  const board = (workItems.value?.items || []) as WorkItemX[];
+  const currentId = r.tab === "work" && r.item && !paneKind(r.item) ? r.item : null;
+  const selected = currentId ? (selectedItem.value as WorkItemX | null) : null;
+
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const autoOpenedRef = useRef<string>("");
+
+  const doneOpen = isSidebarGroupOpen("done", false);
+  const autoOpen = isSidebarGroupOpen("auto", false);
+  const missingOnBoard = !!currentId && !!workItems.value && !board.some((it) => it.id === currentId);
+  const includeHistory = mode !== "status" || doneOpen || autoOpen || recentLoaded.value || missingOnBoard;
+
+  useEffect(() => {
+    if (includeHistory && !recentLoaded.value) void refreshRecent();
+  }, [includeHistory]);
+
+  const pool = mergeSidebarPool(board, recent.value, includeHistory, selected, isArchivedNow);
+  const groups = buildSidebarGroups(pool, mode, currentId);
+
+  // 从 ⌘K / 今日页 / 深链打开位于默认折叠组内的事项时，自动展开对应二级组并保证激活行可见
+  const hitGroup = groupContainingItem(groups, currentId);
+  useLayoutEffect(() => {
+    if (!currentId || !hitGroup) return;
+    const token = `${mode}:${currentId}:${hitGroup.key}`;
+    if (autoOpenedRef.current === token) return;
+    autoOpenedRef.current = token;
+    if (hitGroup.collapsible && !isSidebarGroupOpen(hitGroup.key, hitGroup.defaultOpen)) {
+      setSidebarGroupOpen(hitGroup.key, true);
+    }
+  }, [currentId, mode, hitGroup?.key]);
+
+  useEffect(() => {
+    if (!currentId) return;
+    const box = scrollRef.current;
+    const row = box?.querySelector<HTMLElement>(`.nx-sb-matter[data-id="${CSS.escape ? CSS.escape(currentId) : currentId.replace(/"/g, '\\"')}"]`);
+    if (!box || !row) return;
+    const br = box.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    if (br.height > 0 && (rr.top < br.top + 8 || rr.bottom > br.bottom - 8)) {
+      row.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [currentId, mode, hitGroup?.key]);
+
+  const showMore = (key: string) => {
+    setLimits((prev) => ({ ...prev, [key]: (prev[key] || SIDEBAR_PAGE_SIZE) + SIDEBAR_PAGE_SIZE }));
+  };
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el || el.scrollHeight - el.scrollTop - el.clientHeight > 48) return;
+    for (const g of groups) {
+      if (!g.collapsible) continue;
+      const open = isSidebarGroupOpen(g.key, g.defaultOpen);
+      if (!open) continue;
+      const curLimit = limits[g.key] || SIDEBAR_PAGE_SIZE;
+      if (g.items.length > curLimit) {
+        showMore(g.key);
+        break;
+      }
+    }
+  };
+
+  const openMatter = (id: string) => {
+    onNavigate?.();
+    closePeek();
+    navigate({ tab: "work", item: id, drawer: null, turn: null }, { via: WORK_SIDEBAR });
+  };
+
+  const renderMatter = (it: WorkItemX) => {
+    const b = bucketOf(it);
+    const active = r.tab === "work" && r.item === it.id;
+    const failed = it.failed === true && !it.seen;
+    const warn = b === "needs-you" && !failed;
+    const dotTone = failed ? "danger" : warn ? "warn" : b === "running" ? "accent" : b === "review" ? "ok" : "muted";
+    const dec = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id) : null;
+    const warnText = dec ? pendingSentence(dec, t).slice(0, 12) : it.reason ? t(it.reason).slice(0, 10) : t("等你");
+    const meta = failed
+      ? (it.reason ? t(it.reason).slice(0, 10) : t("失败"))
+      : warn
+        ? warnText
+        : b === "running"
+          ? t("进行中")
+          : b === "review"
+            ? t("有结果")
+            : shortAge(it.lastAt);
+    const fam = familyCount(it);
+    const title = headlineOf(it);
+    const peek = peekItem.value === it.id && sidebarPeek.value && b === "needs-you";
+    return (
+      <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined}>
+        <button
+          type="button"
+          class="nx-sb-matter"
+          data-nav-row
+          data-id={it.id}
+          data-bucket={b}
+          data-automated={it.automated ? "true" : undefined}
+          data-on={active ? "true" : undefined}
+          aria-current={active ? "true" : undefined}
+          title={it.who?.project ? `${title} · ${it.who.project}` : title}
+          onClick={() => openMatter(it.id)}
+        >
+          <span class="nx-sb-matter-l">
+            <span class="nx-sb-dot" data-tone={dotTone} aria-hidden="true" />
+            <span class="nx-sb-matter-t">{title}</span>
+            {fam > 1 && <span class="nx-sb-fam">×{fam}</span>}
+          </span>
+          {meta && (
+            <span class="nx-sb-matter-m" data-warn={warn ? "true" : undefined} data-bad={failed ? "true" : undefined}>
+              {meta}
+            </span>
+          )}
+        </button>
+        {peek && <Peek it={it} onOpen={() => openMatter(it.id)} />}
+      </div>
+    );
+  };
+
+  const renderGroup = (g: SidebarMatterGroup) => {
+    const open = g.collapsible ? isSidebarGroupOpen(g.key, g.defaultOpen) : true;
+    const { shown, remaining } = sliceVisibleGroupItems(g, open, limits[g.key] || SIDEBAR_PAGE_SIZE, currentId);
+    const label = g.kind === "project" || g.kind === "role" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
+
+    if (!g.collapsible) {
+      return (
+        <section key={g.key} class="nx-sb-group" data-group={g.key}>
+          {g.kind === "needs-you" && (
+            <div class="nx-sb-sec-hd nx-sb-sub-hd" data-tone="warn">
+              <span class="nx-sb-grp-title">
+                <span class="nx-sb-grp-bar" data-tone="warn" aria-hidden="true" />
+                <span>{label}</span>
+              </span>
+              <span class="nx-sb-grp-count" data-tone="warn">{g.items.length}</span>
+            </div>
+          )}
+          <div class="nx-sb-matters-sub">{shown.map(renderMatter)}</div>
+        </section>
+      );
+    }
+
+    return (
+      <section key={g.key} class="nx-sb-group" data-group={g.key} data-open={open ? "true" : undefined}>
+        <button
+          type="button"
+          class="nx-sb-grp-hd"
+          data-group-toggle={g.key}
+          aria-expanded={open}
+          onClick={() => toggleSidebarGroup(g.key, g.defaultOpen)}
+        >
+          <span class="nx-sb-grp-title">
+            <span class="nx-sb-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
+            {g.color && <span class="nx-sb-proj-sq" style={`--c:${g.color}`} aria-hidden="true" />}
+            <span class="nx-sb-grp-label">{label}</span>
+          </span>
+          <span class="nx-sb-grp-meta">
+            {!open && g.attentionCount > 0 && <span class="nx-sb-dot" data-tone="warn" aria-hidden="true" />}
+            {!open && g.attentionCount === 0 && g.runningCount > 0 && <span class="nx-sb-dot" data-tone="accent" aria-hidden="true" />}
+            <span class="nx-sb-grp-count" data-tone={g.attentionCount > 0 ? "warn" : undefined}>{g.items.length}</span>
+          </span>
+        </button>
+        {shown.length > 0 && (
+          <div class="nx-sb-matters-sub" data-nested="true">
+            {shown.map(renderMatter)}
+            {open && (g.kind === "done" || g.kind === "auto") && recentLoading.value && (
+              <div class="nx-sb-hint">{t("正在合并更早记录…")}</div>
+            )}
+            {open && remaining > 0 && (
+              <button type="button" class="nx-sb-more" data-more={g.key} onClick={() => showMore(g.key)}>
+                {t("展开更多（还有 {0} 条）", remaining)}
+              </button>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  const empty = !workItems.value
+    ? (workError.value ? t("看板暂时载入不了：{0}", workError.value) : t("正在载入…"))
+    : t("暂无事项");
+
+  return (
+    <>
+      <div class="nx-sb-sec-hd">
+        <span>{t("事项")}</span>
+        <div class="nx-sb-views" role="group" aria-label={t("分组方式")} title={t("切换分组视角（⌘G）")}>
+          {(["status", "project", "role"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              class="nx-sb-view-btn"
+              data-view={m}
+              data-on={mode === m ? "true" : undefined}
+              aria-pressed={mode === m}
+              onClick={() => setGroupMode(m)}
+            >
+              {t(m === "status" ? "状态" : m === "project" ? "项目" : "角色")}
+            </button>
+          ))}
+        </div>
+      </div>
+      {workStale.value && <div class="nx-sb-stale" role="status">{t("列表可能过期")}</div>}
+      <div class="nx-sb-matters" ref={scrollRef} onScroll={onScroll}>
+        {groups.length === 0 ? (
+          <div class="nx-sb-empty">
+            <span>{empty}</span>
+            {workItems.value && !recentLoaded.value && (
+              <>
+                {" · "}
+                <button type="button" class="nx-link" data-act="load-earlier" onClick={() => void refreshRecent(true)}>
+                  {t("查更早历史")}
+                </button>
+              </>
+            )}
+          </div>
+        ) : (
+          groups.map(renderGroup)
+        )}
+      </div>
+    </>
+  );
+}

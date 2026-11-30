@@ -32,12 +32,18 @@ export async function askUserTool(c: ToolCaller, args: Record<string, unknown>, 
   if (c.kind !== "org-main" || c.mainTask.kind !== "org-main") throw new MainError("这个工具只给 Ownward 主会话");
   const questions = validateQuestions(args.questions);
   const userMsgId = userMsgIdOf(deps.callerCommands(c.mainTask)) ?? "", now = deps.now();
+  const rawThreadId = typeof args.thread_id === "string" ? args.thread_id.trim() : "";
+  let threadId: string | undefined;
+  if (rawThreadId) {
+    const { readThread, resolveCurrentThreadRoot } = await import("./assistant.ts");
+    threadId = resolveCurrentThreadRoot(readThread(deps.root), rawThreadId, userMsgId);
+  }
   // 同一句话里重复调（模型重试）：同样的题 10 分钟内回原卡，不出两张一样的
   const same = JSON.stringify(questions);
   const seen = readAsks(deps.root).find((r) => r.orgTaskId === c.mainTask.id && r.userMsgId === userMsgId && JSON.stringify(r.questions) === same && now - (Date.parse(r.at) || 0) < DEDUPE_MS);
   if (seen) return { ask_id: seen.id, deduped: true, note: ASK_RETURN_NOTE };
   const id = newAskId();
-  appendAsk({ ev: "asked", id, orgTaskId: c.mainTask.id, userMsgId, questions, modelInput: true, at: new Date(now).toISOString() }, deps.root);
+  appendAsk({ ev: "asked", id, orgTaskId: c.mainTask.id, userMsgId, ...(threadId ? { threadId } : {}), questions, modelInput: true, at: new Date(now).toISOString() }, deps.root);
   return { ask_id: id, questions: questions.length, note: ASK_RETURN_NOTE };
 }
 
@@ -55,6 +61,7 @@ registerAgentTool({
         recommended: { type: "boolean", description: "true = 推荐项（单选题最多一个）" },
       }, required: ["label", "description"], additionalProperties: false } },
     }, required: ["question", "options"], additionalProperties: false } },
+    thread_id: { type: "string", description: "可选：用户这句话是在续【当前对话卡片】里的某张已有卡片时，填入对应的 thread_id；新事项不填" },
   }, required: ["questions"], additionalProperties: false },
   description: "要动手的活遇到会直接改变做法或工作量的决策点、而 vault 和 consult_role 都答不了时，一次把问题交给用户：1–4 道题，每题 2–4 个选项，给推荐项和一句说明。用户在主对话里看到一张卡，点选或直接打字回答。调用后立刻返回，这一轮到此结束，不要继续派活；用户的回答会作为一条新消息送来。小事不要问。",
   handler: (c, a) => askUserTool(c, a),

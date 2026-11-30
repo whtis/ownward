@@ -87,7 +87,7 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     const editOutside = normalizeAgyToolCall("write_file", { Path: "/etc/hosts" });
     expect(judgeToolUse(editOutside.toolName, editOutside.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
 
-    const askQ = normalizeAgyToolCall("ask_question", { questions: [{ question: "选哪个？", options: ["A", "B"] }] });
+    const askQ = normalizeAgyToolCall("ask_question", { questions: [{ question: "选哪个？", options: ["(Recommended) A", "B"] }] });
     expect(askQ.approvalPayload).toEqual({ kind: "question", question: "选哪个？", options: ["A", "B"] });
 
     // agy ACP 下自有 MCP 工具以单下划线 mcp_ownward_<tool> 出现，归一化为 mcp__ownward__<tool> 后策略自动放行
@@ -116,6 +116,7 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       JSON.stringify({
         step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-26T04:05:55Z",
         content: "真正的回答",
+        tool_calls: [{ name: "ask_question", args: { questions: JSON.stringify([{ question: "确认吗？", options: ["(Recommended) 确认", "稍后"] }]) } }],
       }),
     ].join("\n") + "\n");
     const provider = new AgyRunnerProvider(command, { ...process.env, HOME: home });
@@ -123,6 +124,16 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     expect(await provider.readHistory({ nativeRef: "conv-123" })).toEqual([
       { role: "user", text: "真正的问题", ts: "2026-11-26T04:05:52Z" },
       { role: "assistant", text: "真正的回答", ts: "2026-11-26T04:05:55Z" },
+      {
+        role: "tool",
+        name: "AskUserQuestion",
+        text: "确认吗？\n  - 确认（推荐）\n  - 稍后",
+        askUser: {
+          id: "tx-ask-1-0",
+          questions: [{ id: "q1", question: "确认吗？", options: [{ label: "确认", description: "", recommended: true }, { label: "稍后", description: "" }] }],
+        },
+        ts: "2026-11-26T04:05:55Z",
+      },
     ]);
     expect((await provider.readHistory({ nativeRef: "missing" }))[0]).toMatchObject({ role: "system", name: "history" });
   });

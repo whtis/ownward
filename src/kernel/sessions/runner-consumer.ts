@@ -15,6 +15,7 @@ import { readInitialHistory } from "./initial-history.ts";
 import { assertProviderOptions } from "../../session-options.ts";
 import { isRiskyPattern, patternFor } from "../../approval.ts";
 import { classifyVerifyCommand, verifyOutcome } from "../../verify-commands.ts";
+import { formatAskToolBrief, isAgyAskFallbackText, normalizeAskCard, normalizeAskQuestions } from "../../ask-questions.ts";
 
 export const PROVIDER_CAPABILITIES: Readonly<Record<SessionProviderId, ReadonlySet<SessionCapability>>> = {
   // fork：claude 走原生 --resume <ref> --fork-session；codex 没有可验证的原生分叉，adapter 复制 rollout 到新 thread id
@@ -85,7 +86,7 @@ export class RunnerSessionConsumer {
   require(providerId: SessionProviderId, capability: SessionCapability): void {
     if (!PROVIDER_CAPABILITIES[providerId].has(capability)) throw new KernelSessionPolicyError("PROVIDER_CAPABILITY_UNSUPPORTED", `${providerId} 不支持 ${capability}`);
   }
-  async readHistory(input: { providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd?: string }): Promise<DevMsg[]> { const client = this.openClient(); try { const response = await client.readHistory(input); const messages = response.body.messages; if (!Array.isArray(messages) || messages.some((m: any) => !m || !["user", "assistant", "tool", "system"].includes(m.role) || typeof m.text !== "string")) throw new KernelSessionPolicyError("RUNNER_HISTORY_INVALID", "Runner 历史响应非法"); const stamp = new Date().toISOString(); return messages.filter((m:any)=>!(m.role==="system"&&["history","diagnostic"].includes(String(m.name||"")))).map((m: any) => ({ role: m.role, text: m.text, ...(typeof m.name === "string" ? { name: m.name } : {}), ts: typeof m.ts === "string" && Number.isFinite(Date.parse(m.ts)) ? new Date(m.ts).toISOString() : stamp })); } finally { client.close(); } }
+  async readHistory(input: { providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd?: string }): Promise<DevMsg[]> { const client = this.openClient(); try { const response = await client.readHistory(input); const messages = response.body.messages; if (!Array.isArray(messages) || messages.some((m: any) => !m || !["user", "assistant", "tool", "system"].includes(m.role) || typeof m.text !== "string")) throw new KernelSessionPolicyError("RUNNER_HISTORY_INVALID", "Runner 历史响应非法"); const stamp = new Date().toISOString(); return messages.filter((m:any)=>!(m.role==="system"&&["history","diagnostic"].includes(String(m.name||"")))).map((m: any, idx: number) => { const askUser = m.askUser ? normalizeAskCard(m.askUser, `hist-ask-${idx}`) : null; return { role: m.role, text: m.text, ...(typeof m.name === "string" ? { name: m.name } : {}), ...(askUser ? { askUser } : {}), ts: typeof m.ts === "string" && Number.isFinite(Date.parse(m.ts)) ? new Date(m.ts).toISOString() : stamp }; }); } finally { client.close(); } }
   async releaseSession(session: Pick<SessionRecord, "id" | "providerId">): Promise<{ released: boolean; deferred: boolean }> {
     const client = this.openClient();
     try {
@@ -236,6 +237,10 @@ class RunnerEventProjector {
 /** 工具入参一行摘要（legacy toolBrief 语义）：给会话视图和审批投影共用。 */
 export function toolBrief(input: any): string {
   if (!input || typeof input !== "object") return "";
+  if (Array.isArray(input.questions)) {
+    const qs = normalizeAskQuestions(input);
+    if (qs) return formatAskToolBrief(qs, true);
+  }
   const v = input.command || input.file_path || input.path || input.pattern || input.prompt || input.description || input.query || input.url || input.toolSummary || "";
   return String(v).replace(/\s+/g, " ").slice(0, 160);
 }
@@ -271,9 +276,12 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 /** usage payload 里进 kernel 会话状态 tokens 的键（claude 的 scope/input/output/context/contextWindow + codex 的缓存与推理输出）：其余新字段只进统计台账 */
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
 export class RunnerAgentStateProjector {
-  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private partial = ""; private turn = "idle"; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
+  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
   private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
-  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = 6000) { this.messages.push(...structuredClone(initial)); }
+  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = 6000) {
+    this.messages.push(...structuredClone(initial));
+    for (const m of initial) if (m.askUser?.id) this.seenAskToolIds.add(m.askUser.id);
+  }
   apply(event: RunnerEventRecord): void {
     if (event.sessionId !== this.session.id || event.providerId !== this.session.providerId) throw new KernelSessionPolicyError("SESSION_PROVIDER_DRIFT", "事件身份漂移");
     this.lastActivityAt = Math.max(this.lastActivityAt, Date.parse(event.at) || 0);
@@ -283,8 +291,12 @@ export class RunnerAgentStateProjector {
     const body: any = event.payloadRef ? this.payload(event) : null;
     const command = this.command(event.commandId), isTurn = command?.kind === "start-run" || command?.kind === "resume-run" || command?.kind === "send-input";
     if (event.type === "started" && isTurn) this.turn = "running";
-    else if (event.type === "delta") { this.partial += typeof body === "string" ? body : String(body?.text ?? ""); if (isTurn) this.progressed.add(event.commandId); }
-    else if (event.type === "message-completed") { this.applyMessage(body, event.at); if (isTurn) this.progressed.add(event.commandId); }
+    else if (event.type === "delta") {
+      const chunk = typeof body === "string" ? body : String(body?.text ?? "");
+      if (!(this.session.providerId === "agy" && this.pendingAskEcho?.commandId === event.commandId)) this.partial += chunk;
+      if (isTurn) this.progressed.add(event.commandId);
+    }
+    else if (event.type === "message-completed") { this.applyMessage(body, event.at, event.commandId); if (isTurn) this.progressed.add(event.commandId); }
     else if (event.type === "provider-notice") { if (body?.category === "background_waiting") this.awaitingBackground = true; this.applyNotice(body, event.at, event.commandId); }
     else if (event.type === "session-updated" && body && typeof body === "object") {
       if (Array.isArray(body.commands)) this.commands = body.commands.filter((c: unknown): c is string => typeof c === "string").slice(0, 300);
@@ -306,7 +318,7 @@ export class RunnerAgentStateProjector {
       this.tokens = { ...this.tokens, ...legacy, input: this.cumInput, output: this.cumOutput, total: this.cumInput + this.cumOutput };
     }
     else if (["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type) && isTurn) {
-      this.turn = "idle"; this.pending = []; this.partial = "";
+      this.turn = "idle"; this.pending = []; this.partial = ""; this.pendingAskEcho = null;
       // 这一轮怎么结束的：interrupted 不产生任何消息，光看消息流会把中途的话当结论（主助手带回结论靠它）
       this.turnEnds.push({ type: event.type, at: event.at }); if (this.turnEnds.length > 200) this.turnEnds.shift();
       // 失败必须看得见（规则 9）。以前这里只把 turn 拨回 idle：一条 failed 的 run 在界面上等于什么都
@@ -326,8 +338,25 @@ export class RunnerAgentStateProjector {
   }
   /** message-completed 完整展开成 legacy 形状的多条消息。原实现只取 body.text，
    *  thinking/工具行/工具报错/codex 的命令执行全被丢——「控制台比终端少内容」的根源。 */
-  private applyMessage(body: any, at: string): void {
-    if (!body || typeof body !== "object") { const text = typeof body === "string" ? body : ""; if (text) this.messages.push({ role: "assistant", text, ts: at }); this.partial = ""; return; }
+  private applyMessage(body: any, at: string, commandId = ""): void {
+    if (!body || typeof body !== "object") {
+      const text = typeof body === "string" ? body : "";
+      if (this.pendingAskEcho && this.pendingAskEcho.commandId === commandId && isAgyAskFallbackText(text, this.pendingAskEcho.rawInput)) {
+        this.pendingAskEcho = null; this.partial = ""; return;
+      }
+      this.pendingAskEcho = null;
+      if (text) this.messages.push({ role: "assistant", text, ts: at });
+      this.partial = ""; return;
+    }
+    if (this.pendingAskEcho) {
+      const textOnly = (!Array.isArray(body.tools) || !body.tools.length)
+        && (!Array.isArray(body.thinking) || !body.thinking.length)
+        && body.role !== "tool" && body.role !== "tool-result" && body.role !== "verification" && typeof body.type !== "string";
+      if (textOnly && this.pendingAskEcho.commandId === commandId && isAgyAskFallbackText(typeof body.text === "string" ? body.text : "", this.pendingAskEcho.rawInput)) {
+        this.pendingAskEcho = null; this.partial = ""; return;
+      }
+      this.pendingAskEcho = null;
+    }
     // claude 工具报错（adapter 既有 payload：{role:"tool",error:true,content[]}）
     if (body.role === "tool" && body.error) { const txt = (Array.isArray(body.content) ? body.content.map(flatContent).join("\n") : flatContent(body.content)).trim(),images=contentImageUrls(body.content).filter(url=>/^\/api\/agent-image\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/[a-f0-9]{16}\.(?:png|jpg|webp|gif)$/.test(url)).slice(0,8); if (txt||images.length) this.messages.push({ role: "tool", name: "⚠️ 出错", text: txt?txt.slice(0,500):`🖼 图片 ×${images.length}`, ...(images.length?{images}:{}), ts: at }); return; }
     // claude 成功工具结果（payload：{role:"tool-result",results:[{name,content,images?}]}）
@@ -359,11 +388,45 @@ export class RunnerAgentStateProjector {
     }
     // codex 泛型 item（{role,type,item}）：命令执行/文件改动/搜索/思考/计划
     if (typeof body.type === "string" && body.item && typeof body.item === "object") { this.applyCodexItem(body.role, body.type, body.item, at); return; }
-    // claude assistant 帧：thinking[] + text + tools[]（截断与 legacy push 一致）
+    // claude / agy assistant 帧：thinking[] + text + tools[]（截断与 legacy push 一致）
     for (const think of Array.isArray(body.thinking) ? body.thinking : []) if (typeof think === "string" && think.trim()) this.messages.push({ role: "thinking", text: think.slice(0, 2000), ts: at });
     const text = typeof body.text === "string" ? body.text : String(body.text ?? this.partial);
-    if (text.trim()) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
-    for (const tool of Array.isArray(body.tools) ? body.tools : []) if (tool && typeof tool.name === "string") this.messages.push({ role: "tool", name: tool.name, text: toolBrief(tool.input), ts: at });
+    const rawTools = (Array.isArray(body.tools) ? body.tools : []).filter((tool: any) => tool && typeof tool.name === "string");
+    const askTools: any[] = [], otherTools: any[] = [];
+    for (const tool of rawTools) {
+      if (tool.name === "AskUserQuestion" || tool.name === "ask_question") {
+        const toolId = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim() : "";
+        // agy acp 在用户下一轮作答时会补发上一轮 ask_question 的 tool_call_update(completed)，按稳定 toolId 去重
+        if (toolId && this.seenAskToolIds.has(toolId)) continue;
+        if (toolId) {
+          if (this.seenAskToolIds.size >= 2000) this.seenAskToolIds.clear();
+          this.seenAskToolIds.add(toolId);
+        }
+        askTools.push(tool);
+      } else {
+        otherTools.push(tool);
+      }
+    }
+    if (askTools.length) {
+      // 同帧既有后台小工具（如 TodoWrite）又有提问时，后台工具先入过程，正文紧贴提问卡留在主对话
+      for (const tool of otherTools) this.messages.push({ role: "tool", name: tool.name, text: toolBrief(tool.input), ts: at });
+      if (text.trim()) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
+      for (const tool of askTools) {
+        const questions = normalizeAskQuestions(tool.input);
+        const toolId = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim().slice(0, 128) : `ask-${this.messages.length}-${at}`;
+        this.messages.push({
+          role: "tool",
+          name: "AskUserQuestion",
+          text: questions ? formatAskToolBrief(questions) : toolBrief(tool.input),
+          ...(questions ? { askUser: { id: toolId, questions } } : {}),
+          ts: at,
+        });
+        this.pendingAskEcho = { commandId, rawInput: tool.input };
+      }
+    } else {
+      if (text.trim()) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
+      for (const tool of otherTools) this.messages.push({ role: "tool", name: tool.name, text: toolBrief(tool.input), ts: at });
+    }
     this.partial = "";
   }
   private applyCodexItem(role: unknown, kind: string, item: any, at: string): void {

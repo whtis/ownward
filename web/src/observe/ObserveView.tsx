@@ -1,10 +1,12 @@
 // 旁观外部会话（地址 item=cc:<id>）：Ownward 之外开的 Claude Code / Codex 会话，只读。
 // 增量读 /api/cc/session?id=&after=<offset>（observe/cc.ts mergeCc，移植 pollCcObserve）：在写入时 2s 一轮，否则 10s；
 // 头部「接管到引擎」→ 先 /api/cc/adopt-capability 签一次性凭证，再 /api/cc/adopt —— 接管后它就是一个 Ownward 任务，可以续聊。
+import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult, type ApiError } from "../api.ts";
 import { foldToolRuns } from "../conversation/fold.ts";
 import { t } from "../i18n.ts";
+import { formatImportError } from "../lazy.tsx";
 import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
@@ -18,10 +20,31 @@ import { JumpLatest, useFollow } from "../work/follow.tsx";
 import { CC_EMPTY, mergeCc, type CcAcc } from "./cc.ts";
 import { ccSessions, refreshCcSessions, useCcSessions } from "./store.ts";
 
+type ObserveAskComp = typeof import("../assistant/AskUserCard.tsx").SessionAskCard;
+const observeAskCard = signal<ObserveAskComp | null>(null), observeAskErr = signal("");
+let observeAskLoading = false;
+function loadObserveAskCard() {
+  if (observeAskCard.value || observeAskLoading || observeAskErr.value) return;
+  observeAskLoading = true;
+  import("../assistant/AskUserCard.tsx")
+    .then((mod) => { observeAskCard.value = mod.SessionAskCard; }, (e) => { observeAskErr.value = formatImportError(e); })
+    .finally(() => { observeAskLoading = false; });
+}
+
 type M = CcRead["messages"][number];
-function Msg({ m }: { m: M }) {
+function Msg({ m, idx, all }: { m: M; idx: number; all: M[] }) {
   if (m.role === "user") return <div class="nx-msg" data-role="user"><div class="nx-msg-who">{t("我")} <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><div class="nx-msg-text">{m.text}</div></div>;
-  if (m.role === "tool") return m.name === "image" ? <MsgImages urls={m.images} /> : <div class="nx-cc-tool mono" title={m.text}>{m.name ? <b>{m.name}</b> : null} {String(m.text || "").slice(0, 200)}</div>;
+  if (m.role === "tool") {
+    if (m.name === "image") return <MsgImages urls={m.images} />;
+    if (m.askUser?.questions?.length) {
+      const C = observeAskCard.value;
+      if (!C && !observeAskErr.value) queueMicrotask(loadObserveAskCard);
+      return C
+        ? <C key={m.askUser.id} card={m.askUser} msgs={all} askIndex={idx} readOnly />
+        : <div class="nx-msg-text">{m.text}</div>;
+    }
+    return <div class="nx-cc-tool mono" title={m.text}>{m.name ? <b>{m.name}</b> : null} {String(m.text || "").slice(0, 200)}</div>;
+  }
   if (m.role === "system") return <div class="nx-alert" data-kind={m.name === "error" ? "error" : "warning"}>{m.text}</div>;
   return <div class="nx-msg" data-role="assistant"><div class="nx-msg-who">agent <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><Md text={m.text} class="nx-doc" /><MsgImages urls={m.images} /></div>;
 }
@@ -82,7 +105,7 @@ export function ObserveView({ itemId }: { itemId: string }) {
         <span class="nx-status-text">{t("Ownward 之外开的会话：这里只看不写。要在这里接着聊，先接管到引擎（接管后变成一个 Ownward 任务）。")}</span>
         <span class="nx-status-acts">
           <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{t(adopting ? "正在接管…" : "接管到引擎")}</button>
-          {kind === "claude" && <button type="button" class="nx-btn sm ghost" onClick={() => void harvest()}>{t("收割成日志")}</button>}
+          <button type="button" class="nx-btn sm ghost" onClick={() => void harvest()}>{t("收割成日志")}</button>
         </span>
       </div>
       <div class="nx-chat nx-main" ref={follow.ref} onScroll={follow.onScroll} data-follow="">
@@ -91,8 +114,8 @@ export function ObserveView({ itemId }: { itemId: string }) {
           {err && <div class={acc.msgs.length ? "nx-stale" : "nx-state"} data-state="error">{t("会话读取失败：{0}", err)}</div>}
           {!err && !acc.msgs.length && <div class="nx-state" data-state={loaded ? undefined : "loading"}>{t(loaded ? "这个会话还没有可显示的消息" : "正在载入…")}</div>}
           {folded.map((f) => f.msgs
-            ? <details key={f.index} class="nx-cc-run"><summary class="nx-dim">{t("{0} 次工具调用", f.msgs.length)}</summary>{f.msgs.map((m, k) => <Msg key={k} m={m as M} />)}</details>
-            : <Msg key={f.index} m={f.msg as M} />)}
+            ? <details key={f.index} class="nx-cc-run"><summary class="nx-dim">{t("{0} 次工具调用", f.msgs.length)}</summary>{f.msgs.map((m, k) => <Msg key={k} m={m as M} idx={f.index + k} all={acc.msgs as M[]} />)}</details>
+            : <Msg key={f.index} m={f.msg as M} idx={f.index} all={acc.msgs as M[]} />)}
         </div>
         <JumpLatest f={follow} />
       </div>

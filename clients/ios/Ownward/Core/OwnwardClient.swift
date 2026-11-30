@@ -316,18 +316,19 @@ final class OwnwardClient: Sendable {
     /// resendOf：「重发」那句的 id——GET /api/assistant 下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底）
     /// answers：ask_user 卡上点「提交」——{askId, picks:[{id, labels}]}；服务端按 picks 重新生成正文（text 照带作兜底），
     /// 同一张卡答过了回 {ok:true, msg:"这张卡已经答过了"}（幂等，不再发给主会话）
-    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
+    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, threadId: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
         var b: [String: JSONValue] = ["text": .string(text)]
         if let clientMutationId, !clientMutationId.isEmpty { b["clientMutationId"] = .string(clientMutationId) }
         if let resendOf, !resendOf.isEmpty { b["resendOf"] = .string(resendOf) }
+        if let threadId, !threadId.isEmpty { b["threadId"] = .string(threadId) }
         if let answers {
             b["answers"] = .object(["askId": .string(answers.askId),
                                     "picks": .array(answers.picks.map { .object(["id": .string($0.id), "labels": .array($0.labels.map { .string($0) })]) })])
         }
         return b
     }
-    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
-        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, answers: answers))
+    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, threadId: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
+        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, threadId: threadId, answers: answers))
     }
 
     /// POST /api/assistant/dispatch-role {roleId, text}：直接派给这个角色（失败 409 + msg）

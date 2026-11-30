@@ -187,7 +187,7 @@ export interface RolePreview {
 }
 /** GET /api/assistant（src/assistant.ts threadState） */
 export interface AssistantMsg {
-  id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; error?: boolean; reportFor?: string; resolves?: string;
+  id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; threadId?: string; error?: boolean; reportFor?: string; resolves?: string;
   delivery?: "withdrawn" | "breaker-rejected";
   resendOf?: string;
   /** 「新对话」分隔线（POST /api/assistant/new）：主会话在这里丢了上下文重开 */
@@ -217,7 +217,7 @@ export interface AssistantRoleProposal {
 export interface AskOption { label: string; description: string; recommended?: true }
 export interface AskQuestion { id: string; question: string; header?: string; multiSelect?: true; options: AskOption[] }
 export interface AskPick { id: string; labels: string[] }
-export interface AssistantAskUser { id: string; questions: AskQuestion[]; modelInput: true; answer?: { msgId: string; ts: string; picks: AskPick[] } }
+export interface AssistantAskUser { id: string; questions: AskQuestion[]; modelInput?: true; answer?: { msgId?: string; ts: string; picks: AskPick[]; freeform?: boolean } }
 /** 主助手回答前「了解情况」的一条：问了哪个角色、问的什么、答了什么（src/consult-ledger.ts AssistantActivity 的手抄，web-mirror 对拍） */
 export interface AssistantActivity {
   id: string; kind: "consult";
@@ -249,7 +249,7 @@ export interface AssistantState {
 }
 /** /api/cc/sessions 的一行（CC 与 codex 合并） */
 export interface CcSessionMeta { id: string; cwd: string; project: string; title: string; firstUser?: string; mtime: number; active: boolean; kind?: string }
-export interface CcRead { messages: { role: string; text: string; name?: string; ts?: string; images?: string[] }[]; offset: number; truncated: boolean; revision?: string }
+export interface CcRead { messages: { role: string; text: string; name?: string; ts?: string; images?: string[]; askUser?: AssistantAskUser }[]; offset: number; truncated: boolean; revision?: string }
 /** /api/fs/dirs */
 export interface FsDirs { ok: boolean; msg?: string; path: string | null; parent: string | null; entries: { name: string; path: string; git?: boolean }[]; truncated?: boolean }
 

@@ -152,9 +152,13 @@ describe("W10：来处（Whence，DESIGN §8 回退一条链）", () => {
 });
 
 
-test("角色工作区的今日与全局工作库保留准确返回名称", () => {
+test("角色工作区的今日与旧工作库书签平滑规范化", () => {
   expect(placeOf(parseRoute("?tab=work&item=assistant-today"))).toBe("今日");
-  expect(placeOf(parseRoute("?tab=work&item=work-library"))).toBe("全部");
+  const lib = parseRoute("?tab=work&item=work-library&drawer=process&turn=3");
+  expect(lib).toMatchObject({ tab: "work", item: "assistant", drawer: null, turn: null });
+  expect(routeToSearch(lib)).toBe("?tab=work&item=assistant");
+  expect(placeOf(lib)).toBe("主助手");
+  expect(parseRoute("?tab=work&item=work-library&vet=v1")).toMatchObject({ tab: "work", item: "assistant", vet: "v1" });
 });
 
 // Calendar navigation survives reload and browser history without leaking into other tabs.

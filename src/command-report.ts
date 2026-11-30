@@ -35,8 +35,14 @@ export function reportFromCommand(terminal: CommandTerminal, messages: readonly 
   // 最后一句之后又出错：人要知道它没办成，不能把中途的话当结论（规则 9）。出错之后它又说了话算恢复了
   const lastFailure = seg.findLastIndex(isFailureMsg);
   if (lastFailure > lastAnswer) return failedWith(seg[lastFailure]);
-  // 最后一句之后还有工具调用 = 那句是中途旁白，不是结论（比如 CLI 没说话就结束了）
-  if (lastAnswer < 0 || seg.slice(lastAnswer + 1).some((m) => m.role === "tool")) return { outcome: "failed", report: NO_CONCLUSION };
+  const isProcessTool = (m: TurnMsg) => m.role === "tool" && m.name !== "image" && m.name !== "AskUserQuestion" && m.name !== "ask_question";
+  const lastAskIndex = seg.findLastIndex((m) => m.role === "tool" && (m.name === "AskUserQuestion" || m.name === "ask_question") && (m.text || "").trim());
+  if (lastAnswer < 0 && lastAskIndex >= 0 && lastAskIndex > lastFailure && !seg.slice(lastAskIndex + 1).some(isProcessTool)) {
+    const askRaw = (seg[lastAskIndex].text || "").trim();
+    return { outcome: "done", report: askRaw.slice(0, REPORT_MAX_CHARS), ...(askRaw.length > REPORT_MAX_CHARS ? { truncated: true } : {}) };
+  }
+  // 最后一句之后还有工具调用 = 那句是中途旁白，不是结论（比如 CLI 没说话就结束了）；截图与结构化提问卡不算后台工具步骤
+  if (lastAnswer < 0 || seg.slice(lastAnswer + 1).some(isProcessTool)) return { outcome: "failed", report: NO_CONCLUSION };
   // 「值得记住的」是写给下一个接手的 agent 和收割的，不是给人的结论
   const raw = (seg[lastAnswer].text || "").trim(), body = raw.replace(/\n[#*\s]*值得记住的[\s\S]*$/, "").trim() || raw;
   return { outcome: "done", report: body.slice(0, REPORT_MAX_CHARS), ...(body.length > REPORT_MAX_CHARS ? { truncated: true } : {}) };

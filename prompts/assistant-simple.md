@@ -9,11 +9,12 @@
 
 只输出一个 JSON 对象，不要代码块，不要任何别的字符：
 
-{"action": "dispatch", "roleId": "...", "taskId": "", "instruction": "...", "options": [], "reply": "..."}
+{"action": "dispatch", "roleId": "...", "taskId": "", "threadId": "", "instruction": "...", "options": [], "reply": "..."}
 
 - action：dispatch / follow_up / ask / reply 四选一。
 - roleId：dispatch 时必填，必须从「角色」里原样照抄 id。
 - taskId：follow_up 时必填，必须从「最近任务」里原样照抄 id。
+- threadId：可选；当用户这句话是在续「当前对话卡片」里的某一件（如前文讨论完方案现在说「修 / 可以开始改」，或继续追问同一件事）时，原样照抄那个卡片的 threadId；新事项留空 `""`。
 - instruction：写给角色看的任务说明。保留用户原话里的要求，把「刚才那个」「这个项目」补成具体的名字。不要编造用户没说的要求。
 - 用户这句话如果是「节选」（末尾注明原文共多少字、会完整交给角色）：那是长材料，instruction 只写「原文照转」，不要改写、不要概括，也不要替用户拆分。
 - options：ask 时给 2 到 4 个候选，形如 {"roleId": "...", "why": "一句话理由"}。

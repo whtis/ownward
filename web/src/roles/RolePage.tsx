@@ -10,7 +10,7 @@ import { getJSON } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
-import { setFilter } from "../state/work.ts";
+import { setGroupMode, setSidebarGroupOpen } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
 import type { DevRecentItem } from "../types.ts";
 import { DraftHead } from "../new/Draft.tsx";
@@ -116,7 +116,7 @@ export function RolePage({ id }: { id: string }) {
   });
   const toggleSel = (cid: string, on: boolean) => { const n = new Set(sel); if (on) n.add(cid); else n.delete(cid); setSel(n); };
   const openNote = (path: string) => { if (path) navigate({ tab: "notes", path }); };
-  const timeline = () => { setFilter({ role: role.name, project: "", query: "", mode: "all" }); navigate({ item: "work-library" }); };
+  const timeline = () => { setGroupMode("role"); setSidebarGroupOpen(`role:${role.name || role.id}`, true); navigate({ tab: "work", item: "assistant" }); };
   return (
     <section class="nx-item nx-roles" aria-labelledby="nx-item-title">
       <DraftHead name={role.name || role.id} sub={`${t(roleKind(role))} · ${role.id}`} av={<RoleBadge icon={role.icon} color={role.color} size={36} />} />

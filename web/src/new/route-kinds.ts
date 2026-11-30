@@ -1,8 +1,7 @@
 // 地址 item 的前缀 → 中间栏画哪一种页（纯函数，contacts.test.ts 测）。说明见 new/pane.tsx。
-export type PaneKind = "draft" | "dir" | "assistant" | "cc" | "pr" | "roles" | "library" | "role-chat";
+export type PaneKind = "draft" | "dir" | "assistant" | "cc" | "pr" | "roles" | "role-chat";
 export function paneKind(item: string | null | undefined): PaneKind | null {
   if (!item) return null;
-  if (item === "work-library") return "library";
   if (item.startsWith("role-chat:")) return "role-chat";
   if (item === "new:dir") return "dir";
   if (item === "new:assistant" || item.startsWith("new:role:")) return "draft";

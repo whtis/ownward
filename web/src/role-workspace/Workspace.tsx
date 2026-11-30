@@ -8,9 +8,9 @@ import { t } from "../i18n.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { ObserveSidebar } from "../observe/ObserveSidebar.tsx";
 import { loadListAux } from "../work/task-actions.ts";
-import { BackButton } from "../work/BackButton.tsx";
 import { isPhone } from "../viewport.ts";
-import { backPlace, navigate, route, WORK_SIDEBAR } from "../router.ts";
+import { navigate, route, WORK_SIDEBAR } from "../router.ts";
+import { paletteOpen } from "../palette/hotkey.ts";
 import { roles, loadRoles } from "../roles/store.ts";
 import { roleUsable } from "../roles/model.ts";
 import { assistantName } from "../state/assistant-name.ts";
@@ -98,10 +98,9 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const listError = listState?.error || summaryError;
   const listKnown = !!listState?.loaded || !!fullReady;
   const canCreate = selectedRole === ASSISTANT || selectedRole === UNASSIGNED || !!selected.role && roleUsable(selected.role);
-  const inLibrary = r.item === "work-library";
   const v4Desktop = v4ShellActive.value && !isPhone();
-  const sidebarVisible = !inLibrary && (v4Desktop ? false : wide ? !sidebarCollapsed.value : listOpen.value || isPhone() && !r.item);
-  const shellRailW = v4Desktop ? (inLibrary ? 62 : 254) : RAIL_W;
+  const sidebarVisible = v4Desktop ? false : wide ? !sidebarCollapsed.value : listOpen.value || isPhone() && !r.item;
+  const shellRailW = v4Desktop ? 254 : RAIL_W;
   const mattersColumn = fitsMattersColumn(viewportW, wide, sidebarVisible && wide ? width : 0, shellRailW);
   // 窄屏同一时刻只留一个遮罩：左侧浮层打开时，右栏先让位（开合偏好不动，左栏关掉就回来）。
   const phoneList = isPhone() && !r.item;
@@ -135,7 +134,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
       setEntryStatus(null);
       const leaving = previous.current;
       if (leaving?.startsWith("role-chat:")) setEntryHistory((entry) => entry?.id === leaving ? null : entry);
-      if (r.item && r.item !== "work-library") setSidebarTab(observing ? "observe" : "matters");
+      if (r.item) setSidebarTab(observing ? "observe" : "matters");
     }
     previous.current = r.item;
     const key = ownerOf(r.item, item);
@@ -266,7 +265,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
       <aside class="nx-list nx-role-list" id="nx-role-sidebar" aria-label={t("工作列表")} data-work-sidebar>
         <div class="nx-rw-sidebar-head">
           <strong>{t("工作")}</strong>
-          <button type="button" class="nx-icon-btn" data-act="work-library" aria-label={t("搜索全部工作")} title={t("搜索全部工作")} onClick={() => openFromSidebar("work-library", ASSISTANT)}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg></button>
+          <button type="button" class="nx-icon-btn" data-act="open-search" aria-label={t("搜索全部工作")} title={t("搜索与命令（⌘K）")} onClick={() => { listOpen.value = false; paletteOpen.value = true; }}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg></button>
           <button type="button" class="nx-icon-btn nx-rw-sidebar-toggle nx-rw-sidebar-close" aria-label={t("收起工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}>×</button>
         </div>
         <div class="nx-rw-assistant">
@@ -291,7 +290,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
       </aside>
       <div class="nx-list-resize" role="separator" aria-label={t("调整列表宽度")} aria-orientation="vertical" aria-valuenow={width} aria-valuemin={240} aria-valuemax={400} tabIndex={0} onPointerDown={onResize} onKeyDown={onResizeKey} />
       <div class="nx-rw-center">
-        <div class="nx-rw-toolbar" data-minimal={(r.item === "assistant" || r.item?.startsWith("as:")) ? "true" : undefined}>{!inLibrary && !v4Desktop && <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（⌘1）")} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M8 3v14"/></svg></button>}{inLibrary && <BackButton destination={!backPlace() ? { label: assistantName(), close: () => navigate({ item: "assistant" }) } : undefined} />}<span>{inLibrary ? t("事项库") : observing ? t("旁观") : selected.name}{item && owner === selectedRole && item.id !== mainTaskId && item.kind === "task" ? ` › ${headlineOf(item)}` : ""}{!observing && (selected.role?.status === "archived" || selected.historical) ? ` · ${t("历史角色")}` : ""}</span>{selectedRole !== ASSISTANT && selectedRole !== UNASSIGNED && owner === selectedRole && r.item && r.item !== mainTaskId && !r.item.startsWith("role:") && !r.item.startsWith("role-chat:") && <button type="button" class="nx-btn sm ghost" onClick={() => chooseRole(selectedRole)}>{t("角色会话")}</button>}{hasMatters && <button type="button" ref={mattersToggle} class="nx-btn sm ghost nx-rw-matters-toggle" data-on={mattersVisible ? "true" : undefined} data-error={listError ? "true" : undefined} aria-expanded={mattersVisible} aria-controls={mattersVisible ? "nx-role-matters" : undefined} title={listError ? t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError) : t("会话（{0}）", countText)} onClick={toggleMattersPanel}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5.5h9M7 10h9M7 14.5h9"/><path d="M3.8 5.5h.01M3.8 10h.01M3.8 14.5h.01"/></svg>{t("会话")} · <span class="nx-rw-matters-count" aria-label={countUnknown ? t("数量未知") : t("{0} 件", independentCount)}>{countText}</span></button>}{hasMatters && listError && <button type="button" class="nx-rw-matters-alert" data-state={listKnown ? "stale" : "failed"} title={listError} aria-label={t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError)} onClick={() => { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); void roleSummaries.load(selectedRole); }}><span aria-hidden="true">!</span>{t(listKnown ? "可能过期" : "加载失败")} · {t("重试")}</button>}</div>
+        <div class="nx-rw-toolbar" data-minimal={(r.item === "assistant" || r.item?.startsWith("as:")) ? "true" : undefined}>{!v4Desktop && <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（⌘1）")} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M8 3v14"/></svg></button>}<span>{observing ? t("旁观") : selected.name}{item && owner === selectedRole && item.id !== mainTaskId && item.kind === "task" ? ` › ${headlineOf(item)}` : ""}{!observing && (selected.role?.status === "archived" || selected.historical) ? ` · ${t("历史角色")}` : ""}</span>{selectedRole !== ASSISTANT && selectedRole !== UNASSIGNED && owner === selectedRole && r.item && r.item !== mainTaskId && !r.item.startsWith("role:") && !r.item.startsWith("role-chat:") && <button type="button" class="nx-btn sm ghost" onClick={() => chooseRole(selectedRole)}>{t("角色会话")}</button>}{hasMatters && <button type="button" ref={mattersToggle} class="nx-btn sm ghost nx-rw-matters-toggle" data-on={mattersVisible ? "true" : undefined} data-error={listError ? "true" : undefined} aria-expanded={mattersVisible} aria-controls={mattersVisible ? "nx-role-matters" : undefined} title={listError ? t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError) : t("会话（{0}）", countText)} onClick={toggleMattersPanel}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5.5h9M7 10h9M7 14.5h9"/><path d="M3.8 5.5h.01M3.8 10h.01M3.8 14.5h.01"/></svg>{t("会话")} · <span class="nx-rw-matters-count" aria-label={countUnknown ? t("数量未知") : t("{0} 件", independentCount)}>{countText}</span></button>}{hasMatters && listError && <button type="button" class="nx-rw-matters-alert" data-state={listKnown ? "stale" : "failed"} title={listError} aria-label={t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError)} onClick={() => { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); void roleSummaries.load(selectedRole); }}><span aria-hidden="true">!</span>{t(listKnown ? "可能过期" : "加载失败")} · {t("重试")}</button>}</div>
         {entryNotice}
         {r.item?.startsWith("role-chat:")
           ? <RoleChat key={r.item} itemId={r.item} initial={entryHistory?.id === r.item ? entryHistory.data : undefined} />

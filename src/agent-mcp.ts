@@ -38,6 +38,7 @@ export interface MainRequest {
   taskId?: string;
   mutationId?: string;
   userMsgId?: string;
+  threadId?: string;
   outcome?: MainOutcome;
   report?: string;
   truncated?: boolean;
@@ -46,7 +47,7 @@ export interface MainRequest {
   read?: boolean;
 }
 export type LedgerEvent =
-  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; delegationPurpose?: "work" | "review" | "research" }
+  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; threadId?: string; delegationPurpose?: "work" | "review" | "research" }
   | { ev: "task"; id: string; taskId: string; mutationId: string; at: string }
   | { ev: "reported"; id: string; outcome: MainOutcome; report: string; truncated?: boolean; title?: string; at: string }
   | { ev: "read"; ids: string[]; at: string }

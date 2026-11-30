@@ -684,12 +684,20 @@ struct AssistantReport: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var outcome: String       // done | interrupted | unknown | cancelled | failed
     var truncated: Bool?
 }
+struct AskUserAnswers: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var askId: String
+    @Defaulted var picks: [AskPick]
+    init(askId: String, picks: [AskPick]) { _askId = Defaulted(wrappedValue: askId); _picks = Defaulted(wrappedValue: picks) }
+}
 struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var id: String
     @Defaulted var role: String          // user | assistant
     @Defaulted var text: String
     @Defaulted var ts: String
     var replyTo: String?
+    var threadId: String?
+    var delivery: String?
+    var divider: Bool?
     var error: Bool?
     var reportFor: String?
     var resolves: String?
@@ -700,12 +708,13 @@ struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var mode: String?
     /// 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补）
     var askUser: AssistantAskUser?
+    var answers: AskUserAnswers?
 
-    init(id: String, role: String, text: String = "", ts: String = "", replyTo: String? = nil, error: Bool? = nil, reportFor: String? = nil,
-         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, mode: String? = nil, askUser: AssistantAskUser? = nil) {
+    init(id: String, role: String, text: String = "", ts: String = "", replyTo: String? = nil, threadId: String? = nil, delivery: String? = nil, divider: Bool? = nil, error: Bool? = nil, reportFor: String? = nil, resolves: String? = nil,
+         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil) {
         _id = Defaulted(wrappedValue: id); _role = Defaulted(wrappedValue: role); _text = Defaulted(wrappedValue: text); _ts = Defaulted(wrappedValue: ts)
-        self.replyTo = replyTo; self.error = error; self.reportFor = reportFor; self.dispatch = dispatch; self.ask = ask; self.report = report
-        self.mode = mode; self.askUser = askUser
+        self.replyTo = replyTo; self.threadId = threadId; self.delivery = delivery; self.divider = divider; self.error = error; self.reportFor = reportFor; self.resolves = resolves
+        self.dispatch = dispatch; self.ask = ask; self.report = report; self.mode = mode; self.askUser = askUser; self.answers = answers
     }
 }
 

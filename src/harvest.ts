@@ -56,9 +56,42 @@ async function gitSummary(cwd: string, task?: Pick<WorkTask, "startHead" | "work
   return formatGitSummary(await gitSnapshot({ cwd, startHead: task?.startHead, gitIdentity: task?.gitIdentity, workspaceKind: task?.workspaceKind }));
 }
 
-/** 旁观会话手动落盘：任意 CC transcript（clawd / Terminal 会话）→ 总结 → vault 笔记 */
-export async function harvestTranscript(transcriptPath: string, project: string, cwd: string): Promise<string | null> {
-  const conversation = extractConversation(transcriptPath);
+/** 从任意已归档外部会话（CC / Codex / AGY）提取 user/assistant 对话文本，控制总长度 */
+export async function extractObservedConversation(id: string, maxChars = 15_000): Promise<{ text: string; project: string; cwd: string }> {
+  let messages: Array<{ role: string; text: string }> = [];
+  let project = "misc";
+  let cwd = "";
+  if (id.startsWith("cdx:")) {
+    const { codexSessionPath, findCodexSessionFresh, listCodexSessions, readCodexMessages } = await import("./codex-sessions.ts");
+    const meta = listCodexSessions(60).find((x) => x.id === id) || findCodexSessionFresh(id)?.meta;
+    project = meta?.project || "misc";
+    cwd = meta?.cwd || "";
+    messages = readCodexMessages(codexSessionPath(id), 0).messages;
+  } else if (id.startsWith("agy:")) {
+    const { agySessionPath, findAgySessionFresh, listAgySessions, readAgyMessages } = await import("./agy-sessions.ts");
+    const meta = listAgySessions(60).find((x) => x.id === id) || findAgySessionFresh(id)?.meta;
+    project = meta?.project || "misc";
+    cwd = meta?.cwd || "";
+    messages = readAgyMessages(agySessionPath(id), 0).messages;
+  } else {
+    const { ccSessionPath, listCcSessions, readCcMessages } = await import("./cc-sessions.ts");
+    const meta = listCcSessions(80).find((x) => x.id === id);
+    project = meta?.project || "misc";
+    cwd = meta?.cwd || "";
+    messages = readCcMessages(ccSessionPath(id), 0).messages;
+  }
+  const out: string[] = [];
+  for (const m of messages) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const text = String(m.text || "").trim();
+    if (text) out.push(`[${m.role === "user" ? "USER" : "ASSISTANT"}] ${text.slice(0, 2000)}`);
+  }
+  let joined = out.join("\n\n");
+  if (joined.length > maxChars) joined = "…(前文截断)…\n" + joined.slice(-maxChars);
+  return { text: joined, project, cwd };
+}
+
+async function summarizeConversationToVault(conversation: string, project: string, cwd: string): Promise<string | null> {
   if (conversation.length < 200) return null; // 没聊出东西的会话不值得落盘
 
   const prompt = [
@@ -72,7 +105,7 @@ export async function harvestTranscript(transcriptPath: string, project: string,
     `项目：${project}`,
     "",
     "=== git 状态 ===",
-    existsSync(cwd) ? await gitSummary(cwd) : "(工作目录已不存在)",
+    cwd && existsSync(cwd) ? await gitSummary(cwd) : "(工作目录已不存在)",
     "",
     "=== 会话记录 ===",
     conversation,
@@ -81,7 +114,6 @@ export async function harvestTranscript(transcriptPath: string, project: string,
   const res = await llmJson(prompt);
   if (!res?.title) return null;
 
-  // 新结构：inbox（按天）+ 项目 log（按月），工作/私人按路径分流
   const { appendKnowledge } = await import("./capture.ts");
   const entry = [
     `## ${fmt(new Date(), "time")} | ${project} | ${String(res.title).slice(0, 60)}`,
@@ -94,6 +126,17 @@ export async function harvestTranscript(transcriptPath: string, project: string,
   appendKnowledge(cwd, project.toLowerCase(), entry);
   log(`harvest transcript: [${project}] ${res.title}`);
   return `${project}/${res.title}`;
+}
+
+/** 旁观会话手动落盘：支持任意 CC / Codex / AGY 外部会话 → 总结 → vault 笔记 */
+export async function harvestObservedSession(id: string): Promise<string | null> {
+  const { text, project, cwd } = await extractObservedConversation(id);
+  return summarizeConversationToVault(text, project, cwd);
+}
+
+/** 兼容直接按 CC 文件路径收割的调用方 */
+export async function harvestTranscript(transcriptPath: string, project: string, cwd: string): Promise<string | null> {
+  return summarizeConversationToVault(extractConversation(transcriptPath), project, cwd);
 }
 
 /** 引擎任务的素材：原始日志能到几 MB（一次 6 小时会话实测 5MB），尾部 15k 只覆盖最后一两轮，

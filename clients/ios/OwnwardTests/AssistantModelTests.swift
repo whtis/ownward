@@ -10,11 +10,11 @@ private func iso(_ ms: Double) -> String {
     let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return f.string(from: Date(timeIntervalSince1970: ms / 1000))
 }
-private func m(_ id: String, _ role: String, _ ts: Double, replyTo: String? = nil, error: Bool? = nil, reportFor: String? = nil,
-               dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, askUser: AssistantAskUser? = nil) -> AssistantMsg {
-    AssistantMsg(id: id, role: role, text: id, ts: iso(ts), replyTo: replyTo, error: error, reportFor: reportFor, dispatch: dispatch, ask: ask, report: report, askUser: askUser)
+private func m(_ id: String, _ role: String, _ ts: Double, replyTo: String? = nil, threadId: String? = nil, error: Bool? = nil, reportFor: String? = nil,
+               dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil, text: String? = nil) -> AssistantMsg {
+    AssistantMsg(id: id, role: role, text: text ?? id, ts: iso(ts), replyTo: replyTo, threadId: threadId, error: error, reportFor: reportFor, dispatch: dispatch, ask: ask, report: report, askUser: askUser, answers: answers)
 }
-private func disp(_ taskId: String, roleName: String? = nil) -> AssistantDispatch { AssistantDispatch(taskId: taskId, roleId: nil, roleName: roleName, project: nil, mode: "new") }
+private func disp(_ taskId: String, roleName: String? = nil, mode: String = "new") -> AssistantDispatch { AssistantDispatch(taskId: taskId, roleId: nil, roleName: roleName, project: nil, mode: mode) }
 private func rep(_ taskId: String, _ outcome: String) -> AssistantReport { AssistantReport(taskId: taskId, roleName: nil, project: nil, outcome: outcome, truncated: nil) }
 
 private let ST = AssistantState(messages: [
@@ -121,7 +121,38 @@ struct AssistantModelTests {
         var answeredCard = card; answeredCard.answer = AskAnswer(msgId: "u8", ts: iso(NOW), picks: [])
         let answered = AssistantState(messages: st().messages.map { $0.askUser != nil ? m($0.id, $0.role, NOW - H + 5000, replyTo: "u7", askUser: answeredCard) : $0 })
         #expect(asThreadState(asThreads(answered).first { $0.key == "u7" }!, answered) == ThreadState(key: .done, label: "已回复"))
+        let otherCardMsg = st([m("u-other", "user", NOW - 0.5 * H, threadId: "u1")])
+        #expect(askWaiting(otherCardMsg.messages[1], otherCardMsg.messages))
         #expect(!askWaiting(m("a0", "assistant", NOW), []))
+    }
+
+    @Test func 多事并行续聊归并_显式threadId_answers_followTask全部归入原卡片根() {
+        let askCard = AssistantAskUser(id: "ask-src", questions: [AskUserQuestion(id: "q1", question: "来源？", options: [AskUserOption(label: "本地库", description: "x"), AskUserOption(label: "远端库", description: "y")])])
+        let multi = AssistantState(messages: [
+            m("m1", "user", NOW - 3 * H, text: "手头事项放侧边栏加二级分类更丝滑？"),
+            m("a1", "assistant", NOW - 2.9 * H, replyTo: "m1", text: "轻量二级折叠方案，对味说一声就改"),
+            m("m2", "user", NOW - 2.5 * H, text: "绘制新版图标"),
+            m("a2", "assistant", NOW - 2.4 * H, replyTo: "m2", dispatch: disp("t-icon", roleName: "ownward Owner")),
+            m("r2", "assistant", NOW - 1.5 * H, replyTo: "m2", reportFor: "a2", report: rep("t-icon", "done")),
+            m("m3", "user", NOW - 2 * H, text: "群消息问答页"),
+            m("a3", "assistant", NOW - 1.9 * H, replyTo: "m3", askUser: askCard, text: "请选择来源"),
+            m("m3-ans", "user", NOW - 1.8 * H, answers: AskUserAnswers(askId: "ask-src", picks: [AskPick(id: "q1", labels: ["本地库"])]), text: "我的选择：本地库"),
+            m("a3-go", "assistant", NOW - 1.7 * H, replyTo: "m3-ans", dispatch: disp("t-src", roleName: "工具链")),
+            m("m1-go", "user", NOW - 0.8 * H, threadId: "m1", text: "可以开始改"),
+            m("a1-go", "assistant", NOW - 0.7 * H, replyTo: "m1-go", threadId: "m1", dispatch: disp("t-fold", roleName: "ownward Owner")),
+            m("m2-pick", "user", NOW - 0.4 * H, text: "选方案 A 落四端"),
+            m("a2-pick", "assistant", NOW - 0.3 * H, replyTo: "m2-pick", dispatch: disp("t-icon", roleName: "ownward Owner", mode: "follow")),
+        ], busy: [], orphans: [], resolvedAsks: [], activity: [act("cons-sub", "m1-go", -45, state: "answered")])
+        let th = asThreads(multi)
+        #expect(th.map(\.key) == ["m3", "m1", "m2"])
+        let g1 = th.first { $0.key == "m1" }!
+        #expect(g1.user?.text == "手头事项放侧边栏加二级分类更丝滑？")
+        #expect(g1.turns.map(\.key) == ["m1", "m1-go"])
+        #expect(g1.items.map(\.id) == ["a1", "a1-go"])
+        #expect(asThreadState(g1, multi, task: { $0 == "t-fold" ? "running" : "" }) == ThreadState(key: .run, label: "在跑"))
+        #expect(th.first { $0.key == "m2" }!.turns.map(\.key) == ["m2", "m2-pick"])
+        #expect(th.first { $0.key == "m3" }!.turns.map(\.key) == ["m3", "m3-ans"])
+        #expect(activityByThread(multi, now: NOW).byThread["m1"]?.map(\.id) == ["cons-sub"])
     }
 
     // MARK: - 了解情况（activity）：与 web/src/assistant/model.test.ts「了解情况」三张表同一份 ACT 夹具

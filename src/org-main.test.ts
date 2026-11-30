@@ -313,4 +313,32 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
     expect(readLedger(w.root)[0].read).toBe(true);
     expect((await orgMainOutgoing(t, "再下一句", { nativeRef: "n1", busy: false }, w.root, instr)).text).toBe("再下一句");
   });
+
+  test("点卡片「接着说」（user.threadId）：即使主会话正忙排队，也带上该卡首问、最近回复与关联任务；底部裸发则带【当前对话卡片】索引", async () => {
+    const w = world({ list: [{ ...ORG }] });
+    const t = w.list[0];
+    (await orgMainOutgoing(t, "首句", { nativeRef: null, busy: false }, w.root, instr)).commit();
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    const rows: AssistantMsg[] = [
+      { id: "u-fold", role: "user", text: "手头事项是如何筛选出来的，放侧边栏做二级分类更丝滑？", ts: "2026-11-30T03:45:00Z" },
+      { id: "a-fold", role: "assistant", text: "改成轻量二级折叠分组 + 视角小切换，对味说一声就派。", ts: "2026-11-30T03:53:00Z", replyTo: "u-fold" },
+      { id: "u-icon", role: "user", text: "绘制新版图标", ts: "2026-11-30T04:00:00Z" },
+      { id: "a-icon", role: "assistant", text: "已派给 ownward Owner", ts: "2026-11-30T04:01:00Z", replyTo: "u-icon", dispatch: { taskId: "20261130-7bq1", roleName: "ownward Owner", mode: "new" } },
+    ];
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+    const contUser: AssistantMsg = { id: "u-cont", role: "user", text: "可以开始改", ts: "2026-11-30T06:39:00Z", threadId: "u-fold" };
+    const explicitBusy = await orgMainOutgoing(t, contUser.text, { nativeRef: "n1", busy: true }, w.root, instr, contUser);
+    expect(explicitBusy.text).toContain("【当前消息在续事项卡片 thread_id=u-fold】");
+    expect(explicitBusy.text).toContain("手头事项是如何筛选出来的");
+    expect(explicitBusy.text).toContain("轻量二级折叠分组");
+    expect(explicitBusy.text.endsWith("\n\n可以开始改")).toBe(true);
+
+    const bareUser: AssistantMsg = { id: "u-bare", role: "user", text: "修", ts: "2026-11-30T06:40:00Z" };
+    const bareIdle = await orgMainOutgoing(t, bareUser.text, { nativeRef: "n1", busy: false }, w.root, instr, bareUser);
+    expect(bareIdle.text).toContain("【当前对话卡片");
+    expect(bareIdle.text).toContain("thread_id=u-fold");
+    expect(bareIdle.text).toContain("thread_id=u-icon | 任务:20261130-7bq1");
+    expect(bareIdle.text.endsWith("修")).toBe(true);
+  });
 });

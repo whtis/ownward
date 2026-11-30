@@ -487,3 +487,61 @@ describe("主助手开新对话（assistantNew）", () => {
     expect(r.ok).toBe(true); expect(touched).toBe(0); expect(readThread(root)[0]?.divider).toBe(true);
   }));
 });
+
+describe("一件事一张卡：线程根归一与续接协议", () => {
+  test("extractThreadTag / resolveCurrentThreadRoot：剥离回复末尾标记、只认当前对话段真实卡片，跨分隔线与捏造 id 不认", async () => {
+    const { extractThreadTag, resolveAnswers, resolveCurrentThreadRoot, resolveThreadRoot } = await import("./assistant.ts");
+    expect(extractThreadTag("方案对味，可以开始改。\n\n<!-- thread:mx2q5xq9-dwxeh -->")).toEqual({
+      text: "方案对味，可以开始改。",
+      threadId: "mx2q5xq9-dwxeh",
+    });
+    expect(extractThreadTag("普通回答")).toEqual({ text: "普通回答" });
+
+    const ask = { id: "ask-1", modelInput: true as const, questions: [{ id: "q1", question: "范围？", options: [{ label: "网页", description: "仅网页" }, { label: "三端", description: "全部" }] }] };
+    const all: AssistantMsg[] = [
+      { id: "old-1", role: "user", text: "旧对话的事", ts: "2026-11-30T01:00:00Z" },
+      { id: "old-a", role: "assistant", text: "旧回复", ts: "2026-11-30T01:00:05Z", replyTo: "old-1" },
+      { id: "div", role: "assistant", text: "—— 新对话 ——", ts: "2026-11-30T02:00:00Z", divider: true },
+      { id: "u-fold", role: "user", text: "手头事项收进左栏做二级折叠？", ts: "2026-11-30T03:00:00Z" },
+      { id: "a-fold", role: "assistant", text: "建议轻量二级折叠，对味说一声就改", ts: "2026-11-30T03:01:00Z", replyTo: "u-fold", askUser: ask },
+      { id: "u-cont", role: "user", text: "可以开始改", ts: "2026-11-30T03:10:00Z", threadId: "u-fold" },
+    ];
+    expect(resolveThreadRoot(all, "u-cont")).toBe("u-fold");
+    expect(resolveCurrentThreadRoot(all, "u-fold", "u-next")).toBe("u-fold");
+    expect(resolveCurrentThreadRoot(all, "old-1", "u-next")).toBeUndefined();   // /new 之前的旧卡不允许模型自动串过去
+    expect(resolveCurrentThreadRoot(all, "made-up", "u-next")).toBeUndefined(); // 模型编造的 id 丢弃
+    const ans = resolveAnswers(all, { askId: "ask-1", picks: [{ id: "q1", labels: ["三端"] }] });
+    expect(ans).toMatchObject({ ok: true, threadId: "u-fold" });
+  });
+
+  test("orgTurnReplies：显式 threadId、dispatch_task(thread_id)、follow_task 同任务、纯文字 <!-- thread:id --> 全部归入原卡片根", () => {
+    const NOW = Date.UTC(2026, 10, 30, 7);
+    const taskFold = { id: "t-fold", task: "左栏二级折叠", title: "左栏二级折叠", roleId: "owner-internal", roleName: "ownward Owner", project: "internal", cwd: "/w", mode: "claude-bg", status: "running", projectDir: "/w", startedAt: "2026-11-30T06:48:00Z" } as any;
+    const taskIcon = { ...taskFold, id: "t-icon", title: "绘制新版图标" };
+    const base: AssistantMsg[] = [
+      { id: "u-fold", role: "user", text: "手头事项和事项库有啥区别，放侧边栏加二级分类更丝滑？", ts: "2026-11-30T03:45:00Z" },
+      { id: "a-fold", role: "assistant", text: "轻量二级折叠方案……对味说一声就改", ts: "2026-11-30T03:53:00Z", replyTo: "u-fold" },
+      { id: "u-icon", role: "user", text: "绘制新版图标", ts: "2026-11-30T04:00:00Z" },
+      { id: "a-icon", role: "assistant", text: "交给 ownward Owner", ts: "2026-11-30T04:01:00Z", replyTo: "u-icon", dispatch: { taskId: "t-icon", roleName: "ownward Owner", mode: "new" } },
+      { id: "u-go", role: "user", text: "可以开始改", ts: "2026-11-30T06:39:00Z" },
+      { id: "u-pick-icon", role: "user", text: "图标选方案 A", ts: "2026-11-30T06:50:00Z" },
+      { id: "u-qa", role: "user", text: "二级折叠超过 20 个项目怎么排？", ts: "2026-11-30T06:55:00Z" },
+    ];
+    // 1) 底部裸发「可以开始改」，dispatch_task 带 thread_id=u-fold
+    const r1 = orgTurnReplies("u-go", { outcome: "done", report: "已开任务交给 ownward Owner" }, [
+      { id: "q1", roleId: "owner-internal", mainTaskId: "org-1", kind: "start", text: "二级折叠", at: "2026-11-30T06:40:00Z", userMsgId: "u-go", threadId: "u-fold", taskId: "t-fold" },
+    ], [taskFold], NOW, [], undefined, base);
+    expect(r1[0]).toMatchObject({ replyTo: "u-go", threadId: "u-fold", dispatch: { taskId: "t-fold" } });
+
+    // 2) 底部裸发「图标选方案 A」，follow_task 指向 t-icon（未传 threadId 也自动对上 u-icon）
+    const r2 = orgTurnReplies("u-pick-icon", { outcome: "done", report: "已追加到图标任务" }, [
+      { id: "q2", roleId: "owner-internal", mainTaskId: "org-1", kind: "continue", text: "落方案 A", at: "2026-11-30T06:51:00Z", userMsgId: "u-pick-icon", taskId: "t-icon", mutationId: "main:q2" },
+    ], [taskIcon], NOW, [], undefined, base);
+    expect(r2[0]).toMatchObject({ replyTo: "u-pick-icon", threadId: "u-icon", dispatch: { taskId: "t-icon", mode: "follow" } });
+
+    // 3) 纯文字追问带 <!-- thread:u-fold -->：剥掉标记，回话挂 threadId=u-fold
+    const r3 = orgTurnReplies("u-qa", { outcome: "done", report: "按活跃时间倒序展示，支持搜索过滤。\n<!-- thread:u-fold -->" }, [], [], NOW, [], undefined, base);
+    expect(r3[0]).toMatchObject({ replyTo: "u-qa", threadId: "u-fold", text: "按活跃时间倒序展示，支持搜索过滤。" });
+    expect(r3[0].text).not.toContain("thread:");
+  });
+});

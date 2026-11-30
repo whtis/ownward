@@ -248,16 +248,19 @@ test("running first in the Work sidebar, and the right matters column has its ow
   } finally { render(null, root); g.matchMedia = media; }
 });
 
-test("the Work header search opens the full work library and Back restores the task", async () => {
+test("the Work header search opens the global ⌘K palette in-place and legacy work-library URLs normalize to assistant", async () => {
   await mount("a2");
   const router = await import("../router.ts");
-  const search = root.querySelector('[data-work-sidebar] [data-act="work-library"]');
+  const { paletteOpen } = await import("../palette/hotkey.ts");
+  paletteOpen.value = false;
+  const search = root.querySelector('[data-work-sidebar] [data-act="open-search"]');
+  expect(root.querySelector('[data-work-sidebar] [data-act="work-library"]')).toBeNull();
   await click(search);
-  await until(() => root.querySelector(".nx-work-library"));
-  expect(router.route.value).toMatchObject({ tab: "work", item: "work-library" });
-  expect(root.querySelector('.nx-work-library input[type="search"]')).not.toBeNull();
-  await act(async () => { history.back(); await sleep(120); });
-  await until(() => router.route.value.item === "a2" && root.querySelector("textarea"));
+  expect(paletteOpen.value).toBe(true);
+  expect(router.route.value).toMatchObject({ tab: "work", item: "a2" });
+  paletteOpen.value = false;
+  await act(async () => { router.navigate({ tab: "work", item: "work-library" }); await sleep(30); });
+  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
   render(null, root);
 });
 
@@ -1535,11 +1538,13 @@ test("Work sidebar rows show last message time across running, needs-you, review
       expect(time?.getAttribute("datetime")).toBe(new Date(at).toISOString());
     }
     expect(sidebar.querySelector('.nx-row[data-id="notime-1"] .nx-row-time')).toBeNull();
-    // 完整工作库（非 compact）仍将时间放在第二行，不在标题行重复显示
-    await click(sidebar.querySelector('[data-act="work-library"]'));
-    await until(() => root.querySelector('.nx-work-library .nx-row[data-id="rev-1"]'));
-    const libRow = root.querySelector('.nx-work-library .nx-row[data-id="rev-1"]')!;
+    // 非 compact 列表仍将时间放在第二行，不在标题行重复显示
+    const { List } = await import("../work/List.tsx");
+    const listBox = document.createElement("div");
+    await act(async () => { render(h(List, {}), listBox); await sleep(); });
+    const libRow = listBox.querySelector('.nx-row[data-id="rev-1"]')!;
     expect(libRow.querySelector(".nx-row-l1 .nx-row-time")).toBeNull();
     expect(libRow.querySelector(".nx-row-me time.mono")?.textContent).toBe(ageOf(reviewAt));
+    render(null, listBox);
   } finally { state.workItems.value = board; render(null, root); }
 });

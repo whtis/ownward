@@ -79,7 +79,7 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
 
 /** 做完的事打开时停哪：最后一条答复；汇报卡和它的开头相距不到半屏（单轮的事）就停在汇报卡，结论、动作、答复开头一屏看全 */
 export function replyAnchor(el: HTMLElement): HTMLElement | null {
-  const replies = el.querySelectorAll<HTMLElement>('.nx-msg[data-role="assistant"]'), last = replies[replies.length - 1];
+  const replies = el.querySelectorAll<HTMLElement>('.nx-msg[data-role="assistant"], .nx-msg[data-role="ask"]:not([data-cont])'), last = replies[replies.length - 1];
   if (!last) return null;
   const card = el.querySelector<HTMLElement>(".nx-report");
   return card && last.getBoundingClientRect().top - card.getBoundingClientRect().top < el.clientHeight / 2 ? card : last;

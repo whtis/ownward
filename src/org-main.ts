@@ -225,15 +225,16 @@ export const sameRequest = (r: MainRequest, org: string, kind: MainRequest["kind
 async function roleRequestChain(user?: AssistantMsg): Promise<{ original: AssistantMsg; ids: Set<string>; messages: AssistantMsg[] } | undefined> {
   if (!user) return;
   const ids = new Set([user.id]), messages = [user];
-  if (!user.answers) return { original: user, ids, messages };
+  if (!user.answers && !user.threadId) return { original: user, ids, messages };
   const { readThread } = await import("./assistant.ts");
   const cards = readThread(deps.root).filter((m) => m.role === "assistant" && m.askUser);
-  while (user.answers) {
-    const { askId } = user.answers;
-    const parent = cards.find((card) => card.askUser?.id === askId)?.replyTo;
-    if (!parent || ids.has(parent)) return;
+  while (user.answers || user.threadId) {
+    const parent = user.answers
+      ? cards.find((card) => card.askUser?.id === user!.answers!.askId)?.replyTo
+      : user.threadId;
+    if (!parent || ids.has(parent)) return user.answers ? undefined : { original: user, ids, messages };
     const message = await deps.userMsg(parent);
-    if (message?.role !== "user" || message.id !== parent) return;
+    if (message?.role !== "user" || message.id !== parent) return user.answers ? undefined : { original: user, ids, messages };
     ids.add(parent);
     messages.unshift(message);
     user = message;
@@ -277,6 +278,12 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
   return serialRoute(user, () => serial(role.id, async () => {
     await guard(c);
     const org = c.mainTask.id, now = Date.now(), root = deps.root;
+    const rawThreadId = optStr(args.thread_id);
+    let threadId = user?.threadId;
+    if (!threadId && rawThreadId) {
+      const { readThread, resolveCurrentThreadRoot } = await import("./assistant.ts");
+      threadId = resolveCurrentThreadRoot(readThread(root), rawThreadId, user?.id);
+    }
     const seen = readLedger(root).find((r) => sameRequest(r, org, "start", text, now, (x) => x.roleId === role.id));
     if (seen?.taskId) return { task_id: seen.taskId, role: role.id, deduped: true, note: "10 分钟内给这个角色开过同样的任务，返回原任务。结论会直接显示给用户，不要轮询" };
     if (!zeroRole) {
@@ -284,7 +291,7 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
       if (active.length >= ROLE_ACTIVE_LIMIT) throw new MainError(`${role.name} 同时在办已到 ${ROLE_ACTIVE_LIMIT} 个上限：${active.map((t) => `${t.id}「${oneLine(t.title || t.task, 30)}」`).join("、")}。能接着做的用 follow_task，否则告诉用户等一等。`);
     }
     const id = newRequestId();
-    appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(user ? { userMsgId: user.id } : {}) }, root);
+    appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(user ? { userMsgId: user.id } : {}), ...(threadId ? { threadId } : {}) }, root);
     let task: WorkTask;
     try {
       const images = await deps.images(user);
@@ -320,8 +327,14 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
     const org = c.mainTask.id, now = Date.now(), root = deps.root;
     const seen = readLedger(root).find((r) => sameRequest(r, org, "continue", text, now, (x) => x.taskId === t.id));
     if (seen) return { task_id: t.id, deduped: true, note: "10 分钟内给这个任务发过同样的话，没有再发" };
+    let threadId = user?.threadId;
+    if (!threadId) {
+      const { readThread, resolveThreadRoot, threadParents } = await import("./assistant.ts");
+      const all = readThread(root), owner = threadParents(all).taskOwner.get(t.id);
+      threadId = owner ? resolveThreadRoot(all, owner, user?.id) : undefined;
+    }
     const id = newRequestId(), mutationId = `main:${id}`, at = new Date().toISOString();
-    appendLedger({ ev: "requested", id, roleId: t.roleId || "", mainTaskId: org, kind: "continue", text, at, taskId: t.id, mutationId, ...(user ? { userMsgId: user.id } : {}) }, root);
+    appendLedger({ ev: "requested", id, roleId: t.roleId || "", mainTaskId: org, kind: "continue", text, at, taskId: t.id, mutationId, ...(user ? { userMsgId: user.id } : {}), ...(threadId ? { threadId } : {}) }, root);
     const fail = (msg: string) => { appendLedger({ ev: "reported", id, outcome: "failed", report: msg, title: t.title, at: new Date().toISOString() }, root); appendLedger({ ev: "read", ids: [id], at: new Date().toISOString() }, root); return new MainError(msg); };
     // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
     if (isModelWritten(text, user)) deps.updateTask(t.id, { modelInput: true });
@@ -372,16 +385,70 @@ function recentCarryOverDigest(root: string): string {
   }
 }
 
-export async function orgMainOutgoing(t: WorkTask, text: string, state: { nativeRef: string | null; busy: boolean }, root = DATA, instructions = orgMainInstructions): Promise<{ text: string; commit: () => void }> {
-  if (state.busy || /^\/\S/.test(text.trim())) return { text, commit: () => {} };
+async function buildThreadHints(root: string, user?: AssistantMsg, busy?: boolean): Promise<{ inline: string; context: string }> {
+  if (!user) return { inline: "", context: "" };
+  try {
+    const { currentConversationSlice, readThread, threadParents } = await import("./assistant.ts");
+    const all = readThread(root);
+    if (!all.length) return { inline: "", context: "" };
+    if (user.threadId) {
+      const { rootOf } = threadParents(all);
+      const targetRoot = rootOf(user.threadId);
+      const members = all.filter((m) => !m.divider && m.id !== user.id && rootOf(m.role === "user" ? m.id : (m.replyTo || m.id)) === targetRoot);
+      const firstUser = members.find((m) => m.role === "user")?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
+      const lastReply = [...members].reverse().find((m) => m.role === "assistant" && !m.error && m.text)?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
+      const taskIds = [...new Set(members.map((m) => m.dispatch?.taskId).filter(Boolean) as string[])];
+      if (!firstUser && !lastReply && !taskIds.length) return { inline: "", context: "" };
+      const lines = [
+        `【当前消息在续事项卡片 thread_id=${targetRoot}】`,
+        ...(firstUser ? [`- 该卡首问：${firstUser}`] : []),
+        ...(lastReply ? [`- 该卡最近回复：${lastReply}`] : []),
+        `- 已关联任务：${taskIds.length ? taskIds.join("、") : "尚无（本轮若拍板开工请调 dispatch_task，会自动归入此卡）"}`,
+      ];
+      return { inline: `${lines.join("\n")}\n\n`, context: "" };
+    }
+    if (busy) return { inline: "", context: "" };
+    const cur = currentConversationSlice(all).filter((m) => m.id !== user.id && !m.divider);
+    if (!cur.length) return { inline: "", context: "" };
+    const { rootOf } = threadParents(cur);
+    const cards = new Map<string, { firstUser: string; lastReply: string; tasks: Set<string>; lastTs: string }>();
+    for (const m of cur) {
+      const k = rootOf(m.role === "user" ? m.id : (m.replyTo || m.id));
+      let c = cards.get(k);
+      if (!c) cards.set(k, (c = { firstUser: "", lastReply: "", tasks: new Set(), lastTs: m.ts || "" }));
+      if (m.role === "user" && !c.firstUser) c.firstUser = m.text.replace(/\s+/g, " ").trim().slice(0, 80);
+      if (m.role === "assistant" && !m.error && m.text) c.lastReply = m.text.replace(/\s+/g, " ").trim().slice(0, 100);
+      if (m.dispatch?.taskId) c.tasks.add(m.dispatch.taskId);
+      if ((m.ts || "") > c.lastTs) c.lastTs = m.ts;
+    }
+    const rows = [...cards.entries()]
+      .filter(([, c]) => !!c.firstUser)
+      .sort((a, b) => b[1].lastTs.localeCompare(a[1].lastTs))
+      .slice(0, 6)
+      .map(([tid, c]) => `- thread_id=${tid}${c.tasks.size ? ` | 任务:${[...c.tasks].join(",")}` : ""} | 首问:${c.firstUser}${c.lastReply ? ` | 最近:${c.lastReply}` : ""}`);
+    if (!rows.length) return { inline: "", context: "" };
+    return {
+      inline: "",
+      context: ["【当前对话卡片（若用户这句话明确是在续其中某一件，调 dispatch_task / ask_user 时传 thread_id，或纯文字回复末尾写 <!-- thread:<thread_id> -->；全新事项勿传）】", ...rows].join("\n"),
+    };
+  } catch {
+    return { inline: "", context: "" };
+  }
+}
+
+export async function orgMainOutgoing(t: WorkTask, text: string, state: { nativeRef: string | null; busy: boolean }, root = DATA, instructions = orgMainInstructions, user?: AssistantMsg): Promise<{ text: string; commit: () => void }> {
+  if (/^\/\S/.test(text.trim())) return { text, commit: () => {} };
+  const hints = await buildThreadHints(root, user, state.busy);
+  const bodyText = `${hints.inline}${text}`;
+  if (state.busy) return { text: bodyText, commit: () => {} };
   const name = assistantName(), body = instructions(name);
   const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 16);
   const fresh = !state.nativeRef || t.mainMemoryHash !== hash, unread = unreadReports(t.id, root);
-  if (!fresh && !unread.length) return { text, commit: () => {} };
+  if (!fresh && !unread.length && !hints.context) return { text: bodyText, commit: () => {} };
   const carry = fresh && !state.nativeRef ? recentCarryOverDigest(root) : "";
-  const parts = [...(fresh ? [body] : []), ...(carry ? [carry] : []), reportsBlock(unread)].filter(Boolean);
+  const parts = [...(fresh ? [body] : []), ...(carry ? [carry] : []), reportsBlock(unread), ...(hints.context ? [hints.context] : [])].filter(Boolean);
   return {
-    text: wrapRoleContext({ id: "org-main", name, projects: [] }, parts.join("\n\n")) + text,
+    text: wrapRoleContext({ id: "org-main", name, projects: [] }, parts.join("\n\n")) + bodyText,
     commit: () => {
       if (fresh) deps.updateTask(t.id, { mainMemoryHash: hash });
       if (unread.length) appendLedger({ ev: "read", ids: unread.map((r) => r.id), at: new Date().toISOString() }, root);
@@ -413,6 +480,7 @@ registerAgentTool({ name: "dispatch_task", kinds: ["org-main"],
     engine: { type: "string", enum: ["agy", "claude", "codex"], description: "可选：单次显式指定执行引擎（覆盖全局活跃档位与角色默认；未指定时自动跟随当前活跃引擎）" },
     model: { type: "string", description: "可选：单次显式指定模型（如 opus / sonnet / gemini-4-carbon / gpt-5.6-sol）" },
     effort: { type: "string", description: "可选：单次显式指定思考深度（low / medium / high / xhigh / max）" },
+    thread_id: { type: "string", description: "可选：当用户这句话是在续【当前对话卡片】里某张已有卡片（如先讨论完方案、现在拍板说「修 / 可以开始改」）时，填入对应的 thread_id，使任务与结论归入原卡片；新事项不填" },
   }, additionalProperties: false },
   description: "给一个角色派新任务：独立会话，git 仓库照常开 worktree；权限档跟派发默认值（bypass 且 allowFullAccess 开着就全放行，不逐条审批）。用户这一轮附的图会自动转过去。立刻返回 task_id。结论会直接显示给用户，用户下次说话时你也会知道，不要轮询、不要等。同一角色同时在办最多 3 个。",
   handler: (c, a) => dispatchTaskTool(c, a) });

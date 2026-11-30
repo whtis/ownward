@@ -3,15 +3,18 @@
 // 每轮回复下一行 mono 11「n 步 · 用时 · 过程 ›」点开面板过程页定位到那一轮；失败行 --danger-soft 底 + 重试 / 开为新任务（规则 9：失败不折没）。
 // 审批 / 提问卡不在这里（DESIGN.md §9：对话与输入框之间的请求坞，work/Dock.tsx）。头卡（汇报卡 / 进行中卡）由调用方作 head 传进来，和对话同一个滚动。
 import type { ComponentChildren } from "preact";
+import { signal } from "@preact/signals";
 import type { Msg } from "../conversation/fold.ts";
 import { segmentSummary, type Segment } from "../conversation/split.ts";
 import type { ConvModel } from "../conversation/view-model.ts";
+import { mutationId } from "../api.ts";
 import { t } from "../i18n.ts";
+import { formatImportError } from "../lazy.tsx";
 import { navigate } from "../router.ts";
 import { openTurn } from "../state/drawer.ts";
 import { segLimit, showEarlier } from "../state/session.ts";
 import { durationText, formatTime } from "../time.ts";
-import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
+import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { newTaskFrom, retryPipeline, sendToSession } from "./actions.ts";
 import { Md, MsgImages, Sq } from "./bits.tsx";
 import { nowDoing } from "./card-model.ts";
@@ -23,9 +26,44 @@ import { useRef } from "preact/hooks";
 
 const hhmm = (ts?: string) => formatTime(ts, "time");
 
+// ---- 会话内结构化提问卡（按需载入，保持首屏 main.js / WorkPage preload 预算） ----
+type SessionAskComp = typeof import("../assistant/AskUserCard.tsx").SessionAskCard;
+const sessionAskCard = signal<SessionAskComp | null>(null), sessionAskErr = signal("");
+let sessionAskLoading = false;
+function loadSessionAskCard() {
+  if (sessionAskCard.value || sessionAskLoading || sessionAskErr.value) return;
+  sessionAskLoading = true;
+  import("../assistant/AskUserCard.tsx")
+    .then((mod) => { sessionAskCard.value = mod.SessionAskCard; }, (e) => { sessionAskErr.value = formatImportError(e); })
+    .finally(() => { sessionAskLoading = false; });
+}
+const sessionAskMutationIds = new Map<string, string>();
+
 type Fail = { retry?: () => void; newTask?: () => void };
 
-function MainMsg({ m, mi, agent, color, fail }: { m: Msg; mi: number; agent: string; color: string; fail: Fail }) {
+function SessionAskBody({ card, fallbackText, msgs, askIndex, readOnly, onSubmit }: {
+  card: AssistantAskUser;
+  fallbackText?: string;
+  msgs: Msg[];
+  askIndex: number;
+  readOnly: boolean;
+  onSubmit: (askId: string, text: string) => Promise<boolean>;
+}) {
+  const C = sessionAskCard.value;
+  if (C) return <C key={card.id} card={card} msgs={msgs} askIndex={askIndex} readOnly={readOnly} onSubmit={readOnly ? undefined : (text) => onSubmit(card.id, text)} />;
+  if (!sessionAskErr.value) queueMicrotask(loadSessionAskCard);
+  return (
+    <>
+      <div class="nx-msg-text">{fallbackText || ""}</div>
+      {sessionAskErr.value && <div class="nx-dim">{t("卡片没载进来，直接在下面打字回答也行：{0}", sessionAskErr.value)}</div>}
+    </>
+  );
+}
+
+function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnlyAsk, onAskSubmit }: {
+  m: Msg; mi: number; localIdx: number; msgs: Msg[]; prevRole?: string; agent: string; color: string; fail: Fail;
+  readOnlyAsk: boolean; onAskSubmit: (askId: string, text: string) => Promise<boolean>;
+}) {
   if (m.role === "user") return (
     <div class="nx-msg" data-role="user">
       <Sq me name={t("我")} color="" />
@@ -36,7 +74,26 @@ function MainMsg({ m, mi, agent, color, fail }: { m: Msg; mi: number; agent: str
       </div>
     </div>
   );
-  if (m.role === "tool") return <div class="nx-msg" data-role="image"><MsgImages urls={m.images} /></div>;
+  if (m.role === "tool") {
+    if (m.name === "AskUserQuestion" || m.name === "ask_question") {
+      const card = m.askUser as AssistantAskUser | undefined;
+      const cont = prevRole === "assistant";
+      const inner = card?.questions?.length
+        ? <SessionAskBody card={card} fallbackText={m.text} msgs={msgs} askIndex={localIdx} readOnly={readOnlyAsk} onSubmit={onAskSubmit} />
+        : <div class="nx-msg-text">{m.text}</div>;
+      if (cont) return <div class="nx-msg" data-role="ask" data-cont="true" data-mi={mi}><div class="nx-cv-body">{inner}</div></div>;
+      return (
+        <div class="nx-msg" data-role="ask" data-mi={mi}>
+          <Sq name={agent} color={color} />
+          <div class="nx-cv-body">
+            <div class="nx-cv-who"><b>{agent}</b><span class="mono">{hhmm(m.ts)}</span></div>
+            {inner}
+          </div>
+        </div>
+      );
+    }
+    return <div class="nx-msg" data-role="image"><MsgImages urls={m.images} /></div>;
+  }
   if (m.role === "system") {
     if (m.name === "handoff" || m.name === "fork") return <div class="nx-divider"><span>{m.text || t(m.name === "fork" ? "已从原会话分叉" : "已切换引擎，旧会话历史保留")}</span></div>;
     if (m.name === "role-report") {
@@ -114,6 +171,20 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   const lastKey = segs.length ? segs[segs.length - 1].start + model.base : model.base;
   const color = item?.who?.color && /^#[0-9a-f]{6}$/i.test(item.who.color) ? item.who.color : roleColor(item?.who?.roleName, item?.who?.project);
   const pl = task?.pipeline;
+  const readOnlyAsk = !model.live || !sessionId || dev.operability === "read-only" || (dev.control ?? "ownward") !== "ownward";
+  const dockHandlingQuestion = model.live && dev.turn === "running" && (dev.pending || []).some((p) => p.kind === "question" || p.toolName === "AskUserQuestion");
+  const submitAsk = async (askId: string, text: string): Promise<boolean> => {
+    if (!sessionId) return false;
+    const key = `${sessionId}:${askId}`;
+    const cmid = sessionAskMutationIds.get(key) || mutationId();
+    sessionAskMutationIds.set(key, cmid);
+    const r = await sendToSession(sessionId, text, [], cmid);
+    if (r.ok) {
+      sessionAskMutationIds.delete(key);
+      follow.toBottom();
+    }
+    return r.ok;
+  };
   /** 失败行的两个键：重试 = 流水线停在这一段就从这一段重来，否则把这一段的原话再发一遍；开为新任务 = 原话另起一件 */
   const failOf = (s: Segment): Fail => {
     const ask = s.main.map((i) => model.msgs[i]).find((m) => m.role === "user")?.text?.trim() || "";
@@ -132,9 +203,26 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
       {segs.slice(from).map((s, j) => {
         const k = from + j, key = s.start + model.base;
         const fail = s.errors ? failOf(s) : {};
+        const visibleMain = dockHandlingQuestion && k === segs.length - 1
+          ? s.main.filter((i, idx) => !(idx === s.main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
+          : s.main;
         return (
           <div class="nx-seg" key={key} data-turn={key}>
-            {s.main.map((i) => <MainMsg key={i + model.base} mi={i + model.base} m={model.msgs[i]} agent={agent} color={color} fail={fail} />)}
+            {visibleMain.map((i, idx) => (
+              <MainMsg
+                key={i + model.base}
+                mi={i + model.base}
+                localIdx={i}
+                msgs={model.msgs}
+                prevRole={idx > 0 ? model.msgs[visibleMain[idx - 1]!]?.role : undefined}
+                m={model.msgs[i]!}
+                agent={agent}
+                color={color}
+                fail={fail}
+                readOnlyAsk={readOnlyAsk}
+                onAskSubmit={submitAsk}
+              />
+            ))}
             {!s.running && s.process.length > 0 && <ProcEntry s={s} msgs={model.msgs} turnKey={key} active={activeTurn === key} />}
             {s.running && k === segs.length - 1 && <LiveEntry model={model} dev={dev} turnKey={lastKey} />}
           </div>

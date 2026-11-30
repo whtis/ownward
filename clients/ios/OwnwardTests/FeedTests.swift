@@ -50,18 +50,22 @@ struct FeedTests {
         #expect(flatten(feed) == msgs)
     }
 
-    @Test func 图片行断开一段执行_且顺序原样不动() {
+    @Test func 图片行与提问卡断开一段执行_且顺序原样不动() {
         let msgs = [
             tool("Read", "1"), tool("Read", "2"), tool("Read", "3"),
             image(),
             tool("Edit", "4"), tool("Edit", "5"), tool("Edit", "6"),
+            tool("AskUserQuestion", "选哪个？"),
+            tool("Bash", "7"), tool("Bash", "8"), tool("Bash", "9"),
         ]
         let feed = foldToolRuns(msgs)
-        #expect(feed.count == 3)
+        #expect(feed.count == 5)
         #expect(toolsCount(feed[0]) == 3)
         if case .one(_, let m) = feed[1] { #expect(m.name == "image") } else { Issue.record("图片该单独成项") }
         #expect(toolsCount(feed[2]) == 3)
-        #expect(flatten(feed) == msgs)   // 图片没有被挪到组后面
+        if case .one(_, let m) = feed[3] { #expect(m.name == "AskUserQuestion") } else { Issue.record("提问卡该单独成项") }
+        #expect(toolsCount(feed[4]) == 3)
+        #expect(flatten(feed) == msgs)   // 图片与提问卡没有被挪到组后面
     }
 
     @Test func index唯一且递增_重复id会让ForEach错乱() {

@@ -228,10 +228,45 @@ describe("agy-sessions 外部会话发现与增量读取", () => {
       { role: "system", name: "error", text: "⚠️ rate limit", ts: "2026-11-27T08:00:03Z" },
     ]);
 
-    // 增量追加一条
-    appendFileSync(file, JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-11-27T08:00:10Z", content: "全部通过" }) + "\n");
+    // 增量追加一条带 ask_question 的规划响应，验证旁观流同时带可读摘要与结构化 askUser
+    appendFileSync(file, JSON.stringify({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-11-27T08:00:10Z",
+      content: "全部通过，确认下一步：",
+      tool_calls: [{
+        name: "ask_question",
+        args: {
+          questions: JSON.stringify([{
+            question: "是否生成收割报告？",
+            is_multi_select: true,
+            options: ["(Recommended) 写入 vault", "同步发飞书"],
+          }]),
+        },
+      }],
+    }) + "\n");
     const second = readAgyMessages(file, first.offset);
-    expect(second.messages).toEqual([{ role: "assistant", text: "全部通过", ts: "2026-11-27T08:00:10Z" }]);
+    expect(second.messages).toEqual([
+      { role: "assistant", text: "全部通过，确认下一步：", ts: "2026-11-27T08:00:10Z" },
+      {
+        role: "tool",
+        name: "AskUserQuestion",
+        text: "是否生成收割报告？（可多选）\n  - 写入 vault（推荐）\n  - 同步发飞书",
+        askUser: {
+          id: "agy-ask-5-0",
+          questions: [{
+            id: "q1",
+            question: "是否生成收割报告？",
+            multiSelect: true,
+            options: [
+              { label: "写入 vault", description: "", recommended: true },
+              { label: "同步发飞书", description: "" },
+            ],
+          }],
+        },
+        ts: "2026-11-27T08:00:10Z",
+      },
+    ]);
     expect(second.offset).toBeGreaterThan(first.offset);
   });
 });

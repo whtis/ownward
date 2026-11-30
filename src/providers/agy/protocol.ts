@@ -1,4 +1,5 @@
 import { isAbsolute } from "path";
+import { parseAskOptionLabel } from "../../ask-questions.ts";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
 
 export const AGY_PROVIDER_ID = "agy" as const;
@@ -164,7 +165,7 @@ export function normalizeAgyToolCall(rawName: unknown, rawArgs: unknown, rawKind
     const first = Array.isArray(args.questions) && plain(args.questions[0]) ? args.questions[0] : undefined;
     const question = typeof first?.question === "string" && first.question.trim() ? first.question.trim() : "Agent 请求用户输入";
     const options = Array.isArray(first?.options)
-      ? first.options.map((o: any) => (typeof o === "string" ? o : typeof o?.label === "string" ? o.label : "")).filter(Boolean).slice(0, 20)
+      ? first.options.map((o: any) => parseAskOptionLabel(typeof o === "string" ? o : typeof o?.label === "string" ? o.label : "").label).filter(Boolean).slice(0, 20)
       : [];
     return { toolName: "AskUserQuestion", input: args, approvalPayload: { kind: "question", question, options } };
   }

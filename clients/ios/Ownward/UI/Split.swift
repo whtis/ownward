@@ -33,9 +33,11 @@ func splitConversation(_ list: [DevMsg], running: Bool = false, paused: Bool = f
         return matches(m.text, "^(⚠️|⛔|⌛)") || matches(m.text, #"本轮失败|进程退出 \(code -?\d+\)"#)
     }
     func isDivider(_ m: DevMsg) -> Bool { m.role == "system" && (m.name == "handoff" || m.name == "fork") }
-    // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界——和 web/src/conversation/split.ts 同口径
+    // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界——和 web/src/conversation/split.ts 同口径；
+    // 结构化提问（AskUserQuestion）是给用户看的内容而非后台工具，提问前的正文留在主对话
     func isBg(_ m: DevMsg) -> Bool { m.role == "system" && m.name == "background" }
-    func isBoundary(_ m: DevMsg) -> Bool { isUser(m) || isFailure(m) || isBg(m) }
+    func isAskTool(_ m: DevMsg) -> Bool { m.role == "tool" && (m.name == "AskUserQuestion" || m.name == "ask_question") }
+    func isBoundary(_ m: DevMsg) -> Bool { isUser(m) || isFailure(m) || isBg(m) || isAskTool(m) }
 
     struct Building { var seg: Segment; var userSeen = false; var replied = false; var held: [Int] = [] }
     var segs: [Building] = []
@@ -53,7 +55,7 @@ func splitConversation(_ list: [DevMsg], running: Bool = false, paused: Bool = f
             else if m.name == "warning" || isDivider(m) || m.name == "role-report" || m.name == "role-dirty" { segs[k].seg.main.append(i) }
             else { segs[k].seg.process.append(i) }
         case "tool":
-            if m.name == "image" { segs[k].seg.main.append(i); continue }
+            if m.name == "image" || isAskTool(m) { segs[k].seg.main.append(i); continue }
             segs[k].seg.tools += 1
             if m.isToolError { segs[k].seg.errors += 1 }
             segs[k].seg.process.append(i)

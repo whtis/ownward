@@ -1258,15 +1258,16 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (req.method === "POST" && p === "/api/assistant/send") {
     const got = await readAssistantBody();
     if (got instanceof Response) return got;
-    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; answers?: unknown };
+    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; answers?: unknown; threadId?: unknown };
     const { assistantImagesOf, assistantNew, assistantSend, isNewConversationCommand, textForSend } = await import("./assistant.ts");
     // 主助手里打 /new、/clear：开新对话（不发给主会话当普通话——以前它被原样透传给 CLI，界面上看不出重开没有）
     if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length)) { const r = await assistantNew(); return json(r, r.ok ? 200 : 409); }
     // 重发：正文以线程里那句的原文为准（界面拿到的是截到 PAYLOAD_TEXT 的那份，见 textForSend）
     const text = textForSend(typeof body.text === "string" ? body.text : "", typeof body.resendOf === "string" ? body.resendOf : undefined);
     const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
+    const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
     // answers：ask_user 卡上点「提交」发的（{ askId, picks }）；同一张卡再交回原来那句，不再发给主会话
-    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf);
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId);
     return json(r, r.ok ? 200 : 400);
   }
   if (req.method === "POST" && p === "/api/assistant/new") {
@@ -1383,12 +1384,9 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   }
   if (req.method === "POST" && p === "/api/cc/harvest") {
     const body = await req.json() as { id: string };
-    const { ccSessionPath, listCcSessions } = await import("./cc-sessions.ts");
-    const { harvestTranscript } = await import("./harvest.ts");
+    const { harvestObservedSession } = await import("./harvest.ts");
     try {
-      const path = ccSessionPath(body.id);
-      const meta = listCcSessions().find((x) => x.id === body.id);
-      const file = await harvestTranscript(path, meta?.project || "misc", meta?.cwd || "");
+      const file = await harvestObservedSession(String(body?.id || ""));
       return json(file ? { ok: true, msg: `已落盘: ${basename(file)}` } : { ok: false, msg: "会话内容太少或总结失败" });
     } catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
   }

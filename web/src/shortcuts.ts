@@ -19,7 +19,7 @@ export const SHORTCUTS: [keys: string, what: string][] = [
   ["Esc", "收起 peek / 关面板 / 关闭弹层 / 回到来处；手机上从一件事回列表"],
   ["坞里 Enter", "允许一次"],
   ["坞里 Esc", "拒绝"],
-  ["⌘G / Ctrl+G", "列表 按状态 ↔ 按项目"],
+  ["⌘G / Ctrl+G", "侧栏切换分组视角（状态 / 项目 / 角色）"],
   ["⌘1 / Ctrl+1", "窄窗口里开关列表抽屉"],
   ["⌘J / Ctrl+J", "开关面板"],
   ["N", "新建"],
@@ -111,7 +111,7 @@ export function bindShortcuts(h: ShortcutHooks, doc: Document = document) {
     // pickerOpen：＋ 选择器第一次打开、chunk 还在路上时也算弹层开着（lazy.tsx 那段载入框之外再兜一层）
     const overlay = !!doc.querySelector('[aria-modal="true"]') || shortcutsOpen.value || pickerOpen.value;
     const card = el?.closest?.(".nx-dock") as HTMLElement | null;
-    const row = el?.closest?.(".nx-row") as HTMLElement | null;
+    const row = el?.closest?.(".nx-row,.nx-sb-matter") as HTMLElement | null;
     // 行本身是 role=button（Space 是 peek）；行里 / 别处的真按钮、链接上 Space 归它们自己
     const inButton = !!el && el !== row && !!el.closest?.('button,a[href],summary,[role="button"],[role="menuitem"]');
     const inList = !!row || !!el?.closest?.(LIST_BOX);
@@ -155,7 +155,7 @@ export function moveRow(doc: Document, dir: 1 | -1) {
   const focused = active?.closest(LIST_BOX);
   const list = (focused && visible.some((r) => focused.contains(r)) ? focused : null)
     || visible.find((r) => r.closest('.nx-work[data-list-open="true"] [data-work-sidebar]'))?.closest(LIST_BOX)
-    || visible.find((r) => r.closest(".nx-work-library"))?.closest(LIST_BOX)
+    || visible.find((r) => r.closest(".nx-rail.nx-sidebar [data-work-sidebar]"))?.closest(LIST_BOX)
     || visible[0]?.closest(LIST_BOX);
   const rows = list ? visible.filter((r) => r.closest(LIST_BOX) === list) : visible;
   if (!rows.length) return;

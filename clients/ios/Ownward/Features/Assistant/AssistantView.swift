@@ -73,11 +73,11 @@ final class AssistantStore {
         return busy ? .milliseconds(1500) : .seconds(10)
     }
 
-    func send(_ text: String, cid: String, resendOf: String? = nil) async -> Bool {
+    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil) async -> Bool {
         sending = true
         defer { sending = false }
         do {
-            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf)
+            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId)
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
             Haptics.success()
             await refresh()
@@ -111,6 +111,8 @@ struct AssistantView: View {
     @State private var store: AssistantStore
     @State private var text = ""
     @State private var cid = mutationId()
+    @State private var continuingKey: String? = nil
+    @State private var continuingTitle = ""
     @State private var scrolledToFocus = false
     @State private var showEngineSheet = false
     @FocusState private var focused: Bool
@@ -169,9 +171,14 @@ struct AssistantView: View {
                         ForEach(threads) { g in
                             let ids = threadDispatchedIds[g.key] ?? []
                             let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
-                            AssistantBlock(g: g, st: st, state: asThreadState(g, st, task: lookup), work: store.work, focused: g.key == focusKey,
+                            AssistantBlock(g: g, st: st, state: asThreadState(g, st, task: lookup), work: store.work, focused: g.key == focusKey || g.key == continuingKey,
                                            consults: consults.byThread[g.key] ?? [], topics: blockTopics, store: store,
                                            openItem: openItem, openDispatch: openDispatch,
+                                           onContinue: {
+                                               continuingKey = g.key
+                                               continuingTitle = String((g.user?.text ?? g.items.first?.text ?? "").split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces).prefix(36).description
+                                               focused = true
+                                           },
                                            choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
                                            resend: { m in Task { await store.resend(m) } })
                                 .id(g.key)
@@ -222,10 +229,20 @@ struct AssistantView: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.updatesFrequently)
                 }
-                PlainComposer(text: $text, placeholder: tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"), busy: store.sending, focused: $focused) {
+                if let ck = continuingKey, !ck.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(tr("正在续", "Continuing")).font(.owLabelS).foregroundStyle(OW.accent)
+                        Text(continuingTitle).font(.owBodyS).foregroundStyle(OW.text).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Button(tr("取消", "Cancel")) { continuingKey = nil; continuingTitle = "" }.font(.owLabelS).buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 4)
+                }
+                PlainComposer(text: $text, placeholder: (continuingKey?.isEmpty == false) ? tr("接着「\(continuingTitle)」说…", "Continue “\(continuingTitle)”…") : tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"), busy: store.sending, focused: $focused) {
                     let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !t.isEmpty else { return }
-                    Task { if await store.send(t, cid: cid) { text = ""; cid = mutationId() } }
+                    let tid = continuingKey
+                    Task { if await store.send(t, cid: cid, threadId: tid) { text = ""; continuingKey = nil; continuingTitle = ""; cid = mutationId() } }
                 }
             }
         }
@@ -265,60 +282,67 @@ private struct AssistantBlock: View {
     let store: AssistantStore
     let openItem: (String) -> Void
     let openDispatch: () -> Void
+    let onContinue: () -> Void
     let choose: (_ askId: String, _ roleId: String) -> Void
     let resend: (AssistantMsg) -> Void
 
     var body: some View {
         let tone: Color = switch state.key { case .run: OW.success; case .ask: OW.warn; case .bad: OW.danger; case .done: OW.textDim }
+        let turns = g.turns.isEmpty ? [AssistantTurn(key: g.key, user: g.user, items: g.items, lastTs: g.lastTs)] : g.turns
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 StatusDot(color: tone)
                 Text(state.label).font(.owLabelS).foregroundStyle(tone)
+                if turns.count > 1 { Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim) }
                 Spacer()
                 Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
-            }
-            if let u = g.user {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
-                    Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
-                    if st.orphans.contains(u.id) {
-                        HStack {
-                            Text(tr("这句没处理完（daemon 重启了）", "This wasn't finished (the daemon restarted)")).font(.owBodyS).foregroundStyle(OW.danger)
-                            Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
-                        }
-                    }
-                }
-            } else {
-                Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
+                if g.user != nil { Button(tr("接着说", "Follow up")) { Haptics.tap(); onContinue() }.font(.owLabelS).buttonStyle(.borderless) }
             }
             if !consults.isEmpty { ConsultCard(list: consults) }
             ForEach(topics) { tp in
                 TopicCardView(topic: tp, work: work, openItem: openItem)
             }
-            ForEach(g.items) { m in
-                if m.error == true {
-                    // 安排失败（分派引擎出错）：原话重发一次
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(m.text).font(.owBodyS).foregroundStyle(OW.danger)
-                        if let u = g.user, m.id == g.items.last(where: { $0.error == true })?.id {
-                            Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+            ForEach(Array(turns.enumerated()), id: \.element.key) { idx, turn in
+                if idx > 0 { Divider() }
+                if let u = turn.user {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
+                        Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
+                        if st.orphans.contains(u.id) {
+                            HStack {
+                                Text(tr("这句没处理完（daemon 重启了）", "This wasn't finished (the daemon restarted)")).font(.owBodyS).foregroundStyle(OW.danger)
+                                Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+                            }
                         }
                     }
-                } else if let r = m.report {
-                    ReportBlock(m: m, r: r, openItem: openItem)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text("Ownward").font(.owLabelS).foregroundStyle(OW.textDim)
-                            if m.mode == "simple" { SimpleModeChip() }
+                } else if idx == 0 {
+                    Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
+                }
+                ForEach(turn.items) { m in
+                    if m.error == true {
+                        // 安排失败（分派引擎出错）：原话重发一次
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(m.text).font(.owBodyS).foregroundStyle(OW.danger)
+                            if let u = turn.user, m.id == turn.items.last(where: { $0.error == true })?.id {
+                                Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+                            }
                         }
-                        if let card = m.askUser {
-                            AskUserCard(card: card, picks: store.picks(for: card), sending: store.askSending.contains(card.id), sent: store.askSent.contains(card.id),
-                                        toggle: { q, l in store.togglePick(card, q, l) },
-                                        submit: { Task { await store.answer(card) } })
-                        } else if !m.text.isEmpty { MarkdownText(text: m.text).textSelection(.enabled) }   // 主会话的回话基本是 markdown（web 用 Md）；error 回话、你自己的话仍是纯文本
-                        if let d = m.dispatch { DispatchCard(d: d, work: work) { openItem(d.taskId) } }
-                        if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: choose, openDispatch: openDispatch) }
+                    } else if let r = m.report {
+                        ReportBlock(m: m, r: r, openItem: openItem)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("Ownward").font(.owLabelS).foregroundStyle(OW.textDim)
+                                if m.mode == "simple" { SimpleModeChip() }
+                            }
+                            if let card = m.askUser {
+                                AskUserCard(card: card, picks: store.picks(for: card), sending: store.askSending.contains(card.id), sent: store.askSent.contains(card.id),
+                                            toggle: { q, l in store.togglePick(card, q, l) },
+                                            submit: { Task { await store.answer(card) } })
+                            } else if !m.text.isEmpty { MarkdownText(text: m.text).textSelection(.enabled) }   // 主会话的回话基本是 markdown（web 用 Md）；error 回话、你自己的话仍是纯文本
+                            if let d = m.dispatch { DispatchCard(d: d, work: work) { openItem(d.taskId) } }
+                            if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: choose, openDispatch: openDispatch) }
+                        }
                     }
                 }
             }

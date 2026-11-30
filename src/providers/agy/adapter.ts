@@ -56,6 +56,7 @@ type AgySession = {
   generation: number;
   nextRpcId: number;
   rpcWaiters: Map<number, RpcWaiter>;
+  seenToolIds: Set<string>;
   turn?: Turn;
   operation?: string;
   controlOperation?: string;
@@ -296,6 +297,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       generation: 0,
       nextRpcId: 1,
       rpcWaiters: new Map(),
+      seenToolIds: new Set(),
       pending: new Map(),
       mutex: new AsyncMutex(),
       stderrTail: "",
@@ -676,6 +678,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       session.acpLoadedRef = undefined;
       session.appliedModel = undefined;
       session.appliedEffort = undefined;
+      session.seenToolIds.clear();
       session.pending.clear();
       yield this.event(command, "session-updated", { payload: JSON.stringify({ nativeRef: null }) });
       yield this.event(command, "completed");
@@ -932,17 +935,22 @@ export class AgyRunnerProvider implements RunnerProvider {
       if (!turn.seenTools.has(toolCallId)) {
         turn.seenTools.add(toolCallId);
         turn.toolNames.set(toolCallId, normalized.toolName);
-        if (normalized.verifyCommand && classifyVerifyCommand(normalized.verifyCommand)) {
-          turn.verifyCmds.set(toolCallId, normalized.verifyCommand);
-        }
-        this.flushAssistantSegment(session, turn, [{ id: toolCallId, name: normalized.toolName, input: normalized.input }]);
-        // update_steps 同步投影到会话计划条
-        if (update.name === "update_steps" && plain(update.args) && Array.isArray(update.args.steps)) {
-          const plan = update.args.steps.filter(plain).map((s) => ({
-            text: String(s.title ?? "").slice(0, 200),
-            status: s.status === "done" ? "completed" : s.status === "in_progress" ? "in_progress" : "pending",
-          }));
-          turn.queue.push(this.event(turn.command, "message-completed", { payload: JSON.stringify({ role: "plan", type: "plan_update", item: { plan } }) }));
+        const seenInPriorTurn = session.seenToolIds.has(toolCallId);
+        if (!seenInPriorTurn) {
+          if (session.seenToolIds.size >= 2000) session.seenToolIds.clear();
+          session.seenToolIds.add(toolCallId);
+          if (normalized.verifyCommand && classifyVerifyCommand(normalized.verifyCommand)) {
+            turn.verifyCmds.set(toolCallId, normalized.verifyCommand);
+          }
+          this.flushAssistantSegment(session, turn, [{ id: toolCallId, name: normalized.toolName, input: normalized.input }]);
+          // update_steps 同步投影到会话计划条
+          if (update.name === "update_steps" && plain(update.args) && Array.isArray(update.args.steps)) {
+            const plan = update.args.steps.filter(plain).map((s) => ({
+              text: String(s.title ?? "").slice(0, 200),
+              status: s.status === "done" ? "completed" : s.status === "in_progress" ? "in_progress" : "pending",
+            }));
+            turn.queue.push(this.event(turn.command, "message-completed", { payload: JSON.stringify({ role: "plan", type: "plan_update", item: { plan } }) }));
+          }
         }
       }
 

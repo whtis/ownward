@@ -39,7 +39,7 @@ enum FeedItem: Identifiable, Equatable, Sendable {
 ///
 /// 两条不变量（有测试盯着）：每一项的 index 唯一且严格递增；展开后逐条还原就是原列表。
 func foldToolRuns(_ msgs: [DevMsg], minRun: Int = 3) -> [FeedItem] {
-    func foldable(_ i: Int) -> Bool { msgs[i].role == "tool" && msgs[i].name != "image" }
+    func foldable(_ i: Int) -> Bool { msgs[i].role == "tool" && msgs[i].name != "image" && msgs[i].name != "AskUserQuestion" && msgs[i].name != "ask_question" }
     var out: [FeedItem] = []
     out.reserveCapacity(msgs.count)
     var i = 0

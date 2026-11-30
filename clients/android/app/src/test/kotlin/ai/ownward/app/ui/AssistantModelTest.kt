@@ -2,7 +2,9 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.AppJson
 import ai.ownward.app.data.AskUserAnswer
+import ai.ownward.app.data.AskUserAnswers
 import ai.ownward.app.data.AskUserOption
+import ai.ownward.app.data.AskUserPick
 import ai.ownward.app.data.AskUserQuestion
 import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantAskUser
@@ -22,9 +24,9 @@ import org.junit.Test
 private const val H = 3_600_000L
 private val NOW = java.time.Instant.parse("2026-11-04T12:00:00Z").toEpochMilli()
 private fun iso(ms: Long) = java.time.Instant.ofEpochMilli(ms).toString().let { if (it.length == 20) it.dropLast(1) + ".000Z" else it }
-private fun m(id: String, role: String, ts: Long, replyTo: String? = null, dispatch: AssistantDispatch? = null, ask: AssistantAsk? = null,
-              reportFor: String? = null, report: AssistantReport? = null, error: Boolean = false, askUser: AssistantAskUser? = null) =
-    AssistantMsg(id = id, role = role, text = id, ts = iso(ts), replyTo = replyTo, dispatch = dispatch, ask = ask, reportFor = reportFor, report = report, error = error, askUser = askUser)
+private fun m(id: String, role: String, ts: Long, replyTo: String? = null, threadId: String? = null, dispatch: AssistantDispatch? = null, ask: AssistantAsk? = null,
+              reportFor: String? = null, report: AssistantReport? = null, error: Boolean = false, askUser: AssistantAskUser? = null, answers: AskUserAnswers? = null, text: String = id) =
+    AssistantMsg(id = id, role = role, text = text, ts = iso(ts), replyTo = replyTo, threadId = threadId, dispatch = dispatch, ask = ask, reportFor = reportFor, report = report, error = error, askUser = askUser, answers = answers)
 
 private val ST = AssistantState(
     busy = listOf("u3"), orphans = listOf("u5"), resolvedAsks = emptyList(),
@@ -96,6 +98,7 @@ class AssistantModelTest {
         assertEquals("""{"text":"改日报"}""", assistantSendBody("改日报").toString())
         assertEquals("""{"text":"改日报","clientMutationId":"m-1"}""", assistantSendBody("改日报", "m-1").toString())
         assertEquals("""{"text":"截短版","clientMutationId":"m-2","resendOf":"u1"}""", assistantSendBody("截短版", "m-2", "u1").toString())
+        assertEquals("""{"text":"可以开始改","clientMutationId":"m-3","threadId":"m1"}""", assistantSendBody("可以开始改", "m-3", threadId = "m1").toString())
         assertEquals("""{"roleId":"erp","text":"改日报"}""", assistantDispatchRoleBody("erp", "改日报").toString())
         assertEquals("""{"askId":"a4","roleId":"erp"}""", assistantChooseBody("a4", "erp").toString())
     }
@@ -190,7 +193,42 @@ class AssistantModelTest {
         assertFalse(askWaiting(typed.messages[1], typed.messages))
         val answered = AssistantState(messages = st().messages.map { x -> if (x.askUser != null) x.copy(askUser = card.copy(answer = AskUserAnswer("u8", iso(NOW), emptyList()))) else x })
         assertEquals(AsState("done", "已回复"), asThreadState(asThreads(answered).first { it.key == "u7" }, answered))
+        val otherCardMsg = st(listOf(m("u-other", "user", NOW - (0.5 * H).toLong(), threadId = "u1")))
+        assertTrue(askWaiting(otherCardMsg.messages[1], otherCardMsg.messages))
         assertFalse(askWaiting(m("a0", "assistant", NOW), emptyList()))
+    }
+
+    // ---- 一件事一张卡（与 web/src/assistant/model.test.ts MULTI 共享表对齐） ----
+    @Test fun `多事并行续聊归并：显式 threadId、answers_askId、follow_task 同 taskId 全部归入原卡片根，子轮了解情况挂回根卡`() {
+        val askCard = AssistantAskUser("ask-src", listOf(AskUserQuestion("q1", "来源？", options = listOf(AskUserOption("本地库", "x"), AskUserOption("远端库", "y")))), modelInput = true)
+        val multi = AssistantState(
+            messages = listOf(
+                m("m1", "user", NOW - 3 * H, text = "手头事项放侧边栏加二级分类更丝滑？"),
+                m("a1", "assistant", NOW - (2.9 * H).toLong(), replyTo = "m1", text = "轻量二级折叠方案，对味说一声就改"),
+                m("m2", "user", NOW - (2.5 * H).toLong(), text = "绘制新版图标"),
+                m("a2", "assistant", NOW - (2.4 * H).toLong(), replyTo = "m2", dispatch = AssistantDispatch("t-icon", roleName = "ownward Owner", mode = "new")),
+                m("r2", "assistant", NOW - (1.5 * H).toLong(), replyTo = "m2", reportFor = "a2", report = AssistantReport("t-icon", outcome = "done")),
+                m("m3", "user", NOW - 2 * H, text = "群消息问答页"),
+                m("a3", "assistant", NOW - (1.9 * H).toLong(), replyTo = "m3", askUser = askCard, text = "请选择来源"),
+                m("m3-ans", "user", NOW - (1.8 * H).toLong(), text = "我的选择：本地库", answers = AskUserAnswers("ask-src", listOf(AskUserPick("q1", listOf("本地库"))))),
+                m("a3-go", "assistant", NOW - (1.7 * H).toLong(), replyTo = "m3-ans", dispatch = AssistantDispatch("t-src", roleName = "工具链", mode = "new")),
+                m("m1-go", "user", NOW - (0.8 * H).toLong(), threadId = "m1", text = "可以开始改"),
+                m("a1-go", "assistant", NOW - (0.7 * H).toLong(), replyTo = "m1-go", threadId = "m1", dispatch = AssistantDispatch("t-fold", roleName = "ownward Owner", mode = "new")),
+                m("m2-pick", "user", NOW - (0.4 * H).toLong(), text = "选方案 A 落四端"),
+                m("a2-pick", "assistant", NOW - (0.3 * H).toLong(), replyTo = "m2-pick", dispatch = AssistantDispatch("t-icon", roleName = "ownward Owner", mode = "follow")),
+            ),
+            activity = listOf(act("cons-sub", "m1-go", -45, state = "answered")),
+        )
+        val th = asThreads(multi)
+        assertEquals(listOf("m3", "m1", "m2"), th.map { it.key })
+        val g1 = th.first { it.key == "m1" }
+        assertEquals("手头事项放侧边栏加二级分类更丝滑？", g1.user?.text)
+        assertEquals(listOf("m1", "m1-go"), g1.turns.map { it.key })
+        assertEquals(listOf("a1", "a1-go"), g1.items.map { it.id })
+        assertEquals(AsState("run", "在跑"), asThreadState(g1, multi) { if (it == "t-fold") "running" else "" })
+        assertEquals(listOf("m2", "m2-pick"), th.first { it.key == "m2" }.turns.map { it.key })
+        assertEquals(listOf("m3", "m3-ans"), th.first { it.key == "m3" }.turns.map { it.key })
+        assertEquals(listOf("cons-sub"), activityByThread(multi, NOW).byThread["m1"]?.map { it.id })
     }
 }
 

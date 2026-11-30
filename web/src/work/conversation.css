@@ -79,7 +79,7 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 /* ============ 对话（Linear 式评论流） ============ */
 .nx-msg { display: flex; gap: 10px; min-width: 0; }
 .nx-chat .nx-msg, .nx-chat .nx-report { scroll-margin-top: 16px; }
-.nx-msg[data-role="image"] { padding-left: 32px; }
+.nx-msg[data-role="image"], .nx-msg[data-cont="true"] { padding-left: 32px; }
 .nx-cv-av { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; font-size: 11px; font-weight: 600; line-height: 1; color: var(--c); background: color-mix(in srgb, var(--c) 16%, var(--surface-2)); }
 .nx-cv-av.me, .nx-cv-av.assistant { color: var(--bg-canvas); background: var(--text-primary); }
 .nx-cv-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }

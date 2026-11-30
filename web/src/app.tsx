@@ -1,18 +1,18 @@
 // V4 自适应单侧栏外壳：
-// - 会话现场（TIS.ME 主对话 / 具体事项会话）：左侧 248px 统一宽栏（品牌 + 5 个清晰一级入口 + 需要你(仅>0出现) + 手头事项(仅人工交办) + 底部引擎与设置），彻底移除内部重复工作栏；
-// - 自带目录页（今日 / 角色与记忆 / 笔记库 / 来源 / 设置 / 事项库）：左侧自动收窄为 56px 图标轨（可点 » 临时浮出宽栏），绝不双宽栏或左右复读列表；
+// - 会话现场（TIS.ME 主对话 / 具体事项会话）：左侧始终保持 248px 统一宽栏（品牌 + 5 个清晰一级入口 + 原地二级折叠事项分组与视角轻切换 + 底部引擎与设置），切换事项与翻找历史全程稳定双栏不横跳；
+// - 自带目录页（今日 / 角色与记忆 / 笔记库 / 来源 / 设置）：左侧自动收窄为 56px 图标轨（可点 » 临时浮出宽栏），绝不双宽栏或左右复读列表；
 // - 手机（≤ 640）：底栏三项 + 右下 48px 新建浮钮 + 右上「⋯」菜单。
 import { pendingDecisions } from "./state/decisions.ts";
 import { effect } from "@preact/signals";
 import type { JSX } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { postResult } from "./api.ts";
-import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, WORK_SIDEBAR, type Tab } from "./router.ts";
+import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, type Tab } from "./router.ts";
 import { daemonState, live, loadError } from "./state.ts";
 import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
 import { t } from "./i18n.ts";
 import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
-import { bucketOf, headlineOf, needsYouCount, relAge, type WorkItemX } from "./work/list-model.ts";
+import { needsYouCount, type WorkItemX } from "./work/list-model.ts";
 import { QuotaBars, startUsage } from "./work/meters.tsx";
 import { ActiveEnginePill } from "./ActiveEnginePill.tsx";
 import { toast, toastNow } from "./state/toast.ts";
@@ -33,7 +33,8 @@ import { bindShortcuts, shortcutsOpen } from "./shortcuts.ts";
 import { closeDrawer, panelOpen } from "./state/drawer.ts";
 
 const WorkPage = lazyPage(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
-effect(() => { if (pickerOpen.value) WorkPage.preload(); });
+const SidebarMatters = lazyPage<{ onNavigate?: () => void }>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
+effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work") SidebarMatters.preload(); });
 const SourcesPage = lazyPage(() => import("./sources/SourcesPage.tsx").then((m) => m.SourcesPage));
 const RolesPage = lazyPage(() => import("./role-workspace/RolesPage.tsx").then((m) => m.RolesPage));
 const NotesPage = lazyPage(() => import("./notes/NotesPage.tsx").then((m) => m.NotesPage));
@@ -68,7 +69,6 @@ const SHORT_LABEL: Record<Tab, string> = {
 };
 const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "sources"];
 const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", sources: "4", notes: "5", settings: "6" };
-const HAND_RANK: Record<string, number> = { running: 0, review: 1, done: 2 };
 
 const needsYou = () => needsYouCount((workItems.value?.items || []) as WorkItemX[], pendingDecisions.value);
 
@@ -221,68 +221,11 @@ function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) 
   );
 }
 
-/** V4 事项列表：零空桶 + 人机分流（需要你仅 > 0 时置顶出现；手头事项只收人工交办，例行自动运行归入今日与事项库） */
-function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
-  const r = route.value;
-  const raw = ((workItems.value?.items || []) as WorkItemX[])
-    .filter((it) => it.kind !== "ask" && !headlineOf(it).startsWith("<ownward-"));
-
-  const needsList = raw
-    .filter((it) => bucketOf(it) === "needs-you")
-    .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-
-  const handPool = raw
-    .filter((it) => bucketOf(it) !== "needs-you" && !it.automated && (!it.family || it.family.latest !== false))
-    .sort((a, b) => {
-      const ra = HAND_RANK[bucketOf(a)] ?? 3;
-      const rb = HAND_RANK[bucketOf(b)] ?? 3;
-      if (ra !== rb) return ra - rb;
-      return (b.lastAt || 0) - (a.lastAt || 0);
-    });
-
-  const handList = handPool.slice(0, 10);
-  // 若当前正在阅读从「今日/事项库」点进来的自动任务或较早事项，保留在末尾高亮，不丢上下文
-  const currentId = r.tab === "work" ? r.item : null;
-  if (currentId && !needsList.some((x) => x.id === currentId) && !handList.some((x) => x.id === currentId)) {
-    const activeExtra = raw.find((x) => x.id === currentId);
-    if (activeExtra) handList.push(activeExtra);
-  }
-
-  const openMatter = (id: string) => {
-    onNavigate?.();
-    navigate({ tab: "work", item: id, drawer: null, turn: null }, { via: WORK_SIDEBAR });
-  };
-
-  const renderMatter = (it: WorkItemX, warn: boolean) => {
-    const b = bucketOf(it);
-    const active = r.tab === "work" && r.item === it.id;
-    const dotTone = warn ? "warn" : b === "running" ? "accent" : b === "review" ? "ok" : "muted";
-    const meta = warn ? (it.reason ? t(it.reason).slice(0, 10) : t("等你")) : b === "running" ? t("进行中") : b === "review" ? t("有结果") : relAge(it.lastAt, Date.now(), t);
-    return (
-      <button key={it.id} type="button" class="nx-sb-matter" data-id={it.id} data-bucket={b} data-on={active ? "true" : undefined} aria-current={active ? "true" : undefined} title={headlineOf(it)} onClick={() => openMatter(it.id)}>
-        <span class="nx-sb-matter-l"><span class="nx-sb-dot" data-tone={dotTone} aria-hidden="true" /><span class="nx-sb-matter-t">{headlineOf(it)}</span></span>
-        {meta && <span class="nx-sb-matter-m" data-warn={warn ? "true" : undefined}>{meta}</span>}
-      </button>
-    );
-  };
-
+/** V4 事项列表容器：内部二级分组与历史合并按需 chunk 加载，守住首屏 main.js 预算 */
+function SidebarMattersSlot({ onNavigate }: { onNavigate?: () => void }) {
   return (
-    <div class="nx-sb-matters-wrap" data-work-sidebar>
-      {needsList.length > 0 && (
-        <div class="nx-sb-group">
-          <div class="nx-sb-sec-hd" data-tone="warn"><span>{t("需要你")} · {needsList.length}</span></div>
-          <div class="nx-sb-matters-sub">{needsList.map((it) => renderMatter(it, true))}</div>
-        </div>
-      )}
-      <div class="nx-sb-sec-hd">
-        <span>{t("手头事项")}</span>
-        <div class="nx-sb-sec-acts">
-          <button type="button" class="nx-sb-sec-link" data-act="work-library" title={t("打开事项库：搜索历史、筛选项目与例行记录")} onClick={() => { onNavigate?.(); navigate({ tab: "work", item: "work-library", drawer: null, turn: null }); }}>{t("事项库")}</button>
-        </div>
-      </div>
-      <div class="nx-sb-matters">
-        {!handList.length ? <div class="nx-sb-empty">{workItems.value ? t("暂无手头事项") : t("正在载入…")}</div> : handList.map((it) => renderMatter(it, false))}
-      </div>
+    <div class="nx-sb-matters-wrap" data-work-sidebar data-nav-list>
+      <SidebarMatters onNavigate={onNavigate} />
     </div>
   );
 }
@@ -315,7 +258,7 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
       <div class="nx-nav">
         {PRIMARY_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
       </div>
-      <SidebarMatters onNavigate={onClose} />
+      <SidebarMattersSlot onNavigate={onClose} />
       <div class="nx-sb-foot">
         <div class="nx-sb-btm">
           <WideNavRow tab="settings" onNavigate={onClose} />
@@ -408,9 +351,8 @@ export function peekWorkRow(rowId: string | undefined, sidebar: boolean): boolea
   const r = route.value;
   const id = rowId ?? r.item;
   if (r.tab !== "work" || !id) return false;
-  const inSidebar = rowId ? sidebar : r.item !== "work-library";
-  const scope = inSidebar ? "[data-work-sidebar]" : ".nx-work-library";
-  const visible = [...document.querySelectorAll<HTMLElement>(`${scope} .nx-row[data-bucket="needs-you"], ${scope} .nx-sb-matter[data-bucket="needs-you"]`)]
+  const inSidebar = rowId ? sidebar : true;
+  const visible = [...document.querySelectorAll<HTMLElement>('[data-work-sidebar] .nx-row[data-bucket="needs-you"], [data-work-sidebar] .nx-sb-matter[data-bucket="needs-you"]')]
     .some((row) => row.dataset.id === id && !row.closest("[hidden]") && row.getClientRects().length > 0);
   if (!visible) return false;
   togglePeek(id, inSidebar);
@@ -419,6 +361,8 @@ export function peekWorkRow(rowId: string | undefined, sidebar: boolean): boolea
 
 export function App() {
   const [railDrawer, setRailDrawer] = useState(false);
+  const railOpenRef = useRef(false);
+  railOpenRef.current = railDrawer;
   useEffect(() => {
     v4ShellActive.value = true;
     paletteHooks.openNew = openPicker; bindPaletteHotkey(); startNotify(); startUsage();
@@ -426,10 +370,10 @@ export function App() {
     bindShortcuts({
       go: (tab) => goTab(tab), goCalendar: () => navigate(TODAY_CALENDAR), back: escBack, openNew: openPicker, openSearch: () => { paletteOpen.value = true; },
       peek: peekWorkRow,
-      toggleGroup: () => { if (route.value.tab === "work" && route.value.item === "work-library") toggleGroupMode(); },
+      toggleGroup: () => { if (route.value.tab === "work" || railOpenRef.current) toggleGroupMode(); },
       toggleList: () => {
         if (isPhone() && route.value.tab === "work") { toggleList(); return; }
-        if (!(route.value.tab === "work" && route.value.item !== "work-library")) setRailDrawer((v) => !v);
+        if (route.value.tab !== "work") { SidebarMatters.preload(); setRailDrawer((v) => !v); }
       },
     });
     return () => { v4ShellActive.value = false; };
@@ -444,12 +388,12 @@ export function App() {
   useEffect(() => { if (route.value.tab !== "work") firstScreenDone(); prefetchNeighbors(route.value.tab); }, [route.value.tab]);
 
   const tab = route.value.tab;
-  const wideMode = tab === "work" && route.value.item !== "work-library";
+  const wideMode = tab === "work";
 
   return (
     <div class="nx-shell" data-rail={wideMode ? "wide" : "slim"}>
       <NewShortcut />
-      {wideMode ? <WideSidebar /> : <SlimRail onExpand={() => setRailDrawer(true)} />}
+      {wideMode ? <WideSidebar /> : <SlimRail onExpand={() => { SidebarMatters.preload(); setRailDrawer(true); }} />}
       {!wideMode && railDrawer && (
         <>
           <button type="button" class="nx-rail-backdrop" aria-label={t("关闭导航")} onClick={() => setRailDrawer(false)} />

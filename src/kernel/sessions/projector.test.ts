@@ -314,4 +314,100 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(project([{ type: "interrupted", reason: "user_interrupt" }]).messages).toHaveLength(0);
     expect(project([{ type: "interrupted", reason: "user_interrupt" }]).turnEnds.map((e: any) => e.type)).toEqual(["interrupted"]);   // 没有消息，但这一轮怎么结束的要留下
   });
+
+  test("agy ask_question：保留前文方案、生成结构化 askUser、抑制 - [1] 兜底重复列表与跨轮次重复 tool_call_update", () => {
+    const askInput = {
+      questions: [
+        {
+          question: "第 1 步对未安装的 CLI 工具，支持到哪一层？",
+          options: [
+            "(Recommended) 自动探测 + 一键设主力",
+            "仅做自动探测 + 复制官方命令",
+          ],
+        },
+        {
+          question: "需要导入哪些数据源？",
+          is_multi_select: true,
+          options: [
+            "(Recommended) Claude 历史",
+            "(Recommended) AGY 历史",
+            "Codex 历史",
+          ],
+        },
+      ],
+    };
+    const agyEcho = [
+      "",
+      "第 1 步对未安装的 CLI 工具，支持到哪一层？",
+      "- [1] (Recommended) 自动探测 + 一键设主力",
+      "- [2] 仅做自动探测 + 复制官方命令",
+      "",
+      "需要导入哪些数据源？",
+      "- [1] (Recommended) Claude 历史",
+      "- [2] (Recommended) AGY 历史",
+      "- [3] Codex 历史",
+      "",
+    ].join("\n");
+
+    const s = project([
+      { type: "started", commandId: "c1" },
+      {
+        type: "message-completed", commandId: "c1",
+        body: {
+          role: "assistant",
+          text: "## 完整 Onboarding 方案\n\n这里是 60 行正式方案正文。\n\n拍板下面 2 个边界即可开干：",
+          thinking: ["先梳理 CLI 探测与历史导入链路"],
+          tools: [
+            { id: "call_steps_1", name: "TodoWrite", input: { steps: [{ title: "调研", status: "done" }] } },
+            { id: "call_ask_1", name: "AskUserQuestion", input: askInput },
+          ],
+        },
+      },
+      { type: "delta", commandId: "c1", body: { role: "assistant", text: agyEcho } },
+      { type: "message-completed", commandId: "c1", body: { role: "assistant", text: agyEcho, thinking: [], tools: [] } },
+      { type: "completed", commandId: "c1" },
+      // 下一轮用户作答时 agy acp 补发上一轮 call_ask_1 的 completed 更新，必须按 id 去重
+      { type: "started", commandId: "c2" },
+      {
+        type: "message-completed", commandId: "c2",
+        body: { role: "assistant", text: "", thinking: [], tools: [{ id: "call_ask_1", name: "AskUserQuestion", input: askInput }] },
+      },
+      { type: "message-completed", commandId: "c2", body: { role: "assistant", text: "收到选择，开始实现。", thinking: [], tools: [] } },
+      { type: "completed", commandId: "c2" },
+    ], "agy");
+
+    expect(s.messages.map((m: any) => [m.role, m.name ?? ""])).toEqual([
+      ["thinking", ""],
+      ["tool", "TodoWrite"],
+      ["assistant", ""],
+      ["tool", "AskUserQuestion"],
+      ["assistant", ""],
+    ]);
+    expect(s.messages[2].text).toContain("这里是 60 行正式方案正文");
+    expect(s.messages[3].askUser).toEqual({
+      id: "call_ask_1",
+      questions: [
+        {
+          id: "q1",
+          question: "第 1 步对未安装的 CLI 工具，支持到哪一层？",
+          options: [
+            { label: "自动探测 + 一键设主力", description: "", recommended: true },
+            { label: "仅做自动探测 + 复制官方命令", description: "" },
+          ],
+        },
+        {
+          id: "q2",
+          question: "需要导入哪些数据源？",
+          multiSelect: true,
+          options: [
+            { label: "Claude 历史", description: "", recommended: true },
+            { label: "AGY 历史", description: "", recommended: true },
+            { label: "Codex 历史", description: "" },
+          ],
+        },
+      ],
+    });
+    expect(s.messages.some((m: any) => m.text.includes("- [1]"))).toBe(false);
+    expect(s.messages[4].text).toBe("收到选择，开始实现。");
+  });
 });

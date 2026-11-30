@@ -4,7 +4,7 @@
 // （AssistantModelTests.swift 用同一份夹具；服务端 src/work-items.ts 的 assistantGroups 投影 ask 卡，语义一致）。
 import Foundation
 
-struct AssistantThread: Equatable, Sendable, Identifiable {
+struct AssistantTurn: Equatable, Sendable, Identifiable {
     let key: String
     var user: AssistantMsg?
     var items: [AssistantMsg]
@@ -12,16 +12,84 @@ struct AssistantThread: Equatable, Sendable, Identifiable {
     var id: String { key }
 }
 
-/// 回复都带 replyTo（那一问的 id）；问题本身已不在窗口里的（太早被截掉）单独成块。
-/// 块按最近动静排，刚回结论的沉到最下面；同一时刻的保持出现顺序（JS 的 sort 是稳定的，Swift 的不是，下标写进比较键）
+struct AssistantThread: Equatable, Sendable, Identifiable {
+    let key: String
+    var user: AssistantMsg?
+    var items: [AssistantMsg]
+    var lastTs: String
+    var turns: [AssistantTurn] = []
+    var id: String { key }
+}
+
+/// 计算每轮归属的事项根 key（web/src/assistant/model.ts threadParents 同口径）
+func threadParents(_ msgs: [AssistantMsg]) -> (String) -> String {
+    var order: [String: Int] = [:]
+    var parent: [String: String] = [:]
+    var askOwner: [String: String] = [:]
+    var roleAskOwner: [String: String] = [:]
+    var taskOwner: [String: String] = [:]
+    func noteKey(_ k: String) { if !k.isEmpty, order[k] == nil { order[k] = order.count } }
+    func link(_ child: String, _ cand: String?) {
+        guard !child.isEmpty, let cand, !cand.isEmpty, child != cand, parent[child] == nil,
+              let ci = order[child], let pi = order[cand], pi < ci else { return }
+        parent[child] = cand
+    }
+    for m in msgs {
+        if m.divider == true { continue }
+        let k = m.role == "user" ? m.id : (m.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? m.id)
+        noteKey(k)
+        if m.role == "user" {
+            link(k, m.threadId)
+            if let askId = m.answers?.askId, !askId.isEmpty { link(k, askOwner[askId]) }
+        } else {
+            let tid = m.threadId.flatMap { $0.isEmpty ? nil : $0 }
+            if let askId = m.askUser?.id, !askId.isEmpty, askOwner[askId] == nil { askOwner[askId] = tid ?? k }
+            if m.ask != nil, roleAskOwner[m.id] == nil { roleAskOwner[m.id] = tid ?? k }
+            link(k, tid)
+            if let res = m.resolves, !res.isEmpty { link(k, roleAskOwner[res]) }
+            if let d = m.dispatch, !d.taskId.isEmpty {
+                if let prev = taskOwner[d.taskId] {
+                    if d.mode == "follow" { link(k, prev) }
+                } else {
+                    taskOwner[d.taskId] = tid ?? k
+                }
+            }
+        }
+    }
+    return { key in
+        var cur = key
+        var seen: Set<String> = []
+        while let next = parent[cur], seen.insert(cur).inserted { cur = next }
+        return cur
+    }
+}
+
+/// 一件事一块：同一件事的多轮归入同一个根 key；按最近动静排，同一时刻保持出现顺序（Swift 的 sort 不稳定，下标写进比较键）
 func asThreads(_ st: AssistantState?) -> [AssistantThread] {
+    let msgs = st?.messages ?? []
+    let rootOf = threadParents(msgs)
+    var turnOrder: [String] = []
+    var rawTurns: [String: AssistantTurn] = [:]
+    for m in msgs {
+        if m.divider == true { continue }
+        let k = m.role == "user" ? m.id : (m.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? m.id)
+        if rawTurns[k] == nil { turnOrder.append(k); rawTurns[k] = AssistantTurn(key: k, user: nil, items: [], lastTs: m.ts) }
+        if m.role == "user" { rawTurns[k]!.user = m } else { rawTurns[k]!.items.append(m) }
+        if m.ts > rawTurns[k]!.lastTs { rawTurns[k]!.lastTs = m.ts }
+    }
     var order: [String] = []
     var groups: [String: AssistantThread] = [:]
-    for m in st?.messages ?? [] {
-        let key = m.role == "user" ? m.id : (m.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? m.id)
-        if groups[key] == nil { order.append(key); groups[key] = AssistantThread(key: key, user: nil, items: [], lastTs: m.ts) }
-        if m.role == "user" { groups[key]!.user = m } else { groups[key]!.items.append(m) }
-        if m.ts > groups[key]!.lastTs { groups[key]!.lastTs = m.ts }
+    for k in turnOrder {
+        let t = rawTurns[k]!
+        let root = rootOf(t.key)
+        if groups[root] == nil {
+            order.append(root)
+            groups[root] = AssistantThread(key: root, user: t.user, items: [], lastTs: t.lastTs, turns: [])
+        }
+        if groups[root]!.user == nil, let u = t.user, t.key == root { groups[root]!.user = u }
+        groups[root]!.turns.append(t)
+        groups[root]!.items.append(contentsOf: t.items)
+        if t.lastTs > groups[root]!.lastTs { groups[root]!.lastTs = t.lastTs }
     }
     return order.enumerated()
         .sorted { a, b in
@@ -53,8 +121,9 @@ private var outcomeBad: [String: String] { ["interrupted": tr("被停掉了", "S
 
 /// 这一块现在什么状态：正在安排 > 没处理完 > 等你选角色 > 派出去等批准 > 在跑 > 结论 / 出错 / 已回复
 func asThreadState(_ g: AssistantThread, _ st: AssistantState, task: TaskLookup = { _ in "" }) -> ThreadState {
-    if st.busy.contains(g.key) { return ThreadState(key: .run, label: tr("正在安排", "Arranging")) }
-    if st.orphans.contains(g.key) { return ThreadState(key: .bad, label: tr("没处理完", "Unfinished")) }
+    let memberIds = g.turns.isEmpty ? Set([g.key]) : Set(g.turns.map(\.key))
+    if memberIds.contains(where: { st.busy.contains($0) }) { return ThreadState(key: .run, label: tr("正在安排", "Arranging")) }
+    if memberIds.contains(where: { st.orphans.contains($0) }) { return ThreadState(key: .bad, label: tr("没处理完", "Unfinished")) }
     let resolved = Set(st.resolvedAsks)
     if g.items.contains(where: { $0.ask != nil && !resolved.contains($0.id) }) { return ThreadState(key: .ask, label: tr("等你选角色", "Pick a role")) }
     if g.items.contains(where: { askWaiting($0, st.messages) }) { return ThreadState(key: .ask, label: tr("等你回答", "Waiting for your answer")) }
@@ -62,11 +131,17 @@ func asThreadState(_ g: AssistantThread, _ st: AssistantState, task: TaskLookup 
     let open = g.items.filter { $0.dispatch != nil && !reported.contains($0.id) }
     if open.contains(where: { task($0.dispatch!.taskId) == "pending" }) { return ThreadState(key: .ask, label: tr("等你处理", "Waiting for you")) }
     if !open.isEmpty { return ThreadState(key: .run, label: tr("在跑", "Running")) }
+    let lastSettledItems = g.turns.isEmpty ? g.items : (g.turns.last(where: { !$0.items.isEmpty }) ?? g.turns.last!).items
+    if let turnLast = lastSettledItems.last(where: { $0.report != nil }) {
+        let o = turnLast.report!.outcome
+        return o == "done" ? ThreadState(key: .done, label: tr("有结论", "Concluded")) : ThreadState(key: .bad, label: outcomeBad[o] ?? tr("没办成", "Didn't get done"))
+    }
+    if lastSettledItems.contains(where: { $0.error == true }) { return ThreadState(key: .bad, label: tr("出错了", "Error")) }
     if let last = g.items.last(where: { $0.report != nil }) {
         let o = last.report!.outcome
         return o == "done" ? ThreadState(key: .done, label: tr("有结论", "Concluded")) : ThreadState(key: .bad, label: outcomeBad[o] ?? tr("没办成", "Didn't get done"))
     }
-    if g.items.contains(where: { $0.error == true }) { return ThreadState(key: .bad, label: tr("出错了", "Error")) }
+    if g.turns.isEmpty && g.items.contains(where: { $0.error == true }) { return ThreadState(key: .bad, label: tr("出错了", "Error")) }
     return ThreadState(key: .done, label: tr("已回复", "Replied"))
 }
 
@@ -94,10 +169,13 @@ func mutationId() -> String { "m-" + UUID().uuidString.lowercased() }
 
 // MARK: - ask_user 卡还在不在等你（服务端 src/work-items.ts askWaiting、web model.ts askWaiting 同口径）
 
-/// 卡还在等你：没在卡上提交、卡之后你也没再说过话（直接打字回答也算回了，卡照样能点）
+/// 卡还在等你：没在卡上提交、卡之后同一件事（或未显式归属别卡的新话）也没再说过话
 func askWaiting(_ m: AssistantMsg, _ msgs: [AssistantMsg]) -> Bool {
     guard let card = m.askUser, card.answer == nil else { return false }
-    return !msgs.contains { $0.role == "user" && $0.ts > m.ts }
+    let owner = m.threadId.flatMap { $0.isEmpty ? nil : $0 } ?? m.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? ""
+    return !msgs.contains { u in
+        u.role == "user" && (u.delivery?.isEmpty ?? true) && u.ts > m.ts && ((u.threadId?.isEmpty ?? true) || owner.isEmpty || u.threadId == owner)
+    }
 }
 
 // MARK: - 「了解情况」：主助手回答前问了哪些角色（/api/assistant 的 activity；老 daemon 没有这个字段 = 没问过谁）
@@ -132,12 +210,14 @@ struct ActivityGroups: Equatable, Sendable {
 func activityByThread(_ st: AssistantState?, now: Double = Date().timeIntervalSince1970 * 1000) -> ActivityGroups {
     let acts = st?.activity ?? []
     guard !acts.isEmpty else { return ActivityGroups(byThread: [:], other: []) }
-    let keys = Set((st?.messages ?? []).map { $0.role == "user" ? $0.id : ($0.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? $0.id) })
+    let msgs = st?.messages ?? []
+    let rootOf = threadParents(msgs)
+    let keys = Set(msgs.filter { $0.divider != true }.map { $0.role == "user" ? $0.id : ($0.replyTo.flatMap { $0.isEmpty ? nil : $0 } ?? $0.id) })
     var by: [String: [AssistantActivity]] = [:]
     var other: [AssistantActivity] = []
     for a in acts {
         if a.replyTo.isEmpty || !keys.contains(a.replyTo) { if otherInWindow(a, now) { other.append(a) }; continue }
-        by[a.replyTo, default: []].append(a)
+        by[rootOf(a.replyTo), default: []].append(a)
     }
     return ActivityGroups(byThread: by.mapValues(byStart), other: byStart(other))
 }

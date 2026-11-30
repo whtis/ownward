@@ -4,6 +4,7 @@ import { t } from "../i18n.ts";
 import { roles, rolesError, rolesLoading, loadRoles, NEW_ROLE_ITEM, setRoleCreationPrefill } from "../roles/store.ts";
 import { lazyPage } from "../lazy.tsx";
 import type { RolesPane as RolesPaneType } from "../roles/RolesPane.tsx";
+import type { OnboardingCard as OnboardingCardType } from "../onboarding/OnboardingCard.tsx";
 import { navigate, route } from "../router.ts";
 import { assistantName } from "../state/assistant-name.ts";
 import { pendingDecisions } from "../state/decisions.ts";
@@ -16,6 +17,8 @@ import { createSessionStore, loadRoleEntry } from "./store.ts";
 import type { RoleSessionsResponse } from "./types.ts";
 
 const RolesPane = lazyPage<Parameters<typeof RolesPaneType>[0]>(() => import("../roles/RolesPane.tsx").then((module) => module.RolesPane));
+const OnboardingPane = lazyPage<Parameters<typeof OnboardingCardType>[0]>(() => import("../onboarding/OnboardingCard.tsx").then((module) => module.OnboardingCard));
+const ONBOARDING_ITEM = "onboarding";
 const directorySessions = createSessionStore();
 type Focus = { kind: "role" | "attention" | "session"; id: string } | { kind: "manage" | "heading" | "create" };
 type ListPosition = { query: string; scroll: number; focus?: Focus };
@@ -38,6 +41,7 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
   const catalogReady = roles.value !== null && !rolesLoading.value && !rolesError.value;
   const searchMiss = !!searchName && catalogReady && !matches.length;
   const managedItem = origin.item === NEW_ROLE_ITEM ? origin.item : null;
+  const onboardingOpen = origin.item === ONBOARDING_ITEM;
 
   // 异步返回前地址可能已经被键盘、浏览器后退或另一角色换掉。
   useLayoutEffect(() => () => { request.current?.abort(); setRoleCreationPrefill(null); }, []);
@@ -115,9 +119,12 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
     navigate({ item: NEW_ROLE_ITEM, drawer: null, turn: null });
   }
   const name = items.find((role) => role.key === `role:${selected?.slice("role-chat:".length)}`)?.name;
-  return <main ref={page} class="nx-main nx-roles-page" data-selected={selected || managedItem ? "true" : undefined} aria-labelledby={managedItem ? "nx-item-title" : selected ? "nx-role-chat-title" : "nx-roles-title"}>
+  return <main ref={page} class="nx-main nx-roles-page" data-selected={selected || managedItem || onboardingOpen ? "true" : undefined} aria-labelledby={managedItem ? "nx-item-title" : selected ? "nx-role-chat-title" : "nx-roles-title"}>
     <aside class="nx-role-list nx-roles-directory" aria-labelledby="nx-roles-title">
-      <header class="nx-rw-sidebar-head"><h1 id="nx-roles-title">{t("角色")}</h1></header>
+      <header class="nx-rw-sidebar-head">
+        <h1 id="nx-roles-title">{t("角色")}</h1>
+        <button type="button" class="nx-btn sm ghost" data-act="open-onboarding" title={t("扫描本机 CLI 与导入历史项目记忆")} onClick={() => navigate({ tab: "roles", item: ONBOARDING_ITEM, drawer: null, turn: null })}>{t("导入历史")}</button>
+      </header>
       <div class="nx-rw-role-tools">
         <label class="nx-rw-search"><input type="search" value={query} placeholder={t("搜索角色")} aria-label={t("搜索角色")} onInput={(e) => { request.current?.abort(); setStatus(null); setQuery(e.currentTarget.value); }} /></label>
         <button type="button" class="nx-btn ghost" data-role-manage onClick={() => openWork("roles", { kind: "manage" })}>{t("管理角色")}</button>
@@ -132,7 +139,8 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
       </div>
     </aside>
     <div class="nx-rw-center">
-      {managedItem ? <RolesPane key={managedItem} itemId={managedItem} />
+      {onboardingOpen ? <div class="nx-ob-page-wrap"><OnboardingPane mode="page" onDismiss={() => navigate({ tab: "roles", item: null })} onImported={() => reloadRoles()} /></div>
+        : managedItem ? <RolesPane key={managedItem} itemId={managedItem} />
         : selected ? <RoleChat itemId={selected} initial={initial} name={name} onOpen={(id) => openWork(id, { kind: "session", id: id.startsWith("role:") ? "profile" : id.startsWith("new:") ? "new-session" : id === initial?.roles.find((r) => `role-chat:${r.roleId}` === selected)?.activeTaskId ? "continue-active" : id })} />
         : <p class="nx-state">{t("选择角色查看会话")}</p>}
     </div>

@@ -14,7 +14,7 @@ import { lazyPage } from "../lazy.tsx";
 import { daemonState, inboxRev } from "../state.ts";
 import { pendingDecisions } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
-import { setFilter, workError, workItems } from "../state/work.ts";
+import { setGroupMode, setSidebarGroupOpen, workError, workItems } from "../state/work.ts";
 import { ageText, currentTimeZone, durationText, formatTime } from "../time.ts";
 import type { ActionView } from "../types.ts";
 import { Card, SectionHead } from "./bits.tsx";
@@ -150,8 +150,8 @@ export function Schedule() {
   );
 }
 
-/** 项目跨角色：复用全局工作列表的精确项目筛选，不猜哪个角色负责。 */
-function openProject(r: ProjectRow) { setFilter({ query: "", project: r.name, role: "", mode: "all" }); navigate({ tab: "work", item: "work-library" }); }
+/** 项目跨角色：切侧栏到「项目」视角并展开该项目二级组，右侧稳定保留主对话。 */
+function openProject(r: ProjectRow) { setGroupMode("project"); setSidebarGroupOpen(`project:${r.name}`, true); navigate({ tab: "work", item: "assistant" }); }
 
 export function Projects() {
   const [open, setOpen] = useState(false);
@@ -269,7 +269,7 @@ function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: {
   return (
     <nav class="nx-td-strip" aria-label={t("快捷入口")}>
       {showWork && (
-        <button type="button" class="nx-td-pill" data-link="work" data-tone={workNeeds > 0 ? "attention" : "running"} onClick={() => navigate({ tab: "work", item: "work-library" })}>
+        <button type="button" class="nx-td-pill" data-link="work" data-tone={workNeeds > 0 ? "attention" : "running"} onClick={() => { setGroupMode("status"); navigate({ tab: "work", item: "assistant" }); }}>
           <span class="nx-td-pill-dot" aria-hidden="true" />
           <span class="nx-td-pill-k">{t("工作")}</span>
           <span class="nx-td-pill-v">{workParts.join(dot)}</span>

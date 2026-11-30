@@ -1,7 +1,7 @@
 // ask_user 卡的纯逻辑（AskUserCard.tsx 用）：推荐项预选、单选换 / 多选开关、能不能提交、发给主助手的「问题 → 选择」
 import { expect, test } from "bun:test";
 import type { AssistantAskUser } from "../types.ts";
-import { askAnswerText, askComplete, askInitialPicks, askPickList, askToggle } from "./ask-model.ts";
+import { askAnswerText, askComplete, askInitialPicks, askPickList, askToggle, parseAskPicksFromText, resolveSessionAskAnswer } from "./ask-model.ts";
 
 const o = (label: string, recommended = false) => ({ label, description: `${label} 的说明`, ...(recommended ? { recommended: true as const } : {}) });
 const CARD: AssistantAskUser = { id: "ask-1", modelInput: true, questions: [
@@ -29,4 +29,36 @@ test("发给主助手的那句：编号「问题 → 选择」，没选的写按
   expect(askAnswerText(CARD, [{ id: "q1", labels: ["三端一起"] }, { id: "q2", labels: ["预发布", "先不上"] }])).toBe(
     "我的选择：\n1. 改动范围多大？ → 三端一起\n2. 怎么上线？ → 预发布、先不上\n3. 要不要补测试？ → 没选，按默认");
   expect(askAnswerText(CARD, [{ id: "q2", labels: ["预发布", "先不上"] }], (k) => k, ", ")).toContain("预发布, 先不上");
+});
+
+test("会话问题卡作答还原：精确解析点选（含带顿号的选项文案），自由打字回复标记 freeform 只读", () => {
+  const tricky: AssistantAskUser = {
+    id: "ask-tricky",
+    questions: [
+      { id: "q1", question: "沉淀深度怎么定？", multiSelect: true, options: [
+        { label: "自动发现项目、秒建角色", description: "", recommended: true },
+        { label: "后台提炼画像", description: "" },
+      ] },
+      { id: "q2", question: "形态？", options: [{ label: "内嵌卡", description: "", recommended: true }, { label: "弹窗", description: "" }] },
+    ],
+  };
+  const formatted = askAnswerText(tricky, [{ id: "q1", labels: ["自动发现项目、秒建角色", "后台提炼画像"] }]);
+  expect(parseAskPicksFromText(tricky, formatted)).toEqual([{ id: "q1", labels: ["自动发现项目、秒建角色", "后台提炼画像"] }]);
+  expect(parseAskPicksFromText(tricky, "cli 1\n形态 2")).toBeNull();
+
+  const baseMsgs = [
+    { role: "user", text: "给个方案", ts: "2026-11-30T02:00:00Z" },
+    { role: "assistant", text: "方案正文", ts: "2026-11-30T02:01:00Z" },
+    { role: "tool", name: "AskUserQuestion", text: "1. 沉淀深度怎么定？", ts: "2026-11-30T02:01:00Z" },
+  ];
+  expect(resolveSessionAskAnswer(tricky, baseMsgs, 2)).toBeUndefined();
+  expect(resolveSessionAskAnswer(tricky, [...baseMsgs, { role: "user", text: formatted, ts: "2026-11-30T02:02:00Z" }], 2)).toEqual({
+    ts: "2026-11-30T02:02:00Z",
+    picks: [{ id: "q1", labels: ["自动发现项目、秒建角色", "后台提炼画像"] }],
+  });
+  expect(resolveSessionAskAnswer(tricky, [...baseMsgs, { role: "user", text: "选第一个就行", ts: "2026-11-30T02:03:00Z" }], 2)).toEqual({
+    ts: "2026-11-30T02:03:00Z",
+    picks: [],
+    freeform: true,
+  });
 });

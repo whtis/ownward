@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import type { CcMessage, CcSessionMeta } from "./cc-sessions.ts";
 import { agyRootDir } from "./host-homes.ts";
 import { isWithinDataDir } from "./internal-path.ts";
+import { formatAskToolBrief, normalizeAskQuestions, unquoteTranscriptToolArgs } from "./ask-questions.ts";
 import { normalizeAgyToolCall } from "./providers/agy/protocol.ts";
 import { unwrapAgyUserContent } from "./providers/agy/transcript.ts";
 import { humanText, sessionTitle } from "./session-head.ts";
@@ -553,23 +554,11 @@ export function agySessionPath(stableId: string, root = agyRootDir()): string {
   throw new Error("Antigravity 会话不存在（刷新后再试）");
 }
 
-function unquoteArg(value: unknown): unknown {
-  if (typeof value !== "string") return value;
-  const trimmed = value.trim();
-  if ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) || (trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}"))) {
-    try { return JSON.parse(trimmed); } catch { /* raw string */ }
-  }
-  return value;
-}
-
-function normalizeTranscriptToolArgs(rawArgs: unknown): Record<string, unknown> {
-  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) out[k] = unquoteArg(v);
-  return out;
-}
-
 function agyToolBrief(input: Record<string, unknown>): string {
+  if (Array.isArray(input.questions)) {
+    const qs = normalizeAskQuestions(input);
+    if (qs) return formatAskToolBrief(qs);
+  }
   const v = input.command || input.file_path || input.path || input.pattern || input.url
     || input.query || input.toolSummary || input.Prompt || input.Description || "";
   return String(v).replace(/\s+/g, " ").slice(0, 160);
@@ -611,11 +600,20 @@ export function readAgyMessages(path: string, after = 0): { messages: CcMessage[
         messages.push({ role: "assistant", text: e.content.trim().slice(0, 4000), ...(ts ? { ts } : {}) });
       }
       if (Array.isArray(e.tool_calls)) {
-        for (const call of e.tool_calls) {
+        for (let idx = 0; idx < e.tool_calls.length; idx++) {
+          const call = e.tool_calls[idx];
           if (!call || typeof call !== "object") continue;
-          const args = normalizeTranscriptToolArgs(call.args);
+          const args = unquoteTranscriptToolArgs(call.args);
           const norm = normalizeAgyToolCall(call.name, args);
-          messages.push({ role: "tool", name: norm.toolName, text: agyToolBrief(norm.input), ...(ts ? { ts } : {}) });
+          const askQuestions = norm.toolName === "AskUserQuestion" ? normalizeAskQuestions(norm.input) : null;
+          const askId = typeof call.id === "string" && call.id.trim() ? call.id.trim().slice(0, 128) : `agy-ask-${e.step_index ?? messages.length}-${idx}`;
+          messages.push({
+            role: "tool",
+            name: norm.toolName,
+            text: askQuestions ? formatAskToolBrief(askQuestions) : agyToolBrief(norm.input),
+            ...(askQuestions ? { askUser: { id: askId, questions: askQuestions } } : {}),
+            ...(ts ? { ts } : {}),
+          });
         }
       }
     } else if (e?.type === "GENERIC" && e?.error) {

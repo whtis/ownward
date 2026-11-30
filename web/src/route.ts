@@ -53,6 +53,14 @@ export function parseRoute(search: string): Route {
   const tabV: Tab = tab === "calendar" ? "today" : isTab(tab) ? tab : DEFAULT_TAB;
   const calendar = tabV === "today" && (tab === "calendar" || q.get("todayView") === "calendar");
   if (tabV === "work" && item === "assistant-today") return parseRoute("?tab=today");
+  if (tabV === "work" && item === "work-library") {
+    const next = new URLSearchParams();
+    next.set("tab", "work");
+    next.set("item", "assistant");
+    const vetKeep = (q.get("vet") || "").trim();
+    if (/^[\w.:-]{1,80}$/.test(vetKeep)) next.set("vet", vetKeep);
+    return parseRoute(`?${next.toString()}`);
+  }
   // path 是 vault 相对路径：去掉开头的 /、拒绝 .. 段（服务端还会再校验一遍，这里只是不把明显的坏值放进 signal）
   const pathRaw = (q.get("path") || "").trim().replace(/^\/+/, "");
   const path = tabV === "notes" && pathRaw && !pathRaw.split("/").includes("..") ? pathRaw.slice(0, 500) : null;
@@ -146,7 +154,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
 export type Whence = { from: Route; depth: number; via: string };
 
 const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: "角色", sources: "来源", notes: "笔记", settings: "设置" };
-const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观", roles: "角色", dir: "新建", draft: "新建", pr: "PR", today: "今日", library: "全部", "role-chat": "角色会话" };
+const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观", roles: "角色", dir: "新建", draft: "新建", pr: "PR", today: "今日", "role-chat": "角色会话" };
 /** 一个地址叫什么（来处的名字）：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名 */
 export function placeOf(r: Route): string {
   return r.tab === "work" ? PANE_PLACE[paneKind(r.item) || ""] || "收件箱" : r.todayView === "calendar" ? "日历" : PLACE[r.tab];

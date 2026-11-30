@@ -2,6 +2,21 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.1.0] — 2026-11-30
+
+### Onboarding & Historical Session Importer
+
+- **CLI setup wizard & multi-depth session importer**: added a guided onboarding flow accessible from the welcome card, Roles page, and **Settings → General**. Probes local CLI engines (`claude`, `codex`, `agy`) with one-click primary selection or installation, scans Git-backed past sessions across `~/.claude`, `~/.codex`, and `~/.gemini/antigravity-cli`, and imports discovered repositories into project roles at three selectable depths (**Roles & index only**, **Distill core memory**, or **Full work-log archive**).
+
+### Main Assistant & Multi-Matter Continuation
+
+- **One matter per card & inline follow-ups**: grouped main-assistant conversations by matter across Web, iOS, Android, and Feishu DM instead of splitting every follow-up into a separate card. Cards now include a **Follow up** action that mounts a `Continuing: …` context bar above the composer (preserving image attachments, slash commands, and per-card drafts), automatically merge `ask_user` answers, role-picker choices, `follow_task` dispatches, and semantic `thread_id` continuations into the root card, and auto-collapse earlier settled turns while keeping errors and pending states visible.
+
+### Workbench Sidebar & Antigravity (`agy`) Fixes
+
+- **In-place two-level sidebar grouping**: replaced the full-screen matter library jump with an in-place two-level collapsible matter tree in the left sidebar, supporting instant grouping switches (**Status / Project / Role** via `⌘G`), inline **Load earlier** expansion, and dedicated collapsible sections for automated shifts.
+- **Preserve preceding plan text on `ask_question` & session question cards**: fixed Antigravity (`agy acp`) sessions so plan or context text emitted before a built-in `ask_question` tool call is preserved rather than overwritten, and unified interactive question card rendering across session chat, observe view, and mobile feeds.
+
 ## [4.0.1] — 2026-11-29
 
 ### Permissions & Approval UX

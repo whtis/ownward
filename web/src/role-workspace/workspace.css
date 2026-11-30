@@ -113,9 +113,6 @@
 .nx-rw-notice { color: var(--danger); }
 .nx-rw-load-more { display: flex; margin: 12px auto; }
 .nx-rw-center .nx-rw-drawer-backdrop { position: absolute; inset: 0; z-index: 34; border: 0; background: color-mix(in srgb, var(--text-primary) 12%, transparent); }
-.nx-role-workspace .nx-work-library { flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
-.nx-role-workspace .nx-work-library > .nx-list { display: flex; position: static; width: 100%; max-width: none; height: 100%; min-height: 0; transform: none; animation: none; border-right: 0; box-shadow: none; }
-.nx-role-workspace .nx-work-library .nx-list-scroll { min-height: 0; }
 .nx-rw-context { display: flex; align-items: center; flex: none; gap: 8px; padding: 8px 24px; border-bottom: 1px solid var(--border-subtle); font-size: 12px; line-height: 1.5; color: var(--text-tertiary); }
 .nx-rw-context strong { flex: none; font-weight: 500; color: var(--text-secondary); }
 .nx-rw-context > span { flex: 1; }

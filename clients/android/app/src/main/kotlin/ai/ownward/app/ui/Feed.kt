@@ -36,7 +36,7 @@ fun FeedItem.shifted(by: Int): FeedItem = if (by == 0) this else when (this) {
 }
 
 fun foldToolRuns(msgs: List<DevMsg>, minRun: Int = 3): List<FeedItem> {
-    fun foldable(i: Int) = msgs[i].role == "tool" && msgs[i].name != "image"
+    fun foldable(i: Int) = msgs[i].role == "tool" && msgs[i].name != "image" && msgs[i].name != "AskUserQuestion" && msgs[i].name != "ask_question"
     val out = ArrayList<FeedItem>(msgs.size)
     var i = 0
     while (i < msgs.size) {

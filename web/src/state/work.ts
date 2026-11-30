@@ -25,6 +25,20 @@ export const groupMode = signal<GroupMode>(readLS(GROUP_KEY, (v): v is GroupMode
 export function setGroupMode(m: GroupMode) { groupMode.value = m; writeLS(GROUP_KEY, m); }
 export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : groupMode.value === "project" ? "role" : "status");
 
+/** V4 宽侧栏二级折叠组的开合（已完成·更早 / 自动例行 / 各项目与角色组，默认折叠） */
+const SB_OPEN_KEY = "ownward-v4-sb-groups";
+export const sidebarGroupsOpen = signal<Record<string, boolean>>(readLS(SB_OPEN_KEY, (v): v is Record<string, boolean> => !!v && typeof v === "object" && !Array.isArray(v), {}));
+export const isSidebarGroupOpen = (key: string, defaultOpen = false): boolean => sidebarGroupsOpen.value[key] ?? defaultOpen;
+export function setSidebarGroupOpen(key: string, open: boolean) {
+  if (isSidebarGroupOpen(key, false) === open && key in sidebarGroupsOpen.value) return;
+  const next = { ...sidebarGroupsOpen.value, [key]: open };
+  sidebarGroupsOpen.value = next;
+  writeLS(SB_OPEN_KEY, next);
+}
+export function toggleSidebarGroup(key: string, defaultOpen = false) {
+  setSidebarGroupOpen(key, !isSidebarGroupOpen(key, defaultOpen));
+}
+
 /** 组的开合：没记过的按默认（已完成、7 天没动静的 PR 折叠，其余展开） */
 const OPEN_KEY = "ownward-next-work-groups-open";
 export const groupsOpen = signal<Record<string, boolean>>(readLS(OPEN_KEY, (v): v is Record<string, boolean> => !!v && typeof v === "object" && !Array.isArray(v), {}));
@@ -80,7 +94,7 @@ export function setWorkItems(p: unknown) {
   const d = p as WorkItemsPayload;
   if (!d || !Array.isArray(d.items)) return;
   workItems.value = d; workError.value = ""; clearStale();
-  if (listFilter.value.mode === "all" || listFilter.value.query.trim()) void refreshRecent();
+  if (recentLoaded.value || listFilter.value.mode === "all" || listFilter.value.query.trim()) void refreshRecent();
 }
 
 /** 手里已经有一份看板、这次刷新失败：不能不吭声地摆旧数据（规则 9 / 评审 L2）。workStale 非空 = 列表顶上那条「可能过期，正在重试」；
@@ -107,15 +121,23 @@ async function doRefreshWork() {
   }
 }
 
+export const recentLoaded = signal(false);
+export const recentLoading = signal(false);
 let recentAt = 0, recentInflight: Promise<void> | null = null;
-/** 「全部」模式才拉；SSE work 一推就跟着刷，但 5 秒内不重复拉（一次 recent 要读每个会话的尾部） */
+/** 按需拉取更早历史（点开侧栏「已完成·更早」/「自动例行」或切项目/角色视角时触发）；SSE work 一推就跟着刷，5 秒内防抖 */
 export function refreshRecent(force = false): Promise<void> {
   if (recentInflight) return recentInflight;
-  if (!force && Date.now() - recentAt < 5_000) return Promise.resolve();
-  recentInflight = getJSON<DevRecentItem[]>("/api/dev/recent").then((r) => { recent.value = Array.isArray(r) ? r : []; recentAt = Date.now(); })
+  if (!force && recentLoaded.value && Date.now() - recentAt < 5_000) return Promise.resolve();
+  recentLoading.value = true;
+  recentInflight = getJSON<DevRecentItem[]>("/api/dev/recent")
+    .then((r) => { recent.value = Array.isArray(r) ? r : []; recentAt = Date.now(); recentLoaded.value = true; })
     .catch((e) => { toast(`会话列表没拉到：${(e as ApiError).message}`, "bad"); })
-    .finally(() => { recentInflight = null; });
+    .finally(() => { recentLoading.value = false; recentInflight = null; });
   return recentInflight;
+}
+/** 仅供单测重置按需历史加载标记 */
+export function resetRecentStateForTests() {
+  recent.value = []; recentLoaded.value = false; recentLoading.value = false; recentAt = 0;
 }
 
 export function setFilter(patch: Partial<ListFilter>) {

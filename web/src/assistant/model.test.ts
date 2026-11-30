@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, elapsedText, questionHead, reportFold, runningRoles, askWaiting } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, questionHead, reportFold, runningRoles, askWaiting, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -183,6 +183,107 @@ describe("ask_user 卡还在不在等你（src/work-items.ts askWaiting 同口�
     }
     const answered = { messages: st().messages.map((x) => x.askUser ? { ...x, askUser: { ...card, answer: { msgId: "u8", ts: iso(NOW), picks: [] } } } : x) };
     expect(asThreadState(asThreads(answered).find((x) => x.key === "u7")!, answered)).toEqual({ key: "done", label: "已回复" });
+    // 并行在另一张卡片上点「接着说」（带显式 threadId 指向别卡）：不把这张 ask_user 卡顶掉
+    const otherCardMsg = st([m("u-other", "user", NOW - 0.5 * H, { threadId: "u1" })]);
+    expect(askWaiting(otherCardMsg.messages[1], otherCardMsg.messages)).toBe(true);
     expect(askWaiting(m("a0", "assistant", NOW), [])).toBe(false);
+  });
+});
+
+// 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
+// 多事并行时「一件事一张卡」——显式 threadId、主会话识别 threadId、ask_user 作答、follow_task 同 taskId 全部归入原卡片根，且子轮 consult 挂回根卡
+describe("一件事一张卡（多轮续聊归并与折叠）", () => {
+  const askCard = { id: "ask-src", modelInput: true as const, questions: [{ id: "q1", question: "来源？", options: [{ label: "本地库", description: "x" }, { label: "远端库", description: "y" }] }] };
+  const MULTI: AssistantState = {
+    busy: [], orphans: [], resolvedAsks: [],
+    messages: [
+      // 事项 1（二级折叠）：先问方案 → 图标插队 → 续聊拍板派工
+      m("m1", "user", NOW - 3 * H, { text: "手头事项放侧边栏加二级分类更丝滑？" }),
+      m("a1", "assistant", NOW - 2.9 * H, { replyTo: "m1", text: "轻量二级折叠方案，对味说一声就改" }),
+      // 事项 2（图标）：派工并先回结论，之后追问选方案 A（follow_task 同 taskId 自动归并）
+      m("m2", "user", NOW - 2.5 * H, { text: "绘制新版图标" }),
+      m("a2", "assistant", NOW - 2.4 * H, { replyTo: "m2", dispatch: { taskId: "t-icon", roleName: "ownward Owner", mode: "new" } }),
+      m("r2", "assistant", NOW - 1.5 * H, { replyTo: "m2", reportFor: "a2", report: { taskId: "t-icon", outcome: "done" } }),
+      // 事项 3（ask_user）：答卡后派工（answers.askId 自动归并）
+      m("m3", "user", NOW - 2 * H, { text: "群消息问答页" }),
+      m("a3", "assistant", NOW - 1.9 * H, { replyTo: "m3", askUser: askCard, text: "请选择来源" }),
+      m("m3-ans", "user", NOW - 1.8 * H, { text: "我的选择：本地库", answers: { askId: "ask-src", picks: [{ id: "q1", labels: ["本地库"] }] } }),
+      m("a3-go", "assistant", NOW - 1.7 * H, { replyTo: "m3-ans", dispatch: { taskId: "t-src", roleName: "工具链", mode: "new" } }),
+      // 续事项 1（显式 threadId=m1）：拍板开工 → 沉到后面
+      m("m1-go", "user", NOW - 0.8 * H, { text: "可以开始改", threadId: "m1" }),
+      m("a1-go", "assistant", NOW - 0.7 * H, { replyTo: "m1-go", threadId: "m1", dispatch: { taskId: "t-fold", roleName: "ownward Owner", mode: "new" } }),
+      // 续事项 2（未带 threadId，靠 follow_task 同 taskId=t-icon 自动归并到 m2）
+      m("m2-pick", "user", NOW - 0.4 * H, { text: "选方案 A 落四端" }),
+      m("a2-pick", "assistant", NOW - 0.3 * H, { replyTo: "m2-pick", dispatch: { taskId: "t-icon", roleName: "ownward Owner", mode: "follow" } }),
+    ],
+    activity: [act("cons-sub", "m1-go", -45, { state: "answered" })],
+  };
+
+  test("三件事各自聚成一张卡、按最新动静排序；首问保留原题，子轮与了解情况全部归位", () => {
+    const th = asThreads(MULTI);
+    expect(th.map((g) => g.key)).toEqual(["m3", "m1", "m2"]);
+    const g1 = th.find((g) => g.key === "m1")!;
+    expect(g1.user?.text).toBe("手头事项放侧边栏加二级分类更丝滑？");
+    expect(g1.turns.map((t) => t.key)).toEqual(["m1", "m1-go"]);
+    expect(g1.items.map((x) => x.id)).toEqual(["a1", "a1-go"]);
+    expect(asThreadState(g1, MULTI, (id) => (id === "t-fold" ? "running" : ""))).toEqual({ key: "run", label: "在跑" });
+
+    const g2 = th.find((g) => g.key === "m2")!;
+    expect(g2.turns.map((t) => t.key)).toEqual(["m2", "m2-pick"]);
+    expect(asThreadState(g2, MULTI, (id) => (id === "t-icon" ? "running" : ""))).toEqual({ key: "run", label: "在跑" });
+
+    const g3 = th.find((g) => g.key === "m3")!;
+    expect(g3.turns.map((t) => t.key)).toEqual(["m3", "m3-ans"]);
+    expect(activityByThread(MULTI, NOW).byThread.get("m1")?.map((a) => a.id)).toEqual(["cons-sub"]);
+    expect(activityByThread(MULTI, NOW).other).toEqual([]);
+  });
+
+  test("多轮状态与前序折叠：子轮出错不许被旧结论盖住，前序失败轮不自动折叠（规则 12）", () => {
+    const errFollow: AssistantState = {
+      messages: [
+        m("u1", "user", NOW - 2 * H),
+        m("d1", "assistant", NOW - 1.9 * H, { replyTo: "u1", dispatch: { taskId: "t1", mode: "new" } }),
+        m("r1", "assistant", NOW - 1.5 * H, { replyTo: "u1", reportFor: "d1", report: { taskId: "t1", outcome: "done" } }),
+        m("u2", "user", NOW - 0.5 * H, { threadId: "u1" }),
+        m("e2", "assistant", NOW - 0.4 * H, { replyTo: "u2", threadId: "u1", error: true, text: "没追加进去" }),
+      ],
+    };
+    const [g] = asThreads(errFollow);
+    expect(asThreadState(g, errFollow)).toEqual({ key: "bad", label: "出错了" });
+    expect(turnAutoFoldable(g.turns[0], errFollow, true)).toBe(true);
+    expect(turnFoldSummary(g.turns[0])).toMatchObject({ status: "有结论" });
+    expect(turnAutoFoldable(g.turns[1], errFollow, false)).toBe(false);
+
+    // 若第 1 轮出错、第 2 轮重试成功：整卡恢复 done，但第 1 轮因为带 error 不自动折没
+    const recovered: AssistantState = {
+      messages: [
+        m("u1", "user", NOW - 2 * H),
+        m("e1", "assistant", NOW - 1.9 * H, { replyTo: "u1", error: true, text: "Runner 忙" }),
+        m("u2", "user", NOW - 0.5 * H, { threadId: "u1" }),
+        m("a2", "assistant", NOW - 0.4 * H, { replyTo: "u2", threadId: "u1", text: "已处理好" }),
+      ],
+    };
+    const [gr] = asThreads(recovered);
+    expect(asThreadState(gr, recovered)).toEqual({ key: "done", label: "已回复" });
+    expect(turnAutoFoldable(gr.turns[0], recovered, true)).toBe(false);
+  });
+
+  test("currentConversation：分隔线后回来的结论若挂在多轮卡片的第 2 轮上，整张旧卡（含初问）一起带入", () => {
+    const msgs: AssistantMsg[] = [
+      m("o-other", "user", NOW - 5 * H),
+      m("o-other-a", "assistant", NOW - 4.9 * H, { replyTo: "o-other" }),
+      m("o1", "user", NOW - 4 * H, { text: "初问方案" }),
+      m("oa1", "assistant", NOW - 3.9 * H, { replyTo: "o1", text: "方案详情" }),
+      m("o2", "user", NOW - 3.5 * H, { text: "可以开始改", threadId: "o1" }),
+      m("oa2", "assistant", NOW - 3.4 * H, { replyTo: "o2", threadId: "o1", dispatch: { taskId: "t-pre", mode: "new" } }),
+      m("dv", "assistant", NOW - 2 * H, { divider: true, text: "—— 新对话 ——" }),
+      m("or2", "assistant", NOW - H, { replyTo: "o2", reportFor: "oa2", report: { taskId: "t-pre", outcome: "done" } }),
+    ];
+    const conv = currentConversation(msgs);
+    const th = asThreads({ messages: conv.messages });
+    expect(th.map((x) => x.key)).toEqual(["o1"]);
+    expect(th[0].user?.text).toBe("初问方案");
+    expect(th[0].turns.map((t) => t.key)).toEqual(["o1", "o2"]);
+    expect(conv.earlier).toBe(2);
   });
 });

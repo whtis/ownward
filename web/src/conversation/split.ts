@@ -22,9 +22,11 @@ export function splitConversation(msgs: Msg[] | null | undefined, running = fals
   const isFailure = (m: Msg) => m.role === "system" && (m.name === "error"
     || (!m.name && (/^(⚠️|⛔|⌛)/.test(m.text || "") || /本轮失败|进程退出 \(code -?\d+\)/.test(m.text || ""))));
   const isDivider = (m: Msg) => m.role === "system" && (m.name === "handoff" || m.name === "fork");
-  // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界：汇报前 agent 那句「已在后台跑」算这一段的输出
+  // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界：汇报前 agent 那句「已在后台跑」算这一段的输出；
+  // 结构化提问（AskUserQuestion）同样是面向用户的内容而非后台过程工具：提问前输出的方案正文必须留在主对话
   const isBg = (m: Msg) => m.role === "system" && m.name === "background";
-  const isBoundary = (m: Msg) => isUser(m) || isFailure(m) || isBg(m);
+  const isAskTool = (m: Msg) => m.role === "tool" && (m.name === "AskUserQuestion" || m.name === "ask_question");
+  const isBoundary = (m: Msg) => isUser(m) || isFailure(m) || isBg(m) || isAskTool(m);
   const segs: Building[] = [];
   let cur: Building | null = null;
   for (let i = 0; i < list.length; i++) {
@@ -43,7 +45,7 @@ export function splitConversation(msgs: Msg[] | null | undefined, running = fals
       continue;
     }
     if (m.role === "tool") {
-      if (m.name === "image") { cur.main.push(i); continue; }
+      if (m.name === "image" || isAskTool(m)) { cur.main.push(i); continue; }
       cur.tools++;
       if (isToolError(m)) cur.errors++;
       cur.process.push(i);

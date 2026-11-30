@@ -36,18 +36,22 @@ describe("foldToolRuns", () => {
     expect(flatten(feed)).toEqual(msgs);
   });
 
-  test("图片行断开一段执行，且顺序原样不动", () => {
+  test("图片行与提问卡断开一段执行，且顺序原样不动", () => {
     const msgs = [
       tool("Read", "1"), tool("Read", "2"), tool("Read", "3"),
       image(),
       tool("Edit", "4"), tool("Edit", "5"), tool("Edit", "6"),
+      tool("AskUserQuestion", "选哪个？"),
+      tool("Bash", "7"), tool("Bash", "8"), tool("Bash", "9"),
     ];
     const feed = foldToolRuns(msgs);
-    expect(feed.length).toBe(3);
+    expect(feed.length).toBe(5);
     expect(feed[0].msgs.length).toBe(3);
     expect(feed[1].msg.name).toBe("image");
     expect(feed[2].msgs.length).toBe(3);
-    expect(flatten(feed)).toEqual(msgs); // 图片没有被挪到组后面
+    expect(feed[3].msg.name).toBe("AskUserQuestion");
+    expect(feed[4].msgs.length).toBe(3);
+    expect(flatten(feed)).toEqual(msgs); // 图片与提问卡没有被挪到组后面
   });
 
   test("index 唯一且递增——重复 key 会让展开态串到别人身上", () => {
@@ -198,6 +202,15 @@ describe("splitConversation", () => {
     const msgs = [user("截个图"), tool("Bash", "screencapture"), image(), assistant("截好了")];
     const segs = splitConversation(msgs);
     expect(segs[0].main).toEqual([0, 2, 3]);
+    expect(segs[0].tools).toBe(1);
+    invariant(msgs, segs);
+  });
+
+  test("结构化提问是内容且为分界：提问前的正式方案正文与 AskUserQuestion 一起留在主对话，早先旁白与后台工具仍进过程", () => {
+    const msgs = [user("出个方案"), assistant("我先读一下代码"), tool("Read", "src/a.ts"), assistant("完整 60 行正式方案正文"), tool("AskUserQuestion", "1. 选哪个？")];
+    const segs = splitConversation(msgs);
+    expect(segs[0].main).toEqual([0, 3, 4]);
+    expect(segs[0].process).toEqual([1, 2]);
     expect(segs[0].tools).toBe(1);
     invariant(msgs, segs);
   });

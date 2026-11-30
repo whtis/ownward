@@ -53,6 +53,33 @@
 .nx-as-block[data-state="ask"] { border-color: color-mix(in srgb, var(--attention) 45%, var(--border-subtle)); }
 /* 从别处跳进来定位的那一块：边框加深一档，不画左缘彩条（DESIGN §6 / §13） */
 .nx-as-block[data-focus="true"] { border-color: var(--border-strong); }
+.nx-as-block[data-continuing="true"] { border-color: var(--accent); }
+/* 一件事多轮对话：卡头轮数、前序收口轮次折叠条、轮间分隔、输入框上方「正在续」引用条 */
+.nx-as-rounds { padding: 0 5px; border-radius: 4px; background: var(--surface-2); color: var(--text-tertiary); font-size: 11px; line-height: 18px; }
+.nx-as-cont[data-on="true"] { color: var(--accent); background: var(--accent-soft); }
+.nx-as-tail { padding-top: 4px; border-top: 1px solid var(--border-subtle); }
+.nx-as-turn-fold {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 30px; padding: 5px 10px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--surface-2);
+  font: inherit; font-size: 12.5px; color: var(--text-secondary); text-align: left; cursor: pointer;
+}
+.nx-as-turn-fold:hover { background: var(--surface-hover); }
+.nx-as-turn-fold:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.nx-as-turn-tag { flex: none; font-weight: 500; color: var(--text-tertiary); }
+.nx-as-turn-q { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-primary); }
+.nx-as-turn-st { flex: none; margin-left: auto; font-size: 11.5px; color: var(--text-tertiary); }
+.nx-as-turn-sep { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-tertiary); }
+.nx-as-replying {
+  display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 6px; padding: 5px 10px;
+  border: 1px solid var(--border-default); border-radius: var(--radius-row); background: var(--surface-2); font-size: 12.5px;
+}
+.nx-as-replying-k { flex: none; padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-size: 11.5px; font-weight: 600; }
+.nx-as-replying-t {
+  flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: none; font: inherit; font-weight: 500;
+  color: var(--text-primary); text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer;
+}
+.nx-as-replying-t:hover { text-decoration: underline; }
+.nx-as-replying-x { flex: none; }
 /* 「新对话」分隔线：最后一条之后才是当前这段对话；之前的折在「查看更早的对话」后面 */
 .nx-as-divider { display: flex; align-items: center; gap: 10px; margin: 6px 0; color: var(--text-tertiary); font-size: 11px; }
 .nx-as-divider::before, .nx-as-divider::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
@@ -89,6 +116,7 @@
 .nx-as-q-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .nx-as-q-t { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 0; font-size: 13px; font-weight: 500; color: var(--text-primary); }
 .nx-as-q-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 6px; }
+.nx-as-q-opts[data-stack="true"] { grid-template-columns: 1fr; }
 .nx-as-q-opt {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; padding: 6px 10px; border: 1px solid var(--border-default); border-radius: var(--radius-control);
   background: var(--surface-2); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; transition: background 120ms ease, border-color 120ms ease;
@@ -98,7 +126,7 @@
 .nx-as-q-opt[data-on="true"] { border-color: var(--accent); background: var(--accent-soft); }
 .nx-as-q-opt:disabled { cursor: default; }
 .nx-as-q-opt:disabled:not([data-on="true"]) { opacity: .6; }
-.nx-as-q-l { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.nx-as-q-l { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 13px; line-height: 1.45; }
 .nx-as-q-rec { flex: none; padding: 0 5px; border-radius: 4px; background: var(--surface-3); font-size: 11px; font-weight: 600; color: var(--text-secondary); }
 .nx-as-q-d { font-size: 12px; line-height: 1.45; color: var(--text-tertiary); }
 @media (prefers-reduced-motion: reduce) { .nx-as-q-opt { transition: none; } }

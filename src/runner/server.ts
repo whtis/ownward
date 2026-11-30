@@ -21,7 +21,7 @@ export interface RunnerProvider {
   shutdown?(): Promise<void> | void;
   getMetrics?(): Record<string, number>;
 }
-export type RunnerHistoryMessage = { role: "user" | "assistant" | "tool" | "system"; text: string; name?: string; ts?: string };
+export type RunnerHistoryMessage = { role: "user" | "assistant" | "tool" | "system"; text: string; name?: string; ts?: string; askUser?: import("../ask-questions.ts").SessionAskCard };
 export type RunnerProviderResolver = (providerId: string) => RunnerProvider;
 type Connection = { decoder: RunnerFrameDecoder; chain: Promise<void>; socket: Bun.Socket<Connection>; outgoing: Uint8Array[]; offset: number; queuedBytes: number; authed: boolean; watches: Set<string> };
 export const RUNNER_MAX_OUTGOING_BYTES = 2 * 1024 * 1024;

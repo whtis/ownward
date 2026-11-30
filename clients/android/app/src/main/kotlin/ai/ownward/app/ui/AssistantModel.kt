@@ -8,25 +8,84 @@ import ai.ownward.app.data.AssistantState
 // web/src/assistant/model.ts 的移动端同口径实现，预期表对应 model.test.ts（SELF.md 规则 12）。
 // 服务端 src/work-items.ts 的 assistantGroups / assistantGroupState 是看板那份，语义一致。
 
-data class AsThread(val key: String, val user: AssistantMsg?, val items: List<AssistantMsg>, val lastTs: String)
+data class AsTurn(val key: String, val user: AssistantMsg?, val items: List<AssistantMsg>, val lastTs: String)
+
+data class AsThread(val key: String, val user: AssistantMsg?, val items: List<AssistantMsg>, val lastTs: String, val turns: List<AsTurn> = emptyList())
 
 data class AsState(val key: String, val label: String) // key = run | ask | done | bad
 
 /** 派出去的那个任务现在怎样：pending = 等人批准 / 回答；running / done / failed；"" = 不知道 */
 typealias TaskLookup = (String) -> String
 
-/** 回复都带 replyTo（那一问的 id）；问题本身已不在窗口里的单独成块。块按最近动静排（ISO 串字典序），刚回结论的沉到最下面 */
+/** 计算每轮归属的事项根 key（web/src/assistant/model.ts threadParents 同口径） */
+internal fun threadParents(msgs: List<AssistantMsg>): (String) -> String {
+    val order = HashMap<String, Int>()
+    val parent = HashMap<String, String>()
+    val askOwner = HashMap<String, String>()
+    val roleAskOwner = HashMap<String, String>()
+    val taskOwner = HashMap<String, String>()
+    fun noteKey(k: String) { if (k.isNotEmpty() && k !in order) order[k] = order.size }
+    fun link(child: String, cand: String?) {
+        if (child.isEmpty() || cand.isNullOrEmpty() || child == cand || child in parent) return
+        val ci = order[child] ?: return
+        val pi = order[cand] ?: return
+        if (pi < ci) parent[child] = cand
+    }
+    for (m in msgs) {
+        if (m.divider) continue
+        val k = if (m.role == "user") m.id else m.replyTo?.ifEmpty { null } ?: m.id
+        noteKey(k)
+        if (m.role == "user") {
+            link(k, m.threadId)
+            m.answers?.askId?.takeIf { it.isNotEmpty() }?.let { link(k, askOwner[it]) }
+        } else {
+            val tid = m.threadId?.ifEmpty { null }
+            m.askUser?.id?.takeIf { it.isNotEmpty() && it !in askOwner }?.let { askOwner[it] = tid ?: k }
+            if (m.ask != null && m.id !in roleAskOwner) roleAskOwner[m.id] = tid ?: k
+            link(k, tid)
+            m.resolves?.takeIf { it.isNotEmpty() }?.let { link(k, roleAskOwner[it]) }
+            val taskId = m.dispatch?.taskId?.ifEmpty { null }
+            if (taskId != null) {
+                val prev = taskOwner[taskId]
+                if (prev == null) taskOwner[taskId] = tid ?: k
+                else if (m.dispatch.mode == "follow") link(k, prev)
+            }
+        }
+    }
+    return { key ->
+        var cur = key
+        val seen = HashSet<String>()
+        while (cur in parent && seen.add(cur)) cur = parent[cur]!!
+        cur
+    }
+}
+
+/** 一件事一块：同一件事的多轮归入同一个根 key；按最近动静排（ISO 串字典序），有新动静的沉到最下面 */
 fun asThreads(st: AssistantState?): List<AsThread> {
-    data class G(val key: String, var user: AssistantMsg?, val items: MutableList<AssistantMsg>, var lastTs: String)
+    val msgs = st?.messages.orEmpty()
+    val rootOf = threadParents(msgs)
+    data class T(val key: String, var user: AssistantMsg?, val items: MutableList<AssistantMsg>, var lastTs: String)
+    val rawTurns = LinkedHashMap<String, T>()
+    for (m in msgs) {
+        if (m.divider) continue
+        val k = if (m.role == "user") m.id else m.replyTo?.ifEmpty { null } ?: m.id
+        val t = rawTurns.getOrPut(k) { T(k, null, mutableListOf(), m.ts) }
+        if (m.role == "user") t.user = m else t.items.add(m)
+        if (m.ts > t.lastTs) t.lastTs = m.ts
+    }
+    data class G(val key: String, var user: AssistantMsg?, val items: MutableList<AssistantMsg>, var lastTs: String, val turns: MutableList<AsTurn>)
     val groups = LinkedHashMap<String, G>()
-    for (m in st?.messages.orEmpty()) {
-        val key = if (m.role == "user") m.id else m.replyTo?.ifEmpty { null } ?: m.id
-        val g = groups.getOrPut(key) { G(key, null, mutableListOf(), m.ts) }
-        if (m.role == "user") g.user = m else g.items.add(m)
-        if (m.ts > g.lastTs) g.lastTs = m.ts
+    for (t in rawTurns.values) {
+        val root = rootOf(t.key)
+        val turn = AsTurn(t.key, t.user, t.items.toList(), t.lastTs)
+        val g = groups.getOrPut(root) { G(root, t.user, mutableListOf(), t.lastTs, mutableListOf()) }
+        if (g.user == null && t.user != null && t.key == root) g.user = t.user
+        g.turns.add(turn)
+        g.items.addAll(t.items)
+        if (t.lastTs > g.lastTs) g.lastTs = t.lastTs
     }
     // sortedWith 是稳定排序：同一时刻的块保持首次出现的顺序（JS Array#sort 同样稳定）
-    return groups.values.map { AsThread(it.key, it.user, it.items.toList(), it.lastTs) }.sortedWith { a, b -> a.lastTs.compareTo(b.lastTs) }
+    return groups.values.map { AsThread(it.key, it.user, it.items.toList(), it.lastTs, it.turns.toList()) }.sortedWith { a, b -> a.lastTs.compareTo(b.lastTs) }
 }
 
 private val OUTCOME_BAD = mapOf("interrupted" to tr("被停掉了", "Stopped"), "cancelled" to tr("没有下发", "Not dispatched"))
@@ -34,17 +93,22 @@ private val OUTCOME_BAD = mapOf("interrupted" to tr("被停掉了", "Stopped"), 
 /** 这一块现在什么状态：正在安排 > 没处理完 > 等你选角色 > ask_user 卡等你回答 > 派出去等批准 > 在跑 > 结论 */
 fun asThreadState(g: AsThread, st: AssistantState, task: TaskLookup = { "" }): AsState {
     val resolved = st.resolvedAsks.toSet()
-    if (g.key in st.busy) return AsState("run", tr("正在安排", "Arranging"))
-    if (g.key in st.orphans) return AsState("bad", tr("没处理完", "Not finished"))
+    val memberIds = if (g.turns.isNotEmpty()) g.turns.map { it.key }.toSet() else setOf(g.key)
+    if (memberIds.any { it in st.busy }) return AsState("run", tr("正在安排", "Arranging"))
+    if (memberIds.any { it in st.orphans }) return AsState("bad", tr("没处理完", "Not finished"))
     if (g.items.any { it.ask != null && it.id !in resolved }) return AsState("ask", tr("等你选角色", "Pick a role"))
     if (g.items.any { askWaiting(it, st.messages) }) return AsState("ask", tr("等你回答", "Waiting for your answer"))
     val reported = g.items.mapNotNull { it.reportFor?.ifEmpty { null } }.toSet()
     val open = g.items.filter { it.dispatch != null && it.id !in reported }
     if (open.any { task(it.dispatch!!.taskId) == "pending" }) return AsState("ask", tr("等你处理", "Needs you"))
     if (open.isNotEmpty()) return AsState("run", tr("在跑", "Running"))
+    val lastSettledItems = if (g.turns.isNotEmpty()) (g.turns.lastOrNull { it.items.isNotEmpty() } ?: g.turns.last()).items else g.items
+    val turnLast = lastSettledItems.lastOrNull { it.report != null }
+    if (turnLast != null) return if (turnLast.report!!.outcome == "done") AsState("done", tr("有结论", "Has result")) else AsState("bad", OUTCOME_BAD[turnLast.report.outcome] ?: tr("没办成", "Didn't get done"))
+    if (lastSettledItems.any { it.error }) return AsState("bad", tr("出错了", "Error"))
     val last = g.items.lastOrNull { it.report != null }
     if (last != null) return if (last.report!!.outcome == "done") AsState("done", tr("有结论", "Has result")) else AsState("bad", OUTCOME_BAD[last.report.outcome] ?: tr("没办成", "Didn't get done"))
-    if (g.items.any { it.error }) return AsState("bad", tr("出错了", "Error"))
+    if (g.turns.isEmpty() && g.items.any { it.error }) return AsState("bad", tr("出错了", "Error"))
     return AsState("done", tr("已回复", "Replied"))
 }
 
@@ -91,11 +155,12 @@ fun workTaskLookup(items: List<ai.ownward.app.data.WorkItem>): TaskLookup = { id
 
 /** 主助手 POST 的 body（与 web Draft / AssistantView 同形；单测逐字断言）。
  *  resendOf：「重发」那句的 id——下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底） */
-fun assistantSendBody(text: String, clientMutationId: String? = null, resendOf: String? = null): kotlinx.serialization.json.JsonObject =
+fun assistantSendBody(text: String, clientMutationId: String? = null, resendOf: String? = null, threadId: String? = null): kotlinx.serialization.json.JsonObject =
     kotlinx.serialization.json.buildJsonObject {
         put("text", kotlinx.serialization.json.JsonPrimitive(text))
         if (!clientMutationId.isNullOrEmpty()) put("clientMutationId", kotlinx.serialization.json.JsonPrimitive(clientMutationId))
         if (!resendOf.isNullOrEmpty()) put("resendOf", kotlinx.serialization.json.JsonPrimitive(resendOf))
+        if (!threadId.isNullOrEmpty()) put("threadId", kotlinx.serialization.json.JsonPrimitive(threadId))
     }
 
 fun assistantDispatchRoleBody(roleId: String, text: String): kotlinx.serialization.json.JsonObject =
@@ -112,9 +177,12 @@ fun assistantChooseBody(askId: String, roleId: String): kotlinx.serialization.js
 
 // ---- ask_user 卡：主会话派活前一次问清的几道题（服务端 src/ask-ledger.ts；看板口径 src/work-items.ts askWaiting） ----
 
-/** 卡还在等你：没在卡上提交、卡之后你也没再说过话（直接打字回答也算回了，卡照样能点） */
-fun askWaiting(m: AssistantMsg, msgs: List<AssistantMsg>): Boolean =
-    m.askUser != null && m.askUser.answer == null && msgs.none { it.role == "user" && it.ts > m.ts }
+/** 卡还在等你：没在卡上提交、卡之后同一件事（或未显式归属别卡的新话）也没再说过话 */
+fun askWaiting(m: AssistantMsg, msgs: List<AssistantMsg>): Boolean {
+    if (m.askUser == null || m.askUser.answer != null) return false
+    val owner = m.threadId?.ifEmpty { null } ?: m.replyTo?.ifEmpty { null } ?: ""
+    return msgs.none { u -> u.role == "user" && u.delivery.isNullOrEmpty() && u.ts > m.ts && (u.threadId.isNullOrEmpty() || owner.isEmpty() || u.threadId == owner) }
+}
 
 // ---- 「了解情况」：主助手回答前问了哪些角色（/api/assistant 的 activity；老 daemon 没有 = 没问过谁）。web model.ts 同口径 ----
 
@@ -143,12 +211,14 @@ data class ActivitySplit(val byThread: Map<String, List<AssistantActivity>>, val
 fun activityByThread(st: AssistantState?, now: Long = System.currentTimeMillis()): ActivitySplit {
     val acts = st?.activity.orEmpty()
     if (acts.isEmpty()) return ActivitySplit(emptyMap(), emptyList())
-    val keys = st!!.messages.map { if (it.role == "user") it.id else it.replyTo?.ifEmpty { null } ?: it.id }.toSet()
+    val msgs = st!!.messages
+    val rootOf = threadParents(msgs)
+    val keys = msgs.filter { !it.divider }.map { if (it.role == "user") it.id else it.replyTo?.ifEmpty { null } ?: it.id }.toSet()
     val byThread = LinkedHashMap<String, MutableList<AssistantActivity>>()
     val other = mutableListOf<AssistantActivity>()
     for (a in acts) {
         if (a.replyTo.isEmpty() || a.replyTo !in keys) { if (otherInWindow(a, now)) other += a; continue }
-        byThread.getOrPut(a.replyTo) { mutableListOf() } += a
+        byThread.getOrPut(rootOf(a.replyTo)) { mutableListOf() } += a
     }
     val byStart = compareBy<AssistantActivity> { it.startedAt }   // 稳定排序，与 JS sort 同
     return ActivitySplit(byThread.mapValues { it.value.sortedWith(byStart) }, other.sortedWith(byStart))

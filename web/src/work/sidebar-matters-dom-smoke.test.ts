@@ -1,0 +1,254 @@
+// V4 统一宽侧栏事项区 DOM 冒烟测试（happy-dom）：
+// 1) 访问旧地址 ?tab=work&item=work-library 平滑规范化回 ?tab=work&item=assistant，左栏保持 wide（不缩成 slim），且无「事项库」跳页按钮；
+// 2) 状态视角：需要你置顶 + >10 条活跃人工项完整展开（不断头）+「已完成·更早」与「自动例行」默认折叠一行（首屏不拉 /api/dev/recent）；
+// 3) 点开「已完成·更早」按需请求 /api/dev/recent 合并 3 天前历史并支持分批「展开更多」，点开「自动例行」展示 Shift / 定时任务；
+// 4) 点击视角切换「项目」及按 ⌘G 快捷键原地切换二级折叠组，点选任一事项右侧切会话，左栏全程保持 data-rail="wide"；
+// 5) 从深链 / ⌘K 跳入默认折叠组内的事项时，自动展开对应组并高亮当前激活行。
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Window } from "happy-dom";
+
+const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=work-library" });
+win.happyDOM.setViewport({ width: 1440, height: 900 });
+const g = globalThis as any;
+const KEYS = [
+  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
+  "HTMLElement", "HTMLButtonElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
+  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "PopStateEvent", "MutationObserver",
+  "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener",
+  "dispatchEvent", "DocumentFragment", "SVGElement",
+];
+const saved: Record<string, unknown> = {};
+const calls: string[] = [];
+let h: any, render: any, act: any;
+
+const now = Date.now();
+const mkBoardItem = (id: string, column: string, over: Record<string, unknown> = {}) => ({
+  id,
+  kind: "task",
+  title: `事项 ${id}`,
+  headline: `标题 ${id}`,
+  who: { roleId: "owner-internal", roleName: "ownward Owner", project: "internal" },
+  column,
+  reason: "",
+  pending: 0,
+  nodes: [],
+  conclusion: "",
+  lastAt: now - 60_000,
+  links: { sessionId: id },
+  seen: false,
+  fresh: false,
+  acts: [],
+  ...over,
+});
+
+const BOARD_ITEMS = [
+  mkBoardItem("need-1", "needs-you", { pending: 1, reason: "待批准", lastAt: now - 10_000 }),
+  ...Array.from({ length: 12 }, (_, i) =>
+    mkBoardItem(`act-${i + 1}`, i < 5 ? "running" : "done", {
+      seen: false,
+      lastAt: now - (i + 2) * 30_000,
+      who: {
+        roleId: i % 2 === 0 ? "owner-internal" : "owner-ws",
+        roleName: i % 2 === 0 ? "ownward Owner" : "workspace Owner",
+        project: i % 2 === 0 ? "internal" : "workspace",
+      },
+    }),
+  ),
+  mkBoardItem("done-1", "done", { seen: true, lastAt: now - 3_600_000 }),
+  mkBoardItem("done-2", "done", { seen: true, lastAt: now - 7_200_000 }),
+  mkBoardItem("auto-1", "done", { automated: true, seen: false, lastAt: now - 1_800_000, headline: "每日巡检" }),
+];
+
+const RECENT_ITEMS = [
+  ...Array.from({ length: 22 }, (_, i) => ({
+    id: `hist-${i + 1}`,
+    project: i === 0 ? "archive-proj" : "internal",
+    title: `更早人工会话 ${i + 1}`,
+    askTitle: `更早人工会话 ${i + 1}`,
+    roleName: "ownward Owner",
+    roleId: "owner-internal",
+    providerId: "claude",
+    status: "exited",
+    exitCode: 0,
+    uncertain: false,
+    runnerState: { pending: [], turn: "idle" },
+    startedAt: "2026-11-10T08:00:00Z",
+    lastAt: now - (5 + i) * 86_400_000,
+    msgs: 6,
+    last: "已完成历史任务",
+  })),
+  {
+    id: "auto-hist-1",
+    project: "internal",
+    title: "上周定时巡检",
+    askTitle: "上周定时巡检",
+    roleName: "ownward Owner",
+    roleId: "owner-internal",
+    automated: true,
+    providerId: "claude",
+    status: "exited",
+    exitCode: 0,
+    uncertain: false,
+    runnerState: { pending: [], turn: "idle" },
+    startedAt: "2026-11-12T08:00:00Z",
+    lastAt: now - 6 * 86_400_000,
+    msgs: 3,
+    last: "巡检正常",
+  },
+];
+
+const sleep = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+const until = async (pred: () => unknown) => {
+  for (let i = 0; i < 120 && !pred(); i++) await act(async () => { await sleep(20); });
+  expect(!!pred()).toBe(true);
+};
+
+beforeAll(async () => {
+  for (const k of KEYS) {
+    saved[k] = g[k];
+    const v = (win as any)[k];
+    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
+  }
+  saved.CSS = g.CSS;
+  g.CSS = { escape: (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`) };
+  g.matchMedia = (query: string) => ({
+    matches: !query.includes("max-width: 640px"),
+    addEventListener() {},
+    removeEventListener() {},
+  });
+  saved.fetch = g.fetch;
+  g.fetch = async (input: string) => {
+    const url = String(input);
+    const path = url.split("?")[0]!;
+    calls.push(path);
+    if (path === "/api/work/items") {
+      return new Response(JSON.stringify({ items: BOARD_ITEMS, columns: { "needs-you": 1, running: 5, done: 10 }, generatedAt: "" }), { status: 200 });
+    }
+    if (path === "/api/dev/recent") {
+      return new Response(JSON.stringify(RECENT_ITEMS), { status: 200 });
+    }
+    if (path === "/api/assistant") {
+      return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+    }
+    if (path.startsWith("/api/work/items/")) {
+      const id = decodeURIComponent(path.slice("/api/work/items/".length));
+      const card = BOARD_ITEMS.find((x) => x.id === id) || null;
+      return new Response(JSON.stringify({ ok: true, id, card, item: null, threads: [] }), { status: 200 });
+    }
+    if (path.startsWith("/api/dev/messages")) {
+      return new Response(JSON.stringify({ messages: [{ role: "user", text: "你好", ts: new Date(now).toISOString() }], turn: "idle", control: "ownward", backend: "claude", queued: [], pending: [] }), { status: 200 });
+    }
+    if (path === "/api/sessions/archived") {
+      return new Response(JSON.stringify({ ok: true, archived: {} }), { status: 200 });
+    }
+    if (path === "/api/roles") {
+      return new Response(JSON.stringify({ ok: true, roles: [] }), { status: 200 });
+    }
+    if (path === "/api/work/role-sessions") {
+      return new Response(JSON.stringify({ ok: true, items: [], nextCursor: null, total: 0, roles: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+  };
+  ({ h, render } = await import("preact"));
+  ({ act } = await import("preact/test-utils"));
+  (await import("../router.ts")).resetRouteForTests();
+});
+
+afterAll(() => {
+  for (const k of Object.keys(saved)) g[k] = saved[k];
+  win.close();
+});
+
+test("V4 宽侧栏：旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、项目视角与深链保底展开", async () => {
+  const { App } = await import("../app.tsx");
+  const router = await import("../router.ts");
+  const workState = await import("../state/work.ts");
+  workState.resetRecentStateForTests();
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = {};
+  calls.length = 0;
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(async () => { render(h(App, {}), root); await sleep(30); });
+
+  // 1. 旧地址 ?tab=work&item=work-library 平滑规范化回 ?tab=work&item=assistant，保持 wide 宽栏
+  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
+  expect(location.search).toBe("?tab=work&item=assistant");
+  const shell = root.querySelector(".nx-shell")!;
+  expect(shell.getAttribute("data-rail")).toBe("wide");
+  expect(root.querySelector('[data-act="work-library"]')).toBeNull();
+
+  // 等待按需拆包的 SidebarMatters 与看板数据就绪
+  await until(() => root.querySelector('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="active"]'));
+  const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
+
+  // 2. 状态视角：需要你展开（1 条）、活跃人工项 12 条完整展开（无 10 条断头）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
+  expect(sb.querySelectorAll('[data-group="needs-you"] .nx-sb-matter').length).toBe(1);
+  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
+  const doneToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="done"]')!;
+  const autoToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="auto"]')!;
+  expect(doneToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(autoToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length).toBe(0);
+  expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(0);
+  expect(calls.includes("/api/dev/recent")).toBe(false);
+
+  // 3. 点开「已完成 · 更早」：按需拉取 /api/dev/recent 合并 22 条历史（共 24 条 → 先展示 20 条 + 展开更多）
+  await act(async () => { doneToggle.click(); await sleep(40); });
+  await until(() => calls.includes("/api/dev/recent") && sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length === 20);
+  expect(doneToggle.getAttribute("aria-expanded")).toBe("true");
+  const moreBtn = sb.querySelector<HTMLButtonElement>('[data-more="done"]')!;
+  expect(moreBtn).not.toBeNull();
+  expect(moreBtn.textContent).toContain("4");
+  await act(async () => { moreBtn.click(); await sleep(20); });
+  expect(sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length).toBe(24);
+  expect(sb.querySelector('[data-more="done"]')).toBeNull();
+
+  // 点开「自动例行」：合并展示看板与历史中的自动任务
+  await act(async () => { autoToggle.click(); await sleep(20); });
+  expect(autoToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(2);
+
+  // 4. 切换到「项目」视角（记住 localStorage）并验证二级组折叠/展开、点选事项主区切会话而左栏不缩窄
+  const projBtn = sb.querySelector<HTMLButtonElement>('[data-view="project"]')!;
+  await act(async () => { projBtn.click(); await sleep(20); });
+  expect(JSON.parse(localStorage.getItem("ownward-next-work-group") || '""')).toBe("project");
+  const projGroups = [...sb.querySelectorAll<HTMLElement>(".nx-sb-group")].map((el) => el.dataset.group);
+  expect(projGroups).toEqual(["project:internal", "project:workspace", "project:archive-proj"]);
+  const wsToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="project:workspace"]')!;
+  expect(wsToggle.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => { wsToggle.click(); await sleep(20); });
+  expect(wsToggle.getAttribute("aria-expanded")).toBe("true");
+
+  const act2Row = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="act-2"]')!;
+  await act(async () => { act2Row.click(); await sleep(30); });
+  expect(router.route.value).toMatchObject({ tab: "work", item: "act-2" });
+  expect(shell.getAttribute("data-rail")).toBe("wide");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-2"]')?.getAttribute("aria-current")).toBe("true");
+
+  // ⌘G 快捷键轮换视角：project -> role -> status
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
+    await sleep(20);
+  });
+  expect(workState.groupMode.value).toBe("role");
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
+    await sleep(20);
+  });
+  expect(workState.groupMode.value).toBe("status");
+
+  // 5. 深链 / ⌘K 打开默认折叠组内的事项：先把自动例行收起，再导航到 auto-hist-1，自动展开并高亮
+  workState.setSidebarGroupOpen("auto", false);
+  await act(async () => { await sleep(15); });
+  expect(sb.querySelector('[data-group-toggle="auto"]')?.getAttribute("aria-expanded")).toBe("false");
+
+  await act(async () => { router.navigate({ tab: "work", item: "auto-hist-1" }); await sleep(30); });
+  await until(() => sb.querySelector('[data-group-toggle="auto"]')?.getAttribute("aria-expanded") === "true");
+  expect(sb.querySelector('.nx-sb-matter[data-id="auto-hist-1"]')?.getAttribute("aria-current")).toBe("true");
+  expect(shell.getAttribute("data-rail")).toBe("wide");
+
+  render(null, root);
+  root.remove();
+});

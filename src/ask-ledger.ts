@@ -18,7 +18,7 @@ export interface AskOption { label: string; description: string; recommended?: t
 export interface AskQuestion { id: string; question: string; header?: string; multiSelect?: true; options: AskOption[] }
 /** 一题选了什么（label 原样）。没出现的题 = 用户没选（按默认推进） */
 export interface AskPick { id: string; labels: string[] }
-export interface AskRecord { ev: "asked"; id: string; orgTaskId: string; userMsgId: string; questions: AskQuestion[]; modelInput: true; at: string }
+export interface AskRecord { ev: "asked"; id: string; orgTaskId: string; userMsgId: string; threadId?: string; questions: AskQuestion[]; modelInput: true; at: string }
 
 export const QUESTIONS_MAX = 4, OPTIONS_MIN = 2, OPTIONS_MAX = 4, HEADER_MAX = 12, QUESTION_TEXT_MAX = 300, LABEL_MAX = 40, DESCRIPTION_MAX = 160;
 const QID = /^[A-Za-z0-9_-]{1,32}$/;

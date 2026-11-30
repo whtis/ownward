@@ -111,11 +111,12 @@ export interface WorkSourceRow {
 }
 /** 只用到主助手状态里的这些字段（assistantState() 的子集） */
 export interface WorkAssistantMsg {
-  id: string; role: string; text: string; ts: string; replyTo?: string; error?: boolean; reportFor?: string;
-  dispatch?: { taskId: string };
+  id: string; role: string; text: string; ts: string; replyTo?: string; threadId?: string; resolves?: string; divider?: true; error?: boolean; reportFor?: string;
+  dispatch?: { taskId: string; mode?: "new" | "follow" };
   ask?: unknown;
   /** ask_user 卡：answer 是 /api/assistant 投影时补的（用户在卡上提交过） */
   askUser?: { id: string; answer?: unknown };
+  answers?: { askId: string };
   delivery?: "withdrawn" | "breaker-rejected";
   roleProposal?: Pick<import("./role-proposals.ts").RoleProposalView, "status" | "dispatch">;
   report?: { taskId: string; outcome: string };
@@ -264,37 +265,104 @@ export function workNodes(s: Pick<WorkSourceRow, "pipeline">, state: { key: stri
   ];
 }
 
-/** 从主助手记录里取：任务 id → 那一问的原话 / 角色带回的结论 */
+/** 从主助手记录里取：任务 id → 那件事首问的原话 / 角色带回的最新结论 */
 export function assistantIndex(st: WorkAssistantState | null | undefined): Map<string, { ask?: string; report?: string; outcome?: string }> {
-  const byId = new Map((st?.messages || []).map((m) => [m.id, m])), task = new Map<string, { ask?: string; report?: string; outcome?: string }>();
-  for (const m of st?.messages || []) {
-    if (m.dispatch?.taskId) { const u = byId.get(m.replyTo || ""); const x = task.get(m.dispatch.taskId) || {}; if (u) x.ask = u.text; task.set(m.dispatch.taskId, x); }
-    if (m.report?.taskId) { const x = task.get(m.report.taskId) || {}; x.report = m.text; x.outcome = m.report.outcome; task.set(m.report.taskId, x); }
+  const task = new Map<string, { ask?: string; report?: string; outcome?: string }>();
+  if (!st?.messages?.length) return task;
+  for (const g of assistantGroups(st)) {
+    for (const m of g.items) {
+      if (m.dispatch?.taskId) {
+        const x = task.get(m.dispatch.taskId) || {};
+        if (g.user && !x.ask) x.ask = g.user.text;
+        task.set(m.dispatch.taskId, x);
+      }
+      if (m.report?.taskId) {
+        const x = task.get(m.report.taskId) || {};
+        x.report = m.text; x.outcome = m.report.outcome;
+        task.set(m.report.taskId, x);
+      }
+    }
   }
   return task;
 }
 
-/** 主助手对话按「一问」分块（旧 web/tasks.js asThreads） */
-export function assistantGroups(st: WorkAssistantState): { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string }[] {
-  const groups = new Map<string, { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string }>();
-  for (const m of st.messages || []) {
-    const key = m.role === "user" ? m.id : (m.replyTo || m.id);
-    let g = groups.get(key);
-    if (!g) groups.set(key, g = { key, user: null, items: [], lastTs: m.ts || "" });
-    if (m.role === "user") g.user = m; else g.items.push(m);
-    if ((m.ts || "") > g.lastTs) g.lastTs = m.ts;
+export interface WorkAssistantTurn { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string }
+export interface WorkAssistantGroup { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string; turns: WorkAssistantTurn[] }
+
+function groupParents(msgs: readonly WorkAssistantMsg[]) {
+  const order = new Map<string, number>(), parent = new Map<string, string>();
+  const askOwner = new Map<string, string>(), roleAskOwner = new Map<string, string>(), taskOwner = new Map<string, string>();
+  const noteKey = (k: string) => { if (k && !order.has(k)) order.set(k, order.size); };
+  const link = (child: string, cand: string | undefined) => {
+    if (!child || !cand || child === cand || parent.has(child)) return;
+    const ci = order.get(child), pi = order.get(cand);
+    if (ci !== undefined && pi !== undefined && pi < ci) parent.set(child, cand);
+  };
+  for (const m of msgs) {
+    if (m.divider) continue;
+    const k = m.role === "user" ? m.id : (m.replyTo || m.id);
+    noteKey(k);
+    if (m.role === "user") {
+      if (m.threadId) link(k, m.threadId);
+      if (m.answers?.askId) link(k, askOwner.get(m.answers.askId));
+    } else {
+      if (m.askUser?.id && !askOwner.has(m.askUser.id)) askOwner.set(m.askUser.id, m.threadId || k);
+      if (m.ask && !roleAskOwner.has(m.id)) roleAskOwner.set(m.id, m.threadId || k);
+      if (m.threadId) link(k, m.threadId);
+      if (m.resolves) link(k, roleAskOwner.get(m.resolves));
+      if (m.dispatch?.taskId) {
+        const prev = taskOwner.get(m.dispatch.taskId);
+        if (!prev) taskOwner.set(m.dispatch.taskId, m.threadId || k);
+        else if (m.dispatch.mode === "follow") link(k, prev);
+      }
+    }
+  }
+  const rootOf = (key: string): string => {
+    let cur = key;
+    const seen = new Set<string>();
+    while (parent.has(cur) && !seen.has(cur)) { seen.add(cur); cur = parent.get(cur)!; }
+    return cur;
+  };
+  return { rootOf };
+}
+
+/** 主助手对话按「一件事一块」归并（web/src/assistant/model.ts asThreads 同口径） */
+export function assistantGroups(st: WorkAssistantState): WorkAssistantGroup[] {
+  const msgs = st.messages || [];
+  const { rootOf } = groupParents(msgs);
+  const rawTurns = new Map<string, WorkAssistantTurn>();
+  for (const m of msgs) {
+    if (m.divider) continue;
+    const k = m.role === "user" ? m.id : (m.replyTo || m.id);
+    let t = rawTurns.get(k);
+    if (!t) rawTurns.set(k, (t = { key: k, user: null, items: [], lastTs: m.ts || "" }));
+    if (m.role === "user") t.user = m; else t.items.push(m);
+    if ((m.ts || "") > t.lastTs) t.lastTs = m.ts;
+  }
+  const groups = new Map<string, WorkAssistantGroup>();
+  for (const t of rawTurns.values()) {
+    const root = rootOf(t.key);
+    let g = groups.get(root);
+    if (!g) groups.set(root, (g = { key: root, user: t.user, items: [], lastTs: t.lastTs, turns: [] }));
+    if (!g.user && t.user && t.key === root) g.user = t.user;
+    g.turns.push(t);
+    g.items.push(...t.items);
+    if (t.lastTs > g.lastTs) g.lastTs = t.lastTs;
   }
   return [...groups.values()].sort((a, b) => (a.lastTs < b.lastTs ? -1 : a.lastTs > b.lastTs ? 1 : 0));
 }
-/** ask_user 卡还在等用户：没在卡上提交、卡之后也没再说过话（直接打字回答也算回了；卡照样能点）。web/src/assistant/model.ts askWaiting 同口径 */
+/** ask_user 卡还在等用户：没在卡上提交、卡之后同一件事（或未归属新话）也没再说过话。web/src/assistant/model.ts askWaiting 同口径 */
 export function askWaiting(m: WorkAssistantMsg, msgs: readonly WorkAssistantMsg[]): boolean {
-  return !!m.askUser && !m.askUser.answer && !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || ""));
+  if (!m.askUser || m.askUser.answer) return false;
+  const owner = m.threadId || m.replyTo || "";
+  return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "") && (!u.threadId || !owner || u.threadId === owner));
 }
-/** 这一问现在什么状态（旧 web/tasks.js asThreadState）：run 在跑 / ask 等你 / done 办完 / bad 出了问题 */
-export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[] }, st: WorkAssistantState, recent: WorkSourceRow[]): { key: string; label: string } {
+/** 这一件事现在什么状态（web/src/assistant/model.ts asThreadState 同口径）：run 在跑 / ask 等你 / done 办完 / bad 出了问题 */
+export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[]; turns?: WorkAssistantTurn[] }, st: WorkAssistantState, recent: WorkSourceRow[]): { key: string; label: string } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
-  if (busy.has(g.key)) return { key: "run", label: "正在安排" };
-  if (orphans.has(g.key)) return { key: "bad", label: "没处理完" };
+  const memberIds = g.turns?.length ? g.turns.map((t) => t.key) : [g.key];
+  if (memberIds.some((id) => busy.has(id))) return { key: "run", label: "正在安排" };
+  if (memberIds.some((id) => orphans.has(id))) return { key: "bad", label: "没处理完" };
   if (g.items.some((m) => m.ask && !resolved.has(m.id))) return { key: "ask", label: "等你选角色" };
   if (g.items.some((m) => askWaiting(m, st.messages || []))) return { key: "ask", label: "等你回答" };
   const proposals = g.items.flatMap((m) => m.roleProposal ? [m.roleProposal] : []);
@@ -310,9 +378,13 @@ export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[] 
     if (row && taskState(row)?.key === "pending") return { key: "ask", label: "等你处理" };
   }
   if (open.length) return { key: "run", label: "在跑" };
+  const lastSettled = g.turns?.length ? ([...g.turns].reverse().find((t) => t.items.length > 0) ?? g.turns[g.turns.length - 1]) : { items: g.items };
+  const turnReports = lastSettled.items.filter((m) => m.report), turnLast = turnReports[turnReports.length - 1];
+  if (turnLast) return turnLast.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: ({ interrupted: "被停掉了", cancelled: "没有下发" } as Record<string, string>)[turnLast.report!.outcome] || "没办成" };
+  if (lastSettled.items.some((m) => m.error)) return { key: "bad", label: "出错了" };
   const reports = g.items.filter((m) => m.report), last = reports[reports.length - 1];
   if (last) return last.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: ({ interrupted: "被停掉了", cancelled: "没有下发" } as Record<string, string>)[last.report!.outcome] || "没办成" };
-  if (g.items.some((m) => m.error)) return { key: "bad", label: "出错了" };
+  if (!g.turns?.length && g.items.some((m) => m.error)) return { key: "bad", label: "出错了" };
   return { key: "done", label: "已回复" };
 }
 

@@ -419,3 +419,119 @@ test("角色工作区：宽屏面板默认收起，手动打开是浮层，关�
     drawer.panelDefaultOpen.value = false;
   }
 });
+
+test("会话内 AGY ask_question：长方案正文保留在主对话、多题问题卡推荐预选与点选提交发 /api/dev/send、后续回复后自动转只读已答态", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t-agy", dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  const proposal = "## Onboarding 完整方案\n\n第 1 段：自动探测本机 CLI 工具并引导登录。\n\n第 2 段：扫描历史对话分层沉淀到角色记忆，不刷屏手头事项。\n\n---\n\n拍板下面 2 个边界即可开干：";
+  const askCard = {
+    id: "call_ask_msu0",
+    questions: [
+      {
+        id: "q1",
+        question: "第 1 步对未安装的 CLI 工具，支持到哪一层？",
+        options: [
+          { label: "自动探测 + 一键设主力 + 一键后台安装", description: "", recommended: true as const },
+          { label: "仅做自动探测 + 复制官方安装命令", description: "" },
+        ],
+      },
+      {
+        id: "q2",
+        question: "需要导入哪些数据源？",
+        multiSelect: true as const,
+        options: [
+          { label: "Claude 历史", description: "", recommended: true as const },
+          { label: "AGY 历史", description: "" },
+          { label: "Codex 历史", description: "" },
+        ],
+      },
+    ],
+  };
+  const baseMsgs = [
+    { role: "user", text: "评估一下冷启动 Onboarding 方案", ts: ts(0) },
+    { role: "assistant", text: "我先看一下现有扫描代码", ts: ts(1) },
+    { role: "tool", name: "Read", text: "src/agy-sessions.ts", ts: ts(2) },
+    { role: "assistant", text: proposal, ts: ts(10) },
+    { role: "tool", name: "AskUserQuestion", text: "1. 第 1 步对未安装的 CLI 工具，支持到哪一层？", askUser: askCard, ts: ts(10) },
+  ];
+  const it = item("t-agy", "done", { conclusion: "Onboarding 完整方案" });
+  const root = await open("t-agy", it, taskOf("t-agy", { final: proposal }), devOf(baseMsgs, { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }), { drawer: "off" });
+  for (let i = 0; i < 60 && !root.querySelector(".nx-as-q"); i++) await act(flush);
+
+  // 1) 提问前的完整方案正文留在主对话，早先旁白与 Read 进过程（1 步）
+  const assistantBubbles = [...root.querySelectorAll('.nx-chat .nx-msg[data-role="assistant"]')];
+  expect(assistantBubbles).toHaveLength(1);
+  expect(assistantBubbles[0]!.textContent).toContain("第 2 段：扫描历史对话分层沉淀到角色记忆");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("1 步");
+
+  // 2) 问题卡紧贴在正文下方（data-cont=true），推荐项默认预选、带「推荐」徽标、无空说明节点，底部输入框仍可自由打字
+  const askWrap = root.querySelector('.nx-chat .nx-msg[data-role="ask"]')!;
+  expect(askWrap.getAttribute("data-cont")).toBe("true");
+  const qCard = askWrap.querySelector(".nx-as-q")!;
+  expect(qCard.getAttribute("data-answered")).toBeNull();
+  expect(qCard.querySelector(".nx-as-q-h")?.textContent).toBe("需要你确认");
+  expect(qCard.querySelectorAll(".nx-as-q-d").length).toBe(0);
+  const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
+  expect(ta.disabled).toBe(false);
+
+  const qItems = [...qCard.querySelectorAll(".nx-as-q-item")];
+  expect(qItems).toHaveLength(2);
+  const opts = (i: number) => [...qItems[i]!.querySelectorAll<HTMLButtonElement>(".nx-as-q-opt")];
+  const pressed = (i: number) => opts(i).filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.querySelector("b")?.textContent);
+  expect(opts(0).map((b) => !!b.querySelector(".nx-as-q-rec"))).toEqual([true, false]);
+  expect(pressed(0)).toEqual(["自动探测 + 一键设主力 + 一键后台安装"]);
+  expect(pressed(1)).toEqual(["Claude 历史"]);
+
+  // 3) 切换单选 + 多选并点「提交」，断言发往 /api/dev/send
+  await click(opts(0)[1]!);
+  await click(opts(1)[1]!);
+  expect(pressed(0)).toEqual(["仅做自动探测 + 复制官方安装命令"]);
+  expect(pressed(1)).toEqual(["Claude 历史", "AGY 历史"]);
+
+  calls.length = 0;
+  await click(qCard.querySelector('[data-act="submit"]'));
+  const sent = calls.filter((c) => c.url === "/api/dev/send");
+  expect(sent).toHaveLength(1);
+  const { lang } = await import("../i18n.ts");
+  const sep = lang === "en" ? ", " : "、";
+  const expectedText = `我的选择：\n1. 第 1 步对未安装的 CLI 工具，支持到哪一层？ → 仅做自动探测 + 复制官方安装命令\n2. 需要导入哪些数据源？ → Claude 历史${sep}AGY 历史`;
+  expect(sent[0]!.body).toMatchObject({ id: "t-agy", text: expectedText });
+  expect(typeof sent[0]!.body.clientMutationId).toBe("string");
+
+  // 4) 后续轮次已有用户消息（先验结构化回复还原，再验自由打字回复）→ 只读已答态，无提交按钮
+  const { session } = await import("../state/session.ts");
+  await act(async () => {
+    session.value = {
+      id: "t-agy",
+      dev: devOf([...baseMsgs, { role: "user", text: expectedText, ts: ts(25) }], { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }) as any,
+      error: "",
+      loadedAt: Date.now(),
+    };
+    await flush();
+  });
+  const answeredStructured = root.querySelector(".nx-chat .nx-as-q")!;
+  expect(answeredStructured.getAttribute("data-answered")).toBe("true");
+  expect(answeredStructured.querySelector(".nx-as-q-h")?.textContent).toContain("已回答");
+  expect(answeredStructured.querySelector('[data-act="submit"]')).toBeNull();
+  expect([...answeredStructured.querySelectorAll<HTMLButtonElement>(".nx-as-q-opt")].every((b) => b.disabled)).toBe(true);
+  expect([...answeredStructured.querySelectorAll('.nx-as-q-opt[aria-pressed="true"] b')].map((b) => b.textContent)).toEqual([
+    "仅做自动探测 + 复制官方安装命令", "Claude 历史", "AGY 历史",
+  ]);
+
+  // 自由文本回答：同样只读已答，且不误显「没选，按默认」
+  await act(async () => {
+    session.value = {
+      id: "t-agy",
+      dev: devOf([...baseMsgs, { role: "user", text: "第 1 步选 2，数据源全要", ts: ts(30) }], { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }) as any,
+      error: "",
+      loadedAt: Date.now(),
+    };
+    await flush();
+  });
+  const answeredFreeform = root.querySelector(".nx-chat .nx-as-q")!;
+  expect(answeredFreeform.getAttribute("data-answered")).toBe("true");
+  expect(answeredFreeform.querySelector(".nx-as-q-none")).toBeNull();
+  expect(answeredFreeform.querySelector('[data-act="submit"]')).toBeNull();
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});

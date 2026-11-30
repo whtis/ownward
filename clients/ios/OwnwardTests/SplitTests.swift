@@ -79,6 +79,15 @@ struct SplitTests {
         invariant(msgs, segs)
     }
 
+    @Test func 结构化提问是内容且为分界_提问前方案留在主对话() {
+        let msgs = [user("出个方案"), assistant("我先读一下代码"), tool("Read", "src/a.ts"), assistant("完整 60 行正式方案正文"), tool("AskUserQuestion", "1. 选哪个？")]
+        let segs = splitConversation(msgs)
+        #expect(segs[0].main == [0, 3, 4])
+        #expect(segs[0].process == [1, 2])
+        #expect(segs[0].tools == 1)
+        invariant(msgs, segs)
+    }
+
     @Test func 首句之前的系统消息并进第一段() {
         let segs = splitConversation([sys("已带上「ownward Owner」的记忆", "role"), user("开工"), assistant("好")])
         #expect(segs.count == 1)

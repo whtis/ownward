@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
+import { navigate } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { askConfirm } from "./Confirm.tsx";
 import { Blocks } from "./ControlFields.tsx";
@@ -175,7 +176,7 @@ function Skins() {
 
 function Language() {
   const [pref, setPref] = useState<LangPref>(readLangPref()), [busy, setBusy] = useState(false);
-  return (
+  return <>
     <div class="nx-set-inline" data-field="/lang">
       <label class="nx-field-inline" for="nx-set-lang">{t("界面语言")}</label>
       <select id="nx-set-lang" class="nx-select" value={pref} disabled={busy} onChange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value as LangPref; setPref(v); setBusy(true); void switchLang(v); }}>
@@ -185,7 +186,14 @@ function Language() {
       </select>
       <span class="nx-dim">{busy ? t("切换中…") : t("仅本浏览器，切换后立即重载生效；新旧两个工作台共用这个设置")}</span>
     </div>
-  );
+    <div class="nx-set-inline nx-set-onboard-row">
+      <span class="nx-set-mode-lbl">{t("新机引导与导入")}</span>
+      <button type="button" class="nx-btn sm" data-act="settings-open-onboarding" onClick={() => navigate({ tab: "roles", item: "onboarding" })}>
+        {t("安装 CLI / 导入历史项目记忆…")}
+      </button>
+      <span class="nx-dim">{t("扫描 ~/.claude、~/.codex、~/.gemini/antigravity-cli 的历史会话并按项目建角沉淀")}</span>
+    </div>
+  </>;
 }
 
 export function GeneralSection() {

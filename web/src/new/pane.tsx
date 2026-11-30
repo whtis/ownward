@@ -18,7 +18,6 @@ export { paneKind };
 type Lazy = Exclude<PaneKind, "role-chat">;
 type Pane = FunctionComponent<{ itemId: string }>;
 const LOADERS: Record<Lazy, () => Promise<Pane>> = {
-  library: () => import("../work/WorkLibrary.tsx").then((m) => m.WorkLibrary),
   draft: () => import("./Draft.tsx").then((m) => m.Draft),
   dir: () => import("./DispatchForm.tsx").then((m) => m.DispatchForm as Pane),
   assistant: () => import("../assistant/AssistantView.tsx").then((m) => m.AssistantView),

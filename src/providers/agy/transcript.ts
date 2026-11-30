@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from "fs";
 import { join } from "path";
+import { formatAskToolBrief, normalizeAskQuestions, unquoteTranscriptToolArgs } from "../../ask-questions.ts";
 import { userHome } from "../../host-homes.ts";
 import type { RunnerHistoryMessage } from "../../runner/server.ts";
 import { stripRoleContext } from "../../role-context.ts";
@@ -46,8 +47,27 @@ export function readAgyTranscript(nativeRef: string, home = userHome()): RunnerH
       if (e?.type === "USER_INPUT" && typeof e.content === "string") {
         const value = unwrapAgyUserContent(e.content);
         if (value) out.push({ role: "user", text: value.slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
-      } else if (e?.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
-        out.push({ role: "assistant", text: e.content.trim().slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
+      } else if (e?.type === "PLANNER_RESPONSE") {
+        if (typeof e.content === "string" && e.content.trim()) {
+          out.push({ role: "assistant", text: e.content.trim().slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
+        }
+        if (Array.isArray(e.tool_calls)) {
+          for (let idx = 0; idx < e.tool_calls.length; idx++) {
+            const call = e.tool_calls[idx];
+            if (!call || typeof call !== "object" || call.name !== "ask_question") continue;
+            const args = unquoteTranscriptToolArgs(call.args);
+            const questions = normalizeAskQuestions(args);
+            if (!questions) continue;
+            const id = typeof call.id === "string" && call.id.trim() ? call.id.trim().slice(0, 128) : `tx-ask-${e.step_index ?? out.length}-${idx}`;
+            out.push({
+              role: "tool",
+              name: "AskUserQuestion",
+              text: formatAskToolBrief(questions),
+              askUser: { id, questions },
+              ...(ts ? { ts } : {}),
+            });
+          }
+        }
       }
     }
     if (!out.length) return marker(invalid ? "⚠️ Antigravity 历史记录损坏，未能恢复可显示消息" : "Antigravity 历史记录中没有可显示消息");

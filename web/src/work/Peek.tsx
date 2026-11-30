@@ -3,7 +3,7 @@
 // Decision 投影上没带、当前会话的 pending 里也找不到时灰掉并说明，不猜。非 Decision 的「需要你」（拍板 / PR / 可发布）只给理由 + 「打开 →」。
 import { useEffect, useRef } from "preact/hooks";
 import { t } from "../i18n.ts";
-import { navigate, route, WORK_SIDEBAR } from "../router.ts";
+import { navigate, WORK_SIDEBAR } from "../router.ts";
 import { firstPendingFor, pendingDecisions, phaseOf, resetPhase, submitDecision } from "../state/decisions.ts";
 import { session } from "../state/session.ts";
 import { closePeek, listOpen, workItems } from "../state/work.ts";
@@ -27,7 +27,7 @@ export function peekBody(d: DecisionView): string {
 
 export function openItem(it: WorkItem) {
   closePeek(); listOpen.value = false;
-  navigate({ tab: "work", item: it.id, turn: null, drawer: null }, { via: route.value.item === "work-library" ? "全部" : WORK_SIDEBAR });
+  navigate({ tab: "work", item: it.id, turn: null, drawer: null }, { via: WORK_SIDEBAR });
 }
 
 /** 一行下面原地展开的块。Space / Esc 由 shortcuts.ts 管（app.tsx escBack 先收 peek）；打开时焦点给第一个能点的键（「允许一次」），Enter 就是它。

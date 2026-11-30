@@ -11,8 +11,10 @@ export type FoldItem<M = Msg> = { index: number; msg: M; msgs?: undefined } | { 
  * 返回项要么是 {index, msg}（单条），要么是 {index, msgs}（一组）；index 是原列表里的正序起点，作展开状态的 key。
  * 两条不变量（有测试盯着）：index 唯一且严格递增；逐项展开还原就是原列表。
  */
+const isInlineContentTool = (name?: string) => name === "image" || name === "AskUserQuestion" || name === "ask_question";
+
 export function foldToolRuns<M extends Msg>(msgs: M[], minRun = 3): FoldItem<M>[] {
-  const foldable = (i: number) => msgs[i].role === "tool" && msgs[i].name !== "image";
+  const foldable = (i: number) => msgs[i].role === "tool" && !isInlineContentTool(msgs[i].name);
   const out: FoldItem<M>[] = [];
   for (let i = 0; i < msgs.length;) {
     if (!foldable(i)) { out.push({ index: i, msg: msgs[i] }); i++; continue; }

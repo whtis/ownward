@@ -38,10 +38,14 @@ export async function reconfigure(id: string, patch: { model?: string; effort?: 
   return r.ok;
 }
 
-export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = []): Promise<SendOutcome> {
-  const r = await postResult<{ msg?: string }>("/api/assistant/send", { text, clientMutationId: cmid, ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}) });
+export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string): Promise<SendOutcome> {
+  const r = await postResult<{ msg?: string }>("/api/assistant/send", {
+    text, clientMutationId: cmid,
+    ...(threadId ? { threadId } : {}),
+    ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
+  });
   if (!r.ok) { toast(t(r.msg || "没发出去"), "bad"); return { ok: false }; }
-  toast(t("已交给 {0}，它会派给合适的角色", assistantName()));
+  toast(threadId ? t("已接着发送给 {0}", assistantName()) : t("已交给 {0}，它会派给合适的角色", assistantName()));
   void refreshWork();
   return { ok: true };
 }

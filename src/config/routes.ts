@@ -75,6 +75,32 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
     const { loadTopics } = await import("../orchestrator/topics.ts");
     return json({ ok: true, topics: loadTopics().slice(-50).reverse() });
   }
+  if (req.method === "GET" && p === "/api/onboarding/state") {
+    const { scanOnboardingState } = await import("../onboarding.ts");
+    return json(await scanOnboardingState());
+  }
+  if (req.method === "POST" && p === "/api/onboarding/dismiss") {
+    const why = ctx.humanWriteDenial?.() ?? null;
+    if (why) return json({ ok: false, error: { code: "HUMAN_ONLY", message: why }, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+    const { dismissOnboarding } = await import("../onboarding.ts");
+    return json({ ok: true, state: dismissOnboarding() });
+  }
+  if (req.method === "POST" && p === "/api/onboarding/install-cli") {
+    const why = ctx.humanWriteDenial?.() ?? null;
+    if (why) return json({ ok: false, error: { code: "HUMAN_ONLY", message: why }, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+    const body = await req.json().catch(() => ({})) as { cli?: string };
+    const { installOnboardingCli } = await import("../onboarding.ts");
+    const res = await installOnboardingCli(String(body?.cli || ""));
+    return json(res, res.status);
+  }
+  if (req.method === "POST" && p === "/api/onboarding/import") {
+    const why = ctx.humanWriteDenial?.() ?? null;
+    if (why) return json({ ok: false, error: { code: "HUMAN_ONLY", message: why }, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+    const body = await req.json().catch(() => ({})) as { dirs?: unknown; depth?: unknown };
+    const { importOnboardingProjects } = await import("../onboarding.ts");
+    const res = await importOnboardingProjects(body, { files, onConfigApplied: ctx.onApplied });
+    return json(res, res.status);
+  }
   if (req.method === "GET" && p === "/api/engine/active") {
     return json({ ok: true, ...currentEffectiveEngine() });
   }

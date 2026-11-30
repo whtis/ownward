@@ -31,6 +31,7 @@ export interface CcMessage {
   name?: string;      // tool 消息：工具名（name="image" = 图片行，内联渲染）；system 消息 name="error" 表错误
   ts?: string;
   images?: string[];  // 图片 URL（agent-images 落盘出的 /api/agent-image/...）
+  askUser?: import("./ask-questions.ts").SessionAskCard;
 }
 
 /** 读文件头/尾指定字节（大 transcript 禁止全量读） */

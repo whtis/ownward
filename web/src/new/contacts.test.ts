@@ -43,7 +43,7 @@ describe("＋ 新建的联系人", () => {
 });
 
 test("地址前缀 → 中间栏的页", () => {
-  expect(paneKind("work-library")).toBe("library");
+  expect(paneKind("work-library")).toBeNull();
   expect(["new:dir", "new:chat", "chat:c1", "new:assistant", "new:role:erp", "assistant-today", "assistant", "as:u1", "cc:h/x", "20261104-abcd", "pr:o/r#1", "roles", "role:erp", "role:new", null].map(paneKind))
     .toEqual(["dir", null, null, "draft", "draft", null, "assistant", "assistant", "cc", null, "pr", "roles", "roles", "roles", null]);
 });

@@ -85,9 +85,10 @@ export const LAYOUT_WIDTHS = [
   { width: 840, height: 768 }, { width: 390, height: 844 },
 ] as const;
 /** 右栏占列的实际空间规则（与 Workspace.tsx 的 fitsMattersColumn 一致）：视口 − 轨 − 左栏占列宽 − 右栏 ≥ 聊天下限。 */
-export const RAIL_WIDTH = 64, MATTERS_WIDTH = 300, CHAT_MIN_WIDTH = 480;
+export const RAIL_WIDTH = 64, V4_WIDE_RAIL = 254, MATTERS_WIDTH = 300, CHAT_MIN_WIDTH = 480;
 export function mattersColumnExpected(width: number, leftWidth: number): boolean {
-  return width >= 1100 && width - RAIL_WIDTH - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
+  const rail = width > 640 ? V4_WIDE_RAIL : RAIL_WIDTH;
+  return width >= 1100 && width - rail - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
 }
 export interface RoleLayoutReading {
   work: boolean; center: boolean; rolesPresent: boolean; sessionsPresent: boolean;
@@ -111,12 +112,13 @@ export function roleLayoutFailures(width: number, got: RoleLayoutReading, opened
   if (got.mattersToggle && got.mattersToggleExpanded !== false) errors.push("事项入口 aria-expanded 与默认关闭状态不一致");
   if (got.sessionsPresent) errors.push("旧的右侧常驻会话栏仍然存在（.nx-role-sessions）");
   if (got.drawer) errors.push("过程面板默认开着（角色工作区应默认关闭，DESIGN §7）");
-  const expected = !got.sidebarCollapsed && (width >= 1100 || got.listOpen);
-  if (got.roles !== expected) errors.push(expected ? "角色侧栏应展开可见" : "角色侧栏应已收起");
-  if (!got.rolesToggle) errors.push("侧栏缺少始终可见的收起与恢复入口");
-  if (got.rolesToggleExpanded !== got.roles) errors.push("侧栏按钮 aria-expanded 与真实可见状态不一致");
-  if (got.roles && width >= 1100 && !got.sidebarOnLeft) errors.push("桌面角色侧栏没有位于聊天左侧");
-  if (got.roles && width < 1100 && !got.sidebarOverlay) errors.push("窄屏角色侧栏没有作为浮层打开");
+  if (width <= 640) {
+    const expected = !got.sidebarCollapsed && got.listOpen;
+    if (got.roles !== expected) errors.push(expected ? "角色侧栏应展开可见" : "角色侧栏应已收起");
+    if (!got.rolesToggle) errors.push("侧栏缺少始终可见的收起与恢复入口");
+    if (got.rolesToggleExpanded !== got.roles) errors.push("侧栏按钮 aria-expanded 与真实可见状态不一致");
+    if (got.roles && !got.sidebarOverlay) errors.push("窄屏角色侧栏没有作为浮层打开");
+  }
   if (opened) {
     if (!opened.drawer) errors.push("手动打开过程面板没有生效");
     else if (!opened.overlay || !opened.overlayWithinCenter) errors.push("过程面板没有作为主区内浮层打开");
@@ -249,13 +251,7 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
         while (!ready(state) && Date.now() < deadline) { await Bun.sleep(50); state = await read(); }
         return state;
       };
-      // Every desktop width starts expanded even if a preceding failing viewport left
-      // a persisted collapsed preference. Initialize via the real control, never by editing CSS/state.
       let got = await read();
-      if (w.width >= 1100 && got.sidebarCollapsed) {
-        await clickVisible(roleControls);
-        got = await until((s) => s.roles && !s.sidebarCollapsed);
-      }
       const clicked = await openProcessFromMenu();
       const opened = clicked ? await until((s) => s.drawer && s.overlay && s.overlayWithinCenter) : await read();
       const errors = [...cdp.takeExceptions().map((e) => `Uncaught ${e}`), ...roleLayoutFailures(w.width, got, opened)];
@@ -278,59 +274,65 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       if (mattersOpened.mattersPanel && !mattersClosedClicked) errors.push("右侧事项栏打开后没有可点击的关闭入口");
       const mattersClosed = mattersClosedClicked ? await until((s) => !s.mattersPanel) : await read();
       errors.push(...roleLayoutFailures(w.width, mattersBefore, undefined, mattersOpened, mattersClosed));
-      const before = await read();
-      if (!before.roles) await clickVisible(roleControls);
-      const expanded = await until((s) => s.roles && !s.sidebarCollapsed);
-      const collapsedClicked = await clickVisible(roleControls);
-      if (!collapsedClicked) errors.push("展开侧栏后收起按钮不可点击");
-      const collapsed = collapsedClicked ? await until((s) => !s.roles && s.sidebarCollapsed) : await read();
-      // Same route/profile: desktop preserves its collapsed preference; responsive drawers reload closed.
-      await cdp.open(`${base}${before.route}`, { width: w.width, height: w.height, waitMs: settleMs });
-      const reloaded = await read();
-      if (!await clickVisible(roleControls)) errors.push("收起侧栏后恢复按钮不可点击");
-      const restored = await until((s) => s.roles && !s.sidebarCollapsed);
-      errors.push(...sidebarLayoutFailures(w.width, { before, expanded, collapsed, reloaded, restored }));
-      const sidebar = await cdp.ev<{ groups: string[]; pinned: number; tabs: boolean; oldTabs: boolean; footer: boolean; selected: string | null; search: boolean }>(`(() => {
-        const box = document.querySelector('[data-work-sidebar]');
-        return { groups: [...(box?.querySelectorAll('.nx-rw-work-scroll > .nx-grp') || [])].map(g => g.dataset.key),
-          pinned: box?.querySelectorAll('.nx-rw-assistant .nx-rw-role').length ?? 0,
-          tabs: box?.querySelectorAll('.nx-rw-sidebar-tabs [role="tab"]').length === 2
-            && ['matters', 'observe'].every(key => {
-              const tab=box?.querySelector('#nx-rw-tab-'+key), pane=box?.querySelector('#nx-rw-pane-'+key);
-              return tab?.getAttribute('aria-controls')===pane?.id && pane?.getAttribute('role')==='tabpanel'
-                && pane?.getAttribute('aria-labelledby')===tab?.id;
-            }),
-          oldTabs: !!box?.querySelector('[role="tablist"]:not(.nx-rw-sidebar-tabs), .nx-rw-roles'),
-          footer: !!box?.querySelector('.nx-rw-sidebar-footer'),
-          selected: box?.querySelector('.nx-row[aria-current="true"]')?.dataset.id ?? null,
-          search: !!box?.querySelector('[data-act="work-library"]') };
-      })()`);
-      if (sidebar.groups.filter((g) => g !== "pr").join(",") !== "running,needs-you,review,conv,done") errors.push("侧栏没有按在跑优先的顺序分组");
-      if (sidebar.pinned !== 1 || !sidebar.search) errors.push("侧栏缺少固定主助手或工作库搜索");
-      if (sidebar.oldTabs || sidebar.footer) errors.push("工作侧栏仍显示旧页签或重复的工作库入口");
-      if (!sidebar.tabs) errors.push("工作侧栏缺少事项/旁观页签或独立关联面板");
-      if (sidebar.selected !== new URL(before.route, base).searchParams.get("item")) errors.push("侧栏没有显示当前会话的选中项");
-      // The two sidebar lists keep their DOM; switching them must preserve the selected conversation and geometry.
-      const tabState = (key: string) => cdp.ev<boolean>(`(() => {
-        const box=document.querySelector('[data-work-sidebar]'), shown=${visible};
-        return ['matters','observe'].every(k=>{
-          const tab=box?.querySelector('#nx-rw-tab-'+k), pane=box?.querySelector('#nx-rw-pane-'+k);
-          return tab?.getAttribute('aria-selected')===String(k===${JSON.stringify(key)})
-            && tab?.getAttribute('tabindex')===(k===${JSON.stringify(key)}?'0':'-1')
-            && pane?.hidden===(k!==${JSON.stringify(key)}) && shown(pane)===(k===${JSON.stringify(key)});
-        });
-      })()`);
-      for (const key of ["observe", "matters"]) {
-        if (!await clickVisible(`#nx-rw-tab-${key}`) || !await waitFor(`#nx-rw-tab-${key}[aria-selected="true"]`) || !await tabState(key)) {
-          errors.push(`工作侧栏无法正确切换到${key === "observe" ? "旁观" : "事项"}列表`);
+      if (w.width <= 640) {
+        const before = await read();
+        if (!before.roles) await clickVisible(roleControls);
+        const expanded = await until((s) => s.roles && !s.sidebarCollapsed);
+        const collapsedClicked = await clickVisible(roleControls);
+        if (!collapsedClicked) errors.push("展开侧栏后收起按钮不可点击");
+        const collapsed = collapsedClicked ? await until((s) => !s.roles && s.sidebarCollapsed) : await read();
+        await cdp.open(`${base}${before.route}`, { width: w.width, height: w.height, waitMs: settleMs });
+        const reloaded = await read();
+        if (!await clickVisible(roleControls)) errors.push("收起侧栏后恢复按钮不可点击");
+        const restored = await until((s) => s.roles && !s.sidebarCollapsed);
+        errors.push(...sidebarLayoutFailures(w.width, { before, expanded, collapsed, reloaded, restored }));
+        const phoneSb = await cdp.ev<{ legacyLink: boolean; searchBtn: boolean; tabs: boolean; selected: string | null }>(`(() => {
+          const box = document.querySelector('#nx-role-sidebar[data-work-sidebar]');
+          return {
+            legacyLink: !!document.querySelector('[data-act="work-library"]'),
+            searchBtn: !!box?.querySelector('[data-act="open-search"]'),
+            tabs: box?.querySelectorAll('.nx-rw-sidebar-tabs [role="tab"]').length === 2,
+            selected: box?.querySelector('.nx-row[aria-current="true"]')?.dataset.id ?? null,
+          };
+        })()`);
+        if (phoneSb.legacyLink || !phoneSb.searchBtn) errors.push("手机侧栏未移除旧 work-library 入口或缺少全局搜索按钮");
+        if (!phoneSb.tabs) errors.push("手机侧栏缺少事项/旁观页签");
+        if (phoneSb.selected !== new URL(before.route, base).searchParams.get("item")) errors.push("手机侧栏没有高亮当前选中项");
+        if (restored.roles) { await clickVisible(roleControls); await until((s) => !s.roles); }
+      } else {
+        const baseline = await read();
+        const wideSb = await cdp.ev<{ railMode: string | null; railWidth: number; legacyLink: boolean; views: string[]; selected: string | null }>(`(() => {
+          const shell = document.querySelector('.nx-shell');
+          const rail = document.querySelector('.nx-rail.nx-sidebar');
+          const box = rail?.querySelector('[data-work-sidebar]');
+          return {
+            railMode: shell?.getAttribute('data-rail') ?? null,
+            railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0,
+            legacyLink: !!document.querySelector('[data-act="work-library"]'),
+            views: [...(box?.querySelectorAll('.nx-sb-view-btn') || [])].map((b) => b.getAttribute('data-view') || ''),
+            selected: box?.querySelector('.nx-sb-matter[aria-current="true"]')?.getAttribute('data-id') ?? null,
+          };
+        })()`);
+        if (wideSb.railMode !== "wide" || wideSb.railWidth !== 248) errors.push(`桌面工作区未保持 248px 稳定宽侧栏（mode=${wideSb.railMode}, width=${wideSb.railWidth}）`);
+        if (wideSb.legacyLink) errors.push("侧栏仍残留旧 work-library 跳页入口");
+        if (wideSb.views.join(",") !== "status,project,role") errors.push("侧栏缺少 状态/项目/角色 视角轻切换");
+        if (wideSb.selected !== new URL(baseline.route, base).searchParams.get("item")) errors.push("宽侧栏未保底高亮当前会话事项");
+        for (const view of ["project", "status"] as const) {
+          if (!await clickVisible(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"]`)) {
+            errors.push(`宽侧栏无法切换到 ${view} 视角`);
+            continue;
+          }
+          await waitFor(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"][data-on="true"]`);
+          const afterSwitch = await read();
+          const railAfter = await cdp.ev<{ railMode: string | null; railWidth: number }>(`(() => {
+            const shell = document.querySelector('.nx-shell'), rail = document.querySelector('.nx-rail.nx-sidebar');
+            return { railMode: shell?.getAttribute('data-rail') ?? null, railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0 };
+          })()`);
+          if (afterSwitch.route !== baseline.route || Math.abs(afterSwitch.centerWidth - baseline.centerWidth) > 1 || railAfter.railMode !== "wide" || railAfter.railWidth !== 248) {
+            errors.push(`切换 ${view} 视角改变了当前会话路由或导致侧栏/主区宽度跳动`);
+          }
         }
-        const afterTab = await read();
-        const selected = await cdp.ev<string | null>(`document.querySelector('[data-work-sidebar] .nx-row[aria-current="true"]')?.dataset.id ?? null`);
-        if (afterTab.route !== before.route || selected !== sidebar.selected) errors.push("侧栏切换列表改变了当前会话或选中项");
-        if (!afterTab.center || Math.abs(afterTab.centerWidth - restored.centerWidth) > 1) errors.push("侧栏切换列表改变了聊天布局");
       }
-      // Leave responsive drawers closed; desktop ends expanded for the next viewport's baseline.
-      if (w.width < 1100 && restored.roles) { await clickVisible(roleControls); await until((s) => !s.roles); }
       errors.push(...cdp.takeExceptions().map((e) => `Uncaught ${e}`));
       out.push({ width: w.width, errors: [...new Set(errors)] });
     }
@@ -356,6 +358,10 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
     for (const size of LAYOUT_WIDTHS) {
       const errors: string[] = [];
       const phone = size.width <= 640;
+      await cdp.open(`${base}/?tab=work&item=work-library`, { ...size, waitMs: 120 });
+      if (!await ready(`new URLSearchParams(location.search).get('tab') === 'work' && new URLSearchParams(location.search).get('item') === 'assistant' && !document.querySelector('[data-act="work-library"]')${phone ? "" : " && document.querySelector('.nx-shell')?.getAttribute('data-rail') === 'wide'"}`)) {
+        errors.push("旧 work-library 书签未规范化回主对话或未保持宽侧栏");
+      }
       await cdp.open(`${base}/?tab=calendar&date=2026-11-18&calendarView=month`, { ...size, waitMs: 120 });
       if (!await ready(`${exists('.nx-cal-grid.month')} && new URLSearchParams(location.search).get('tab') === 'today' && new URLSearchParams(location.search).get('todayView') === 'calendar' && new URLSearchParams(location.search).get('date') === '2026-11-18'`)) errors.push("旧日历书签未保留月视图和日期");
       if (!await click('.nx-td-view [data-view="todos"]') || !await ready(exists('.nx-td-layout'))) errors.push("今日未切到待办");
