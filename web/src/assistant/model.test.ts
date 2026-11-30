@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, questionHead, reportFold, runningRoles, askWaiting, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -285,5 +285,18 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(th[0].user?.text).toBe("初问方案");
     expect(th[0].turns.map((t) => t.key)).toEqual(["o1", "o2"]);
     expect(conv.earlier).toBe(2);
+  });
+
+  test("方案 B Bento 排序与摘要提取：待拍板 > 异常 > 进行中 > 新结论，已收口独立分组且按最近活跃倒序", () => {
+    const th = asThreads(ST);
+    const seen = iso(NOW - H);
+    const { active, settled } = splitBentoThreads(th, ST, seen, (id) => (id === "run1" ? "running" : ""));
+    expect(active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1", "gone"]);
+    expect(settled.map((g) => g.key)).toEqual(["u2"]);
+    const g1 = th.find((g) => g.key === "u1")!;
+    expect(threadPrimaryRole(g1)).toEqual({ name: "ERP", project: "" });
+    expect(threadTaskIds(g1)).toEqual(["run1"]);
+    const g4 = th.find((g) => g.key === "u4")!;
+    expect(threadSummaryText(g4)).toBe("改日报编号");
   });
 });

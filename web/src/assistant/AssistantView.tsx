@@ -1,15 +1,11 @@
-// 主助手对话（地址 item=assistant，或看板 ask 卡 item=as:<那一问的 id> → 定位到那一块）：
-// /api/assistant 的消息按「一件事一块」画（assistant/model.ts asThreads）——你的一问、Ownward 的派发卡（点进那件事）、
-// 角色带回的结论（先露第一段）、选角色卡（选一个 → POST /api/assistant/choose）、没处理完的「重发」。
-// 顶上状态条筛 全部 / 在跑 / 等你 / 新结论；输入框发 /api/assistant/send。没有 SSE：正在安排时 1.5s 轮询，平时 10s。
-// 多角色编排阶段 1：每一问下面、回话上面一张「了解情况」卡（主助手回答前问了哪些角色：activity），输入框上方一行「正在问 ERP…」，
-// mode=simple（长期会话不可用、退回一次性分派）时页头一枚「简化模式」芯片。老 daemon 没这两个字段：都不画。
-// 对不上哪一问的 consult（replyTo 空 / 那一问已不在窗口里）进独立的「其他了解情况」块，画在对话最末、输入框之前——不借正在安排的那句，
-// 那句忙完它们就消失了（评审 L4）。主助手的回话正文、迟到的答复按 markdown 画（Md）；error 回话仍是纯文本。
-// ask_user 卡（askUser）：AskUserCard.tsx 按需 import()（单独一个 chunk），载进来之前 / 载不进来画正文（纯文本兜底），照着打字回答也行。
+// 主助手「掌柜案头 · 方案 B」（地址 item=assistant，或看板 ask 卡 item=as:<那一问的 id> → 定位并展开那一张卡）：
+// - 取消页面底部常驻聊天输入框，改为顶部「掌柜迎宾头牌」+「＋ 新开事卡」按钮在网格首格展开编辑器；
+// - 桌面主区采用双栏 Bento 卡片墙（手机端 ≤640px 自动回落单栏）：待拍板 / 异常卡跨两列置顶展开，
+//   在办与未读新结论双列纵览，点任意卡片原地跨两列展开详情，点「追问 / 接着说」就在该卡底部原地展开输入框；
+// - 已收口委托在存在活跃事项时折为一行「已收口委托（N）」，点开以双栏展示；请求坞 Dock 仅在主会话需要审批时停靠底部。
 import { Fragment } from "preact";
 import { signal, useComputed } from "@preact/signals";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { mutationId, postResult } from "../api.ts";
 import { assistant, assistantError, pollAssistant, refreshAssistant, watchAssistant } from "./store.ts";
 import { TurnControls } from "./TurnControls.tsx";
@@ -19,25 +15,56 @@ import { ListSkeleton } from "../skeleton.tsx";
 import { navigate } from "../router.ts";
 import { refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
-import { refreshWork, workItems } from "../state/work.ts";
+import { markSeen, refreshWork, workItems } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
 import type { AskPick, AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
 import { Md, Sq } from "../work/bits.tsx";
+import { BackButton } from "../work/BackButton.tsx";
+import { BreakerNotice } from "../work/BreakerNotice.tsx";
 import { Composer, focusComposer } from "../work/Composer.tsx";
 import { Dock } from "../work/Dock.tsx";
-import { JumpLatest, useFollow } from "../work/follow.tsx";
 import { SelectionShare } from "../share/selection-entry.ts";
-import { itemStatus, roleColor } from "../work/list-model.ts";
+import { bucketOf, itemStatus, roleColor } from "../work/list-model.ts";
 import { RoleAv } from "../roles/bits.tsx";
-import { DraftHead, pseudoItem } from "../new/Draft.tsx";
+import { pseudoItem } from "../new/Draft.tsx";
 import { sendToAssistant } from "../work/actions.ts";
-import { activityByThread, activityForTurn, asCounts, currentConversation, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, askWaiting, consultAnswerIsMd, consultElapsed, consultRoles, consultStatus, consultTally, elapsedText, questionHead, reportFold, runningRoles, threadBriefTitle, turnAutoFoldable, turnFoldSummary, type AsFilter, type TaskLookup, type Thread, type ThreadTurn } from "./model.ts";
-import { assistantInitial, assistantName, setAssistantName } from "../state/assistant-name.ts";
+import {
+  activityByThread,
+  activityForTurn,
+  asCounts,
+  asFiltered,
+  asIsUnreadNew,
+  asThreads,
+  asThreadState,
+  askKeyOf,
+  consultAnswerIsMd,
+  consultElapsed,
+  consultRoles,
+  consultStatus,
+  consultTally,
+  currentConversation,
+  elapsedText,
+  questionHead,
+  reportFold,
+  runningRoles,
+  splitBentoThreads,
+  threadBriefTitle,
+  threadPrimaryRole,
+  threadSummaryText,
+  threadTaskIds,
+  turnAutoFoldable,
+  turnFoldSummary,
+  type AsFilter,
+  type TaskLookup,
+  type Thread,
+  type ThreadTurn,
+} from "./model.ts";
+import { assistantName, setAssistantName } from "../state/assistant-name.ts";
 import { daemonState } from "../state.ts";
 import { WelcomeCard } from "./WelcomeCard.tsx";
 import { TopicCard, useTopics, type TopicView } from "./TopicCard.tsx";
 
-const SEEN_KEY = "ownward-assistant-seen";   // 与旧 web 共用：哪边看过都算看过
+const SEEN_KEY = "ownward-assistant-seen"; // 与旧 web 共用：哪边看过都算看过
 function takeSeen(): string {
   let prev = "";
   try { prev = localStorage.getItem(SEEN_KEY) || ""; localStorage.setItem(SEEN_KEY, new Date().toISOString()); } catch { /* 存不住：不标新 */ }
@@ -51,6 +78,16 @@ const taskLookup: TaskLookup = (id) => {
   return it.column === "needs-you" ? (it.pending ? "pending" : "failed") : it.column === "running" ? "running" : "done";
 };
 const hhmm = (ts: string) => formatTime(ts, "short");
+
+/** 找到这张卡在看板上仍处于「有结果（未读）」的关联事项 id，便于在主页卡片直接一键标为已读 */
+function unreadWorkIdsFor(g: Thread): string[] {
+  const ids = threadTaskIds(g);
+  if (!ids.length) return [];
+  const board = workItems.value?.items || [];
+  return board
+    .filter((it) => (ids.includes(it.id) || (!!it.links?.sessionId && ids.includes(it.links.sessionId))) && bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen"))
+    .map((it) => it.id);
+}
 
 function DispatchCard({ d, go }: { d: NonNullable<AssistantMsg["dispatch"]>; go: (taskId: string) => void }) {
   const it = workItems.value?.items.find((x) => x.id === d.taskId || x.links?.sessionId === d.taskId);
@@ -100,7 +137,6 @@ function Report({ m, go }: { m: AssistantMsg; go: (taskId: string) => void }) {
 }
 
 // ---- ask_user 卡（按需载入） ----
-// 分享：划选要在 mousedown 时记下（点按钮那一下有的浏览器会把选区清掉），同任务页
 let shareRange: Range | null = null;
 const currentRange = () => { const sel = getSelection(); return sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null; };
 type AskCardComp = typeof import("./AskUserCard.tsx").AskUserCard;
@@ -110,12 +146,11 @@ let askLoading = false;
 function loadAskCard() {
   if (askCard.value || askLoading || askCardErr.value) return;
   askLoading = true;
-  // 失败不重试：失败的动态 import 被浏览器按地址缓存（lazy.tsx），重试也是同一个失败；正文兜底照样能看能答
   import("./AskUserCard.tsx").then((m) => { askCard.value = m.AskUserCard; }, (e) => { askCardErr.value = formatImportError(e); }).finally(() => { askLoading = false; });
 }
 function AskUser({ m, onAnswer }: { m: AssistantMsg; onAnswer: OnAnswer }) {
   const C = askCard.value;
-  if (C) return <C card={m.askUser!} onSubmit={(text, picks) => onAnswer(m.askUser!.id, text, picks)} />;
+  if (C) return <C card={m.askUser!} hint="也可以点「接着这件事说」补充回答" onSubmit={(text, picks) => onAnswer(m.askUser!.id, text, picks)} />;
   if (!askCardErr.value) queueMicrotask(loadAskCard);
   return (
     <>
@@ -125,7 +160,6 @@ function AskUser({ m, onAnswer }: { m: AssistantMsg; onAnswer: OnAnswer }) {
   );
 }
 
-// 角色提案也按需载入；正文只给尚未载入的客户端兜底，卡片按钮不会调用 send。
 type ProposalCardComp = typeof import("./RoleProposalCard.tsx").RoleProposalCard;
 const proposalCard = signal<ProposalCardComp | null>(null), proposalCardError = signal("");
 let proposalLoading = false;
@@ -144,8 +178,6 @@ function RoleProposal({ m, go }: { m: AssistantMsg; go: (itemId: string) => void
 }
 
 // ---- 了解情况 ----
-// 秒表：全页一个 1s 的 tick，有在跑的计时挂着才走；计时文字是绑在 signal 上的文本节点（useComputed 直接当子节点），
-// 每秒只改那几个字，不重渲染卡片、更不重渲染整页
 const tick = signal(Date.now());
 let tickers = 0, tickTimer: ReturnType<typeof setInterval> | undefined;
 function Elapsed({ a }: { a: AssistantActivity }) {
@@ -182,9 +214,6 @@ function ConsultRow({ a }: { a: AssistantActivity }) {
   );
 }
 
-/** 一问下面的「了解情况」卡：有在问的就展开；都结束了折成一行「问了 ERP、web-portal」，点开看每条的问题与答复。
- *  失败不许折没：折起来的那一行照样写「n 条失败」（危险色，含没等到）、「n 条超时」。
- *  other：对不上哪一问的那些（「其他了解情况」块，画在对话最末、输入框之前），头上多一个「其他了解情况」 */
 function ConsultCard({ list, other }: { list: AssistantActivity[]; other?: boolean }) {
   const running = list.some((a) => a.state === "running");
   const [manual, setManual] = useState<boolean | null>(null);
@@ -251,28 +280,101 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
   );
 }
 
-function Block({ g, st, seenAt, focus, continuing, consults, topicsByTask, onContinue, onChoose, onResend, onAnswer }: { g: Thread; st: AssistantState; seenAt: string; focus: boolean; continuing: boolean; consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>; onContinue: (g: Thread) => void; onChoose: (a: string, r: string) => void; onResend: (id: string) => void; onAnswer: OnAnswer }) {
+/** 单张委托卡：默认待拍板/异常/聚焦/续聊跨双列展开，其余在双栏 Bento 墙中呈紧凑瓷砖，点击原地跨双列展开并在卡内追问 */
+function BentoCard({
+  g, st, seenAt, focus, expanded, continuing, consults, topicsByTask,
+  onToggleExpand, onContinue, onCancelContinue, onSendReply, onChoose, onResend, onAnswer,
+}: {
+  g: Thread; st: AssistantState; seenAt: string; focus: boolean; expanded: boolean; continuing: boolean;
+  consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>;
+  onToggleExpand: (key: string, pinOpen?: boolean) => void;
+  onContinue: (g: Thread) => void;
+  onCancelContinue: () => void;
+  onSendReply: (threadKey: string, text: string, imgs: import("../work/images.ts").ComposerImage[], cmid: string) => Promise<boolean>;
+  onChoose: (a: string, r: string) => void;
+  onResend: (id: string) => void;
+  onAnswer: OnAnswer;
+}) {
   const [openTurns, setOpenTurns] = useState<Record<string, boolean>>({});
-  const s = asThreadState(g, st, taskLookup), fresh = asIsNew(g, seenAt), resolved = new Set(st.resolvedAsks || []);
+  const unreadIds = unreadWorkIdsFor(g);
+  const s = asThreadState(g, st, taskLookup), fresh = asIsUnreadNew(g, seenAt, unreadIds.length ? new Set(threadTaskIds(g)) : undefined), resolved = new Set(st.resolvedAsks || []);
   const turns = g.turns?.length ? g.turns : [{ key: g.key, user: g.user, items: g.items, lastTs: g.lastTs }];
   const turnKeys = new Set(turns.map((x) => x.key));
   const go = (taskId: string) => { navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
-  const showTailContinue = !!g.user && !g.items.some((m) => askWaiting(m, st.messages || [])) && g.items.some((m) => m.report || (m.text || "").length > 180);
+  const title = threadBriefTitle(g);
+  const roleInfo = threadPrimaryRole(g);
+  const summary = threadSummaryText(g);
+  const lastDispatch = [...g.items].reverse().find((m) => !!m.dispatch)?.dispatch || null;
+  const primaryTaskId = threadTaskIds(g).at(-1) || "";
+  const age = g.lastTs ? ageText(Date.parse(g.lastTs), Date.now(), t) : "";
+
+  if (!expanded) {
+    return (
+      <section class="nx-as-block nx-bento-tile" data-key={g.key} data-state={s.key} data-expanded="false" data-focus={focus ? "true" : undefined}>
+        <div class="nx-as-head">
+          <span class="nx-as-st" data-state={s.key}>{t(s.label)}</span>
+          {fresh && <span class="nx-new">{t("新结论")}</span>}
+          {turns.length > 1 && <span class="nx-as-rounds mono">{t("{0} 轮", turns.length)}</span>}
+          <span class="nx-spacer" />
+          <span class="mono nx-dim">{age}</span>
+        </div>
+        <button type="button" class="nx-bento-tile-title" data-act="expand-card" onClick={() => onToggleExpand(g.key)}>{title || t("无标题委托")}</button>
+        {(roleInfo || (consults && consults.length > 0)) && (
+          <div class="nx-bento-tile-meta">
+            {roleInfo?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${roleColor(roleInfo.name, roleInfo.project)}`} aria-hidden="true" />{roleInfo.project}</span>}
+            {roleInfo?.name && roleInfo.name !== roleInfo.project && <span class="nx-chip">{roleInfo.name}</span>}
+            {consults && consults.some((a) => a.state === "running") && <span class="nx-chip">{t("正在了解情况")}</span>}
+          </div>
+        )}
+        {summary && <div class="nx-bento-tile-sum" onClick={() => onToggleExpand(g.key)}>{summary}</div>}
+        {lastDispatch && <DispatchCard d={lastDispatch} go={go} />}
+        <div class="nx-bento-tile-ft">
+          <button type="button" class="nx-btn sm ghost" data-act="expand-card" onClick={() => onToggleExpand(g.key)}>{t("展开详情")}</button>
+          {!!g.user && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("追问")}</button>}
+          <span class="nx-spacer" />
+          {primaryTaskId && !lastDispatch && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开会话 ›")}</button>}
+          {unreadIds.length > 0 && (
+            <button type="button" class="nx-btn sm nx-head-done" data-act="card-seen" title={t("标为已读：收进已完成·更早")} onClick={() => void markSeen(unreadIds)}>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+              <span>{t("已读")}</span>
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
   return (
-    <section class="nx-as-block" data-key={g.key} data-state={s.key} data-focus={focus ? "true" : undefined} data-continuing={continuing ? "true" : undefined}>
+    <section
+      class="nx-as-block nx-bento-tile"
+      data-key={g.key}
+      data-state={s.key}
+      data-expanded="true"
+      data-span="2"
+      data-focus={focus ? "true" : undefined}
+      data-continuing={continuing ? "true" : undefined}
+      onClickCapture={(e) => {
+        const el = e.target as HTMLElement | null;
+        if (el?.closest?.(".nx-as-q button, .nx-as-proposal button, .nx-as-ask button")) {
+          onToggleExpand(g.key, true);
+        }
+      }}
+    >
       <div class="nx-as-head">
         <span class="nx-as-st" data-state={s.key}>{t(s.label)}</span>
         {fresh && <span class="nx-new">{t("新结论")}</span>}
         {turns.length > 1 && <span class="nx-as-rounds mono">{t("{0} 轮", turns.length)}</span>}
+        {roleInfo?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${roleColor(roleInfo.name, roleInfo.project)}`} aria-hidden="true" />{roleInfo.project}</span>}
+        {roleInfo?.name && roleInfo.name !== roleInfo.project && <span class="nx-chip">{roleInfo.name}</span>}
         <span class="nx-spacer" />
-        <span class="mono nx-dim">{g.lastTs ? ageText(Date.parse(g.lastTs), Date.now(), t) : ""}</span>
-        {!!g.user && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" data-on={continuing ? "true" : undefined} onClick={() => onContinue(g)}>{t(continuing ? "正在续" : "接着说")}</button>}
+        <span class="mono nx-dim">{age}</span>
+        <button type="button" class="nx-btn sm ghost" data-act="collapse-card" onClick={() => onToggleExpand(g.key)}>{t("收起")}</button>
       </div>
       {turns.map((turn, idx) => {
         const hasLaterReply = turns.slice(idx + 1).some((x) => x.items.length > 0);
         const foldable = turns.length > 1 && turnAutoFoldable(turn, st, hasLaterReply, taskLookup);
-        const expanded = openTurns[turn.key] ?? !foldable;
-        if (!expanded) {
+        const turnOpen = openTurns[turn.key] ?? !foldable;
+        if (!turnOpen) {
           const sum = turnFoldSummary(turn);
           return (
             <button key={turn.key} type="button" class="nx-as-turn-fold" data-turn={turn.key} aria-expanded="false" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: true }))}>
@@ -295,23 +397,47 @@ function Block({ g, st, seenAt, focus, continuing, consults, topicsByTask, onCon
           </Fragment>
         );
       })}
-      {showTailContinue && (
-        <div class="nx-as-foot nx-as-tail">
-          <span class="nx-spacer" />
-          <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread-tail" data-on={continuing ? "true" : undefined} onClick={() => onContinue(g)}>{t(continuing ? "正在续这张卡" : "接着这件事说")}</button>
+      {continuing && (
+        <div class="nx-bento-inline-reply" data-inline-reply={g.key}>
+          <Composer
+            item={pseudoItem(`assistant:${g.key}`, assistantName())}
+            target={{ kind: "assistant" }}
+            dev={null}
+            task={null}
+            breaker={st.breaker}
+            onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
+            above={
+              <div class="nx-as-replying" role="status">
+                <span class="nx-as-replying-k">{t("正在续")}</span>
+                <span class="nx-as-replying-t">{title}</span>
+                <button type="button" class="nx-btn sm ghost nx-as-replying-x" data-act="cancel-continue" aria-label={t("取消续聊")} onClick={onCancelContinue}>{t("取消")}</button>
+              </div>
+            }
+            placeholder={t("接着「{0}」说，不用重复前文（Enter 发送，Esc 取消）", title)}
+            onSend={(text, imgs, cmid) => onSendReply(g.key, text, imgs, cmid)}
+          />
         </div>
       )}
+      <div class="nx-as-foot nx-as-tail">
+        {!!g.user && !continuing && (
+          <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("接着这件事说")}</button>
+        )}
+        {primaryTaskId && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开完整会话 ›")}</button>}
+        <span class="nx-spacer" />
+        {unreadIds.length > 0 && (
+          <button type="button" class="nx-btn sm nx-head-done" data-act="card-seen" title={t("标为已读：收进已完成·更早")} onClick={() => void markSeen(unreadIds)}>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+            <span>{t("标为已读")}</span>
+          </button>
+        )}
+      </div>
     </section>
   );
 }
 
-/** 「重发」按消息 id 记住 clientMutationId：没回包再点一次复用，成功才删 */
 const resendIds = new Map<string, string>();
-/** ask_user 卡的「提交」同理，按卡 id 记（服务端另按卡 id 幂等：答过的卡再交回原来那句） */
 const answerIds = new Map<string, string>();
-const FILTERS: { key: AsFilter; label: string }[] = [{ key: "all", label: "全部" }, { key: "run", label: "在跑" }, { key: "ask", label: "等你" }, { key: "new", label: "新结论" }];
 
-/** 开新对话（标题栏按钮 / ⌘⇧O / 输入框里打 /new）：主会话丢上下文重开，对话记录插一条分隔线 */
 let starting = false;
 export async function newConversation(): Promise<boolean> {
   if (starting) return false;
@@ -323,7 +449,6 @@ export async function newConversation(): Promise<boolean> {
     return r.ok;
   } finally { starting = false; }
 }
-/** ⌘⇧O / Ctrl+Shift+O：主助手里开新对话（⌘⇧N 被 Chrome 的无痕窗口占着，网页拦不到；ChatGPT 的新对话也是这个键） */
 export const isNewConversationKey = (e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">) =>
   (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "o";
 
@@ -331,45 +456,116 @@ export function AssistantView({ itemId }: { itemId: string }) {
   const focusKey = askKeyOf(itemId);
   const [filter, setFilter] = useState<AsFilter>("all");
   const [showEarlier, setShowEarlier] = useState(false);
+  const [showSettled, setShowSettled] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [continuing, setContinuing] = useState<{ key: string; title: string } | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [seenAt] = useState(takeSeen);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const focusedOnce = useRef("");
+
   useEffect(() => watchAssistant(), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isNewConversationKey(e)) { e.preventDefault(); void startNew(); return; }
-      if (e.key === "Escape" && continuing && !(e.target instanceof HTMLTextAreaElement && e.target.value.trim())) {
-        e.preventDefault();
-        setContinuing(null);
+      if (e.key === "Escape" && !(e.target instanceof HTMLTextAreaElement && e.target.value.trim())) {
+        if (continuing) { e.preventDefault(); setContinuing(null); return; }
+        if (composerOpen) { e.preventDefault(); setComposerOpen(false); }
       }
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [continuing]);
+  }, [continuing, composerOpen]);
+
   const st = assistant.value;
   const topics = useTopics(st?.messages.length || 0);
   const topicsByTask = new Map<string, TopicView>();
   for (const tp of topics) if (tp.masterTaskId) topicsByTask.set(tp.masterTaskId, tp);
   const conv = st ? currentConversation(st.messages) : { messages: [], divider: null, earlier: 0 };
   const threads = st ? asThreads({ messages: conv.messages }) : [];
-  const oldThreads = st && conv.divider && showEarlier && filter === "all" ? asThreads({ messages: st.messages.filter((m) => !conv.messages.includes(m)) }) : [];
+  const oldThreads = st && conv.divider && showEarlier && filter === "all" ? asThreads({ messages: st.messages.filter((m) => !conv.messages.includes(m)) }).slice().reverse() : [];
+  const consults = activityByThread(st), asking = runningRoles(st);
+
   useEffect(() => {
     if (continuing && st && ![...oldThreads, ...threads].some((g) => g.key === continuing.key)) setContinuing(null);
   }, [st, continuing, oldThreads.length, threads.length]);
+
+  const unreadTaskIds = new Set<string>();
+  for (const it of workItems.value?.items || []) {
+    if (it.column === "done" && !it.seen && !it.failed && it.acts.includes("seen")) {
+      unreadTaskIds.add(it.id);
+      if (it.links?.sessionId) unreadTaskIds.add(it.links.sessionId);
+    }
+  }
+  const isFresh = !!st?.messages.length && !!st.messages[st.messages.length - 1].divider;
+  const shown = st ? asFiltered(threads, st, filter, seenAt, taskLookup, unreadTaskIds) : [];
+  const { active: activeThreads, settled: settledThreads } = st
+    ? splitBentoThreads(shown, st, seenAt, taskLookup, unreadTaskIds)
+    : { active: [], settled: [] };
+
+  const focusInSettled = !!focusKey && settledThreads.some((g) => g.key === focusKey);
+  const continuingInSettled = !!continuing && settledThreads.some((g) => g.key === continuing.key);
+  const settledVisible = activeThreads.length === 0 || filter !== "all" || showSettled || focusInSettled || continuingInSettled;
+
+  // 从别处（看板 ask 卡 / 回退）跳到具体某一张卡时，自动展开并滚到视野内
+  useEffect(() => {
+    if (!focusKey || focusedOnce.current === focusKey || !st) return;
+    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape ? CSS.escape(focusKey) : focusKey}"]`);
+    if (el) {
+      focusedOnce.current = focusKey;
+      el.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    }
+  }, [focusKey, st, settledVisible]);
+
+  const isCardExpanded = (g: Thread): boolean => {
+    if (g.key === focusKey || continuing?.key === g.key) return true;
+    const manual = expandedKeys[g.key];
+    if (manual !== undefined) return manual;
+    if (consults.byThread.get(g.key)?.some((c) => c.state === "running")) return true;
+    const k = st ? asThreadState(g, st, taskLookup).key : "done";
+    return k === "ask" || k === "bad";
+  };
+
+  const toggleExpand = (key: string, pinOpen?: boolean) => {
+    if (pinOpen) {
+      setExpandedKeys((p) => (p[key] ? p : { ...p, [key]: true }));
+      return;
+    }
+    const target = [...oldThreads, ...threads].find((x) => x.key === key);
+    if (!target) return;
+    const cur = isCardExpanded(target);
+    if (cur && continuing?.key === key) setContinuing(null);
+    setExpandedKeys((p) => ({ ...p, [key]: !cur }));
+  };
+
   const startContinue = (g: Thread) => {
-    setContinuing((prev) => (prev?.key === g.key ? prev : { key: g.key, title: threadBriefTitle(g) }));
+    setComposerOpen(false);
+    setExpandedKeys((p) => ({ ...p, [g.key]: true }));
+    setContinuing({ key: g.key, title: threadBriefTitle(g) });
     requestAnimationFrame(() => focusComposer());
   };
-  const isFresh = !!st?.messages.length && !!st.messages[st.messages.length - 1].divider;
-  const shown = st ? asFiltered(threads, st, filter, seenAt, taskLookup) : [];
+
+  const openNewCard = (sample?: string) => {
+    setContinuing(null);
+    setComposerOpen(true);
+    requestAnimationFrame(() => {
+      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+      const ta = scrollRef.current?.querySelector<HTMLTextAreaElement>(".nx-bento-composer textarea");
+      if (ta) {
+        if (sample) { ta.value = sample; ta.dispatchEvent(new Event("input", { bubbles: true })); }
+        ta.focus();
+      } else {
+        focusComposer();
+      }
+    });
+  };
+
   const renderedTaskIds = new Set([...oldThreads, ...shown].flatMap((g) => g.items.map((m) => m.dispatch?.taskId || "").filter(Boolean)));
   const orphanTopics = topics.filter((tp) => tp.status !== "done" && !renderedTaskIds.has(tp.masterTaskId));
-  const n = st ? asCounts(threads, st, seenAt, taskLookup) : { all: 0, run: 0, ask: 0, new: 0 };
-  const consults = activityByThread(st), asking = runningRoles(st);
-  // 有焦点块（定位到某一问）就滚到它一次，否则贴底；人往上翻过就不抢滚动（work/follow.tsx）
-  const follow = useFollow(st, `${focusKey || ""}|${filter}`, focusKey ? (el) => el.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`) : undefined);
+  const n = st ? asCounts(threads, st, seenAt, taskLookup, unreadTaskIds) : { all: 0, run: 0, ask: 0, new: 0 };
 
   const choose = async (askId: string, roleId: string) => {
     const r = await postResult<{ msg?: string }>("/api/assistant/choose", { askId, roleId });
@@ -378,10 +574,8 @@ export function AssistantView({ itemId }: { itemId: string }) {
   };
   const resend = async (id: string) => {
     const m = st?.messages.find((x) => x.id === id); if (!m) return;
-    // 同一条消息的重发共用一个 clientMutationId，成功才换（评审 M2）：「重发」没回包、再点一次，不会变成两条
     const cmid = resendIds.get(id) || mutationId();
     resendIds.set(id, cmid);
-    // resendOf：m.text 可能是截短版（超过 4000 字只下发开头），原文由服务端按 id 从线程里取
     const r = await postResult<{ msg?: string }>("/api/assistant/send", { text: m.text, clientMutationId: cmid, resendOf: id });
     if (r.ok) resendIds.delete(id);
     toast(r.ok ? t("已重发") : t(r.msg || "没发出去"), r.ok ? "info" : "bad");
@@ -391,20 +585,29 @@ export function AssistantView({ itemId }: { itemId: string }) {
     const cmid = answerIds.get(askId) || mutationId();
     answerIds.set(askId, cmid);
     const r = await postResult<{ msg?: string }>("/api/assistant/send", { text, clientMutationId: cmid, answers: { askId, picks } });
-    if (r.ok) { answerIds.delete(askId); setFilter("all"); follow.toBottom(); }
+    if (r.ok) { answerIds.delete(askId); setFilter("all"); }
     toast(r.ok ? t(r.msg === "这张卡已经答过了" ? r.msg : "已提交") : t(r.msg || "没发出去"), r.ok ? "info" : "bad");
     await pollAssistant();
     return r.ok;
   };
+
   const turn = st?.control;
   const activeSessionId = turn?.active?.sessionId || "";
   const activeWaiting = turn?.active?.waiting === true;
-  useEffect(() => {
-    if (activeWaiting) void refreshPending();
-  }, [turn?.active?.commandId, activeWaiting]);
+  useEffect(() => { if (activeWaiting) void refreshPending(); }, [turn?.active?.commandId, activeWaiting]);
   const hasTurn = !!(turn?.active || turn?.queued.length || turn?.stalled);
   const busy = hasTurn || (st?.busy || []).length > 0;
-  async function startNew() { if (await newConversation()) { setContinuing(null); setShowEarlier(false); setFilter("all"); follow.toBottom(); } }
+  async function startNew() {
+    if (await newConversation()) {
+      setContinuing(null);
+      setShowEarlier(false);
+      setShowSettled(false);
+      setExpandedKeys({});
+      setFilter("all");
+      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+    }
+  }
+
   const shareContext = (messages = st?.messages || []) => ({
     title: assistantName(),
     messages: messages.map((x) => ({ role: x.role, text: x.text, ts: x.ts, images: (x.images || []).map((i) => i.file) })),
@@ -429,93 +632,218 @@ export function AssistantView({ itemId }: { itemId: string }) {
     setRenaming(false);
     toast(t("已改名为「{0}」", finalName));
   };
+
+  const showNewCardEditor = composerOpen || (!!st && threads.length === 0) || (!!st?.breaker && !continuing);
+
+  const renderCard = (g: Thread) => (
+    <BentoCard
+      key={g.key}
+      g={g}
+      st={st!}
+      seenAt={seenAt}
+      focus={g.key === focusKey}
+      expanded={isCardExpanded(g)}
+      continuing={continuing?.key === g.key}
+      consults={consults.byThread.get(g.key)}
+      topicsByTask={topicsByTask}
+      onToggleExpand={toggleExpand}
+      onContinue={startContinue}
+      onCancelContinue={() => setContinuing(null)}
+      onSendReply={async (threadKey, text, imgs, cmid) => {
+        const res = await sendToAssistant(text, cmid, imgs, threadKey);
+        if (res.ok) { setContinuing(null); setFilter("all"); }
+        await refreshAssistant();
+        return res.ok;
+      }}
+      onChoose={(a, r) => void choose(a, r)}
+      onResend={(id) => void resend(id)}
+      onAnswer={answer}
+    />
+  );
+
   return (
-    <section class="nx-item nx-assistant" aria-labelledby="nx-item-title">
-      <DraftHead name={assistantName()} sub={t("主助手 · 你说事，它派给合适的角色；拿不准找谁才问你")} av={<RoleAv name={assistantInitial()} kind="assistant" size={36} />}
-        acts={<>
-          {st?.mode === "simple" && <span class="nx-chip nx-as-mode" title={t(SIMPLE_WHY)} aria-label={t("简化模式：{0}", t(SIMPLE_WHY))}>{t("简化模式")}</span>}
-          {renaming ? (
-            <form class="nx-rename-inline" onSubmit={(e) => { e.preventDefault(); void saveRename(); }}>
-              <input
-                type="text"
-                class="nx-rename-input"
-                maxLength={40}
-                value={draftName}
-                placeholder={t("输入管家称呼")}
-                aria-label={t("管家称呼")}
-                disabled={renamingBusy}
-                autoFocus
-                onInput={(e) => setDraftName((e.currentTarget as HTMLInputElement).value)}
-                onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setRenaming(false); } }}
-              />
-              <button type="submit" class="nx-btn sm primary" disabled={renamingBusy}>{t("保存")}</button>
-              <button type="button" class="nx-btn sm ghost" disabled={renamingBusy} onClick={() => setRenaming(false)}>{t("取消")}</button>
-            </form>
-          ) : (
-            <button type="button" class="nx-btn sm ghost" data-act="rename-assistant" title={t("自定义管家称呼")}
-              onClick={() => { setDraftName(assistantName()); setRenaming(true); }}>{t("改名")}</button>
+    <section class="nx-item nx-assistant nx-as-bento" aria-labelledby="nx-item-title">
+      <div class="nx-chat nx-main" ref={scrollRef}>
+        <div class="nx-bento-shell">
+          {/* 掌柜迎宾头牌（方案 B） */}
+          <header class="nx-item-head nx-as-hero">
+            <div class="nx-as-hero-top">
+              <div class="nx-as-hero-id">
+                <BackButton />
+                <div class="nx-as-shiba-av">
+                  <img src="/achai.png" alt="" width="46" height="46" />
+                  {n.ask > 0 && <span class="nx-as-shiba-badge mono" aria-label={t("{0} 件等你拍板", n.ask)}>{n.ask}</span>}
+                </div>
+                <div class="nx-as-hero-copy">
+                  <div class="nx-as-hero-title-row">
+                    {renaming ? (
+                      <form class="nx-rename-inline" onSubmit={(e) => { e.preventDefault(); void saveRename(); }}>
+                        <input
+                          type="text"
+                          class="nx-rename-input"
+                          maxLength={40}
+                          value={draftName}
+                          placeholder={t("输入管家称呼")}
+                          aria-label={t("管家称呼")}
+                          disabled={renamingBusy}
+                          autoFocus
+                          onInput={(e) => setDraftName((e.currentTarget as HTMLInputElement).value)}
+                          onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setRenaming(false); } }}
+                        />
+                        <button type="submit" class="nx-btn sm primary" disabled={renamingBusy}>{t("保存")}</button>
+                        <button type="button" class="nx-btn sm ghost" disabled={renamingBusy} onClick={() => setRenaming(false)}>{t("取消")}</button>
+                      </form>
+                    ) : (
+                      <h1 id="nx-item-title" class="nx-as-hero-title">{assistantName()}</h1>
+                    )}
+                    {st?.mode === "simple" && <span class="nx-chip nx-as-mode" title={t(SIMPLE_WHY)} aria-label={t("简化模式：{0}", t(SIMPLE_WHY))}>{t("简化模式")}</span>}
+                  </div>
+                  {threads.length > 0 ? (
+                    <div class="nx-as-hero-stats" role="group" aria-label={t("按状态筛")}>
+                      <button type="button" class="nx-as-stat-btn" data-tone="ask" data-on={filter === "ask" ? "true" : undefined} disabled={!n.ask && filter !== "ask"}
+                        onClick={() => setFilter(filter === "ask" ? "all" : "ask")}><b class="mono">{n.ask}</b> {t("件等你拍板")}</button>
+                      <button type="button" class="nx-as-stat-btn" data-tone="run" data-on={filter === "run" ? "true" : undefined} disabled={!n.run && filter !== "run"}
+                        onClick={() => setFilter(filter === "run" ? "all" : "run")}><b class="mono">{n.run}</b> {t("件进行中")}</button>
+                      <button type="button" class="nx-as-stat-btn" data-tone="new" data-on={filter === "new" ? "true" : undefined} disabled={!n.new && filter !== "new"}
+                        onClick={() => setFilter(filter === "new" ? "all" : "new")}><b class="mono">{n.new}</b> {t("件未读新结论")}</button>
+                      {filter !== "all" && (
+                        <button type="button" class="nx-link" onClick={() => setFilter("all")}>{t("看全部")}</button>
+                      )}
+                    </div>
+                  ) : (
+                    <div class="nx-as-hero-sub">{t("主助手 · 你说事，它派给合适的角色；拿不准找谁才问你")}</div>
+                  )}
+                </div>
+              </div>
+              <div class="nx-as-hero-acts">
+                {!renaming && (
+                  <button type="button" class="nx-btn sm ghost" data-act="rename-assistant" title={t("自定义管家称呼")}
+                    onClick={() => { setDraftName(assistantName()); setRenaming(true); }}>{t("改名")}</button>
+                )}
+                {!!st && (
+                  <button type="button" class="nx-btn sm ghost" data-act="new-conversation" disabled={busy || isFresh}
+                    title={`${t(busy ? "主助手这一轮还在处理，等它答完再开新对话" : isFresh ? "已经是新对话了" : "清空主助手的上下文，从头开始（之前的记录保留，点「查看更早」能看）")}（⌘⇧O）`}
+                    aria-keyshortcuts="Meta+Shift+O Control+Shift+O"
+                    onClick={() => void startNew()}>{t("新对话")}</button>
+                )}
+                {!!st?.messages.length && (
+                  <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
+                    onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void share()}>{t("分享")}</button>
+                )}
+                <button type="button" class="nx-btn nx-as-newcard" data-act="new-card" onClick={() => openNewCard()}>
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
+                  <span>{t("新开事卡")}</span>
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {/* 全局运行态提示（熔断、排队/停止控制、正在问某角色） */}
+          {(st?.breaker || hasTurn || asking.length > 0) && (
+            <div class="nx-as-notices">
+              {st?.breaker && !showNewCardEditor && !continuing && <BreakerNotice key={st.breaker.incidentId} incident={st.breaker} refresh={() => { void refreshAssistant(); void refreshWork(); }} />}
+              {hasTurn && st && <TurnControls state={st} />}
+              {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
+            </div>
           )}
-          {!!st && <button type="button" class="nx-btn sm ghost" data-act="new-conversation" disabled={busy || isFresh}
-            title={`${t(busy ? "主助手这一轮还在处理，等它答完再开新对话" : isFresh ? "已经是新对话了" : "清空主助手的上下文，从头开始（之前的记录保留，点「查看更早」能看）")}（⌘⇧O）`} aria-keyshortcuts="Meta+Shift+O Control+Shift+O"
-            onClick={() => void startNew()}>{t("新对话")}</button>}
-          {!!st?.messages.length && <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
-            onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void share()}>{t("分享")}</button>}
-        </>} />
-      {threads.length > 0 && (
-        <div class="nx-as-bar" role="group" aria-label={t("按状态筛")}>
-          {FILTERS.map((f) => {
-            const c = n[f.key];
-            return <button key={f.key} type="button" class="nx-chip" data-on={filter === f.key ? "true" : undefined} data-tone={f.key} disabled={f.key !== "all" && !c}
-              onClick={() => setFilter(filter === f.key ? "all" : f.key)}>{f.key === "all" ? t("全部 {0} 件", c) : <>{t(f.label)} <b class="mono">{c}</b></>}</button>;
-          })}
-        </div>
-      )}
-      <div class="nx-chat nx-main" ref={follow.ref} onScroll={follow.onScroll} data-follow="">
-        <div class="nx-chat-col nx-main-col">
-          {!st ? (assistantError.value ? <div class="nx-state" data-state="error">{t("主助手暂时无法载入：{0}", assistantError.value)}</div> : <ListSkeleton rows={5} variant="two" label={t("正在载入…")} />)
-            : <>
-              {conv.divider && conv.earlier > 0 && filter === "all" && <button type="button" class="nx-link nx-as-earlier" onClick={() => setShowEarlier(!showEarlier)}>{showEarlier ? t("收起更早的对话") : t("查看更早的对话（{0} 条）", conv.earlier)}</button>}
-              {oldThreads.map((g) => <Block key={g.key} g={g} st={st} seenAt={seenAt} focus={g.key === focusKey} continuing={continuing?.key === g.key} consults={consults.byThread.get(g.key)} topicsByTask={topicsByTask} onContinue={startContinue} onChoose={(a, r) => void choose(a, r)} onResend={(id) => void resend(id)} onAnswer={answer} />)}
-              {conv.divider && <div class="nx-as-divider" role="separator"><span>{t("新对话")} · <span class="mono">{hhmm(conv.divider.ts)}</span></span></div>}
-            </>}
-          {!st ? null
-            : !threads.length ? <>
+
+          {/* 桌面双栏 Bento 卡片墙（手机端自动单栏） */}
+          <div class="nx-bento-grid">
+            {showNewCardEditor && (
+              <div class="nx-bento-composer" data-span="2">
+                <div class="nx-bento-composer-hd">
+                  <b>{t("新开一张事卡")}</b>
+                  <span class="nx-dim">{t("交给 {0} 判断派发，支持粘贴或拖入截图", assistantName())}</span>
+                  <span class="nx-spacer" />
+                  {threads.length > 0 && !st?.breaker && (
+                    <button type="button" class="nx-btn sm ghost" data-act="close-new-card" onClick={() => setComposerOpen(false)}>{t("收起")}</button>
+                  )}
+                </div>
+                <Composer
+                  item={pseudoItem("assistant", assistantName())}
+                  target={{ kind: "assistant" }}
+                  dev={null}
+                  task={null}
+                  breaker={st?.breaker}
+                  onBreakerReset={() => { setComposerOpen(true); void refreshAssistant(); void refreshWork(); }}
+                  placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", assistantName())}
+                  onSend={async (text, imgs, cmid) => {
+                    const res = await sendToAssistant(text, cmid, imgs);
+                    if (res.ok) {
+                      setComposerOpen(false);
+                      setFilter("all");
+                      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+                    }
+                    await refreshAssistant();
+                    return res.ok;
+                  }}
+                />
+              </div>
+            )}
+
+            {!st ? (
+              <div data-span="2">
+                {assistantError.value
+                  ? <div class="nx-state" data-state="error">{t("主助手暂时无法载入：{0}", assistantError.value)}</div>
+                  : <ListSkeleton rows={5} variant="two" label={t("正在载入…")} />}
+              </div>
+            ) : !threads.length ? (
+              <div data-span="2" class="nx-bento-empty">
                 <div class="nx-state">{t("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。")}</div>
-                <WelcomeCard onSamplePrompt={(sample) => { const ta = document.querySelector<HTMLTextAreaElement>(".nx-assistant textarea"); if (ta) { ta.value = sample; ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus(); } }} />
+                <WelcomeCard onSamplePrompt={(sample) => openNewCard(sample)} />
+              </div>
+            ) : !shown.length ? (
+              <div data-span="2" class="nx-state">{t("这一类现在没有")}</div>
+            ) : (
+              <>
+                {activeThreads.map(renderCard)}
+                {settledThreads.length > 0 && activeThreads.length > 0 && filter === "all" && (
+                  <button
+                    type="button"
+                    class="nx-bento-settled-toggle"
+                    data-span="2"
+                    data-act="toggle-settled"
+                    aria-expanded={settledVisible}
+                    onClick={() => setShowSettled((v) => !v)}
+                  >
+                    <span class="nx-sb-chev" aria-hidden="true">{settledVisible ? "▾" : "▸"}</span>
+                    <span>{t("已收口委托（{0}）", settledThreads.length)}</span>
+                    <span class="nx-bento-settled-line" aria-hidden="true" />
+                  </button>
+                )}
+                {settledVisible && settledThreads.map(renderCard)}
               </>
-            : !shown.length ? <div class="nx-state">{t("这一类现在没有")}</div>
-            : shown.map((g) => <Block key={g.key} g={g} st={st} seenAt={seenAt} focus={g.key === focusKey} continuing={continuing?.key === g.key} consults={consults.byThread.get(g.key)} topicsByTask={topicsByTask} onContinue={startContinue} onChoose={(a, r) => void choose(a, r)} onResend={(id) => void resend(id)} onAnswer={answer} />)}
-          {orphanTopics.map((tp) => <TopicCard key={tp.id} topic={tp} go={(id) => navigate({ item: id, turn: null })} />)}
-          {st && assistantError.value && <div class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
-          {busy && !hasTurn && !st?.breaker && <div class="nx-live-line" data-state="run"><span class="nx-live-row"><span class="nx-live-dot" aria-hidden="true" /><b>{t("正在安排")}</b><span class="nx-live-now">{t("看看交给谁")}</span></span></div>}
-          {st && consults.other.length > 0 && <ConsultCard list={consults.other} other />}
-        </div>
-        <JumpLatest f={follow} />
-        <SelectionShare key={`${itemId}|${filter}|${conv.divider?.id || ""}`} scroll={follow.ref} context={() => shareContext([...oldThreads, ...shown].flatMap((g) => (g.turns?.length ? g.turns : [{ user: g.user, items: g.items }]).flatMap(({ user, items }) => user ? [user, ...items] : items)))} />
-      </div>
-      {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
-      {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}
-      <Composer item={pseudoItem(continuing ? `assistant:${continuing.key}` : "assistant", assistantName())} target={{ kind: "assistant" }} dev={null} task={null}
-        above={continuing ? (
-          <div class="nx-as-replying" role="status">
-            <span class="nx-as-replying-k">{t("正在续")}</span>
-            <button type="button" class="nx-as-replying-t" title={t("定位到这张卡片")} onClick={() => {
-              const el = follow.ref.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(continuing.key)}"]`);
-              el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-            }}>{continuing.title}</button>
-            <button type="button" class="nx-btn sm ghost nx-as-replying-x" data-act="cancel-continue" aria-label={t("取消续聊")} onClick={() => setContinuing(null)}>{t("取消")}</button>
+            )}
+
+            {orphanTopics.map((tp) => <div key={tp.id} data-span="2"><TopicCard topic={tp} go={(id) => navigate({ item: id, turn: null })} /></div>)}
+            {st && assistantError.value && <div data-span="2" class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
+            {busy && !hasTurn && !st?.breaker && (
+              <div data-span="2" class="nx-live-line" data-state="run">
+                <span class="nx-live-row"><span class="nx-live-dot" aria-hidden="true" /><b>{t("正在安排")}</b><span class="nx-live-now">{t("看看交给谁")}</span></span>
+              </div>
+            )}
+            {st && consults.other.length > 0 && <div data-span="2"><ConsultCard list={consults.other} other /></div>}
+
+            {st && conv.divider && (
+              <div data-span="2" class="nx-bento-earlier-wrap">
+                <div class="nx-as-divider" role="separator"><span>{t("新对话")} · <span class="mono">{hhmm(conv.divider.ts)}</span></span></div>
+                {conv.earlier > 0 && filter === "all" && (
+                  <button type="button" class="nx-link nx-as-earlier" onClick={() => setShowEarlier(!showEarlier)}>
+                    {showEarlier ? t("收起更早的对话") : t("查看更早的对话（{0} 条）", conv.earlier)}
+                  </button>
+                )}
+              </div>
+            )}
+            {oldThreads.map(renderCard)}
           </div>
-        ) : null}
-        notices={hasTurn && st ? <TurnControls state={st} /> : null} breaker={st?.breaker}
-        onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
-        placeholder={continuing ? t("接着「{0}」说，不用重复前文（Enter 发送，Esc 取消）", continuing.title) : t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", assistantName())}
-        onSend={async (text, imgs, cmid) => {
-          const targetKey = continuing?.key;
-          const res = await sendToAssistant(text, cmid, imgs, targetKey);
-          if (res.ok) { setContinuing(null); setFilter("all"); follow.toBottom(); }
-          await refreshAssistant();
-          return res.ok;
-        }} />
+        </div>
+        <SelectionShare
+          key={`${itemId}|${filter}|${conv.divider?.id || ""}`}
+          scroll={scrollRef}
+          context={() => shareContext([...shown, ...oldThreads].flatMap((g) => (g.turns?.length ? g.turns : [{ user: g.user, items: g.items }]).flatMap(({ user, items }) => user ? [user, ...items] : items)))}
+        />
+      </div>
+      {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}
     </section>
   );
 }

@@ -34,6 +34,7 @@ final class TaskSessionStore {
     /// 一件事的投影（头部 + 结论）：GET /api/work/items/:id，线程卡用 `任务号#n`
     var detail: WorkItemDetailResponse?
     var detailError: String?
+    var markingSeen = false
     var timezone: String?
     let detailId: String
     /// 深链要滚到的那张审批卡（requestId）；找到或确认不在了就置 nil
@@ -52,6 +53,23 @@ final class TaskSessionStore {
     func refreshDetail() async {
         do { detail = try await client.workItemDetail(id: detailId); detailError = nil }
         catch { detailError = error.userMessage }
+    }
+
+    func markSeen() async {
+        guard let card = detail?.card, !card.seen, !markingSeen else { return }
+        markingSeen = true
+        defer { markingSeen = false }
+        do {
+            _ = try await client.workItemsSeen(ids: [card.id])
+            Haptics.success()
+            notice = tr("已标为已读", "Marked as read")
+        } catch let e as ApiError where e.errorCode == "WORK_ITEM_GONE" {
+            notice = tr("已标为已读", "Marked as read")
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+        await refreshDetail()
     }
 
     /// 审批一节：规则按 sessionId 过滤（任务号 + 已决定里出现过的会话 id），已决定只要最近 10 条
@@ -290,6 +308,19 @@ struct TaskDetailView: View {
                 HStack(spacing: 8) {
                     StatusDot(color: state == nil ? OW.textDim : (running ? OW.success : (state!.alive ? OW.accent : OW.textDim)))
                     Text(titleText).font(.owTitleS)
+                }
+            }
+            if let card = store.detail?.card, canQuickMarkSeen(card) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.tap()
+                        Task { await store.markSeen() }
+                    } label: {
+                        Image(systemName: "checkmark.circle")
+                            .foregroundStyle(OW.success)
+                    }
+                    .disabled(store.markingSeen)
+                    .accessibilityLabel(tr("标为已读", "Mark as read"))
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {

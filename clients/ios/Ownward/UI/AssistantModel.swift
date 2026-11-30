@@ -291,3 +291,118 @@ func runningRoles(_ st: AssistantState?) -> [String] {
 
 /// 角色名连起来：中文「、」，英文「, 」
 func joinNames(_ names: [String]) -> String { names.joined(separator: UILang.current == .en ? ", " : "、") }
+
+// MARK: - 方案 B 主页卡片纯逻辑（与 web/src/assistant/model.ts splitBentoThreads 同口径；asThreads 保持升序不动）
+
+enum AssistantFilter: String, CaseIterable, Sendable { case all, ask, run, new }
+
+struct AssistantBentoGroups: Equatable, Sendable {
+    let active: [AssistantThread]
+    let settled: [AssistantThread]
+}
+
+struct AssistantHeroCounts: Equatable, Sendable {
+    let all: Int
+    let ask: Int
+    let run: Int
+    let newCount: Int
+}
+
+func threadBriefTitle(_ g: AssistantThread) -> String {
+    let raw = g.user?.text ?? g.items.first?.text ?? ""
+    let line = raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+    if line.count <= 64 { return line }
+    return String(line.prefix(63)) + "…"
+}
+
+func threadSummaryText(_ g: AssistantThread) -> String {
+    func clean(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    for m in g.items.reversed() where m.report != nil {
+        let t = clean(m.text)
+        if !t.isEmpty { return t }
+    }
+    for m in g.items.reversed() {
+        if let inst = m.ask?.instruction, !clean(inst).isEmpty { return clean(inst) }
+        if let qs = m.askUser?.questions, !qs.isEmpty { return qs.map(\.question).joined(separator: " · ") }
+        let t = clean(m.text)
+        if !t.isEmpty { return t }
+    }
+    return clean(g.user?.text ?? "")
+}
+
+func threadPrimaryRole(_ g: AssistantThread) -> (name: String, project: String)? {
+    for m in g.items.reversed() {
+        if let r = m.report {
+            let name = r.roleName.flatMap { $0.isEmpty ? nil : $0 } ?? r.project.flatMap { $0.isEmpty ? nil : $0 } ?? ""
+            if !name.isEmpty { return (name, r.project ?? "") }
+        }
+        if let d = m.dispatch {
+            let name = d.roleName.flatMap { $0.isEmpty ? nil : $0 } ?? d.project.flatMap { $0.isEmpty ? nil : $0 } ?? ""
+            if !name.isEmpty { return (name, d.project ?? "") }
+        }
+    }
+    return nil
+}
+
+func threadTaskIds(_ g: AssistantThread) -> [String] {
+    var seen = Set<String>(), out: [String] = []
+    for m in g.items {
+        if let id = m.dispatch?.taskId, !id.isEmpty, seen.insert(id).inserted { out.append(id) }
+        if let id = m.report?.taskId, !id.isEmpty, seen.insert(id).inserted { out.append(id) }
+    }
+    return out
+}
+
+func threadHasUnread(_ g: AssistantThread, unreadTaskIds: Set<String>) -> Bool {
+    guard !unreadTaskIds.isEmpty else { return false }
+    return threadTaskIds(g).contains { unreadTaskIds.contains($0) }
+}
+
+func asHeroCounts(_ threads: [AssistantThread], _ st: AssistantState, task: TaskLookup = { _ in "" }, unreadTaskIds: Set<String> = []) -> AssistantHeroCounts {
+    var ask = 0, run = 0, newCount = 0
+    for g in threads {
+        let k = asThreadState(g, st, task: task).key
+        if k == .ask { ask += 1 }
+        else if k == .run { run += 1 }
+        else if k == .done && threadHasUnread(g, unreadTaskIds: unreadTaskIds) { newCount += 1 }
+    }
+    return AssistantHeroCounts(all: threads.count, ask: ask, run: run, newCount: newCount)
+}
+
+func asFilteredThreads(_ threads: [AssistantThread], _ st: AssistantState, filter: AssistantFilter, task: TaskLookup = { _ in "" }, unreadTaskIds: Set<String> = []) -> [AssistantThread] {
+    switch filter {
+    case .all: return threads
+    case .ask: return threads.filter { asThreadState($0, st, task: task).key == .ask }
+    case .run: return threads.filter { asThreadState($0, st, task: task).key == .run }
+    case .new: return threads.filter { asThreadState($0, st, task: task).key == .done && threadHasUnread($0, unreadTaskIds: unreadTaskIds) }
+    }
+}
+
+/// 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 进活跃区，其余进已收口委托；同优先级按最近活跃倒序
+func splitBentoThreads(_ threads: [AssistantThread], _ st: AssistantState, task: TaskLookup = { _ in "" }, unreadTaskIds: Set<String> = []) -> AssistantBentoGroups {
+    func rank(_ g: AssistantThread) -> Int {
+        switch asThreadState(g, st, task: task).key {
+        case .ask: return 0
+        case .bad: return 1
+        case .run: return 2
+        case .done: return threadHasUnread(g, unreadTaskIds: unreadTaskIds) ? 3 : 4
+        }
+    }
+    func sortBento(_ list: [(offset: Int, element: AssistantThread)]) -> [AssistantThread] {
+        list.sorted { a, b in
+            let ra = rank(a.element), rb = rank(b.element)
+            if ra != rb { return ra < rb }
+            if a.element.lastTs != b.element.lastTs { return a.element.lastTs > b.element.lastTs }
+            return a.offset > b.offset
+        }.map(\.element)
+    }
+    var active: [(offset: Int, element: AssistantThread)] = []
+    var settled: [(offset: Int, element: AssistantThread)] = []
+    for pair in threads.enumerated() {
+        if rank(pair.element) <= 3 { active.append(pair) }
+        else { settled.append(pair) }
+    }
+    return AssistantBentoGroups(active: sortBento(active), settled: sortBento(settled))
+}

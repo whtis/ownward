@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Info
@@ -314,6 +315,28 @@ fun TaskDetailScreen(
         }
     }
 
+    var markingSeen by remember { mutableStateOf(false) }
+    fun markSeen() {
+        val card = detail?.card ?: return
+        if (card.seen || markingSeen) return
+        markingSeen = true
+        scope.launch {
+            try {
+                client.workItemsSeen(listOf(card.id))
+                snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
+            } catch (e: ApiException) {
+                if (e.errorCode == "WORK_ITEM_GONE") snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
+                else snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
+            } finally {
+                markingSeen = false
+            }
+            refreshDetail()
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -358,6 +381,12 @@ fun TaskDetailScreen(
                     },
                     navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) } },
                     actions = {
+                        val quickCard = detail?.card
+                        if (quickCard != null && canQuickMarkSeen(quickCard)) {
+                            IconButton(enabled = !markingSeen, onClick = { markSeen() }) {
+                                Icon(Icons.Filled.Check, tr("标为已读", "Mark as read"), tint = ownwardColors.Success)
+                            }
+                        }
                         IconButton(onClick = {
                             state?.let { s ->
                                 val currentProvider = agentProvider(s)

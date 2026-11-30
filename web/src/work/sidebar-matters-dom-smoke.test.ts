@@ -19,6 +19,8 @@ const KEYS = [
 ];
 const saved: Record<string, unknown> = {};
 const calls: string[] = [];
+const seenPosts: string[][] = [];
+const markedSeen = new Set<string>();
 let h: any, render: any, act: any;
 
 const now = Date.now();
@@ -46,6 +48,7 @@ const BOARD_ITEMS = [
   ...Array.from({ length: 12 }, (_, i) =>
     mkBoardItem(`act-${i + 1}`, i < 5 ? "running" : "done", {
       seen: false,
+      acts: i < 5 ? [] : ["seen"],
       lastAt: now - (i + 2) * 30_000,
       who: {
         roleId: i % 2 === 0 ? "owner-internal" : "owner-ws",
@@ -117,12 +120,20 @@ beforeAll(async () => {
     removeEventListener() {},
   });
   saved.fetch = g.fetch;
-  g.fetch = async (input: string) => {
+  g.fetch = async (input: string, init?: RequestInit) => {
     const url = String(input);
     const path = url.split("?")[0]!;
     calls.push(path);
+    if (path === "/api/work/items/seen" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
+      seenPosts.push(ids);
+      for (const id of ids) markedSeen.add(id);
+      return new Response(JSON.stringify({ ok: true, count: ids.length }), { status: 200 });
+    }
     if (path === "/api/work/items") {
-      return new Response(JSON.stringify({ items: BOARD_ITEMS, columns: { "needs-you": 1, running: 5, done: 10 }, generatedAt: "" }), { status: 200 });
+      const items = BOARD_ITEMS.map((it) => (markedSeen.has(it.id) ? { ...it, seen: true } : it));
+      return new Response(JSON.stringify({ items, columns: { "needs-you": 1, running: 5, done: 10 }, generatedAt: "" }), { status: 200 });
     }
     if (path === "/api/dev/recent") {
       return new Response(JSON.stringify(RECENT_ITEMS), { status: 200 });
@@ -265,6 +276,22 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   await until(() => sb.querySelector('[data-group-toggle="auto"]')?.getAttribute("aria-expanded") === "true");
   expect(sb.querySelector('.nx-sb-matter[data-id="auto-hist-1"]')?.getAttribute("aria-current")).toBe("true");
   expect(shell.getAttribute("data-rail")).toBe("wide");
+
+  // 6. 左侧栏「有结果」一键标为已读 + 「全部已读」批量入口：点击 ✓ 不跳转会话，标完立即移出活跃组
+  seenPosts.length = 0;
+  markedSeen.clear();
+  const prevItem = router.route.value.item;
+  const oneCheck = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="act-6"] [data-act="sb-seen"]')!;
+  expect(oneCheck).not.toBeNull();
+  await act(async () => { oneCheck.click(); await sleep(30); });
+  expect(seenPosts).toEqual([["act-6"]]);
+  expect(router.route.value.item).toBe(prevItem);
+  await until(() => !sb.querySelector('[data-group="active"] .nx-sb-matter[data-id="act-6"]'));
+  const readAllBtn = sb.querySelector<HTMLButtonElement>('[data-act="sb-read-all"]')!;
+  expect(readAllBtn).not.toBeNull();
+  await act(async () => { readAllBtn.click(); await sleep(30); });
+  expect(seenPosts).toEqual([["act-6"], ["act-7", "act-8", "act-9", "act-10", "act-11", "act-12"]]);
+  await until(() => sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length === 5);
 
   render(null, root);
   root.remove();

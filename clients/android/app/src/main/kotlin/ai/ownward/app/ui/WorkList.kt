@@ -21,9 +21,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.border
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -152,39 +157,66 @@ fun LazyListScope.workListItems(
 private fun WorkRow(it: WorkItem, now: Long, timezone: String?, onOpen: () -> Unit, onMarkSeen: (() -> Unit)?, highlight: Boolean = false) {
     val color = hexColor(itemColor(it))
     val st = itemStatus(it)
+    val showQuickSeen = onMarkSeen != null && canQuickMarkSeen(it)
     Row(
         Modifier
             .fillMaxWidth()
             // ＋ 新建刚发出去的那张：铺一层主色淡底，一眼找到
-            .background(if (highlight) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f) else Color.Transparent)
-            .combinedClickable(onClick = onOpen, onLongClick = onMarkSeen, onLongClickLabel = if (onMarkSeen != null) tr("标为看过", "Mark as seen") else null)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.Top,
+            .background(if (highlight) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f) else Color.Transparent),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
-        Box(
-            Modifier.size(32.dp).background(if (it.kind == "ask") color else color.copy(alpha = 0.16f), CircleShape),
-            contentAlignment = Alignment.Center,
+        Row(
+            Modifier
+                .weight(1f)
+                .combinedClickable(onClick = onOpen, onLongClick = onMarkSeen, onLongClickLabel = if (onMarkSeen != null) tr("标为看过", "Mark as seen") else null)
+                .padding(start = 16.dp, end = if (showQuickSeen) 4.dp else 16.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.Top,
         ) {
-            Text(
-                avatarText(it),
-                color = if (it.kind == "ask") Color.White else color,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-            )
+            // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
+            Box(
+                Modifier.size(32.dp).background(if (it.kind == "ask") color else color.copy(alpha = 0.16f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    avatarText(it),
+                    color = if (it.kind == "ask") Color.White else color,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    it.title.ifBlank { it.id }, style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (it.seen) FontWeight.Normal else FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    workSubtitle(it, now, timezone), style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                StatusLine(st)
+            }
         }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                it.title.ifBlank { it.id }, style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (it.seen) FontWeight.Normal else FontWeight.SemiBold,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                workSubtitle(it, now, timezone), style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            StatusLine(st)
+        if (showQuickSeen) {
+            IconButton(
+                onClick = { onMarkSeen?.invoke() },
+                modifier = Modifier.padding(end = 6.dp).size(40.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .border(1.5.dp, ownwardColors.Success, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = tr("标为已读", "Mark as read"),
+                        tint = ownwardColors.Success,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
         }
     }
 }

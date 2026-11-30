@@ -1,7 +1,8 @@
 package ai.ownward.app.ui
 
-import ai.ownward.app.data.ApiException
+import ai.ownward.app.R
 import ai.ownward.app.data.AgentRole
+import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.AskUserPick
 import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantMsg
@@ -11,10 +12,11 @@ import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.WorkItem
 import ai.ownward.app.ui.theme.ownwardColors
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,19 +30,27 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -67,12 +77,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -106,7 +119,6 @@ fun NewPickerSheet(client: OwnwardClient, onPick: (Contact) -> Unit, onDismiss: 
     var q by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(Unit) {
         runCatching { client.roles() }.onSuccess { roles = it.roles }.onFailure { if (it !is CancellationException) error = it.message }
-        // 排序用的「最近派过活」：看板上同名角色的最近时间；拿不到就只按名字
         runCatching { client.workItems() }.onSuccess { recentItems = it.items }
     }
     val groups = remember(roles, recentItems, q) { contactGroups(roles, recentFromWork(recentItems), q) }
@@ -129,7 +141,12 @@ fun NewPickerSheet(client: OwnwardClient, onPick: (Contact) -> Unit, onDismiss: 
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             when {
-                                c.key == "assistant" -> RoleAvatar("O", ASSISTANT_COLOR, solid = true)
+                                c.key == "assistant" -> Image(
+                                    painter = painterResource(R.drawable.achai_avatar),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)),
+                                )
                                 c.role != null -> RoleAvatar(firstChar(c.name), roleColor(c.role.name, c.role.primaryProject))
                                 else -> RoleAvatar(tr("派", "D"), "#7A6FBF")
                             }
@@ -199,7 +216,16 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Spacer(Modifier.size(24.dp))
-            if (isAssistant) RoleAvatar("O", ASSISTANT_COLOR, solid = true, size = 56) else RoleAvatar(firstChar(name), roleColor(name, sub.substringBefore(" · ")), size = 56)
+            if (isAssistant) {
+                Image(
+                    painter = painterResource(R.drawable.achai_avatar),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
+                )
+            } else {
+                RoleAvatar(firstChar(name), roleColor(name, sub.substringBefore(" · ")), size = 56)
+            }
             Text(if (isAssistant) "Ownward" else name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Text(
                 if (isAssistant) tr("主助手 · 你说事，它派给合适的角色；拿不准找谁才问你", "Assistant · you say it, it hands it to the right role and only asks when unsure who") else tr("发给 $name · 直接派一个新任务", "To $name · dispatches a new task directly") + (if (sub.isNotEmpty()) "\n$sub" else ""),
@@ -210,16 +236,12 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
     }
 }
 
-/* ---------------- 主助手页（最小版） ---------------- */
-private val AS_FILTERS = listOf("all" to tr("全部", "All"), "run" to tr("在跑", "Running"), "ask" to tr("等你", "Needs you"), "new" to tr("新结论", "New result"))
-
+/* ---------------- 主助手页（方案 B 掌柜案头 · 移动端卡片流） ---------------- */
 /**
- * 主助手对话：GET /api/assistant 按「一件事一块」画（AssistantModel.asThreads）——你的一问、Ownward 的派发卡（点进那件事）、
- * 角色带回的结论（先露第一段）、选角色卡（→ POST /api/assistant/choose）、没处理完的「重发」。
- * 没有 SSE：正在安排、或有角色在答（了解情况在跑）时 1.5s 轮询，平时 10s。focusKey = ask 卡进来时定位的那一块。
- * 多角色编排阶段 1（web AssistantView 同口径）：每一问下面、回话上面一张「了解情况」卡（activity），对不上哪一问的进对话最末
- * 「其他了解情况」块；输入框上方一行「正在问 ERP…」；mode=simple 时页头一枚「简化模式」芯片。老 daemon 没这些字段：都不画。
- * ask_user 卡（askUser）：AskUserCard，提交 = POST /api/assistant/send 带 answers（同一张卡复用 clientMutationId）。
+ * 方案 B（与 web/src/assistant/AssistantView.tsx、ios AssistantView.swift 同口径）：
+ * - 取消底部常驻聊天输入框，页顶置「掌柜迎宾头牌」（阿柴徽章 + 状态台可点筛选 + ＋ 新开事卡按钮）；
+ * - 按钮触发首格内联开卡框；下方按「待拍板 > 异常 > 进行中 > 未读新结论」置顶与最近活跃倒序排列事卡；
+ * - 已收口委托默认折叠进「已收口委托（N）」；点卡片展开详情，点「接着说」在卡内原地展开回复框。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -235,15 +257,17 @@ fun AssistantScreen(
     var work by remember { mutableStateOf<List<WorkItem>>(emptyList()) }
     var topics by remember { mutableStateOf<List<ai.ownward.app.data.TopicView>>(emptyList()) }
     var activeEngine by remember { mutableStateOf<ai.ownward.app.data.ActiveEngineResponse?>(null) }
+    var assistantName by remember { mutableStateOf("Ownward") }
     var showEngineSheet by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var filter by rememberSaveable { mutableStateOf("all") }
-    var input by rememberSaveable { mutableStateOf("") }
+    var showNewCard by rememberSaveable { mutableStateOf(false) }
+    var showSettled by rememberSaveable { mutableStateOf(false) }
+    var newInput by rememberSaveable { mutableStateOf("") }
     var continuingKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var continuingTitle by rememberSaveable { mutableStateOf("") }
+    var replyInput by rememberSaveable { mutableStateOf("") }
+    var expandedKeys by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var sending by remember { mutableStateOf(false) }
-    // 这次打开前看到哪了：之后回来的结论标「新结论」（本页内存；进程重启后从「没打开过」算，不标新）
-    val seenAt = remember { AssistantSeen.take() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -253,16 +277,35 @@ fun AssistantScreen(
         runCatching { client.workItems() }.onSuccess { work = it.items }
         runCatching { client.topics() }.onSuccess { topics = it.topics }
         runCatching { client.activeEngine() }.getOrNull()?.takeIf { it.ok }?.let { activeEngine = it }
+        runCatching { client.state() }.getOrNull()?.assistantName?.trim()?.takeIf { it.isNotEmpty() }?.let { assistantName = it }
     }
     Poller(key = "assistant") {
         refresh()
         val activeTopic = topics.any { it.status == "open" || it.status == "verifying" }
         if (st?.busy?.isNotEmpty() == true || st?.activity?.any { it.state == "running" } == true || activeTopic) 1500L else 10_000L
     }
+
     val lookup = remember(work) { workTaskLookup(work) }
     val threads = remember(st) { asThreads(st) }
-    val shown = st?.let { asFiltered(threads, it, filter, seenAt, lookup) }.orEmpty()
-    val counts = st?.let { asCounts(threads, it, seenAt, lookup) }
+    val unreadTaskMap = remember(work) {
+        val map = LinkedHashMap<String, String>()
+        for (it in work) {
+            if (!canQuickMarkSeen(it)) continue
+            map[it.id] = it.id
+            if (it.links.sessionId.isNotEmpty()) map[it.links.sessionId] = it.id
+        }
+        map
+    }
+    val unreadKeys = remember(unreadTaskMap) { unreadTaskMap.keys }
+    val counts = remember(threads, st, lookup, unreadKeys) {
+        st?.let { asHeroCounts(threads, it, lookup, unreadKeys) } ?: AsHeroCounts(0, 0, 0, 0)
+    }
+    val shown = remember(threads, st, filter, lookup, unreadKeys) {
+        st?.let { asBentoFiltered(threads, it, filter, lookup, unreadKeys) }.orEmpty()
+    }
+    val bento = remember(shown, st, lookup, unreadKeys) {
+        st?.let { splitBentoThreads(shown, it, lookup, unreadKeys) } ?: AsBentoGroups(emptyList(), emptyList())
+    }
     val consults = remember(st) { activityByThread(st) }
     val asking = remember(st) { runningRoles(st) }
     val threadDispatchedIds = remember(threads) {
@@ -277,11 +320,38 @@ fun AssistantScreen(
     val orphanTopics = remember(topics, matchedTopicIds) {
         topics.filter { it.status != "done" && it.id !in matchedTopicIds }
     }
+    val focusInSettled = !focusKey.isNullOrEmpty() && bento.settled.any { it.key == focusKey }
+    val continuingInSettled = !continuingKey.isNullOrEmpty() && bento.settled.any { it.key == continuingKey }
+    val settledVisible = bento.active.isEmpty() || filter != "all" || showSettled || focusInSettled || continuingInSettled
+    val showNewEditor = showNewCard || (st != null && threads.isEmpty())
+
+    fun isCardExpanded(g: AsThread): Boolean {
+        if (g.key == focusKey || g.key == continuingKey) return true
+        expandedKeys[g.key]?.let { return it }
+        if (consults.byThread[g.key].orEmpty().any { it.state == "running" }) return true
+        val s = st ?: return false
+        val k = asThreadState(g, s, lookup).key
+        return k == "ask" || k == "bad"
+    }
+
+    fun unreadBoardIds(g: AsThread): List<String> =
+        threadTaskIds(g).mapNotNull { unreadTaskMap[it] }.distinct()
+
     var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(shown.size, focusKey) {
-        if (shown.isEmpty()) return@LaunchedEffect
-        val fi = if (!focused && !focusKey.isNullOrEmpty()) shown.indexOfFirst { it.key == focusKey } else -1
-        if (fi >= 0) { listState.scrollToItem(fi + 1); focused = true } else if (focusKey.isNullOrEmpty() || focused) listState.scrollToItem(shown.size)
+    LaunchedEffect(bento.active.size, bento.settled.size, focusKey) {
+        if (focused || focusKey.isNullOrEmpty()) return@LaunchedEffect
+        val ai = bento.active.indexOfFirst { it.key == focusKey }
+        if (ai >= 0) {
+            listState.scrollToItem(ai + 1)
+            focused = true
+        } else {
+            val si = bento.settled.indexOfFirst { it.key == focusKey }
+            if (si >= 0) {
+                showSettled = true
+                listState.scrollToItem(bento.active.size + si + 2)
+                focused = true
+            }
+        }
     }
 
     fun post(block: suspend () -> AssistantResult, okMsg: String) {
@@ -291,25 +361,68 @@ fun AssistantScreen(
             refresh()
         }
     }
-    // ask_user 卡上「提交」：同一张卡没回包再点复用同一个 clientMutationId，成功才换；「这张卡已经答过了」也算成功
+
+    fun markSeen(ids: List<String>) {
+        if (ids.isEmpty()) return
+        scope.launch {
+            try {
+                client.workItemsSeen(ids)
+                snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
+            } catch (e: ApiException) {
+                if (e.errorCode == "WORK_ITEM_GONE") snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
+                else snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
+            }
+            refresh()
+        }
+    }
+
     val answer: suspend (String, String, List<AskUserPick>) -> Boolean = { askId, text, picks ->
         val r = try { client.assistantAnswer(text, askId, picks, AskMutationIds.take(askId)) }
             catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
         if (r.ok) { AskMutationIds.done(askId); filter = "all" }
         val note = if (r.ok) (if (r.msg == ASK_ALREADY_ANSWERED) tr("这张卡已经答过了", "This card was already answered") else tr("已提交", "Submitted"))
             else r.msg.ifBlank { tr("没发出去", "Not sent") }
-        scope.launch { snackbar.showSnackbar(note) }   // 不等提示消失：卡要马上锁住
+        scope.launch { snackbar.showSnackbar(note) }
         refresh()
         r.ok
     }
-    fun send() {
-        val text = input.trim()
+
+    fun sendNewCard() {
+        val text = newInput.trim()
         if (text.isEmpty() || sending) return
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = continuingKey)
-                if (r.ok) { input = ""; continuingKey = null; continuingTitle = ""; filter = "all" } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
+                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID())
+                if (r.ok) {
+                    newInput = ""
+                    showNewCard = false
+                    filter = "all"
+                } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("没发出去", "Not sent"))
+            } finally { sending = false }
+            refresh()
+        }
+    }
+
+    fun sendReply(threadKey: String) {
+        val text = replyInput.trim()
+        if (text.isEmpty() || sending) return
+        sending = true
+        scope.launch {
+            try {
+                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = threadKey)
+                if (r.ok) {
+                    replyInput = ""
+                    continuingKey = null
+                    expandedKeys = expandedKeys + (threadKey to true)
+                    filter = "all"
+                } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 snackbar.showSnackbar(e.message ?: tr("没发出去", "Not sent"))
@@ -325,16 +438,9 @@ fun AssistantScreen(
             Column(Modifier.glassBar()) {
                 CenterAlignedTopAppBar(
                     title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RoleAvatar("O", ASSISTANT_COLOR, solid = true, size = 28)
-                            Spacer(Modifier.width(8.dp))
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Ownward", style = MaterialTheme.typography.titleSmall)
-                                    if (st?.mode == "simple") SimpleModeChip()
-                                }
-                                Text(tr("主助手 · 你说事，它派给合适的角色", "Assistant · you say it, it hands it to the right role"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                            }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(assistantName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (st?.mode == "simple") SimpleModeChip()
                         }
                     },
                     navigationIcon = { if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) } },
@@ -346,92 +452,206 @@ fun AssistantScreen(
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent),
                 )
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FilterChip(
-                        selected = false,
-                        onClick = { showEngineSheet = true },
-                        label = { Text(globalEnginePillLabel(activeEngine) + " ▾", style = MaterialTheme.typography.labelSmall) },
-                    )
-                    if (threads.isNotEmpty() && counts != null) {
-                        AS_FILTERS.forEach { (k, label) ->
-                            val c = when (k) { "all" -> counts.all; "run" -> counts.run; "ask" -> counts.ask; else -> counts.new }
-                            FilterChip(selected = filter == k, enabled = k == "all" || c > 0, onClick = { filter = if (filter == k) "all" else k },
-                                label = { Text(if (k == "all") tr("全部 $c 件", "All $c") else "$label $c", style = MaterialTheme.typography.labelSmall) })
-                        }
-                    }
-                }
                 ErrorBanner(if (st != null && error != null) tr("刷新失败，下面是上一次拿到的内容：$error", "Refresh failed; showing the last loaded content: $error") else null)
             }
         },
-        bottomBar = {
-            Column(Modifier.padding(bottom = if (onBack == null) LocalBottomBarPadding.current else 0.dp)) {
-                // 输入框上方一行：现在还在问的角色（整份 activity，不分块）
-                if (asking.isNotEmpty()) Text(
-                    tr("正在问 ${joinNames(asking)}…", "Asking ${joinNames(asking)}…"),
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().glassBar().padding(horizontal = 22.dp, vertical = 4.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                )
-                if (!continuingKey.isNullOrEmpty()) Row(
-                    Modifier.fillMaxWidth().glassBar().padding(horizontal = 16.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(tr("正在续", "Continuing"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-                    Text(continuingTitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { continuingKey = null; continuingTitle = "" }) { Text(tr("取消", "Cancel")) }
-                }
-                OwnwardComposer(
-                    input = input, onInput = { input = it }, pendingImages = emptyList(), onRemoveImage = {}, onPickImages = null,
-                    canSend = !sending, busy = sending,
-                    placeholder = if (!continuingKey.isNullOrEmpty()) tr("接着「$continuingTitle」说…", "Continue “$continuingTitle”…") else tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"),
-                    onSend = ::send,
-                )
-            }
-        },
     ) { padding ->
+        val bottomInset = padding.calculateBottomPadding() + (if (onBack == null) LocalBottomBarPadding.current else 0.dp) + 16.dp
         LazyColumn(
-            Modifier.fillMaxSize().hazeContent(), state = listState,
-            contentPadding = PaddingValues(top = padding.calculateTopPadding() + 8.dp, bottom = padding.calculateBottomPadding() + 8.dp),
+            Modifier.fillMaxSize().hazeContent(),
+            state = listState,
+            contentPadding = PaddingValues(top = padding.calculateTopPadding() + 10.dp, bottom = bottomInset),
         ) {
-            item(key = "top") {
-                when {
-                    st == null -> Hint(error?.let { tr("主助手暂时无法载入：$it", "The assistant couldn't load: $it") } ?: tr("正在载入…", "Loading…"))
-                    threads.isEmpty() -> Hint(tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。", "Say what needs doing, e.g. “The recent-folder order in the dispatch dialog is wrong, fix it.” It hands it to the right role, and you can follow the dispatched tasks here."))
-                    shown.isEmpty() -> Hint(tr("这一类现在没有", "Nothing in this category right now"))
-                }
-            }
-            val s = st
-            if (s != null) items(shown.size, key = { "b-" + shown[it].key }) { i ->
-                val ids = threadDispatchedIds[shown[i].key].orEmpty()
-                val blockTopics = topics.filter { it.masterTaskId in ids }
-                AsBlock(
-                    g = shown[i], st = s, seenAt = seenAt, lookup = lookup, work = work, focus = shown[i].key == focusKey || shown[i].key == continuingKey,
-                    consults = consults.byThread[shown[i].key].orEmpty(), topics = blockTopics, onAnswer = answer,
-                    onContinue = { g ->
-                        continuingKey = g.key
-                        continuingTitle = (g.user?.text ?: g.items.firstOrNull()?.text ?: "").lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(36).orEmpty()
+            item(key = "hero") {
+                ShopkeeperHeroCard(
+                    name = assistantName,
+                    engineLabel = globalEnginePillLabel(activeEngine),
+                    counts = counts,
+                    hasThreads = threads.isNotEmpty(),
+                    filter = filter,
+                    onFilter = { next -> filter = if (filter == next) "all" else next },
+                    onClearFilter = { filter = "all" },
+                    onOpenEngine = { showEngineSheet = true },
+                    onNewCard = {
+                        continuingKey = null
+                        showNewCard = true
                     },
-                    onOpenTask = onOpenTask,
-                    onChoose = { askId, roleId -> post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched")) },
-                    // 按 id 重发：m.text 可能是截短版（长材料只下发开头），原文由服务端从线程里取
-                    onResend = { m -> post({ client.assistantSend(m.text, "m-" + java.util.UUID.randomUUID(), resendOf = m.id) }, tr("已重发", "Resent")) },
-                    onSelfDispatch = onSelfDispatch,
                 )
             }
-            if (st?.busy?.isNotEmpty() == true) item(key = "busy") {
-                Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ThinkingDots()
-                    Text(tr("正在安排 · 看看交给谁", "Arranging · deciding who takes it"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 10.dp))
+
+            if (showNewEditor) {
+                item(key = "new-card-composer") {
+                    InlineNewCardComposer(
+                        assistantName = assistantName,
+                        input = newInput,
+                        onInput = { newInput = it },
+                        busy = sending,
+                        canCollapse = threads.isNotEmpty(),
+                        onClose = { showNewCard = false },
+                        onSend = ::sendNewCard,
+                    )
                 }
             }
-            // 对不上哪一问的 consult：独立一块画在对话最末（不借正在安排的那句，那句忙完它们就没处挂了）
-            if (st != null && consults.other.isNotEmpty()) item(key = "consult-other") {
-                Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { ConsultCard(consults.other, other = true) }
+
+            if (asking.isNotEmpty()) {
+                item(key = "asking") {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ownwardColors.Surface1,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    ) {
+                        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            ThinkingDots()
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                tr("正在问 ${joinNames(asking)}…", "Asking ${joinNames(asking)}…"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (st == null || threads.isEmpty() || shown.isEmpty()) {
+                item(key = "hint") {
+                    when {
+                        st == null -> Hint(error?.let { tr("主助手暂时无法载入：$it", "The assistant couldn't load: $it") } ?: tr("正在载入…", "Loading…"))
+                        threads.isEmpty() -> Hint(tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。", "Say what needs doing, e.g. “The recent-folder order in the dispatch dialog is wrong, fix it.” It hands it to the right role, and you can follow the dispatched tasks here."))
+                        shown.isEmpty() -> Hint(tr("这一类现在没有", "Nothing in this category right now"))
+                    }
+                }
+            }
+
+            if (st?.busy?.isNotEmpty() == true) {
+                item(key = "busy") {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ThinkingDots()
+                        Text(tr("正在安排 · 看看交给谁", "Arranging · deciding who takes it"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 10.dp))
+                    }
+                }
+            }
+
+            val s = st
+            if (s != null) {
+                items(bento.active.size, key = { "a-" + bento.active[it].key }) { i ->
+                    val g = bento.active[i]
+                    val ids = threadDispatchedIds[g.key].orEmpty()
+                    val blockTopics = topics.filter { it.masterTaskId in ids }
+                    AsCardShell(
+                        g = g, st = s, lookup = lookup, work = work,
+                        expanded = isCardExpanded(g),
+                        focus = g.key == focusKey || g.key == continuingKey,
+                        continuing = g.key == continuingKey,
+                        unreadIds = unreadBoardIds(g),
+                        consults = consults.byThread[g.key].orEmpty(),
+                        topics = blockTopics,
+                        replyInput = replyInput,
+                        onReplyInput = { replyInput = it },
+                        sending = sending,
+                        onToggleExpand = { pinOpen ->
+                            val next = if (pinOpen) true else !isCardExpanded(g)
+                            expandedKeys = expandedKeys + (g.key to next)
+                            if (!next && continuingKey == g.key) continuingKey = null
+                        },
+                        onStartContinue = {
+                            showNewCard = false
+                            expandedKeys = expandedKeys + (g.key to true)
+                            continuingKey = g.key
+                        },
+                        onCancelContinue = { continuingKey = null },
+                        onSendReply = { sendReply(g.key) },
+                        onMarkSeen = { markSeen(it) },
+                        onAnswer = { askId, text, picks ->
+                            expandedKeys = expandedKeys + (g.key to true)
+                            answer(askId, text, picks)
+                        },
+                        onOpenTask = onOpenTask,
+                        onChoose = { askId, roleId ->
+                            expandedKeys = expandedKeys + (g.key to true)
+                            post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched"))
+                        },
+                        onResend = { m -> post({ client.assistantSend(m.text, "m-" + java.util.UUID.randomUUID(), resendOf = m.id) }, tr("已重发", "Resent")) },
+                        onSelfDispatch = onSelfDispatch,
+                    )
+                }
+
+                if (bento.settled.isNotEmpty() && bento.active.isNotEmpty() && filter == "all") {
+                    item(key = "settled-toggle") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { showSettled = !showSettled }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                if (settledVisible) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                tr("已收口委托（${bento.settled.size}）", "Settled (${bento.settled.size})"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Box(Modifier.weight(1f).height(1.dp).background(ownwardColors.OutlineFaint))
+                        }
+                    }
+                }
+
+                if (settledVisible) {
+                    items(bento.settled.size, key = { "s-" + bento.settled[it].key }) { i ->
+                        val g = bento.settled[i]
+                        val ids = threadDispatchedIds[g.key].orEmpty()
+                        val blockTopics = topics.filter { it.masterTaskId in ids }
+                        AsCardShell(
+                            g = g, st = s, lookup = lookup, work = work,
+                            expanded = isCardExpanded(g),
+                            focus = g.key == focusKey || g.key == continuingKey,
+                            continuing = g.key == continuingKey,
+                            unreadIds = unreadBoardIds(g),
+                            consults = consults.byThread[g.key].orEmpty(),
+                            topics = blockTopics,
+                            replyInput = replyInput,
+                            onReplyInput = { replyInput = it },
+                            sending = sending,
+                            onToggleExpand = { pinOpen ->
+                                val next = if (pinOpen) true else !isCardExpanded(g)
+                                expandedKeys = expandedKeys + (g.key to next)
+                                if (!next && continuingKey == g.key) continuingKey = null
+                            },
+                            onStartContinue = {
+                                showNewCard = false
+                                expandedKeys = expandedKeys + (g.key to true)
+                                continuingKey = g.key
+                            },
+                            onCancelContinue = { continuingKey = null },
+                            onSendReply = { sendReply(g.key) },
+                            onMarkSeen = { markSeen(it) },
+                            onAnswer = { askId, text, picks ->
+                                expandedKeys = expandedKeys + (g.key to true)
+                                answer(askId, text, picks)
+                            },
+                            onOpenTask = onOpenTask,
+                            onChoose = { askId, roleId ->
+                                expandedKeys = expandedKeys + (g.key to true)
+                                post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched"))
+                            },
+                            onResend = { m -> post({ client.assistantSend(m.text, "m-" + java.util.UUID.randomUUID(), resendOf = m.id) }, tr("已重发", "Resent")) },
+                            onSelfDispatch = onSelfDispatch,
+                        )
+                    }
+                }
+            }
+
+            if (st != null && consults.other.isNotEmpty()) {
+                item(key = "consult-other") {
+                    Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { ConsultCard(consults.other, other = true) }
+                }
             }
             if (st != null && orphanTopics.isNotEmpty()) {
                 items(orphanTopics.size, key = { "tp-" + orphanTopics[it].id }) { idx ->
@@ -442,6 +662,7 @@ fun AssistantScreen(
             }
         }
     }
+
     if (showEngineSheet) {
         EngineTupleSheet(
             client = client,
@@ -454,7 +675,171 @@ fun AssistantScreen(
     }
 }
 
-/** 「新结论」的看到哪了：进程内记一份（web 用 localStorage；手机端先不落盘，冷启动不标新） */
+/** 方案 B 掌柜迎宾头牌（Android）：阿柴徽章 + 今日状态台筛选 + 引擎切换 + 主按钮「＋ 新开事卡」 */
+@Composable
+private fun ShopkeeperHeroCard(
+    name: String,
+    engineLabel: String,
+    counts: AsHeroCounts,
+    hasThreads: Boolean,
+    filter: String,
+    onFilter: (String) -> Unit,
+    onClearFilter: () -> Unit,
+    onOpenEngine: () -> Unit,
+    onNewCard: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ownwardColors.Surface1,
+        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(contentAlignment = Alignment.TopEnd) {
+                    Image(
+                        painter = painterResource(R.drawable.achai_avatar),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .border(1.dp, ownwardColors.Outline, RoundedCornerShape(11.dp)),
+                    )
+                    if (counts.ask > 0) {
+                        Box(
+                            Modifier
+                                .offset(x = 5.dp, y = (-5).dp)
+                                .background(ownwardColors.Warn, CircleShape)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text("${counts.ask}", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        tr("掌柜案头 · 交办与拍板", "Shopkeeper desk · delegate & decide"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = ownwardColors.Surface2,
+                    modifier = Modifier.clickable(onClick = onOpenEngine),
+                ) {
+                    Text(
+                        "$engineLabel ▾",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+            }
+
+            if (hasThreads) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = filter == "ask",
+                        enabled = counts.ask > 0 || filter == "ask",
+                        onClick = { onFilter("ask") },
+                        label = { Text(tr("${counts.ask} 件等你拍板", "${counts.ask} waiting"), style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = filter == "run",
+                        enabled = counts.run > 0 || filter == "run",
+                        onClick = { onFilter("run") },
+                        label = { Text(tr("${counts.run} 件进行中", "${counts.run} running"), style = MaterialTheme.typography.labelSmall) },
+                    )
+                    FilterChip(
+                        selected = filter == "new",
+                        enabled = counts.newCount > 0 || filter == "new",
+                        onClick = { onFilter("new") },
+                        label = { Text(tr("${counts.newCount} 件未读新结论", "${counts.newCount} unread"), style = MaterialTheme.typography.labelSmall) },
+                    )
+                    if (filter != "all") {
+                        TextButton(onClick = onClearFilter) {
+                            Text(tr("看全部", "Show all"), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = onNewCard,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.onBackground,
+                    contentColor = MaterialTheme.colorScheme.background,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(tr("新开事卡", "New card"), style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineNewCardComposer(
+    assistantName: String,
+    input: String,
+    onInput: (String) -> Unit,
+    busy: Boolean,
+    canCollapse: Boolean,
+    onClose: () -> Unit,
+    onSend: () -> Unit,
+) {
+    val canSend = !busy && input.trim().isNotEmpty()
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ownwardColors.Surface1,
+        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("新开一张事卡", "Start a new card"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.weight(1f))
+                if (canCollapse) {
+                    TextButton(onClick = onClose) { Text(tr("收起", "Close"), style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = onInput,
+                    placeholder = { Text(tr("跟 $assistantName 说要办的事…", "Tell $assistantName what needs doing…"), style = MaterialTheme.typography.bodySmall) },
+                    minLines = 2,
+                    maxLines = 6,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    enabled = canSend,
+                    onClick = onSend,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .background(if (canSend) MaterialTheme.colorScheme.onBackground else ownwardColors.Outline, CircleShape),
+                ) {
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.background)
+                    else Icon(Icons.Filled.ArrowUpward, contentDescription = tr("发送", "Send"), tint = MaterialTheme.colorScheme.background, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+/** 「新结论」的看到哪了：保留符号以兼容旧引用 */
 object AssistantSeen {
     private var last = ""
     fun take(): String { val prev = last; last = java.time.Instant.now().toString(); return prev }
@@ -467,32 +852,125 @@ private fun Hint(text: String) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AsBlock(
-    g: AsThread, st: AssistantState, seenAt: String, lookup: TaskLookup, work: List<WorkItem>, focus: Boolean,
-    consults: List<AssistantActivity>, topics: List<ai.ownward.app.data.TopicView>,
+private fun AsCardShell(
+    g: AsThread,
+    st: AssistantState,
+    lookup: TaskLookup,
+    work: List<WorkItem>,
+    expanded: Boolean,
+    focus: Boolean,
+    continuing: Boolean,
+    unreadIds: List<String>,
+    consults: List<AssistantActivity>,
+    topics: List<ai.ownward.app.data.TopicView>,
+    replyInput: String,
+    onReplyInput: (String) -> Unit,
+    sending: Boolean,
+    onToggleExpand: (pinOpen: Boolean) -> Unit,
+    onStartContinue: () -> Unit,
+    onCancelContinue: () -> Unit,
+    onSendReply: () -> Unit,
+    onMarkSeen: (List<String>) -> Unit,
     onAnswer: suspend (askId: String, text: String, picks: List<AskUserPick>) -> Boolean,
-    onContinue: (AsThread) -> Unit,
-    onOpenTask: (String) -> Unit, onChoose: (String, String) -> Unit, onResend: (AssistantMsg) -> Unit, onSelfDispatch: () -> Unit,
+    onOpenTask: (String) -> Unit,
+    onChoose: (String, String) -> Unit,
+    onResend: (AssistantMsg) -> Unit,
+    onSelfDispatch: () -> Unit,
 ) {
     val s = asThreadState(g, st, lookup)
     val tone = when (s.key) { "run" -> ownwardColors.Success; "ask" -> ownwardColors.Warn; "bad" -> ownwardColors.Danger; else -> MaterialTheme.colorScheme.onSurfaceVariant }
     val resolved = st.resolvedAsks.toSet()
     val turns = if (g.turns.isNotEmpty()) g.turns else listOf(AsTurn(g.key, g.user, g.items, g.lastTs))
+    val title = threadBriefTitle(g)
+    val role = threadPrimaryRole(g)
+    val latestDispatch = g.items.lastOrNull { it.dispatch != null }?.dispatch
+
+    if (!expanded) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = ownwardColors.Surface1,
+            border = BorderStroke(if (focus) 1.5.dp else 1.dp, if (focus) MaterialTheme.colorScheme.primary else ownwardColors.OutlineFaint),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().clickable { onToggleExpand(false) },
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(s.label, style = MaterialTheme.typography.labelSmall, color = tone,
+                            modifier = Modifier.background(tone.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
+                        if (unreadIds.isNotEmpty()) {
+                            Text(tr("新结论", "New result"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        }
+                        if (turns.size > 1) Text(tr("${turns.size} 轮", "${turns.size} turns"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        if (g.lastTs.isNotEmpty()) Text(timeAgoIso(g.lastTs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Text(
+                        title.ifEmpty { tr("较早的一问", "Earlier question") },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val summary = threadSummaryText(g)
+                    if (summary.isNotEmpty() && summary != title) {
+                        Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (latestDispatch != null) {
+                    AsDispatchRow(latestDispatch, work, onOpenTask)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (role != null) {
+                        Text(
+                            role.first,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.background(ownwardColors.Surface2, RoundedCornerShape(999.dp)).padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (unreadIds.isNotEmpty()) {
+                        TextButton(onClick = { onMarkSeen(unreadIds) }) {
+                            Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(tr("标为已读", "Mark as read"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                        }
+                    }
+                    if (g.user != null) {
+                        TextButton(onClick = onStartContinue) { Text(tr("接着说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
+                    }
+                    TextButton(onClick = { onToggleExpand(false) }) { Text(tr("展开", "Expand"), style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+        }
+        return
+    }
+
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = ownwardColors.Surface1,
-        border = BorderStroke(1.dp, if (focus) MaterialTheme.colorScheme.primary else ownwardColors.OutlineFaint),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        border = BorderStroke(
+            if (focus || s.key == "ask") 1.5.dp else 1.dp,
+            when {
+                focus -> MaterialTheme.colorScheme.primary
+                s.key == "ask" -> ownwardColors.Warn.copy(alpha = 0.65f)
+                else -> ownwardColors.OutlineFaint
+            },
+        ),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(s.label, style = MaterialTheme.typography.labelSmall, color = tone,
                     modifier = Modifier.background(tone.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
-                if (asIsNew(g, seenAt)) Text(tr("新结论", "New result"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                if (unreadIds.isNotEmpty()) Text(tr("新结论", "New result"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 if (turns.size > 1) Text(tr("${turns.size} 轮", "${turns.size} turns"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.weight(1f))
                 if (g.lastTs.isNotEmpty()) Text(timeAgoIso(g.lastTs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (g.user != null) TextButton(onClick = { onContinue(g) }) { Text(tr("接着说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
+                TextButton(onClick = { onToggleExpand(false) }) { Text(tr("收起", "Collapse"), style = MaterialTheme.typography.labelSmall) }
             }
             if (consults.isNotEmpty()) ConsultCard(consults)
             topics.forEach { tp -> TopicCard(tp, work, onOpenTask) }
@@ -511,47 +989,95 @@ private fun AsBlock(
                     Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in the recent history)"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 turn.items.forEach { m ->
-                when {
-                    m.error -> Text(m.text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
-                    m.report != null -> AsReport(m, onOpenTask)
-                    else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        // 谁说的一行（mode=simple 的回话在这里标芯片）；正文按 markdown 画、长按可选字（web Md / iOS 同口径）；有 ask_user 卡只画卡
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Ownward", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (m.mode == "simple") SimpleModeChip()
-                        }
-                        val askUser = m.askUser
-                        if (askUser != null) AskUserCard(askUser) { text, picks -> onAnswer(askUser.id, text, picks) }
-                        else if (m.text.isNotBlank()) SelectionContainer { MarkdownText(m.text) }
-                        m.dispatch?.let { d ->
-                            val card = work.firstOrNull { x -> x.id == d.taskId || x.links.sessionId == d.taskId }
-                            val name = d.roleName?.ifEmpty { null } ?: d.project?.ifEmpty { null } ?: tr("任务", "Task")
-                            Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface2, modifier = Modifier.fillMaxWidth().clickable { onOpenTask(d.taskId) }) {
-                                Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    RoleAvatar(firstChar(name), roleColor(d.roleName, d.project), size = 30)
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text(name + "  ·  " + if (d.mode == "follow") tr("追加到已有会话", "Added to an existing session") else tr("新任务", "New task"), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                                        if (card != null) StatusLine(itemStatus(card))
-                                        Text(card?.title ?: d.taskId, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    when {
+                        m.error -> Text(m.text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
+                        m.report != null -> AsReport(m, onOpenTask)
+                        else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Ownward", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (m.mode == "simple") SimpleModeChip()
+                            }
+                            val askUser = m.askUser
+                            if (askUser != null) AskUserCard(askUser) { text, picks -> onAnswer(askUser.id, text, picks) }
+                            else if (m.text.isNotBlank()) SelectionContainer { MarkdownText(m.text) }
+                            m.dispatch?.let { d -> AsDispatchRow(d, work, onOpenTask) }
+                            m.ask?.let { a ->
+                                val done = m.id in resolved
+                                Text(a.instruction, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    a.options.forEach { o -> Button(enabled = !done, onClick = { onChoose(m.id, o.roleId) }) { Text(o.name) } }
+                                    OutlinedButton(enabled = !done, onClick = onSelfDispatch) { Text(tr("我自己派…", "Dispatch it myself…")) }
                                 }
+                                if (done) Text(tr("已处理", "Handled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                        }
-                        m.ask?.let { a ->
-                            val done = m.id in resolved
-                            Text(a.instruction, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                a.options.forEach { o -> Button(enabled = !done, onClick = { onChoose(m.id, o.roleId) }) { Text(o.name) } }
-                                OutlinedButton(enabled = !done, onClick = onSelfDispatch) { Text(tr("我自己派…", "Dispatch it myself…")) }
-                            }
-                            if (done) Text(tr("已处理", "Handled"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
                         }
                     }
                 }
             }
+
+            if (continuing) {
+                val canReply = !sending && replyInput.trim().isNotEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("卡内追问", "In-card follow-up"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = onCancelContinue) { Text(tr("取消", "Cancel"), style = MaterialTheme.typography.labelSmall) }
+                    }
+                    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = replyInput,
+                            onValueChange = onReplyInput,
+                            placeholder = { Text(tr("接着这件事说…", "Follow up on this card…"), style = MaterialTheme.typography.bodySmall) },
+                            minLines = 1,
+                            maxLines = 5,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            enabled = canReply,
+                            onClick = onSendReply,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(if (canReply) MaterialTheme.colorScheme.onBackground else ownwardColors.Outline, CircleShape),
+                        ) {
+                            if (sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.background)
+                            else Icon(Icons.Filled.ArrowUpward, contentDescription = tr("发送", "Send"), tint = MaterialTheme.colorScheme.background, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (g.user != null && !continuing) {
+                    TextButton(onClick = onStartContinue) { Text(tr("接着这件事说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
+                }
+                Spacer(Modifier.weight(1f))
+                if (unreadIds.isNotEmpty()) {
+                    TextButton(onClick = { onMarkSeen(unreadIds) }) {
+                        Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(tr("标为已读", "Mark as read"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AsDispatchRow(d: ai.ownward.app.data.AssistantDispatch, work: List<WorkItem>, onOpenTask: (String) -> Unit) {
+    val card = work.firstOrNull { x -> x.id == d.taskId || x.links.sessionId == d.taskId }
+    val name = d.roleName?.ifEmpty { null } ?: d.project?.ifEmpty { null } ?: tr("任务", "Task")
+    Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface2, modifier = Modifier.fillMaxWidth().clickable { onOpenTask(d.taskId) }) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoleAvatar(firstChar(name), roleColor(d.roleName, d.project), size = 30)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(name + "  ·  " + if (d.mode == "follow") tr("追加到已有会话", "Added to an existing session") else tr("新任务", "New task"), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                if (card != null) StatusLine(itemStatus(card))
+                Text(card?.title ?: d.taskId, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

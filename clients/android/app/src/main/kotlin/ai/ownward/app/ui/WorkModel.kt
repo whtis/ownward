@@ -74,8 +74,11 @@ fun groupWorkItems(items: List<WorkItem>, query: String = "", role: String = "")
     }
 }
 
+/** 列表行与详情页顶栏的一键「标为已读」判定：有结论且未看过、非失败 */
+fun canQuickMarkSeen(it: WorkItem): Boolean = it.column == "done" && !it.seen && !it.failed && groupKey(it) == "done"
+
 /** 可以「全部标为看过」的：有结论组里没看过的，不含失败（失败一条条看过再标，W8 评审 M4） */
-fun unseenDone(g: WorkGroup): List<String> = g.items.filter { it.column == "done" && !it.seen && !it.failed && groupKey(it) == "done" }.map { it.id }
+fun unseenDone(g: WorkGroup): List<String> = g.items.filter { canQuickMarkSeen(it) }.map { it.id }
 
 /* ---------------- V4 移动端「事项」合一页规则（与 web/src/work/mobile-model.ts、ios UI/WorkModel.swift 同一张表） ---------------- */
 

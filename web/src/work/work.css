@@ -141,6 +141,11 @@ html[data-wp] .nx-grp-head { background: color-mix(in srgb, var(--sf-canvas) 45%
 .nx-glyph-btn:hover .nx-glyph:not(.nx-glyph-check), .nx-glyph-btn:focus-visible .nx-glyph:not(.nx-glyph-check) { visibility: hidden; }
 .nx-glyph-btn:hover .nx-glyph-check, .nx-glyph-btn:focus-visible .nx-glyph-check { visibility: visible; }
 .nx-glyph-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: none) {
+  .nx-glyph-btn .nx-glyph:not(.nx-glyph-check) { visibility: hidden; }
+  .nx-glyph-btn .nx-glyph-check { visibility: visible; }
+  .nx-glyph-btn .nx-glyph-check { color: var(--success); }
+}
 .nx-row-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .nx-row-l1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .nx-row-title { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 500; line-height: 1.45; color: var(--text-primary); }

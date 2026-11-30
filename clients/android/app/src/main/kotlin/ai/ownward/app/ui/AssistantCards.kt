@@ -169,7 +169,7 @@ fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: 
                         if (!complete && !locked) stateDescription = tr("每题都选了才能提交", "Pick an option for every question first")
                     },
                 ) { Text(if (sending) tr("正在提交…", "Submitting…") else if (sent) tr("已提交", "Submitted") else tr("提交", "Submit")) }
-                Text(tr("也可以直接在下面打字回答", "Or just type your answer below"), style = MaterialTheme.typography.bodySmall,
+                Text(tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely"), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
             }
         }

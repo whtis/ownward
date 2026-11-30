@@ -2,6 +2,18 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.2.0] — 2026-12-01
+
+### Main Assistant Desk & Bento Card Wall
+
+- **Card-first main assistant across Web, iOS, and Android**: replaced the permanent bottom chat bar on the main assistant home with a Shiba shopkeeper desk header (avatar badge, clickable live status pills for waiting / running / unread results, and an inverted-ink **New card** trigger), a first-grid inline new-card composer, a 2-column equal-height Bento card wall on desktop (single column on mobile) prioritizing waiting and active matters with collapsible **Settled** threads, and in-card inline follow-up composers.
+- **Brand bar alignment**: switched the desktop BrandBar and SlimRail mark from the legacy chevron emblem to the Shiba shopkeeper icon and upgraded `AskUserCard` submit actions to primary accent styling.
+
+### One-Click Mark-Read for Concluded Matters
+
+- **Sidebar & mobile list quick close**: added a one-click circular checkmark action on unread concluded items in the desktop left sidebar (hover-revealed on desktop, visible on touch, plus a **Mark all read** batch action when two or more unread results exist) and trailing quick-close buttons on iOS and Android work lists.
+- **Pinned matter-header mark-read**: added a persistent **Mark as read** action beside the top-right menu / info button on Web, iOS, and Android matter detail views so long reports can be closed without scrolling back to the top.
+
 ## [4.1.2] — 2026-11-30
 
 ### Android Launcher Icon Fix

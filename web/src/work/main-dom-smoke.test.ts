@@ -105,7 +105,10 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
   expect(root.querySelector(".nx-ptab[aria-selected='true']")?.textContent).toContain("改动");
   await act(flush); await act(flush);
   expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
-  // 标记已读
+  // 标记已读（顶部常驻 ✓ 标为已读 + 汇报卡内按钮均可调用 /api/work/items/seen）
+  calls.length = 0;
+  await click(root.querySelector(".nx-head-tools [data-act='head-seen']"));
+  expect(calls.some((c) => /seen/.test(c.url) && JSON.stringify(c.body || {}).includes("t1"))).toBe(true);
   calls.length = 0;
   await click([...root.querySelectorAll(".nx-report-acts .nx-btn")].find((b) => b.textContent === "标记已读") || null);
   expect(calls.some((c) => /seen/.test(c.url) && JSON.stringify(c.body || {}).includes("t1"))).toBe(true);

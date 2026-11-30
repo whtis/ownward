@@ -13,6 +13,7 @@ import {
   closePeek,
   groupMode,
   isSidebarGroupOpen,
+  markSeen,
   peekItem,
   recent,
   recentLoaded,
@@ -136,10 +137,12 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     const fam = familyCount(it);
     const title = headlineOf(it);
     const peek = peekItem.value === it.id && sidebarPeek.value && b === "needs-you";
+    const canMarkSeen = b === "review" && !failed && !it.seen && it.acts.includes("seen");
     return (
       <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined}>
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
           class="nx-sb-matter"
           data-nav-row
           data-id={it.id}
@@ -149,18 +152,36 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
           aria-current={active ? "true" : undefined}
           title={it.who?.project ? `${title} · ${it.who.project}` : title}
           onClick={() => openMatter(it.id)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openMatter(it.id); }
+          }}
         >
           <span class="nx-sb-matter-l">
-            <span class="nx-sb-dot" data-tone={dotTone} aria-hidden="true" />
+            <span class="nx-sb-dot-slot">
+              <span class="nx-sb-dot" data-tone={dotTone} data-checkable={canMarkSeen ? "true" : undefined} aria-hidden="true" />
+              {canMarkSeen && (
+                <button
+                  type="button"
+                  class="nx-sb-check-btn"
+                  data-act="sb-seen"
+                  title={t("标为已完成：收进已完成·更早")}
+                  aria-label={t("标为已完成")}
+                  onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+                </button>
+              )}
+            </span>
             <span class="nx-sb-matter-t">{title}</span>
             {fam > 1 && <span class="nx-sb-fam">×{fam}</span>}
           </span>
           {meta && (
-            <span class="nx-sb-matter-m" data-warn={warn ? "true" : undefined} data-bad={failed ? "true" : undefined}>
+            <span class="nx-sb-matter-m" data-warn={warn ? "true" : undefined} data-bad={failed ? "true" : undefined} data-ok={b === "review" && !failed ? "true" : undefined}>
               {meta}
             </span>
           )}
-        </button>
+        </div>
         {peek && <Peek it={it} onOpen={() => openMatter(it.id)} />}
       </div>
     );
@@ -172,6 +193,9 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     const label = g.kind === "project" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
 
     if (!g.collapsible) {
+      const unseenIds = g.kind === "active"
+        ? g.items.filter((it) => bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen")).map((it) => it.id)
+        : [];
       return (
         <section key={g.key} class="nx-sb-group" data-group={g.key}>
           {g.kind === "needs-you" && (
@@ -181,6 +205,25 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
                 <span>{label}</span>
               </span>
               <span class="nx-sb-grp-count" data-tone="warn">{g.items.length}</span>
+            </div>
+          )}
+          {g.kind === "active" && unseenIds.length >= 2 && (
+            <div class="nx-sb-sec-hd nx-sb-sub-hd">
+              <span class="nx-sb-grp-title">
+                <span class="nx-sb-grp-bar" aria-hidden="true" />
+                <span>{t("活跃事项")}</span>
+                <span class="nx-sb-grp-count">{g.items.length}</span>
+              </span>
+              <button
+                type="button"
+                class="nx-sb-readall"
+                data-act="sb-read-all"
+                title={t("一键将 {0} 件「有结果」收进已完成·更早", unseenIds.length)}
+                onClick={() => void markSeen(unseenIds)}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+                <span>{t("全部已读")}</span>
+              </button>
             </div>
           )}
           <div class="nx-sb-matters-sub">{shown.map(renderMatter)}</div>

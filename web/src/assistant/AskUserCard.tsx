@@ -8,9 +8,10 @@ import { formatTime } from "../time.ts";
 import type { AskPick, AssistantAskUser } from "../types.ts";
 import { askAnswerText, askComplete, askInitialPicks, askPickList, askToggle, resolveSessionAskAnswer } from "./ask-model.ts";
 
-export function AskUserCard({ card, title = "开工前需要你定", readOnly = false, onSubmit }: {
+export function AskUserCard({ card, title = "开工前需要你定", hint = "也可以直接在下面打字回答", readOnly = false, onSubmit }: {
   card: AssistantAskUser;
   title?: string;
+  hint?: string;
   readOnly?: boolean;
   onSubmit?: (text: string, picks: AskPick[]) => Promise<boolean>;
 }) {
@@ -37,6 +38,7 @@ export function AskUserCard({ card, title = "开工前需要你定", readOnly = 
       <div class="nx-as-q-h">
         {done ? <>{t("已回答")}{answeredTime && <> <span class="mono">{answeredTime}</span></>}</> : t(readOnly ? "待回答" : title)}
       </div>
+      <div class="nx-as-q-grid">
       {card.questions.map((q) => {
         const cur = shown[q.id] || [];
         const stack = q.options.some((o) => o.label.length > 22);
@@ -63,10 +65,11 @@ export function AskUserCard({ card, title = "开工前需要你定", readOnly = 
           </fieldset>
         );
       })}
+      </div>
       {!done && !readOnly && onSubmit && (
         <div class="nx-as-foot">
-          <button type="button" class="nx-btn sm" data-act="submit" disabled={locked || !askComplete(card, picks)} onClick={() => void submit()}>{t(sending ? "正在提交…" : sent ? "已提交" : "提交")}</button>
-          <span class="nx-dim">{t("也可以直接在下面打字回答")}</span>
+          <button type="button" class="nx-btn sm primary" data-act="submit" disabled={locked || !askComplete(card, picks)} onClick={() => void submit()}>{t(sending ? "正在提交…" : sent ? "已提交" : "提交")}</button>
+          <span class="nx-dim">{t(hint)}</span>
         </div>
       )}
     </div>

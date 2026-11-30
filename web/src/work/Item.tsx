@@ -13,6 +13,7 @@ import { nextRoleTab } from "../role-workspace/store.ts";
 import { closeDrawer, openDrawer, panelTab } from "../state/drawer.ts";
 import { detail } from "../state/selected.ts";
 import { session } from "../state/session.ts";
+import { markSeen } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { WorkItem, WorkItemDetail } from "../types.ts";
 import { headlineOf, steps, STEP_MARK } from "./card-model.ts";
@@ -161,6 +162,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   const headCard = !model || !dev ? null
     : running ? <RunningCard item={item} task={task} model={model} dev={dev} pending={livePending} />
     : hasReport ? <><ReportCard item={item} data={d?.data || null} model={model} sessionId={sessionId} /><PipelineLine item={item} /></> : null;
+  const canMarkHeadSeen = !running && !failed && item.acts.includes("seen") && !item.seen;
 
   return (
     <div ref={wrapRef} class="nx-item-wrap" data-drawer-overlay={drawerOverlay ? "true" : undefined} data-drawer={drawerOpen ? "true" : undefined} data-panel={drawerOpen ? "true" : undefined}>
@@ -198,6 +200,18 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
             )}
           </div>
           <div class="nx-head-tools">
+            {canMarkHeadSeen && (
+              <button
+                type="button"
+                class="nx-btn sm nx-head-done"
+                data-act="head-seen"
+                title={t("标为已读：收进已完成·更早")}
+                onClick={() => void markSeen([item.id])}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+                <span>{t("标为已读")}</span>
+              </button>
+            )}
             {errs > 0 && (
               <span class="nx-err-dot" role="status" title={t("最近一轮 {0} 处出错", errs)} aria-label={t("最近一轮 {0} 处出错", errs)}>{errs}</span>
             )}

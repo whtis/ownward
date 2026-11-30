@@ -154,13 +154,96 @@ export function threadBriefTitle(g: Pick<ThreadInput, "user" | "items">): string
 /** 这次打开之前看到哪了（seenAt）：之后回来的结论标「新结论」 */
 export const asIsNew = (g: Thread, seenAt: string) => !!seenAt && g.items.some((m) => m.report && (m.ts || "") > seenAt);
 
-export function asCounts(threads: Thread[], st: AssistantState, seenAt: string, task?: TaskLookup) {
+/** 是否属于「未读新结论」：上次离开后回来的结论，或关联看板「有结果」卡片尚未标为已读 */
+export function asIsUnreadNew(g: Thread, seenAt: string, unreadTaskIds?: ReadonlySet<string>): boolean {
+  if (asIsNew(g, seenAt)) return true;
+  if (!unreadTaskIds?.size) return false;
+  return threadTaskIds(g).some((id) => unreadTaskIds.has(id));
+}
+
+export function asCounts(threads: Thread[], st: AssistantState, seenAt: string, task?: TaskLookup, unreadTaskIds?: ReadonlySet<string>) {
   const n = { all: threads.length, run: 0, ask: 0, new: 0 };
-  for (const g of threads) { const k = asThreadState(g, st, task).key; if (k === "run") n.run++; if (k === "ask") n.ask++; if (asIsNew(g, seenAt)) n.new++; }
+  for (const g of threads) {
+    const k = asThreadState(g, st, task).key;
+    if (k === "run") n.run++;
+    if (k === "ask") n.ask++;
+    if (asIsUnreadNew(g, seenAt, unreadTaskIds)) n.new++;
+  }
   return n;
 }
-export function asFiltered(threads: Thread[], st: AssistantState, f: AsFilter, seenAt: string, task?: TaskLookup): Thread[] {
-  return f === "all" ? threads : threads.filter((g) => (f === "new" ? asIsNew(g, seenAt) : asThreadState(g, st, task).key === f));
+export function asFiltered(threads: Thread[], st: AssistantState, f: AsFilter, seenAt: string, task?: TaskLookup, unreadTaskIds?: ReadonlySet<string>): Thread[] {
+  return f === "all" ? threads : threads.filter((g) => (f === "new" ? asIsUnreadNew(g, seenAt, unreadTaskIds) : asThreadState(g, st, task).key === f));
+}
+
+/** 卡片摘要（方案 B 双栏 Bento 瓷砖 2–3 行预览）：优先最近结论 / 助手答复 / 派发说明 / 原话 */
+export function threadSummaryText(g: Pick<ThreadInput, "user" | "items">): string {
+  for (let i = g.items.length - 1; i >= 0; i--) {
+    const m = g.items[i]!;
+    if (m.report && m.text?.trim()) return m.text.replace(/\s+/g, " ").trim();
+  }
+  for (let i = g.items.length - 1; i >= 0; i--) {
+    const m = g.items[i]!;
+    if (m.ask?.instruction?.trim()) return m.ask.instruction.replace(/\s+/g, " ").trim();
+    if (m.askUser?.questions?.length) return m.askUser.questions.map((q) => q.question).join(" · ");
+    if (m.roleProposal?.description?.trim()) return m.roleProposal.description.replace(/\s+/g, " ").trim();
+    if (m.text?.trim()) return m.text.replace(/\s+/g, " ").trim();
+  }
+  return String(g.user?.text || "").replace(/\s+/g, " ").trim();
+}
+
+/** 卡片归属角色/项目芯片（取最近一次结论或派发的角色与项目） */
+export function threadPrimaryRole(g: Pick<ThreadInput, "items">): { name: string; project: string } | null {
+  for (let i = g.items.length - 1; i >= 0; i--) {
+    const m = g.items[i]!;
+    if (m.report && (m.report.roleName || m.report.project)) {
+      return { name: m.report.roleName || m.report.project || "", project: m.report.project || "" };
+    }
+    if (m.dispatch && (m.dispatch.roleName || m.dispatch.project)) {
+      return { name: m.dispatch.roleName || m.dispatch.project || "", project: m.dispatch.project || "" };
+    }
+  }
+  return null;
+}
+
+/** 卡片关联的任务 ID（去重，用于从主页直接跳转或同步标为已读） */
+export function threadTaskIds(g: Pick<ThreadInput, "items">): string[] {
+  const ids = new Set<string>();
+  for (const m of g.items) {
+    if (m.dispatch?.taskId) ids.add(m.dispatch.taskId);
+    if (m.report?.taskId) ids.add(m.report.taskId);
+  }
+  return [...ids];
+}
+
+/** 方案 B 双栏 Bento 分组与排序：待拍板/异常置顶，其次按最近活跃倒序；将活跃事项与已收口委托分开 */
+export function splitBentoThreads(
+  threads: readonly Thread[],
+  st: AssistantState,
+  seenAt: string,
+  task: TaskLookup = () => "",
+  unreadTaskIds?: ReadonlySet<string>,
+): { active: Thread[]; settled: Thread[] } {
+  const rank = (g: Thread): number => {
+    const k = asThreadState(g, st, task).key;
+    if (k === "ask") return 0;
+    if (k === "bad") return 1;
+    if (k === "run") return 2;
+    return asIsUnreadNew(g, seenAt, unreadTaskIds) ? 3 : 4;
+  };
+  const byOrder = (a: Thread, b: Thread) => {
+    const ra = rank(a), rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    return a.lastTs > b.lastTs ? -1 : a.lastTs < b.lastTs ? 1 : 0;
+  };
+  const active: Thread[] = [];
+  const settled: Thread[] = [];
+  for (const g of threads) {
+    if (rank(g) <= 3) active.push(g);
+    else settled.push(g);
+  }
+  active.sort(byOrder);
+  settled.sort(byOrder);
+  return { active, settled };
 }
 
 /** 结论默认只露第一段（≤400 字），点开看全文 */

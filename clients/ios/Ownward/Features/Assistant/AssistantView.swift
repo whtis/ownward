@@ -1,11 +1,7 @@
-// 主助手页（最小版，web/src/assistant/AssistantView.tsx 的手机端）：从「工作」的 ask 卡或 ＋ 新建进来。
-// GET /api/assistant 按「一件事一块」画（UI/AssistantModel.swift asThreads，有单测）：你的一问、Ownward 的派发卡（点进那件事）、
-// 角色带回的结论（先露第一段）、选角色卡（点一个 → POST /api/assistant/choose）、没处理完的「重发」。底部输入框发 /api/assistant/send。
-// 没有 SSE：正在安排、或有角色在答（了解情况在跑）时 1.5s 一轮，平时 10s（仅前台可见）。派发卡的状态读看板（/api/work/items，同一轮一起拉）。
-// ask_user 卡（askUser）：画成选项卡（AssistantCards.swift AskUserCard），提交 = /api/assistant/send 带 answers；同一张卡没回包
-// 再点复用同一个 clientMutationId，服务端回「这张卡已经答过了」也算成功。不点卡、直接在输入框打字回答也行。
-// 多角色编排阶段 1：每一问下面、回话上面一张「了解情况」卡（activity），输入框上方一行「正在问 ERP…」，mode=simple 时页头
-// 与那条回话上一枚「简化模式」芯片；对不上哪一问的 consult 进对话最末独立的「其他了解情况」块。老 daemon 没这些字段：都不画。
+// 主助手页（方案 B 掌柜案头 · 移动端卡片流，对应 web/src/assistant/AssistantView.tsx）：
+// 取消底部常驻聊天输入框，页顶置「掌柜迎宾头牌」（阿柴徽章 + 今日状态台筛选 + ＋ 新开事卡按钮）；
+// 按钮触发首格内联开卡框；下方按「待拍板 > 异常 > 进行中 > 未读新结论」置顶与最近活跃倒序排列事卡，
+// 已收口委托折入可展开分组；点任意卡片展开看完整多轮记录，点「接着说」在卡内原地展开回复框。
 import SwiftUI
 
 @MainActor @Observable
@@ -15,6 +11,7 @@ final class AssistantStore {
     var work: [WorkItem] = []
     var topics: [TopicView] = []
     var activeEngine: ActiveEngineResponse?
+    var assistantName: String = "Ownward"
     var error: String?
     var notice: String?
     var sending = false
@@ -63,9 +60,12 @@ final class AssistantStore {
         if let w = try? await client.workItems() { work = w.items }
         if let tp = try? await client.topics() { topics = tp.topics }
         if let ae = try? await client.activeEngine(), ae.ok { activeEngine = ae }
+        if let snap = try? await client.state(), let name = snap.assistantName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            assistantName = name
+        }
     }
 
-    /// 正在安排、或有角色在答（了解情况在跑）时 1.5s，平时 10s（和 web / Android 一致：在问的那条转成「答了」不该晚 10 秒才看到）
+    /// 正在安排、或有角色在答（了解情况在跑）时 1.5s，平时 10s（和 web / Android 一致）
     var pollInterval: Duration {
         let busy = !(state?.busy.isEmpty ?? true)
             || (state?.activity.contains { $0.state == "running" } ?? false)
@@ -94,10 +94,25 @@ final class AssistantStore {
         await refresh()
     }
 
-    /// 按 id 重发：这里的 m.text 可能是截短版（长材料只下发开头），原文由服务端从线程里取
+    /// 按 id 重发：原文由服务端从线程里取
     func resend(_ m: AssistantMsg) async {
         _ = await send(m.text, cid: mutationId(), resendOf: m.id)
         if notice == nil { notice = tr("已重发", "Resent") }
+    }
+
+    func markSeen(_ ids: [String]) async {
+        guard !ids.isEmpty else { return }
+        do {
+            _ = try await client.workItemsSeen(ids: ids)
+            Haptics.success()
+            notice = tr("已标为已读", "Marked as read")
+        } catch let e as ApiError where e.errorCode == "WORK_ITEM_GONE" {
+            notice = tr("已标为已读", "Marked as read")
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+        await refresh()
     }
 }
 
@@ -108,14 +123,21 @@ struct AssistantView: View {
     let openItem: (String) -> Void
     var openDispatch: () -> Void = {}
     var openNew: (() -> Void)? = nil
+
     @State private var store: AssistantStore
-    @State private var text = ""
-    @State private var cid = mutationId()
+    @State private var filter: AssistantFilter = .all
+    @State private var showNewCard = false
+    @State private var showSettled = false
+    @State private var newText = ""
+    @State private var newCid = mutationId()
     @State private var continuingKey: String? = nil
-    @State private var continuingTitle = ""
+    @State private var replyText = ""
+    @State private var replyCid = mutationId()
+    @State private var expandedKeys: [String: Bool] = [:]
     @State private var scrolledToFocus = false
     @State private var showEngineSheet = false
-    @FocusState private var focused: Bool
+    @FocusState private var newFocused: Bool
+    @FocusState private var replyFocused: Bool
 
     init(client: OwnwardClient, focusKey: String = "", isRootTab: Bool = false, openItem: @escaping (String) -> Void, openDispatch: @escaping () -> Void = {}, openNew: (() -> Void)? = nil) {
         self.client = client; self.focusKey = focusKey; self.isRootTab = isRootTab; self.openItem = openItem; self.openDispatch = openDispatch; self.openNew = openNew
@@ -128,37 +150,119 @@ struct AssistantView: View {
         let lookup = taskLookup(from: store.work)
         let consults = activityByThread(st)
         let asking = runningRoles(st)
-        ScrollViewReader { proxy in
+        let unreadTaskMap: [String: String] = Dictionary(
+            store.work.filter { canQuickMarkSeen($0) }.flatMap { it -> [(String, String)] in
+                var pairs = [(it.id, it.id)]
+                if !it.links.sessionId.isEmpty { pairs.append((it.links.sessionId, it.id)) }
+                return pairs
+            },
+            uniquingKeysWith: { a, _ in a }
+        )
+        let unreadKeys = Set(unreadTaskMap.keys)
+        let counts = st.map { asHeroCounts(threads, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantHeroCounts(all: 0, ask: 0, run: 0, newCount: 0)
+        let shown = st.map { asFilteredThreads(threads, $0, filter: filter, task: lookup, unreadTaskIds: unreadKeys) } ?? []
+        let bento = st.map { splitBentoThreads(shown, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantBentoGroups(active: [], settled: [])
+        let focusInSettled = !focusKey.isEmpty && bento.settled.contains { $0.key == focusKey }
+        let continuingInSettled = continuingKey.map { ck in bento.settled.contains { $0.key == ck } } ?? false
+        let settledVisible = bento.active.isEmpty || filter != .all || showSettled || focusInSettled || continuingInSettled
+        let showNewEditor = showNewCard || (st != nil && threads.isEmpty)
+
+        func isExpanded(_ g: AssistantThread) -> Bool {
+            if g.key == focusKey || g.key == continuingKey { return true }
+            if let manual = expandedKeys[g.key] { return manual }
+            if (consults.byThread[g.key] ?? []).contains(where: { $0.state == "running" }) { return true }
+            guard let st else { return false }
+            let k = asThreadState(g, st, task: lookup).key
+            return k == .ask || k == .bad
+        }
+
+        func unreadBoardIds(for g: AssistantThread) -> [String] {
+            var seen = Set<String>(), out: [String] = []
+            for tid in threadTaskIds(g) {
+                if let bid = unreadTaskMap[tid], seen.insert(bid).inserted { out.append(bid) }
+            }
+            return out
+        }
+
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .center, spacing: 6) {
-                        DraftHead(target: .assistant)
-                        if st?.mode == "simple" { SimpleModeChip() }
-                        Button {
+                    ShopkeeperHeroCard(
+                        name: store.assistantName,
+                        simpleMode: st?.mode == "simple",
+                        engineLabel: globalEnginePillLabel(store.activeEngine),
+                        counts: counts,
+                        hasThreads: !threads.isEmpty,
+                        filter: $filter,
+                        onOpenEngine: { Haptics.tap(); showEngineSheet = true },
+                        onNewCard: {
                             Haptics.tap()
-                            showEngineSheet = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Circle().fill(OW.accent).frame(width: 6, height: 6)
-                                Text(globalEnginePillLabel(store.activeEngine))
-                                    .font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(OW.textDim)
+                            continuingKey = nil
+                            withOWAnimation(.snappy) { showNewCard = true }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(80))
+                                newFocused = true
                             }
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(OW.surface2, in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 16)
+                    )
+                    .id("top")
+
+                    if showNewEditor {
+                        InlineNewCardComposer(
+                            assistantName: store.assistantName,
+                            text: $newText,
+                            busy: store.sending,
+                            canCollapse: !threads.isEmpty,
+                            focused: $newFocused,
+                            onClose: {
+                                withOWAnimation(.snappy) { showNewCard = false }
+                                newFocused = false
+                            },
+                            onSend: {
+                                let t = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !t.isEmpty else { return }
+                                Task {
+                                    if await store.send(t, cid: newCid) {
+                                        newText = ""
+                                        newCid = mutationId()
+                                        withOWAnimation(.snappy) {
+                                            showNewCard = false
+                                            filter = .all
+                                        }
+                                        newFocused = false
+                                    }
+                                }
+                            }
+                        )
                     }
+
                     ErrorBanner(message: st == nil ? store.error.map { tr("主助手暂时无法载入：", "The assistant couldn't load: ") + $0 } : store.error.map { tr("刷新失败，下面是上一次拿到的内容：", "Refresh failed. Showing the last loaded content: ") + $0 })
+
+                    if !asking.isEmpty {
+                        HStack(spacing: 8) {
+                            ThinkingDots()
+                            Text(tr("正在问 \(joinNames(asking))…", "Asking \(joinNames(asking))…"))
+                                .font(.owLabelS).foregroundStyle(OW.textDim)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                        .padding(.horizontal, 12)
+                    }
+
                     if st == nil && store.error == nil {
-                        HStack(spacing: 8) { ProgressView(); Text(tr("正在载入…", "Loading…")).caption() }.padding(.horizontal, 16)
+                        HStack(spacing: 8) { ProgressView(); Text(tr("正在载入…", "Loading…")).caption() }
+                            .padding(.horizontal, 16)
                     } else if let st, threads.isEmpty {
                         Text(tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。", "Say what needs doing, e.g. “The recent-folders order in the dispatch dialog is wrong, fix it.” It hands the work to the right role, and you can follow dispatched tasks here."))
                             .caption().padding(.horizontal, 16)
                         let _ = st
+                    } else if let st, shown.isEmpty {
+                        Text(tr("这一类现在没有", "Nothing in this category right now"))
+                            .caption().padding(.horizontal, 16)
+                        let _ = st
                     }
+
                     if let st {
                         let threadDispatchedIds: [String: Set<String>] = Dictionary(uniqueKeysWithValues: threads.map { g in
                             (g.key, Set(g.items.compactMap { $0.dispatch?.taskId }.filter { !$0.isEmpty }))
@@ -168,24 +272,165 @@ struct AssistantView: View {
                             return store.topics.filter { ids.contains($0.masterTaskId) }.map(\.id)
                         })
                         let orphanTopics = store.topics.filter { $0.status != "done" && !matchedTopicIds.contains($0.id) }
-                        ForEach(threads) { g in
+
+                        if !st.busy.isEmpty {
+                            HStack(spacing: 10) {
+                                ThinkingDots()
+                                Text(tr("正在安排 · 看看交给谁", "Arranging · deciding who takes it")).caption()
+                            }
+                            .padding(.horizontal, 16)
+                        }
+
+                        ForEach(bento.active) { g in
                             let ids = threadDispatchedIds[g.key] ?? []
                             let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
-                            AssistantBlock(g: g, st: st, state: asThreadState(g, st, task: lookup), work: store.work, focused: g.key == focusKey || g.key == continuingKey,
-                                           consults: consults.byThread[g.key] ?? [], topics: blockTopics, store: store,
-                                           openItem: openItem, openDispatch: openDispatch,
-                                           onContinue: {
-                                               continuingKey = g.key
-                                               continuingTitle = String((g.user?.text ?? g.items.first?.text ?? "").split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces).prefix(36).description
-                                               focused = true
-                                           },
-                                           choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
-                                           resend: { m in Task { await store.resend(m) } })
+                            AssistantCardShell(
+                                g: g, st: st, state: asThreadState(g, st, task: lookup),
+                                work: store.work,
+                                expanded: isExpanded(g),
+                                focused: g.key == focusKey || g.key == continuingKey,
+                                continuing: g.key == continuingKey,
+                                unreadIds: unreadBoardIds(for: g),
+                                consults: consults.byThread[g.key] ?? [],
+                                topics: blockTopics,
+                                store: store,
+                                replyText: $replyText,
+                                replyFocused: $replyFocused,
+                                onToggleExpand: { pinOpen in
+                                    let cur = isExpanded(g)
+                                    let next = pinOpen ? true : !cur
+                                    withOWAnimation(.snappy) {
+                                        expandedKeys[g.key] = next
+                                        if !next && continuingKey == g.key { continuingKey = nil }
+                                    }
+                                },
+                                onStartContinue: {
+                                    Haptics.tap()
+                                    showNewCard = false
+                                    withOWAnimation(.snappy) {
+                                        expandedKeys[g.key] = true
+                                        continuingKey = g.key
+                                    }
+                                    Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(80))
+                                        replyFocused = true
+                                    }
+                                },
+                                onCancelContinue: {
+                                    withOWAnimation(.snappy) { continuingKey = nil }
+                                    replyFocused = false
+                                },
+                                onSendReply: {
+                                    let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !t.isEmpty else { return }
+                                    Task {
+                                        if await store.send(t, cid: replyCid, threadId: g.key) {
+                                            replyText = ""
+                                            replyCid = mutationId()
+                                            withOWAnimation(.snappy) {
+                                                expandedKeys[g.key] = true
+                                                continuingKey = nil
+                                                filter = .all
+                                            }
+                                            replyFocused = false
+                                        }
+                                    }
+                                },
+                                onMarkSeen: { ids in Task { await store.markSeen(ids) } },
+                                openItem: openItem,
+                                openDispatch: openDispatch,
+                                choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
+                                resend: { m in Task { await store.resend(m) } }
+                            )
+                            .id(g.key)
+                        }
+
+                        if !bento.settled.isEmpty && !bento.active.isEmpty && filter == .all {
+                            Button {
+                                Haptics.tap()
+                                withOWAnimation(.snappy) { showSettled.toggle() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .rotationEffect(.degrees(settledVisible ? 90 : 0))
+                                    Text(tr("已收口委托（\(bento.settled.count)）", "Settled (\(bento.settled.count))"))
+                                        .font(.owLabelS)
+                                    Rectangle().fill(OW.outlineFaint).frame(height: 1)
+                                }
+                                .foregroundStyle(OW.textDim)
+                                .padding(.horizontal, 16).padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if settledVisible {
+                            ForEach(bento.settled) { g in
+                                let ids = threadDispatchedIds[g.key] ?? []
+                                let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
+                                AssistantCardShell(
+                                    g: g, st: st, state: asThreadState(g, st, task: lookup),
+                                    work: store.work,
+                                    expanded: isExpanded(g),
+                                    focused: g.key == focusKey || g.key == continuingKey,
+                                    continuing: g.key == continuingKey,
+                                    unreadIds: unreadBoardIds(for: g),
+                                    consults: consults.byThread[g.key] ?? [],
+                                    topics: blockTopics,
+                                    store: store,
+                                    replyText: $replyText,
+                                    replyFocused: $replyFocused,
+                                    onToggleExpand: { pinOpen in
+                                        let cur = isExpanded(g)
+                                        let next = pinOpen ? true : !cur
+                                        withOWAnimation(.snappy) {
+                                            expandedKeys[g.key] = next
+                                            if !next && continuingKey == g.key { continuingKey = nil }
+                                        }
+                                    },
+                                    onStartContinue: {
+                                        Haptics.tap()
+                                        showNewCard = false
+                                        withOWAnimation(.snappy) {
+                                            expandedKeys[g.key] = true
+                                            continuingKey = g.key
+                                        }
+                                        Task { @MainActor in
+                                            try? await Task.sleep(for: .milliseconds(80))
+                                            replyFocused = true
+                                        }
+                                    },
+                                    onCancelContinue: {
+                                        withOWAnimation(.snappy) { continuingKey = nil }
+                                        replyFocused = false
+                                    },
+                                    onSendReply: {
+                                        let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !t.isEmpty else { return }
+                                        Task {
+                                            if await store.send(t, cid: replyCid, threadId: g.key) {
+                                                replyText = ""
+                                                replyCid = mutationId()
+                                                withOWAnimation(.snappy) {
+                                                    expandedKeys[g.key] = true
+                                                    continuingKey = nil
+                                                    filter = .all
+                                                }
+                                                replyFocused = false
+                                            }
+                                        }
+                                    },
+                                    onMarkSeen: { ids in Task { await store.markSeen(ids) } },
+                                    openItem: openItem,
+                                    openDispatch: openDispatch,
+                                    choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
+                                    resend: { m in Task { await store.resend(m) } }
+                                )
                                 .id(g.key)
+                            }
                         }
-                        if !st.busy.isEmpty {
-                            HStack(spacing: 10) { ThinkingDots(); Text(tr("正在安排 · 看看交给谁", "Arranging · deciding who takes it")).caption() }.padding(.horizontal, 16)
-                        }
+
                         if !consults.other.isEmpty {
                             ConsultCard(list: consults.other, other: true).padding(.horizontal, 12)
                         }
@@ -195,60 +440,25 @@ struct AssistantView: View {
                             }
                         }
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    Spacer(minLength: 20)
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, 10)
             }
-            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: threads.count) {
-                // 有焦点块（从 ask 卡进来）先滚到它一次；之后新内容贴底
                 if !focusKey.isEmpty, !scrolledToFocus, threads.contains(where: { $0.key == focusKey }) {
                     scrolledToFocus = true
-                    // 同一帧里滚：LazyVStack 还没按新内容排版，defaultScrollAnchor(.bottom) 会把它盖回最底；等一拍再滚。
-                    // 顶对齐：ask_user 卡那一块往往比一屏高，居中只露出中间
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(150))
-                        proxy.scrollTo(focusKey, anchor: .top)
+                        withOWAnimation(.snappy) { proxy.scrollTo(focusKey, anchor: .top) }
                     }
-                } else {
-                    withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
         }
         .background(OW.bg)
-        .safeAreaBar(edge: .bottom) {
-            VStack(spacing: 0) {
-                if !asking.isEmpty {
-                    HStack(spacing: 8) {
-                        ThinkingDots()
-                        Text(tr("正在问 \(joinNames(asking))…", "Asking \(joinNames(asking))…")).font(.owLabelS).foregroundStyle(OW.textDim)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 4)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.updatesFrequently)
-                }
-                if let ck = continuingKey, !ck.isEmpty {
-                    HStack(spacing: 8) {
-                        Text(tr("正在续", "Continuing")).font(.owLabelS).foregroundStyle(OW.accent)
-                        Text(continuingTitle).font(.owBodyS).foregroundStyle(OW.text).lineLimit(1)
-                        Spacer(minLength: 0)
-                        Button(tr("取消", "Cancel")) { continuingKey = nil; continuingTitle = "" }.font(.owLabelS).buttonStyle(.borderless)
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 4)
-                }
-                PlainComposer(text: $text, placeholder: (continuingKey?.isEmpty == false) ? tr("接着「\(continuingTitle)」说…", "Continue “\(continuingTitle)”…") : tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing"), busy: store.sending, focused: $focused) {
-                    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !t.isEmpty else { return }
-                    let tid = continuingKey
-                    Task { if await store.send(t, cid: cid, threadId: tid) { text = ""; continuingKey = nil; continuingTitle = ""; cid = mutationId() } }
-                }
-            }
-        }
         .toast($store.notice)
         .toolbar(isRootTab ? .visible : .hidden, for: .tabBar)
-        .navigationTitle(isRootTab ? tr("主对话", "Assistant") : "Ownward").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(isRootTab ? store.assistantName : "Ownward").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let openNew {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -269,88 +479,388 @@ struct AssistantView: View {
     }
 }
 
-/// 一件事一块：状态 + 你的一问 + Ownward 的回复（派发卡 / 选角色卡）+ 角色带回的结论
-private struct AssistantBlock: View {
+/// 方案 B 掌柜迎宾头牌（移动端）：阿柴掌柜徽章 + 今日状态台可点击筛选 + 引擎切换 + 主按钮「＋ 新开事卡」
+private struct ShopkeeperHeroCard: View {
+    let name: String
+    let simpleMode: Bool
+    let engineLabel: String
+    let counts: AssistantHeroCounts
+    let hasThreads: Bool
+    @Binding var filter: AssistantFilter
+    let onOpenEngine: () -> Void
+    let onNewCard: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                ZStack(alignment: .topTrailing) {
+                    Image("ShibaAvatar")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+                    if counts.ask > 0 {
+                        Text("\(counts.ask)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(OW.warn, in: Capsule())
+                            .offset(x: 5, y: -5)
+                    }
+                }
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(name).font(.owTitleS).foregroundStyle(OW.text).lineLimit(1)
+                        if simpleMode { SimpleModeChip() }
+                    }
+                    Text(tr("掌柜案头 · 交办与拍板", "Shopkeeper desk · delegate & decide"))
+                        .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button(action: onOpenEngine) {
+                    HStack(spacing: 4) {
+                        Circle().fill(OW.accent).frame(width: 6, height: 6)
+                        Text(engineLabel).font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(OW.textDim)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .background(OW.surface2, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if hasThreads {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        HeroStatPill(label: tr("\(counts.ask) 件等你拍板", "\(counts.ask) waiting"), tone: counts.ask > 0 ? OW.warn : OW.textDim, active: filter == .ask, disabled: counts.ask == 0 && filter != .ask) {
+                            Haptics.selection()
+                            withOWAnimation(.snappy) { filter = filter == .ask ? .all : .ask }
+                        }
+                        HeroStatPill(label: tr("\(counts.run) 件进行中", "\(counts.run) running"), tone: counts.run > 0 ? OW.success : OW.textDim, active: filter == .run, disabled: counts.run == 0 && filter != .run) {
+                            Haptics.selection()
+                            withOWAnimation(.snappy) { filter = filter == .run ? .all : .run }
+                        }
+                        HeroStatPill(label: tr("\(counts.newCount) 件未读新结论", "\(counts.newCount) unread"), tone: counts.newCount > 0 ? OW.accent : OW.textDim, active: filter == .new, disabled: counts.newCount == 0 && filter != .new) {
+                            Haptics.selection()
+                            withOWAnimation(.snappy) { filter = filter == .new ? .all : .new }
+                        }
+                        if filter != .all {
+                            Button(tr("看全部", "Show all")) {
+                                Haptics.selection()
+                                withOWAnimation(.snappy) { filter = .all }
+                            }
+                            .font(.owLabelS).buttonStyle(.borderless).padding(.horizontal, 4)
+                        }
+                    }
+                }
+            }
+
+            Button(action: onNewCard) {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus").font(.system(size: 13, weight: .bold))
+                    Text(tr("新开事卡", "New card")).font(.owLabel)
+                }
+                .foregroundStyle(OW.bg)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(OW.text, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+        .padding(.horizontal, 12)
+    }
+}
+
+private struct HeroStatPill: View {
+    let label: String
+    let tone: Color
+    let active: Bool
+    let disabled: Bool
+    let tap: () -> Void
+
+    var body: some View {
+        Button(action: tap) {
+            Text(label)
+                .font(.owLabelS)
+                .foregroundStyle(active ? OW.bg : tone)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(active ? OW.text : OW.surface2, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1)
+    }
+}
+
+/// 顶部按钮触发的新开事卡内联编辑卡（替代底部常驻输入框）
+private struct InlineNewCardComposer: View {
+    let assistantName: String
+    @Binding var text: String
+    let busy: Bool
+    let canCollapse: Bool
+    @FocusState.Binding var focused: Bool
+    let onClose: () -> Void
+    let onSend: () -> Void
+
+    var body: some View {
+        let canSend = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(tr("新开一张事卡", "Start a new card")).font(.owLabel).foregroundStyle(OW.text)
+                Spacer()
+                if canCollapse {
+                    Button(tr("收起", "Close")) { Haptics.tap(); onClose() }
+                        .font(.owLabelS).buttonStyle(.borderless)
+                }
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(tr("跟 \(assistantName) 说要办的事…", "Tell \(assistantName) what needs doing…"), text: $text, axis: .vertical)
+                    .lineLimit(2...6)
+                    .font(.owBodyM)
+                    .focused($focused)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+                Button { Haptics.action(); onSend() } label: {
+                    Group {
+                        if busy { ProgressView() }
+                        else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)) }
+                    }
+                    .foregroundStyle(OW.bg)
+                    .frame(width: 36, height: 36)
+                    .background(canSend ? OW.text : OW.outline, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel(tr("发送", "Send"))
+            }
+        }
+        .padding(12)
+        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(OW.accent.opacity(0.6), lineWidth: 1.5))
+        .padding(.horizontal, 12)
+    }
+}
+
+/// 一件事一张卡：默认紧凑瓷砖态（待拍板/异常/实时了解情况自动展开），点开看全部对话、在卡内原地追问
+private struct AssistantCardShell: View {
     let g: AssistantThread
     let st: AssistantState
     let state: ThreadState
     let work: [WorkItem]
+    let expanded: Bool
     let focused: Bool
-    /// 这一问下面的「了解情况」（activityByThread 挂到这一块的）
+    let continuing: Bool
+    let unreadIds: [String]
     let consults: [AssistantActivity]
     let topics: [TopicView]
     let store: AssistantStore
+    @Binding var replyText: String
+    @FocusState.Binding var replyFocused: Bool
+    let onToggleExpand: (_ pinOpen: Bool) -> Void
+    let onStartContinue: () -> Void
+    let onCancelContinue: () -> Void
+    let onSendReply: () -> Void
+    let onMarkSeen: ([String]) -> Void
     let openItem: (String) -> Void
     let openDispatch: () -> Void
-    let onContinue: () -> Void
     let choose: (_ askId: String, _ roleId: String) -> Void
     let resend: (AssistantMsg) -> Void
 
     var body: some View {
         let tone: Color = switch state.key { case .run: OW.success; case .ask: OW.warn; case .bad: OW.danger; case .done: OW.textDim }
         let turns = g.turns.isEmpty ? [AssistantTurn(key: g.key, user: g.user, items: g.items, lastTs: g.lastTs)] : g.turns
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                StatusDot(color: tone)
-                Text(state.label).font(.owLabelS).foregroundStyle(tone)
-                if turns.count > 1 { Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim) }
-                Spacer()
-                Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
-                if g.user != nil { Button(tr("接着说", "Follow up")) { Haptics.tap(); onContinue() }.font(.owLabelS).buttonStyle(.borderless) }
+        let title = threadBriefTitle(g)
+        let role = threadPrimaryRole(g)
+        let latestDispatch = g.items.last(where: { $0.dispatch != nil })?.dispatch
+
+        if !expanded {
+            VStack(alignment: .leading, spacing: 8) {
+                Button { Haptics.tap(); onToggleExpand(false) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            StatusDot(color: tone)
+                            Text(state.label).font(.owLabelS).foregroundStyle(tone)
+                            if !unreadIds.isEmpty {
+                                Text(tr("新结论", "New")).font(.owLabelS).foregroundStyle(OW.accent)
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(OW.accent.opacity(0.12), in: Capsule())
+                            }
+                            if turns.count > 1 {
+                                Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim)
+                            }
+                            Spacer(minLength: 4)
+                            Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
+                        }
+                        Text(title.isEmpty ? tr("较早的一问", "Earlier question") : title)
+                            .font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(2)
+                        let summary = threadSummaryText(g)
+                        if !summary.isEmpty && summary != title {
+                            Text(summary).font(.owBodyS).foregroundStyle(OW.textDim).lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if let d = latestDispatch {
+                    DispatchCard(d: d, work: work) { openItem(d.taskId) }
+                }
+
+                HStack(spacing: 10) {
+                    if let role {
+                        Text(role.name).font(.owLabelS).foregroundStyle(OW.textDim)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(OW.surface2, in: Capsule())
+                    }
+                    Spacer()
+                    if !unreadIds.isEmpty {
+                        Button {
+                            Haptics.tap()
+                            onMarkSeen(unreadIds)
+                        } label: {
+                            Label(tr("标为已读", "Mark as read"), systemImage: "checkmark.circle")
+                                .font(.owLabelS).foregroundStyle(OW.success)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if g.user != nil {
+                        Button(tr("接着说", "Follow up")) { onStartContinue() }
+                            .font(.owLabelS).buttonStyle(.borderless)
+                    }
+                    Button(tr("展开", "Expand")) { Haptics.tap(); onToggleExpand(false) }
+                        .font(.owLabelS).buttonStyle(.borderless)
+                }
             }
-            if !consults.isEmpty { ConsultCard(list: consults) }
-            ForEach(topics) { tp in
-                TopicCardView(topic: tp, work: work, openItem: openItem)
-            }
-            ForEach(Array(turns.enumerated()), id: \.element.key) { idx, turn in
-                if idx > 0 { Divider() }
-                if let u = turn.user {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
-                        Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
-                        if st.orphans.contains(u.id) {
-                            HStack {
-                                Text(tr("这句没处理完（daemon 重启了）", "This wasn't finished (the daemon restarted)")).font(.owBodyS).foregroundStyle(OW.danger)
-                                Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+            .padding(12)
+            .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(focused ? OW.accent : OW.outlineFaint, lineWidth: focused ? 1.5 : 1))
+            .padding(.horizontal, 12)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    StatusDot(color: tone)
+                    Text(state.label).font(.owLabelS).foregroundStyle(tone)
+                    if turns.count > 1 { Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim) }
+                    Spacer()
+                    Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
+                    Button(tr("收起", "Collapse")) { Haptics.tap(); onToggleExpand(false) }
+                        .font(.owLabelS).buttonStyle(.borderless)
+                }
+                if !consults.isEmpty { ConsultCard(list: consults) }
+                ForEach(topics) { tp in
+                    TopicCardView(topic: tp, work: work, openItem: openItem)
+                }
+                ForEach(Array(turns.enumerated()), id: \.element.key) { idx, turn in
+                    if idx > 0 { Divider() }
+                    if let u = turn.user {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
+                            Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
+                            if st.orphans.contains(u.id) {
+                                HStack {
+                                    Text(tr("这句没处理完（daemon 重启了）", "This wasn't finished (the daemon restarted)")).font(.owBodyS).foregroundStyle(OW.danger)
+                                    Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                    } else if idx == 0 {
+                        Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
+                    }
+                    ForEach(turn.items) { m in
+                        if m.error == true {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(m.text).font(.owBodyS).foregroundStyle(OW.danger)
+                                if let u = turn.user, m.id == turn.items.last(where: { $0.error == true })?.id {
+                                    Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
+                                }
+                            }
+                        } else if let r = m.report {
+                            ReportBlock(m: m, r: r, openItem: openItem)
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text("Ownward").font(.owLabelS).foregroundStyle(OW.textDim)
+                                    if m.mode == "simple" { SimpleModeChip() }
+                                }
+                                if let card = m.askUser {
+                                    AskUserCard(card: card, picks: store.picks(for: card), sending: store.askSending.contains(card.id), sent: store.askSent.contains(card.id),
+                                                toggle: { q, l in onToggleExpand(true); store.togglePick(card, q, l) },
+                                                submit: { onToggleExpand(true); Task { await store.answer(card) } })
+                                } else if !m.text.isEmpty { MarkdownText(text: m.text).textSelection(.enabled) }
+                                if let d = m.dispatch { DispatchCard(d: d, work: work) { openItem(d.taskId) } }
+                                if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: { a, r in onToggleExpand(true); choose(a, r) }, openDispatch: openDispatch) }
                             }
                         }
                     }
-                } else if idx == 0 {
-                    Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
                 }
-                ForEach(turn.items) { m in
-                    if m.error == true {
-                        // 安排失败（分派引擎出错）：原话重发一次
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(m.text).font(.owBodyS).foregroundStyle(OW.danger)
-                            if let u = turn.user, m.id == turn.items.last(where: { $0.error == true })?.id {
-                                Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
-                            }
+
+                if continuing {
+                    let canReply = !store.sending && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    VStack(alignment: .leading, spacing: 6) {
+                        Divider()
+                        HStack(spacing: 6) {
+                            Text(tr("卡内追问", "In-card follow-up")).font(.owLabelS).foregroundStyle(OW.accent)
+                            Spacer()
+                            Button(tr("取消", "Cancel")) { Haptics.tap(); onCancelContinue() }
+                                .font(.owLabelS).buttonStyle(.borderless)
                         }
-                    } else if let r = m.report {
-                        ReportBlock(m: m, r: r, openItem: openItem)
-                    } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Text("Ownward").font(.owLabelS).foregroundStyle(OW.textDim)
-                                if m.mode == "simple" { SimpleModeChip() }
+                        HStack(alignment: .bottom, spacing: 8) {
+                            TextField(tr("接着这件事说…", "Follow up on this card…"), text: $replyText, axis: .vertical)
+                                .lineLimit(1...5)
+                                .font(.owBodyM)
+                                .focused($replyFocused)
+                                .padding(.horizontal, 10).padding(.vertical, 8)
+                                .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+                            Button { Haptics.action(); onSendReply() } label: {
+                                Group {
+                                    if store.sending { ProgressView() }
+                                    else { Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)) }
+                                }
+                                .foregroundStyle(OW.bg)
+                                .frame(width: 34, height: 34)
+                                .background(canReply ? OW.text : OW.outline, in: Circle())
                             }
-                            if let card = m.askUser {
-                                AskUserCard(card: card, picks: store.picks(for: card), sending: store.askSending.contains(card.id), sent: store.askSent.contains(card.id),
-                                            toggle: { q, l in store.togglePick(card, q, l) },
-                                            submit: { Task { await store.answer(card) } })
-                            } else if !m.text.isEmpty { MarkdownText(text: m.text).textSelection(.enabled) }   // 主会话的回话基本是 markdown（web 用 Md）；error 回话、你自己的话仍是纯文本
-                            if let d = m.dispatch { DispatchCard(d: d, work: work) { openItem(d.taskId) } }
-                            if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: choose, openDispatch: openDispatch) }
+                            .buttonStyle(.plain)
+                            .disabled(!canReply)
+                            .accessibilityLabel(tr("发送", "Send"))
                         }
                     }
+                    .padding(.top, 4)
                 }
+
+                HStack(spacing: 12) {
+                    if g.user != nil && !continuing {
+                        Button(tr("接着这件事说", "Follow up")) { onStartContinue() }
+                            .font(.owLabelS).buttonStyle(.borderless)
+                    }
+                    Spacer()
+                    if !unreadIds.isEmpty {
+                        Button {
+                            Haptics.tap()
+                            onMarkSeen(unreadIds)
+                        } label: {
+                            Label(tr("标为已读", "Mark as read"), systemImage: "checkmark.circle")
+                                .font(.owLabelS).foregroundStyle(OW.success)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(.top, 2)
             }
+            .padding(12)
+            .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(focused ? OW.accent : (state.key == .ask ? OW.warn.opacity(0.6) : OW.outlineFaint), lineWidth: focused || state.key == .ask ? 1.5 : 1))
+            .padding(.horizontal, 12)
         }
-        .padding(12)
-        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l))
-        .overlay(RoundedRectangle(cornerRadius: OWRadius.l).strokeBorder(focused ? OW.accent : .clear, lineWidth: 1.5))
-        .padding(.horizontal, 12)
     }
 }
 

@@ -21,6 +21,7 @@ data class StateSnapshot(
     val vaultToday: String? = null,
     val allowFullAccess: Boolean = false, // architecture.allowFullAccess：bypass 权限的服务端门
     val timezone: String? = null, // daemon 的 config.timezone：时间格式化按它，不按手机本地时区（老 daemon 不下发）
+    val assistantName: String? = null, // 主助手自定义称呼（老 daemon 不下发时回退 Ownward）
     val dispatchDefaults: DispatchDefaults = DispatchDefaults(), // config dispatch.defaults（派任务预填，前端不硬编码）
 )
 

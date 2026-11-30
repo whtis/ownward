@@ -93,7 +93,8 @@ struct WorkListSection: View {
     }
 
     private func row(_ it: WorkItem, now: Int64, canMark: Bool) -> some View {
-        WorkRow(item: it, now: now, timezone: store.timezone) { open(it) }
+        let quickSeen: (() -> Void)? = (canMark && canQuickMarkSeen(it)) ? { Task { await store.markSeen([it.id]) } } : nil
+        return WorkRow(item: it, now: now, timezone: store.timezone, onMarkSeen: quickSeen) { open(it) }
             .background(highlight == it.id ? OW.accent.opacity(0.14) : .clear)
             .owAnimation(.snappy, value: highlight)
             .id(it.id)
@@ -107,38 +108,57 @@ private struct WorkRow: View {
     let item: WorkItem
     let now: Int64
     let timezone: String?
+    var onMarkSeen: (() -> Void)? = nil
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let color = Color(hexString: itemColor(item))
         let st = itemStatus(item)
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 12) {
-                // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
-                Text(avatarText(item))
-                    .font(.owLabelM).foregroundStyle(item.kind == "ask" ? .white : color)
-                    .frame(width: 32, height: 32)
-                    .background(item.kind == "ask" ? color : color.opacity(0.16), in: Circle())
-                    .dynamicTypeSize(...DynamicTypeSize.xLarge)     // 头像是定尺寸的圆，字跟着放大就溢出圈外
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title.isEmpty ? item.id : item.title)
-                        .font(item.seen ? .owBodyM : .owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
-                    Text(workSubtitle(item, now: now, timezone: timezone)).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
-                    WorkStatusLine(st: st)
+        HStack(alignment: .center, spacing: 4) {
+            Button(action: action) {
+                HStack(alignment: .top, spacing: 12) {
+                    // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
+                    Text(avatarText(item))
+                        .font(.owLabelM).foregroundStyle(item.kind == "ask" ? .white : color)
+                        .frame(width: 32, height: 32)
+                        .background(item.kind == "ask" ? color : color.opacity(0.16), in: Circle())
+                        .dynamicTypeSize(...DynamicTypeSize.xLarge)     // 头像是定尺寸的圆，字跟着放大就溢出圈外
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title.isEmpty ? item.id : item.title)
+                            .font(item.seen ? .owBodyM : .owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
+                        Text(workSubtitle(item, now: now, timezone: timezone)).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                        WorkStatusLine(st: st)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .contentShape(Rectangle())
+                .padding(.leading, 16).padding(.trailing, onMarkSeen == nil ? 16 : 4).padding(.vertical, 8)
             }
-            .contentShape(Rectangle())
-            .padding(.horizontal, 16).padding(.vertical, 8)
+            .buttonStyle(.plain)
+            // VoiceOver 一行一个元素：「标题 · 谁 · 状态」（时间放 value，不抢在前面）
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(workRowAccessibilityLabel(item))
+            .accessibilityValue(workTimeLabel(ms: item.lastAt, now: now, timezone: timezone))
+            .accessibilityAddTraits(.isButton)
+
+            if let onMarkSeen {
+                Button {
+                    Haptics.tap()
+                    onMarkSeen()
+                } label: {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(OW.success)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 8)
+                .accessibilityLabel(tr("标为已读", "Mark as read"))
+            }
         }
-        .buttonStyle(.plain)
-        // VoiceOver 一行一个元素：「标题 · 谁 · 状态」（时间放 value，不抢在前面）
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(workRowAccessibilityLabel(item))
-        .accessibilityValue(workTimeLabel(ms: item.lastAt, now: now, timezone: timezone))
-        .accessibilityAddTraits(.isButton)
     }
 
 }

@@ -75,7 +75,7 @@ struct AskUserCard: View {
                            : (sent || sending ? "" : tr("每题都选了才能提交", "Pick an option for every question first")))
     }
 
-    private var hint: some View { Text(tr("也可以直接在下面打字回答", "Or just type your answer below")).caption() }
+    private var hint: some View { Text(tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely")).caption() }
 }
 
 private struct AskOptionButton: View {

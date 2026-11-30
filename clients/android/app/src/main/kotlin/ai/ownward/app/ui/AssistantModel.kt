@@ -287,3 +287,118 @@ fun runningRoles(st: AssistantState?): List<String> =
 
 /** 角色名列表拼成一句：中文「、」，英文「, 」 */
 fun joinNames(names: List<String>): String = names.joinToString(tr("、", ", "))
+
+// ---- 方案 B 主页卡片纯逻辑（与 web/src/assistant/model.ts、ios AssistantModel.swift 同口径；asThreads 保持升序不动） ----
+
+data class AsBentoGroups(val active: List<AsThread>, val settled: List<AsThread>)
+
+data class AsHeroCounts(val all: Int, val ask: Int, val run: Int, val newCount: Int)
+
+fun threadBriefTitle(g: AsThread): String {
+    val raw = g.user?.text ?: g.items.firstOrNull()?.text ?: ""
+    val line = raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    return if (line.length <= 64) line else line.take(63) + "…"
+}
+
+fun threadSummaryText(g: AsThread): String {
+    fun clean(s: String) = s.replace(Regex("\\s+"), " ").trim()
+    for (m in g.items.asReversed()) {
+        if (m.report != null) {
+            val t = clean(m.text)
+            if (t.isNotEmpty()) return t
+        }
+    }
+    for (m in g.items.asReversed()) {
+        val inst = m.ask?.instruction?.let(::clean).orEmpty()
+        if (inst.isNotEmpty()) return inst
+        val qs = m.askUser?.questions.orEmpty()
+        if (qs.isNotEmpty()) return qs.joinToString(" · ") { it.question }
+        val t = clean(m.text)
+        if (t.isNotEmpty()) return t
+    }
+    return clean(g.user?.text.orEmpty())
+}
+
+fun threadPrimaryRole(g: AsThread): Pair<String, String>? {
+    for (m in g.items.asReversed()) {
+        m.report?.let { r ->
+            val name = r.roleName?.ifEmpty { null } ?: r.project?.ifEmpty { null } ?: ""
+            if (name.isNotEmpty()) return name to r.project.orEmpty()
+        }
+        m.dispatch?.let { d ->
+            val name = d.roleName?.ifEmpty { null } ?: d.project?.ifEmpty { null } ?: ""
+            if (name.isNotEmpty()) return name to d.project.orEmpty()
+        }
+    }
+    return null
+}
+
+fun threadTaskIds(g: AsThread): List<String> {
+    val seen = LinkedHashSet<String>()
+    for (m in g.items) {
+        m.dispatch?.taskId?.takeIf { it.isNotEmpty() }?.let { seen += it }
+        m.report?.taskId?.takeIf { it.isNotEmpty() }?.let { seen += it }
+    }
+    return seen.toList()
+}
+
+fun threadHasUnread(g: AsThread, unreadTaskIds: Set<String>): Boolean =
+    unreadTaskIds.isNotEmpty() && threadTaskIds(g).any { it in unreadTaskIds }
+
+fun asHeroCounts(
+    threads: List<AsThread>,
+    st: AssistantState,
+    task: TaskLookup = { "" },
+    unreadTaskIds: Set<String> = emptySet(),
+): AsHeroCounts {
+    var ask = 0; var run = 0; var newCount = 0
+    for (g in threads) {
+        when (asThreadState(g, st, task).key) {
+            "ask" -> ask++
+            "run" -> run++
+            "done" -> if (threadHasUnread(g, unreadTaskIds)) newCount++
+        }
+    }
+    return AsHeroCounts(threads.size, ask, run, newCount)
+}
+
+fun asBentoFiltered(
+    threads: List<AsThread>,
+    st: AssistantState,
+    filter: String,
+    task: TaskLookup = { "" },
+    unreadTaskIds: Set<String> = emptySet(),
+): List<AsThread> = when (filter) {
+    "all" -> threads
+    "new" -> threads.filter { asThreadState(it, st, task).key == "done" && threadHasUnread(it, unreadTaskIds) }
+    else -> threads.filter { asThreadState(it, st, task).key == filter }
+}
+
+/** 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 进活跃区，其余进已收口委托；同优先级按最近活跃倒序 */
+fun splitBentoThreads(
+    threads: List<AsThread>,
+    st: AssistantState,
+    task: TaskLookup = { "" },
+    unreadTaskIds: Set<String> = emptySet(),
+): AsBentoGroups {
+    fun rank(g: AsThread): Int = when (asThreadState(g, st, task).key) {
+        "ask" -> 0
+        "bad" -> 1
+        "run" -> 2
+        else -> if (threadHasUnread(g, unreadTaskIds)) 3 else 4
+    }
+    fun sortBento(list: List<IndexedValue<AsThread>>): List<AsThread> =
+        list.sortedWith { a, b ->
+            val ra = rank(a.value); val rb = rank(b.value)
+            if (ra != rb) ra - rb
+            else if (a.value.lastTs != b.value.lastTs) b.value.lastTs.compareTo(a.value.lastTs)
+            else b.index - a.index
+        }.map { it.value }
+
+    val active = mutableListOf<IndexedValue<AsThread>>()
+    val settled = mutableListOf<IndexedValue<AsThread>>()
+    for (iv in threads.withIndex()) {
+        if (rank(iv.value) <= 3) active += iv else settled += iv
+    }
+    return AsBentoGroups(sortBento(active), sortBento(settled))
+}

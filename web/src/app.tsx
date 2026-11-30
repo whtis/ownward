@@ -100,7 +100,7 @@ function BrandBar({ onClose }: { onClose?: () => void }) {
   return (
     <div class="nx-sb-brand">
       <div class="nx-sb-brand-id">
-        <span class="nx-sb-mark" aria-hidden="true">o/</span>
+        <img class="nx-sb-shiba" src="/icon.svg" alt="" width="22" height="22" aria-hidden="true" />
         <span class="nx-sb-name">Ownward</span>
         {staging ? <em class="nx-staging">{t("预发布")}</em> : <span class="nx-sb-ver">v4</span>}
       </div>
@@ -292,7 +292,7 @@ function SlimRail({ onExpand }: { onExpand: () => void }) {
     <nav class="nx-rail nx-slim-rail" aria-label={t("主导航")}>
       <div class="nx-slim-top">
         <button type="button" class="nx-slim-expand" title={t("展开完整导航")} aria-label={t("展开完整导航")} onClick={onExpand}>
-          <span class="nx-slim-mark">o<span>/</span></span>
+          <img class="nx-slim-shiba" src="/icon.svg" alt="" width="20" height="20" aria-hidden="true" />
           <svg class="nx-slim-exp-ic" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
         </button>
       </div>

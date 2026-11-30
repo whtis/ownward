@@ -230,6 +230,19 @@ class AssistantModelTest {
         assertEquals(listOf("m3", "m3-ans"), th.first { it.key == "m3" }.turns.map { it.key })
         assertEquals(listOf("cons-sub"), activityByThread(multi, NOW).byThread["m1"]?.map { it.id })
     }
+
+    @Test fun `方案 B 分组排序与摘要：待拍板异常进行中未读结论优先，已收口独立分组`() {
+        val th = asThreads(ST)
+        val split = splitBentoThreads(th, ST, { if (it == "run1") "running" else "" }, setOf("t6"))
+        assertEquals(listOf("u4", "u5", "u3", "u1", "gone"), split.active.map { it.key })
+        assertEquals(listOf("u2"), split.settled.map { it.key })
+        assertEquals(AsHeroCounts(6, 1, 2, 1), asHeroCounts(th, ST, { if (it == "run1") "running" else "" }, setOf("t6")))
+        val g1 = th.first { it.key == "u1" }
+        assertEquals("ERP", threadPrimaryRole(g1)?.first)
+        assertEquals(listOf("run1"), threadTaskIds(g1))
+        val g4 = th.first { it.key == "u4" }
+        assertEquals("改日报编号", threadSummaryText(g4))
+    }
 }
 
 private fun act(id: String, replyTo: String, startMin: Int, state: String = "answered", late: Boolean = false, outcome: String? = null,

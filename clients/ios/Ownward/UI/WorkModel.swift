@@ -78,7 +78,12 @@ func groupWorkItems(_ items: [WorkItem], query: String = "", role: String = "") 
 }
 
 /// 可以「全部标为看过」的：有结论组里没看过的，不含失败（失败一条条看过再标，W8 评审 M4）
-func unseenDone(_ g: WorkGroup) -> [String] { g.items.filter { $0.column == "done" && !$0.seen && $0.failed != true && groupKey($0) == "done" }.map(\.id) }
+func unseenDone(_ g: WorkGroup) -> [String] { g.items.filter { canQuickMarkSeen($0) }.map(\.id) }
+
+/// 列表行与详情页顶栏的一键「标为已读」判定：有结论且未看过、非失败
+func canQuickMarkSeen(_ it: WorkItem) -> Bool {
+    it.column == "done" && !it.seen && it.failed != true && groupKey(it) == "done"
+}
 
 // MARK: - V4 移动端「事项」合一页规则（与 web/src/work/mobile-model.ts、android ui/WorkModel.kt 同一张表）
 
