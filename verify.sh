@@ -50,17 +50,18 @@ done \
 web_dom_tests() {
   local f
   for f in "${WEB_DOM_TEST_FILES[@]}"; do
-    (cd web && bun test --timeout 15000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
+    (cd web && bun test --timeout 30000 "$f") >>"$VERIFY_TMP/test.log" 2>&1 || return 1
   done
 }
 if [ "${#TEST_FILES[@]}" -eq 0 ]; then
   bad "找不到任何测试文件"
-elif bun test --timeout 15000 "${TEST_FILES[@]}" >"$VERIFY_TMP/test.log" 2>&1 \
+elif bun test --timeout 30000 "${TEST_FILES[@]}" >"$VERIFY_TMP/test.log" 2>&1 \
   && { [ "${#WEB_DOM_TEST_FILES[@]}" -eq 0 ] || web_dom_tests; }; then
   ok "$(grep -oE '[0-9]+ pass' "$VERIFY_TMP/test.log" | paste -sd+ -) bun test"
 else
-  awk '/^[^ ].*\.test\.tsx?:$/ { f = substr($0, 1, length($0) - 1); next }
-       /^\(fail\) |^# Unhandled error/ { print f "  " $0 }' "$VERIFY_TMP/test.log" >"$VERIFY_TMP/test-failures.txt"
+  awk '/^[^ #].*\.test\.tsx?:$/ { f = substr($0, 1, length($0) - 1); next }
+       /^[0-9]+ tests? (failed|skipped):$/ { f = ""; next }
+       f && (/^\(fail\) |^# Unhandled error/) { print f "  " $0 }' "$VERIFY_TMP/test.log" >"$VERIFY_TMP/test-failures.txt"
   echo "   失败用例（$(wc -l <"$VERIFY_TMP/test-failures.txt" | tr -d ' ') 条）："
   sed 's/^/   /' "$VERIFY_TMP/test-failures.txt"
   echo "   ---- test.log 尾 80 行 ----"

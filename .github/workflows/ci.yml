@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - uses: actions/checkout@v4
 
@@ -25,13 +27,5 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck server & web
-        run: |
-          bunx tsc --noEmit
-          (cd web && bunx tsc --noEmit)
-
-      - name: Build web workbench
-        run: bun run build:web
-
-      - name: Run full verification gate (server & web tests, daemon cold-boot & API probes)
+      - name: Run full verification gate (build, typecheck, server & web tests, daemon cold-boot & API probes)
         run: ./verify.sh

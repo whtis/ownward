@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: OWNWARD_PUBLIC_DENYLIST=/secure/path/denylist.txt \
-  bash scripts/export-public.sh --target <public-repo-path> [--check | --apply [--push]] [--message <message>]
+  bash scripts/export-public.sh --target <public-repo-path> [--allow-same-version] [--check | --apply [--push]] [--message <message>]
 
 Archives tracked source files from HEAD, scans every exported file against the
 private denylist, verifies V4 release version parity across server + iOS +
@@ -20,6 +20,7 @@ TARGET=""
 MESSAGE=""
 APPLY=0
 PUSH=0
+ALLOW_SAME_VERSION=0
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 read_package_version() {
@@ -88,6 +89,7 @@ while (($#)); do
     --check) APPLY=0; PUSH=0; shift ;;
     --apply) APPLY=1; shift ;;
     --push) PUSH=1; shift ;;
+    --allow-same-version) ALLOW_SAME_VERSION=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 64 ;;
   esac
@@ -177,8 +179,13 @@ if [ "$CANDIDATE_TREE" = "$TARGET_TREE" ]; then
   echo "Public target already matches this candidate; nothing to publish."
   exit 0
 fi
-if ! version_gt "$SOURCE_VERSION" "$TARGET_VERSION"; then
-  echo "Version gate failed: source version $SOURCE_VERSION must be greater than public version $TARGET_VERSION." >&2
+if [ "$ALLOW_SAME_VERSION" -eq 1 ] && [ "$SOURCE_VERSION" = "$TARGET_VERSION" ]; then
+  if [ "$APPLY" -eq 1 ] && [ -z "$MESSAGE" ]; then
+    echo "--allow-same-version with --apply requires an explicit --message." >&2
+    exit 64
+  fi
+elif ! version_gt "$SOURCE_VERSION" "$TARGET_VERSION"; then
+  echo "Version gate failed: source version $SOURCE_VERSION must be greater than public version $TARGET_VERSION (or pass --allow-same-version for non-release fixes)." >&2
   exit 65
 fi
 

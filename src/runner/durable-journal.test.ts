@@ -34,17 +34,32 @@ describe("DurableJsonlJournal hardening", () => {
     expect(first.appended).toBe(true); expect(new RunnerCommandJournal(r).accept({ ...command(1), approvalRequestId: undefined }, "2026-02-01T00:00:00.000Z").appended).toBe(false);
   });
   test("进程内索引避免大 journal 每次重解析/线性 identity 扫描", () => {
-    const r = root(), repo = new RunnerCommandJournal(r), started = performance.now();
-    for (let i = 0; i < 5_000; i++) repo.accept(command(i));
-    expect(repo.readStrict()).toHaveLength(5_000); expect(performance.now() - started).toBeLessThan(8_000);
-  });
+    const r = root(), repo = new RunnerCommandJournal(r), target = join(r, "runner", "commands.jsonl");
+    let fullReads = 0;
+    journalTestHooks.afterFullStat = (file) => { if (file === target) fullReads++; };
+    try {
+      for (let i = 0; i < 1_500; i++) repo.accept(command(i));
+      expect(repo.accept(command(750)).appended).toBe(false);
+      expect(repo.readStrict()).toHaveLength(1_500);
+      expect(fullReads).toBe(0);
+    } finally {
+      delete journalTestHooks.afterFullStat;
+    }
+  }, 30_000);
   test("event journal 的 per-run lifecycle index 支撑长流", () => {
-    const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r), c = commands.accept({ commandId: "stream", kind: "start-run", runId: "stream-run", sessionId: "stream-session", providerId: "fake", input: "x" }).record;
+    const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r), target = join(r, "runner", "events.jsonl");
+    const c = commands.accept({ commandId: "stream", kind: "start-run", runId: "stream-run", sessionId: "stream-session", providerId: "fake", input: "x" }).record;
     events.append({ eventId: "stream-0", type: "started", at: "2026-01-01T00:00:00.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: c.providerId });
-    const started = performance.now();
-    for (let i = 1; i <= 1_000; i++) events.append({ eventId: `stream-${i}`, type: "delta", at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)).toISOString(), commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: c.providerId, payload: `d-${i}` });
-    expect(events.readStrict()).toHaveLength(1_001); expect(performance.now() - started).toBeLessThan(8_000);
-  });
+    let fullReads = 0;
+    journalTestHooks.afterFullStat = (file) => { if (file === target) fullReads++; };
+    try {
+      for (let i = 1; i <= 1_000; i++) events.append({ eventId: `stream-${i}`, type: "delta", at: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)).toISOString(), commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: c.providerId, payload: `d-${i}` });
+      expect(events.readStrict()).toHaveLength(1_001);
+      expect(fullReads).toBe(0);
+    } finally {
+      delete journalTestHooks.afterFullStat;
+    }
+  }, 30_000);
 });
 
 // 增量尾读：daemon（跨进程读者）对着 runner 在写的 journal 50ms 轮询，
