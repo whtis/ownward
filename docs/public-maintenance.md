@@ -57,8 +57,11 @@ Before tagging a public release (`vX.Y.Z`):
    server & web unit tests including the internal-name leak guard in
    `src/install-readiness.test.ts`, `<3s` clean-directory cold boot, API probes,
    and web bundle size budget).
-2. Run iOS unit tests (`cd clients/ios && ./build.sh --test`) and Android unit
-   tests (`cd clients/android && ./gradlew :app:testReleaseUnitTest :app:assembleDebug`).
+2. **Only when mobile client code changed**: if commits since the last release
+   modified `clients/ios/` or `clients/android/` (beyond version metadata), run
+   the affected client's tests (`cd clients/ios && ./build.sh --test` or
+   `cd clients/android && ./gradlew :app:testReleaseUnitTest :app:assembleDebug`),
+   and push an `android-v*` tag only when shipping a new Android APK.
 3. Do **not** copy private Git history, runtime `data/`, `config.json`,
    credentials, `~/.ownward/plugins/*`, or organization-specific text into the
    public snapshot.
