@@ -21,7 +21,19 @@ BUILD="$TODAY$N"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "== 编译（${VERSION} / ${BUILD}）"
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
-  -framework Cocoa -framework WebKit "$HERE/Ownward.swift" -o "$APP/Contents/MacOS/Ownward"
+  -framework Cocoa -framework WebKit -framework Carbon -framework QuartzCore \
+  "$HERE/Ownward.swift" \
+  "$HERE/Pet/PetModels.swift" \
+  "$HERE/Pet/PetRenderer.swift" \
+  "$HERE/Pet/OwnwardClient.swift" \
+  "$HERE/Pet/PetPanel.swift" \
+  "$HERE/Pet/QuickPopover.swift" \
+  "$HERE/Pet/PetManager.swift" \
+  -o "$APP/Contents/MacOS/Ownward"
+
+echo "== 阿柴桌宠资源"
+cp "$HERE/Pet/achai-cutout.png" "$APP/Contents/Resources/achai-cutout.png"
+cp "$HERE/Pet/pet.json" "$APP/Contents/Resources/pet.json"
 
 echo "== 图标"
 ICONSET="$OUT/Ownward.iconset"; rm -rf "$ICONSET"
@@ -49,6 +61,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>© $(date +%Y) Tis Wu. All rights reserved.</string>
   <!-- 只连本机 daemon（http://127.0.0.1）：ATS 只放开本地网络，别的照旧要 https -->
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>ai.ownward.desktop</string>
+      <key>CFBundleURLSchemes</key><array><string>ownward</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

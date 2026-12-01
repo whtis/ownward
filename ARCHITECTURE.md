@@ -71,7 +71,7 @@
 ## 3. V4 目标目录结构
 
 ```text
-ownward/ (v4-main)
+ownward/ (master)
 ├── ARCHITECTURE.md          # 唯一架构真源
 ├── install.sh               # <5s 零门槛安装：bun install + CLI 自动探测 + 启动服务
 ├── verify.sh                # 快速验证门：tsc + bun test + web build

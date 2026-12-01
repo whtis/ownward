@@ -73,6 +73,7 @@ export function recentAsItem(r: DevRecentItem): WorkItem {
     pending, nodes: [], conclusion: /^(我|Me)[：:]/.test(r.last || "") ? "" : String(r.last || "").replace(/\s+/g, " ").slice(0, 160),
     lastAt: r.lastAt, startedAt: r.startedAt, links: { sessionId: r.id }, seen: true, fresh: false, acts: [],
     ...(r.automated ? { automated: true as const } : {}),
+    ...(r.fromAssistant && !r.automated ? { fromAssistant: true as const } : {}),
   };
 }
 

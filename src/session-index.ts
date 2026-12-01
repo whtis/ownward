@@ -34,7 +34,7 @@ export type SweepReport = { at: number; ms: number; scanned: number; updated: nu
 /** conversation() 一次最多取多少条 user 消息（看板切线程用；更早的只数个数保住线程编号） */
 export const ASKS_LIMIT = 50;
 const isAskHead = (text: string) => askText(text) !== null;
-const MESSAGE_TEXT_LIMIT = 8_000;   // 只收 user / assistant 正文，工具大输出不进索引；单条截 8KB 防库膨胀
+const MESSAGE_TEXT_LIMIT = 32_000;   // 只收 user / assistant 正文，工具大输出不进索引；单条截 32K 字兼顾完整核查报告与库体积
 const SCHEMA_SQL = `
 create table meta(key text primary key, value text not null);
 create table sessions(
@@ -293,7 +293,7 @@ export function sessionIndex(dataRoot = DATA): SessionIndexStore {
   }
   return store;
 }
-export function resetSessionIndexForTest(dataRoot = DATA): void { stores.get(dataRoot)?.close(); stores.delete(dataRoot); services.delete(dataRoot); sweeps.delete(dataRoot); }
+export function resetSessionIndexForTest(dataRoot = DATA): void { stores.get(dataRoot)?.close(); stores.delete(dataRoot); services.delete(dataRoot); sweeps.delete(dataRoot); void import("./kernel/sessions/service.ts").then((m) => m.clearStableRunnerSnapshotCache(dataRoot)).catch(() => {}); }
 const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const fileSignature = (file: string): string | null => { try { const st = statSync(file); return `${st.size}:${st.mtimeMs}`; } catch { return null; } };
 const CODEX_ROLLOUT_QUIET_MS = 120_000;   // 正在被 codex 写的 rollout（几十 MB）别每次都整份重解析，等它安静下来
@@ -360,6 +360,7 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
   for (const t of tasks) {
     if (runnerByTask.has(t.id)) continue;
     report.scanned++;
+    if (report.scanned % 50 === 0) await yieldLoop();
     const legacyFile = join(dataRoot, "tasks", `${t.id}.session.json`), legacySig = fileSignature(legacyFile);
     if (legacySig !== null) {
       const key = `legacy:${t.id}`;

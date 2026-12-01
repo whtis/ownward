@@ -1,10 +1,10 @@
-// Shift 持久化仓库（data/shifts.json，原子写 + 最近 20 条运行记录封顶）。
+// Shift 持久化仓库（data/shifts.json，原子写 + 最近 30 条运行记录封顶）。
 import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
 import { DATA, ensureDir } from "../util.ts";
 import type { ShiftJob, ShiftStoreFile } from "./types.ts";
 
-export const MAX_RECENT_RUNS = 20;
+export const MAX_RECENT_RUNS = 30;
 
 export function shiftsFile(root = DATA): string {
   return join(root, "shifts.json");

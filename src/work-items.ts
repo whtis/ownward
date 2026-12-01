@@ -83,6 +83,8 @@ export interface WorkItem {
   diffstat?: { files: number; add: number; del: number };
   /** 真实来源标记：由定时职责（WorkTask.automation / routine）或 V4 Shift 自动发起的任务，供侧栏「手头事项」与「今日·例行回报」精准分流 */
   automated?: true;
+  /** 真实来源标记：来自 TIS.ME（主助手事卡）的事项（主助手事卡本身、由主助手事卡派发或关联跟进的普通事项；排除普通角色直聊、外部接管会话、协作子任务与自动例行任务） */
+  fromAssistant?: true;
 }
 export interface WorkColumns { "needs-you": number; running: number; done: number }
 export interface WorkItemsPayload { items: WorkItem[]; columns: WorkColumns; generatedAt: string }
@@ -107,6 +109,8 @@ export interface WorkSourceRow {
   pipeline?: WorkPipelineBrief;
   task?: string; modelInput?: boolean;
   automated?: true;
+  fromAssistant?: true;
+  nonAssistant?: true;
   convo?: WorkConvo;
 }
 /** 只用到主助手状态里的这些字段（assistantState() 的子集） */
@@ -118,10 +122,22 @@ export interface WorkAssistantMsg {
   askUser?: { id: string; answer?: unknown };
   answers?: { askId: string };
   delivery?: "withdrawn" | "breaker-rejected";
-  roleProposal?: Pick<import("./role-proposals.ts").RoleProposalView, "status" | "dispatch">;
+  roleProposal?: Pick<import("./role-proposals.ts").RoleProposalView, "status" | "dispatch" | "taskId">;
   report?: { taskId: string; outcome: string };
 }
-export interface WorkAssistantState { messages: WorkAssistantMsg[]; busy?: string[]; orphans?: string[]; resolvedAsks?: string[] }
+export interface WorkAssistantState {
+  messages: WorkAssistantMsg[];
+  busy?: string[];
+  orphans?: string[];
+  resolvedAsks?: string[];
+  archivedThreads?: Record<string, string>;
+  breaker?: unknown;
+  control?: {
+    active?: { messageId: string; waiting?: boolean } | null;
+    queued?: { messageId: string }[];
+    stalled?: { messageId: string } | null;
+  };
+}
 export interface WorkPr { repo: string; number: number; title: string; author?: string; updatedAt: string; bucket: string; state?: string; ignored?: boolean }
 /** since + seen 存 data/work-items.json；dismissed（PR 的「不再提醒」）另存 data/work-pr-dismissed.json——
  *  不复用 seen：seen 按 lastAt 记、会被 markSeen 的 3 天 GC 清掉（PR 的 updatedAt 必然更早，评审 H3），语义也不同：
@@ -286,6 +302,88 @@ export function assistantIndex(st: WorkAssistantState | null | undefined): Map<s
   return task;
 }
 
+const ADOPTED_TASK_PREFIX = /^接管(?:会话[：:]|\s)/;
+
+/** 从主助手对话状态提取关联的普通任务 id（含派发/追加与角色建议确认交办） */
+export function assistantTaskIds(st: WorkAssistantState | null | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const m of st?.messages || []) {
+    if (m.dispatch?.taskId) ids.add(m.dispatch.taskId);
+    if (m.roleProposal?.taskId) ids.add(m.roleProposal.taskId);
+  }
+  return ids;
+}
+
+export interface AssistantOriginContext {
+  assistantTasks: ReadonlySet<string>;
+  orgDispatchedTaskIds: ReadonlySet<string>;
+  orgRequestIds: ReadonlySet<string>;
+}
+
+/** 汇总所有可证明「来自 TIS.ME 主助手事卡」的正向证据（对话线派发/角色建议 + org-main 请求台账 + Topic Master） */
+export function buildAssistantOriginContext(input: {
+  assistant?: WorkAssistantState | null;
+  ledger?: readonly { id: string; mainTaskId: string; taskId?: string; userMsgId?: string; delegationPurpose?: string }[];
+  orgTaskIds?: ReadonlySet<string>;
+  topicMasterTaskIds?: ReadonlySet<string>;
+}): AssistantOriginContext {
+  const assistantTasks = assistantTaskIds(input.assistant);
+  const orgDispatchedTaskIds = new Set<string>(input.topicMasterTaskIds ?? []);
+  const orgRequestIds = new Set<string>();
+  const orgIds = input.orgTaskIds ?? new Set<string>();
+  for (const r of input.ledger || []) {
+    if (r.delegationPurpose) continue;
+    if (!orgIds.has(r.mainTaskId) && !r.userMsgId) continue;
+    orgRequestIds.add(r.id);
+    if (r.taskId) orgDispatchedTaskIds.add(r.taskId);
+  }
+  return { assistantTasks, orgDispatchedTaskIds, orgRequestIds };
+}
+
+/** 单一权威判定：一个后台任务是否属于 TIS.ME 主助手事卡来源（严格排除自动例行、角色直聊、外部接管、分叉与协作子任务） */
+export function classifyTaskAssistantOrigin(
+  task: {
+    id: string;
+    kind?: string;
+    task?: string;
+    mainRequestId?: string;
+    delegation?: unknown;
+    verticalId?: string;
+  },
+  opts: {
+    automated?: boolean;
+    sessionSource?: string;
+    sessionFork?: unknown;
+  },
+  ctx: AssistantOriginContext,
+): { fromAssistant: boolean; excluded: boolean } {
+  const excluded = Boolean(
+    opts.automated
+    || task.kind
+    || opts.sessionSource === "adopted"
+    || opts.sessionFork
+    || task.delegation
+    || task.verticalId
+    || ADOPTED_TASK_PREFIX.test(String(task.task || "").trim()),
+  );
+  if (excluded) return { fromAssistant: false, excluded: true };
+  const fromAssistant = (
+    ctx.assistantTasks.has(task.id)
+    || ctx.orgDispatchedTaskIds.has(task.id)
+    || Boolean(task.mainRequestId && ctx.orgRequestIds.has(task.mainRequestId))
+  );
+  return { fromAssistant, excluded: false };
+}
+
+export function isAssistantSourceRow(
+  s: Pick<WorkSourceRow, "id" | "kind" | "automated" | "fromAssistant" | "nonAssistant" | "task">,
+  assistantTasks?: ReadonlySet<string>,
+): boolean {
+  if (s.automated || s.kind || s.nonAssistant) return false;
+  if (ADOPTED_TASK_PREFIX.test(String(s.task || "").trim())) return false;
+  return s.fromAssistant === true || Boolean(assistantTasks?.has(s.id));
+}
+
 export interface WorkAssistantTurn { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string }
 export interface WorkAssistantGroup { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string; turns: WorkAssistantTurn[] }
 
@@ -361,7 +459,12 @@ export function askWaiting(m: WorkAssistantMsg, msgs: readonly WorkAssistantMsg[
 export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[]; turns?: WorkAssistantTurn[] }, st: WorkAssistantState, recent: WorkSourceRow[]): { key: string; label: string } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
   const memberIds = g.turns?.length ? g.turns.map((t) => t.key) : [g.key];
-  if (memberIds.some((id) => busy.has(id))) return { key: "run", label: "正在安排" };
+  const memberSet = new Set(memberIds);
+  const current = st.control?.active;
+  if (current?.messageId && memberSet.has(current.messageId)) return current.waiting ? { key: "ask", label: "本轮等待你决定" } : { key: "run", label: "本轮正在处理" };
+  if (st.control?.stalled?.messageId && memberSet.has(st.control.stalled.messageId)) return { key: "bad", label: "有一轮卡在等待结果" };
+  if (st.control?.queued?.some((entry) => memberSet.has(entry.messageId))) return { key: "run", label: "消息排队中" };
+  if (memberIds.some((id) => busy.has(id))) return st.breaker ? { key: "bad", label: "后台 AI 已暂停" } : { key: "run", label: "正在安排" };
   if (memberIds.some((id) => orphans.has(id))) return { key: "bad", label: "没处理完" };
   if (g.items.some((m) => m.ask && !resolved.has(m.id))) return { key: "ask", label: "等你选角色" };
   if (g.items.some((m) => askWaiting(m, st.messages || []))) return { key: "ask", label: "等你回答" };
@@ -449,13 +552,13 @@ type Draft = Omit<WorkItem, "seen" | "fresh" | "column" | "reason" | "acts"> & {
  * 判列规则原样来自 旧 web/board.js boardItems（2026-11-03 用户定），改了要先改 src/work-items.test.ts 的表。
  */
 export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState | null | undefined, prs: WorkPr[] | null | undefined, store: WorkSeenStore, now: number): WorkItem[] {
-  const windowStart = now - WORK_DAYS * DAY, fromAs = assistantIndex(st), out: WorkItem[] = [];
+  const windowStart = now - WORK_DAYS * DAY, fromAs = assistantIndex(st), asTasks = assistantTaskIds(st), out: WorkItem[] = [];
   const seenAt = (id: string, lastAt: number) => store.seen[id] != null && store.seen[id] >= lastAt;
-  const finish = (it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] }) => {
+  const finish = (it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] }, archivedSeen = false) => {
     // 「等你」里人点过「知道了」的失败、以及有结论的：只留最近 3 天
     if (it.column === "done" && it.lastAt < windowStart) return;
     if (it.column === "needs-you" && it.acts.includes("seen") && it.lastAt < windowStart) return;
-    const s = seenAt(it.id, it.lastAt);
+    const s = seenAt(it.id, it.lastAt) || archivedSeen;
     out.push({ ...it, seen: it.column === "done" && s, fresh: it.column === "done" && !s && it.lastAt > (store.since || 0) } as WorkItem);
   };
   /** 失败 / 状态待确认 / 没办成（没看过）：24h 内是「需要你」，更早的降到 done 列（前端「待看」），failed / reason / 「标记已读」都留着 */
@@ -481,9 +584,10 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     const a = fromAs.get(s.id) || {};
     const who = { ...(s.roleId ? { roleId: s.roleId } : {}), roleName: s.roleName || "", project: s.project || "" };
     const title = workItemTitle(s, a.ask);
+    const fromAssistant = isAssistantSourceRow(s, asTasks);
     const base: Draft = { id: s.id, kind: "task", title, headline: workHeadline("task", title, s.title), who, pending: 0, nodes: [], conclusion: workSummary(a.report, s.last),
       lastAt: s.lastAt || 0, ...(s.startedAt ? { startedAt: s.startedAt } : {}), links: { sessionId: s.id, ...(s.pipeline?.prUrl ? { prUrl: s.pipeline.prUrl } : {}) },
-      ...(s.pipeline ? { pipeline: s.pipeline } : {}), ...(s.automated ? { automated: true as const } : {}) };
+      ...(s.pipeline ? { pipeline: s.pipeline } : {}), ...(s.automated ? { automated: true as const } : {}), ...(fromAssistant ? { fromAssistant: true as const } : {}) };
     if (mode === "single") { live(s, base); continue; }
     const threads = splitThreads(s.convo!);
     if (mode === "multi") {
@@ -505,24 +609,35 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       finish({ ...tb, lastAt, nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "done" }], column: "done", reason: "", acts: ["seen"] });
     }
   }
-  // 主助手还没派出去的问：正在安排 / 等你选角色 / 它直接回了
+  // 主助手还没派出去的问（正在安排 / 等你选角色 / 等你回答 / 直接回了），以及曾派过任务但最新追问轮正在主助手侧待办/进行中的卡
   if (st) {
     const resolved = new Set(st.resolvedAsks || []);
     for (const g of assistantGroups(st)) {
-      if (!g.user || g.items.some((m) => m.dispatch)) continue;
-      const state = assistantGroupState(g, st, recent || []), lastAt = Date.parse(g.lastTs) || 0, id = `as:${g.key}`;
+      if (!g.user) continue;
+      const hasDispatch = g.items.some((m) => m.dispatch);
+      let state = assistantGroupState(g, st, recent || []);
+      if (hasDispatch) {
+        const tailTurn = g.turns?.at(-1);
+        if (!tailTurn || tailTurn.items.some((m) => m.dispatch)) continue;
+        const tailState = assistantGroupState({ key: tailTurn.key, items: tailTurn.items, turns: [tailTurn] }, st, recent || []);
+        if (tailState.key === "done") continue;
+        state = tailState;
+      }
+      const lastAt = Date.parse(g.lastTs) || 0, id = `as:${g.key}`;
+      const archivedIso = st.archivedThreads?.[g.key];
+      const archivedSeen = !!archivedIso && (!g.lastTs || g.lastTs <= archivedIso);
       const reply = [...g.items].reverse().find((m) => !m.error && m.text);
       const pendingAsk = g.items.some((m) => m.ask && !resolved.has(m.id));
       const it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] } = {
-        id, kind: "ask", title: oneLine(g.user.text, 90), headline: workHeadline("ask", g.user.text), who: { roleName: "Ownward", project: "" }, pending: 0, lastAt, startedAt: g.user.ts,
+        id, kind: "ask", fromAssistant: true, title: oneLine(g.user.text, 90), headline: workHeadline("ask", g.user.text), who: { roleName: "Ownward", project: "" }, pending: 0, lastAt, startedAt: g.user.ts,
         conclusion: firstPara(reply?.text), links: { sessionId: "" },
         nodes: [{ label: "判断", state: state.key === "run" ? "running" : state.key === "bad" ? "failed" : state.key === "ask" ? "waiting" : "done" }],
         column: "done", reason: "", acts: ["seen"] };
-      const seenIt = seenAt(id, lastAt);
+      const seenIt = seenAt(id, lastAt) || archivedSeen;
       if (state.key === "run") Object.assign(it, { column: "running", reason: state.label, acts: [] });
       else if (state.key === "ask") Object.assign(it, { column: "needs-you", reason: state.label, acts: [pendingAsk ? "choose" : "assistant"] });
       else if (state.key === "bad" && !seenIt) Object.assign(it, { ...failedCard(lastAt), reason: state.label, acts: ["assistant", "seen"] });
-      finish(it);
+      finish(it, archivedSeen);
     }
   }
   // PR（原 PR 页并进来）：别人请你 review 的、自己的 PR 卡住了 / 可以合了 → 等你。流水线自己开的 PR 已经在任务卡上，不重复
@@ -811,6 +926,13 @@ export async function markWorkItemsSeen(ids: string[]): Promise<{ marked: string
   const snap = await workItemsSnapshot({ fresh: true }), now = Date.now();
   const r = markSeen(loadSeenStore(DATA, now), snap.items, ids, now);
   saveSeenStore(r.store);
+  const askKeys = r.marked.filter((id) => id.startsWith("as:")).map((id) => id.slice(3)).filter(Boolean);
+  if (askKeys.length > 0) {
+    try {
+      const { setThreadArchived } = await import("./assistant.ts");
+      for (const k of askKeys) setThreadArchived(k, true, DATA);
+    } catch (e) { log(`work-items: 同步归档主助手卡片失败（${e instanceof Error ? e.message : e}）`); }
+  }
   cache = null;
   notifyWorkChanged("seen");
   return { marked: r.marked, missing: r.missing };
@@ -819,8 +941,26 @@ export async function markWorkItemsSeen(ids: string[]): Promise<{ marked: string
 /** GET /api/work/items/:id 的附加信息：这张卡、人的原话全文、结论全文、线程切片 */
 export async function workItemExtras(id: string): Promise<{ taskId: string; card: WorkItem | null; ask: string; report: string; thread: null | { index: number; fromOrd: number; toOrd?: number; ask: string; startedAt: string; messages: { role: string; text: string; ts: string }[] } } | null> {
   const m = /^(.+)#(\d+)$/.exec(id), taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id, n = m && taskId ? Number(m[2]) : 0;
-  const snap = await workItemsSnapshot(), card = snap.items.find((x) => x.id === id) ?? null;
-  if (!taskId) return card ? { taskId: "", card, ask: card.title, report: "", thread: null } : null;
+  const snap = await workItemsSnapshot();
+  let card = snap.items.find((x) => x.id === id) ?? null;
+  if (!taskId) {
+    if (!card && id.startsWith("as:")) {
+      const key = id.slice(3);
+      const { assistantState } = await import("./assistant.ts");
+      const st = assistantState() as WorkAssistantState;
+      const g = assistantGroups(st).find((x) => x.key === key);
+      if (g?.user) {
+        const reply = [...g.items].reverse().find((msg) => !msg.error && msg.text);
+        card = {
+          id, kind: "ask", fromAssistant: true, column: "done", title: oneLine(g.user.text, 90), headline: workHeadline("ask", g.user.text),
+          who: { roleName: "Ownward", project: "" }, pending: 0, lastAt: Date.parse(g.lastTs) || 0, startedAt: g.user.ts,
+          conclusion: firstPara(reply?.text), links: { sessionId: "" }, nodes: [{ label: "判断", state: "done" }],
+          reason: "", seen: true, fresh: false, acts: ["seen"],
+        };
+      }
+    }
+    return card ? { taskId: "", card, ask: card.title, report: "", thread: null } : null;
+  }
   const { loadTasks } = await import("./dispatch.ts");
   const task = loadTasks().find((t) => t.id === taskId);
   if (!task) return null;
@@ -832,7 +972,7 @@ export async function workItemExtras(id: string): Promise<{ taskId: string; card
   const row = (await recentSessionRows() as RecentRow[]).find((r) => r.id === taskId);
   if (!row?.ik) return null;
   const { sessionIndex } = await import("./session-index.ts");
-  const t = splitThreads(sessionIndex().conversation(row.ik, THREAD_TAIL, 20_000)).find((x) => x.n === n);
+  const t = splitThreads(sessionIndex().conversation(row.ik, THREAD_TAIL, 32_000)).find((x) => x.n === n);
   if (!t) return null;
   const first = t.n === 1 && task.kind !== "role-main";
   return {
@@ -854,7 +994,7 @@ export async function workInputsSignature(root = DATA, now = Date.now()): Promis
   const st = (f: string) => { try { const x = statSync(f); return `${x.size}:${x.mtimeMs}`; } catch { return "-"; } };
   const { kernelSessionsFile } = await import("./storage/layout.ts");
   const files = [join(root, "runner", "events.jsonl"), join(root, "runner", "commands.jsonl"), join(root, "kernel", "decisions.jsonl"), join(root, "tasks.json"),
-    join(root, "assistant", "thread.jsonl"), join(root, "roles", "main-requests.jsonl"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), kernelSessionsFile(root),
+    join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "orchestrator", "topics.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), kernelSessionsFile(root),
     // legacy 会话文件 / codex 元数据都是原子写（临时文件 + rename），目录 mtime 跟着变
     join(root, "tasks")];
   const G = await import("./github-pr.ts"), A = await import("./assistant.ts");

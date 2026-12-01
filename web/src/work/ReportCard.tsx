@@ -29,7 +29,8 @@ function bodyOf(item: WorkItem, data: WorkItemDetailResponse | null): string {
     const sum = (impl?.artifacts as { summary?: string } | undefined)?.summary;
     if (sum) return sum;
   }
-  return data?.report || it?.final || item.conclusion || "";
+  const rep = data?.report || "", fin = it?.final || "";
+  return (rep && (!fin || !fin.startsWith(rep)) ? rep : fin || rep) || item.conclusion || "";
 }
 
 const GLYPH = { ok: "✓", bad: "✕", wait: "◆" } as const;

@@ -149,6 +149,10 @@ describe("汇报卡不重复对话里的答复（W17）", () => {
     expect(duplicateReplyIndex("实现段的小结", model)).toBe(-1);
     expect(duplicateReplyIndex("", model)).toBe(-1);
     expect(duplicateReplyIndex("第二答", null)).toBe(-1);
+    const longFull = `${"核查明细正文。".repeat(900)}末尾边界说明`;
+    const longModel = { msgs: [{ role: "user", text: "核查" }, { role: "assistant", text: `${longFull}\n\n## 值得记住的\n- 内部备忘` }] as any, segs: [seg(0, [0, 1])] };
+    expect(duplicateReplyIndex(longFull.slice(0, 6000), longModel)).toBe(1);
+    expect(duplicateReplyIndex(longFull, longModel)).toBe(1);
   });
   test("那条回复所在的段被折掉了（不在对话里画）→ 不算重复", () => {
     expect(duplicateReplyIndex("结论先说：A。\n\n## 细节\n\nB", model, 1)).toBe(-1);

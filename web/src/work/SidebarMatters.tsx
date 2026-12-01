@@ -3,6 +3,8 @@
 // - 状态视角：需要你（暖色置顶展开）→ 活跃人工事项（展开）→ 已完成·更早（默认折叠，点开按需拉取合并 /api/dev/recent）→ 自动例行（默认折叠）；
 // - 项目视角：原地二级折叠组（按最近活跃排序），点击事项右侧直切会话，左栏全程 248px 不横跳。
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { asThreads } from "../assistant/model.ts";
+import { assistant } from "../assistant/store.ts";
 import { t } from "../i18n.ts";
 import { paneKind } from "../new/route-kinds.ts";
 import { isArchivedNow } from "../role-workspace/store.ts";
@@ -29,16 +31,37 @@ import {
 } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import { pendingSentence } from "./decision-model.ts";
-import { bucketOf, familyCount, headlineOf, NO_PROJECT, relAge, type WorkItemX } from "./list-model.ts";
+import { bucketOf, familyCount, headlineOf, NO_PROJECT, projectOf, relAge, type WorkItemX } from "./list-model.ts";
 import { Peek } from "./Peek.tsx";
 import {
   buildSidebarGroups,
   groupContainingItem,
+  isAssistantMatter,
   mergeSidebarPool,
   SIDEBAR_PAGE_SIZE,
   sliceVisibleGroupItems,
   type SidebarMatterGroup,
 } from "./sidebar-matters-model.ts";
+
+function AchaiMark({ tone, checkable }: { tone: string; checkable: boolean }) {
+  return (
+    <svg
+      class="nx-sb-achai"
+      viewBox="0 0 18 18"
+      data-tone={tone}
+      data-checkable={checkable ? "true" : undefined}
+      aria-hidden="true"
+    >
+      <path
+        class="nx-sb-achai-contour"
+        d="M3.1 6.7 2.1 1.9C3.2 1.6 4.8 2.8 5.8 4.3h6.4c1-1.5 2.6-2.7 3.7-2.4l-1 4.8c.8 1.2 1.1 2.6.7 4.1-.6 2.9-3.1 4.7-6.6 4.7s-6-1.8-6.6-4.7c-.4-1.5-.1-2.9.7-4.1Z"
+      />
+      <circle cx="6.2" cy="8.9" r="1.05" />
+      <circle cx="11.8" cy="8.9" r="1.05" />
+      <ellipse cx="9" cy="11.25" rx="1.25" ry="0.9" />
+    </svg>
+  );
+}
 
 function shortAge(lastAt: number | undefined): string {
   if (!lastAt) return "";
@@ -49,7 +72,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
   const mode = groupMode.value;
   const board = (workItems.value?.items || []) as WorkItemX[];
-  const currentId = r.tab === "work" && r.item && !paneKind(r.item) ? r.item : null;
+  const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:")) ? r.item : null;
   const selected = currentId ? (selectedItem.value as WorkItemX | null) : null;
 
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -58,14 +81,37 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
 
   const doneOpen = isSidebarGroupOpen("done", false);
   const autoOpen = isSidebarGroupOpen("auto", false);
-  const missingOnBoard = !!currentId && !!workItems.value && !board.some((it) => it.id === currentId);
+  const missingOnBoard = !!currentId && !currentId.startsWith("as:") && !!workItems.value && !board.some((it) => it.id === currentId);
   const includeHistory = mode !== "status" || doneOpen || autoOpen || recentLoaded.value || missingOnBoard;
 
   useEffect(() => {
     if (includeHistory && !recentLoaded.value) void refreshRecent();
   }, [includeHistory]);
 
-  const pool = mergeSidebarPool(board, recent.value, includeHistory, selected, isArchivedNow);
+  const olderAsks: WorkItemX[] = includeHistory && assistant.value
+    ? asThreads(assistant.value)
+      .filter((g) => !!g.user && !g.items.some((m) => m.dispatch))
+      .map((g) => ({
+        id: `as:${g.key}`,
+        kind: "ask" as const,
+        fromAssistant: true as const,
+        title: g.user!.text.replace(/\s+/g, " ").trim().slice(0, 90),
+        who: { roleName: "Ownward", project: "" },
+        column: "done" as const,
+        reason: "",
+        pending: 0,
+        nodes: [],
+        conclusion: "",
+        lastAt: Date.parse(g.lastTs) || 0,
+        startedAt: g.user!.ts,
+        links: { sessionId: "" },
+        seen: true,
+        fresh: false,
+        acts: ["seen" as const],
+      }))
+    : [];
+
+  const pool = mergeSidebarPool(board, recent.value, includeHistory, selected, isArchivedNow, olderAsks);
   const groups = buildSidebarGroups(pool, mode, currentId);
 
   // 从 ⌘K / 今日页 / 深链打开位于默认折叠组内的事项时，自动展开对应二级组并保证激活行可见
@@ -136,8 +182,10 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
             : shortAge(it.lastAt);
     const fam = familyCount(it);
     const title = headlineOf(it);
+    const projHint = it.kind === "ask" ? projectOf(it) : it.who?.project;
     const peek = peekItem.value === it.id && sidebarPeek.value && b === "needs-you";
     const canMarkSeen = b === "review" && !failed && !it.seen && it.acts.includes("seen");
+    const fromAssistant = isAssistantMatter(it);
     return (
       <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined}>
         <div
@@ -148,9 +196,10 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
           data-id={it.id}
           data-bucket={b}
           data-automated={it.automated ? "true" : undefined}
+          data-from-assistant={fromAssistant ? "true" : undefined}
           data-on={active ? "true" : undefined}
           aria-current={active ? "true" : undefined}
-          title={it.who?.project ? `${title} · ${it.who.project}` : title}
+          title={projHint ? `${title} · ${projHint}` : title}
           onClick={() => openMatter(it.id)}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) return;
@@ -159,7 +208,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
         >
           <span class="nx-sb-matter-l">
             <span class="nx-sb-dot-slot">
-              <span class="nx-sb-dot" data-tone={dotTone} data-checkable={canMarkSeen ? "true" : undefined} aria-hidden="true" />
+              {fromAssistant ? (
+                <AchaiMark tone={dotTone} checkable={canMarkSeen} />
+              ) : (
+                <span class="nx-sb-dot" data-tone={dotTone} data-checkable={canMarkSeen ? "true" : undefined} aria-hidden="true" />
+              )}
               {canMarkSeen && (
                 <button
                   type="button"

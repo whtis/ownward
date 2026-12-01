@@ -3,6 +3,7 @@
     {
       "id": "as:contract-ask-u1",
       "kind": "ask",
+      "fromAssistant": true,
       "title": "契约快照预置：改一下登录页",
       "headline": "契约快照预置：改一下登录页",
       "who": {
@@ -33,6 +34,7 @@
     {
       "id": "as:fixture-1",
       "kind": "ask",
+      "fromAssistant": true,
       "title": "契约快照预置的一问",
       "headline": "契约快照预置的一问",
       "who": {
@@ -63,6 +65,7 @@
     {
       "id": "as:contract-role-domain",
       "kind": "ask",
+      "fromAssistant": true,
       "title": "契约快照预置：创建契约设备支持",
       "headline": "契约快照预置：创建契约设备支持",
       "who": {
@@ -93,6 +96,7 @@
     {
       "id": "as:contract-role-owner",
       "kind": "ask",
+      "fromAssistant": true,
       "title": "契约快照预置：创建契约项目负责人",
       "headline": "契约快照预置：创建契约项目负责人",
       "who": {

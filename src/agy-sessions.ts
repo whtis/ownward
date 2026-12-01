@@ -5,14 +5,14 @@
 import { Database } from "bun:sqlite";
 import { dlopen, FFIType } from "bun:ffi";
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync, type Stats } from "fs";
-import { basename, isAbsolute, join, normalize, relative, sep } from "path";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import type { CcMessage, CcSessionMeta } from "./cc-sessions.ts";
 import { agyRootDir } from "./host-homes.ts";
 import { isWithinDataDir } from "./internal-path.ts";
 import { formatAskToolBrief, normalizeAskQuestions, unquoteTranscriptToolArgs } from "./ask-questions.ts";
 import { normalizeAgyToolCall } from "./providers/agy/protocol.ts";
-import { unwrapAgyUserContent } from "./providers/agy/transcript.ts";
+import { loadAgyFullContentByStep, unwrapAgyUserContent } from "./providers/agy/transcript.ts";
 import { humanText, sessionTitle } from "./session-head.ts";
 import { DATA, log } from "./util.ts";
 
@@ -587,17 +587,27 @@ export function readAgyMessages(path: string, after = 0): { messages: CcMessage[
   const offset = from + skip + consumed;
 
   const messages: CcMessage[] = [];
+  let fullByStep: Map<number, string> | null = null;
+  const resolveContent = (e: any): string => {
+    if (Array.isArray(e?.truncated_fields) && e.truncated_fields.includes("content") && Number.isInteger(e?.step_index)) {
+      fullByStep ??= loadAgyFullContentByStep(join(dirname(path), "transcript_full.jsonl"));
+      const full = fullByStep.get(e.step_index);
+      if (typeof full === "string" && full) return full;
+    }
+    return typeof e?.content === "string" ? e.content : "";
+  };
   for (const line of text.slice(0, consumed).split("\n")) {
     if (!line.trim()) continue;
     let e: any;
     try { e = JSON.parse(line); } catch { continue; }
     const ts = typeof e?.created_at === "string" ? e.created_at : undefined;
     if (e?.type === "USER_INPUT" && typeof e.content === "string") {
-      const value = unwrapAgyUserContent(e.content);
-      if (value) messages.push({ role: "user", text: value.slice(0, 4000), ...(ts ? { ts } : {}) });
+      const value = unwrapAgyUserContent(resolveContent(e));
+      if (value) messages.push({ role: "user", text: value.slice(0, 32_000), ...(ts ? { ts } : {}) });
     } else if (e?.type === "PLANNER_RESPONSE") {
-      if (typeof e.content === "string" && e.content.trim()) {
-        messages.push({ role: "assistant", text: e.content.trim().slice(0, 4000), ...(ts ? { ts } : {}) });
+      const content = resolveContent(e);
+      if (content.trim()) {
+        messages.push({ role: "assistant", text: content.trim().slice(0, 32_000), ...(ts ? { ts } : {}) });
       }
       if (Array.isArray(e.tool_calls)) {
         for (let idx = 0; idx < e.tool_calls.length; idx++) {

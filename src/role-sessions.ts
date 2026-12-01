@@ -15,6 +15,8 @@ export interface DevRecentItem {
   roleName?: string;
   roleColor?: string;
   kind?: string;
+  automated?: true;
+  fromAssistant?: true;
   mode: string;
   backend: string;
   providerId: string;
@@ -58,7 +60,7 @@ export interface RoleSessionsPayload {
   roles: RoleSessionSummary[];
 }
 
-type RecentRow = DevRecentItem & { ik?: string; task?: string; modelInput?: boolean };
+type RecentRow = DevRecentItem & { ik?: string; task?: string; modelInput?: boolean; nonAssistant?: true };
 type Cursor = { v: 1; scope: string; id: string; lastAt: number; startedAt: number };
 export type RoleAttentionDecision = Pick<Decision, "id" | "taskId" | "kind" | "state" | "requestedAt"> & Partial<Pick<Decision, "subject" | "runId">>;
 
@@ -141,7 +143,7 @@ export function queryRoleSessions(input: {
     pending.set(task.id, [...(pending.get(task.id) ?? []), decision]);
   }
   const visible: RoleSessionItem[] = [];
-  for (const { ik, task, modelInput, ...row } of rows.values()) {
+  for (const { ik, task, modelInput, nonAssistant, ...row } of rows.values()) {
     // A fresh request is activity even when the shared session-index snapshot has not caught up yet.
     const activityAt = Math.max(row.lastAt, ...(pending.get(row.id) ?? []).map((d) => Date.parse(d.requestedAt) || 0));
     const isArchived = input.isArchived(row.id, activityAt);

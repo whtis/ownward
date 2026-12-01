@@ -97,15 +97,76 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-doc { min-width: 0; font-size: 14px; line-height: 1.65; color: var(--text-primary); overflow-wrap: anywhere; max-width: 100%; }
 .nx-md .md .md-p { line-height: inherit; margin: 2px 0; }
 .nx-md .md .md-gap { height: 10px; }
-.nx-doc .md .md-h1, .nx-doc .md .md-h2 { font-size: 15px; font-weight: 600; margin: 10px 0 4px; }
-.nx-doc .md .md-h3, .nx-doc .md .md-h4 { font-size: 14px; font-weight: 600; margin: 8px 0 2px; }
-.nx-md .md :first-child { margin-top: 0; }
-.nx-md .md pre.md-code { border: 1px solid var(--border-subtle); background: var(--surface-3); }
-.nx-md .md code { background: var(--surface-3); padding: 1px 4px; border-radius: 4px; }
-.nx-md .md pre.md-code code { background: none; padding: 0; }
+.nx-doc .md .md-h1, .nx-doc .md .md-h2 { font-size: 15px; font-weight: 600; line-height: 1.4; margin: 10px 0 4px; }
+.nx-doc .md .md-h3, .nx-doc .md .md-h4 { font-size: 14px; font-weight: 600; line-height: 1.45; margin: 8px 0 2px; }
+.nx-doc .md ul, .nx-doc .md ol { margin: 4px 0; padding-left: 22px; }
+.nx-doc .md li { margin: 2.5px 0; line-height: 1.6; }
+.nx-doc .md li > ul, .nx-doc .md li > ol { margin: 2px 0 3px; padding-left: 18px; }
+.nx-md .md > :first-child { margin-top: 0; }
+.nx-md .md > :last-child { margin-bottom: 0; }
+.nx-md .md pre.md-code { max-width: 100%; border: 1px solid var(--border-subtle); background: var(--surface-3); }
+.nx-md .md code { background: var(--surface-3); padding: 1px 4.5px; border-radius: 4px; }
+.nx-md .md pre.md-code code { background: none; border: 0; padding: 0; }
 .nx-md .md table { font-size: 13px; }
-.nx-md .md blockquote { border-left-width: 2px; color: var(--text-secondary); }
+.nx-md .md blockquote { border-left: 2px solid var(--border-strong); color: var(--text-secondary); padding: 1px 0 1px 10px; margin: 4px 0; }
 .nx-md a { overflow-wrap: anywhere; }
+
+/* 用户 / 派发消息块（--accent-soft 底）：附件元信息行独立分层，双主题代码底色与链接对比度单独校准 */
+.nx-msg-att {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start;
+  margin: 2px 0 4px; padding: 2px 8px; border-radius: 5px;
+  font-size: 11.5px; line-height: 1.35; color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-canvas) 48%, var(--accent-soft));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-subtle));
+}
+.nx-msg-att:last-child { margin-bottom: 0; }
+.nx-msg-att svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.nx-cv-mine .nx-user-md .md .md-gap, .nx-q .nx-user-md .md .md-gap { height: 8px; }
+.nx-cv-mine .nx-md .md code, .nx-q .nx-md .md code {
+  background: color-mix(in srgb, var(--bg-canvas) 60%, var(--accent-soft));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border-default));
+  color: var(--text-primary);
+}
+.nx-cv-mine .nx-md .md pre.md-code, .nx-q .nx-md .md pre.md-code {
+  background: color-mix(in srgb, var(--bg-canvas) 74%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--border-subtle));
+}
+.nx-cv-mine .nx-md .md pre.md-code code, .nx-q .nx-md .md pre.md-code code { background: none; border: 0; }
+.nx-cv-mine .nx-md .md blockquote, .nx-q .nx-md .md blockquote {
+  border-left-color: color-mix(in srgb, var(--accent) 52%, var(--border-strong));
+}
+.nx-cv-mine .nx-md .md hr, .nx-q .nx-md .md hr {
+  border-top-color: color-mix(in srgb, var(--accent) 22%, var(--border-subtle));
+}
+.nx-cv-mine .nx-md .md th, .nx-q .nx-md .md th {
+  background: color-mix(in srgb, var(--bg-canvas) 45%, var(--accent-soft));
+}
+.nx-cv-mine .nx-md a, .nx-q .nx-md a {
+  color: var(--accent); text-decoration: underline; text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.nx-cv-mine .nx-md a:hover, .nx-q .nx-md a:hover { text-decoration-color: var(--accent); }
+[data-theme="light"] .nx-msg-att {
+  background: color-mix(in srgb, var(--surface-2) 76%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border-default));
+}
+[data-theme="light"] .nx-cv-mine .nx-md .md code,
+[data-theme="light"] .nx-q .nx-md .md code {
+  background: color-mix(in srgb, var(--surface-2) 80%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--border-default));
+}
+[data-theme="light"] .nx-cv-mine .nx-md .md pre.md-code,
+[data-theme="light"] .nx-q .nx-md .md pre.md-code {
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border-default));
+}
+[data-theme="light"] .nx-cv-mine .nx-md .md pre.md-code code,
+[data-theme="light"] .nx-q .nx-md .md pre.md-code code { background: none; border: 0; }
+[data-theme="light"] .nx-cv-mine .nx-md .md th,
+[data-theme="light"] .nx-q .nx-md .md th {
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--accent-soft));
+}
+.nx-cv-mine > .nx-imgs { margin-top: 6px; }
 
 .nx-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .nx-img { display: block; width: 160px; height: 110px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-subtle); background: var(--surface-1); }

@@ -22,7 +22,12 @@ export const emptySessionListState = (key = "", query = "", archived = false): S
 
 /** One active list request. Switching roles / filters cancels it; request identity also protects against transports that ignore abort.
  *  summaries 只在「未归档、无搜索」的全量视图里写入：archive tab 与 q 的结果不能覆盖左栏角标 / mainTaskId。 */
-export function createSessionStore(fetchPage: typeof getJSON = getJSON, summaries = signal<RoleSummary[]>([]), limit = 30) {
+export function createSessionStore(
+  fetchPage: typeof getJSON = getJSON,
+  summaries = signal<RoleSummary[]>([]),
+  limit = 30,
+  onFullView?: (next: SessionListState) => void,
+) {
   const state = signal<SessionListState>(emptySessionListState());
   let request = 0, controller: AbortController | null = null;
   async function load(key: string, query = "", append = false, archived = false) {
@@ -58,12 +63,17 @@ export function createSessionStore(fetchPage: typeof getJSON = getJSON, summarie
         }
       }
       // 角色摘要 / mainTaskId 只认未归档、无搜索的全量视图（archive tab 或 q 的响应不能污染别的角色）
-      if (!query.trim() && !archived) summaries.value = result.roles;
-      state.value = { key, query, archived, items: key === ASSISTANT ? [] : append ? mergePages(previous.items, result.items) : result.items,
+      const fullView = !query.trim() && !archived;
+      if (fullView) summaries.value = result.roles;
+      const nextState: SessionListState = { key, query, archived, items: key === ASSISTANT ? [] : append ? mergePages(previous.items, result.items) : result.items,
         total: result.total, independentTotal: result.independentTotal, nextCursor: key === ASSISTANT ? null : result.nextCursor, loading: false, loadingMore: false, loaded: true, error: "" };
+      state.value = nextState;
+      if (fullView && onFullView) onFullView({ ...nextState, items: nextState.items.slice(0, 1) });
     } catch (e) {
       if (mine !== request) return;
-      state.value = { ...state.value, loading: false, loadingMore: false, error: (e as Error).message || "会话列表没拉到" };
+      const nextErr: SessionListState = { ...state.value, loading: false, loadingMore: false, error: (e as Error).message || "会话列表没拉到" };
+      state.value = nextErr;
+      if (!query.trim() && !archived && onFullView) onFullView({ ...nextErr, items: nextErr.items.slice(0, 1) });
     }
   }
   function cancel() { ++request; controller?.abort(); controller = null; }
@@ -123,18 +133,23 @@ export async function archiveMatter(id: string, restore: boolean): Promise<{ ok:
   return { ok: true, msg: r.msg || "" };
 }
 
-export const roleSessions = createSessionStore();
+const sharedSummaries = signal<RoleSummary[]>([]);
 /** 左栏角色摘要 / mainTaskId 的来源：当前角色、未归档、无搜索（limit=1 就够——摘要按全量可见行算，不受分页影响）。 */
-export const roleSummaries = createSessionStore(getJSON, roleSessions.summaries, 1);
-/** 快捷切换的候选：当前角色未归档的独立事项；不受右栏搜索 / 归档筛选影响。 */
+export const roleSummaries = createSessionStore(getJSON, sharedSummaries, 1);
+export const roleSessions = createSessionStore(getJSON, sharedSummaries, 30, (full) => {
+  roleSummaries.cancel();
+  roleSummaries.state.value = full;
+});
+/** 快捷切换的候选：当前角色未归档的独立事项；不受右栏搜索 / 归档筛选影响，按需在打开快捷菜单时加载。 */
 export const roleRecents = createSessionStore(getJSON, signal<RoleSummary[]>([]), 50);
 
-/** 归档 / 恢复之后按当前视图重拉：当前筛选的列表、最近候选、角色摘要都刷新；全局列表由调用方一起刷。 */
+/** 归档 / 恢复之后按当前视图重拉：当前筛选的列表、角色摘要（筛选/归档态才需另拉）、已打开过的最近候选一起刷新；全局列表由调用方一起刷。 */
 export function reloadRoleViews() {
   const st = roleSessions.state.value;
   void loadArchivedIndex(true);
   if (!st.key) return;
   void roleSessions.load(st.key, st.query, false, st.archived);
-  void roleSummaries.load(st.key);
-  if (st.key !== ASSISTANT) void roleRecents.load(st.key);
+  if (st.query.trim() || st.archived) void roleSummaries.load(st.key);
+  const rec = roleRecents.state.value;
+  if (st.key !== ASSISTANT && rec.key === st.key && rec.loaded) void roleRecents.load(st.key);
 }

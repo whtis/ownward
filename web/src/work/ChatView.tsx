@@ -16,7 +16,7 @@ import { segLimit, showEarlier } from "../state/session.ts";
 import { durationText, formatTime } from "../time.ts";
 import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { newTaskFrom, retryPipeline, sendToSession } from "./actions.ts";
-import { Md, MsgImages, Sq } from "./bits.tsx";
+import { Md, MsgImages, Sq, UserText } from "./bits.tsx";
 import { nowDoing } from "./card-model.ts";
 import { roleColor } from "./list-model.ts";
 import { JumpLatest, replyAnchor, useFollow } from "./follow.tsx";
@@ -69,7 +69,7 @@ function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnly
       <Sq me name={t("我")} color="" />
       <div class="nx-cv-body nx-cv-mine">
         <div class="nx-cv-who"><b>{t("我")}</b><span class="mono">{hhmm(m.ts)}</span></div>
-        <div class="nx-msg-text">{m.text}</div>
+        <UserText text={m.text} />
         <MsgImages urls={m.images} />
       </div>
     </div>

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { signal } from "@preact/signals";
 import type { getJSON } from "../api.ts";
-import { createSessionStore } from "./store.ts";
+import { createSessionStore, type SessionListState } from "./store.ts";
 import type { RoleSession, RoleSessionsResponse, RoleSummary } from "./types.ts";
 const row = (id: string, roleId = "r"): RoleSession => ({ id, roleId, project: "p", title: id, askTitle: "", providerId: "claude", status: "running", uncertain: false, runnerState: { pending: [], turn: "running" }, startedAt: "", lastAt: 1, msgs: 0, last: "", archived: false });
 const response = (items: RoleSession[], nextCursor: string | null = null): RoleSessionsResponse => ({ ok: true, items, nextCursor, total: 121, roles: [{ roleId: "r", roleName: "Role", total: 121, running: 3, pending: 1, lastAt: 1, last: "" }] });
@@ -132,4 +132,25 @@ test("refresh does not truncate loaded pages when the previous oldest task is pr
   expect(store.state.value.items[0]?.id).toBe("59");
   expect(store.state.value.items.some((item) => item.id === "58")).toBe(true);
   expect(store.state.value.nextCursor).toBe("60");
+});
+
+test("unarchived unfiltered load syncs onFullView and summaries; filtered or archived loads never overwrite them", async () => {
+  const synced: SessionListState[] = [];
+  const summaries = signal<RoleSummary[]>([]);
+  const store = createSessionStore((async (url: string) => {
+    const q = new URL(url, "http://localhost").searchParams;
+    if (q.get("archived") === "1" || q.get("q")) return { ok: true, items: [], nextCursor: null, total: 1, independentTotal: 1, roles: [] };
+    return { ...response([row("t1"), row("t2")]), total: 4, independentTotal: 3 };
+  }) as typeof getJSON, summaries, 30, (full) => synced.push(full));
+
+  await store.load("role:r", "", false, false);
+  expect(synced).toHaveLength(1);
+  expect(synced[0]!.independentTotal).toBe(3);
+  expect(synced[0]!.items).toHaveLength(1);
+  expect(summaries.value[0]?.roleId).toBe("r");
+
+  await store.load("role:r", "foo", false, false);
+  await store.load("role:r", "", false, true);
+  expect(synced).toHaveLength(1);
+  expect(summaries.value[0]?.roleId).toBe("r");
 });

@@ -11,7 +11,7 @@ import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { durationText, formatTime } from "../time.ts";
 import type { PipelineDetail, PipelineRunView, WorkItem, WorkItemDetailResponse } from "../types.ts";
-import { Md, Nodes } from "./bits.tsx";
+import { Md, Nodes, UserText } from "./bits.tsx";
 import { assistantName } from "../state/assistant-name.ts";
 
 const OUTCOME: Record<string, string> = { done: "完成", failed: "失败", interrupted: "被打断", unknown: "结果未知", cancelled: "没下发" };
@@ -135,7 +135,7 @@ export function ConclusionView({ item, data, loading, error }: { item: WorkItem;
     const th = data.thread, answer = [...th.messages].reverse().find((m) => m.role === "assistant");
     return (
       <div class="nx-concl">
-        <div class="nx-q"><div class="nx-msg-who">{t("我")} <span class="mono">{formatTime(th.startedAt, "short")}</span></div><div class="nx-msg-text">{th.ask}</div></div>
+        <div class="nx-q"><div class="nx-msg-who">{t("我")} <span class="mono">{formatTime(th.startedAt, "short")}</span></div><UserText text={th.ask} /></div>
         {answer ? <div class="nx-final"><Md text={answer.text} class="nx-doc" /></div> : <div class="nx-state">{t(item.column === "running" ? "还在办，办完结论会出现在这里" : "这一问还没有回答")}</div>}
       </div>
     );

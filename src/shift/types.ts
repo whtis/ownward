@@ -1,10 +1,11 @@
-// V4 统一 Shift 定时调度器类型定义（Phase 4，标准 at / every / cron 投递与会话语义）：
-// 三种正交时间原语（at / every / cron+tz）× 两种会话形态（isolated / persistent）× 三档结果投递（silent / announce / main）。
+// V4 统一 Shift 定时调度器类型定义（Phase 4，标准 at / every / cron / dates 投递与会话语义）：
+// 四种正交时间原语（at / every / cron+tz / dates）× 两种会话形态（isolated / persistent）× 三档结果投递（silent / announce / main）。
 
 export type ShiftSchedule =
   | { kind: "at"; at: string }
   | { kind: "every"; everyMs: number; anchorMs?: number }
-  | { kind: "cron"; expr: string; tz?: string };
+  | { kind: "cron"; expr: string; tz?: string }
+  | { kind: "dates"; dates: string[]; tz?: string };
 
 export type ShiftSessionTarget = "isolated" | "persistent";
 export type ShiftDelivery = "silent" | "announce" | "main";

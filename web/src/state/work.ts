@@ -162,5 +162,8 @@ export async function markSeen(ids: string[]) {
   if (cur) workItems.value = { ...cur, items: cur.items.map((it) => (ids.includes(it.id) ? { ...it, seen: true, fresh: false } : it)) };
   const r = await postResult<{ marked: string[]; missing: string[] }>("/api/work/items/seen", { ids });
   if (!r.ok && r.errorCode !== "WORK_ITEM_GONE") toast(r.msg || "没标上", "bad");
+  if (ids.some((id) => id.startsWith("as:"))) {
+    void import("../assistant/store.ts").then((m) => m.pollAssistant(), () => {});
+  }
   await refreshWork();
 }

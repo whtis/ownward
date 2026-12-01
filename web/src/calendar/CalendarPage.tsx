@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { t, locale } from "../i18n.ts";
 import { closeCalendarDetail, navigate, route } from "../router.ts";
 import { currentTimeZone, formatTime } from "../time.ts";
-import { CalendarDetail, CalendarEntry, IssueRow, roleName } from "./bits.tsx";
-import { addDays, dayKey, moveDate, rangeFor, scheduleText } from "./model.ts";
+import { CalendarDetail, CalendarEntry, DisabledSchedules, IssueRow } from "./bits.tsx";
+import { addDays, dayKey, moveDate, rangeFor } from "./model.ts";
 import { useCalendar, useNow } from "./store.ts";
 
 export function CalendarPage() {
@@ -15,7 +15,9 @@ export function CalendarPage() {
   const matches = (x: { roleId: string; scope: string }) => (!role || x.roleId === role) && (!scope || x.scope === scope);
   const entries = (data?.entries || []).filter(matches), issues = (data?.issues || []).filter(matches);
   const roleOptions = new Map((data?.roles || []).map((r) => [r.id, r.name]));
-  for (const r of [...(data?.entries || []), ...(data?.issues || []), ...(data?.rules || [])]) if (!roleOptions.has(r.roleId)) roleOptions.set(r.roleId, `${r.roleId} · ${t("历史身份")}`);
+  for (const r of [...(data?.entries || []), ...(data?.issues || []), ...(data?.rules || [])]) {
+    if (!roleOptions.has(r.roleId)) roleOptions.set(r.roleId, r.roleId === "none" ? t("通用 Worker") : `${r.roleId} · ${t("历史身份")}`);
+  }
   const selected = entries.find((e) => e.id === r.item), issue = issues.find((e) => e.id === r.item);
   const grouped = new Map<string, typeof entries>();
   for (const e of entries) { const date = dayKey(e.scheduledFor, timezone); const rows = grouped.get(date); if (rows) rows.push(e); else grouped.set(date, [e]); }
@@ -42,7 +44,7 @@ export function CalendarPage() {
   const dateLabel = (date: string, options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).format(new Date(`${date}T12:00:00Z`));
   return <section ref={section} class="nx-calendar" aria-label={t("日历")}>
     <div class="nx-cal-bar">
-      <header class="nx-cal-head"><p>{t("查看角色每天的计划与实际执行")} · {timezone}</p><button class="nx-btn sm" type="button" disabled={loading} onClick={() => void reload()}>{t(loading ? "正在检查…" : "立即检查")}</button></header>
+      <header class="nx-cal-head"><p>{t("查看角色每天的计划与实际执行")} · {timezone}</p><div class="nx-cal-head-acts"><button class="nx-btn sm" type="button" onClick={() => navigate({ tab: "settings", item: "automation", field: "/shifts/new" })}>{t("新建 Shift")}</button><button class="nx-btn sm" type="button" disabled={loading} onClick={() => void reload()}>{t(loading ? "正在检查…" : "立即检查")}</button></div></header>
       <div class="nx-cal-toolbar">
         <div class="nx-cal-move"><button class="nx-btn sm" aria-label={t("上一周期")} onClick={() => goDay(moveDate(day, view, -1))}>‹</button><button class="nx-btn sm" onClick={() => goDay(today)}>{t("今天")}</button><button class="nx-btn sm" aria-label={t("下一周期")} onClick={() => goDay(moveDate(day, view, 1))}>›</button><strong>{view === "month" ? dateLabel(day, { year: "numeric", month: "long" }) : `${dateLabel(range.from, { month: "short", day: "numeric" })} – ${dateLabel(addDays(range.from, 6), { month: "short", day: "numeric", year: "numeric" })}`}</strong></div>
         <div class="nx-cal-filters"><label><span class="nx-sr-only">{t("按角色筛选")}</span><select class="nx-select" value={role} onChange={(e) => { setRole(e.currentTarget.value); navigate({ item: null }); }}><option value="">{t("所有角色")}</option>{[...roleOptions].map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label><label><span class="nx-sr-only">{t("按范围筛选")}</span><select class="nx-select" value={scope} onChange={(e) => { setScope(e.currentTarget.value); navigate({ item: null }); }}><option value="">{t("所有范围")}</option><option value="work">{t("工作")}</option><option value="private">{t("私人")}</option></select></label><div class="nx-cal-toggle">{(["week", "month"] as const).map((v) => <button key={v} type="button" aria-pressed={view === v} onClick={() => navigate({ calendarView: v === "month" ? v : null, item: null })}>{t(v === "week" ? "周" : "月")}</button>)}</div></div>
@@ -64,7 +66,7 @@ export function CalendarPage() {
             </section>; })}
           </div>
           <section class="nx-cal-day-list"><h2>{dateLabel(day, { month: "long", day: "numeric", weekday: "long" })} <span>{t("{0} 项", forDay.length)}</span></h2>{forDay.length ? forDay.map((e) => <CalendarEntry key={e.id} entry={e} data={data} onClick={(event) => choose(e.id, event.currentTarget)} />) : <p class="nx-dim">{t("这一天没有已记录或待执行的角色任务")}</p>}</section>
-          {data.rules.some((r) => !r.enabled && matches(r)) && <details class="nx-cal-disabled"><summary>{t("已停用的定时任务")}</summary>{data.rules.filter((r) => !r.enabled && matches(r)).map((r) => <p key={r.id}><strong>{r.name}</strong> · {roleName(data, r.roleId)} · {scheduleText(r.schedule, t)} <button class="nx-link" onClick={() => navigate({ tab: "settings", item: "automation", field: `/roleAutomations/${r.id}` })}>{t("编辑")}</button></p>)}</details>}
+          <DisabledSchedules rules={data.rules.filter((r) => !r.enabled && matches(r))} data={data} timezone={timezone} onReload={reload} />
         </div>
         <CalendarDetail entry={selected} issue={issue} data={data} onClose={closeCalendarDetail} onReload={() => void reload()} />
       </div>

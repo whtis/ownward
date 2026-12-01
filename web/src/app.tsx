@@ -131,7 +131,7 @@ function BrandBar({ onClose }: { onClose?: () => void }) {
 
 function ButlerNavRow({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
-  const on = r.tab === "work" && (paneKind(r.item) === "assistant" || !r.item);
+  const on = r.tab === "work" && (r.item === "assistant" || !r.item);
   const name = assistantName();
   const custom = name && name !== DEFAULT_ASSISTANT_NAME;
   const [editing, setEditing] = useState(false);

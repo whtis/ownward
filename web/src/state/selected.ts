@@ -26,19 +26,25 @@ export const selectedItem = computed<WorkItem | null>(() => {
 export const detail = signal<{ id: string; data: WorkItemDetailResponse | null; error: string; loading: boolean } | null>(null);
 
 let reqSeq = 0;
+let detailCtrl: AbortController | null = null;
 export async function loadDetail(id: string) {
+  detailCtrl?.abort();
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  detailCtrl = ctrl;
   const mine = ++reqSeq;
   const keep = detail.value?.id === id ? detail.value.data : null;
   detail.value = { id, data: keep, error: "", loading: true };
   try {
-    const r = await getJSON<WorkItemDetailResponse>(`/api/work/items/${encodeURIComponent(id)}`);
+    const r = await getJSON<WorkItemDetailResponse>(`/api/work/items/${encodeURIComponent(id)}`, ctrl ? { signal: ctrl.signal } : {});
     if (mine !== reqSeq) return;
     // 服务端明确说没有（任务被删 / 不认这个 id）：清掉旧数据显示原因
     detail.value = r?.ok ? { id, data: r, error: "", loading: false } : { id, data: null, error: r?.msg || "这件事暂时载入不了", loading: false };
   } catch (e) {
-    if (mine !== reqSeq) return;
+    if (mine !== reqSeq || (e as ApiError)?.kind === "aborted") return;
     // 网络抖一下：留着上一份，只挂一句提示
     detail.value = { id, data: keep, error: (e as ApiError).message || "这件事暂时载入不了", loading: false };
+  } finally {
+    if (detailCtrl === ctrl) detailCtrl = null;
   }
 }
 
@@ -53,7 +59,7 @@ export function startSelected() {
   effect(() => {
     const r = route.value;
     if (r.tab !== "work") {
-      if (lastId) ++reqSeq;
+      if (lastId) { ++reqSeq; detailCtrl?.abort(); detailCtrl = null; }
       lastId = ""; lastSig = "";
       return;
     }

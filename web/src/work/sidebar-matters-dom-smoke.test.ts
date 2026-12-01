@@ -44,11 +44,12 @@ const mkBoardItem = (id: string, column: string, over: Record<string, unknown> =
 });
 
 const BOARD_ITEMS = [
-  mkBoardItem("need-1", "needs-you", { pending: 1, reason: "待批准", lastAt: now - 10_000 }),
+  mkBoardItem("need-1", "needs-you", { pending: 1, reason: "待批准", fromAssistant: true, lastAt: now - 10_000 }),
   ...Array.from({ length: 12 }, (_, i) =>
     mkBoardItem(`act-${i + 1}`, i < 5 ? "running" : "done", {
       seen: false,
       acts: i < 5 ? [] : ["seen"],
+      ...(i === 0 || i === 5 ? { fromAssistant: true } : {}),
       lastAt: now - (i + 2) * 30_000,
       who: {
         roleId: i % 2 === 0 ? "owner-internal" : "owner-ws",
@@ -70,6 +71,7 @@ const RECENT_ITEMS = [
     askTitle: `更早人工会话 ${i + 1}`,
     roleName: "ownward Owner",
     roleId: "owner-internal",
+    ...(i === 0 ? { fromAssistant: true as const } : {}),
     providerId: "claude",
     status: "exited",
     exitCode: 0,
@@ -213,6 +215,17 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(activeToggle.getAttribute("aria-expanded")).toBe("true");
   expect(sb.querySelectorAll('[data-group="needs-you"] .nx-sb-matter').length).toBe(1);
   expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
+
+  // 校验状态视角下阿柴图标与圆点前缀：TIS.ME 来源项渲染 .nx-sb-achai（随状态 data-tone 着色），非 TIS.ME 事项保留 .nx-sb-dot
+  expect(sb.querySelector('.nx-sb-matter[data-id="need-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("warn");
+  expect(sb.querySelector('.nx-sb-matter[data-id="need-1"] .nx-sb-dot')).toBeNull();
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("accent");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("ok");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] svg.nx-sb-achai')?.getAttribute("data-checkable")).toBe("true");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-2"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("accent");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-2"] svg.nx-sb-achai')).toBeNull();
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("ok");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] svg.nx-sb-achai')).toBeNull();
   // 点击「活跃事项」组头可折叠释放侧栏高度，再点恢复展开
   await act(async () => { activeToggle.click(); await sleep(20); });
   expect(activeToggle.getAttribute("aria-expanded")).toBe("false");
@@ -238,11 +251,17 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   await act(async () => { moreBtn.click(); await sleep(20); });
   expect(sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length).toBe(24);
   expect(sb.querySelector('[data-more="done"]')).toBeNull();
+  // 更早历史中的 TIS.ME 事项（hist-1）渲染灰态阿柴图标，普通历史事项（done-1 / hist-2）保留灰态小圆点
+  expect(sb.querySelector('.nx-sb-matter[data-id="hist-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("muted");
+  expect(sb.querySelector('.nx-sb-matter[data-id="done-1"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("muted");
+  expect(sb.querySelector('.nx-sb-matter[data-id="done-1"] svg.nx-sb-achai')).toBeNull();
 
-  // 点开「自动例行」：合并展示看板与历史中的自动任务
+  // 点开「自动例行」：合并展示看板与历史中的自动任务（即使不是 TIS.ME 也始终保留小圆点）
   await act(async () => { autoToggle.click(); await sleep(20); });
   expect(autoToggle.getAttribute("aria-expanded")).toBe("true");
   expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(2);
+  expect(sb.querySelector('.nx-sb-matter[data-id="auto-1"] .nx-sb-dot')).not.toBeNull();
+  expect(sb.querySelector('.nx-sb-matter[data-id="auto-1"] svg.nx-sb-achai')).toBeNull();
 
   // 4. 切换到「项目」视角（记住 localStorage）并验证二级组折叠/展开、点选事项主区切会话而左栏不缩窄
   const projBtn = sb.querySelector<HTMLButtonElement>('[data-view="project"]')!;
@@ -254,6 +273,16 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(wsToggle.getAttribute("aria-expanded")).toBe("false");
   await act(async () => { wsToggle.click(); await sleep(20); });
   expect(wsToggle.getAttribute("aria-expanded")).toBe("true");
+  const archToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="project:archive-proj"]')!;
+  await act(async () => { archToggle.click(); await sleep(20); });
+  const intToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="project:internal"]')!;
+  await act(async () => { intToggle.click(); await sleep(20); });
+  // 项目视角下同样保持 TIS.ME 事项为阿柴轮廓 SVG、非 TIS.ME 事项为原小圆点
+  expect(sb.querySelector('[data-group="project:internal"] .nx-sb-matter[data-id="need-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("warn");
+  expect(sb.querySelector('[data-group="project:internal"] .nx-sb-matter[data-id="act-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("accent");
+  expect(sb.querySelector('[data-group="project:archive-proj"] .nx-sb-matter[data-id="hist-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("muted");
+  expect(sb.querySelector('[data-group="project:workspace"] .nx-sb-matter[data-id="act-2"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("accent");
+  expect(sb.querySelector('[data-group="project:workspace"] .nx-sb-matter[data-id="act-2"] svg.nx-sb-achai')).toBeNull();
 
   const act2Row = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="act-2"]')!;
   await act(async () => { act2Row.click(); await sleep(30); });
@@ -303,6 +332,41 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   await act(async () => { readAllBtn.click(); await sleep(30); });
   expect(seenPosts).toEqual([["act-6"], ["act-7", "act-8", "act-9", "act-10", "act-11", "act-12"]]);
   await until(() => sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length === 5);
+
+  render(null, root);
+  root.remove();
+});
+
+test("TIS.ME 事卡（kind=ask）与失败态事项渲染 danger 着色阿柴轮廓 SVG，普通事项失败态保留 danger 圆点", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = {};
+  workState.workItems.value = {
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 2, running: 1, done: 0 },
+    items: [
+      mkBoardItem("as:u-fail", "needs-you", { kind: "ask", fromAssistant: true, failed: true, reason: "没处理完", who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: now - 5_000 }) as any,
+      mkBoardItem("direct-fail", "needs-you", { failed: true, reason: "失败", lastAt: now - 8_000 }) as any,
+      mkBoardItem("as:u-run", "running", { kind: "ask", fromAssistant: true, reason: "正在安排", who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: now - 9_000 }) as any,
+    ],
+  };
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(async () => { render(h(SidebarMatters, {}), root); await sleep(20); });
+
+  const askFail = root.querySelector('.nx-sb-matter[data-id="as:u-fail"] svg.nx-sb-achai');
+  expect(askFail).not.toBeNull();
+  expect(askFail?.getAttribute("data-tone")).toBe("danger");
+  expect(askFail?.querySelector("path.nx-sb-achai-contour")).not.toBeNull();
+
+  const askRun = root.querySelector('.nx-sb-matter[data-id="as:u-run"] svg.nx-sb-achai');
+  expect(askRun?.getAttribute("data-tone")).toBe("accent");
+
+  const directFailDot = root.querySelector('.nx-sb-matter[data-id="direct-fail"] .nx-sb-dot');
+  expect(directFailDot?.getAttribute("data-tone")).toBe("danger");
+  expect(root.querySelector('.nx-sb-matter[data-id="direct-fail"] svg.nx-sb-achai')).toBeNull();
 
   render(null, root);
   root.remove();

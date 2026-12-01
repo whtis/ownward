@@ -47,7 +47,7 @@ export function workItemView(t: WorkTask, o: WorkItemOpts) {
     roleName: a.roleName ?? "", roleId: a.roleId ?? "", project: t.project, projectDir: t.projectDir ?? "", branch: t.branch ?? "", kind: a.kind ?? "",
     status: t.status, exitCode: t.exitCode, startedAt: t.startedAt, endedAt: t.endedAt ?? "",
     pending: o.pending ?? 0, turn: o.turn ?? "",
-    final: clip(o.finalText, 20000) ?? "",
+    final: clip(o.finalText, 64_000) ?? "",
     pipeline: pl ? {
       status: pl.status, route: pl.route ?? "", note: pl.note ?? "", prUrl: pl.prUrl ?? "", base: pl.base ?? "", integrated: !!pl.integrated,
       released: !!pl.released, releasedAt: pl.releasedAt ?? "", release: { ...releaseProgress(pl, o.conf), releasedWhen: o.conf.releasedWhen },

@@ -4,9 +4,12 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkTask } from "../dispatch.ts";
 import { buildShiftCalendarOverview } from "./calendar.ts";
-import { computeNextRunAtMs, ERROR_BACKOFF_MS } from "./schedule.ts";
-import { PERSISTENT_ROTATE_TOKENS, ShiftService } from "./service.ts";
-import { loadShifts, saveShifts } from "./store.ts";
+import { registerShiftTools } from "./mcp-tools.ts";
+import { routeShifts } from "./routes.ts";
+import { computeNextRunAtMs, ERROR_BACKOFF_MS, listOccurrencesInRange, MAX_CONSECUTIVE_ERRORS, validateSchedule } from "./schedule.ts";
+import { PERSISTENT_ROTATE_TOKENS, ShiftService, useShiftServiceForTest } from "./service.ts";
+import { loadShifts, MAX_RECENT_RUNS, saveShifts } from "./store.ts";
+import { findAgentTool } from "../agent-tool-registry.ts";
 
 const roots: string[] = [];
 const makeTmp = () => {
@@ -190,5 +193,130 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     expect(settled).toBe(1);
     expect(seenMutationIds).toEqual([persistedMut]);
     expect(loadShifts(root)[0].state.runningMutationId).toBeNull();
+  });
+
+  test("dates 精确日期表排序去重、计算下次触发、耗尽后日历标 schedule_exhausted", async () => {
+    const root = makeTmp();
+    const d1 = "2026-12-06T08:00:00.000Z";
+    const d2 = "2027-01-03T08:00:00.000Z";
+    const validated = validateSchedule({ kind: "dates", dates: [d2, d1, d1], tz: "Asia/Shanghai" });
+    expect(validated).toEqual({ kind: "dates", dates: [d1, d2], tz: "Asia/Shanghai" });
+
+    expect(computeNextRunAtMs(validated, Date.parse("2026-12-01T00:00:00.000Z"))).toBe(Date.parse(d1));
+    expect(computeNextRunAtMs(validated, Date.parse(d1))).toBe(Date.parse(d2));
+    expect(computeNextRunAtMs(validated, Date.parse(d2))).toBeNull();
+
+    const range = listOccurrencesInRange(validated, Date.parse("2026-12-01T00:00:00.000Z"), Date.parse("2027-01-10T00:00:00.000Z"));
+    expect(range).toEqual([Date.parse(d1), Date.parse(d2)]);
+
+    let clock = Date.parse("2027-01-03T08:00:00.000Z");
+    const svc = new ShiftService({
+      root,
+      now: () => clock,
+      tasks: () => [],
+      contextTokensOf: () => 0,
+      launchIsolated: async (_job, prompt) => {
+        expect(prompt).toContain('trigger="scheduled"');
+        expect(prompt).toContain(`scheduledFor="${d2}"`);
+        return { taskId: "task-dates-1", mutationId: "m-1", immediateResult: { ok: true, summary: "done" } };
+      },
+      postMain: async () => {},
+      announce: async () => {},
+    });
+    const job = svc.create({
+      name: "月报固定排期",
+      prompt: "生成月报",
+      schedule: { kind: "dates", dates: [d1, d2], tz: "Asia/Shanghai" },
+      delivery: "silent",
+    });
+    // 模拟到最后一个日期
+    const saved = svc.list();
+    saved[0]!.state.nextRunAtMs = Date.parse(d2);
+    saveShifts(saved, root);
+
+    await svc.tick();
+    const after = svc.get(job.id)!;
+    expect(after.enabled).toBe(true);
+    expect(after.state.nextRunAtMs).toBeNull();
+
+    const cal = buildShiftCalendarOverview({ root, nowMs: clock + 1_000, days: 7 });
+    expect(cal.issues.some((i) => i.ruleId === job.id && i.reason === "schedule_exhausted")).toBe(true);
+    expect(cal.rules[0]!.schedule).toEqual({ kind: "calendar", instants: [d1, d2], tz: "Asia/Shanghai" });
+  });
+
+  test("连续失败 5 次自动暂停并告警，保留最多 30 条运行记录，支持 GET /api/shifts/:id 与 shift_history", async () => {
+    const root = makeTmp();
+    let clock = Date.parse("2026-12-01T00:00:00.000Z");
+    const announcements: { title: string; body: string; isError: boolean }[] = [];
+    const svc = new ShiftService({
+      root,
+      now: () => clock,
+      tasks: () => [],
+      contextTokensOf: () => 0,
+      launchIsolated: async () => ({
+        taskId: `t-${clock}`,
+        mutationId: `m-${clock}`,
+        immediateResult: { ok: false, error: "upstream 503" },
+      }),
+      postMain: async () => {},
+      announce: async (title, body, isError) => { announcements.push({ title, body, isError }); },
+    });
+
+    const job = svc.create({
+      name: "高频探测",
+      prompt: "检查服务",
+      schedule: { kind: "every", everyMs: 60_000, anchorMs: clock },
+      delivery: "silent",
+    });
+
+    for (let i = 1; i <= MAX_CONSECUTIVE_ERRORS; i++) {
+      const cur = svc.get(job.id)!;
+      clock = cur.state.nextRunAtMs! + 1;
+      await svc.tick();
+    }
+
+    const paused = svc.get(job.id)!;
+    expect(paused.enabled).toBe(false);
+    expect(paused.state.nextRunAtMs).toBeNull();
+    expect(paused.state.consecutiveErrors).toBe(MAX_CONSECUTIVE_ERRORS);
+    expect(announcements.some((a) => a.title.includes("自动暂停") && a.isError)).toBe(true);
+
+    // 验证最多保留 MAX_RECENT_RUNS (30) 条记录
+    expect(MAX_RECENT_RUNS).toBe(30);
+    const list = loadShifts(root);
+    list[0]!.recentRuns = Array.from({ length: 35 }, (_, idx) => ({
+      runAt: new Date(clock + idx * 1000).toISOString(),
+      scheduledFor: new Date(clock + idx * 1000).toISOString(),
+      status: "ok" as const,
+      summary: `run-${idx}`,
+    }));
+    saveShifts(list, root);
+    expect(loadShifts(root)[0]!.recentRuns).toHaveLength(30);
+    expect(loadShifts(root)[0]!.recentRuns[0]!.summary).toBe("run-5");
+
+    // 验证 GET /api/shifts/:id 与 shift_history MCP 工具
+    useShiftServiceForTest(svc);
+    try {
+      const res = await routeShifts(
+        new Request(`http://127.0.0.1/api/shifts/${job.id}`),
+        new URL(`http://127.0.0.1/api/shifts/${job.id}`),
+      );
+      expect(res?.status).toBe(200);
+      const body = await res!.json() as { ok: boolean; shift: { id: string; recentRuns: unknown[] } };
+      expect(body.ok).toBe(true);
+      expect(body.shift.id).toBe(job.id);
+      expect(body.shift.recentRuns).toHaveLength(30);
+
+      registerShiftTools();
+      const tool = findAgentTool("shift_history", "org-main");
+      expect(tool).toBeTruthy();
+      const hist = await tool!.handler({ mainTask: {} as WorkTask, sessionLive: true, kind: "org-main" }, { id: job.id, limit: 5 }) as any;
+      expect(hist.ok).toBe(true);
+      expect(hist.total_recorded).toBe(30);
+      expect(hist.runs).toHaveLength(5);
+      expect(hist.runs[0].summary).toBe("run-34");
+    } finally {
+      useShiftServiceForTest(null);
+    }
   });
 });

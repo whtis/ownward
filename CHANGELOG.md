@@ -2,6 +2,25 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.3.0] — 2026-12-02
+
+### Main Assistant, Sidebar & Conversation UI
+
+- **Unified main-assistant cards in sidebar & single-card focus view**: surfaced main-assistant matter cards (`as:<key>`) across **Status** and **Project** sidebar views with bidirectional read/archive sync, and added a dedicated single-card focus view (`item=as:<key>`) with breadcrumb back-navigation and a pinned follow-up composer.
+- **State-tinted Shiba contour mark for main-assistant matters**: replaced the generic leading dot on Web sidebar matters originating from the main assistant with a monochrome Shiba head contour (`currentColor` across active pulse, unread result, needs-you, failed, and muted states) while preserving standard status dots for direct role sessions, external takeovers, delegated subtasks, and automated shifts.
+- **Safe Markdown rendering & attachment badges for user prompts**: rendered user and dispatch prompts across the main assistant, session chat, conclusion view, and observe view through Ownward's HTML-escaped Markdown parser (supporting multi-level nested ordered/unordered lists and selection-to-Markdown sharing) and separated leading `📎×N` prefixes into a dedicated attachment chip.
+
+### Shift Scheduler UI, Disabled Cards & Legacy Migration
+
+- **Unified V4 `Shift` management & legacy migration**: connected the Web automation editor, role schedule overview, Today header bar, and `shift_*` MCP tools to V4 `Shift`, and added `scripts/migrate-legacy-shifts.ts` to import historical role automations cleanly.
+- **Structured disabled-schedule cards & human-readable cron labels**: redesigned **Disabled schedules** in **Today → Schedules** into a collapsible card with item counts, role chips, localized human-readable schedule descriptions alongside raw cron/timezone metadata, and inline **Enable** and **Edit** actions.
+
+### macOS Companion, Android Updates & Runtime Performance
+
+- **Built-in Shiba desktop companion (`Ownward.app`)**: integrated an optional GPU-composited floating Shiba desktop pet, menu-bar status item, and quick workbench popover into the native macOS shell (`clients/macos/build.sh`).
+- **Dual-source Android update resolution & Pages auto-sync**: Android **Check for updates** now queries public GitHub Pages `android.json` and daemon `/api/app/android` concurrently, chooses the higher `versionCode`, falls back from direct GitHub Release asset downloads to authenticated `/app/ownward.apk` with SHA-256 verification when versions match, and refreshes Pages metadata automatically when `android-release` finishes.
+- **Faster session switching, full `agy` history & staging train**: cached Runner snapshots during index sweeps, deduplicated role-session projections, raised long-message projection caps with full Antigravity (`agy`) history readback, and restored multi-branch `own stage --ship` verification and promotion.
+
 ## [4.2.1] — 2026-12-01
 
 ### Runner, Session Index & Multi-Engine Performance

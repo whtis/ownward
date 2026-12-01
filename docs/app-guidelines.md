@@ -19,8 +19,8 @@ Ownward 的 iOS、Android（以及以后任何客户端）都遵守这份约定�
 
 设置页「关于」必须有「检查更新」入口：
 
-- 拉最新版本信息（版本串 + 构建号）：Android 先读公开 Pages 的 `android.json`，daemon 的
-  `/api/app/android` 作离线 / 局域网兜底；iOS 读 daemon 的 `/api/app/ios`。
+- 拉最新版本信息（版本串 + 构建号）：Android 并发查公开 Pages 的 `android.json` 与 daemon 的
+  `/api/app/android` 并取更高构建号（同版本优先直链，直链失败回退 daemon，带 SHA-256 校验）；iOS 读 daemon 的 `/api/app/ios`。
 - 服务端构建号 > 本地构建号 → 有更新。弹窗：当前版本/构建 → 新版本/构建，可选发布说明，
   按钮「以后再说」+「立即更新」；带 `force_update` 时隐藏「以后再说」。
 - 「立即更新」：Android 下载 APK 后拉起安装；iOS 打开下载页（TestFlight / 分发链接）。

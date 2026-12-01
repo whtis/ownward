@@ -1,6 +1,6 @@
 // md.ts（旧 web/app.js mdHtml 的移植）：先转义再组装——安全性那几条是硬要求，排版那几条防移植走样。
 import { describe, expect, test } from "bun:test";
-import { esc, mdHtml, safeTaskImageUrl, safeUrl } from "./md.ts";
+import { esc, mdHtml, safeTaskImageUrl, safeUrl, splitUserText } from "./md.ts";
 
 describe("mdHtml", () => {
   test("先转义：模型输出里的 HTML 原样显示，不执行", () => {
@@ -39,6 +39,36 @@ describe("mdHtml", () => {
   test("连续空行只留一个间隔；空输入不炸", () => {
     expect(mdHtml("a\n\n\n\nb").match(/md-gap/g)?.length).toBe(1);
     expect(mdHtml(null)).toBe(`<div class="md"><div class="md-gap"></div></div>`);   // 同旧实现：空串是一行空行
+  });
+  test("多级嵌套有序/无序混合列表与同级切换不拍平；普通短消息保留自然换行", () => {
+    const nested = mdHtml([
+      "1. **重构区块**（定位 `web/src/calendar/`）：",
+      "   - **统一卡片壳**：保持同款底色",
+      "   - **规整行结构**：",
+      "     - 左侧：任务名",
+      "     - 右侧：操作区",
+      "2. **验证与验收**：",
+      "   - 跑 `./verify.sh`",
+    ].join("\n"));
+    expect(nested).toBe(
+      `<div class="md"><ol>` +
+      `<li><strong>重构区块</strong>（定位 <code>web/src/calendar/</code>）：` +
+      `<ul><li><strong>统一卡片壳</strong>：保持同款底色</li>` +
+      `<li><strong>规整行结构</strong>：<ul><li>左侧：任务名</li><li>右侧：操作区</li></ul></li></ul></li>` +
+      `<li><strong>验证与验收</strong>：<ul><li>跑 <code>./verify.sh</code></li></ul></li>` +
+      `</ol></div>`,
+    );
+    expect(mdHtml("- 无序项\n1. 有序项\n\n3. 续号项")).toContain(`<ul><li>无序项</li></ul><ol><li>有序项</li></ol><div class="md-gap"></div><ol start="3"><li>续号项</li></ol>`);
+    expect(mdHtml("顺便看下窄屏间距\n谢谢")).toBe(`<div class="md"><div class="md-p">顺便看下窄屏间距</div><div class="md-p">谢谢</div></div>`);
+  });
+});
+
+describe("splitUserText", () => {
+  test("拆出带图消息开头的 📎×N 前缀并清掉紧跟的空行；普通消息与正文内符号原样保留", () => {
+    expect(splitUserText("📎×1 背景：修复排期卡片")).toEqual({ attachments: 1, body: "背景：修复排期卡片" });
+    expect(splitUserText("📎 ×2\n\n## 目标\n- 第一项")).toEqual({ attachments: 2, body: "## 目标\n- 第一项" });
+    expect(splitUserText("📎×3")).toEqual({ attachments: 3, body: "" });
+    expect(splitUserText("普通短消息，文中提到 📎×1 不拆")).toEqual({ attachments: 0, body: "普通短消息，文中提到 📎×1 不拆" });
   });
 });
 

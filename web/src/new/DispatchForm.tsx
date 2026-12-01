@@ -125,8 +125,8 @@ export function DispatchForm() {
     if (!r.ok) { setFail(r.msg || t("派发失败")); toast(t(r.msg || "派发失败"), "bad"); return; }
     toast(r.msg || t("已派发"));
     setTask(""); setImages([]); clearUploads(up);
-    await refreshWork();
     navigate(r.task?.id ? { item: r.task.id, view: "chat", turn: null } : { item: null }, { replace: true });
+    void refreshWork();
   };
 
   const opts = roleOptions(rl), files = up.files.value;

@@ -431,4 +431,13 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(s.messages.some((m: any) => m.text.includes("- [1]"))).toBe(false);
     expect(s.messages[4].text).toBe("收到选择，开始实现。");
   });
+
+  test("超过 6000 字的长篇核查报告在会话投影中完整保留尾部（不再静默截断在 6000 字）", () => {
+    const longReport = `${"核查结论段落。".repeat(900)}\n\n### 覆盖限制与执行边界\n- 执行边界：严格只读，未修改原飞书日报。`;
+    expect(longReport.length).toBeGreaterThan(6000);
+    const s = project([{ type: "message-completed", body: { role: "assistant", text: longReport, thinking: [], tools: [] } }], "agy");
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0].text).toBe(longReport);
+    expect(s.messages[0].text.endsWith("严格只读，未修改原飞书日报。")).toBe(true);
+  });
 });

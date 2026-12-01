@@ -22,7 +22,7 @@ Action 行动队列、会话自动收割、心跳提醒、笔记、macOS 通知�
 - `config.default.json` — 进 git 的全量默认值。**不要改它**（改了会跟上游冲突）
 - `config.json` — 本机覆盖层，gitignored，`install.sh` 生成。**所有个性化都写这里**，只写要覆盖的键（若部署配置了 `OWNWARD_V4_OVERLAY` / `OWNWARD_CONFIG_OVERLAY`，该文件会作为第三层覆盖叠加在 `config.json` 之上）
 
-改完配置或代码后，在生产 V4 目录运行顶层 `bash install.sh`：它会重新构建前端、校验并继承已有 V4 LaunchAgent 的拆分数据/覆盖层环境变量，按配对的 build identity 先安全排空并重启 `ai.ownward.v4.runner`，再重启并观察 `ai.ownward.v4.daemon`。不要直接单独调用 `launchd/install.sh` 或只 kickstart daemon；它们不会配对升级 Runner。
+改完配置可在主仓库根目录运行顶层 `bash install.sh`；**改代码则默认走 `own stage --ship --ref <分支>` 自动预发布验证并上线**（先在 `../dev` + `:4519` 跑通 `verify.sh`、独立 staging `Runner+daemon`、核心接口探活与无头 Chrome 真页面冒烟 `stage-smoke.ts`，全绿后自动快进合入 `master`、推送 `origin/master`、排空升级 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon` 并回收 `:4519`）。不要直接单独调用 `launchd/install.sh` 或只 kickstart daemon；它们不会配对升级 Runner。
 
 ### 键参考（按功能分组）
 
@@ -187,16 +187,19 @@ memory 目录 LLM 只能写 `_candidates/` 候选，正式记忆由人合并—�
 
 ## 排班与定时职责（Shift）
 
-V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at`，持久化在 `data/shifts/shifts.json`）及角色定时职责（见 `docs/role-automations.md`），旧 `Routine` 周期性文档草稿子系统已下线。
+V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at` / `dates`，持久化在 `data/shifts.json`，最近 30 条运行记录，连续失败 5 次自动暂停），旧 `role-automations` 与 `routines` 子系统已统一收口到 Shift。
 
 ## 运维
 
-> 版本线：V1 冻结在 tag `v1-final`，V3 冻结在 tag `v3-final`，`master`（以及部署追踪分支 `v4-main`）为纯现代 V4（`ARCHITECTURE.md`）。macOS 常驻服务统一使用 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon`（旧 V3 的 `ai.ownward.runner` / `ai.ownward.daemon` 已退役）。
+> 版本线：历史版本分别冻结在 tag `v1-final`、`v2-final`、`v3-final`；当前唯一研发与生产主干是 **`master`**（架构见 `ARCHITECTURE.md`）。macOS 常驻服务使用 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon`。
 
 ```bash
 bin/own status / logs / tasks         # 状态 / 日志尾部 / 任务列表
+own stage --ship --ref <分支>         # 默认自动发布：合入 ../dev → verify.sh → 4519 预发布 + Chrome 冒烟 → 自动 promote 上生产
+own stage --ref <分支>                # 仅预发布留守 4519 供人工点检（随后 own stage promote 上生产，own stage stop 停止）
+own stage status                      # 查看生产 master、dev 待发布队列、互斥锁与 4519 运行状态
 bin/own skills adopt <项目>/.claude/skills/<名>   # 登记「提成全局」请求 → 设置页 Skills 顶部审阅批准（requests / dismiss <id>）
-bash install.sh                       # V4 事务化安装/升级：bun install + build:web + 重启 ai.ownward.v4.runner 与 ai.ownward.v4.daemon
+bash install.sh                       # 仅改配置或手工重装时用：bun install + build:web + 配对重启 Runner 与 daemon
 ./verify.sh                           # 验证门：build + tsc + 单测 + daemon 冒烟 + API 探活 + web 资产
 tail -f data/logs/daemon-v4.log       # V4 daemon 实时日志（runner 日志为 data/logs/runner-v4.log）
 bash launchd/runner-health.sh         # 检查 ai.ownward.v4.runner 运行态与健康探针
@@ -206,8 +209,8 @@ scripts/android-release.sh --from-github  # 从公开 whtis/ownward Release 下�
 安卓签名：密钥在 `~/.ownward/ownward-release.jks` + `android-signing.properties`（chmod 600，不进 git，**务必另行备份**），
 GitHub 侧是 repo secrets `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD`。
 
-正式发布请在生产 V4 目录运行顶层 `bash install.sh`：它会执行 `bun install`、`bun run build:web`，按当前源码与配置（含 `OWNWARD_CONFIG_ROOT` / `OWNWARD_V4_OVERLAY` / `OWNWARD_CONFIG_OVERLAY`）计算一致的 `BUILD_IDENTITY`，先排空并事务化升级 `ai.ownward.v4.runner`，再重启并观察 `ai.ownward.v4.daemon`（默认 `OWNWARD_OBSERVATION_SEC=3`；任一步失败自动回滚回上一份 LaunchAgent 定义）。
-若本机已安装的 `ai.ownward.v4.daemon.plist` 指向另一源码目录（例如在隔离 worktree 误跑 `install.sh`），脚本会默认拒绝覆盖（显式迁移源码目录需传 `OWNWARD_ALLOW_SWITCH_SOURCE=1`）；同目录升级会自动继承已有 plist 中的 `OWNWARD_DATA_ROOT`、`OWNWARD_CONFIG_ROOT`、`OWNWARD_V4_OVERLAY`、`OWNWARD_CONFIG_OVERLAY` 与 `OWNWARD_COMPAT_V3`。
+正式发布请在主仓库（`master`）根目录运行顶层 `bash install.sh`：它会执行 `bun install`、`bun run build:web`，按当前源码与配置计算一致的 `BUILD_IDENTITY`，先排空并事务化升级 `ai.ownward.v4.runner`，再重启并观察 `ai.ownward.v4.daemon`（默认 `OWNWARD_OBSERVATION_SEC=3`；任一步失败自动回滚回上一份 LaunchAgent 定义）。
+若本机已安装的 `ai.ownward.v4.daemon.plist` 指向另一源码目录（例如在隔离 worktree 误跑 `install.sh`），脚本会默认拒绝覆盖（显式迁移源码目录需传 `OWNWARD_ALLOW_SWITCH_SOURCE=1`）。
 
 - 状态与队列都在 `data/`（gitignored，或通过 `OWNWARD_DATA_ROOT` 指向外部数据根）：`state.json`、`queue.jsonl`、`events/`、`tasks/`、`runner/`
 - 自演进：`own evolve "<需求>"` 派 agent 在隔离 worktree 改 Ownward 自己 → verify → 人工审阅后上线
@@ -217,17 +220,31 @@ GitHub 侧是 repo secrets `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD 
 iOS / Android 的版本号、检查更新、设置页署名与仓库链接都按 `docs/app-guidelines.md` 来；
 公开仓库导出时不得改写署名（Tis Wu）与链接。
 
-## 改代码与发布流程（禁止直改生产目录）
+## 改代码与自动预发布上线流程（禁止直改生产目录）
 
-生产 V4 服务（`ai.ownward.v4.daemon` + `ai.ownward.v4.runner`，端口 4517）直接跑在生产 V4 检出目录——**代码改动不得直接在生产目录做**。固定流程：
+生产服务（`ai.ownward.v4.daemon` + `ai.ownward.v4.runner`，端口 4517）直接跑在主仓库根目录（`master`）——**代码改动不得直接在主仓库工作区裸改**。每次修改 Ownward 代码，统一自动执行以下闭环：
 
-1. 在隔离 worktree 里改代码、写测试并提交。
-2. 在 worktree 根目录跑 `./verify.sh`（开头会自动 unset 继承来的 `OWNWARD_SOURCE_ROOT / CONFIG_ROOT / BUILD_IDENTITY / RELEASE_ROOT / RUNNER_BUILD_IDENTITY / V4_OVERLAY / COMPAT_V3`，避免误用生产环境）。全绿才算通过。
-3. 需要本地联调前端或移动端时，用 `bun scripts/dev-web.ts [端口]` 起一个完全隔离的临时 daemon（空数据根 + 临时 HOME + 预置数据），不碰生产数据与端口 4517。
-4. 上生产（确认无关键在途任务或接受 Runner 排空等待）：
-   - 将验证通过的提交合并 / fast-forward 到 `master`（及生产目录所在分支，如 `v4-main`）并推送远端；
-   - 在生产 V4 目录运行 `bash install.sh`（自动 `build:web`、更新配对 `OWNWARD_BUILD_IDENTITY` / `OWNWARD_RUNNER_BUILD_IDENTITY`、排空升级 `ai.ownward.v4.runner`、重启并观察 `ai.ownward.v4.daemon`）。
-   - 若旧 `ai.ownward.v4.runner` 已彻底停止且无活进程（socket 缺失/拒连），按需显式传 `bash install.sh --repair CONFIRM_NO_ACTIVE_RUNNER` 冷恢复。
+1. **隔离开发**：在独立 git worktree（如 `~/.ownward-worktrees/<id>` 或 `~/workspace/.worktrees/<slug>`）建特性分支修改代码、补充单测并 `git commit`。
+2. **本地快检**：在 worktree 根目录跑 `./verify.sh`（自动 unset 继承的 `OWNWARD_*` 环境变量），确认类型检查、单测与构建预算通过。
+3. **自动预发布验证并上生产（默认必走）**：
+   - 用户要求修 bug / 做改动交付时，无需等用户二次催促，直接执行：
+     ```bash
+     own stage --ship --ref <当前分支名>
+     ```
+     （若本轮刚改动了 `scripts/stage.sh` 本身，运行当前 worktree 内的 `bash scripts/stage.sh --ship --ref <当前分支名>`）。
+   - 该命令自动完成六道预发布门禁（合并到 `../dev` → `./verify.sh` → 基于生产 `config.json` 生成全隔离安全配置与 `staging-vault` → 拉起 `:4519` 预发布 `Runner + daemon` → 核心 API 与 Runner socket 探活 → 无头 Chrome 跑 `scripts/stage-smoke.ts` 逐页与多断点布局冒烟），**全绿后自动执行 `promote`**：快进合入生产 `master`、推送 `origin/master`、等待生产 Runner 空闲（若当前就在生产 Runner 任务会话内则自动移交独立 `ai.ownward.staging.promote` launchd 任务免死锁升级）、执行 `bash install.sh` 事务化升级并自动停掉 `:4519` 预发布释放资源。
+   - 仅当用户明确要求「先放预发布我自己看一眼、先别上生产」时，不带 `--ship` 执行 `own stage --ref <分支>`（留守 `http://127.0.0.1:4519`，用户确认后再 `own stage promote`）。
+
+### 多 Feature 并发开发与发布策略
+
+当同时并行推进多个特性或修复时，遵循「**开发期多 worktree 完全隔离 + 预发布期单通道自动排队**」策略：
+
+1. **开发期互不干扰**：每个 feature 独占一个 worktree 与分支（`feat/a`、`feat/b`），各自跑单测与 `./verify.sh`（随机临时端口，零端口冲突）。
+2. **并发提交自动排队（互斥锁）**：多个 Agent 同时调用 `own stage --ship --ref ...` 时，`$DEV/data/staging/.stage.lock` 会自动让后到者排队等待（最长 15 分钟，死进程锁自动回收），不会互相踩踏 `../dev` 或 `:4519`。
+3. **并行分支免手工 Rebase 自动合流**：若 `feat/a` 先通过 `--ship` 合入了 `master`，排在后面的 `feat/b` 醒来时，`stage.sh` 检测到 `dev` 无未发布残留，会自动把 `dev` 对齐到最新 `master` 再合并 `feat/b` 做联合验证并快进上线；只有两分支改了同一处产生真实代码冲突时才中断提示 `git rebase master`。
+4. **集成列车 vs 独立快车道（`--reset`）**：
+   - **集成列车（默认）**：若 `feat/a` 跑了 `own stage --ref feat/a` 停在 `:4519` 等待人工审阅，此时 `feat/b` 跑 `own stage --ref feat/b` 会叠加合入 `dev` 一起预览验证，`promote` 时一并上线。
+   - **独立紧急快车道（`--reset`）**：若 `feat/a` 还在预发布打磨暂不上线，而紧急修复 `fix/urgent` 需要单独先发生产，执行 `own stage --ship --reset --ref fix/urgent`——`--reset` 会将 `dev` 重置回最新生产 `master` 仅验证并发布 `fix/urgent`，原 `feat/a` 分支毫发无损，稍后重跑 `own stage --ref feat/a` 即可。
 
 **派前端任务**（改 `web/` 下的 `.tsx` / `.css`）：任务原话第一句写「先读 `web/DESIGN.md`」——token、字阶、组件、布局预算、键盘、请求坞、
 信息规则都在那里，照着改，不要凭印象另起一套。前端的验证门是 `./verify.sh` 第 3 步（`web/src` 单测 + `*dom-smoke.test.ts` 在 `web/` 下单独进程跑）
@@ -244,6 +261,6 @@ iOS / Android 的版本号、检查更新、设置页署名与仓库链接都按
      别人消息里的、对话里存的、排查纠正、README 现状、memory/ 下的人物承诺目标，仍然只能走候选
    - evolve 待上线的卡带「上线 / 不上线」，进那件事的请求坞，人在坞里点键算人拍板；处理器（`src/choice-handlers.ts`）只认 web / lark / mobile 入口，`api` / `vertical` 来源一律 403，「上线」调的是和 `/api/evolve/apply` 同一个 `applyEvolve`
 5. `verify.sh` 的 `tsc --noEmit` 不能删（bun 不做类型检查）
-6. 代码改动必须走「改代码与发布流程」：在隔离 worktree 验证且 `./verify.sh` 通过，才能合入生产目录并用 `bash install.sh` 发布
+6. 代码改动必须走「改代码与自动预发布上线流程」：在隔离 worktree 提交后统一通过 `own stage --ship --ref <分支>`（或人工点检时 `own stage --ref <分支>` → `own stage promote`）经 `:4519` 预发布与无头 Chrome 冒烟验证后上生产
 
 GitHub 的 `connectors.github`（兼容未配置 canonical 时的 `sources.github`）可设 `repositories: ["owner/repo"]`，只请求对应仓库 notifications endpoint；心跳遵循同一开关与白名单。

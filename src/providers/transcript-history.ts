@@ -5,8 +5,22 @@ import type { RunnerHistoryMessage } from "../runner/server.ts";
 import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES } from "../runner/agent-images.ts";
 import { stripRoleContext } from "../role-context.ts";
 
-const MAX_READ_BYTES = 8 * 1024 * 1024, CODEX_SEMANTIC_BYTES = 8 * 1024 * 1024, CODEX_SEMANTIC_LINES = 4_000, MAX_MESSAGES = 100, MAX_TEXT = 2000;
+const MAX_READ_BYTES = 8 * 1024 * 1024, CODEX_SEMANTIC_BYTES = 8 * 1024 * 1024, CODEX_SEMANTIC_LINES = 4_000, MAX_MESSAGES = 100, MAX_TEXT = 32_000, MAX_HISTORY_BYTES = 768 * 1024;
 const marker = (text: string): RunnerHistoryMessage[] => [{ role: "system", name: "history", text }];
+
+function trimHistoryByBytes(messages: RunnerHistoryMessage[]): RunnerHistoryMessage[] {
+  const recent = messages.slice(-MAX_MESSAGES);
+  const kept: RunnerHistoryMessage[] = [];
+  let used = 2;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const item = recent[i]!;
+    const bytes = Buffer.byteLength(JSON.stringify(item)) + 2;
+    if (kept.length > 0 && used + bytes > MAX_HISTORY_BYTES) break;
+    kept.push(item);
+    used += bytes;
+  }
+  return kept.reverse();
+}
 const text = (content: any) => typeof content === "string" ? content : Array.isArray(content) ? content.filter((x) => x?.type === "text" && typeof x.text === "string").map((x) => x.text).join("\n") : "";
 type CodexMessageVariant = "event_msg" | "response_item";
 type DecodedCodexMessage = RunnerHistoryMessage & { role: "user" | "assistant"; variant: CodexMessageVariant };
@@ -95,7 +109,7 @@ export function readClaudeTranscript(nativeRef: string, home = homedir()): Runne
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(nativeRef)) throw new Error("Claude nativeRef 非法");
   try { const path = oneFile(join(home, ".claude", "projects"), (p) => p.endsWith(`/${nativeRef}.jsonl`)); const out: RunnerHistoryMessage[] = []; let invalid = 0;
     for (const line of boundedLines(path)) { let e: any; try { e = JSON.parse(line); } catch { invalid++; continue; } if (e.isSidechain || e.parent_tool_use_id || e.isMeta) continue; const raw = text(e.message?.content).trim(), value = e.type === "user" ? stripRoleContext(raw) : raw; if ((e.type === "user" || e.type === "assistant") && value) out.push({ role: e.type, text: value.slice(0, MAX_TEXT), ...(typeof e.timestamp === "string" ? { ts: e.timestamp } : {}) }); }
-    if (!out.length) return marker(invalid ? "⚠️ Claude 历史记录损坏，未能恢复可显示消息" : "Claude 历史记录中没有可显示消息"); return out.slice(-MAX_MESSAGES);
+    if (!out.length) return marker(invalid ? "⚠️ Claude 历史记录损坏，未能恢复可显示消息" : "Claude 历史记录中没有可显示消息"); return trimHistoryByBytes(out);
   } catch (error) { return marker(`⚠️ Claude 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`); }
 }
 export function readCodexTranscript(nativeRef: string, providerHome?: string, home = homedir()): RunnerHistoryMessage[] {
@@ -103,6 +117,6 @@ export function readCodexTranscript(nativeRef: string, providerHome?: string, ho
   try { const base = !providerHome || providerHome === "codex" ? join(home, ".codex") : providerHome === "codex-alt" ? join(home, ".codex-alt") : isAbsolute(providerHome) ? providerHome : (() => { throw new Error("Codex providerHome 非法"); })();
     const path = oneFile(join(base, "sessions"), (p) => headLines(p).some((line) => { try { const e = JSON.parse(line); return e.type === "session_meta" && (e.payload?.id === nativeRef || e.payload?.session_id === nativeRef); } catch { return false; } })); const out: RunnerHistoryMessage[] = []; const decoder = new CodexRolloutDecoder(MAX_TEXT); let invalid = 0;
     for (const line of readCodexRolloutWindow(path).lines) { let e: any; try { e = JSON.parse(line); } catch { invalid++; continue; } const message = decoder.decode(e); if (message) out.push(message); }
-    if (!out.length) return marker(invalid ? "⚠️ Codex 历史记录损坏，未能恢复可显示消息" : "Codex 历史记录中没有可显示消息"); return out.slice(-MAX_MESSAGES);
+    if (!out.length) return marker(invalid ? "⚠️ Codex 历史记录损坏，未能恢复可显示消息" : "Codex 历史记录中没有可显示消息"); return trimHistoryByBytes(out);
   } catch (error) { return marker(`⚠️ Codex 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`); }
 }

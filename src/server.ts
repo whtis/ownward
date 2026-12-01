@@ -497,20 +497,21 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
       if (p === "/api/app/android") {
         const f = join(DATA, "app", "android.json");
         if (!existsSync(f)) return json({ ok: false, msg: "尚未发布安卓版本" }, 404);
-        return new Response(readFileSync(f), { headers: { "Content-Type": "application/json" } });
+        return new Response(readFileSync(f), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
       }
       // iOS 客户端「检查更新」：data/app/ios.json 由 scripts/ios-release.sh 写入
       // （{ok,versionName,versionCode,notes,url}，url 为 TestFlight/安装页；ipa 不进 git）
       if (p === "/api/app/ios") {
         const f = join(DATA, "app", "ios.json");
         if (!existsSync(f)) return json({ ok: false, msg: "尚未发布 iOS 版本" }, 404);
-        return new Response(readFileSync(f), { headers: { "Content-Type": "application/json" } });
+        return new Response(readFileSync(f), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
       }
-      if (req.method === "GET" && p === "/app/ownward.apk") {
+      if ((req.method === "GET" || req.method === "HEAD") && p === "/app/ownward.apk") {
         const f = join(DATA, "app", "ownward.apk");
         if (!existsSync(f)) return new Response("not found", { status: 404 });
-        return new Response(Bun.file(f), {
-          headers: { "Content-Type": "application/vnd.android.package-archive", "Cache-Control": "no-cache" },
+        const size = String(statSync(f).size);
+        return new Response(req.method === "HEAD" ? null : Bun.file(f), {
+          headers: { "Content-Type": "application/vnd.android.package-archive", "Content-Length": size, "Cache-Control": "no-cache" },
         });
       }
       if (p === "/api/state") return json(stateSnapshot());

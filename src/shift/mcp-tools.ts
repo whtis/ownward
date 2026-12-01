@@ -21,10 +21,19 @@ function parseToolSchedule(args: Record<string, unknown>): ShiftSchedule {
       ...(typeof args.tz === "string" && args.tz.trim() ? { tz: args.tz.trim() } : {}),
     };
   }
+  if (kind === "dates") {
+    const rawDates = Array.isArray(args.dates) ? args.dates.map((d) => String(d)) : [];
+    return {
+      kind: "dates",
+      dates: rawDates,
+      ...(typeof args.tz === "string" && args.tz.trim() ? { tz: args.tz.trim() } : {}),
+    };
+  }
   if (args.schedule && typeof args.schedule === "object") return args.schedule as ShiftSchedule;
-  throw new MainError("请指定 schedule_kind ('at' | 'every' | 'cron') 及对应时间参数");
+  throw new MainError("请指定 schedule_kind ('at' | 'every' | 'cron' | 'dates') 及对应时间参数");
 }
 
+export function registerShiftTools(): void {
 registerAgentTool({
   name: "shift_list",
   kinds: ["org-main", "topic-master"],
@@ -57,10 +66,11 @@ registerAgentTool({
     properties: {
       name: { type: "string", description: "定时任务简短名称" },
       prompt: { type: "string", description: "到点后执行的完整提示词/指令" },
-      schedule_kind: { type: "string", enum: ["at", "every", "cron"], description: "at=一次性绝对时间；every=固定毫秒间隔；cron=Cron表达式" },
+      schedule_kind: { type: "string", enum: ["at", "every", "cron", "dates"], description: "at=一次性绝对时间；every=固定毫秒间隔；cron=Cron表达式；dates=精确日期时间列表" },
       at: { type: "string", description: "schedule_kind='at' 时的 ISO 时间（含时区）" },
       every_ms: { type: "number", description: "schedule_kind='every' 时的间隔毫秒数（>=10000）" },
       cron_expr: { type: "string", description: "schedule_kind='cron' 时的 5 段或 6 段表达式（如 '0 9 * * 1-5'）" },
+      dates: { type: "array", items: { type: "string" }, description: "schedule_kind='dates' 时的 ISO 时间字符串列表（如月末周日固定排期）" },
       tz: { type: "string", description: "可选：时区（默认跟随系统配置如 Asia/Shanghai）" },
       role_id: { type: "string", description: "可选：绑定角色 id，不绑传 'none'" },
       dir: { type: "string", description: "可选：执行目录绝对路径" },
@@ -69,6 +79,7 @@ registerAgentTool({
       delete_after_run: { type: "boolean", description: "一次性任务执行成功后是否自动清理（at 默认 true）" },
       engine: { type: "string", enum: ["agy", "claude", "codex"], description: "可选：指定执行引擎" },
       model: { type: "string", description: "可选：指定模型" },
+      effort: { type: "string", description: "可选：思考深度档位" },
     },
     required: ["name", "prompt", "schedule_kind"],
     additionalProperties: false,
@@ -87,6 +98,7 @@ registerAgentTool({
       ...(typeof a.delete_after_run === "boolean" ? { deleteAfterRun: a.delete_after_run } : {}),
       ...(a.engine === "agy" || a.engine === "claude" || a.engine === "codex" ? { engine: a.engine } : {}),
       ...(typeof a.model === "string" ? { model: a.model } : {}),
+      ...(typeof a.effort === "string" ? { effort: a.effort } : {}),
     });
     return {
       ok: true,
@@ -107,11 +119,17 @@ registerAgentTool({
       name: { type: "string" },
       prompt: { type: "string" },
       enabled: { type: "boolean" },
-      schedule_kind: { type: "string", enum: ["at", "every", "cron"] },
+      schedule_kind: { type: "string", enum: ["at", "every", "cron", "dates"] },
       at: { type: "string" },
       every_ms: { type: "number" },
       cron_expr: { type: "string" },
+      dates: { type: "array", items: { type: "string" } },
       tz: { type: "string" },
+      role_id: { type: "string" },
+      dir: { type: "string" },
+      engine: { type: "string", enum: ["agy", "claude", "codex"] },
+      model: { type: "string" },
+      effort: { type: "string" },
       session_target: { type: "string", enum: ["isolated", "persistent"] },
       delivery: { type: "string", enum: ["silent", "announce", "main"] },
     },
@@ -127,6 +145,11 @@ registerAgentTool({
       ...(typeof a.prompt === "string" ? { prompt: a.prompt } : {}),
       ...(typeof a.enabled === "boolean" ? { enabled: a.enabled } : {}),
       ...(hasSched ? { schedule: parseToolSchedule(a) } : {}),
+      ...(typeof a.role_id === "string" ? { roleId: a.role_id } : {}),
+      ...(typeof a.dir === "string" ? { dir: a.dir } : {}),
+      ...(a.engine === "agy" || a.engine === "claude" || a.engine === "codex" ? { engine: a.engine } : {}),
+      ...(typeof a.model === "string" ? { model: a.model } : {}),
+      ...(typeof a.effort === "string" ? { effort: a.effort } : {}),
       ...(a.session_target === "persistent" || a.session_target === "isolated" ? { sessionTarget: a.session_target } : {}),
       ...(a.delivery === "silent" || a.delivery === "announce" || a.delivery === "main" ? { delivery: a.delivery } : {}),
     });
@@ -173,3 +196,43 @@ registerAgentTool({
     return { ok: true, shift_id: job.id, running_task_id: job.state.runningTaskId || null };
   },
 });
+
+registerAgentTool({
+  name: "shift_history",
+  kinds: ["org-main", "topic-master"],
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: "object",
+    properties: {
+      id: { type: "string", description: "shift_list 返回的 Shift id" },
+      limit: { type: "number", description: "可选：最多返回最近多少条记录（1-30，默认 10）" },
+    },
+    required: ["id"],
+    additionalProperties: false,
+  },
+  description: "查询指定 Shift 定时任务的最近运行历史（含触发时间、定时/手动来源、任务 ID、状态、摘要与错误信息）。",
+  handler: async (_c, a) => {
+    const id = String(a.id || "").trim();
+    const job = shiftService().get(id);
+    if (!job) throw new MainError(`找不到 Shift「${id}」`);
+    const limit = Math.max(1, Math.min(30, Math.floor(Number(a.limit) || 10)));
+    const runs = [...job.recentRuns].reverse().slice(0, limit);
+    return {
+      ok: true,
+      shift_id: job.id,
+      name: job.name,
+      enabled: job.enabled,
+      role_id: job.roleId || "none",
+      schedule: job.schedule,
+      next_run_at: job.state.nextRunAtMs ? new Date(job.state.nextRunAtMs).toISOString() : null,
+      consecutive_errors: job.state.consecutiveErrors,
+      last_status: job.state.lastStatus || null,
+      last_error: job.state.lastError || null,
+      total_recorded: job.recentRuns.length,
+      runs,
+    };
+  },
+});
+}
+
+registerShiftTools();

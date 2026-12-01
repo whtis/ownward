@@ -347,12 +347,60 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate!
     private var windows: [BrowserWindowController] = []
+    private var petManager: OwnwardPetManager?
+    private var petMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = buildMenu()
         if Snapshot.requested { Snapshot.run(self); return }
         openMainWindow()
-        NSApp.activate(ignoringOtherApps: true)
+        let pm = OwnwardPetManager()
+        pm.onOpenRoute = { [weak self] path in self?.openRoute(path) }
+        pm.onEnabledChanged = { [weak self] on in self?.petMenuItem?.state = on ? .on : .off }
+        pm.start()
+        petManager = pm
+        petMenuItem?.state = pm.isPetEnabled ? .on : .off
+        NSApp.activate()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        petManager?.stop()
+    }
+
+    /// 支持 ownward:// 深链落地到主窗口
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let u = urls.first else { return }
+        if u.scheme?.lowercased() == "ownward" {
+            let comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
+            if let path = comps?.queryItems?.first(where: { $0.name == "path" })?.value, !path.isEmpty {
+                openRoute(path)
+                return
+            }
+            let host = u.host ?? "work"
+            let query = comps?.percentEncodedQuery.map { "?\($0)" } ?? ""
+            if host == "work" || host == "today" || host == "roles" || host == "notes" || host == "settings" {
+                let extra = comps?.queryItems?.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&") ?? ""
+                openRoute("/?tab=\(host)" + (extra.isEmpty ? "" : "&\(extra)"))
+            } else {
+                openRoute("/\(query)")
+            }
+        }
+    }
+
+    /// 站内跳转落地：有已开窗口则直接 SPA 路由切过去并前置，窗口都关了则新开并直达该地址
+    func openRoute(_ path: String) {
+        if let wc = windows.first {
+            wc.showWindow(nil)
+            wc.window?.deminiaturize(nil)
+            wc.route(path)
+        } else {
+            _ = openWindow(configuration: Web.configuration(logger: nil), url: Config.url(path), autosave: true)
+        }
+        NSApp.activate()
+    }
+
+    @objc func toggleAchaiPet(_ sender: Any?) {
+        petManager?.togglePetEnabled()
     }
 
     /// 关掉最后一个窗口不退出（和「信息」「备忘录」一样）；点 Dock 图标再开回来
@@ -431,8 +479,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("粘贴并匹配样式", #selector(NSTextView.pasteAsPlainText(_:)), "v", [.command, .option, .shift]),
             item("全选", #selector(NSText.selectAll(_:)), "a"),
         ])
+        let petToggle = item("阿柴桌宠", #selector(toggleAchaiPet(_:)), "p", [.command, .option], target: self)
+        petToggle.state = (petManager?.isPetEnabled ?? true) ? .on : .off
+        petMenuItem = petToggle
         let view = sub("显示", [
             item("重新载入", #selector(BrowserWindowController.reloadPage(_:)), "r"),
+            .separator(),
+            petToggle,
             .separator(),
             item("实际大小", #selector(BrowserWindowController.zoomReset(_:)), "0"),
             item("放大", #selector(BrowserWindowController.zoomIn(_:)), "="),
@@ -513,11 +566,16 @@ final class Snapshot: NSObject, WKScriptMessageHandler {
 
 // MARK: - 入口
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    let delegate = AppDelegate()
-    AppDelegate.shared = delegate
-    app.delegate = delegate
-    app.setActivationPolicy(Snapshot.requested ? .accessory : .regular)
-    app.run()
+@main
+enum OwnwardMain {
+    static func main() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = AppDelegate()
+            AppDelegate.shared = delegate
+            app.delegate = delegate
+            app.setActivationPolicy(Snapshot.requested ? .accessory : .regular)
+            app.run()
+        }
+    }
 }

@@ -6,7 +6,7 @@ import { readRunJournalStrict, RunRepository } from "../../runs/repository.ts";
 import { migrateLegacySessions, SessionRepository } from "../../sessions/repository.ts";
 import type { RunnerEventRecord } from "../../runner/journals.ts";
 import { archiveRunnerEvents, RunnerCommandJournal, RunnerEventJournal } from "../../runner/journals.ts";
-import { KernelSessionService, onRunnerApprovalRequested, onRunnerTurnTerminal, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
+import { clearStableRunnerSnapshotCache, KernelSessionService, onRunnerApprovalRequested, onRunnerTurnTerminal, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
 import { effectiveSessionMigrationMode } from "./contracts.ts";
 import { cfg } from "../../util.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
@@ -896,5 +896,74 @@ describe("onRunnerTurnTerminal 终态事件唤醒", () => {
       const task = JSON.parse(readFileSync(join(root, "tasks.json"), "utf8"))[0];
       expect(task).toMatchObject({ status: "exited", exitCode: 0, endedAt, commandId: "orig-cmd", runId: "orig-run" });
     } finally { onRunnerTurnTerminal(null); server.stop(); }
+  });
+});
+
+describe("投影磁盘快照与并发 state() 单飞合并", () => {
+  test("中大会话终态投影自动落盘：新服务冷读直接命中磁盘快照（rebuilds=0），新事件或快照损坏自动回退重算", async () => {
+    const root = fresh(); seed(root);
+    const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
+    commands.accept({ commandId: "big-cmd", kind: "start-run", runId: "big-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text: "hello" }) });
+    events.append({ eventId: "big-d", type: "dispatching", at: "2026-12-01T00:00:00.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude" });
+    events.append({ eventId: "big-s", type: "started", at: "2026-12-01T00:00:01.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude" });
+    for (let i = 0; i < 102; i++) {
+      events.append({ eventId: `big-delta-${i}`, type: "delta", at: `2026-12-01T00:00:02.${String(i).padStart(3, "0")}Z`, commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude", payload: JSON.stringify(`c${i} `) });
+    }
+    events.append({ eventId: "big-mc", type: "message-completed", at: "2026-12-01T00:00:03.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude", payload: JSON.stringify({ role: "assistant", text: "final answer" }) });
+    events.append({ eventId: "big-end", type: "completed", at: "2026-12-01T00:00:04.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude" });
+
+    const s1 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const st1 = await s1.state("task");
+    expect(st1.messages.some((m) => m.role === "assistant" && m.text === "final answer")).toBe(true);
+    expect(s1.projectionStatsForTest().rebuilds).toBe(1);
+
+    // 模拟 daemon 重启 / LRU 淘汰：全新实例冷读应直接命中磁盘快照，不触发 rebuild
+    const s2 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const st2 = await s2.state("task");
+    expect(st2.messages).toEqual(st1.messages);
+    expect(s2.projectionStatsForTest().rebuilds).toBe(0);
+
+    // 破坏磁盘快照内容：全新实例应静默回退重算且结果一致
+    const cacheDir = join(root, "runner", "projection-cache");
+    const key = new Bun.CryptoHasher("sha256").update("task").digest("hex");
+    writeFileSync(join(cacheDir, `${key}.json`), "{broken json");
+    const s3 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const st3 = await s3.state("task");
+    expect(st3.messages).toEqual(st1.messages);
+    expect(s3.projectionStatsForTest().rebuilds).toBe(1);
+  });
+
+  test("并发调用 state(id) 合并为一次执行且返回互不污染的副本", async () => {
+    const root = fresh(); seed(root);
+    const bridge = new SessionRunnerBridgeStore(root);
+    bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: JSON.stringify({ text: "hi", images: [] }), identity: { commandId: "sf-cmd", runId: "sf-run" } });
+    let syncCalls = 0;
+    const runner: any = {
+      syncCommand: async () => { syncCalls++; await Bun.sleep(25); return [{ sequence: 1, type: "completed" }]; },
+    };
+    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const [a, b] = await Promise.all([service.state("task"), service.state("task")]);
+    expect(syncCalls).toBe(1);
+    a.messages.push({ role: "user", text: "mutated" } as any);
+    expect(b.messages.some((m) => m.text === "mutated")).toBe(false);
+  });
+
+  test("readStableRunnerSnapshot 在 journal 文件指纹未变时复用快照，追加事件后自动失效", () => {
+    const root = fresh(); seed(root);
+    clearStableRunnerSnapshotCache(root);
+    const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
+    commands.accept({ commandId: "snap-cmd", kind: "start-run", runId: "snap-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text: "hello" }) });
+    events.append({ eventId: "snap-1", type: "started", at: "2026-12-01T00:00:01.000Z", commandId: "snap-cmd", runId: "snap-run", sessionId: "task", providerId: "claude" });
+
+    const s1 = readStableRunnerSnapshot(root);
+    const s2 = readStableRunnerSnapshot(root);
+    expect(s2).toBe(s1);
+    expect(s1.events).toHaveLength(1);
+
+    events.append({ eventId: "snap-2", type: "completed", at: "2026-12-01T00:00:02.000Z", commandId: "snap-cmd", runId: "snap-run", sessionId: "task", providerId: "claude" });
+    const s3 = readStableRunnerSnapshot(root);
+    expect(s3).not.toBe(s1);
+    expect(s3.events).toHaveLength(2);
+    clearStableRunnerSnapshotCache(root);
   });
 });

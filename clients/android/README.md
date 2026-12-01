@@ -47,9 +47,8 @@ ANDROID_HOME=~/Library/Android/sdk ./gradlew :app:testReleaseUnitTest :app:assem
 
 ### `android.json` 与「检查更新」
 
-- workflow 生成 `{"ok":true,"versionName":…,"versionCode":…,"notes":<tag 注释>}`，与 APK、`SHA256SUMS` 一起挂在 GitHub Release 上。
-- App「设置 → 检查更新」先读公开 Pages 的 `https://whtis.github.io/ownward/android.json`（Pages 那份由公开仓库发布，本仓库没有生成脚本），
-  失败再读 daemon 的 `/api/app/android`（即第 3 步放进 `data/app/android.json` 的那份），下载走 `downloadUrl` 或 daemon 的 `/app/ownward.apk`。
+- workflow 生成 `{"ok":true,"versionName":…,"versionCode":…,"notes":…,"sha256":…}`，与 APK、`SHA256SUMS` 一起挂在 GitHub Release 上；`android-release` 完成后通过 `workflow_run` 自动触发 `.github/workflows/pages.yml` 刷新公开 Pages 元数据。
+- App「设置 → 检查更新」并发请求公开 Pages 的 `https://whtis.github.io/ownward/android.json` 与 daemon 的 `/api/app/android`，按更高的 `versionCode` 择优（避免任一通道滞后掩盖新版）；同版本时优先走 `downloadUrl`，直链下载失败自动回退 daemon 的 `/app/ownward.apk`，并校验 SHA-256。
 - 服务端 `versionCode` > 本机 → 弹窗「以后再说 / 立即更新」；带 `force_update: true` 时不给「以后再说」。
 
 ### 发 Alpha 前的清单

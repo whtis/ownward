@@ -64,14 +64,33 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
     await sweepSessionIndex({ maxAgeMs: 2_000, roots: cfg.architecture?.allowedRoots ?? [] });
     const { SessionRepository } = await import("./sessions/repository.ts");
     // Ownward 主会话（org-main）不是一件事：它的对话就是主助手那条线（/api/assistant），不进最近会话与看板
-    const tasks = loadTasks().filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "org-main");
+    const allTasks = loadTasks();
+    const orgTaskIds = new Set(allTasks.filter((t) => t.kind === "org-main").map((t) => t.id));
+    const tasks = allTasks.filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "org-main");
     const sessionByTask = new Map<string, string>();
-    try { for (const session of new SessionRepository(DATA).list()) for (const taskId of session.taskIds) sessionByTask.set(taskId, session.id); }
-    catch (e) { log(`recent sessions repository read failed, fallback legacy: ${e}`); }
+    const sessionRecByTask = new Map<string, import("./sessions/repository.ts").SessionRecord>();
+    try {
+      for (const session of new SessionRepository(DATA).list()) {
+        for (const taskId of session.taskIds) {
+          sessionByTask.set(taskId, session.id);
+          sessionRecByTask.set(taskId, session);
+        }
+      }
+    } catch (e) { log(`recent sessions repository read failed, fallback legacy: ${e}`); }
     const rows = new Map(sessionIndex().list().map((r) => [r.key, r]));
     // 会话列表的标题和看板同名（workItemTitle）：人的原话优先，模型起的 title 垫底
-    const { assistantState } = await import("./assistant.ts"), { assistantIndex, workItemTitle } = await import("./work-items.ts");
-    const asks = assistantIndex(assistantState() as any);
+    const { assistantState } = await import("./assistant.ts");
+    const { assistantIndex, buildAssistantOriginContext, classifyTaskAssistantOrigin, workItemTitle } = await import("./work-items.ts");
+    const asState = assistantState() as any;
+    const asks = assistantIndex(asState);
+    let ledger: import("./agent-mcp.ts").MainRequest[] = [];
+    try { ledger = (await import("./agent-mcp.ts")).readLedger(); } catch {}
+    const topicMasterTaskIds = new Set<string>();
+    try {
+      const { loadTopics } = await import("./orchestrator/topics.ts");
+      for (const tp of loadTopics()) if (tp.masterTaskId) topicMasterTaskIds.add(tp.masterTaskId);
+    } catch {}
+    const originCtx = buildAssistantOriginContext({ assistant: asState, ledger, orgTaskIds, topicMasterTaskIds });
     const { pipelineNodes } = await import("./pipeline.ts");
     // 工作看板的卡片要画一行节点：只带每段的状态，不带结论正文（详情页另取）
     const brief = (pl: import("./pipeline.ts").PipelineState) => ({ status: pl.status, ...(pl.route ? { route: pl.route } : {}), ...(pl.note ? { note: pl.note.slice(0, 200) } : {}), ...(pl.released ? { released: true } : {}), ...(pl.prUrl ? { prUrl: pl.prUrl } : {}),
@@ -91,11 +110,15 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
         if (t.mode === "codex-bg") dk = sessionByTask.get(t.id) ?? dk;
         const provider = row?.kind === "runner" ? row.providerId : (t.mode === "codex-bg" ? "codex" : "claude");
         const automated = !!(t.automation || t.kind === "routine" || (t as { shiftJobId?: string }).shiftJobId || shiftTaskIds.has(t.id));
+        const sRec = sessionRecByTask.get(t.id);
+        const origin = classifyTaskAssistantOrigin(t, { automated, sessionSource: sRec?.source, sessionFork: sRec?.fork }, originCtx);
         return { id: t.id, project: t.project, title: t.title || String(t.task || "").slice(0, 80), askTitle: workItemTitle(t, asks.get(t.id)?.ask),
           ...(t.roleName ? { roleName: t.roleName } : {}),   // 接这个任务的角色（派发时定死，见 dispatch.ts）
           ...(t.roleId ? { roleId: t.roleId } : {}), ...(t.modelInput ? { modelInput: true as const } : {}), task: String(t.task || ""),
           ...(t.kind === "role-main" ? { kind: t.kind } : {}),
           ...(automated ? { automated: true as const } : {}),
+          ...(origin.fromAssistant ? { fromAssistant: true as const } : {}),
+          ...(origin.excluded ? { nonAssistant: true as const } : {}),
           mode: t.mode, backend: provider, providerId: provider, status: t.status, exitCode: t.exitCode, uncertain: !!t.uncertain,
           runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key,
           ...(t.pipeline ? { pipeline: brief(t.pipeline) } : {}) };
@@ -153,6 +176,10 @@ import { chooseActionOption } from "./action-choice.ts";
 export { chooseActionOption };
 // 最近会话从派生索引读（session-index.ts），已经很便宜；短 TTL 只为把多端同时轮询合并成一次扫描。
 const recentSessionsSnapshot=createAsyncSnapshotCache<any[]>(3_000);
+// /api/projects 要 realpath/stat 扫历史任务与最近 CLI 会话（冷态实测 ~900ms）；按 allowedRoots/DATA 缓存 30s，增删收藏立刻失效。
+const PROJECTS_CACHE_TTL_MS = 30_000;
+let projectsCache: { key: string; at: number; value: { name: string; dir: string }[] } | null = null;
+export function invalidateProjectsCache(): void { projectsCache = null; }
 
 /**
  * 忙时输入队列：GET 投影；POST {action:"remove",queueId} 撤一条还没发出的。
@@ -745,6 +772,10 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   // 收藏置顶，其余按「最近一次在这个目录干活」的时间倒序：任务（含已结束的）、会话、CLI 会话
   // 统一按时间合并，刚用过的目录立刻浮到最前；久不用的自然沉下去
   if (p === "/api/projects") {
+    const cacheKey = JSON.stringify([DATA, cfg.architecture?.allowedRoots ?? [], cfg.dispatch?.worktreeRoot ?? ""]);
+    if (projectsCache && projectsCache.key === cacheKey && Date.now() - projectsCache.at < PROJECTS_CACHE_TTL_MS) {
+      return json(projectsCache.value);
+    }
     const fav = loadProjects();
     const allowedRoots = (cfg.architecture?.allowedRoots ?? []).flatMap((root) => {
       try { const actual = realpathSync(resolve(expandHome(root))); return statSync(actual).isDirectory() ? [actual] : []; }
@@ -806,7 +837,9 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       seen.add(dir);
       out.push({ name: basename(dir) || dir, dir });
     }
-    return json(out.slice(0, 30));
+    const result = out.slice(0, 30);
+    projectsCache = { key: cacheKey, at: Date.now(), value: result };
+    return json(result);
   }
   if (req.method === "POST" && p === "/api/projects/add") {
     const body = await req.json() as { name?: string; dir: string };
@@ -815,11 +848,13 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const list = loadProjects().filter((x) => x.dir !== dir);
     list.unshift({ name: (body.name || basename(dir) || dir).trim(), dir });
     saveProjects(list.slice(0, 30));
+    invalidateProjectsCache();
     return json({ ok: true, msg: "已收藏" });
   }
   if (req.method === "POST" && p === "/api/projects/remove") {
     const body = await req.json() as { dir: string };
     saveProjects(loadProjects().filter((x) => x.dir !== body.dir));
+    invalidateProjectsCache();
     return json({ ok: true, msg: "已移除" });
   }
   if (req.method === "POST" && p === "/api/projects/open") {
@@ -861,7 +896,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const { isArchived } = await import("./archived-sessions.ts");
     const all = await recentSessionRows();
     // 归档判据带 lastAt：归档后又有新活动的会话自动回到「最近」，不需要用户去恢复
-    const rows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100).map(({ ik, task, modelInput, ...s }) => s);
+    const rows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100).map(({ ik, task, modelInput, nonAssistant, ...s }) => s);
     // 角色色与看板 who.color 同一算法（work-items.ts roleColorLookup），移动端 / 旧 web 不改也能用
     const W = await import("./work-items.ts");
     return json(W.withRowRoleColors(rows, await W.roleColors()));

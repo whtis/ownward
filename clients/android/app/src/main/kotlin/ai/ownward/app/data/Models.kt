@@ -950,6 +950,8 @@ data class AppRelease(
     val sha256: String = "",
     /** docs/app-guidelines.md §2：带 force_update 时弹窗不给「以后再说」 */
     @kotlinx.serialization.SerialName("force_update") val forceUpdate: Boolean = false,
+    /** 仅客户端内部标记：daemon 的 /api/app/android 也处于同一 versionCode，GitHub 直链失败时可安全回退 /app/ownward.apk */
+    @kotlinx.serialization.Transient val daemonFallbackAvailable: Boolean = false,
 )
 
 // ---- V4 角色主页 / Topic 编排辩论 / Vault 笔记库 / 三元组引擎 / Shift 排班 ----

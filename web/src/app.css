@@ -197,6 +197,16 @@ html[data-wp] .nx-shell { background: transparent; }
 .nx-sb-dot[data-tone="danger"] { background: var(--danger); }
 .nx-sb-dot[data-tone="accent"] { background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
 .nx-sb-dot[data-tone="ok"] { background: var(--success); }
+.nx-sb-achai {
+  width: 14px; height: 14px; flex: none; display: block;
+  color: var(--text-disabled); fill: currentColor;
+  transition: transform 130ms ease, opacity 130ms ease, color 120ms ease;
+}
+.nx-sb-achai-contour { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round; }
+.nx-sb-achai[data-tone="warn"] { color: var(--attention); }
+.nx-sb-achai[data-tone="danger"] { color: var(--danger); }
+.nx-sb-achai[data-tone="accent"] { color: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-sb-achai[data-tone="ok"] { color: var(--success); }
 .nx-sb-check-btn {
   position: absolute; inset: 0; width: 18px; height: 18px; padding: 0;
   border: 1.5px solid var(--success); border-radius: 50%;
@@ -207,12 +217,15 @@ html[data-wp] .nx-shell { background: transparent; }
 }
 .nx-sb-check-btn svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
 .nx-sb-matter:hover .nx-sb-dot[data-checkable="true"],
-.nx-sb-matter:focus-within .nx-sb-dot[data-checkable="true"] { opacity: 0; transform: scale(0.4); }
+.nx-sb-matter:focus-within .nx-sb-dot[data-checkable="true"],
+.nx-sb-matter:hover .nx-sb-achai[data-checkable="true"],
+.nx-sb-matter:focus-within .nx-sb-achai[data-checkable="true"] { opacity: 0; transform: scale(0.4); }
 .nx-sb-matter:hover .nx-sb-check-btn,
 .nx-sb-matter:focus-within .nx-sb-check-btn { opacity: 1; transform: scale(1); pointer-events: auto; }
 .nx-sb-check-btn:hover { background: var(--success); color: var(--text-inverse); }
 @media (hover: none) {
-  .nx-sb-dot[data-checkable="true"] { opacity: 0; }
+  .nx-sb-dot[data-checkable="true"],
+  .nx-sb-achai[data-checkable="true"] { opacity: 0; }
   .nx-sb-check-btn { opacity: 1; transform: scale(1); pointer-events: auto; }
 }
 .nx-sb-readall {

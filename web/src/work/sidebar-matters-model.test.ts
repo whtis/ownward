@@ -4,6 +4,7 @@ import { NO_PROJECT, type WorkItemX } from "./list-model.ts";
 import {
   buildSidebarGroups,
   groupContainingItem,
+  isAssistantMatter,
   mergeSidebarPool,
   SIDEBAR_PAGE_SIZE,
   sliceVisibleGroupItems,
@@ -150,5 +151,74 @@ describe("V4 侧栏二级分组模型（状态 / 项目）", () => {
     // 若用户手动把该组折起，当前正在查看的那一条仍保底露出
     const collapsedSlice = sliceVisibleGroupItems(hit!, false, SIDEBAR_PAGE_SIZE, "ancient-search-hit");
     expect(collapsedSlice.shown.map((x) => x.id)).toEqual(["ancient-search-hit"]);
+  });
+
+  test("TIS.ME 未派工事卡（kind=ask）全量统一进入侧栏生命周期，且项目视角统一归入专属主助手分组", async () => {
+    const { setAssistantName } = await import("../state/assistant-name.ts");
+    setAssistantName("TIS.ME");
+    try {
+      const askNeeds = item("as:u-ask", "needs-you", { kind: "ask", reason: "等你回答", who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: 9_000 });
+      const askRun = item("as:u-run", "running", { kind: "ask", reason: "本轮正在处理", who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: 8_000 });
+      const askUnread = item("as:u-new", "done", { kind: "ask", seen: false, acts: ["seen"], who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: 7_000 });
+      const askSettled = item("as:u-done", "done", { kind: "ask", seen: true, acts: ["seen"], who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: 3_000 });
+      const olderAsk = item("as:u-ancient", "done", { kind: "ask", seen: true, acts: ["seen"], who: { roleName: "Ownward", project: "" }, links: { sessionId: "" }, lastAt: 400 });
+      const repoTask = item("t-repo", "running", { who: { roleName: "ownward Owner", project: "internal" }, lastAt: 6_000 });
+
+      const pool = mergeSidebarPool([askNeeds, askRun, askUnread, askSettled, repoTask], [], true, null, undefined, [olderAsk]);
+      const statusGroups = buildSidebarGroups(pool, "status");
+      expect(statusGroups.map((g) => [g.key, g.items.map((x) => x.id)])).toEqual([
+        ["needs-you", ["as:u-ask"]],
+        ["active", ["as:u-run", "t-repo", "as:u-new"]],
+        ["done", ["as:u-done", "as:u-ancient"]],
+      ]);
+
+      const projectGroups = buildSidebarGroups(pool, "project");
+      expect(projectGroups.map((g) => [g.key, g.label, g.items.map((x) => x.id)])).toEqual([
+        ["project:TIS.ME", "TIS.ME", ["as:u-ask", "as:u-run", "as:u-new", "as:u-done", "as:u-ancient"]],
+        ["project:internal", "internal", ["t-repo"]],
+      ]);
+      expect(statusGroups.flatMap((g) => g.items).filter(isAssistantMatter).map((x) => x.id)).toEqual([
+        "as:u-ask", "as:u-run", "as:u-new", "as:u-done", "as:u-ancient",
+      ]);
+      expect(isAssistantMatter(repoTask)).toBe(false);
+    } finally {
+      setAssistantName("Ownward");
+    }
+  });
+
+  test("isAssistantMatter 与历史合并：精准识别 TIS.ME 事卡与派发任务（含更早历史 recent），排除普通直派、外部接管、PR 与自动例行", () => {
+    const tisTask = item("tis-1", "running", { fromAssistant: true });
+    const tisThread = item("tis-1#2", "done", { kind: "thread", fromAssistant: true });
+    const askCard = item("as:u-1", "needs-you", { kind: "ask" });
+    const directTask = item("direct-1", "running");
+    const adoptedTask = item("adopt-1", "done", { title: "接管 agy：排查问题" });
+    const autoTask = item("auto-1", "done", { automated: true, fromAssistant: true });
+    const prCard = item("pr:ownward/internal#9", "needs-you", { kind: "pr" });
+
+    expect(isAssistantMatter(tisTask)).toBe(true);
+    expect(isAssistantMatter(tisThread)).toBe(true);
+    expect(isAssistantMatter(askCard)).toBe(true);
+    expect(isAssistantMatter(directTask)).toBe(false);
+    expect(isAssistantMatter(adoptedTask)).toBe(false);
+    expect(isAssistantMatter(autoTask)).toBe(false);
+    expect(isAssistantMatter(prCard)).toBe(false);
+
+    const pool = mergeSidebarPool(
+      [tisTask, directTask],
+      [
+        recentRow("tis-old", { fromAssistant: true, lastAt: 400 }),
+        recentRow("direct-old", { lastAt: 300 }),
+        recentRow("auto-old", { automated: true, fromAssistant: true, lastAt: 200 }),
+      ],
+      true,
+    );
+    const byId = Object.fromEntries(pool.map((x) => [x.id, isAssistantMatter(x)]));
+    expect(byId).toEqual({
+      "tis-1": true,
+      "direct-1": false,
+      "tis-old": true,
+      "direct-old": false,
+      "auto-old": false,
+    });
   });
 });

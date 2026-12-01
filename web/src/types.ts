@@ -41,6 +41,8 @@ export interface WorkItem {
   unjudged?: true;
   /** 后台定时职责 / V4 Shift 自动触发的任务 */
   automated?: true;
+  /** 来自 TIS.ME（主助手事卡）的事项 */
+  fromAssistant?: true;
 }
 export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string }
 
@@ -48,6 +50,7 @@ export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": n
 export interface DevRecentItem {
   id: string; project: string; title: string; askTitle: string; roleName?: string; roleId?: string; kind?: "role-main";
   automated?: true;
+  fromAssistant?: true;
   providerId: string; status: string; exitCode?: number; uncertain: boolean;
   runnerState: { pending: { toolName?: string; brief?: string }[]; turn: string };
   startedAt: string; lastAt: number; msgs: number; last: string;

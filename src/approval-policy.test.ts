@@ -44,6 +44,8 @@ describe("问人：合主干、发版、部署、对外、工作区外面、凭�
     ["make deploy", "部署"],
     ["./scripts/deploy-prod.sh", "部署"],
     ["own stage promote", "上生产"],
+    ["own stage --ship --ref feat/x", "上生产"],
+    ["bash scripts/stage.sh --ship --ref feat/x", "上生产"],
     ["lark-cli im +send --chat-id oc_x --text hi", "飞书"],
     ["cat .env", "凭据"],
     ["grep -n -i mongo .env", "凭据"],

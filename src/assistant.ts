@@ -319,6 +319,16 @@ export function setThreadArchived(threadId: string, archived = true, root = DATA
     map[id] = archivedAt;
   } else {
     delete map[id];
+    try {
+      const wf = join(root, "work-items.json");
+      if (existsSync(wf)) {
+        const parsed = JSON.parse(readFileSync(wf, "utf8"));
+        if (parsed && typeof parsed === "object" && parsed.seen && typeof parsed.seen === "object" && `as:${id}` in parsed.seen) {
+          delete parsed.seen[`as:${id}`];
+          writeFileSync(wf, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+        }
+      }
+    } catch { /* ignore seen unarchive sync failure */ }
   }
   ensureDir(join(root, "assistant"));
   writeFileSync(archivedFile(root), JSON.stringify(map, null, 2) + "\n", { mode: 0o600 });

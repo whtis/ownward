@@ -538,3 +538,74 @@ test("会话内 AGY ask_question：长方案正文保留在主对话、多题问
   const { navigate } = await import("../router.ts");
   navigate({ item: null, drawer: null, turn: null });
 });
+
+test("派任务与追问用户气泡：含附件前缀 + Markdown 多级列表/代码/标题/引用/链接安全渲染且分层，普通短消息保持紧凑自然换行", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t-md", dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  const imgUrl = `/api/session-image/t-md/${"a".repeat(64)}`;
+  const dispatchPrompt = [
+    "📎×1 背景：修复 **定时排期** 页样式（定位 `web/src/calendar/`） <script>alert(1)</script>：",
+    "",
+    "### 改造清单",
+    "1. **统一卡片壳**：保持圆角与细描边",
+    "   - 左侧：任务名称为主视觉",
+    "     - 长标题优雅截断",
+    "   - 右侧：固定操作区",
+    "2. **验证与验收**：",
+    "   - 运行 `./verify.sh`",
+    "",
+    "> 边界：仅在分支验证，见 [设计规范](https://example.com/design)",
+    "",
+    "```sh",
+    "bun test",
+    "```",
+  ].join("\n");
+  const msgs = [
+    { role: "user", text: dispatchPrompt, images: [imgUrl], ts: ts(0) },
+    { role: "assistant", text: "收到，开始处理。", ts: ts(5) },
+    { role: "user", text: "顺便看下窄屏间距\n谢谢", ts: ts(10) },
+    { role: "assistant", text: "窄屏也核验通过。", ts: ts(15) },
+  ];
+  const it = item("t-md", "done", { headline: "修复定时排期样式", conclusion: "窄屏也核验通过。" });
+  const root = await open("t-md", it, taskOf("t-md", { final: "窄屏也核验通过。" }), devOf(msgs), { drawer: "off" });
+
+  const userMsgs = [...root.querySelectorAll(".nx-chat .nx-msg[data-role='user']")];
+  expect(userMsgs).toHaveLength(2);
+
+  // 第一条（带图派发指令）：附件标记单独成行，正文走安全 Markdown，无裸符号与 XSS
+  const firstMine = userMsgs[0]!.querySelector(".nx-cv-mine")!;
+  const att = firstMine.querySelector(".nx-msg-att");
+  expect(att).not.toBeNull();
+  expect(att?.textContent).toBe("附件 ×1");
+  expect(att?.querySelector("svg")).not.toBeNull();
+
+  const md = firstMine.querySelector(".nx-md.nx-user-md")!;
+  expect(md).not.toBeNull();
+  expect(md.textContent?.startsWith("📎")).toBe(false);
+  expect(md.textContent).not.toContain("**");
+  expect(md.textContent).not.toContain("###");
+  expect(md.textContent).not.toContain("```");
+  expect(md.querySelector("script")).toBeNull();
+  expect(md.textContent).toContain("<script>alert(1)</script>");
+  expect(md.querySelector(".md-h3")?.textContent).toBe("改造清单");
+  expect([...md.querySelectorAll("strong")].map((x) => x.textContent)).toEqual(["定时排期", "统一卡片壳", "验证与验收"]);
+  expect([...md.querySelectorAll(":not(pre) > code")].map((x) => x.textContent)).toEqual(["web/src/calendar/", "./verify.sh"]);
+  expect(md.querySelector("pre.md-code")?.textContent).toBe("bun test");
+  expect(md.querySelector("blockquote")?.textContent).toContain("边界：仅在分支验证");
+  expect(md.querySelector('a[href="https://example.com/design"]')?.textContent).toBe("设计规范");
+  expect(md.querySelectorAll(".md > ol > li")).toHaveLength(2);
+  expect(md.querySelectorAll(".md > ol > li:first-child > ul > li")).toHaveLength(2);
+  expect(md.querySelectorAll(".md > ol > li:first-child > ul > li:first-child > ul > li")).toHaveLength(1);
+  expect(firstMine.querySelector(".nx-imgs img")?.getAttribute("src")).toBe(imgUrl);
+
+  // 第二条（普通短消息）：不画附件行与图片容器，自然换行保留且无多余空行间隔
+  const secondMine = userMsgs[1]!.querySelector(".nx-cv-mine")!;
+  expect(secondMine.querySelector(".nx-msg-att")).toBeNull();
+  expect(secondMine.querySelector(".nx-imgs")).toBeNull();
+  const shortParas = [...secondMine.querySelectorAll(".nx-user-md .md > .md-p")].map((x) => x.textContent);
+  expect(shortParas).toEqual(["顺便看下窄屏间距", "谢谢"]);
+  expect(secondMine.querySelectorAll(".nx-user-md .md-gap")).toHaveLength(0);
+
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});

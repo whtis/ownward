@@ -277,7 +277,7 @@ export function readCcMessages(path: string, after = 0): { messages: CcMessage[]
         continue;
       }
       const t = extractText(msg?.content).trim();
-      if (t) messages.push({ role: "assistant", text: t.slice(0, 4000), ts: e.timestamp });
+      if (t) messages.push({ role: "assistant", text: t.slice(0, 32_000), ts: e.timestamp });
       for (const c of Array.isArray(msg?.content) ? msg.content : []) {
         if (c?.type !== "tool_use") continue;
         // TodoWrite：还原成 TUI 那样的任务清单（✓ 完成 / ▶ 进行中 / ○ 待办），别当普通工具行丢显示
@@ -308,7 +308,7 @@ export function readCcMessages(path: string, after = 0): { messages: CcMessage[]
       if (prevReject && /^\[Request interrupted/.test(t)) { prevReject = false; continue; }
       prevReject = false;
       if (!t || isScaffold(e, t)) continue;
-      messages.push({ role: "user", text: t.slice(0, 4000), ts: e.timestamp });
+      messages.push({ role: "user", text: t.slice(0, 32_000), ts: e.timestamp });
     }
   }
   return { messages, offset, truncated };

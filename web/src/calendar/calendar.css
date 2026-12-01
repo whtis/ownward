@@ -67,8 +67,33 @@
 .nx-cal-detail p{font-size:13px;line-height:1.65;overflow-wrap:anywhere}
 .nx-cal-evidence{font:12px var(--font-mono)}
 .nx-cal-instruction{white-space:pre-wrap}
-.nx-cal-disabled{margin-top:20px;color:var(--text-secondary);font-size:13px}
-.nx-cal-disabled p{overflow-wrap:anywhere}
+/* 已停用的定时任务折叠卡片（与上方当日清单统一表面、圆角与细描边） */
+.nx-cal-disabled{margin-top:20px;border:1px solid var(--border-subtle);border-radius:var(--radius-panel);background:var(--surface-1);overflow:hidden}
+.nx-cal-disabled-head{display:flex;align-items:center;gap:8px;padding:13px 16px;list-style:none;cursor:pointer;user-select:none;font-size:13px;font-weight:600;line-height:1.35;color:var(--text-primary);transition:background-color 120ms ease}
+.nx-cal-disabled-head::-webkit-details-marker{display:none}
+.nx-cal-disabled-head::marker{content:""}
+.nx-cal-disabled-head:hover{background:var(--surface-hover)}
+.nx-cal-disabled-head:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.nx-cal-disabled-chev{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--text-tertiary);transition:transform 140ms ease,color 120ms ease}
+.nx-cal-disabled-chev svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.nx-cal-disabled-head:hover .nx-cal-disabled-chev{color:var(--text-secondary)}
+.nx-cal-disabled[open]>.nx-cal-disabled-head .nx-cal-disabled-chev{transform:rotate(90deg)}
+.nx-cal-disabled-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-disabled-count{flex:none;color:var(--text-tertiary);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+.nx-cal-disabled-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--border-subtle)}
+.nx-cal-disabled-row{display:grid;grid-template-columns:minmax(260px,1.4fr) minmax(220px,1fr) auto;column-gap:16px;row-gap:4px;align-items:center;min-height:50px;padding:9px 16px;border-top:1px solid var(--border-subtle);transition:background-color 120ms ease}
+.nx-cal-disabled-row:first-child{border-top:0}
+.nx-cal-disabled-row:hover{background:var(--surface-hover)}
+.nx-cal-disabled-main{display:flex;align-items:center;gap:8px;min-width:0}
+.nx-cal-disabled-name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:500;line-height:1.4;color:var(--text-primary)}
+.nx-cal-disabled-role{flex:0 0 auto;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-flex;align-items:center;height:20px;padding:0 7px;border-radius:5px;background:var(--surface-3);color:var(--text-secondary);font-size:11.5px;font-weight:400;line-height:1}
+.nx-cal-disabled-sched{display:flex;flex-direction:column;gap:2px;min-width:0}
+.nx-cal-disabled-human{font-size:12.5px;font-weight:450;line-height:1.35;color:var(--text-secondary);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-disabled-raw{font:11px/1.35 var(--font-mono);color:var(--text-tertiary);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nx-cal-disabled-acts{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;flex:none}
+.nx-cal-disabled-acts .nx-btn.sm{font-weight:500}
+.nx-cal-disabled-acts .nx-cal-disabled-edit{color:var(--text-secondary);border-color:var(--border-subtle);font-weight:400}
+.nx-cal-disabled-acts .nx-cal-disabled-edit:hover:not(:disabled){color:var(--text-primary);border-color:var(--border-default)}
 .nx-cal-error{margin:0;color:var(--danger);font-size:12.5px}
 
 /* 有壁纸时日历表面同样使用磨砂层次 */
@@ -76,13 +101,26 @@ html[data-wp] .nx-calendar .nx-cal-bar,
 html[data-wp] .nx-calendar .nx-cal-alerts,
 html[data-wp] .nx-calendar .nx-cal-grid,
 html[data-wp] .nx-calendar .nx-cal-day-list,
+html[data-wp] .nx-calendar .nx-cal-disabled,
 html[data-wp] .nx-calendar .nx-cal-detail{
   backdrop-filter:blur(16px) saturate(125%);
   -webkit-backdrop-filter:blur(16px) saturate(125%);
   border-color:color-mix(in srgb,var(--text-primary) 10%,transparent);
 }
 
+@media(max-width:1320px){
+  .nx-cal-body[data-detail=true] .nx-cal-disabled-row{grid-template-columns:minmax(0,1fr) auto}
+  .nx-cal-body[data-detail=true] .nx-cal-disabled-main{grid-column:1}
+  .nx-cal-body[data-detail=true] .nx-cal-disabled-sched{grid-column:1;flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:2px 8px}
+  .nx-cal-body[data-detail=true] .nx-cal-disabled-acts{grid-column:2;grid-row:1/3;align-self:center}
+}
 @media(max-width:1200px){.nx-cal-body[data-detail=true]{grid-template-columns:minmax(0,1fr)}.nx-cal-detail{grid-row:1}.nx-cal-grid.week .nx-cal-day{min-height:180px}}
+@media(max-width:920px){
+  .nx-cal-disabled-row{grid-template-columns:minmax(0,1fr) auto}
+  .nx-cal-disabled-main{grid-column:1}
+  .nx-cal-disabled-sched{grid-column:1;flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:2px 8px}
+  .nx-cal-disabled-acts{grid-column:2;grid-row:1/3;align-self:center}
+}
 @media(max-width:760px){
   .nx-cal-grid.week{display:flex;overflow-x:auto;scroll-snap-type:x mandatory}
   .nx-cal-grid.week .nx-cal-day{min-width:180px;flex:1;scroll-snap-align:start}
@@ -99,6 +137,13 @@ html[data-wp] .nx-calendar .nx-cal-detail{
   .nx-cal-entry{grid-template-columns:44px minmax(0,1fr);row-gap:4px;min-height:56px}
   .nx-cal-entry .nx-cal-status{grid-column:2;text-align:left}
   .nx-cal-move .nx-btn{min-width:44px;min-height:44px}
+  .nx-cal-disabled-head{min-height:44px;padding:12px 14px}
+  .nx-cal-disabled-row{grid-template-columns:minmax(0,1fr) auto;padding:10px 14px;row-gap:6px}
+  .nx-cal-disabled-main{grid-column:1/-1;flex-wrap:wrap;gap:4px 6px}
+  .nx-cal-disabled-name{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .nx-cal-disabled-sched{grid-column:1;flex-direction:column;align-items:flex-start;gap:2px}
+  .nx-cal-disabled-acts{grid-column:2;grid-row:2;align-self:center}
+  .nx-cal-disabled-acts .nx-btn.sm{min-height:36px;padding:0 10px}
 }
 
 .nx-cal-filters .nx-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}

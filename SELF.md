@@ -1,6 +1,6 @@
 # SELF.md — 给演进 agent 的 Ownward 自述
 
-你正在修改 Ownward 自己的代码。Ownward 是单人使用的个人工作台：daemon（bun/TS）+ web 工作台（`/` = 前端 `web/`，Preact + signals，Bun 打包）+ iOS / Android 客户端。你在一个隔离 worktree 里工作，改完必须通过 `./verify.sh` 才会被人工审批上线。
+你正在修改 Ownward 自己的代码。Ownward 是单人使用的个人工作台：daemon（bun/TS）+ web 工作台（`/` = 前端 `web/`，Preact + signals，Bun 打包）+ iOS / Android 客户端。你在一个隔离 worktree 里工作，改完提交后默认走 `own stage --ship --ref <当前分支>` 自动完成 4519 预发布冒烟验证并发布到生产（除非用户明确要求只停在预发布预览）。
 
 ## 架构一页纸（V4）
 
@@ -35,7 +35,7 @@
 
 移动端：`clients/ios/`（`clients/ios/README.md` 发版）、`clients/android/`（`clients/android/README.md` 发版）；与 web 的共享表（审批卡、工作列表、主助手、今日、来源、折叠、深链）见规则 12。
 
-改代码与上线：隔离 worktree 改 → `./verify.sh`（六步全绿）→ 提交合入主干（详见 `AGENTS.md`）。不知道某件事在哪，先查文末「新人索引」。
+改代码与上线：隔离 worktree 改并提交 → `own stage --ship --ref <分支>`（自动跑 `./verify.sh` + `:4519` 预发布 + 无头 Chrome `stage-smoke.ts` 冒烟 → 自动合入 `master` 并 `install.sh` 上生产；多 feature 并发规则详见 `AGENTS.md`）。不知道某件事在哪，先查文末「新人索引」。
 
 通用角色定时职责、按轮次候选记忆、外部机器人离线待审包和 Anthropic 兼容网关调用配置：见 `docs/role-automations.md`。
 
@@ -212,8 +212,9 @@ src/role-context.ts  角色记忆进任务的「信封」：拼在首条消息�
                      kernel 投影器换成一行 system(name=role) 提示，cc-sessions / transcript-history 拆掉再取标题与认领。
                      首条消息前面可能叠两层信封（角色记忆 + 用户的决定，顺序不定）：拆用 splitEnvelopes / stripRoleContext，别只认一层
 src/vault-sync.ts    vault git 兜底同步（vault.autoSync 开启时）：定期 commit+push 到远端，失败静默重试不阻塞
-src/routines.ts      周期职责：截止前聚合 vault inbox/feed 生成文档草稿 → 人审 → 派引擎任务用 lark-cli
-                     写进飞书文档对应格子；状态机 pending → draft(待审) → writing
+src/shift/           V4 统一 Shift 定时调度器（data/shifts.json，支持 at / every / cron+tz / dates 四种原语、
+                     isolated / persistent 会话、silent / announce / main 投递、休眠单次补跑、连续失败 5 次自动暂停、
+                     最近 30 条运行记录、日历视图投影及 shift_* MCP 工具；替代旧 routines 与 role-automations）
 src/schedules.ts     macOS 定时任务采集：launchd plist（plutil 转 JSON）+ crontab，运行态 launchctl list
 src/dispatch.ts      编码任务派发（terminal/claude-bg/codex-bg + worktree）
 src/task-outcome.ts  任务一个 run 收尾后的失败单口径（daemon reapOne 调）：0 结案 task-fail:<id>、130 / 143 人按的停只发 fyi、
@@ -341,8 +342,12 @@ src/contract/        前后端契约：Web / 移动端 / 飞书卡片共用的�
                      没有的从路由代码推导，可选性跟真实代码走）。shape.ts 是快照用的形状代数（只留键名和类型，不留内容）
 scripts/contract-snapshot.ts 契约快照（verify 第 7 步）：隔离的测试 daemon（空数据根 / 空配置根 / 临时 HOME / 桩命令）+ 真实写入函数
                      预置最小数据，逐个 GET 只读路由归约成形状，与 test/contract/*.shape.json 比对；--update 重写快照
-src/cli.ts           own CLI：status/test-notify/triage-now/heartbeat-now/logs/work/tasks/done
-scripts/stage-smoke.ts 前端页面无头冒烟（V3 时代的 scripts/stage.sh 与 ai.ownward.staging.* 已下线；本地隔离联调改用 bun scripts/dev-web.ts）。
+src/cli.ts           own CLI：status/stage/test-notify/triage-now/heartbeat-now/logs/work/tasks/done/worktrees/approvals/skills
+scripts/stage.sh     V4 预发布与自动发布编排（`own stage [--ref <分支>] [--reset] [--ship]`）：`$DEV/data/staging/.stage.lock` 并发排队互斥锁、
+                     并行分支自动对齐最新 `master` 合流、`verify.sh`、独立 `ai.ownward.staging.{runner,daemon}`（端口 4519）、API 探活、
+                     `stage-smoke.ts` 真 Chrome 冒烟；`--ship` / `promote` 自动快进生产 `master`、push、排空（生产 Runner 会话内免死锁移交 launchd）并跑 `install.sh`
+scripts/stage-config.ts 预发布安全配置生成：基于生产 `config.json` 覆盖端口 4519、隔离 `data/staging-vault` 与 `-staging` worktree，关闭通知/事件源/外发
+scripts/stage-smoke.ts 前端页面无头冒烟（`stage.sh` 第 6 步自动调用；单独本地联调可用 `bun scripts/dev-web.ts`）。
                      daemon 读到 prerelease.enabled 仍不起碰共享状态的后台任务——新加定时任务时想清楚它碰不碰共享状态（vault、~/.claude、飞书、调模型），碰就放进 if (!staging)
 src/util.ts          共用小工具 + 配置分层加载（config.default.json ← config.json 递归合并）
 src/paths.ts         vault 路径唯一真相：所有落盘目录从 config.vault.root 派生（scope 分流开关也在这）
@@ -694,8 +699,8 @@ AGENTS.md                  配置与进阶指南（面向配置 agent 与用户�
 | 一件事怎么投影？ | `src/work-items.ts`（判列 / 标题 / headline / family，用例 `src/work-items.test.ts`）→ `GET /api/work/items` + SSE `work`；详情 `src/work-item.ts` |
 | 决定怎么回给 agent？ | `src/kernel/approval/notices.ts record()` → `notice-envelope.ts`「【用户的决定】」→ `src/kernel/sessions/turn-notices.ts takeTurnNotices`（`KernelSessionService.submitTurn`、`src/pipeline-runner.ts` 调） |
 | 流水线节点从哪读？ | `prompts/pipelines/coding.js` 的 `export const phases`（`src/pipeline-engine.ts loadPipeline / pipelinePhases`）；节点视图 `src/pipeline.ts pipelineNodes`；配置 `config.json pipeline.coding` |
-| 前端怎么构建与联调？ | `bun run build:web`（只定义在 `src/release/web-build.ts`）；`bun scripts/dev-web.ts [端口]` 起隔离 daemon；改界面先读 `web/DESIGN.md`；验证是 verify 第 3 / 6 步 |
+| 前端怎么构建与联调？ | `bun run build:web`（`scripts/build-web.ts`）；改界面先读 `web/DESIGN.md`；验证是 `./verify.sh` 第 3 / 6 步 |
 | 移动端共享表在哪？ | 规则 12：如 `web/src/work/decision-model.test.ts` ↔ `android/.../DecisionModelTest.kt` ↔ `ios/OwnwardTests/DecisionModelTests.swift`；解码样例 `test/contract/payloads/` |
 | 契约怎么重拍？ | 改 `src/contract/` → `bun scripts/contract-snapshot.ts --update --payload` → 提交 `test/contract/`；前端手抄子集对拍 `test/contract/web-mirror.ts` |
-| 怎么上预发布与生产？ | `own stage --ref <分支>`（`scripts/stage.sh`，4519 + `scripts/stage-smoke.ts`）→ `own stage promote`；全流程 `AGENTS.md`「改代码流程」 |
+| 怎么上生产？ | 隔离 worktree 改完过 `./verify.sh` → 合入 `master` → 主仓库根目录执行 `bash install.sh`（见 `AGENTS.md`「改代码与发布流程」） |
 | 页面路由 / 静态文件在哪定？ | `src/server.ts webStaticRoute`（用例 `src/web-routes.test.ts`）；SSE 事件名 `SSE_EVENT_NAMES`，payload `src/contract/sse.ts` |

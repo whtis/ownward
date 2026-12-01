@@ -275,10 +275,11 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 /** 兼容 Web AgentState 的纯投影；正文只能由 journal payload loader 显式提供。 */
 /** usage payload 里进 kernel 会话状态 tokens 的键（claude 的 scope/input/output/context/contextWindow + codex 的缓存与推理输出）：其余新字段只进统计台账 */
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
+export const DEFAULT_MESSAGE_TEXT_LIMIT = 64_000;
 export class RunnerAgentStateProjector {
   private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
   private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
-  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = 6000) {
+  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
     this.messages.push(...structuredClone(initial));
     for (const m of initial) if (m.askUser?.id) this.seenAskToolIds.add(m.askUser.id);
   }
@@ -356,7 +357,7 @@ export class RunnerAgentStateProjector {
         this.pendingAskEcho = null; this.partial = ""; return;
       }
       this.pendingAskEcho = null;
-      if (text) this.messages.push({ role: "assistant", text, ts: at });
+      if (text) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
       this.partial = ""; return;
     }
     if (this.pendingAskEcho) {

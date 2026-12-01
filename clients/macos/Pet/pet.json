@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "achai-shopkeeper",
+  "name": "阿柴掌柜",
+  "description": "Ownward 看店柴犬掌柜阿柴（MVP 透明剪影 + 原生微动效，预留 Sprite Sheet 协议扩展位）",
+  "mode": "cutout",
+  "asset": "achai-cutout.png",
+  "canvas": {
+    "width": 512,
+    "height": 512
+  },
+  "states": {
+    "idle": {
+      "fps": 9,
+      "motion": "breathe",
+      "label": "看店中"
+    },
+    "running": {
+      "fps": 15,
+      "motion": "work",
+      "label": "办理中"
+    },
+    "waiting": {
+      "fps": 20,
+      "motion": "hop",
+      "label": "等你拍板"
+    },
+    "review": {
+      "fps": 12,
+      "motion": "nod",
+      "label": "有结果待看"
+    },
+    "failed": {
+      "fps": 18,
+      "motion": "shake",
+      "label": "有事项出错"
+    }
+  },
+  "spritesheet": null
+}

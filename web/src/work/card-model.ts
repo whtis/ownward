@@ -206,10 +206,19 @@ export function nowDoing(input: { plan?: { text: string; status: string }[]; las
  *  只认还画在对话里的段（更早的段被 segLimit 折掉了，就不算重复，卡里照旧给全文） */
 export function duplicateReplyIndex(body: string, model: Pick<ConvModel, "msgs" | "segs"> | null | undefined, visibleFrom = 0): number {
   const norm = (x: string) => x.replace(/\s+/g, " ").trim();
+  const stripMemo = (x: string) => x.replace(/\n[#*\s]*值得记住的[\s\S]*$/, "");
   const b = norm(body);
   if (!b || !model) return -1;
+  const clippedPrefix = b.endsWith("…") && b.length >= 200 ? norm(b.slice(0, -1)) : "";
+  const same = (raw: string) => {
+    const full = norm(raw);
+    if (!full) return false;
+    if (full === b || norm(stripMemo(raw)) === b) return true;
+    if (b.length >= 1000 && full.startsWith(b)) return true;
+    return !!clippedPrefix && full.startsWith(clippedPrefix);
+  };
   for (let k = model.segs.length - 1; k >= Math.max(0, visibleFrom); k--) {
-    const hit = [...model.segs[k].main].reverse().find((i) => model.msgs[i]?.role === "assistant" && norm(model.msgs[i].text || "") === b);
+    const hit = [...model.segs[k].main].reverse().find((i) => model.msgs[i]?.role === "assistant" && same(model.msgs[i].text || ""));
     if (hit !== undefined) return hit;
   }
   return -1;

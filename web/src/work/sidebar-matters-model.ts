@@ -3,7 +3,7 @@
 // - 项目视角：原地二级折叠组（按最近活跃排序，点击展开/折叠）；
 // - 当前选中事项保底可见：深链 / ⌘K / 今日页跳进折叠组或更早历史时，精准定位所在组并确保激活行可见。
 import type { DevRecentItem } from "../types.ts";
-import { bucketOf, headlineOf, mergeAll, NO_PROJECT, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
+import { bucketOf, headlineOf, mergeAll, NO_PROJECT, projectOf, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
 
 export const SIDEBAR_PAGE_SIZE = 20;
 
@@ -32,23 +32,38 @@ const BUCKET_ORDER: Record<Bucket, number> = {
 
 const byTimeDesc = (a: WorkItemX, b: WorkItemX) => (b.lastAt || 0) - (a.lastAt || 0);
 
+/** 是否来自 TIS.ME（主助手事卡）：主助手事卡本身（kind=ask）或由主助手派发/关联跟进的普通事项（排除自动例行） */
+export function isAssistantMatter(it: Pick<WorkItemX, "kind" | "fromAssistant" | "automated">): boolean {
+  if (it.automated) return false;
+  return it.kind === "ask" || it.fromAssistant === true;
+}
+
 const validMatter = (it: WorkItemX, isArchived?: (id: string, lastAt: number) => boolean): boolean => {
-  if (it.kind === "ask") return false;
   if (headlineOf(it).startsWith("<ownward-")) return false;
   if (isArchived?.(it.links?.sessionId || it.id, it.lastAt || 0)) return false;
   return true;
 };
 
-/** 合并看板（3 天内）与按需拉取的 /api/dev/recent（排除 role-main 长期壳），并保底补入当前深链选中的未归档事项 */
+/** 合并看板（3 天内）与按需拉取的 /api/dev/recent（排除 role-main 长期壳）及更早的主助手未派发事卡，并保底补入当前深链选中的未归档事项 */
 export function mergeSidebarPool(
   board: readonly WorkItemX[],
   recentRows: readonly DevRecentItem[],
   includeHistory: boolean,
   selected?: WorkItemX | null,
   isArchived?: (id: string, lastAt: number) => boolean,
+  olderAskItems?: readonly WorkItemX[],
 ): WorkItemX[] {
   const cleanRecent = includeHistory ? recentRows.filter((r) => r.kind !== "role-main") : [];
   const merged = (includeHistory && cleanRecent.length > 0 ? mergeAll([...board], cleanRecent) : [...board]) as WorkItemX[];
+  if (includeHistory && olderAskItems?.length) {
+    const existingIds = new Set(merged.map((it) => it.id));
+    for (const ask of olderAskItems) {
+      if (!existingIds.has(ask.id)) {
+        existingIds.add(ask.id);
+        merged.push(ask);
+      }
+    }
+  }
   const pool = merged.filter((it) => validMatter(it, isArchived));
   if (selected && validMatter(selected, isArchived) && !pool.some((it) => it.id === selected.id)) {
     pool.push(selected);
@@ -166,7 +181,7 @@ export function buildProjectSidebarGroups(
 
   const byGroup = new Map<string, WorkItemX[]>();
   for (const it of combined) {
-    const name = it.who?.project || NO_PROJECT;
+    const name = projectOf(it);
     let list = byGroup.get(name);
     if (!list) { list = []; byGroup.set(name, list); }
     list.push(it);

@@ -136,6 +136,23 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       },
     ]);
     expect((await provider.readHistory({ nativeRef: "missing" }))[0]).toMatchObject({ role: "system", name: "history" });
+
+    // compact transcript.jsonl 标了 truncated_fields:["content"] 时，自动从同目录 transcript_full.jsonl 取回完整超长正文
+    const fullDir = join(home, ".gemini", "antigravity-cli", "brain", "conv-full", ".system_generated", "logs");
+    mkdirSync(fullDir, { recursive: true });
+    const fullAnswer = `${"长核查正文。".repeat(1100)}尾部完整保留`;
+    writeFileSync(join(fullDir, "transcript.jsonl"), JSON.stringify({
+      step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-01T07:40:39Z",
+      content: "长核查正文。\n<truncated 5000 bytes>\n尾部完整保留",
+      truncated_fields: ["content"],
+    }) + "\n");
+    writeFileSync(join(fullDir, "transcript_full.jsonl"), JSON.stringify({
+      step_index: 4, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-01T07:40:39Z",
+      content: fullAnswer,
+    }) + "\n");
+    expect(await provider.readHistory({ nativeRef: "conv-full" })).toEqual([
+      { role: "assistant", text: fullAnswer, ts: "2026-12-01T07:40:39Z" },
+    ]);
   });
 
 

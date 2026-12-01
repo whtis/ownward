@@ -17,6 +17,12 @@ export async function routeShifts(req: Request, url: URL, ctx: ShiftRouteContext
     return json({ ok: true, shifts: shiftService().list() });
   }
 
+  const getItemMatch = /^\/api\/shifts\/([A-Za-z0-9_-]{3,40})$/.exec(p);
+  if (req.method === "GET" && getItemMatch) {
+    const job = shiftService().get(getItemMatch[1]!);
+    return job ? json({ ok: true, shift: job }) : json({ ok: false, msg: "找不到该定时任务" }, 404);
+  }
+
   const deny = ctx.humanWriteDenial?.() ?? null;
   if (deny) return json({ ok: false, msg: deny, errorCode: "HUMAN_ONLY" }, 403);
 

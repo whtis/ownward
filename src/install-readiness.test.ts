@@ -29,7 +29,6 @@ describe("V4 fresh-machine install & single-CLI readiness", () => {
     for (const file of filesToScan) {
       const content = readFileSync(file, "utf8");
       expect(content, `${file} references deleted src/release/`).not.toContain("src/release/");
-      expect(content, `${file} references deleted scripts/stage.sh`).not.toContain("scripts/stage.sh");
       expect(content, `${file} references deleted /api/system/runtime-health`).not.toContain("/api/system/runtime-health");
       expect(content, `${file} references deleted install-release.sh`).not.toContain("install-release.sh");
       expect(content, `${file} references deleted lib-cold-start.sh`).not.toContain("lib-cold-start.sh");
@@ -42,9 +41,10 @@ describe("V4 fresh-machine install & single-CLI readiness", () => {
     }
 
     const cliSource = readFileSync(join(REPO_ROOT, "src", "cli.ts"), "utf8");
-    expect(cliSource).not.toContain("scripts/stage.sh");
-    expect(cliSource).not.toContain('"stage.sh"');
+    expect(cliSource).toContain('"stage.sh"');
     expect(cliSource).not.toContain("src/release/");
+    expect(existsSync(join(REPO_ROOT, "scripts", "stage.sh"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "scripts", "stage-config.ts"))).toBe(true);
 
     const shFiles = filesToScan.filter((f) => f.endsWith(".sh"));
     const syntax = Bun.spawnSync(["bash", "-n", ...shFiles], { cwd: REPO_ROOT });

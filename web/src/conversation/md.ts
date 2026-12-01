@@ -30,16 +30,56 @@ function inline(raw: string): string {
   return s.replace(/\u0000(\d+)\u0000/g, (_, n: string) => `<code>${codes[+n]}</code>`);
 }
 
-/** 覆盖：粗斜体、行内代码、链接、围栏代码块（没闭合就吃到结尾——流式输出常见半截块）、表格、有序/无序列表、标题、分隔线、引用 */
+const LIST_RE = /^([ \t]*)([-*+]|\d+[.)])\s+(.*)$/;
+function listLine(s: string) {
+  const m = LIST_RE.exec(s);
+  return m ? { indent: m[1].replace(/\t/g, "  ").length, ordered: /^\d/.test(m[2]), start: parseInt(m[2], 10) || 1, body: m[3] } : null;
+}
+
+/** 拆出服务端给带图用户消息前置的「📎×N」标记，让界面单独渲染附件元信息行并与正文留出层次间距 */
+const ATTACH_PREFIX_RE = /^📎\s*×\s*(\d+)(?:[ \t]+|\r?\n|$)/;
+export function splitUserText(raw: unknown): { attachments: number; body: string } {
+  const s = String(raw ?? "");
+  const m = ATTACH_PREFIX_RE.exec(s);
+  if (!m) return { attachments: 0, body: s };
+  return { attachments: Number(m[1]) || 0, body: s.slice(m[0].length).replace(/^(?:[ \t]*\r?\n)+/, "") };
+}
+
+/** 覆盖：粗斜体、行内代码、链接、围栏代码块（没闭合就吃到结尾——流式输出常见半截块）、表格、有序/无序及嵌套列表、标题、分隔线、引用 */
 export function mdHtml(src: unknown): string {
   const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
+  const parseList = (minIndent: number): string => {
+    const first = listLine(lines[i])!;
+    const base = first.indent, ordered = first.ordered, startAttr = ordered && first.start !== 1 ? ` start="${first.start}"` : "";
+    const items: string[] = [];
+    while (i < lines.length) {
+      const cur = listLine(lines[i]);
+      if (!cur || cur.indent < minIndent) break;
+      if (cur.indent > base) {
+        const sub = parseList(base + 1);
+        if (items.length) items[items.length - 1] = `${items[items.length - 1].slice(0, -5)}${sub}</li>`;
+        else items.push(`<li>${sub}</li>`);
+        continue;
+      }
+      if (cur.ordered !== ordered) break;
+      i++;
+      let inner = inline(cur.body);
+      while (i < lines.length) {
+        const next = listLine(lines[i]);
+        if (!next || next.indent <= cur.indent) break;
+        inner += parseList(cur.indent + 1);
+      }
+      items.push(`<li>${inner}</li>`);
+    }
+    return ordered ? `<ol${startAttr}>${items.join("")}</ol>` : `<ul>${items.join("")}</ul>`;
+  };
   while (i < lines.length) {
     const l = lines[i];
-    if (/^```/.test(l)) {
+    if (/^\s*```/.test(l)) {
       const buf: string[] = [];
-      for (i++; i < lines.length && !/^```/.test(lines[i]); i++) buf.push(lines[i]);
+      for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) buf.push(lines[i]);
       i++;
       out.push(`<pre class="md-code">${esc(buf.join("\n"))}</pre>`);
     } else if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
@@ -48,19 +88,16 @@ export function mdHtml(src: unknown): string {
       const cells = (r: string) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
       out.push(`<div class="md-tablewrap"><table><thead><tr>${cells(rows[0]).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${
         rows.slice(2).map((r) => `<tr>${cells(r).map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
-    } else if (/^\s*([-*+]|\d+[.)])\s+/.test(l)) {
-      const ordered = /^\s*\d/.test(l), items: string[] = [];
-      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i]))
-        items.push(`<li>${inline(lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, ""))}</li>`);
-      out.push(ordered ? `<ol>${items.join("")}</ol>` : `<ul>${items.join("")}</ul>`);
+    } else if (listLine(l)) {
+      out.push(parseList(0));
     } else if (/^\s*>\s?/.test(l)) {
       const buf: string[] = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(inline(lines[i++].replace(/^\s*>\s?/, "")));
       out.push(`<blockquote>${buf.join("<br>")}</blockquote>`);
     } else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l)) { out.push("<hr>"); i++; }
-    else if (/^#{1,4}\s+/.test(l)) {
-      const h = l.match(/^(#{1,4})\s+(.*)/)!;
-      out.push(`<div class="md-h${h[1].length}">${inline(h[2])}</div>`); i++;
+    else if (/^\s*#{1,6}\s+/.test(l)) {
+      const h = l.match(/^\s*(#{1,6})\s+(.*)/)!;
+      out.push(`<div class="md-h${Math.min(h[1].length, 4)}">${inline(h[2])}</div>`); i++;
     } else if (!l.trim()) {
       if (out[out.length - 1] !== `<div class="md-gap"></div>`) out.push(`<div class="md-gap"></div>`);
       i++;

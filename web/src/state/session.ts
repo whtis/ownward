@@ -9,16 +9,26 @@ import type { DevMessages } from "../types.ts";
 
 export const MSG_PAGE = 1000;
 export const SEG_PAGE = 60;
+const SESSION_CACHE_LIMIT = 12;
 
 export type SessionState = { id: string; dev: DevMessages | null; error: string; loadedAt: number };
 export const session = signal<SessionState | null>(null);
 /** 主对话铺最后几段（「显示更早」每次加一页）；换会话归位 */
 export const segLimit = signal(SEG_PAGE);
 
+type CachedSession = { dev: DevMessages; sig: string; loadedAt: number };
+const sessionCache = new Map<string, CachedSession>();
+function cacheSession(id: string, entry: CachedSession) {
+  sessionCache.delete(id);
+  sessionCache.set(id, entry);
+  while (sessionCache.size > SESSION_CACHE_LIMIT) sessionCache.delete(sessionCache.keys().next().value!);
+}
+
 let curId = "", tail = MSG_PAGE, lastSig = "", timer: ReturnType<typeof setTimeout> | undefined, inflight = false, stash: DevMessages | null = null;
+let inFlightCtrl: AbortController | null = null, pollSeq = 0;
 let composing = false;
 
-if (typeof document !== "undefined") {
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("compositionstart", () => { composing = true; }, true);
   document.addEventListener("compositionend", () => {
     composing = false;
@@ -32,39 +42,59 @@ function schedule() {
   const dev = session.value?.dev, running = dev?.turn === "running";
   // 有一条还没判完的审批（decisionId 还是空的）：每 2s 跟一次，判完就能答（不管轮次在不在跑）
   const judging = (dev?.pending || []).some((p) => !p.decisionId);
-  timer = setTimeout(() => void poll(false), running || judging ? 2_000 : document.hidden ? 30_000 : 10_000);
+  timer = setTimeout(() => void poll(false), running || judging ? 2_000 : (typeof document !== "undefined" && document.hidden) ? 30_000 : 10_000);
 }
 
 async function poll(force: boolean) {
   const id = curId;
   if (!id) return;
-  if (inflight) { if (force) setTimeout(() => void poll(true), 250); return; }
+  if (inflight) {
+    if (!force) return;
+    inFlightCtrl?.abort();
+    inFlightCtrl = null;
+    inflight = false;
+  }
+  const mine = ++pollSeq;
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  inFlightCtrl = ctrl;
   inflight = true;
   try {
-    const dev = await getJSON<DevMessages>(`/api/dev/messages?id=${encodeURIComponent(id)}&tail=${tail}`);
-    if (id !== curId) return;
+    const dev = await getJSON<DevMessages>(`/api/dev/messages?id=${encodeURIComponent(id)}&tail=${tail}`, ctrl ? { signal: ctrl.signal } : {});
+    if (mine !== pollSeq || id !== curId) return;
     const sig = JSON.stringify(dev);
+    const now = Date.now();
+    cacheSession(id, { dev, sig, loadedAt: now });
     if (!force && sig === lastSig && !session.value?.error) return;
+    if (sig === lastSig && session.value?.id === id && session.value.dev && !session.value.error) return;
     lastSig = sig;
     if (composing) { stash = dev; return; }
-    session.value = { id, dev, error: "", loadedAt: Date.now() };
+    session.value = { id, dev, error: "", loadedAt: now };
   } catch (e) {
-    if (id !== curId) return;
+    if (mine !== pollSeq || id !== curId || (e as ApiError)?.kind === "aborted") return;
     // 拉不到但手里已经有这个会话：别把整页换成错误，挂一句「下面是上一次拿到的内容」
     const prev = session.value?.id === id ? session.value.dev : null;
     session.value = { id, dev: prev, error: (e as ApiError).message || "会话详情暂时无法载入", loadedAt: session.value?.loadedAt || 0 };
   } finally {
-    inflight = false;
-    if (id === curId) schedule();
+    if (mine === pollSeq) {
+      inflight = false;
+      if (inFlightCtrl === ctrl) inFlightCtrl = null;
+      if (id === curId) schedule();
+    }
   }
 }
 
 /** 换会话（"" = 不看任何会话，停轮询）。同一个会话重复调用不重置 */
 export function watchSession(id: string) {
   if (id === curId) return;
-  curId = id; tail = MSG_PAGE; lastSig = ""; stash = null; segLimit.value = SEG_PAGE;
+  curId = id; tail = MSG_PAGE; stash = null; segLimit.value = SEG_PAGE;
   clearTimeout(timer);
-  session.value = id ? { id, dev: null, error: "", loadedAt: 0 } : null;
+  inFlightCtrl?.abort();
+  inFlightCtrl = null;
+  inflight = false;
+  ++pollSeq;
+  const cached = id ? sessionCache.get(id) : undefined;
+  lastSig = cached?.sig || "";
+  session.value = id ? { id, dev: cached?.dev ?? null, error: "", loadedAt: cached?.loadedAt ?? 0 } : null;
   if (id) void poll(true);
 }
 
@@ -77,4 +107,6 @@ export function showEarlier(totalSegs: number) {
   if ((session.value?.dev?.omitted || 0) > 0) { tail += MSG_PAGE; void poll(true); }
 }
 
-addEventListener("visibilitychange", () => { if (!document.hidden && curId) void poll(false); });
+if (typeof addEventListener === "function") {
+  addEventListener("visibilitychange", () => { if (typeof document !== "undefined" && !document.hidden && curId) void poll(false); });
+}

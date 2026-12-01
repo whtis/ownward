@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, statSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { SessionRepository, SessionRepositoryError, type SessionProviderId, type SessionRecord } from "../../sessions/repository.ts";
 import { readRunJournalStrict, reduceRuns } from "../../runs/repository.ts";
@@ -71,12 +71,49 @@ const ACTIVE_QUEUE_DRAINS = new Map<string, Promise<void>>();
 export const SESSION_STATE_CACHE_LIMIT=256;
 /** 常驻投影器条数（每个持有该会话全部消息，大会话几 MB）；输入 blob 缓存上限（命令文本，很小）。 */
 const PROJECTION_CACHE_LIMIT=64,INPUT_CACHE_LIMIT=5000;
+/** 磁盘投影快照：中大会话（>=100 事件）空闲/终态时持久化投影结果，冷读/重启后 signature 一致直接命中，避免同步重放上万个 payload blob。 */
+export const DISK_PROJECTION_MIN_EVENTS = 100;
+const DISK_PROJECTION_VERSION = 1;
+function diskProjectionFile(dataRoot: string, sessionId: string): string {
+  const key = new Bun.CryptoHasher("sha256").update(sessionId).digest("hex");
+  return join(dataRoot, "runner", "projection-cache", `${key}.json`);
+}
+function readDiskProjection(dataRoot: string, sessionId: string, signature: string): KernelSessionState | null {
+  const file = diskProjectionFile(dataRoot, sessionId);
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { v?: number; signature?: string; state?: KernelSessionState };
+    if (parsed?.v !== DISK_PROJECTION_VERSION || parsed.signature !== signature || !parsed.state || !Array.isArray(parsed.state.messages)) return null;
+    return parsed.state;
+  } catch {
+    return null;
+  }
+}
+function writeDiskProjection(dataRoot: string, sessionId: string, signature: string, state: KernelSessionState): void {
+  try {
+    const file = diskProjectionFile(dataRoot, sessionId);
+    const dir = join(dataRoot, "runner", "projection-cache");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ v: DISK_PROJECTION_VERSION, signature, state }), { mode: 0o600 });
+    try { renameSync(tmp, file); } catch { try { unlinkSync(tmp); } catch {} }
+  } catch { /* 派生缓存写失败不影响主路径 */ }
+}
 function runnerJournalSignature(dataRoot:string):string{return["events.jsonl","commands.jsonl"].map(name=>{try{const st=statSync(join(dataRoot,"runner",name));return`${st.size}:${st.mtimeMs}`;}catch{return"0:0";}}).join("|");}
 export type RunnerSnapshot={journal:RunnerEventJournal;events:RunnerEventRecord[];commands:Map<string,RunnerCommandRecord>;commandsBySession?:Map<string,RunnerCommandRecord[]>;approvalsBySession?:Map<string,{requestId:string;at:string}[]>;signature:string;bySession:Map<string,RunnerEventRecord[]>};
 function bucketBySession(events:readonly RunnerEventRecord[]):{bySession:Map<string,RunnerEventRecord[]>;approvalsBySession:Map<string,{requestId:string;at:string}[]>}{const bySession=new Map<string,RunnerEventRecord[]>(),approvalsBySession=new Map<string,{requestId:string;at:string}[]>();for(const event of events){const list=bySession.get(event.sessionId);if(list)list.push(event);else bySession.set(event.sessionId,[event]);if(event.type==="approval-requested"&&typeof event.approvalRequestId==="string"){const reqs=approvalsBySession.get(event.sessionId);const item={requestId:event.approvalRequestId,at:String(event.at??"")};if(reqs)reqs.push(item);else approvalsBySession.set(event.sessionId,[item]);}}return{bySession,approvalsBySession};}
 function bucketCommandsBySession(commands:Iterable<RunnerCommandRecord>):Map<string,RunnerCommandRecord[]>{const map=new Map<string,RunnerCommandRecord[]>();for(const command of commands){const list=map.get(command.sessionId);if(list)list.push(command);else map.set(command.sessionId,[command]);}return map;}
-/** 一次读稳整个 runner journal（读前后指纹一致才算稳），顺手按会话分桶——批量投影/索引扫描每个会话时不必各自重扫全部事件与命令。 */
-export function readStableRunnerSnapshot(dataRoot:string,afterRead:()=>void=()=>{}):RunnerSnapshot{let last:RunnerSnapshot|undefined;for(let attempt=0;attempt<3;attempt++){const before=runnerJournalSignature(dataRoot),journal=new RunnerEventJournal(dataRoot),events=journal.readStrict(),commands=new Map(new RunnerCommandJournal(dataRoot).readStrict().map(command=>[command.commandId,command]));afterRead();const after=runnerJournalSignature(dataRoot);const{bySession,approvalsBySession}=bucketBySession(events);last={journal,events,commands,commandsBySession:bucketCommandsBySession(commands.values()),approvalsBySession,signature:`${after}|seq:${events.at(-1)?.sequence??0}|events:${events.length}|commands:${commands.size}`,bySession};if(before===after)return last;}return{...last!,signature:`unstable:${crypto.randomUUID()}:${last!.signature}`};}
+const stableSnapshotCache = new Map<string, { fileSig: string; snapshot: RunnerSnapshot }>();
+export function clearStableRunnerSnapshotCache(dataRoot?: string): void {
+  if (dataRoot === undefined) stableSnapshotCache.clear();
+  else stableSnapshotCache.delete(dataRoot);
+}
+/** 一次读稳整个 runner journal（读前后指纹一致才算稳），顺手按会话分桶——批量投影/索引扫描每个会话时不必各自重扫全部事件与命令。
+ *  events.jsonl / commands.jsonl 文件指纹未变时直接复用上次稳定快照，避免 5s 周期 sweep 反复全量解析上万行 journal。 */
+export function readStableRunnerSnapshot(dataRoot:string,afterRead?:()=>void):RunnerSnapshot{
+  if(!afterRead){const sig=runnerJournalSignature(dataRoot),cached=stableSnapshotCache.get(dataRoot);if(cached&&cached.fileSig===sig)return cached.snapshot;}
+  let last:RunnerSnapshot|undefined;for(let attempt=0;attempt<3;attempt++){const before=runnerJournalSignature(dataRoot),journal=new RunnerEventJournal(dataRoot),events=journal.readStrict(),commands=new Map(new RunnerCommandJournal(dataRoot).readStrict().map(command=>[command.commandId,command]));afterRead?.();const after=runnerJournalSignature(dataRoot);const{bySession,approvalsBySession}=bucketBySession(events);last={journal,events,commands,commandsBySession:bucketCommandsBySession(commands.values()),approvalsBySession,signature:`${after}|seq:${events.at(-1)?.sequence??0}|events:${events.length}|commands:${commands.size}`,bySession};if(before===after){if(!afterRead)stableSnapshotCache.set(dataRoot,{fileSig:after,snapshot:last});return last;}}return{...last!,signature:`unstable:${crypto.randomUUID()}:${last!.signature}`};
+}
 class StateLru<K,V> extends Map<K,V>{constructor(private readonly limit:number=SESSION_STATE_CACHE_LIMIT){super();}override get(key:K){const value=super.get(key);if(value!==undefined){super.delete(key);super.set(key,value);}return value;}override set(key:K,value:V){super.delete(key);super.set(key,value);while(this.size>this.limit)super.delete(this.keys().next().value!);return this;}}
 type LiveProjection={projector:RunnerAgentStateProjector;holder:{commands:ReadonlyMap<string,RunnerCommandRecord>};applied:number;lastEventId:string;historyKey:string;archiveKey:string;resetCommandId?:string};
 export function shellQuote(value: string): string { return `'${value.replaceAll("'", `'\"'\"'`)}'`; }
@@ -122,6 +159,7 @@ export function mergeExternalHistory(
 export class KernelSessionService implements SessionService {
   private readonly repo: SessionRepository; private readonly runner: RunnerSessionConsumer; private readonly bridge: SessionRunnerBridgeStore; private readonly queue: SessionInputQueueStore;
   private readonly stateCache = new StateLru<string, { signature: string; state: KernelSessionState }>();
+  private readonly inflightStates = new Map<string, Promise<KernelSessionState>>();
   private readonly projections = new StateLru<string, LiveProjection>(PROJECTION_CACHE_LIMIT);
   private readonly archiveMemo = new StateLru<string, { archiveKey: string; events: RunnerEventRecord[] }>(PROJECTION_CACHE_LIMIT);
   private readonly inputCache = new Map<string, string | undefined>();
@@ -457,6 +495,15 @@ export class KernelSessionService implements SessionService {
     const signature = this.sessionSignature(s, events, commands, snapshot);
     const cached = this.stateCache.get(s.id);
     if (cached?.signature === signature) return { signature, state: this.withRecordLease(s, structuredClone(cached.state)) };
+    const diskSig = `${signature}|m:${s.model ?? ""}|e:${s.effort ?? ""}|a:${s.access ?? ""}|p:${s.providerId}|r:${s.nativeRef ?? ""}|c:${s.cwd}`;
+    if (events.length >= DISK_PROJECTION_MIN_EVENTS) {
+      const fromDisk = readDiskProjection(this.dataRoot, s.id, diskSig);
+      if (fromDisk) {
+        this.withRecordLease(s, fromDisk);
+        this.stateCache.set(s.id, { signature, state: structuredClone(fromDisk) });
+        return { signature, state: fromDisk };
+      }
+    }
     // 增量投影：同一会话的投影器常驻，只 apply 新到的事件；初始历史 / 归档文件 / 重置点变了才整个重建。
     // 以前每次缓存失效都新建投影器从头重放全部事件（每条 payload blob 读盘 + sha256），活跃会话被网页
     // 2.5s 轮询一次就重放一次。
@@ -483,6 +530,9 @@ const shown=said;
 inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?`📎×${images.length}${shown?` ${shown}`:""}`:shown,ts:command.acceptedAt,...(images.length?{images}:{})});}state.messages=[...state.messages,...inputs].sort((a,b)=>(Date.parse(a.ts||"")||0)-(Date.parse(b.ts||"")||0));const resume=!s.archive&&s.nativeRef?resumeFor(s,s.nativeRef):null;Object.assign(state,{resume,fullAccess:s.access==="full-access"||s.access==="bypass"});
     this.withRecordLease(s, state);
     this.stateCache.set(s.id, { signature, state: structuredClone(state) });
+    if (events.length >= DISK_PROJECTION_MIN_EVENTS && state.turn !== "running") {
+      writeDiskProjection(this.dataRoot, s.id, diskSig, state);
+    }
     return { signature, state };
   }
   /** 输入权租约与 Provider 身份不是事件推导出来的，是 Session 记录的即时投影。投影器捕获的是
@@ -509,7 +559,16 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     return{...current,messages:projected,lineage,...(s.handoff?.predecessorId?{handoff:{predecessorId:s.handoff.predecessorId,at:s.handoff.at,...(s.handoff.reason?{reason:s.handoff.reason}:{}),currentProviderId:s.providerId}}:{})};
   }
   async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();if(this.mode!=="runner") this.legacyRemoved();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.archivedState(s));continue;}if(s.isolated){out.set(id,this.isolatedState(s));continue;}await this.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(this.taskId(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot));return out;}
-  async state(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);if(this.mode!=="runner") return this.legacyRemoved();let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));return this.projectHandoffChain(s,this.runnerState(s));}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);return{...this.projectHandoffChain(s,this.runnerState(s)),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
+  async state(id:string):Promise<KernelSessionState>{
+    const existing = this.inflightStates.get(id);
+    if (existing) return structuredClone(await existing);
+    const pending = this.loadState(id).finally(() => {
+      if (this.inflightStates.get(id) === pending) this.inflightStates.delete(id);
+    });
+    this.inflightStates.set(id, pending);
+    return await pending;
+  }
+  private async loadState(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);if(this.mode!=="runner") return this.legacyRemoved();let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));return this.projectHandoffChain(s,this.runnerState(s));}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);return{...this.projectHandoffChain(s,this.runnerState(s)),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
   private async syncExternalHistory(s: SessionRecord): Promise<boolean> {
     if (!s.nativeRef) return false;
     const nativeMessages = await this.runner.readHistory({

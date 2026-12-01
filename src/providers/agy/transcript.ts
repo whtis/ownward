@@ -5,8 +5,22 @@ import { userHome } from "../../host-homes.ts";
 import type { RunnerHistoryMessage } from "../../runner/server.ts";
 import { stripRoleContext } from "../../role-context.ts";
 
-const MAX_READ_BYTES = 8 * 1024 * 1024, MAX_MESSAGES = 100, MAX_TEXT = 2000;
+const MAX_READ_BYTES = 8 * 1024 * 1024, MAX_MESSAGES = 100, MAX_TEXT = 32_000, MAX_HISTORY_BYTES = 768 * 1024;
 const marker = (text: string): RunnerHistoryMessage[] => [{ role: "system", name: "history", text }];
+
+function trimHistoryByBytes(messages: RunnerHistoryMessage[]): RunnerHistoryMessage[] {
+  const recent = messages.slice(-MAX_MESSAGES);
+  const kept: RunnerHistoryMessage[] = [];
+  let used = 2;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const item = recent[i]!;
+    const bytes = Buffer.byteLength(JSON.stringify(item)) + 2;
+    if (kept.length > 0 && used + bytes > MAX_HISTORY_BYTES) break;
+    kept.push(item);
+    used += bytes;
+  }
+  return kept.reverse();
+}
 
 function chunk(path: string, from: number, length: number): string {
   const fd = openSync(path, "r");
@@ -33,23 +47,48 @@ export function unwrapAgyUserContent(raw: string): string {
   return stripRoleContext(body).trim();
 }
 
+export function loadAgyFullContentByStep(fullPath: string, maxBytes = MAX_READ_BYTES): Map<number, string> {
+  const map = new Map<number, string>();
+  if (!existsSync(fullPath)) return map;
+  try {
+    for (const line of boundedLines(fullPath, maxBytes)) {
+      try {
+        const e = JSON.parse(line);
+        if (Number.isInteger(e?.step_index) && typeof e?.content === "string") map.set(e.step_index, e.content);
+      } catch { /* ignore malformed lines in full transcript */ }
+    }
+  } catch { /* fallback to compact transcript */ }
+  return map;
+}
+
 export function readAgyTranscript(nativeRef: string, home = userHome()): RunnerHistoryMessage[] {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(nativeRef) || nativeRef.includes("..")) throw new Error("Antigravity nativeRef 非法");
   try {
-    const path = join(home, ".gemini", "antigravity-cli", "brain", nativeRef, ".system_generated", "logs", "transcript.jsonl");
+    const logDir = join(home, ".gemini", "antigravity-cli", "brain", nativeRef, ".system_generated", "logs");
+    const path = join(logDir, "transcript.jsonl");
     if (!existsSync(path)) throw new Error("原生 transcript 不存在");
     const out: RunnerHistoryMessage[] = [];
+    let fullByStep: Map<number, string> | null = null;
+    const resolveContent = (e: any): string => {
+      if (Array.isArray(e?.truncated_fields) && e.truncated_fields.includes("content") && Number.isInteger(e?.step_index)) {
+        fullByStep ??= loadAgyFullContentByStep(join(logDir, "transcript_full.jsonl"));
+        const full = fullByStep.get(e.step_index);
+        if (typeof full === "string" && full) return full;
+      }
+      return typeof e?.content === "string" ? e.content : "";
+    };
     let invalid = 0;
     for (const line of boundedLines(path)) {
       let e: any;
       try { e = JSON.parse(line); } catch { invalid++; continue; }
       const ts = typeof e?.created_at === "string" ? e.created_at : undefined;
       if (e?.type === "USER_INPUT" && typeof e.content === "string") {
-        const value = unwrapAgyUserContent(e.content);
+        const value = unwrapAgyUserContent(resolveContent(e));
         if (value) out.push({ role: "user", text: value.slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
       } else if (e?.type === "PLANNER_RESPONSE") {
-        if (typeof e.content === "string" && e.content.trim()) {
-          out.push({ role: "assistant", text: e.content.trim().slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
+        const content = resolveContent(e);
+        if (content.trim()) {
+          out.push({ role: "assistant", text: content.trim().slice(0, MAX_TEXT), ...(ts ? { ts } : {}) });
         }
         if (Array.isArray(e.tool_calls)) {
           for (let idx = 0; idx < e.tool_calls.length; idx++) {
@@ -71,7 +110,7 @@ export function readAgyTranscript(nativeRef: string, home = userHome()): RunnerH
       }
     }
     if (!out.length) return marker(invalid ? "⚠️ Antigravity 历史记录损坏，未能恢复可显示消息" : "Antigravity 历史记录中没有可显示消息");
-    return out.slice(-MAX_MESSAGES);
+    return trimHistoryByBytes(out);
   } catch (error) {
     return marker(`⚠️ Antigravity 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`);
   }

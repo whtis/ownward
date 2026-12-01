@@ -5,6 +5,9 @@ on:
     paths: [site/**, .github/workflows/pages.yml]
   release:
     types: [published]
+  workflow_run:
+    workflows: ["android-release"]
+    types: [completed]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,6 +18,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
+    if: github.repository == 'whtis/ownward' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,27 +27,62 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, subprocess
-          try:
-            raw = subprocess.check_output(['gh', 'api', 'repos/whtis/ownward/releases?per_page=50'], text=True)
-            releases = [x for x in json.loads(raw) if not x.get('draft') and x.get('tag_name', '').startswith('android-v')]
-            r = releases[0] if releases else {}
-            a = next((x for x in r.get('assets', []) if x['name'].endswith('.apk')), None)
-            if a:
-              n = r['tag_name'].removeprefix('android-v')
-              name, code = n.rsplit('+', 1)
-              checks = next((x for x in r['assets'] if x['name'] == 'SHA256SUMS'), None)
-              sha = ''
-              if checks:
-                txt = subprocess.check_output(['gh', 'api', checks['url'], '-H', 'Accept: application/octet-stream'], text=True)
-                sha = next((line.split()[0] for line in txt.splitlines() if a['name'] in line), '')
-              json.dump(
-                {'ok': True, 'versionName': name, 'versionCode': int(code), 'notes': r.get('body', ''), 'downloadUrl': a['browser_download_url'], 'sha256': sha},
-                open('site/android.json', 'w'),
-                ensure_ascii=False,
-              )
-          except Exception as e:
-            print('metadata unavailable:', e)
+          import json, subprocess, sys
+
+          raw = subprocess.check_output(['gh', 'api', 'repos/whtis/ownward/releases?per_page=50'], text=True)
+          candidates = []
+          for r in json.loads(raw):
+            if r.get('draft'):
+              continue
+            tag = r.get('tag_name', '')
+            if not tag.startswith('android-v') or '+' not in tag:
+              continue
+            apk = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.apk')), None)
+            if not apk:
+              continue
+            name, code_str = tag.removeprefix('android-v').rsplit('+', 1)
+            if not code_str.isdigit():
+              continue
+            candidates.append((int(code_str), name, r, apk))
+
+          if not candidates:
+            print('::error::No published android-v* release with APK asset found in whtis/ownward', file=sys.stderr)
+            sys.exit(1)
+
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          code, name, r, apk = candidates[0]
+
+          checks = next((x for x in r.get('assets', []) if x.get('name') == 'SHA256SUMS'), None)
+          sha = ''
+          if checks:
+            txt = subprocess.check_output(['gh', 'api', checks['url'], '-H', 'Accept: application/octet-stream'], text=True)
+            sha = next((line.split()[0] for line in txt.splitlines() if apk['name'] in line), '')
+
+          notes = ''
+          meta_asset = next((x for x in r.get('assets', []) if x.get('name') == 'android.json'), None)
+          if meta_asset:
+            try:
+              meta_raw = subprocess.check_output(['gh', 'api', meta_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
+              notes = str(json.loads(meta_raw).get('notes', '')).strip()
+            except Exception:
+              notes = ''
+          if not notes:
+            notes = (r.get('body') or '').strip()
+
+          with open('site/android.json', 'w', encoding='utf-8') as f:
+            json.dump(
+              {
+                'ok': True,
+                'versionName': name,
+                'versionCode': code,
+                'notes': notes,
+                'downloadUrl': apk['browser_download_url'],
+                'sha256': sha,
+              },
+              f,
+              ensure_ascii=False,
+            )
+          print(f'Generated site/android.json -> {name} ({code})')
           PY
       - uses: actions/configure-pages@v5
         with:

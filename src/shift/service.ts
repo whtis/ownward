@@ -2,15 +2,17 @@
 import { judgeCommand, realCommandDeps } from "../command-report.ts";
 import { dispatchTask, loadTasks, updateTask, type WorkTask } from "../dispatch.ts";
 import { notify } from "../notify.ts";
+import { getRole } from "../roles.ts";
 import { cfg, DATA, expandHome, log } from "../util.ts";
 import {
   applyFailureBackoff,
   CATCH_UP_WINDOW_MS,
   computeNextRunAtMs,
+  MAX_CONSECUTIVE_ERRORS,
   MAX_TIMER_DELAY_MS,
   validateSchedule,
 } from "./schedule.ts";
-import { loadShifts, newShiftId, saveShifts } from "./store.ts";
+import { loadShifts, MAX_RECENT_RUNS, newShiftId, saveShifts } from "./store.ts";
 import type {
   ShiftCreateInput,
   ShiftDelivery,
@@ -22,14 +24,30 @@ import type {
 
 export const PERSISTENT_ROTATE_TOKENS = 150_000;
 
-export function wrapShiftPrompt(job: Pick<ShiftJob, "id" | "name" | "prompt" | "delivery">): string {
+export interface ShiftFireMeta {
+  manual?: boolean;
+  scheduledFor?: string;
+  nextScheduledFor?: string | null;
+}
+
+export function wrapShiftPrompt(
+  job: Pick<ShiftJob, "id" | "name" | "prompt" | "delivery">,
+  meta: ShiftFireMeta = {},
+): string {
+  const trigger = meta.manual ? "manual" : "scheduled";
+  const scheduledAttr = meta.scheduledFor ? ` scheduledFor="${meta.scheduledFor}"` : "";
+  const nextAttr = meta.nextScheduledFor ? ` nextScheduledFor="${meta.nextScheduledFor}"` : "";
   const announceHint = job.delivery === "announce"
     ? "\n- 结果投递档位为 announce：若本次巡检一切正常、无需打扰用户，请仅回复 `SHIFT_OK`；若发现异常或有实质产出，请直接给出精炼结论。"
     : "";
+  const triggerLine = meta.manual
+    ? `- 触发来源：manual（手动试跑${meta.scheduledFor ? `，参考时间 ${meta.scheduledFor}` : ""}）。`
+    : `- 触发来源：scheduled（计划时间 ${meta.scheduledFor || "当前时刻"}${meta.nextScheduledFor ? `；下一次计划 ${meta.nextScheduledFor}` : ""}）。`;
   return [
-    `<ownward-shift-fire id="${job.id}" name=${JSON.stringify(job.name)} delivery="${job.delivery}">`,
-    "当前轮次由 Ownward Shift 定时调度器自动触发：",
-    "- 严禁在本轮中调用 shift_create / shift_update 递归创建新的定时任务。",
+    `<ownward-shift-fire id="${job.id}" name=${JSON.stringify(job.name)} trigger="${trigger}"${scheduledAttr}${nextAttr} delivery="${job.delivery}">`,
+    "当前轮次由 Ownward Shift 定时调度器触发：",
+    triggerLine,
+    "- 严禁在本轮中调用 shift_create / shift_update 递归创建或修改定时任务。",
     `- 请直接执行下方指令并输出结论。${announceHint}`,
     `</ownward-shift-fire>`,
     "",
@@ -73,7 +91,9 @@ function defaultDeps(root = DATA): Required<ShiftServiceDeps> {
     },
     launchIsolated: async (job, wrappedPrompt) => {
       const roots = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots : [];
-      const dir = job.dir ? expandHome(job.dir) : (optStr(cfg.dispatch?.defaults?.dir) || optStr(roots[0]));
+      const roleDir = job.roleId && job.roleId !== "none" ? optStr(getRole(job.roleId)?.dirs?.[0]) : undefined;
+      const rawDir = job.dir || roleDir || optStr(cfg.dispatch?.defaults?.dir) || optStr(roots[0]);
+      const dir = rawDir ? expandHome(rawDir) : undefined;
       const task = await dispatchTask({
         ...(dir ? { dir } : {}),
         prompt: wrappedPrompt,
@@ -347,8 +367,13 @@ export class ShiftService {
 
   private async fireJob(job: ShiftJob, allJobs: ShiftJob[], manual: boolean): Promise<void> {
     const nowMs = this.deps.now();
-    const scheduledIso = job.state.nextRunAtMs ? new Date(job.state.nextRunAtMs).toISOString() : new Date(nowMs).toISOString();
-    const wrapped = wrapShiftPrompt(job);
+    const scheduledIso = (!manual && job.state.nextRunAtMs) ? new Date(job.state.nextRunAtMs).toISOString() : new Date(nowMs).toISOString();
+    const nextAfterMs = manual ? job.state.nextRunAtMs : computeNextRunAtMs(job.schedule, nowMs);
+    const wrapped = wrapShiftPrompt(job, {
+      manual,
+      scheduledFor: scheduledIso,
+      nextScheduledFor: nextAfterMs ? new Date(nextAfterMs).toISOString() : null,
+    });
     const stableOccurrence = `${nowMs}-${crypto.randomUUID().slice(0, 6)}`;
     const preMutationId = `shift:${job.id}:${stableOccurrence}`;
 
@@ -365,7 +390,7 @@ export class ShiftService {
         job.state.runningTaskId = existingPersistent;
         job.state.runningMutationId = preMutationId;
         job.state.runningScheduledFor = scheduledIso;
-        job.state.nextRunAtMs = manual ? job.state.nextRunAtMs : computeNextRunAtMs(job.schedule, nowMs);
+        job.state.nextRunAtMs = nextAfterMs;
         saveShifts(allJobs, this.deps.root);
         handle = await this.deps.sendPersistent(existingPersistent, job, wrapped, preMutationId);
       } else {
@@ -411,8 +436,8 @@ export class ShiftService {
     job.state.runningMutationId = handle.mutationId;
     job.state.runningScheduledFor = scheduledIso;
     // 先把自然下一次触发推进到 > nowMs，防止休眠补跑或长耗时期间重复连发！
-    job.state.nextRunAtMs = manual ? job.state.nextRunAtMs : computeNextRunAtMs(job.schedule, nowMs);
-    job.recentRuns = [...job.recentRuns, runEntry].slice(-20);
+    job.state.nextRunAtMs = nextAfterMs;
+    job.recentRuns = [...job.recentRuns, runEntry].slice(-MAX_RECENT_RUNS);
     this.activeMutations.set(job.id, handle.mutationId);
     saveShifts(allJobs, this.deps.root);
   }
@@ -455,6 +480,7 @@ export class ShiftService {
     job.state.lastRunAtMs = nowMs;
     job.state.lastStatus = finished.status === "ok" ? "ok" : "error";
 
+    let autoPaused = false;
     if (finished.status === "ok") {
       job.state.consecutiveErrors = 0;
       delete job.state.lastError;
@@ -468,12 +494,18 @@ export class ShiftService {
       job.state.consecutiveErrors = (job.state.consecutiveErrors || 0) + 1;
       job.state.lastError = finished.error || "执行失败";
       if (!finished.manual) {
-        const natural = job.schedule.kind === "at" ? nowMs + 1_000 : computeNextRunAtMs(job.schedule, nowMs);
-        job.state.nextRunAtMs = job.enabled ? applyFailureBackoff(natural, job.state.consecutiveErrors, nowMs) : null;
+        if (job.state.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+          job.enabled = false;
+          job.state.nextRunAtMs = null;
+          autoPaused = true;
+        } else {
+          const natural = job.schedule.kind === "at" ? nowMs + 1_000 : computeNextRunAtMs(job.schedule, nowMs);
+          job.state.nextRunAtMs = job.enabled ? applyFailureBackoff(natural, job.state.consecutiveErrors, nowMs) : null;
+        }
       }
     }
 
-    job.recentRuns = [...job.recentRuns, finished].slice(-20);
+    job.recentRuns = [...job.recentRuns, finished].slice(-MAX_RECENT_RUNS);
     job.updatedAt = new Date(nowMs).toISOString();
 
     if (finished.status === "ok" && job.deleteAfterRun && !finished.manual) {
@@ -482,14 +514,22 @@ export class ShiftService {
     }
     saveShifts(allJobs, this.deps.root);
 
-    // 三档结果投递（silent / announce / main）
-    await this.deliverOutcome(job, finished);
+    // 三档结果投递（silent / announce / main），连续失败达阈值自动暂停必告警
+    await this.deliverOutcome(job, finished, autoPaused);
   }
 
-  private async deliverOutcome(job: ShiftJob, finished: ShiftRunLog): Promise<void> {
+  private async deliverOutcome(job: ShiftJob, finished: ShiftRunLog, autoPaused = false): Promise<void> {
     const isErr = finished.status === "error";
     const text = isErr ? (finished.error || "执行异常") : (finished.summary || "");
     try {
+      if (autoPaused) {
+        const msg = `连续失败 ${job.state.consecutiveErrors} 次，已自动暂停排班：${text}`;
+        await this.deps.announce(`Shift 自动暂停 · ${job.name}`, msg, true);
+        if (job.delivery !== "silent") {
+          await this.deps.postMain(`### ⚠️ 定时任务已自动暂停 · ${job.name}\n${msg}`);
+        }
+        return;
+      }
       if (job.delivery === "silent") {
         if (isErr && job.state.consecutiveErrors >= 2) {
           await this.deps.announce(`定时任务连续失败：${job.name}`, text, true);

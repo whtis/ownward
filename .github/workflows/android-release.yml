@@ -105,9 +105,16 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | python3 -c 'import sys; print(sys.stdin.read().strip())')
           fi
-          python3 - "$NAME" "$CODE" "$NOTES" > dist/android.json <<'PY'
-          import json, sys
-          print(json.dumps({"ok": True, "versionName": sys.argv[1], "versionCode": int(sys.argv[2]), "notes": sys.argv[3]}, ensure_ascii=False))
+          APK_SHA=$(sha256sum "dist/$APK_NAME" | awk '{print $1}')
+          python3 - "$NAME" "$CODE" "$NOTES" "$APK_SHA" > dist/android.json <<'PY'
+          import json, pathlib, re, sys
+          name, code, notes, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3].strip(), sys.argv[4].strip()
+          if (not notes or notes == f"release: Ownward {name}") and pathlib.Path("CHANGELOG.md").is_file():
+            txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+            m = re.search(rf"^##\s+\[{re.escape(name)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", txt, flags=re.M | re.S)
+            if m and m.group(1).strip():
+              notes = m.group(1).strip()
+          print(json.dumps({"ok": True, "versionName": name, "versionCode": code, "notes": notes, "sha256": sha}, ensure_ascii=False))
           PY
           (cd dist && sha256sum "$APK_NAME" android.json > SHA256SUMS)
           {

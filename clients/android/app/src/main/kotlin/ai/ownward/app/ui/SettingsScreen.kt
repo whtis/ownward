@@ -251,7 +251,12 @@ fun SettingsScreen(app: App, config: ServerConfig, onBack: () -> Unit) {
                         scope.launch {
                             try {
                                 val apk = File(context.cacheDir, "ownward-update.apk")
-                                app.client(config).downloadApk(apk, r.downloadUrl.takeIf { it.isNotBlank() })
+                                app.client(config).downloadApk(
+                                    dest = apk,
+                                    downloadUrl = r.downloadUrl.takeIf { it.isNotBlank() },
+                                    fallbackToDaemon = r.daemonFallbackAvailable,
+                                    expectedSha256 = r.sha256,
+                                )
                                 val uri = FileProvider.getUriForFile(
                                     context, BuildConfig.APPLICATION_ID + ".fileprovider", apk
                                 )

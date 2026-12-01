@@ -89,7 +89,7 @@ test("方案 B 掌柜案头与 Bento 卡片：无底部常驻输入框、按钮�
   const mine = root.querySelector('[data-key="u1"] .nx-msg[data-role="user"]')!;
   expect([...mine.children].map((x) => x.className)).toEqual(["nx-cv-av me", "nx-cv-body nx-cv-mine"]);
   expect(mine.querySelector(".nx-cv-body > .nx-cv-who > b")?.textContent).toBe("我");
-  expect(mine.querySelector(".nx-cv-body > .nx-msg-text")?.textContent).toBe("把上面链接文档的内容写入到下面文档中");
+  expect(mine.querySelector(".nx-cv-body > .nx-md.nx-user-md")?.textContent).toBe("把上面链接文档的内容写入到下面文档中");
 
   const bot = root.querySelectorAll('.nx-msg[data-role="assistant"]');
   expect(bot.length).toBe(2);
@@ -492,5 +492,51 @@ test("一件事一张卡：并行多件事时点卡片「接着说」挂载引�
     await act(() => { fold.click(); });
     expect(updated.querySelector(".nx-as-turn-fold")).toBeNull();
     expect(updated.textContent).toContain("目前走了 5 道过滤");
+  } finally { render(null, root); root.remove(); CUR = ST; }
+});
+
+test("单卡专注视图（itemId=as:<key>）：只渲染当前事卡的多轮对话与底部常驻输入框，不铺其余卡片墙", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { pollAssistant } = await import("./store.ts");
+  CUR = {
+    messages: [
+      { id: "c1", role: "user", text: "先讨论一下侧栏如何统一收口未派工的讨论卡", ts: "2026-12-01T10:00:00Z" },
+      { id: "ca1", role: "assistant", text: "建议采用单卡专注视图加底部常驻输入框。", ts: "2026-12-01T10:01:00Z", replyTo: "c1" },
+      { id: "c2", role: "user", text: "另一张不相关的卡片", ts: "2026-12-01T10:02:00Z" },
+      { id: "ca2", role: "assistant", text: "另一张卡的答复", ts: "2026-12-01T10:03:00Z", replyTo: "c2" },
+    ],
+  };
+  posts.length = 0;
+  const root = document.createElement("div"); document.body.appendChild(root);
+  try {
+    await act(() => render(h(AssistantView, { itemId: "as:c1" }), root));
+    await act(async () => { await pollAssistant(); await sleep(20); });
+
+    // 只渲染 c1 单卡专注结构，不渲染 Bento 双栏墙与 c2
+    expect(root.querySelector(".nx-as-focus")).not.toBeNull();
+    expect(root.querySelector(".nx-bento-grid")).toBeNull();
+    expect(root.querySelector(".nx-head")).toBeNull();
+    const block = root.querySelector('.nx-as-block[data-focus="true"]')!;
+    expect(block).not.toBeNull();
+    expect(block.getAttribute("data-key")).toBe("c1");
+    expect(block.textContent).toContain("建议采用单卡专注视图加底部常驻输入框");
+    expect(root.textContent).not.toContain("另一张不相关的卡片");
+
+    // 底部输入框常驻就绪，发送自动携带 threadId="c1"
+    const ta = root.querySelector("textarea")!;
+    expect(ta).not.toBeNull();
+    ta.value = "好，按单卡专注方案落地";
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    await act(async () => { (root.querySelector(".nx-send") as HTMLButtonElement).click(); await sleep(30); });
+
+    const sent = posts.filter((p) => p.url.startsWith("/api/assistant/send"));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body).toMatchObject({ text: "好，按单卡专注方案落地", threadId: "c1" });
+
+    // 顶栏提供「标为已读」，点击调 /api/assistant/archive 同步归档
+    const archiveBtn = root.querySelector<HTMLButtonElement>('[data-act="card-archive"]')!;
+    expect(archiveBtn).not.toBeNull();
+    await act(async () => { archiveBtn.click(); await sleep(20); });
+    expect(posts.some((p) => p.url === "/api/assistant/archive" && p.body.threadId === "c1" && p.body.archived === true)).toBe(true);
   } finally { render(null, root); root.remove(); CUR = ST; }
 });

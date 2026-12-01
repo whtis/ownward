@@ -36,6 +36,7 @@ function Source({ c }: { c: { sourceChat: string; createdAt: string } }) {
 export function RolePage({ id }: { id: string }) {
   const [d, setD] = useState<{ data: RoleDetailResponse | null; error: string; status: number } | null>(null);
   const [recent, setRecent] = useState<DevRecentItem[] | null>(null);
+  const [shifts, setShifts] = useState<{ id: string; name: string; enabled: boolean; roleId?: string; schedule: { kind: string; expr?: string; tz?: string; everyMs?: number; at?: string; dates?: string[] }; state?: { nextRunAtMs?: number | null; lastStatus?: string; consecutiveErrors?: number } }[] | null>(null);
   const [editing, setEditing] = useState(false);
   const [ask, setAsk] = useState<Ask | null>(null), [busy, setBusy] = useState(false);
   const [pcFilter, setPcFilter] = useState<PcFilter>("all"), [sel, setSel] = useState<Set<string>>(new Set());
@@ -45,8 +46,9 @@ export function RolePage({ id }: { id: string }) {
     void reload();
     // 主会话开没开只在列表行上（mainSession / mainTaskId），直接进角色页时列表可能还没拉
     if (!fullRoles.value) void loadFullRoles();
-    // 最近会话和详情并行拉；拉不到就不画那一块（别把拉取失败说成「还没有会话」）
+    // 最近会话、定时职责与详情并行拉；拉不到就不画那一块
     getJSON<DevRecentItem[]>("/api/dev/recent").then((r) => setRecent(Array.isArray(r) ? r : null), () => setRecent(null));
+    getJSON<{ shifts?: typeof shifts }>("/api/shifts").then((r) => setShifts(Array.isArray(r?.shifts) ? r.shifts : null), () => setShifts(null));
   }, [id]);
 
   const doAsk = async () => {
@@ -84,6 +86,12 @@ export function RolePage({ id }: { id: string }) {
   const pcs = d.data?.projectCandidates || [], pcView = pcFiltered(pcs, pcFilter), selIds = batchIds(pcs, pcFilter, sel);
   const autos = d.data?.autoDecisions || [], cands = d.data?.candidates || [];
   const mine = recent ? recentForRole(recent, role) : null;
+  const roleShifts = shifts ? shifts.filter((s) => s.roleId === role.id) : null;
+  const shiftSchedText = (sc: { kind: string; expr?: string; tz?: string; everyMs?: number; at?: string; dates?: string[] }) =>
+    sc.kind === "cron" ? `Cron ${sc.expr || ""}${sc.tz ? ` (${sc.tz})` : ""}`
+      : sc.kind === "every" ? t("每 {0} 分钟", Math.max(1, Math.round((sc.everyMs || 60_000) / 60_000)))
+      : sc.kind === "dates" ? t("精确时间表 · {0} 个时间", sc.dates?.length || 0)
+      : sc.at ? formatTime(sc.at) : t("单次");
   const slug = role.primaryProject || t("项目");
   const extra = (role.projects || []).filter((p) => !(expert && p === role.primaryProject));
 
@@ -248,6 +256,38 @@ export function RolePage({ id }: { id: string }) {
             ))}</ul>
           ) : <div class="nx-dim">{t("还没有候选。在对话里把 AI 的结论存为候选，会先落在这里等你确认。")}</div>}
         </section>
+
+        {roleShifts && (
+          <section class="nx-rl-block" aria-label={t("定时职责")}>
+            <div class="nx-rl-block-h">
+              <b>{t("定时职责（Shift）")}</b>
+              {roleShifts.length > 0 && <span class="nx-tag">{roleShifts.length}</span>}
+              <span class="nx-dim">{t("绑定到该角色的周期性排班")}</span>
+              <button type="button" class="nx-link" onClick={() => navigate({ tab: "today", todayView: "calendar" })}>{t("查看日历 ›")}</button>
+              <button type="button" class="nx-link" onClick={() => navigate({ tab: "settings", item: "automation", field: "/shifts/new" })}>{t("新建 Shift")}</button>
+            </div>
+            {roleShifts.length ? (
+              <div class="nx-rl-shifts">
+                {roleShifts.map((s) => (
+                  <div key={s.id} class="nx-rl-shift-row">
+                    <div class="nx-rl-shift-info">
+                      <strong>
+                        <span>{s.name}</span>
+                        <span class="nx-tag" data-tone={s.enabled ? "ok" : undefined}>{t(s.enabled ? "启用中" : "已停用")}</span>
+                        {(s.state?.consecutiveErrors || 0) > 0 && <span class="nx-tag" data-tone="bad">{t("失败 {0} 次", s.state?.consecutiveErrors ?? 0)}</span>}
+                      </strong>
+                      <span class="nx-dim mono">
+                        {shiftSchedText(s.schedule)}
+                        {s.state?.nextRunAtMs ? ` · ${t("下次 {0}", formatTime(s.state.nextRunAtMs))}` : ""}
+                      </span>
+                    </div>
+                    <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ tab: "settings", item: "automation", field: `/shifts/${s.id}` })}>{t("编辑")}</button>
+                  </div>
+                ))}
+              </div>
+            ) : <div class="nx-dim">{t("该角色暂无绑定的定时职责。")}</div>}
+          </section>
+        )}
 
         {mine && (
           <section class="nx-rl-block" aria-label={t("会话")}>

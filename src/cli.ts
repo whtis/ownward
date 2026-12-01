@@ -184,7 +184,12 @@ switch (cmd) {
     console.error("用法: own skills <list | sync <name> | unlink <name>>");
     process.exit(1);
   }
+  case "stage": {
+    const { join } = await import("path");
+    const proc = Bun.spawn(["bash", join(import.meta.dir, "..", "scripts", "stage.sh"), ...process.argv.slice(3)], { stdio: ["inherit", "inherit", "inherit"] });
+    process.exit(await proc.exited);
+  }
   default:
-    console.log("Ownward V4\nusage: own <status|test-notify [text]|triage-now|heartbeat-now|logs|work|tasks|done <id>|worktrees [clean]|sessions-migrate|approvals <export|clear --yes>|skills <list|sync <name>|unlink <name>>>");
+    console.log("Ownward V4\nusage: own <status|stage [up|status|stop|promote] [--ref <branch>] [--reset] [--ship]|test-notify [text]|triage-now|heartbeat-now|logs|work|tasks|done <id>|worktrees [clean]|sessions-migrate|approvals <export|clear --yes>|skills <list|sync <name>|unlink <name>>>");
     process.exit(1);
 }

@@ -261,11 +261,17 @@ function OverviewStrip({ workNeeds, workRunning, inlineOpen, onToggleInline }: {
   const formal = data?.entries.filter((e) => e.kind === "scheduled") || [];
   const ended = formal.filter((e) => e.occurrence?.state === "ended").length;
   const issues = data?.issues.length || 0;
+  const totalRules = data?.rules.length || 0;
+  const enabledRules = data?.rules.filter((r) => r.enabled).length || 0;
   const showWork = workNeeds > 0 || workRunning > 0;
-  const showCal = !!error || (!!data && (formal.length > 0 || issues > 0));
+  const showCal = !!error || (!!data && (formal.length > 0 || issues > 0 || totalRules > 0));
   if (!showWork && !showCal) return null;
   const workParts = [workNeeds > 0 ? t("{0} 件需要你", workNeeds) : "", workRunning > 0 ? t("{0} 件在跑", workRunning) : ""].filter(Boolean);
-  const calParts = data ? [formal.length > 0 ? t("今日 {0} 项", formal.length) : "", ended > 0 ? t("已结束 {0} 项", ended) : "", issues > 0 ? t("{0} 项需关注", issues) : ""].filter(Boolean) : [];
+  const calParts = data ? (
+    formal.length > 0 || issues > 0
+      ? [formal.length > 0 ? t("今日 {0} 项", formal.length) : "", ended > 0 ? t("已结束 {0} 项", ended) : "", issues > 0 ? t("{0} 项需关注", issues) : ""].filter(Boolean)
+      : [enabledRules > 0 ? t("今日无排班 · {0} 项规则", totalRules) : t("{0} 项已暂停", totalRules)]
+  ) : [];
   return (
     <nav class="nx-td-strip" aria-label={t("快捷入口")}>
       {showWork && (

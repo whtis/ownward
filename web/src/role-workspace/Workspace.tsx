@@ -166,14 +166,16 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
       box.scrollTop += row.top - outer.top - 32;
     }
   }, [r.item, currentBucket, sidebarVisible, sidebarTab]);
-  // 右栏列表按「当前角色 + 归档筛选」拉；左栏摘要与最近候选各自独立拉，不受 archive tab / 搜索影响。
+  // 右栏列表按「当前角色 + 归档筛选」拉；未归档无搜索时 roleSessions 已同步 roleSummaries，仅在筛选/归档且摘要未就绪时补拉。
+  // 快捷切换候选（roleRecents）按需在打开快捷菜单时由 QuickMenu 拉取，避免每次切角色多发一路请求。
   useEffect(() => { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); return () => roleSessions.cancel(); }, [selectedRole, sessionQuery, archivedTab]);
-  useEffect(() => { void roleSummaries.load(selectedRole); return () => roleSummaries.cancel(); }, [selectedRole]);
   useEffect(() => {
-    if (selectedRole === ASSISTANT) return;
-    void roleRecents.load(selectedRole);
-    return () => roleRecents.cancel();
-  }, [selectedRole]);
+    if (!sessionQuery.trim() && !archivedTab) { roleSummaries.cancel(); return; }
+    const cur = roleSummaries.state.value;
+    if (cur.key === selectedRole && cur.loaded) return;
+    void roleSummaries.load(selectedRole);
+    return () => roleSummaries.cancel();
+  }, [selectedRole, sessionQuery, archivedTab]);
   // 人主动打开一件事（左栏 / 右栏 / 快捷切换 / 深链）才升最近：路由换了事项记一次；后台刷新只改行状态，不动顺序。
   // 主会话身份（mainTaskId / role-main 行）用 ref 读：它们异步到位时不能再补记一次。
   const identity = useRef({ mainTaskId, mainIds: mainIdList });
@@ -190,7 +192,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   useEffect(() => {
     let ready = false, timer: ReturnType<typeof setTimeout> | undefined;
     // 候选与归档 truth 也一起刷（同角色新建任务 / 别处归档都要反映出来）；顺序仍由 MRU 决定，不重排。
-    const invalidate = () => { clearTimeout(timer); timer = setTimeout(() => { if (!document.hidden) { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); void roleSummaries.load(selectedRole); if (selectedRole !== ASSISTANT) void roleRecents.load(selectedRole); void loadArchivedIndex(); } }, 300); };
+    const invalidate = () => { clearTimeout(timer); timer = setTimeout(() => { if (!document.hidden) { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); if (sessionQuery.trim() || archivedTab) void roleSummaries.load(selectedRole); const rec = roleRecents.state.value; if (selectedRole !== ASSISTANT && rec.key === selectedRole && rec.loaded) void roleRecents.load(selectedRole); void loadArchivedIndex(); } }, 300); };
     const dispose = effect(() => { void workItems.value; void pendingDecisions.value; if (ready) invalidate(); ready = true; });
     const interval = setInterval(invalidate, 30_000), visible = () => { if (!document.hidden) invalidate(); };
     document.addEventListener("visibilitychange", visible);
@@ -290,7 +292,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
       </aside>
       <div class="nx-list-resize" role="separator" aria-label={t("调整列表宽度")} aria-orientation="vertical" aria-valuenow={width} aria-valuemin={240} aria-valuemax={400} tabIndex={0} onPointerDown={onResize} onKeyDown={onResizeKey} />
       <div class="nx-rw-center">
-        <div class="nx-rw-toolbar" data-minimal={(r.item === "assistant" || r.item?.startsWith("as:")) ? "true" : undefined}>{!v4Desktop && <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（⌘1）")} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M8 3v14"/></svg></button>}<span>{observing ? t("旁观") : selected.name}{item && owner === selectedRole && item.id !== mainTaskId && item.kind === "task" ? ` › ${headlineOf(item)}` : ""}{!observing && (selected.role?.status === "archived" || selected.historical) ? ` · ${t("历史角色")}` : ""}</span>{selectedRole !== ASSISTANT && selectedRole !== UNASSIGNED && owner === selectedRole && r.item && r.item !== mainTaskId && !r.item.startsWith("role:") && !r.item.startsWith("role-chat:") && <button type="button" class="nx-btn sm ghost" onClick={() => chooseRole(selectedRole)}>{t("角色会话")}</button>}{hasMatters && <button type="button" ref={mattersToggle} class="nx-btn sm ghost nx-rw-matters-toggle" data-on={mattersVisible ? "true" : undefined} data-error={listError ? "true" : undefined} aria-expanded={mattersVisible} aria-controls={mattersVisible ? "nx-role-matters" : undefined} title={listError ? t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError) : t("会话（{0}）", countText)} onClick={toggleMattersPanel}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5.5h9M7 10h9M7 14.5h9"/><path d="M3.8 5.5h.01M3.8 10h.01M3.8 14.5h.01"/></svg>{t("会话")} · <span class="nx-rw-matters-count" aria-label={countUnknown ? t("数量未知") : t("{0} 件", independentCount)}>{countText}</span></button>}{hasMatters && listError && <button type="button" class="nx-rw-matters-alert" data-state={listKnown ? "stale" : "failed"} title={listError} aria-label={t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError)} onClick={() => { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); void roleSummaries.load(selectedRole); }}><span aria-hidden="true">!</span>{t(listKnown ? "可能过期" : "加载失败")} · {t("重试")}</button>}</div>
+        <div class="nx-rw-toolbar" data-minimal={r.item === "assistant" ? "true" : undefined}>{!v4Desktop && <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（⌘1）")} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M8 3v14"/></svg></button>}{r.item?.startsWith("as:") ? <span><button type="button" class="nx-link nx-rw-crumb-home" data-act="crumb-assistant" onClick={() => navigate({ item: "assistant", turn: null, drawer: null })}>{selected.name}</button>{item ? ` › ${headlineOf(item)}` : ""}</span> : <span>{observing ? t("旁观") : selected.name}{item && owner === selectedRole && item.id !== mainTaskId && item.kind === "task" ? ` › ${headlineOf(item)}` : ""}{!observing && (selected.role?.status === "archived" || selected.historical) ? ` · ${t("历史角色")}` : ""}</span>}{r.item?.startsWith("as:") && <button type="button" class="nx-btn sm ghost" data-act="back-all-cards" onClick={() => navigate({ item: "assistant", turn: null, drawer: null })}>{t("全部卡片")}</button>}{selectedRole !== ASSISTANT && selectedRole !== UNASSIGNED && owner === selectedRole && r.item && r.item !== mainTaskId && !r.item.startsWith("role:") && !r.item.startsWith("role-chat:") && <button type="button" class="nx-btn sm ghost" onClick={() => chooseRole(selectedRole)}>{t("角色会话")}</button>}{hasMatters && <button type="button" ref={mattersToggle} class="nx-btn sm ghost nx-rw-matters-toggle" data-on={mattersVisible ? "true" : undefined} data-error={listError ? "true" : undefined} aria-expanded={mattersVisible} aria-controls={mattersVisible ? "nx-role-matters" : undefined} title={listError ? t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError) : t("会话（{0}）", countText)} onClick={toggleMattersPanel}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 5.5h9M7 10h9M7 14.5h9"/><path d="M3.8 5.5h.01M3.8 10h.01M3.8 14.5h.01"/></svg>{t("会话")} · <span class="nx-rw-matters-count" aria-label={countUnknown ? t("数量未知") : t("{0} 件", independentCount)}>{countText}</span></button>}{hasMatters && listError && <button type="button" class="nx-rw-matters-alert" data-state={listKnown ? "stale" : "failed"} title={listError} aria-label={t(listKnown ? "列表可能过期：{0}" : "会话列表没拉到：{0}", listError)} onClick={() => { void roleSessions.load(selectedRole, sessionQuery, false, archivedTab); if (sessionQuery.trim() || archivedTab) void roleSummaries.load(selectedRole); }}><span aria-hidden="true">!</span>{t(listKnown ? "可能过期" : "加载失败")} · {t("重试")}</button>}</div>
         {entryNotice}
         {r.item?.startsWith("role-chat:")
           ? <RoleChat key={r.item} itemId={r.item} initial={entryHistory?.id === r.item ? entryHistory.data : undefined} />

@@ -1,6 +1,6 @@
 export type RoleSchedule =
   | { kind: "once"; at?: string }
-  | { kind: "calendar"; instants: string[] }
+  | { kind: "calendar"; instants: string[]; expr?: string; tz?: string }
   | { kind: "interval"; minutes: number }
   | { kind: "weekly"; days: number[]; time: string; timezone: string };
 

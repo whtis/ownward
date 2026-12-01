@@ -94,6 +94,7 @@
 .nx-as-st[data-state="bad"] { color: var(--danger); }
 .nx-as-st[data-state="bad"]::before { background: var(--danger); }
 .nx-msg-text[data-clamp="true"] { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-user-md[data-clamp="true"] { max-height: 9.6em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 72%, transparent); mask-image: linear-gradient(#000 72%, transparent); }
 .nx-as-card {
   display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row);
   background: var(--surface-2); color: var(--text-primary); font: inherit; text-align: left; cursor: pointer;
@@ -336,6 +337,19 @@ a.nx-link { text-decoration: none; }
 .nx-bento-earlier-wrap { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .nx-bento-empty { display: flex; flex-direction: column; gap: 8px; }
 .nx-bento-empty .nx-welcome-card, .nx-bento-empty .nx-ob-card { max-width: none; margin: 0; }
+
+/* 单卡专注视图（从左侧事项栏或深链打开 item=as:<key>）：对齐普通事项页结构 + 底部常驻输入框 */
+.nx-as-focus-head {
+  display: flex; align-items: flex-start; gap: 12px; padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--border-subtle); background: var(--surface-1);
+}
+.nx-as-focus-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.nx-as-focus-col { display: flex; flex-direction: column; gap: 12px; padding-top: 14px; padding-bottom: 20px; }
+.nx-as-focus-block {
+  border: 0; background: transparent; padding: 0;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.nx-rw-crumb-home { font-weight: 500; }
 
 @media (max-width: 960px) {
   .nx-bento-grid { grid-template-columns: 1fr; }

@@ -2,7 +2,9 @@ package ai.ownward.app.data
 
 import ai.ownward.app.ui.tr
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flow
@@ -49,11 +51,21 @@ internal fun fsDirsPath(path: String?): String =
  * - 429 = 密码错误次数过多被封 10 分钟，不能拿旧 token 重试
  * - 错误体统一 {ok:false, msg}，msg 是中文、可直接展示
  */
-class OwnwardClient(private val baseUrl: String, private val token: String) {
+class OwnwardClient(
+    private val baseUrl: String,
+    private val token: String,
+    private val publicReleaseUrl: String = PUBLIC_RELEASE_URL,
+) {
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    // 公开 Pages 元数据探活走短超时：国内网络若直连 GitHub Pages 黑洞，不拖慢服务端兜底结果
+    private val releaseProbeHttp = http.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     // 聊天 NDJSON 流和 SSE：读超时要拉长（LLM 首 token 可能等很久）
@@ -368,26 +380,105 @@ class OwnwardClient(private val baseUrl: String, private val token: String) {
         get(fsDirsPath(path))
 
     // ---- 应用自更新 ----
-    /** Public Pages metadata is the primary channel; daemon remains an offline/LAN fallback. */
+    private fun AppRelease.isValidRelease(): Boolean = ok && versionCode > 0 && versionName.isNotBlank()
+
+    /**
+     * 并发查询公开 Pages 与 daemon /api/app/android，按更高 versionCode 择优：
+     * - 避免任一源滞后/CDN 缓存旧版 200 时掩盖另一源的新版本；
+     * - 同版本时优先用 Pages 直链，但标记 daemonFallbackAvailable=true，GitHub 资产下载受阻时自动回退 daemon。
+     */
     suspend fun appRelease(): AppRelease = withContext(Dispatchers.IO) {
-        runCatching {
-            http.newCall(Request.Builder().url(PUBLIC_RELEASE_URL).header("Accept", "application/json").build())
-                .execute().use { response ->
-                    if (!response.isSuccessful) error("public metadata HTTP ${response.code}")
-                    AppJson.decodeFromString<AppRelease>(response.body?.string() ?: error("empty metadata"))
+        val (publicResult, daemonResult) = coroutineScope {
+            val pubDeferred = async {
+                runCatching {
+                    val req = Request.Builder()
+                        .url(publicReleaseUrl)
+                        .header("Accept", "application/json")
+                        .header("Cache-Control", "no-cache")
+                        .header("Pragma", "no-cache")
+                        .build()
+                    releaseProbeHttp.newCall(req).execute().use { response ->
+                        if (!response.isSuccessful) error("public metadata HTTP ${response.code}")
+                        AppJson.decodeFromString<AppRelease>(response.body?.string() ?: error("empty metadata"))
+                    }
                 }
-        }.getOrElse { get("/api/app/android") }
+            }
+            val srvDeferred = async { runCatching { get<AppRelease>("/api/app/android") } }
+            pubDeferred.await() to srvDeferred.await()
+        }
+        val pub = publicResult.getOrNull()?.takeIf { it.isValidRelease() }
+        val srv = daemonResult.getOrNull()?.takeIf { it.isValidRelease() }
+        when {
+            pub != null && srv != null -> when {
+                srv.versionCode > pub.versionCode -> srv.copy(daemonFallbackAvailable = true)
+                pub.versionCode > srv.versionCode -> pub.copy(daemonFallbackAvailable = false)
+                else -> pub.copy(
+                    downloadUrl = pub.downloadUrl.ifBlank { srv.downloadUrl },
+                    sha256 = pub.sha256.ifBlank { srv.sha256 },
+                    notes = pub.notes.ifBlank { srv.notes },
+                    forceUpdate = pub.forceUpdate || srv.forceUpdate,
+                    daemonFallbackAvailable = true,
+                )
+            }
+            pub != null -> pub.copy(daemonFallbackAvailable = false)
+            srv != null -> srv.copy(daemonFallbackAvailable = true)
+            else -> throw (
+                daemonResult.exceptionOrNull()
+                    ?: publicResult.exceptionOrNull()
+                    ?: ApiException(503, tr("检查更新失败", "Update check failed"))
+                )
+        }
     }
 
-    suspend fun downloadApk(dest: java.io.File, downloadUrl: String? = null) = withContext(Dispatchers.IO) {
-        val request = if (!downloadUrl.isNullOrBlank()) Request.Builder().url(downloadUrl).build()
-            else req("/app/ownward.apk").build()
-        streamHttp.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw ApiException(resp.code, tr("下载失败 HTTP ${resp.code}", "Download failed: HTTP ${resp.code}"))
-            dest.outputStream().use { out ->
-                resp.body!!.byteStream().copyTo(out)
+    private fun downloadAndVerifyApk(request: Request, dest: java.io.File, expectedSha256: String) {
+        val parent = dest.parentFile ?: java.io.File(".")
+        parent.mkdirs()
+        val part = java.io.File(parent, dest.name + ".part")
+        try {
+            streamHttp.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw ApiException(resp.code, tr("下载失败 HTTP ${resp.code}", "Download failed: HTTP ${resp.code}"))
+                }
+                val body = resp.body ?: throw IOException(tr("下载内容为空", "Empty download response"))
+                part.outputStream().use { out -> body.byteStream().copyTo(out) }
             }
+            val expected = expectedSha256.trim()
+            if (expected.isNotEmpty()) {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                part.inputStream().use { input ->
+                    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                    }
+                }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actual.equals(expected, ignoreCase = true)) {
+                    throw IOException(tr("安装包校验失败（SHA-256 不匹配）", "APK checksum mismatch (SHA-256)"))
+                }
+            }
+            part.copyTo(dest, overwrite = true)
+        } finally {
+            part.delete()
         }
+    }
+
+    suspend fun downloadApk(
+        dest: java.io.File,
+        downloadUrl: String? = null,
+        fallbackToDaemon: Boolean = false,
+        expectedSha256: String = "",
+    ) = withContext(Dispatchers.IO) {
+        val primaryUrl = downloadUrl?.trim().orEmpty()
+        if (primaryUrl.isNotEmpty()) {
+            val primaryAttempt = runCatching {
+                downloadAndVerifyApk(Request.Builder().url(primaryUrl).build(), dest, expectedSha256)
+            }
+            if (primaryAttempt.isSuccess) return@withContext
+            if (!fallbackToDaemon) throw primaryAttempt.exceptionOrNull()!!
+        }
+        downloadAndVerifyApk(req("/app/ownward.apk").build(), dest, expectedSha256)
     }
 
     companion object { private const val PUBLIC_RELEASE_URL = "https://whtis.github.io/ownward/android.json" }

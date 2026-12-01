@@ -1,7 +1,7 @@
 // 「工作」页几个处处用到的小件：头像、markdown 块、状态一句话、节点条、会话图片。
 // 放一起是因为它们没有自己的状态，拆成一堆文件反而难找。
 import { Fragment, type ComponentChildren } from "preact";
-import { mdHtml, safeTaskImageUrl } from "../conversation/md.ts";
+import { mdHtml, safeTaskImageUrl, splitUserText } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
 import type { WorkItem, WorkNode } from "../types.ts";
 import { avatarChar, roleColor, whoName, type StatusTone } from "./list-model.ts";
@@ -28,8 +28,25 @@ export function Sq({ me, assistant, name, color }: { me?: boolean; assistant?: b
 }
 
 /** markdown 块：mdHtml 先转义再组装，所以这里可以 innerHTML（全前端只有这一处这么做） */
-export function Md({ text, class: cls = "" }: { text: string; class?: string }) {
-  return <div class={`nx-md ${cls}`} dangerouslySetInnerHTML={{ __html: mdHtml(text) }} />;
+export function Md({ text, class: cls = "", dataClamp }: { text: string; class?: string; dataClamp?: boolean }) {
+  return <div class={`nx-md ${cls}`.trim()} data-clamp={dataClamp ? "true" : undefined} dangerouslySetInnerHTML={{ __html: mdHtml(text) }} />;
+}
+
+/** 用户 / 派发指令正文：拆出开头附件计数独立展示，正文按安全 Markdown 渲染；单句短消息保持紧凑无额外留白 */
+export function UserText({ text, clamp }: { text?: string; clamp?: boolean }) {
+  const { attachments, body } = splitUserText(text);
+  const hasBody = body.trim().length > 0;
+  return (
+    <>
+      {attachments > 0 && (
+        <div class="nx-msg-att mono" aria-label={`${t("附件")} ×${attachments}`}>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
+          <span>{t("附件")} ×{attachments}</span>
+        </div>
+      )}
+      {hasBody ? <Md text={body} class="nx-doc nx-user-md" dataClamp={clamp} /> : null}
+    </>
+  );
 }
 
 /** 状态一句话：只有「要你做」才铺暖底；其余是色点 + 文字（照 board.css .bdd-status） */

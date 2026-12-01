@@ -14,7 +14,7 @@ import { archivedReady, isArchivedNow, roleRecents } from "./store.ts";
 import type { QuickMenuProps } from "./QuickSwitch.tsx";
 
 export function QuickMenu({ roleId, roleKey, mainTaskId, isMain, current, onClose }: QuickMenuProps) {
-  const cand = roleRecents.state.value, candReady = cand.key === roleKey;
+  const cand = roleRecents.state.value, candReady = cand.key === roleKey && cand.loaded;
   const mru = recentsOf(roleId);
   const candidates = candReady ? cand.items.filter((row) => row.roleId === roleId && !row.archived && !isArchivedNow(row.id, row.lastAt)) : [];
   const mainIds = new Set(candidates.filter((row) => row.kind === "role-main").map((row) => row.id));
@@ -27,7 +27,7 @@ export function QuickMenu({ roleId, roleKey, mainTaskId, isMain, current, onClos
   const menu = useRef<HTMLDivElement>(null);
 
   // 候选与归档 truth 可能过期：打开时补一次（换角色 / 新建任务 / 别处归档都能反映出来）；顺序仍由 MRU 决定
-  useEffect(() => { if (!candReady || cand.error) void roleRecents.load(roleKey); }, [candReady, cand.error, roleKey]);
+  useEffect(() => { if ((!candReady && !(cand.key === roleKey && cand.loading)) || cand.error) void roleRecents.load(roleKey); }, [candReady, cand.key, cand.loading, cand.error, roleKey]);
   // 补卡：rev 变了就接着补下一批（每批最多 6 个，失败的记下来不再反复打）
   const missing = unresolved.join(",");
   useEffect(() => { if (archivedReady.value && missing) ensureRecentCards(roleId, unresolved); }, [roleId, missing, archivedReady.value, recentCardsRev.value]);
@@ -79,8 +79,8 @@ export function QuickMenu({ roleId, roleKey, mainTaskId, isMain, current, onClos
           </button>
         );
       })}
-      {!candReady && <div class="nx-rw-quick-state" role="status">{t("正在载入会话列表…")}</div>}
-      {candReady && cand.error && (
+      {!candReady && !(cand.key === roleKey && cand.error) && <div class="nx-rw-quick-state" role="status">{t("正在载入会话列表…")}</div>}
+      {cand.key === roleKey && cand.error && (
         <div class="nx-rw-quick-state" role="alert">{t("会话列表没拉到：{0}", cand.error)}
           <button type="button" class="nx-link" onClick={() => void roleRecents.load(roleKey)}>{t("重试")}</button></div>
       )}

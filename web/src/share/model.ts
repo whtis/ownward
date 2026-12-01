@@ -50,7 +50,8 @@ export function rangeFragments(range: Range | null, root: ParentNode = document,
     const anc = r.commonAncestorContainer;
     const pre = (anc.nodeType === 1 ? (anc as Element) : anc.parentElement)?.closest?.("pre") || null;
     const user = el.dataset.role === "user";
-    const text = user ? r.toString().trim() : pre && bubble.contains(pre) ? `\`\`\`\n${r.toString().replace(/\n$/, "")}\n\`\`\`` : htmlToMd(r.cloneContents());
+    const isMd = bubble.classList.contains("nx-md");
+    const text = user && !isMd ? r.toString().trim() : pre && bubble.contains(pre) ? `\`\`\`\n${r.toString().replace(/\n$/, "")}\n\`\`\`` : htmlToMd(r.cloneContents());
     if (text) out.push({ role: user ? "user" : "assistant", text, partial });
   }
   return out.length ? out : null;

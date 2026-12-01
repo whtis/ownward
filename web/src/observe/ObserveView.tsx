@@ -12,7 +12,7 @@ import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { CcRead } from "../types.ts";
-import { Md, MsgImages } from "../work/bits.tsx";
+import { Md, MsgImages, UserText } from "../work/bits.tsx";
 import { roleColor } from "../work/list-model.ts";
 import { RoleAv } from "../roles/bits.tsx";
 import { DraftHead } from "../new/Draft.tsx";
@@ -33,7 +33,7 @@ function loadObserveAskCard() {
 
 type M = CcRead["messages"][number];
 function Msg({ m, idx, all }: { m: M; idx: number; all: M[] }) {
-  if (m.role === "user") return <div class="nx-msg" data-role="user"><div class="nx-msg-who">{t("我")} <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><div class="nx-msg-text">{m.text}</div></div>;
+  if (m.role === "user") return <div class="nx-msg" data-role="user"><div class="nx-msg-who">{t("我")} <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><UserText text={m.text} /></div>;
   if (m.role === "tool") {
     if (m.name === "image") return <MsgImages urls={m.images} />;
     if (m.askUser?.questions?.length) {

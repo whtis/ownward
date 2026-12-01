@@ -1,4 +1,4 @@
-// Shift 时间原语计算与校验（at / every / cron + 时区，基于 croner，零进程轮询开销）。
+// Shift 时间原语计算与校验（at / every / cron+tz / dates，基于 croner，零进程轮询开销）。
 import { Cron } from "croner";
 import { cfg, resolveTimezone } from "../util.ts";
 import type { ShiftSchedule } from "./types.ts";
@@ -6,6 +6,7 @@ import type { ShiftSchedule } from "./types.ts";
 export const MIN_EVERY_MS = 10_000;
 export const MAX_TIMER_DELAY_MS = 60_000;
 export const CATCH_UP_WINDOW_MS = 12 * 3600_000;
+export const MAX_CONSECUTIVE_ERRORS = 5;
 export const ERROR_BACKOFF_MS = [30_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
 
 export function defaultTimeZone(): string {
@@ -14,7 +15,7 @@ export function defaultTimeZone(): string {
 
 export function validateSchedule(raw: unknown): ShiftSchedule {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("schedule 必须是对象（kind: at | every | cron）");
+    throw new Error("schedule 必须是对象（kind: at | every | cron | dates）");
   }
   const s = raw as Record<string, unknown>;
   if (s.kind === "at") {
@@ -44,10 +45,31 @@ export function validateSchedule(raw: unknown): ShiftSchedule {
     }
     return { kind: "cron", expr, tz };
   }
-  throw new Error("未知 schedule.kind（仅支持 at / every / cron）");
+  if (s.kind === "dates") {
+    const rawList = Array.isArray(s.dates) ? s.dates : [];
+    if (rawList.length === 0) throw new Error("dates 调度至少需要提供一个合法 ISO 时间");
+    const parsed: number[] = [];
+    for (const item of rawList) {
+      const str = typeof item === "string" ? item.trim() : "";
+      const ms = Date.parse(str);
+      if (!str || !Number.isFinite(ms)) {
+        throw new Error(`dates 调度包含不合法的 ISO 时间：${String(item)}`);
+      }
+      parsed.push(ms);
+    }
+    const uniqueSorted = [...new Set(parsed)].sort((a, b) => a - b).map((ms) => new Date(ms).toISOString());
+    const tz = typeof s.tz === "string" && s.tz.trim() ? s.tz.trim() : defaultTimeZone();
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    } catch {
+      throw new Error(`dates 调度时区不合法：${tz}`);
+    }
+    return { kind: "dates", dates: uniqueSorted, tz };
+  }
+  throw new Error("未知 schedule.kind（仅支持 at / every / cron / dates）");
 }
 
-/** 计算严格大于 nowMs 的下一次自然触发时间戳（毫秒）；一次性已过期的 at 返回 null。 */
+/** 计算严格大于 nowMs 的下一次自然触发时间戳（毫秒）；一次性已过期的 at 或已耗尽的 dates 返回 null。 */
 export function computeNextRunAtMs(schedule: ShiftSchedule, nowMs = Date.now()): number | null {
   if (schedule.kind === "at") {
     const target = Date.parse(schedule.at);
@@ -61,6 +83,16 @@ export function computeNextRunAtMs(schedule: ShiftSchedule, nowMs = Date.now()):
     const elapsed = nowMs - anchor;
     const steps = Math.floor(elapsed / every) + 1;
     return anchor + steps * every;
+  }
+  if (schedule.kind === "dates") {
+    let best: number | null = null;
+    for (const d of schedule.dates) {
+      const ms = Date.parse(d);
+      if (Number.isFinite(ms) && ms > nowMs && (best === null || ms < best)) {
+        best = ms;
+      }
+    }
+    return best;
   }
   const tz = schedule.tz || defaultTimeZone();
   const cron = new Cron(schedule.expr, { timezone: tz, paused: true });
@@ -90,6 +122,15 @@ export function listOccurrencesInRange(
       cur += every;
     }
     return out;
+  }
+  if (schedule.kind === "dates") {
+    const out: number[] = [];
+    for (const d of schedule.dates) {
+      const t = Date.parse(d);
+      if (Number.isFinite(t) && t >= startMs && t <= endMs) out.push(t);
+    }
+    out.sort((a, b) => a - b);
+    return out.slice(0, maxCount);
   }
   const tz = schedule.tz || defaultTimeZone();
   const cron = new Cron(schedule.expr, { timezone: tz, paused: true });

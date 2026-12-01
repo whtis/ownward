@@ -8,6 +8,7 @@ import type { ShiftJob, ShiftSchedule } from "./types.ts";
 function toLegacySchedule(s: ShiftSchedule): any {
   if (s.kind === "at") return { kind: "once", at: s.at };
   if (s.kind === "every") return { kind: "interval", minutes: Math.max(1, Math.round(s.everyMs / 60_000)) };
+  if (s.kind === "dates") return { kind: "calendar", instants: s.dates, ...(s.tz ? { tz: s.tz } : {}) };
   return { kind: "calendar", instants: [], expr: s.expr, tz: s.tz };
 }
 
@@ -23,12 +24,17 @@ export function buildShiftCalendarOverview(opts: {
   const endMs = startMs + days * 86_400_000;
 
   const jobs = loadShifts(opts.root ?? DATA);
-  const roles = listRoles().filter((r) => r.status === "active" && !r.conflict).map((r) => ({ id: r.id, name: r.name }));
+  const allRoles = listRoles();
+  const roleById = new Map(allRoles.map((r) => [r.id, r]));
+  const roles = allRoles
+    .filter((r) => r.status === "active" && !r.conflict)
+    .map((r) => ({ id: r.id, name: r.name, scope: r.scope || "" }));
+  const scopeOf = (roleId?: string): string => (roleId && roleId !== "none" ? roleById.get(roleId)?.scope || "" : "");
 
   const rules = jobs.map((j) => ({
     id: j.id,
     roleId: j.roleId || "none",
-    scope: "",
+    scope: scopeOf(j.roleId),
     name: j.name,
     enabled: j.enabled,
     schedule: toLegacySchedule(j.schedule),
@@ -41,6 +47,7 @@ export function buildShiftCalendarOverview(opts: {
   const summaries: any[] = [];
 
   for (const job of jobs) {
+    const scope = scopeOf(job.roleId);
     const legacyRule = { schedule: toLegacySchedule(job.schedule), instruction: job.prompt };
     let latestOcc: any;
 
@@ -69,7 +76,7 @@ export function buildShiftCalendarOverview(opts: {
           id: `${job.id}:run:${run.runAt}`,
           ruleId: job.id,
           roleId: job.roleId || "none",
-          scope: "",
+          scope,
           name: job.name,
           kind: run.manual ? "manual" : "scheduled",
           scheduledFor: run.scheduledFor,
@@ -84,11 +91,38 @@ export function buildShiftCalendarOverview(opts: {
         id: `${job.id}:issue`,
         ruleId: job.id,
         roleId: job.roleId || "none",
-        scope: "",
+        scope,
         name: job.name,
         reason: "failed",
         ...(latestOcc ? { occurrence: latestOcc } : {}),
       });
+    }
+
+    if (job.enabled && job.state.nextRunAtMs === null && (job.schedule.kind === "dates" || job.schedule.kind === "at")) {
+      issues.push({
+        id: `${job.id}:exhausted`,
+        ruleId: job.id,
+        roleId: job.roleId || "none",
+        scope,
+        name: job.name,
+        reason: "schedule_exhausted",
+        ...(latestOcc ? { occurrence: latestOcc } : {}),
+      });
+    }
+
+    if (job.enabled && job.roleId && job.roleId !== "none") {
+      const bound = roleById.get(job.roleId);
+      if (bound && (bound.status !== "active" || bound.conflict)) {
+        issues.push({
+          id: `${job.id}:role`,
+          ruleId: job.id,
+          roleId: job.roleId,
+          scope,
+          name: job.name,
+          reason: "role_unavailable",
+          ...(latestOcc ? { occurrence: latestOcc } : {}),
+        });
+      }
     }
 
     if (job.enabled) {
@@ -99,7 +133,7 @@ export function buildShiftCalendarOverview(opts: {
           id: `${job.id}:plan:${ts}`,
           ruleId: job.id,
           roleId: job.roleId || "none",
-          scope: "",
+          scope,
           name: job.name,
           kind: "scheduled",
           scheduledFor: iso,

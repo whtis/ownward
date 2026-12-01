@@ -52,7 +52,7 @@ const RELEASE: { re: RegExp; why: string }[] = [
   { re: /^(?:kubectl\s+(?:apply|delete|rollout|scale|set|patch|edit|replace)|helm\s+(?:install|upgrade|uninstall|rollback)|terraform\s+(?:apply|destroy)|pulumi\s+up|vercel\b|fly\s+deploy|flyctl\s+deploy|wrangler\s+(?:deploy|publish)|serverless\s+deploy|sls\s+deploy|eb\s+deploy|gcloud\s+.*\bdeploy\b|aws\s+.*\b(?:deploy|update-service|update-function-code)\b)/, why: "部署" },
   { re: /^(?:make|just|task)\s+(?:\S+\s+)*?(?:deploy|release|publish|prod)\b/, why: "部署 / 发布目标" },
   { re: /^(?:\.\/|bash\s+|sh\s+)?\S*(?:deploy|release|publish)\S*\.sh\b/, why: "部署 / 发布脚本" },
-  { re: /^(?:own|bin\/own)\s+(?:stage\s+promote|apply|evolve)\b|^(?:bash\s+)?(?:\.\/)?install\.sh\b/, why: "Ownward 上生产" },
+  { re: /^(?:own|bin\/own)\s+(?:stage\s+promote|stage\b[^\n]*\s--ship|apply|evolve)\b|^(?:(?:bash|sh)\s+)?(?:\.\/|[\w.~$\/-]*\/)?scripts\/stage\.sh\s+(?:promote\b|[^\n]*--ship\b)|^(?:bash\s+)?(?:\.\/)?install\.sh\b/, why: "Ownward 上生产" },
   { re: /^lark-cli\s+(?:\S+\s+)*?(?:\+?send|reply|message|im\s+\+|im\s+messages|mail\s+\+send|mail\s+send)\b/, why: "发飞书消息 / 邮件" },
   { re: /^(?:sudo|su)\b/, why: "提权" },
   { re: /^(?:mkfs|diskutil|shutdown|reboot|launchctl\s+(?:bootout|unload|remove))\b/, why: "改系统" },

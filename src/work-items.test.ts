@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  askText, createThrottle, loadSeenStore, markSeen, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
+  askText, buildAssistantOriginContext, classifyTaskAssistantOrigin, createThrottle, loadSeenStore, markSeen, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
   type ConvoMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
@@ -555,5 +555,91 @@ describe("家族归并（withFamilies）", () => {
     ], null, null, { since: 0, seen: {} }, NOW);
     expect(items.find((x) => x.id === "human-1")?.automated).toBeUndefined();
     expect(items.find((x) => x.id === "auto-1")?.automated).toBe(true);
+  });
+
+  test("TIS.ME 未派工事卡：archivedThreads 同步标为已读收口；control.active 透出在跑；已派工卡在原卡追问处于在途/待答时补出 as: 卡不漏报", () => {
+    const state = {
+      archivedThreads: { uDone: iso(NOW - H + 5_000) },
+      control: { active: { messageId: "uRun", waiting: false }, queued: [] },
+      messages: [
+        { id: "uDone", role: "user", text: "先讨论下方案边界", ts: iso(NOW - H) },
+        { id: "aDone", role: "assistant", replyTo: "uDone", text: "建议走双栏专注模式", ts: iso(NOW - H + 1_000) },
+        { id: "uRun", role: "user", text: "帮我摸底各角色现状", ts: iso(NOW - 10 * 60_000) },
+        { id: "uDispatched", role: "user", text: "重构侧栏", ts: iso(NOW - 2 * H) },
+        { id: "aDispatched", role: "assistant", replyTo: "uDispatched", text: "已派工", ts: iso(NOW - 2 * H + 1_000), dispatch: { taskId: "t-done", mode: "new" as const } },
+        { id: "uFollowAsk", role: "user", threadId: "uDispatched", text: "再补个细节怎么定？", ts: iso(NOW - 5 * 60_000) },
+        { id: "aFollowAsk", role: "assistant", replyTo: "uFollowAsk", threadId: "uDispatched", text: "请确认", ts: iso(NOW - 4 * 60_000), askUser: { id: "ask-2" } },
+      ],
+    };
+    const items = projectWorkItems([row({ id: "t-done", title: "重构侧栏", lastAt: NOW - 2 * H + 10_000 })], state, null, { since: 0, seen: {} }, NOW);
+    const byId = Object.fromEntries(items.map((x) => [x.id, x]));
+    expect(byId["as:uDone"]).toMatchObject({ column: "done", seen: true, fresh: false, fromAssistant: true });
+    expect(byId["as:uRun"]).toMatchObject({ column: "running", reason: "本轮正在处理", fromAssistant: true });
+    expect(byId["as:uDispatched"]).toMatchObject({ column: "needs-you", reason: "等你回答", fromAssistant: true });
+    expect(byId["t-done"]?.fromAssistant).toBe(true);
+  });
+
+  test("fromAssistant 精准识别：仅命中 TIS.ME 事卡与派发/关联任务，严格排除角色直聊、外部接管、协作子任务与自动例行任务", () => {
+    const originCtx = buildAssistantOriginContext({
+      assistant: {
+        messages: [
+          { id: "u1", role: "user", text: "改一下登录", ts: iso(NOW - H) },
+          { id: "a1", role: "assistant", replyTo: "u1", text: "已交给角色", ts: iso(NOW - H), dispatch: { taskId: "t-simple", mode: "new" } },
+          { id: "u2", role: "user", text: "建新角色并交办", ts: iso(NOW - H) },
+          { id: "a2", role: "assistant", replyTo: "u2", text: "已交办", ts: iso(NOW - H), roleProposal: { status: "dispatched", dispatch: true, taskId: "t-proposal" } },
+          { id: "a3", role: "assistant", replyTo: "u1", text: "追加", ts: iso(NOW - H), dispatch: { taskId: "t-adopted", mode: "follow" } },
+        ],
+      },
+      ledger: [
+        { id: "mreq-org-1", mainTaskId: "org-main-1", kind: "start", userMsgId: "u-org" } as any,
+        { id: "mreq-role-legacy", mainTaskId: "role-main-legacy", taskId: "t-v3-role", kind: "start" } as any,
+        { id: "del-sub-1", mainTaskId: "t-simple", taskId: "t-delegated", delegationPurpose: "work" } as any,
+      ],
+      orgTaskIds: new Set(["org-main-1"]),
+      topicMasterTaskIds: new Set(["t-topic-master"]),
+    });
+
+    expect(classifyTaskAssistantOrigin({ id: "t-org-inflight", mainRequestId: "mreq-org-1" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
+    expect(classifyTaskAssistantOrigin({ id: "t-simple" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
+    expect(classifyTaskAssistantOrigin({ id: "t-proposal" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
+    expect(classifyTaskAssistantOrigin({ id: "t-topic-master" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
+
+    // 明确排除：普通人工直派、历史 role-main 派发、role-main 自身、外部接管会话、分叉会话、协作子任务、自动例行任务
+    expect(classifyTaskAssistantOrigin({ id: "t-direct-modal" }, {}, originCtx)).toEqual({ fromAssistant: false, excluded: false });
+    expect(classifyTaskAssistantOrigin({ id: "t-v3-role", mainRequestId: "mreq-role-legacy" }, {}, originCtx)).toEqual({ fromAssistant: false, excluded: false });
+    expect(classifyTaskAssistantOrigin({ id: "role-main-legacy", kind: "role-main" }, {}, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+    expect(classifyTaskAssistantOrigin({ id: "t-adopted", kind: "adopted" }, { sessionSource: "adopted" }, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+    expect(classifyTaskAssistantOrigin({ id: "t-adopted-cc", task: "接管会话：修复线上问题" }, { sessionSource: "adopted" }, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+    expect(classifyTaskAssistantOrigin({ id: "t-fork", kind: "forked" }, { sessionFork: { originSessionId: "s0" } }, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+    expect(classifyTaskAssistantOrigin({ id: "t-delegated", mainRequestId: "del-sub-1", delegation: { parentTaskId: "t-simple" } }, {}, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+    expect(classifyTaskAssistantOrigin({ id: "t-auto", mainRequestId: "mreq-org-1" }, { automated: true }, originCtx)).toEqual({ fromAssistant: false, excluded: true });
+
+    // projectWorkItems 投影一致性校验
+    const projected = projectWorkItems(
+      [
+        row({ id: "t-from-tis", title: "阿柴跟进任务", fromAssistant: true, lastAt: NOW - H }),
+        row({ id: "t-direct", title: "直派角色任务", lastAt: NOW - H }),
+        row({ id: "t-adopted", title: "接管外部会话", task: "接管 agy：排查问题", nonAssistant: true, lastAt: NOW - H }),
+        row({ id: "t-auto", title: "每日巡检", automated: true, lastAt: NOW - H }),
+      ],
+      {
+        messages: [
+          { id: "u-ask", role: "user", text: "帮我盯一下发布节奏", ts: iso(NOW - H) },
+          { id: "a-ask", role: "assistant", replyTo: "u-ask", text: "好的", ts: iso(NOW - H) },
+          { id: "u-adopt", role: "user", text: "给接管会话补一句", ts: iso(NOW - H) },
+          { id: "a-try-adopt", role: "assistant", replyTo: "u-adopt", text: "追加", ts: iso(NOW - H), dispatch: { taskId: "t-adopted", mode: "follow" } },
+        ],
+      },
+      [{ repo: "o/r", number: 1, title: "PR 1", updatedAt: iso(NOW - H), bucket: "review" }],
+      { since: 0, seen: {} },
+      NOW,
+    );
+    const pById = Object.fromEntries(projected.map((x) => [x.id, x]));
+    expect(pById["as:u-ask"]?.fromAssistant).toBe(true);
+    expect(pById["t-from-tis"]?.fromAssistant).toBe(true);
+    expect(pById["t-direct"]?.fromAssistant).toBeUndefined();
+    expect(pById["t-adopted"]?.fromAssistant).toBeUndefined();
+    expect(pById["t-auto"]?.fromAssistant).toBeUndefined();
+    expect(pById["pr:o/r#1"]?.fromAssistant).toBeUndefined();
   });
 });
