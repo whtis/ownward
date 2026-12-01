@@ -2,6 +2,18 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.2.1] — 2026-12-01
+
+### Runner, Session Index & Multi-Engine Performance
+
+- **Hot-path scan elimination & ordered terminal reporting**: removed full-table Runner journal and session-index scans on hot request paths and switched task completion reporting to ordered event-driven wake-ups while waiting for in-flight ledger sweeps.
+- **Streaming deltas, usage accounting & Antigravity (`agy`) lifecycle**: fixed real-time streaming deltas and zeroed `assistant`-frame usage on compatible Claude gateways, unified tri-engine usage aggregation, and added synchronous `providers.agy.mcpServers` preloading, `idleTtlMs` idle ACP process recycling, and rate-limited auto-`/compact` (exempting maintenance `/compact` turns from mutating task exit state or triggering harvest/flight records).
+
+### Main Assistant Card Wall & Sidebar Refinements
+
+- **Unified card archival & persistent Bento home**: unified matter-card completion archival and automatic read state across Web, iOS, and Android, removed the legacy **New conversation** header action on Web so **New card** is the single creation entry and historical `/new` dividers never blank out the Bento card wall, and cleared stale back-breadcrumbs when returning to the main assistant home.
+- **Consistent collapsible sidebar groups & quieter batch read**: unified all four **Status** sidebar groups (**Needs you**, **Active**, **Done · Earlier**, and **Automated**) under consistent collapsible stroke-chevron headers, tightened desktop shell grid height containment so long active lists scroll cleanly without bottom clipping, and softened **Mark all read** into a hover-revealed text action.
+
 ## [4.2.0] — 2026-12-01
 
 ### Main Assistant Desk & Bento Card Wall

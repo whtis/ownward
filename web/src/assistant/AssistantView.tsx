@@ -42,8 +42,8 @@ import {
   consultRoles,
   consultStatus,
   consultTally,
-  currentConversation,
   elapsedText,
+  isThreadArchived,
   questionHead,
   reportFold,
   runningRoles,
@@ -282,10 +282,10 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
 
 /** 单张委托卡：默认待拍板/异常/聚焦/续聊跨双列展开，其余在双栏 Bento 墙中呈紧凑瓷砖，点击原地跨双列展开并在卡内追问 */
 function BentoCard({
-  g, st, seenAt, focus, expanded, continuing, consults, topicsByTask,
-  onToggleExpand, onContinue, onCancelContinue, onSendReply, onChoose, onResend, onAnswer,
+  g, st, seenAt, localSeenKeys, focus, expanded, continuing, consults, topicsByTask,
+  onToggleExpand, onContinue, onCancelContinue, onSendReply, onChoose, onResend, onAnswer, onMarkCardSeen, onArchive,
 }: {
-  g: Thread; st: AssistantState; seenAt: string; focus: boolean; expanded: boolean; continuing: boolean;
+  g: Thread; st: AssistantState; seenAt: string; localSeenKeys: ReadonlySet<string>; focus: boolean; expanded: boolean; continuing: boolean;
   consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>;
   onToggleExpand: (key: string, pinOpen?: boolean) => void;
   onContinue: (g: Thread) => void;
@@ -294,13 +294,19 @@ function BentoCard({
   onChoose: (a: string, r: string) => void;
   onResend: (id: string) => void;
   onAnswer: OnAnswer;
+  onMarkCardSeen: (g: Thread) => void;
+  onArchive: (g: Thread, archived: boolean) => void;
 }) {
   const [openTurns, setOpenTurns] = useState<Record<string, boolean>>({});
   const unreadIds = unreadWorkIdsFor(g);
-  const s = asThreadState(g, st, taskLookup), fresh = asIsUnreadNew(g, seenAt, unreadIds.length ? new Set(threadTaskIds(g)) : undefined), resolved = new Set(st.resolvedAsks || []);
+  const archived = isThreadArchived(g, st);
+  const s = asThreadState(g, st, taskLookup);
+  const canArchive = !archived && (s.key === "done" || s.key === "bad");
+  const fresh = asIsUnreadNew(g, seenAt, unreadIds.length ? new Set(threadTaskIds(g)) : undefined, st, localSeenKeys);
+  const resolved = new Set(st.resolvedAsks || []);
   const turns = g.turns?.length ? g.turns : [{ key: g.key, user: g.user, items: g.items, lastTs: g.lastTs }];
   const turnKeys = new Set(turns.map((x) => x.key));
-  const go = (taskId: string) => { navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
+  const go = (taskId: string) => { onMarkCardSeen(g); navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
   const title = threadBriefTitle(g);
   const roleInfo = threadPrimaryRole(g);
   const summary = threadSummaryText(g);
@@ -333,10 +339,15 @@ function BentoCard({
           {!!g.user && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("追问")}</button>}
           <span class="nx-spacer" />
           {primaryTaskId && !lastDispatch && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开会话 ›")}</button>}
-          {unreadIds.length > 0 && (
-            <button type="button" class="nx-btn sm nx-head-done" data-act="card-seen" title={t("标为已读：收进已完成·更早")} onClick={() => void markSeen(unreadIds)}>
+          {canArchive && (
+            <button type="button" class="nx-btn sm nx-head-done" data-act="card-archive" title={t("完成并收进「已收口」")} onClick={() => onArchive(g, true)}>
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
-              <span>{t("已读")}</span>
+              <span>{t("完成")}</span>
+            </button>
+          )}
+          {archived && (
+            <button type="button" class="nx-btn sm ghost" data-act="card-unarchive" title={t("移回案头")} onClick={() => onArchive(g, false)}>
+              <span>{t("放回案头")}</span>
             </button>
           )}
         </div>
@@ -424,10 +435,15 @@ function BentoCard({
         )}
         {primaryTaskId && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开完整会话 ›")}</button>}
         <span class="nx-spacer" />
-        {unreadIds.length > 0 && (
-          <button type="button" class="nx-btn sm nx-head-done" data-act="card-seen" title={t("标为已读：收进已完成·更早")} onClick={() => void markSeen(unreadIds)}>
+        {canArchive && (
+          <button type="button" class="nx-btn sm nx-head-done" data-act="card-archive" title={t("完成并收进「已收口」")} onClick={() => onArchive(g, true)}>
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
-            <span>{t("标为已读")}</span>
+            <span>{t("完成")}</span>
+          </button>
+        )}
+        {archived && (
+          <button type="button" class="nx-btn sm ghost" data-act="card-unarchive" title={t("移回案头")} onClick={() => onArchive(g, false)}>
+            <span>{t("放回案头")}</span>
           </button>
         )}
       </div>
@@ -438,24 +454,9 @@ function BentoCard({
 const resendIds = new Map<string, string>();
 const answerIds = new Map<string, string>();
 
-let starting = false;
-export async function newConversation(): Promise<boolean> {
-  if (starting) return false;
-  starting = true;
-  try {
-    const r = await postResult<{ msg?: string }>("/api/assistant/new", {});
-    toast(t(r.msg || (r.ok ? "已开新对话" : "没开成新对话")), r.ok ? "info" : "bad");
-    await pollAssistant();
-    return r.ok;
-  } finally { starting = false; }
-}
-export const isNewConversationKey = (e: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">) =>
-  (e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "o";
-
 export function AssistantView({ itemId }: { itemId: string }) {
   const focusKey = askKeyOf(itemId);
   const [filter, setFilter] = useState<AsFilter>("all");
-  const [showEarlier, setShowEarlier] = useState(false);
   const [showSettled, setShowSettled] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
@@ -464,34 +465,46 @@ export function AssistantView({ itemId }: { itemId: string }) {
   const [draftName, setDraftName] = useState("");
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [seenAt] = useState(takeSeen);
+  const [localSeenKeys, setLocalSeenKeys] = useState<Set<string>>(() => new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const focusedOnce = useRef("");
 
   useEffect(() => watchAssistant(), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (isNewConversationKey(e)) { e.preventDefault(); void startNew(); return; }
       if (e.key === "Escape" && !(e.target instanceof HTMLTextAreaElement && e.target.value.trim())) {
         if (continuing) { e.preventDefault(); setContinuing(null); return; }
         if (composerOpen) { e.preventDefault(); setComposerOpen(false); }
       }
     };
+    const onHome = () => {
+      setComposerOpen(false);
+      setContinuing(null);
+      setFilter("all");
+      setShowSettled(false);
+      setExpandedKeys({});
+      setRenaming(false);
+      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
+    };
     addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
+    addEventListener("nx-assistant-home", onHome);
+    return () => {
+      removeEventListener("keydown", onKey);
+      removeEventListener("nx-assistant-home", onHome);
+    };
   }, [continuing, composerOpen]);
 
   const st = assistant.value;
   const topics = useTopics(st?.messages.length || 0);
   const topicsByTask = new Map<string, TopicView>();
   for (const tp of topics) if (tp.masterTaskId) topicsByTask.set(tp.masterTaskId, tp);
-  const conv = st ? currentConversation(st.messages) : { messages: [], divider: null, earlier: 0 };
-  const threads = st ? asThreads({ messages: conv.messages }) : [];
-  const oldThreads = st && conv.divider && showEarlier && filter === "all" ? asThreads({ messages: st.messages.filter((m) => !conv.messages.includes(m)) }).slice().reverse() : [];
+  // 方案 B 掌柜案头卡片墙始终完整呈现全部事项卡片（与 iOS / Android 同口径），不被历史 /new 分隔线清空首页
+  const threads = st ? asThreads(st) : [];
   const consults = activityByThread(st), asking = runningRoles(st);
 
   useEffect(() => {
-    if (continuing && st && ![...oldThreads, ...threads].some((g) => g.key === continuing.key)) setContinuing(null);
-  }, [st, continuing, oldThreads.length, threads.length]);
+    if (continuing && st && !threads.some((g) => g.key === continuing.key)) setContinuing(null);
+  }, [st, continuing, threads.length]);
 
   const unreadTaskIds = new Set<string>();
   for (const it of workItems.value?.items || []) {
@@ -500,15 +513,14 @@ export function AssistantView({ itemId }: { itemId: string }) {
       if (it.links?.sessionId) unreadTaskIds.add(it.links.sessionId);
     }
   }
-  const isFresh = !!st?.messages.length && !!st.messages[st.messages.length - 1].divider;
-  const shown = st ? asFiltered(threads, st, filter, seenAt, taskLookup, unreadTaskIds) : [];
+  const shown = st ? asFiltered(threads, st, filter, seenAt, taskLookup, unreadTaskIds, localSeenKeys) : [];
   const { active: activeThreads, settled: settledThreads } = st
-    ? splitBentoThreads(shown, st, seenAt, taskLookup, unreadTaskIds)
+    ? splitBentoThreads(shown, st, seenAt, taskLookup, unreadTaskIds, localSeenKeys)
     : { active: [], settled: [] };
 
   const focusInSettled = !!focusKey && settledThreads.some((g) => g.key === focusKey);
   const continuingInSettled = !!continuing && settledThreads.some((g) => g.key === continuing.key);
-  const settledVisible = activeThreads.length === 0 || filter !== "all" || showSettled || focusInSettled || continuingInSettled;
+  const settledVisible = filter !== "all" || showSettled || focusInSettled || continuingInSettled;
 
   // 从别处（看板 ask 卡 / 回退）跳到具体某一张卡时，自动展开并滚到视野内
   useEffect(() => {
@@ -529,19 +541,55 @@ export function AssistantView({ itemId }: { itemId: string }) {
     return k === "ask" || k === "bad";
   };
 
+  const markCardSeen = (g: Thread) => {
+    setLocalSeenKeys((prev) => {
+      if (prev.has(g.key)) return prev;
+      const next = new Set(prev);
+      next.add(g.key);
+      return next;
+    });
+    const ids = unreadWorkIdsFor(g);
+    if (ids.length > 0) void markSeen(ids);
+  };
+
+  const archiveThread = async (g: Thread, archived: boolean) => {
+    if (archived) {
+      markCardSeen(g);
+      setExpandedKeys((p) => (p[g.key] ? { ...p, [g.key]: false } : p));
+      if (continuing?.key === g.key) setContinuing(null);
+    }
+    const cur = assistant.value;
+    if (cur) {
+      const nextMap = { ...(cur.archivedThreads || {}) };
+      if (archived) {
+        const nowIso = new Date().toISOString();
+        nextMap[g.key] = g.lastTs && g.lastTs > nowIso ? g.lastTs : nowIso;
+      } else {
+        delete nextMap[g.key];
+      }
+      assistant.value = { ...cur, archivedThreads: nextMap };
+    }
+    const r = await postResult<{ msg?: string }>("/api/assistant/archive", { threadId: g.key, archived });
+    if (!r.ok) toast(t(r.msg || "操作失败"), "bad");
+    await pollAssistant();
+  };
+
   const toggleExpand = (key: string, pinOpen?: boolean) => {
+    const target = threads.find((x) => x.key === key);
     if (pinOpen) {
+      if (target) markCardSeen(target);
       setExpandedKeys((p) => (p[key] ? p : { ...p, [key]: true }));
       return;
     }
-    const target = [...oldThreads, ...threads].find((x) => x.key === key);
     if (!target) return;
     const cur = isCardExpanded(target);
+    if (!cur) markCardSeen(target);
     if (cur && continuing?.key === key) setContinuing(null);
     setExpandedKeys((p) => ({ ...p, [key]: !cur }));
   };
 
   const startContinue = (g: Thread) => {
+    markCardSeen(g);
     setComposerOpen(false);
     setExpandedKeys((p) => ({ ...p, [g.key]: true }));
     setContinuing({ key: g.key, title: threadBriefTitle(g) });
@@ -563,9 +611,9 @@ export function AssistantView({ itemId }: { itemId: string }) {
     });
   };
 
-  const renderedTaskIds = new Set([...oldThreads, ...shown].flatMap((g) => g.items.map((m) => m.dispatch?.taskId || "").filter(Boolean)));
+  const renderedTaskIds = new Set(shown.flatMap((g) => g.items.map((m) => m.dispatch?.taskId || "").filter(Boolean)));
   const orphanTopics = topics.filter((tp) => tp.status !== "done" && !renderedTaskIds.has(tp.masterTaskId));
-  const n = st ? asCounts(threads, st, seenAt, taskLookup, unreadTaskIds) : { all: 0, run: 0, ask: 0, new: 0 };
+  const n = st ? asCounts(threads, st, seenAt, taskLookup, unreadTaskIds, localSeenKeys) : { all: 0, run: 0, ask: 0, new: 0 };
 
   const choose = async (askId: string, roleId: string) => {
     const r = await postResult<{ msg?: string }>("/api/assistant/choose", { askId, roleId });
@@ -597,16 +645,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
   useEffect(() => { if (activeWaiting) void refreshPending(); }, [turn?.active?.commandId, activeWaiting]);
   const hasTurn = !!(turn?.active || turn?.queued.length || turn?.stalled);
   const busy = hasTurn || (st?.busy || []).length > 0;
-  async function startNew() {
-    if (await newConversation()) {
-      setContinuing(null);
-      setShowEarlier(false);
-      setShowSettled(false);
-      setExpandedKeys({});
-      setFilter("all");
-      scrollRef.current?.scrollTo?.({ top: 0, behavior: "smooth" });
-    }
-  }
 
   const shareContext = (messages = st?.messages || []) => ({
     title: assistantName(),
@@ -641,6 +679,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
       g={g}
       st={st!}
       seenAt={seenAt}
+      localSeenKeys={localSeenKeys}
       focus={g.key === focusKey}
       expanded={isCardExpanded(g)}
       continuing={continuing?.key === g.key}
@@ -658,6 +697,8 @@ export function AssistantView({ itemId }: { itemId: string }) {
       onChoose={(a, r) => void choose(a, r)}
       onResend={(id) => void resend(id)}
       onAnswer={answer}
+      onMarkCardSeen={markCardSeen}
+      onArchive={(th, arch) => void archiveThread(th, arch)}
     />
   );
 
@@ -720,17 +761,20 @@ export function AssistantView({ itemId }: { itemId: string }) {
                   <button type="button" class="nx-btn sm ghost" data-act="rename-assistant" title={t("自定义管家称呼")}
                     onClick={() => { setDraftName(assistantName()); setRenaming(true); }}>{t("改名")}</button>
                 )}
-                {!!st && (
-                  <button type="button" class="nx-btn sm ghost" data-act="new-conversation" disabled={busy || isFresh}
-                    title={`${t(busy ? "主助手这一轮还在处理，等它答完再开新对话" : isFresh ? "已经是新对话了" : "清空主助手的上下文，从头开始（之前的记录保留，点「查看更早」能看）")}（⌘⇧O）`}
-                    aria-keyshortcuts="Meta+Shift+O Control+Shift+O"
-                    onClick={() => void startNew()}>{t("新对话")}</button>
-                )}
-                {!!st?.messages.length && (
+                {threads.length > 0 && (
                   <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
                     onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void share()}>{t("分享")}</button>
                 )}
-                <button type="button" class="nx-btn nx-as-newcard" data-act="new-card" onClick={() => openNewCard()}>
+                <button
+                  type="button"
+                  class="nx-btn nx-as-newcard"
+                  data-act="new-card"
+                  aria-expanded={showNewCardEditor}
+                  onClick={() => {
+                    if (composerOpen && threads.length > 0 && !st?.breaker) setComposerOpen(false);
+                    else openNewCard();
+                  }}
+                >
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
                   <span>{t("新开事卡")}</span>
                 </button>
@@ -789,15 +833,18 @@ export function AssistantView({ itemId }: { itemId: string }) {
               </div>
             ) : !threads.length ? (
               <div data-span="2" class="nx-bento-empty">
-                <div class="nx-state">{t("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。")}</div>
                 <WelcomeCard onSamplePrompt={(sample) => openNewCard(sample)} />
               </div>
             ) : !shown.length ? (
               <div data-span="2" class="nx-state">{t("这一类现在没有")}</div>
             ) : (
               <>
-                {activeThreads.map(renderCard)}
-                {settledThreads.length > 0 && activeThreads.length > 0 && filter === "all" && (
+                {activeThreads.length > 0
+                  ? activeThreads.map(renderCard)
+                  : settledThreads.length > 0 && filter === "all" && (
+                    <div data-span="2" class="nx-state">{t("案头已清空，需要时点「新开事卡」或展开下方已收口记录")}</div>
+                  )}
+                {settledThreads.length > 0 && filter === "all" && (
                   <button
                     type="button"
                     class="nx-bento-settled-toggle"
@@ -806,7 +853,9 @@ export function AssistantView({ itemId }: { itemId: string }) {
                     aria-expanded={settledVisible}
                     onClick={() => setShowSettled((v) => !v)}
                   >
-                    <span class="nx-sb-chev" aria-hidden="true">{settledVisible ? "▾" : "▸"}</span>
+                    <span class="nx-sb-chev" data-open={settledVisible ? "true" : undefined} aria-hidden="true">
+                      <svg viewBox="0 0 12 12"><path d="M4.25 2.5 7.75 6l-3.5 3.5" /></svg>
+                    </span>
                     <span>{t("已收口委托（{0}）", settledThreads.length)}</span>
                     <span class="nx-bento-settled-line" aria-hidden="true" />
                   </button>
@@ -823,24 +872,12 @@ export function AssistantView({ itemId }: { itemId: string }) {
               </div>
             )}
             {st && consults.other.length > 0 && <div data-span="2"><ConsultCard list={consults.other} other /></div>}
-
-            {st && conv.divider && (
-              <div data-span="2" class="nx-bento-earlier-wrap">
-                <div class="nx-as-divider" role="separator"><span>{t("新对话")} · <span class="mono">{hhmm(conv.divider.ts)}</span></span></div>
-                {conv.earlier > 0 && filter === "all" && (
-                  <button type="button" class="nx-link nx-as-earlier" onClick={() => setShowEarlier(!showEarlier)}>
-                    {showEarlier ? t("收起更早的对话") : t("查看更早的对话（{0} 条）", conv.earlier)}
-                  </button>
-                )}
-              </div>
-            )}
-            {oldThreads.map(renderCard)}
           </div>
         </div>
         <SelectionShare
-          key={`${itemId}|${filter}|${conv.divider?.id || ""}`}
+          key={`${itemId}|${filter}`}
           scroll={scrollRef}
-          context={() => shareContext([...shown, ...oldThreads].flatMap((g) => (g.turns?.length ? g.turns : [{ user: g.user, items: g.items }]).flatMap(({ user, items }) => user ? [user, ...items] : items)))}
+          context={() => shareContext(shown.flatMap((g) => (g.turns?.length ? g.turns : [{ user: g.user, items: g.items }]).flatMap(({ user, items }) => user ? [user, ...items] : items)))}
         />
       </div>
       {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}

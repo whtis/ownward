@@ -91,7 +91,7 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
       key: "needs-you",
       label: "需要你",
       kind: "needs-you",
-      collapsible: false,
+      collapsible: true,
       defaultOpen: true,
       attentionCount: needsMembers.length,
       runningCount: 0,
@@ -108,9 +108,9 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
   if (activeItems.length > 0) {
     out.push({
       key: "active",
-      label: "进行中",
+      label: "活跃事项",
       kind: "active",
-      collapsible: false,
+      collapsible: true,
       defaultOpen: true,
       attentionCount: 0,
       runningCount: activeItems.filter((it) => bucketOf(it) === "running").length,

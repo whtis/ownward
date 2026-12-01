@@ -595,6 +595,8 @@ data class AssistantState(
     val busy: List<String> = emptyList(),
     val orphans: List<String> = emptyList(),
     val resolvedAsks: List<String> = emptyList(),
+    /** 已手动收口的卡片：threadKey -> archivedAt ISO；若卡片之后有新回复/新结论则自动复活 */
+    val archivedThreads: Map<String, String> = emptyMap(),
     val name: String? = null,
     /** session = 长期会话；simple = 降级到一次性分派；老 daemon 没有 */
     val mode: String? = null,

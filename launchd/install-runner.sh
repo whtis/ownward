@@ -4,12 +4,15 @@ set -euo pipefail
 . "$(dirname "$0")/lib-msg.sh"
 [ "$(id -u)" -ne 0 ] || { msg "❌ Refusing to install the per-user Runner as root" "❌ 禁止以 root 安装用户级 Runner" >&2; exit 64; }
 cd "$(dirname "$0")/.."
-SOURCE_ROOT="$(pwd)"; ROOT="${OWNWARD_RELEASE_ROOT:-$SOURCE_ROOT}"; DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"; LABEL="ai.ownward.runner"; DOMAIN="gui/$(id -u)"; BUN="${OWNWARD_BUN:-$(command -v bun || true)}"
+SOURCE_ROOT="$(pwd)"; ROOT="${OWNWARD_RELEASE_ROOT:-$SOURCE_ROOT}"; LABEL="${OWNWARD_RUNNER_LABEL:-ai.ownward.v4.runner}"; DOMAIN="gui/$(id -u)"; BUN="${OWNWARD_BUN:-$(command -v bun || true)}"
 FORCE=0; REPAIR=0; [ "${1:-}" = "--force" ] && FORCE=1; if [ "${1:-}" = "--repair" ] && [ "${2:-}" = "CONFIRM_NO_ACTIVE_RUNNER" ]; then REPAIR=1; fi
 [ -n "$BUN" ] && [ -x "$BUN" ] || { msg "❌ No executable bun found (install it: curl -fsSL https://bun.sh/install | bash)" "❌ 找不到可执行 bun"; exit 69; }
 
-AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/${LABEL}.plist"; LOCK="$AGENT_DIR/.${LABEL}.install.lock"; BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && "$BUN" src/runner/build-identity.ts "$ROOT")}"
-mkdir -p "$DATA_ROOT/logs" "$AGENT_DIR"; chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs"; touch "$DATA_ROOT/logs/runner.log"; chmod 600 "$DATA_ROOT/logs/runner.log"
+AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/${LABEL}.plist"; LOCK="$AGENT_DIR/.${LABEL}.install.lock"
+ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
+DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
+BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
+mkdir -p "$DATA_ROOT/logs" "$AGENT_DIR"; chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs"; touch "$DATA_ROOT/logs/runner-v4.log"; chmod 600 "$DATA_ROOT/logs/runner-v4.log"
 if ! mkdir "$LOCK" 2>/dev/null; then old_pid="$(sed -n 's/^pid=//p' "$LOCK/owner" 2>/dev/null || true)"; [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { msg "❌ Install lock has an invalid owner; refusing to clean it up automatically" "❌ 安装锁 owner 非法，拒绝自动清理" >&2; exit 75; }; if kill -0 "$old_pid" 2>/dev/null; then msg "❌ Another Runner installer is already running (pid=$old_pid)" "❌ Runner 安装器已有实例在运行(pid=${old_pid})" >&2; exit 75; fi; [ "$(find "$LOCK" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" = "$LOCK/owner" ] || { msg "❌ Install lock has unexpected contents; refusing to clean it up automatically" "❌ 安装锁内容异常，拒绝自动清理" >&2; exit 75; }; stale="$AGENT_DIR/.${LABEL}.install.stale.$$.$RANDOM"; mv "$LOCK" "$stale" 2>/dev/null || { msg "❌ The stale install lock was claimed by another installer; please retry" "❌ stale 安装锁已被其他安装器认领，请重试" >&2; exit 75; }; if ! mkdir "$LOCK" 2>/dev/null; then rm -f "$stale/owner"; rmdir "$stale" 2>/dev/null || true; msg "❌ Lost the race for the install lock; please retry" "❌ 安装锁竞争失败，请重试" >&2; exit 75; fi; rm -f "$stale/owner"; rmdir "$stale" 2>/dev/null || { msg "❌ Failed to clean up the stale install lock" "❌ stale 安装锁清理失败" >&2; exit 75; }; fi
 echo "pid=$$" > "$LOCK/owner"; chmod 700 "$LOCK"; chmod 600 "$LOCK/owner"
 TMP_PLIST="$(mktemp "$AGENT_DIR/.${LABEL}.tmp.XXXXXX")"; BACKUP=""; TRANSACTION=0; COMMITTED=0; RESTORING=0; QUIESCED=0; OLD_PID=0; STRICT_EXPECT=0
@@ -45,6 +48,7 @@ trap 'exit 143' TERM
 
 cp "$ROOT/launchd/ownward-runner.plist.template" "$TMP_PLIST"
 PROGRAM_ARGUMENTS_JSON="$("$BUN" -e 'console.log(JSON.stringify([process.argv[1], "src/runner/entry.ts"]))' "$BUN")"
+plutil -replace Label -string "$LABEL" "$TMP_PLIST"
 plutil -replace ProgramArguments -json "$PROGRAM_ARGUMENTS_JSON" "$TMP_PLIST"
 plutil -replace WorkingDirectory -string "$ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.HOME -string "$HOME" "$TMP_PLIST"
@@ -54,8 +58,11 @@ plutil -replace EnvironmentVariables.OWNWARD_DATA_ROOT -string "$DATA_ROOT" "$TM
 plutil -replace EnvironmentVariables.OWNWARD_SOURCE_ROOT -string "$SOURCE_ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.OWNWARD_CONFIG_ROOT -string "$CONFIG_ROOT" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.OWNWARD_RUNNER_BUILD_IDENTITY -string "$BUILD_IDENTITY" "$TMP_PLIST"
-plutil -replace StandardOutPath -string "$DATA_ROOT/logs/runner.log" "$TMP_PLIST"
-plutil -replace StandardErrorPath -string "$DATA_ROOT/logs/runner.log" "$TMP_PLIST"
+[ -z "${OWNWARD_V4_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_V4_OVERLAY -string "$OWNWARD_V4_OVERLAY" "$TMP_PLIST"
+[ -z "${OWNWARD_CONFIG_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_CONFIG_OVERLAY -string "$OWNWARD_CONFIG_OVERLAY" "$TMP_PLIST"
+[ -z "${OWNWARD_COMPAT_V3:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_COMPAT_V3 -string "$OWNWARD_COMPAT_V3" "$TMP_PLIST"
+plutil -replace StandardOutPath -string "$DATA_ROOT/logs/runner-v4.log" "$TMP_PLIST"
+plutil -replace StandardErrorPath -string "$DATA_ROOT/logs/runner-v4.log" "$TMP_PLIST"
 plutil -lint "$TMP_PLIST" >/dev/null
 
 # 不依赖 job registry 的展示状态：旧 plist 存在即要求 capability-authenticated health。

@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -287,12 +287,26 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(conv.earlier).toBe(2);
   });
 
-  test("方案 B Bento 排序与摘要提取：待拍板 > 异常 > 进行中 > 新结论，已收口独立分组且按最近活跃倒序", () => {
+  test("方案 B Bento 排序与摘要提取：待拍板 > 异常 > 进行中 > 新结论 > 未收口，手动收口进已收口且有新回复自动复活", () => {
     const th = asThreads(ST);
     const seen = iso(NOW - H);
-    const { active, settled } = splitBentoThreads(th, ST, seen, (id) => (id === "run1" ? "running" : ""));
-    expect(active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1", "gone"]);
-    expect(settled.map((g) => g.key)).toEqual(["u2"]);
+    // 未手动收口时，已回复（u2）仍在案头活跃区末尾；手动收口后进入 settled，且不再计入未读新结论
+    const unarchived = splitBentoThreads(th, ST, seen, (id) => (id === "run1" ? "running" : ""));
+    expect(unarchived.active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1", "gone", "u2"]);
+    expect(unarchived.settled).toEqual([]);
+
+    const stArch: AssistantState = { ...ST, archivedThreads: { u2: iso(NOW), gone: iso(NOW) } };
+    const { active, settled } = splitBentoThreads(th, stArch, seen, (id) => (id === "run1" ? "running" : ""));
+    expect(active.map((g) => g.key)).toEqual(["u4", "u5", "u3", "u1"]);
+    expect(settled.map((g) => g.key)).toEqual(["gone", "u2"]);
+    expect(isThreadArchived(th.find((g) => g.key === "u2")!, stArch)).toBe(true);
+    expect(asIsUnreadNew(th.find((g) => g.key === "gone")!, seen, undefined, stArch)).toBe(false);
+
+    // 归档时间早于最新消息（之后有新回复/新结论）→ 自动复活回案头
+    const stRevived: AssistantState = { ...ST, archivedThreads: { gone: iso(NOW - H) } };
+    expect(isThreadArchived(th.find((g) => g.key === "gone")!, stRevived)).toBe(false);
+    expect(splitBentoThreads(th, stRevived, seen, (id) => (id === "run1" ? "running" : "")).active.some((g) => g.key === "gone")).toBe(true);
+
     const g1 = th.find((g) => g.key === "u1")!;
     expect(threadPrimaryRole(g1)).toEqual({ name: "ERP", project: "" });
     expect(threadTaskIds(g1)).toEqual(["run1"]);

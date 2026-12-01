@@ -795,14 +795,17 @@ struct AssistantState: Decodable, Sendable, Equatable {
     @Defaulted var busy: [String]
     @Defaulted var orphans: [String]
     @Defaulted var resolvedAsks: [String]
+    /// 已手动收口的卡片：threadKey -> archivedAt ISO；若卡片之后有新回复/新结论则自动复活
+    @Defaulted var archivedThreads: [String: String]
     /// session = 长期会话；simple = 降级到一次性分派
     var mode: String?
     /// 「了解情况」记录，最近 50 条，新的在前（不是数组 / 缺 → []）
     @Defaulted var activity: [AssistantActivity]
 
-    init(messages: [AssistantMsg] = [], busy: [String] = [], orphans: [String] = [], resolvedAsks: [String] = [], mode: String? = nil, activity: [AssistantActivity] = []) {
+    init(messages: [AssistantMsg] = [], busy: [String] = [], orphans: [String] = [], resolvedAsks: [String] = [], archivedThreads: [String: String] = [:], mode: String? = nil, activity: [AssistantActivity] = []) {
         _messages = Defaulted(wrappedValue: messages); _busy = Defaulted(wrappedValue: busy)
         _orphans = Defaulted(wrappedValue: orphans); _resolvedAsks = Defaulted(wrappedValue: resolvedAsks)
+        _archivedThreads = Defaulted(wrappedValue: archivedThreads)
         self.mode = mode; _activity = Defaulted(wrappedValue: activity)
     }
 }

@@ -355,7 +355,14 @@ func threadTaskIds(_ g: AssistantThread) -> [String] {
     return out
 }
 
-func threadHasUnread(_ g: AssistantThread, unreadTaskIds: Set<String>) -> Bool {
+/// 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头）
+func isThreadArchived(_ g: AssistantThread, _ st: AssistantState?) -> Bool {
+    guard let at = st?.archivedThreads[g.key], !at.isEmpty else { return false }
+    return g.lastTs.isEmpty || g.lastTs <= at
+}
+
+func threadHasUnread(_ g: AssistantThread, unreadTaskIds: Set<String>, st: AssistantState? = nil) -> Bool {
+    if isThreadArchived(g, st) { return false }
     guard !unreadTaskIds.isEmpty else { return false }
     return threadTaskIds(g).contains { unreadTaskIds.contains($0) }
 }
@@ -366,7 +373,7 @@ func asHeroCounts(_ threads: [AssistantThread], _ st: AssistantState, task: Task
         let k = asThreadState(g, st, task: task).key
         if k == .ask { ask += 1 }
         else if k == .run { run += 1 }
-        else if k == .done && threadHasUnread(g, unreadTaskIds: unreadTaskIds) { newCount += 1 }
+        else if k == .done && threadHasUnread(g, unreadTaskIds: unreadTaskIds, st: st) { newCount += 1 }
     }
     return AssistantHeroCounts(all: threads.count, ask: ask, run: run, newCount: newCount)
 }
@@ -376,19 +383,19 @@ func asFilteredThreads(_ threads: [AssistantThread], _ st: AssistantState, filte
     case .all: return threads
     case .ask: return threads.filter { asThreadState($0, st, task: task).key == .ask }
     case .run: return threads.filter { asThreadState($0, st, task: task).key == .run }
-    case .new: return threads.filter { asThreadState($0, st, task: task).key == .done && threadHasUnread($0, unreadTaskIds: unreadTaskIds) }
+    case .new: return threads.filter { asThreadState($0, st, task: task).key == .done && threadHasUnread($0, unreadTaskIds: unreadTaskIds, st: st) }
     }
 }
 
-/// 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 进活跃区，其余进已收口委托；同优先级按最近活跃倒序
+/// 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 > 未收口进活跃区，手动收口进已收口委托；同优先级按最近活跃倒序
 func splitBentoThreads(_ threads: [AssistantThread], _ st: AssistantState, task: TaskLookup = { _ in "" }, unreadTaskIds: Set<String> = []) -> AssistantBentoGroups {
     func rank(_ g: AssistantThread) -> Int {
-        switch asThreadState(g, st, task: task).key {
-        case .ask: return 0
-        case .bad: return 1
-        case .run: return 2
-        case .done: return threadHasUnread(g, unreadTaskIds: unreadTaskIds) ? 3 : 4
-        }
+        let k = asThreadState(g, st, task: task).key
+        if k == .ask { return 0 }
+        if k == .run { return 2 }
+        if isThreadArchived(g, st) { return 5 }
+        if k == .bad { return 1 }
+        return threadHasUnread(g, unreadTaskIds: unreadTaskIds, st: st) ? 3 : 4
     }
     func sortBento(_ list: [(offset: Int, element: AssistantThread)]) -> [AssistantThread] {
         list.sorted { a, b in
@@ -401,7 +408,7 @@ func splitBentoThreads(_ threads: [AssistantThread], _ st: AssistantState, task:
     var active: [(offset: Int, element: AssistantThread)] = []
     var settled: [(offset: Int, element: AssistantThread)] = []
     for pair in threads.enumerated() {
-        if rank(pair.element) <= 3 { active.append(pair) }
+        if rank(pair.element) <= 4 { active.append(pair) }
         else { settled.append(pair) }
     }
     return AssistantBentoGroups(active: sortBento(active), settled: sortBento(settled))

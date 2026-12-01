@@ -343,6 +343,12 @@ final class OwnwardClient: Sendable {
         try await post("/api/assistant/choose", Self.assistantChooseBody(askId: askId, roleId: roleId))
     }
 
+    /// POST /api/assistant/archive {threadId, archived}：手动收口或放回案头
+    static func assistantArchiveBody(threadId: String, archived: Bool) -> [String: JSONValue] { ["threadId": .string(threadId), "archived": .bool(archived)] }
+    func assistantArchive(threadId: String, archived: Bool = true) async throws -> OkMsg {
+        try await post("/api/assistant/archive", Self.assistantArchiveBody(threadId: threadId, archived: archived))
+    }
+
     // MARK: - 外部会话：旁观 + 接管（对齐 web/tasks.js 的 CC 旁观区）
 
     func ccSessions() async throws -> [ObservedSession] { try await get("/api/cc/sessions") }

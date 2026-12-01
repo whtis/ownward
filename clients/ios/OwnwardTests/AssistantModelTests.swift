@@ -245,9 +245,13 @@ struct AssistantModelTests {
 
     @Test func 方案B分组排序与摘要_待拍板异常进行中未读结论优先_已收口独立分组() {
         let th = asThreads(ST)
-        let split = splitBentoThreads(th, ST, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["t6"])
-        #expect(split.active.map(\.key) == ["u4", "u5", "u3", "u1", "gone"])
-        #expect(split.settled.map(\.key) == ["u2"])
+        let unarchived = splitBentoThreads(th, ST, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["t6"])
+        #expect(unarchived.active.map(\.key) == ["u4", "u5", "u3", "u1", "gone", "u2"])
+        #expect(unarchived.settled.isEmpty)
+        var stArch = ST; stArch.archivedThreads = ["u2": iso(NOW), "gone": iso(NOW)]
+        let split = splitBentoThreads(th, stArch, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["t6"])
+        #expect(split.active.map(\.key) == ["u4", "u5", "u3", "u1"])
+        #expect(split.settled.map(\.key) == ["gone", "u2"])
         let counts = asHeroCounts(th, ST, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["t6"])
         #expect(counts == AssistantHeroCounts(all: 6, ask: 1, run: 2, newCount: 1))
         let g1 = th.first { $0.key == "u1" }!

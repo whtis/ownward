@@ -33,6 +33,48 @@ export interface AgyMcpServerHttp {
   headers: { name: string; value: string }[];
 }
 
+export interface AgyMcpServerStdio {
+  name: string;
+  command: string;
+  args: string[];
+  env: { name: string; value: string }[];
+}
+
+export type AgyMcpServer = AgyMcpServerHttp | AgyMcpServerStdio;
+
+const MCP_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+/** 解析受信配置（providers.agy.mcpServers）里声明的额外 stdio MCP Server，供 agy acp 在 session/new 与 session/resume 时同步预加载，
+ *  绕开插件登录态异步重载竞态。只接受规范形状且禁止覆盖保留名 ownward。 */
+export function parseAgyExtraMcpServers(raw: unknown): AgyMcpServerStdio[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AgyMcpServerStdio[] = [], seen = new Set<string>(["ownward"]);
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    const name = typeof r.name === "string" ? r.name.trim() : "";
+    const command = typeof r.command === "string" ? r.command.trim() : "";
+    if (!name || !MCP_NAME.test(name) || seen.has(name) || !command || command.includes("\0")) continue;
+    const args = Array.isArray(r.args)
+      ? r.args.filter((a): a is string => typeof a === "string" && !a.includes("\0"))
+      : [];
+    const env: { name: string; value: string }[] = [];
+    if (Array.isArray(r.env)) {
+      for (const e of r.env) {
+        if (e && typeof e === "object" && typeof (e as any).name === "string" && typeof (e as any).value === "string" && (e as any).name && !(e as any).name.includes("\0") && !(e as any).value.includes("\0")) {
+          env.push({ name: (e as any).name, value: (e as any).value });
+        }
+      }
+    } else if (r.env && typeof r.env === "object") {
+      for (const [k, v] of Object.entries(r.env as Record<string, unknown>)) {
+        if (typeof v === "string" && k && !k.includes("\0") && !v.includes("\0")) env.push({ name: k, value: v });
+      }
+    }
+    seen.add(name);
+    out.push({ name, command, args, env });
+  }
+  return out;
+}
+
 export function agentToolsFile(dataRoot: string, sessionId: string): string {
   return join(dataRoot, "agent-tools", `${encodeURIComponent(sessionId)}.json`);
 }

@@ -240,6 +240,8 @@ export interface AssistantActivity {
 /** 老 daemon 没有 mode / activity：前端一律按「没有」处理（长期会话、没问过谁） */
 export interface AssistantState {
   messages: AssistantMsg[]; name?: string; busy?: string[]; orphans?: string[]; resolvedAsks?: string[];
+  /** 已手动收口的卡片：threadKey → archivedAt ISO；若卡片之后有更新的回复/结论则自动复活 */
+  archivedThreads?: Record<string, string>;
   /** session = 长期会话；simple = 降级到一次性分派 */
   mode?: "session" | "simple";
   /** 「了解情况」记录，最近 50 条，新的在前 */

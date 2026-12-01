@@ -2,7 +2,9 @@ import {afterEach,expect,test} from "bun:test";
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "fs";
 import {tmpdir} from "os";
 import {join} from "path";
-import {buildTerminalShellCommand,commitTaskPatchesAt,durableLaunchReceipt,runnerTaskPatch,startWork} from "./dispatch.ts";
+import {buildTerminalShellCommand,commitTaskPatchesAt,durableLaunchReceipt,reapExitedAt,runnerTaskPatch,startWork} from "./dispatch.ts";
+import {markTaskRunAccepted} from "./kernel/task-status.ts";
+import {isCompactMaintenanceTurn} from "./kernel/sessions/service.ts";
 import {RunnerCommandJournal, RunnerEventJournal} from "./runner/journals.ts";
 import {RunRepository} from "./runs/repository.ts";
 import {SessionRunnerBridgeStore} from "./kernel/sessions/bridge-store.ts";
@@ -64,3 +66,62 @@ test("terminal role context parity: codex rides the prompt head, no --append-sys
 });
 test("dispatch core: an explicitly named but missing role fails before any worktree or task exists",async()=>{const root=mkdtempSync(join(tmpdir(),"ownward-role-missing-")),cwd=join(root,"repo");roots.push(root);mkdirSync(cwd);await expect(startWork(cwd,"x",{bg:true,worktree:true,role:"ghost-role"})).rejects.toThrow("角色不可用");});
 test("dispatch core: 非 git 目录显式要求 worktree 报错，未指定时退回原地运行",async()=>{const root=mkdtempSync(join(tmpdir(),"ownward-non-git-")),cwd=join(root,"plain-dir");roots.push(root);mkdirSync(cwd);await expect(startWork(cwd,"x",{bg:true,worktree:true,role:"none"})).rejects.toThrow("目录并非 git 仓库");});
+
+test("/compact 维护轮（自动 compact:* 与手动 /compact）不改写 endedAt / exitCode，也不触发 reapExited", () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-reap-compact-"));
+  roots.push(root);
+  const runs = new RunRepository(root), bridge = new SessionRunnerBridgeStore(root), commands = new RunnerCommandJournal(root);
+  const t1Ended = "2026-11-30T10:00:00.000Z";
+  const t2Ended = "2026-11-30T11:00:00.000Z";
+  const t3RealEnd = "2026-11-30T12:00:00.000Z";
+  const t4FollowEnd = "2026-12-01T02:00:00.000Z";
+  writeFileSync(join(root, "tasks.json"), JSON.stringify([
+    { id: "t-exited", project: "p", projectDir: "/tmp", cwd: "/tmp", task: "x", mode: "agy-bg", engine: true, startedAt: "2026-11-30T09:00:00.000Z", endedAt: t1Ended, status: "exited", exitCode: 1, commandId: "cmd-1", runId: "run-1" },
+    { id: "t-manual", project: "p", projectDir: "/tmp", cwd: "/tmp", task: "x", mode: "agy-bg", engine: true, startedAt: "2026-11-30T09:00:00.000Z", endedAt: t2Ended, status: "exited", exitCode: 0, commandId: "cmd-2", runId: "run-2" },
+    { id: "t-race", project: "p", projectDir: "/tmp", cwd: "/tmp", task: "x", mode: "agy-bg", engine: true, startedAt: "2026-11-30T09:00:00.000Z", status: "running", commandId: "cmd-3", runId: "run-3" },
+    { id: "t-follow", project: "p", projectDir: "/tmp", cwd: "/tmp", task: "x", mode: "agy-bg", engine: true, startedAt: "2026-11-30T09:00:00.000Z", endedAt: t1Ended, status: "exited", exitCode: 0, commandId: "cmd-4", runId: "run-4" },
+  ]));
+  const addRun = (taskId: string, commandId: string, runId: string, at: string, endType: "run-completed" | "run-failed" = "run-completed", exitCode?: number) => {
+    const base = { schemaVersion: 1 as const, commandId, runId, taskId, sessionId: `s-${taskId}`, providerId: "agy" };
+    runs.append({ ...base, eventId: `${commandId}:acc`, type: "command-accepted", at });
+    runs.append({ ...base, eventId: `${commandId}:start`, type: "run-started", at });
+    runs.append({ ...base, eventId: `${commandId}:end`, type: endType, at, ...(exitCode !== undefined ? { providerExitCode: exitCode } : {}) });
+  };
+  // 1) 已失败结束的任务跑了一轮自动 compact:*（completed）→ 不能刷新 endedAt，更不能把 exitCode=1 翻成 0 误播成功
+  addRun("t-exited", "cmd-1", "run-1", t1Ended, "run-failed", 1);
+  const autoCompact = bridge.reserve({ taskId: "t-exited", sessionId: "s-t-exited", providerId: "agy", kind: "resume-run", serializedInput: JSON.stringify({ text: "/compact", images: [] }), clientMutationId: "compact:t-exited:1" }).command;
+  addRun("t-exited", autoCompact.commandId, autoCompact.runId, "2026-12-01T01:00:00.000Z");
+  markTaskRunAccepted(root, "t-exited", autoCompact);
+
+  // 2) 已结束的任务跑了一轮手动 /compact（无 compact: mutationId，靠 command input 识别）→ 同样跳过
+  addRun("t-manual", "cmd-2", "run-2", t2Ended);
+  commands.accept({ commandId: "cmd-2-compact", runId: "run-2-compact", sessionId: "s-t-manual", providerId: "agy", kind: "resume-run", input: JSON.stringify({ text: "/compact 保留关键结论", images: [] }) });
+  addRun("t-manual", "cmd-2-compact", "run-2-compact", "2026-12-01T01:05:00.000Z");
+
+  // 3) 业务轮刚完成尚未 reap 就来了一轮 /compact → 回退收割真正的业务轮 cmd-3，保留业务 endedAt
+  addRun("t-race", "cmd-3", "run-3", t3RealEnd);
+  const raceCompact = bridge.reserve({ taskId: "t-race", sessionId: "s-t-race", providerId: "agy", kind: "resume-run", serializedInput: JSON.stringify({ text: "/compact", images: [] }), clientMutationId: "compact:t-race:1" }).command;
+  addRun("t-race", raceCompact.commandId, raceCompact.runId, "2026-12-01T01:10:00.000Z");
+
+  // 4) /compact 之后又来了真实追问轮 → 正常收割新追问轮
+  addRun("t-follow", "cmd-4", "run-4", t1Ended);
+  const followCompact = bridge.reserve({ taskId: "t-follow", sessionId: "s-t-follow", providerId: "agy", kind: "resume-run", serializedInput: JSON.stringify({ text: "/compact", images: [] }), clientMutationId: "compact:t-follow:1" }).command;
+  addRun("t-follow", followCompact.commandId, followCompact.runId, "2026-12-01T01:15:00.000Z");
+  markTaskRunAccepted(root, "t-follow", { commandId: "cmd-4-next", runId: "run-4-next" });
+  addRun("t-follow", "cmd-4-next", "run-4-next", t4FollowEnd);
+
+  expect(isCompactMaintenanceTurn("/compact")).toBe(true);
+  expect(isCompactMaintenanceTurn("/compact 保留结论")).toBe(true);
+  expect(isCompactMaintenanceTurn("/compact", [{ media_type: "image/png", data: "x" }])).toBe(false);
+  expect(isCompactMaintenanceTurn("普通追问", [], "compact:x:1")).toBe(true);
+  expect(isCompactMaintenanceTurn("请解释 /compact 命令")).toBe(false);
+
+  const reaped = reapExitedAt(root);
+  expect(reaped.map((t) => t.id).sort()).toEqual(["t-follow", "t-race"]);
+  const persisted = JSON.parse(readFileSync(join(root, "tasks.json"), "utf8")) as any[];
+  const byId = new Map(persisted.map((t) => [t.id, t]));
+  expect(byId.get("t-exited")).toMatchObject({ status: "exited", exitCode: 1, endedAt: t1Ended, commandId: "cmd-1", runId: "run-1" });
+  expect(byId.get("t-manual")).toMatchObject({ status: "exited", exitCode: 0, endedAt: t2Ended, commandId: "cmd-2", runId: "run-2" });
+  expect(byId.get("t-race")).toMatchObject({ status: "exited", exitCode: 0, endedAt: t3RealEnd, commandId: "cmd-3", runId: "run-3" });
+  expect(byId.get("t-follow")).toMatchObject({ status: "exited", exitCode: 0, endedAt: t4FollowEnd, commandId: "cmd-4-next", runId: "run-4-next" });
+});

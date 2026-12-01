@@ -57,11 +57,11 @@ describe("V4 侧栏二级分组模型（状态 / 项目）", () => {
     const autoOk = item("auto-ok", "done", { automated: true, seen: false, lastAt: 3_000 });
 
     const groups = buildSidebarGroups([autoNeeds, humanNeeds, ...activeTwelve, doneSeen, autoOk], "status");
-    expect(groups.map((g) => [g.key, g.collapsible, g.defaultOpen, g.items.length])).toEqual([
-      ["needs-you", false, true, 2],
-      ["active", false, true, 12],
-      ["done", true, false, 1],
-      ["auto", true, false, 1],
+    expect(groups.map((g) => [g.key, g.label, g.collapsible, g.defaultOpen, g.items.length])).toEqual([
+      ["needs-you", "需要你", true, true, 2],
+      ["active", "活跃事项", true, true, 12],
+      ["done", "已完成 · 更早", true, false, 1],
+      ["auto", "自动例行", true, false, 1],
     ]);
     // 进行中排在待看前面
     expect(groups[1]!.items.slice(0, 6).every((x) => x.column === "running")).toBe(true);

@@ -4,17 +4,20 @@ set -euo pipefail
 . "$(dirname "$0")/lib-msg.sh"
 [ "$(id -u)" -ne 0 ] || { msg "❌ Refusing to install the per-user daemon as root" "❌ 禁止以 root 安装用户 daemon" >&2; exit 64; }
 cd "$(dirname "$0")/.."
-SOURCE_ROOT="$(pwd)"; ROOT="${OWNWARD_RELEASE_ROOT:-$SOURCE_ROOT}"; DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
-LABEL="ai.ownward.daemon"; DOMAIN="gui/$(id -u)"; BUN="${OWNWARD_BUN:-$(command -v bun || true)}"
+SOURCE_ROOT="$(pwd)"; ROOT="${OWNWARD_RELEASE_ROOT:-$SOURCE_ROOT}"
+LABEL="${OWNWARD_DAEMON_LABEL:-ai.ownward.v4.daemon}"; DOMAIN="gui/$(id -u)"; BUN="${OWNWARD_BUN:-$(command -v bun || true)}"
 [ -n "$BUN" ] && [ -x "$BUN" ] || { msg "❌ No executable bun found (install it: curl -fsSL https://bun.sh/install | bash)" "❌ 找不到可执行 bun"; exit 69; }
-BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && "$BUN" src/runner/build-identity.ts "$ROOT")}"
+AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/$LABEL.plist"
+ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
+DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
+BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
 OBSERVATION_SEC="${OWNWARD_OBSERVATION_SEC:-0}"
-PORT="${OWNWARD_DASHBOARD_PORT:-$(cd "$ROOT" && "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(cfg.dashboard?.port||4517)')}"
+PORT="${OWNWARD_DASHBOARD_PORT:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(cfg.dashboard?.port||4517)')}"
 LAUNCHD_PATH="$(ownward_build_launchd_path)"
-AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/$LABEL.plist"; TMP_PLIST="$(mktemp "$AGENT_DIR/.$LABEL.tmp.XXXXXX")"; BACKUP=""; TRANSACTION=0; COMMITTED=0; RESTORING=0
+TMP_PLIST="$(mktemp "$AGENT_DIR/.$LABEL.tmp.XXXXXX")"; BACKUP=""; TRANSACTION=0; COMMITTED=0; RESTORING=0
 mkdir -p "$AGENT_DIR" "$DATA_ROOT/logs" "$DATA_ROOT/secrets"
 chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs" "$DATA_ROOT/secrets"
-touch "$DATA_ROOT/logs/daemon.log"; chmod 600 "$DATA_ROOT/logs/daemon.log"
+touch "$DATA_ROOT/logs/daemon-v4.log"; chmod 600 "$DATA_ROOT/logs/daemon-v4.log"
 
 bootstrap_retry(){ for _ in 1 2 3 4 5;do launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null&&return 0;sleep 2;done;return 1; }
 probe_expected(){
@@ -41,7 +44,7 @@ on_exit(){ rc=$?;trap - EXIT ERR;if [ "$rc" -ne 0 ]&&[ "$TRANSACTION" = 1 ]&&[ "
 trap on_exit EXIT;trap 'exit $?' ERR;trap 'exit 130' INT;trap 'exit 143' TERM
 
 # Enforce session runner configuration and Runner health when sessionRunnerMode=runner.
-SESSION_MODE="$(cd "$ROOT"&&"$BUN" -e 'import{cfg}from"./src/util.ts";import{parseSessionMigrationMode,validateSessionRunnerTaskIds}from"./src/kernel/sessions/contracts.ts";const m=parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode);if(m==="runner")validateSessionRunnerTaskIds(cfg.architecture?.sessionRunnerTaskIds);console.log(m)')"
+SESSION_MODE="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";import{parseSessionMigrationMode,validateSessionRunnerTaskIds}from"./src/kernel/sessions/contracts.ts";const m=parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode);if(m==="runner")validateSessionRunnerTaskIds(cfg.architecture?.sessionRunnerTaskIds);console.log(m)')"
 REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))')"
 runner_status(){ local args=();for provider in $REQUIRED_PROVIDERS;do args+=(--required-provider "$provider");done;(cd "$ROOT"&&OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts --expected-build "$BUILD_IDENTITY" ${args[@]+"${args[@]}"}); }
 if [ "$SESSION_MODE" = runner ];then STATUS="$(runner_status)";fi
@@ -50,6 +53,9 @@ cp "$ROOT/launchd/ownward.plist.template" "$TMP_PLIST"
 sed -e "s|__LABEL__|$LABEL|g" -e "s|__ROOT__|$ROOT|g" -e "s|__DATA_ROOT__|$DATA_ROOT|g" -e "s|__SOURCE_ROOT__|$SOURCE_ROOT|g" -e "s|__CONFIG_ROOT__|$CONFIG_ROOT|g" -e "s|__BUILD_IDENTITY__|$BUILD_IDENTITY|g" -e "s|__HOME__|$HOME|g" -e "s|__BUN__|$BUN|g" -e "s|__PATH__|$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin|g" "$TMP_PLIST" > "$TMP_PLIST.rendered"
 mv "$TMP_PLIST.rendered" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.PATH -string "$LAUNCHD_PATH" "$TMP_PLIST"
+[ -z "${OWNWARD_V4_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_V4_OVERLAY -string "$OWNWARD_V4_OVERLAY" "$TMP_PLIST"
+[ -z "${OWNWARD_CONFIG_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_CONFIG_OVERLAY -string "$OWNWARD_CONFIG_OVERLAY" "$TMP_PLIST"
+[ -z "${OWNWARD_COMPAT_V3:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_COMPAT_V3 -string "$OWNWARD_COMPAT_V3" "$TMP_PLIST"
 plutil -lint "$TMP_PLIST" >/dev/null
 
 OLD_BUILD_IDENTITY=""

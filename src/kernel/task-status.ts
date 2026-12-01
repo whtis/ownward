@@ -2,7 +2,8 @@ import { existsSync } from "fs";
 import { join } from "path";
 import { mutateTasksAt } from "../dispatch.ts";
 
-export function markTaskRunAccepted(dataRoot: string, taskId: string, command: { commandId: string; runId: string }, recover = false): void {
+export function markTaskRunAccepted(dataRoot: string, taskId: string, command: { commandId: string; runId: string; clientMutationId?: string }, recover = false): void {
+  if (command.clientMutationId?.startsWith("compact:")) return;
   if (!existsSync(join(dataRoot, "tasks.json"))) return;
   mutateTasksAt(dataRoot, (tasks) => {
     const task = tasks.find((item) => item.id === taskId);

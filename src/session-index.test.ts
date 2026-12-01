@@ -39,6 +39,16 @@ describe("SessionIndexStore", () => {
       expect(store.pruneOldMessages(30, 40 * 86_400_000)).toBe(1);
       expect(store.get("legacy:stale")).not.toBeNull();
       expect(store.search("三十天前").length).toBe(0);
+      // 仅活动态/签名变化（正文未变）时跳过 messages 表重写（保留既有 rowid），正文变化时照常重写
+      store.upsert(row("legacy:keep", { signature: "sig-a", turn: "running", lastAt: 500 }), [{ role: "user", text: "保持不变的正文", ts: "2026-09-13T03:00:00.000Z" }]);
+      const idBefore = (store as any).db.query("select id from messages where key = 'legacy:keep'").get().id;
+      store.upsert(row("legacy:keep", { signature: "sig-b", turn: "idle", lastAt: 600 }), [{ role: "user", text: "保持不变的正文", ts: "2026-09-13T03:00:00.000Z" }]);
+      const idAfterSame = (store as any).db.query("select id from messages where key = 'legacy:keep'").get().id;
+      expect(idAfterSame).toBe(idBefore);
+      expect(store.get("legacy:keep")).toMatchObject({ signature: "sig-b", turn: "idle", lastAt: 600 });
+      store.upsert(row("legacy:keep", { signature: "sig-c", turn: "idle", lastAt: 700 }), [{ role: "user", text: "正文已更新", ts: "2026-09-13T03:00:00.000Z" }]);
+      expect(store.search("正文已更新").map((h) => h.key)).toEqual(["legacy:keep"]);
+      expect(store.search("保持不变的正文")).toEqual([]);
     } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
   });
 

@@ -342,10 +342,8 @@ src/contract/        前后端契约：Web / 移动端 / 飞书卡片共用的�
 scripts/contract-snapshot.ts 契约快照（verify 第 7 步）：隔离的测试 daemon（空数据根 / 空配置根 / 临时 HOME / 桩命令）+ 真实写入函数
                      预置最小数据，逐个 GET 只读路由归约成形状，与 test/contract/*.shape.json 比对；--update 重写快照
 src/cli.ts           own CLI：status/test-notify/triage-now/heartbeat-now/logs/work/tasks/done
-scripts/stage.sh     预发布（own stage；macOS 用独立 ai.ownward.staging.* launchd jobs 托管，存活于当前登录会话；stop 先 bootout）：../dev 以「生产配置 + 安全覆盖」起一套（stage-config.ts 生成配置、stage-smoke.ts 页面冒烟），
-                     promote 只认预发布通过的提交。daemon 读到 prerelease.enabled 就不起碰共享状态的后台任务——
-                     新加定时任务时想清楚它碰不碰共享状态（vault、~/.claude、飞书、调模型），碰就放进 if (!staging)，
-                     并在 src/stage-config.test.ts 的 shared 清单里补一个标记
+scripts/stage-smoke.ts 前端页面无头冒烟（V3 时代的 scripts/stage.sh 与 ai.ownward.staging.* 已下线；本地隔离联调改用 bun scripts/dev-web.ts）。
+                     daemon 读到 prerelease.enabled 仍不起碰共享状态的后台任务——新加定时任务时想清楚它碰不碰共享状态（vault、~/.claude、飞书、调模型），碰就放进 if (!staging)
 src/util.ts          共用小工具 + 配置分层加载（config.default.json ← config.json 递归合并）
 src/paths.ts         vault 路径唯一真相：所有落盘目录从 config.vault.root 派生（scope 分流开关也在这）
 clients/macos/       桌面版（2026-11-07）：Swift 单文件 WKWebView 壳，装本机 daemon 的 web 工作台，不画业务界面（撤 SwiftUI 客户端的教训）。
@@ -530,7 +528,7 @@ AGENTS.md                  配置与进阶指南（面向配置 agent 与用户�
      `cfg.x = ...` 钉死并在 finally 还原；spawn 子进程要显式传 `OWNWARD_CONFIG_ROOT` 指向空目录
      （只吃 config.default.json）。踩过两条：SessionService 的 bypass 拒绝断言、terminal adopt 的
      receipts 落盘断言，都是在 worktree 绿、主检出红。
-7. **不要动**：data/（运行时数据）、launchd Label ai.ownward.daemon（客户端 kickstart 写死）、端口 4517（客户端写死）、三道人工审批门（见第 2 条）
+7. **不要动**：data/（运行时数据）、launchd Label `ai.ownward.v4.daemon` / `ai.ownward.v4.runner`（客户端 kickstart 与调度保护写死）、端口 4517（客户端写死）、三道人工审批门（见第 2 条）
 8. **安全护栏（双模型评审后加固，别删）**：
    - server.ts 入口的 Host + Origin 校验是 localhost API 唯一的 CSRF/DNS-rebinding 防线——删了任何
      恶意网页就能 fetch 打 4517 派任务=RCE。原生客户端不带 Origin（放行），本地 web 同源（放行），

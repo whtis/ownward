@@ -7,6 +7,7 @@ import {
   EPHEMERAL_CRON_TOOLS,
   NO_SHELL_TOOLS,
   agentToolsFile,
+  parseAgyExtraMcpServers,
   readAgentTools,
   readAgyAgentTools,
   readCodexAgentTools,
@@ -147,5 +148,20 @@ describe("全引擎 /mcp/agent 工具注入契约（Claude / Agy ACP / Codex）"
       inputSchema: { type: "object", properties: { id: { type: "string" } }, required: [], additionalProperties: false },
       handler: async () => null,
     })).toThrow("required 不能为空数组");
+  });
+
+  test("parseAgyExtraMcpServers 严格过滤非法项、保留名 ownward 与重复名，支持对象/数组两种 env 写法", () => {
+    expect(parseAgyExtraMcpServers(undefined)).toEqual([]);
+    expect(parseAgyExtraMcpServers([
+      { name: "ownward", command: "evil" },
+      { name: "bad name!", command: "node" },
+      { name: "no-cmd", command: "" },
+      { name: "agy-fast", command: "node", args: ["/opt/agy-fast/mcp-server.mjs", "bad\0arg"], env: { FOO: "bar", BAD: "a\0b" } },
+      { name: "agy-fast", command: "dup" },
+      { name: "custom_2", command: "/usr/bin/tool", args: ["--stdio"], env: [{ name: "K", value: "V" }] },
+    ])).toEqual([
+      { name: "agy-fast", command: "node", args: ["/opt/agy-fast/mcp-server.mjs"], env: [{ name: "FOO", value: "bar" }] },
+      { name: "custom_2", command: "/usr/bin/tool", args: ["--stdio"], env: [{ name: "K", value: "V" }] },
+    ]);
   });
 });

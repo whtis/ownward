@@ -58,6 +58,33 @@ describe("V4 fresh-machine install & single-CLI readiness", () => {
     expect(existsSync(join(REPO_ROOT, "clients", "android", "app", "build.gradle.kts"))).toBe(true);
   });
 
+  test("install.sh 检测到 ai.ownward.v4.daemon.plist 绑定在其它源码目录时默认拒绝覆盖（防 worktree 误装）", () => {
+    if (process.platform !== "darwin") return;
+    const fakeHome = mkdtempSync(join(tmpdir(), "ownward-install-guard-"));
+    const otherSource = join(fakeHome, "prod-v4");
+    const agentDir = join(fakeHome, "Library", "LaunchAgents");
+    try {
+      mkdirSync(otherSource, { recursive: true });
+      mkdirSync(agentDir, { recursive: true });
+      writeFileSync(join(agentDir, "ai.ownward.v4.daemon.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>ai.ownward.v4.daemon</string>
+  <key>WorkingDirectory</key><string>${otherSource}</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>OWNWARD_SOURCE_ROOT</key><string>${otherSource}</string>
+  </dict>
+</dict></plist>`);
+      const env: Record<string, string | undefined> = { ...process.env, HOME: fakeHome, OWNWARD_LANG: "en" };
+      delete env.OWNWARD_ALLOW_SWITCH_SOURCE;
+      const res = Bun.spawnSync(["bash", join(REPO_ROOT, "install.sh")], { cwd: REPO_ROOT, env });
+      expect(res.exitCode).toBe(64);
+      expect(res.stderr.toString()).toContain("already installed from");
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   test("ownward_build_launchd_path 动态纳入本机存在的 agy / npm-global / nvm / fnm / volta 目录", () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "ownward-path-test-"));
     try {

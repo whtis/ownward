@@ -299,4 +299,56 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(text4).toContain("resumed:true");
     } finally { client.close(); server.stop(); }
   });
+
+  test("/compact 那一轮（含带参数手动压缩）：不把压缩前的旧占用报成 request 级上下文，成功后发 compact_ok 让投影清零", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      await client.request("submit", startBody("compact-1", "/compact", "s-compact"));
+      const events = await waitTerminal(client, "compact-1");
+      expect(events.at(-1)?.type).toBe("completed");
+      const ps = payloads(data, events);
+      expect(ps.some((p) => p?.scope === "request")).toBe(false);
+      expect(ps.some((p) => p?.category === "compact_ok")).toBe(true);
+
+      await client.request("submit", startBody("compact-2", "/compact 保留关键结论", "s-compact-args"));
+      const events2 = await waitTerminal(client, "compact-2");
+      expect(events2.at(-1)?.type).toBe("completed");
+      const ps2 = payloads(data, events2);
+      expect(ps2.some((p) => p?.scope === "request")).toBe(false);
+      expect(ps2.some((p) => p?.category === "compact_ok")).toBe(true);
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("空闲 TTL 到期自动回收常驻 agy acp，保留 nativeRef 供下一轮无感 session/resume，且预加载配置的 extraMcpServers", async () => {
+    const { data, server, client, provider } = await fixture({
+      idleTtlMs: 80,
+      extraMcpServers: [{ name: "agy-fast", command: "node", args: ["/opt/agy-fast/mcp-server.mjs"], env: [] }],
+    });
+    try {
+      await client.request("submit", startBody("ttl-1", "first", "s-ttl"));
+      const e1 = await waitTerminal(client, "ttl-1");
+      const text1 = payloads(data, e1).find((p) => p.role === "assistant")?.text as string;
+      const pid1 = /pid:(\d+)/.exec(text1)?.[1];
+      expect(pid1).toBeTruthy();
+      expect(text1).toContain("resumed:false");
+      expect(text1).toContain("|mcp:agy-fast");
+
+      // 等超过 80ms 空闲 TTL，让常驻进程被回收
+      for (let i = 0; i < 20 && provider.metrics.idleReaped < 1; i++) await Bun.sleep(20);
+      expect(provider.metrics.idleReaped).toBe(1);
+
+      // 直接发 send-input（无需显式 resume-run）：自动冷起新进程并走 session/resume + 重传 extraMcpServers
+      await client.request("submit", {
+        commandId: "ttl-2", kind: "send-input", runId: "run-ttl-2", sessionId: "s-ttl", providerId: "agy",
+        input: JSON.stringify({ text: "second", images: [] }),
+      });
+      const e2 = await waitTerminal(client, "ttl-2");
+      const text2 = payloads(data, e2).find((p) => p.role === "assistant")?.text as string;
+      const pid2 = /pid:(\d+)/.exec(text2)?.[1];
+      expect(pid2).toBeTruthy();
+      expect(pid2).not.toBe(pid1);
+      expect(text2).toContain("resumed:true");
+      expect(text2).toContain("|mcp:agy-fast");
+    } finally { client.close(); server.stop(); }
+  });
 });

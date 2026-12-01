@@ -244,7 +244,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
           code { font: 12px ui-monospace, Menlo, monospace; }
         </style>
         <main><h1>\(esc(title))</h1><p>连上就自动回到刚才那页（每 2 秒试一次）。</p><p><code>\(esc(detail))</code></p>
-        <p>没在跑的话：<code>launchctl kickstart -k gui/$(id -u)/ai.ownward.daemon</code></p></main>
+        <p>没在跑的话：<code>launchctl kickstart -k gui/$(id -u)/ai.ownward.v4.daemon</code></p></main>
         """
         webView.loadHTMLString(html, baseURL: nil)
     }

@@ -264,6 +264,9 @@ class OwnwardClient(private val baseUrl: String, private val token: String) {
     suspend fun assistantChoose(askId: String, roleId: String): AssistantResult =
         post("/api/assistant/choose", ai.ownward.app.ui.assistantChooseBody(askId, roleId))
 
+    suspend fun assistantArchive(threadId: String, archived: Boolean = true): AssistantResult =
+        post("/api/assistant/archive", buildJsonObject { put("threadId", threadId); put("archived", archived) })
+
     /** 会话审批档位：body 以 src/workbench.ts 为准 {id, mode}；mode = ask | never | all-access */
     suspend fun setApprovalMode(id: String, mode: String): ApprovalModeResult =
         post("/api/dev/approval-mode", buildJsonObject { put("id", id); put("mode", mode) })

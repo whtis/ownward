@@ -191,66 +191,47 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     const open = g.collapsible ? isSidebarGroupOpen(g.key, g.defaultOpen) : true;
     const { shown, remaining } = sliceVisibleGroupItems(g, open, limits[g.key] || SIDEBAR_PAGE_SIZE, currentId);
     const label = g.kind === "project" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
-
-    if (!g.collapsible) {
-      const unseenIds = g.kind === "active"
-        ? g.items.filter((it) => bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen")).map((it) => it.id)
-        : [];
-      return (
-        <section key={g.key} class="nx-sb-group" data-group={g.key}>
-          {g.kind === "needs-you" && (
-            <div class="nx-sb-sec-hd nx-sb-sub-hd" data-tone="warn">
-              <span class="nx-sb-grp-title">
-                <span class="nx-sb-grp-bar" data-tone="warn" aria-hidden="true" />
-                <span>{label}</span>
-              </span>
-              <span class="nx-sb-grp-count" data-tone="warn">{g.items.length}</span>
-            </div>
-          )}
-          {g.kind === "active" && unseenIds.length >= 2 && (
-            <div class="nx-sb-sec-hd nx-sb-sub-hd">
-              <span class="nx-sb-grp-title">
-                <span class="nx-sb-grp-bar" aria-hidden="true" />
-                <span>{t("活跃事项")}</span>
-                <span class="nx-sb-grp-count">{g.items.length}</span>
-              </span>
-              <button
-                type="button"
-                class="nx-sb-readall"
-                data-act="sb-read-all"
-                title={t("一键将 {0} 件「有结果」收进已完成·更早", unseenIds.length)}
-                onClick={() => void markSeen(unseenIds)}
-              >
-                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
-                <span>{t("全部已读")}</span>
-              </button>
-            </div>
-          )}
-          <div class="nx-sb-matters-sub">{shown.map(renderMatter)}</div>
-        </section>
-      );
-    }
+    const unseenIds = g.kind === "active"
+      ? g.items.filter((it) => bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen")).map((it) => it.id)
+      : [];
+    const hasReadAll = unseenIds.length >= 2;
 
     return (
       <section key={g.key} class="nx-sb-group" data-group={g.key} data-open={open ? "true" : undefined}>
-        <button
-          type="button"
-          class="nx-sb-grp-hd"
-          data-group-toggle={g.key}
-          aria-expanded={open}
-          onClick={() => toggleSidebarGroup(g.key, g.defaultOpen)}
-        >
-          <span class="nx-sb-grp-title">
-            <span class="nx-sb-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
-            {g.color && <span class="nx-sb-proj-sq" style={`--c:${g.color}`} aria-hidden="true" />}
-            <span class="nx-sb-grp-label">{label}</span>
-          </span>
-          <span class="nx-sb-grp-meta">
-            {!open && g.attentionCount > 0 && <span class="nx-sb-dot" data-tone="warn" aria-hidden="true" />}
-            {!open && g.attentionCount === 0 && g.runningCount > 0 && <span class="nx-sb-dot" data-tone="accent" aria-hidden="true" />}
-            <span class="nx-sb-grp-count" data-tone={g.attentionCount > 0 ? "warn" : undefined}>{g.items.length}</span>
-          </span>
-        </button>
+        <div class="nx-sb-grp-row" data-has-act={hasReadAll ? "true" : undefined}>
+          <button
+            type="button"
+            class="nx-sb-grp-hd"
+            data-group-toggle={g.key}
+            data-tone={g.kind === "needs-you" ? "warn" : undefined}
+            aria-expanded={open}
+            onClick={() => toggleSidebarGroup(g.key, g.defaultOpen)}
+          >
+            <span class="nx-sb-grp-title">
+              <span class="nx-sb-chev" data-open={open ? "true" : undefined} aria-hidden="true">
+                <svg viewBox="0 0 12 12"><path d="M4.25 2.5 7.75 6l-3.5 3.5" /></svg>
+              </span>
+              {g.color && <span class="nx-sb-proj-sq" style={`--c:${g.color}`} aria-hidden="true" />}
+              <span class="nx-sb-grp-label">{label}</span>
+            </span>
+            <span class="nx-sb-grp-meta">
+              {!open && g.attentionCount > 0 && <span class="nx-sb-dot" data-tone="warn" aria-hidden="true" />}
+              {!open && g.attentionCount === 0 && g.runningCount > 0 && <span class="nx-sb-dot" data-tone="accent" aria-hidden="true" />}
+              <span class="nx-sb-grp-count" data-tone={g.attentionCount > 0 ? "warn" : undefined}>{g.items.length}</span>
+            </span>
+          </button>
+          {hasReadAll && (
+            <button
+              type="button"
+              class="nx-sb-readall"
+              data-act="sb-read-all"
+              title={t("一键将 {0} 件「有结果」收进已完成·更早", unseenIds.length)}
+              onClick={() => void markSeen(unseenIds)}
+            >
+              {t("全部已读")}
+            </button>
+          )}
+        </div>
         {shown.length > 0 && (
           <div class="nx-sb-matters-sub" data-nested="true">
             {shown.map(renderMatter)}

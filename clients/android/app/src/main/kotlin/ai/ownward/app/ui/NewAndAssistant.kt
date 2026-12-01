@@ -322,7 +322,7 @@ fun AssistantScreen(
     }
     val focusInSettled = !focusKey.isNullOrEmpty() && bento.settled.any { it.key == focusKey }
     val continuingInSettled = !continuingKey.isNullOrEmpty() && bento.settled.any { it.key == continuingKey }
-    val settledVisible = bento.active.isEmpty() || filter != "all" || showSettled || focusInSettled || continuingInSettled
+    val settledVisible = filter != "all" || showSettled || focusInSettled || continuingInSettled
     val showNewEditor = showNewCard || (st != null && threads.isEmpty())
 
     fun isCardExpanded(g: AsThread): Boolean {
@@ -362,19 +362,26 @@ fun AssistantScreen(
         }
     }
 
-    fun markSeen(ids: List<String>) {
+    fun markSeenSilent(ids: List<String>) {
         if (ids.isEmpty()) return
         scope.launch {
-            try {
-                client.workItemsSeen(ids)
-                snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
-            } catch (e: ApiException) {
-                if (e.errorCode == "WORK_ITEM_GONE") snackbar.showSnackbar(tr("已标为已读", "Marked as read"))
-                else snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
-            }
+            runCatching { client.workItemsSeen(ids) }
+            refresh()
+        }
+    }
+
+    fun archiveThread(g: AsThread, archived: Boolean) {
+        if (archived) {
+            expandedKeys = expandedKeys + (g.key to false)
+            if (continuingKey == g.key) continuingKey = null
+        }
+        val ids = if (archived) unreadBoardIds(g) else emptyList()
+        scope.launch {
+            if (ids.isNotEmpty()) runCatching { client.workItemsSeen(ids) }
+            val r = try { client.assistantArchive(g.key, archived) }
+                catch (e: ApiException) { AssistantResult(false, e.message ?: "") }
+                catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
+            if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("操作失败", "Action failed") })
             refresh()
         }
     }
@@ -552,22 +559,27 @@ fun AssistantScreen(
                         sending = sending,
                         onToggleExpand = { pinOpen ->
                             val next = if (pinOpen) true else !isCardExpanded(g)
+                            if (next) markSeenSilent(unreadBoardIds(g))
                             expandedKeys = expandedKeys + (g.key to next)
                             if (!next && continuingKey == g.key) continuingKey = null
                         },
                         onStartContinue = {
+                            markSeenSilent(unreadBoardIds(g))
                             showNewCard = false
                             expandedKeys = expandedKeys + (g.key to true)
                             continuingKey = g.key
                         },
                         onCancelContinue = { continuingKey = null },
                         onSendReply = { sendReply(g.key) },
-                        onMarkSeen = { markSeen(it) },
+                        onArchive = { archiveThread(g, it) },
                         onAnswer = { askId, text, picks ->
                             expandedKeys = expandedKeys + (g.key to true)
                             answer(askId, text, picks)
                         },
-                        onOpenTask = onOpenTask,
+                        onOpenTask = { id ->
+                            markSeenSilent(unreadBoardIds(g))
+                            onOpenTask(id)
+                        },
                         onChoose = { askId, roleId ->
                             expandedKeys = expandedKeys + (g.key to true)
                             post({ client.assistantChoose(askId, roleId) }, tr("已派出", "Dispatched"))
@@ -577,7 +589,13 @@ fun AssistantScreen(
                     )
                 }
 
-                if (bento.settled.isNotEmpty() && bento.active.isNotEmpty() && filter == "all") {
+                if (bento.active.isEmpty() && bento.settled.isNotEmpty() && filter == "all") {
+                    item(key = "desk-empty") {
+                        Hint(tr("案头已清空，需要时点「新开事卡」或展开下方已收口记录", "Desk cleared — tap New card or expand settled items below"))
+                    }
+                }
+
+                if (bento.settled.isNotEmpty() && filter == "all") {
                     item(key = "settled-toggle") {
                         Row(
                             Modifier
@@ -631,7 +649,7 @@ fun AssistantScreen(
                             },
                             onCancelContinue = { continuingKey = null },
                             onSendReply = { sendReply(g.key) },
-                            onMarkSeen = { markSeen(it) },
+                            onArchive = { archiveThread(g, it) },
                             onAnswer = { askId, text, picks ->
                                 expandedKeys = expandedKeys + (g.key to true)
                                 answer(askId, text, picks)
@@ -870,7 +888,7 @@ private fun AsCardShell(
     onStartContinue: () -> Unit,
     onCancelContinue: () -> Unit,
     onSendReply: () -> Unit,
-    onMarkSeen: (List<String>) -> Unit,
+    onArchive: (Boolean) -> Unit,
     onAnswer: suspend (askId: String, text: String, picks: List<AskUserPick>) -> Boolean,
     onOpenTask: (String) -> Unit,
     onChoose: (String, String) -> Unit,
@@ -884,6 +902,8 @@ private fun AsCardShell(
     val title = threadBriefTitle(g)
     val role = threadPrimaryRole(g)
     val latestDispatch = g.items.lastOrNull { it.dispatch != null }?.dispatch
+    val archived = isThreadArchived(g, st)
+    val canArchive = !archived && (s.key == "done" || s.key == "bad")
 
     if (!expanded) {
         Surface(
@@ -932,11 +952,15 @@ private fun AsCardShell(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    if (unreadIds.isNotEmpty()) {
-                        TextButton(onClick = { onMarkSeen(unreadIds) }) {
+                    if (canArchive) {
+                        TextButton(onClick = { onArchive(true) }) {
                             Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text(tr("标为已读", "Mark as read"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                            Text(tr("完成", "Done"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                        }
+                    } else if (archived) {
+                        TextButton(onClick = { onArchive(false) }) {
+                            Text(tr("放回案头", "Restore"), style = MaterialTheme.typography.labelSmall)
                         }
                     }
                     if (g.user != null) {
@@ -1052,11 +1076,15 @@ private fun AsCardShell(
                     TextButton(onClick = onStartContinue) { Text(tr("接着这件事说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
                 }
                 Spacer(Modifier.weight(1f))
-                if (unreadIds.isNotEmpty()) {
-                    TextButton(onClick = { onMarkSeen(unreadIds) }) {
+                if (canArchive) {
+                    TextButton(onClick = { onArchive(true) }) {
                         Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(3.dp))
-                        Text(tr("标为已读", "Mark as read"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                        Text(tr("完成", "Done"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                    }
+                } else if (archived) {
+                    TextButton(onClick = { onArchive(false) }) {
+                        Text(tr("放回案头", "Restore"), style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }

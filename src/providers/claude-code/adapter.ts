@@ -18,7 +18,8 @@ import { readAgentTools } from "../../agent-tools.ts";
 type EventInput = ProviderEventInput;
 type ControlWait = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; onAck?: () => void };
 type PendingApproval = { requestId: string; runId: string; input: Record<string, unknown>; reserved: boolean };
-type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; toolNames?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
+type StreamUsageState = { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number };
+type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; deltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout>; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; streamMsgId?: string; streamModel?: string; streamUsage?: StreamUsageState; lastAssistantUsagePositive?: boolean; toolNames?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
 type ClaudeSession = {
   sessionId: string; cwd: string; options: ClaudeSessionOptions; nativeRef?: string; proc?: Bun.Subprocess; generation: number;
   /** 分叉来源：拿到自己的 init session_id 之前每次 spawn 都带 --resume <forkFrom> --fork-session；init 回来即清 */
@@ -32,7 +33,7 @@ type ClaudeSession = {
  *  （local_bash）和子代理同一套帧，但以前只等 local_agent——result 一到就 SIGKILL，`codex …` 这类后台命令跟着死，
  *  下一轮只剩「didn't finish before the previous session ended」。monitor 是常驻监听，不等 */
 const AWAITED_TASK_TYPES = new Set(["local_agent", "local_bash", "local_workflow"]);
-export type ClaudeProviderOptions = { controlAckTimeoutMs?: number; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; dataRoot?: string; providerId?: string; backgroundHoldMaxMs?: number; backgroundReportGraceMs?: number; backgroundCheckMs?: number };
+export type ClaudeProviderOptions = { controlAckTimeoutMs?: number; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; dataRoot?: string; providerId?: string; backgroundHoldMaxMs?: number; backgroundReportGraceMs?: number; backgroundCheckMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
 
 /** 丢帧日志的采样阶梯：每个 reason 在这些累计数上各落一行，之后每 10 万帧再落一行 */
 const DROP_LOG_MILESTONES = [1, 10, 100, 1_000, 10_000, 100_000];
@@ -80,7 +81,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   constructor(private readonly claudeCommand: readonly string[] = ["claude"], private readonly env: Record<string, string | undefined> = process.env, options: ClaudeProviderOptions = {}) {
     if (!claudeCommand.length || claudeCommand.some((part) => !part)) throw new Error("Claude command 非法");
     this.id = options.providerId ?? CLAUDE_PROVIDER_ID;
-    this.options = { controlAckTimeoutMs: options.controlAckTimeoutMs ?? 5_000, maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, dataRoot: options.dataRoot, backgroundHoldMaxMs: options.backgroundHoldMaxMs ?? 4 * 60 * 60_000, backgroundReportGraceMs: options.backgroundReportGraceMs ?? 60_000, backgroundCheckMs: options.backgroundCheckMs ?? 5_000 };
+    this.options = { controlAckTimeoutMs: options.controlAckTimeoutMs ?? 5_000, maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, dataRoot: options.dataRoot, backgroundHoldMaxMs: options.backgroundHoldMaxMs ?? 4 * 60 * 60_000, backgroundReportGraceMs: options.backgroundReportGraceMs ?? 60_000, backgroundCheckMs: options.backgroundCheckMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512 };
   }
   readHistory(input: { nativeRef: string }) {
     // codebuddy 的 transcript 是自有格式（~/.codebuddy/projects/，非 CC 帧结构）——
@@ -206,7 +207,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   private async *runTurn(session: ClaudeSession, command: RunnerCommandRecord, frame: string): AsyncIterable<EventInput> {
     await this.awaitTerminalCleanup(session);
     let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; });
-    const queue = new AsyncEventQueue(), turn: Turn = { command, queue, interruptRequested: false, terminal: false, delta: "", started: false, sessionUpdateEmitted: false, completion, complete };
+    const queue = new AsyncEventQueue(), turn: Turn = { command, queue, interruptRequested: false, terminal: false, delta: "", deltaBytes: 0, started: false, sessionUpdateEmitted: false, completion, complete };
     await session.mutex.run(() => { if (session.turn || session.operation) throw providerError("PROVIDER_SESSION_BUSY", "Claude session 正在执行或变更配置"); session.turn = turn; session.operation = "turn"; });
     try {
       if (!session.proc) await this.spawn(session);
@@ -215,6 +216,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       queue.push(this.event(command, "started", session.nativeRef ? { nativeRef: session.nativeRef } : {})); turn.started = true; this.emitSessionUpdate(session, turn);
       yield* queue.iterate();
     } finally {
+      this.clearDeltaTimer(turn);
       if (turn.held) clearInterval(turn.held.timer);
       try {
         if (turn.terminal && !turn.keepProcess) await this.stopTurnProcess(session, turn);
@@ -424,9 +426,35 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       session.pending.set(requestId, { requestId, runId: command.runId, input: toolInput, reserved: false });
       const question = toolName === "AskUserQuestion", first = question && Array.isArray((toolInput as any).questions) ? (toolInput as any).questions[0] : undefined;
       const normalized = question ? { kind: "question", question: typeof first?.question === "string" ? first.question : "Agent 请求用户输入", options: Array.isArray(first?.options) ? first.options.map((option: any) => typeof option?.label === "string" ? option.label : "").filter(Boolean).slice(0, 20) : [] } : { kind: "tool", toolName, input: toolInput };
+      this.flushDelta(turn);
       turn.queue.push(this.event(command, "approval-requested", { approvalRequestId: requestId, payload: JSON.stringify(normalized) })); return;
     }
-    if (raw.type === "stream_event" && plain(raw.event) && plain(raw.event.delta) && raw.event.delta.type === "text_delta" && typeof raw.event.delta.text === "string") { turn.delta += raw.event.delta.text; return; }
+    if (raw.type === "stream_event" && plain(raw.event)) {
+      const ev = raw.event;
+      if (plain(ev.delta) && ev.delta.type === "text_delta" && typeof ev.delta.text === "string") { this.appendDelta(turn, ev.delta.text); return; }
+      // Magpie / OpenAI 兼容网关常在 message_start / assistant 帧报 0 token，直到 message_delta 才回真实输入占用；
+      // 按主线程 message_id 合并实际存在的字段（sidechain 已在 L374 滤掉），确保 ctxTokens 与自动压缩能拿到真实值。
+      if (ev.type === "message_start" && plain(ev.message)) {
+        turn.streamMsgId = typeof ev.message.id === "string" ? ev.message.id : undefined;
+        turn.streamModel = typeof ev.message.model === "string" ? ev.message.model : turn.model;
+        turn.streamUsage = mergeRawUsage(undefined, ev.message.usage);
+        turn.lastAssistantUsagePositive = false;
+        return this.dropFrame(session, "stream_event:message_start");
+      }
+      if (ev.type === "message_delta" && plain(ev.usage)) {
+        turn.streamUsage = mergeRawUsage(turn.streamUsage, ev.usage);
+        const merged = requestUsage(turn.streamUsage, turn.streamModel ?? turn.model);
+        if (merged.contextTokens > 0 && !turn.lastAssistantUsagePositive) {
+          turn.lastAssistantUsagePositive = true;
+          turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(merged) }, "best-effort"));
+        }
+        return this.dropFrame(session, "stream_event:message_delta");
+      }
+      if (ev.type === "message_stop") {
+        turn.streamMsgId = undefined; turn.streamModel = undefined; turn.streamUsage = undefined; turn.lastAssistantUsagePositive = false;
+        return this.dropFrame(session, "stream_event:message_stop");
+      }
+    }
     // --include-partial-messages 下 CLI 会把整条 SSE 流转发过来：message_start / content_block_start /
     // thinking_delta / input_json_delta / content_block_stop / message_delta / message_stop。我们只消费
     // text_delta（其余内容随后都在完整的 assistant 帧里重放一遍），所以这些帧是**预期内的忽略**，
@@ -443,7 +471,12 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       // 验证类命令（测试 / verify / 类型检查）按 id 记下来：汇报卡的「通过 / 失败」只认这条命令自己的 is_error，不从输出文本猜
       // run_in_background 的结果是「已转后台」而不是测试结果（is_error=false 会被读成通过），直接不记
       for (const tool of message.tools) if (typeof tool.id === "string" && tool.name === "Bash" && plain(tool.input) && typeof tool.input.command === "string" && tool.input.run_in_background !== true && classifyVerifyCommand(tool.input.command)) (turn.verifyCmds ??= new Map()).set(tool.id, tool.input.command);
-      turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify(message) })); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(requestUsage(raw.message.usage, message.model)) }, "best-effort")); return;
+      const msgId = typeof raw.message.id === "string" ? raw.message.id : undefined;
+      const sameStream = !msgId || !turn.streamMsgId || msgId === turn.streamMsgId;
+      const effectiveUsage = sameStream && turn.streamUsage ? mergeRawUsage(turn.streamUsage, raw.message.usage) : raw.message.usage;
+      const reqUsage = requestUsage(effectiveUsage, message.model);
+      if (reqUsage.contextTokens > 0) turn.lastAssistantUsagePositive = true;
+      turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify(message) })); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(reqUsage) }, "best-effort")); return;
     }
     if (raw.type === "user" && plain(raw.message)) {
       const content = normalizeClaudeContentImages(this.options.dataRoot, session.sessionId, raw.message.content), items = Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "tool_result") : [];
@@ -487,6 +520,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
         const awaited = typeof raw.origin.runId === "string" && !!session.awaitedAgents?.delete(raw.origin.runId);
         if (!turn.held) return this.dropFrame(session, awaited ? "task-notification-result-early" : "task-notification-result");
       }
+      turn.streamMsgId = undefined; turn.streamModel = undefined; turn.streamUsage = undefined; turn.lastAssistantUsagePositive = false;
       this.flushDelta(turn); const contextWindow = contextWindowOf(raw.modelUsage, [turn.model, turn.initMeta?.model]); turn.queue.push(this.event(command, "usage", { payload: JSON.stringify(turnUsage(raw, turn.model ?? turn.initMeta?.model, contextWindow)) }, "best-effort"));
       // 还有后台任务没汇报：不收尾、不杀 CLI，把 turn 挂起等汇报伪 turn（2026-10-08：以前 result 一到就
       // SIGKILL，后台子代理跑几秒就跟着 CLI 一起死，agent 承诺的「跑完自动汇报」永远不会来）
@@ -529,7 +563,25 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     if (turn.terminal) return; if (turn.held) clearInterval(turn.held.timer);
     this.flushDelta(turn); turn.terminal = true; turn.queue.push(this.event(turn.command, type, type === "interrupted" ? { reason: "user_interrupt" } : {})); turn.queue.end();
   }
-  private flushDelta(turn: Turn): void { if (!turn.delta) return; const text = turn.delta; turn.delta = ""; this.metrics.aggregatedDeltas++; turn.queue.push(this.event(turn.command, "delta", { payload: JSON.stringify({ role: "assistant", text }) }, "best-effort")); }
+  private clearDeltaTimer(turn: Turn): void { if (turn.deltaTimer) { clearTimeout(turn.deltaTimer); turn.deltaTimer = undefined; } }
+  /** 实时流式聚合：按时间窗口或字节上限提前把 text_delta 刷出去，避免等到整条 assistant 帧才上屏（慢流可长达数分钟） */
+  private appendDelta(turn: Turn, text: string): void {
+    if (!text || turn.terminal) return;
+    turn.delta += text;
+    turn.deltaBytes += Buffer.byteLength(text);
+    if (turn.deltaBytes >= this.options.deltaMaxBytes) { this.flushDelta(turn); return; }
+    if (!turn.deltaTimer && this.options.deltaFlushMs > 0) {
+      turn.deltaTimer = setTimeout(() => { turn.deltaTimer = undefined; if (!turn.terminal) this.flushDelta(turn); }, this.options.deltaFlushMs);
+      turn.deltaTimer.unref?.();
+    }
+  }
+  private flushDelta(turn: Turn): void {
+    this.clearDeltaTimer(turn);
+    turn.deltaBytes = 0;
+    if (!turn.delta || turn.terminal) { turn.delta = ""; return; }
+    const text = turn.delta; turn.delta = ""; this.metrics.aggregatedDeltas++;
+    turn.queue.push(this.event(turn.command, "delta", { payload: JSON.stringify({ role: "assistant", text }) }, "best-effort"));
+  }
   private emitSessionUpdate(session: ClaudeSession, turn: Turn): void { if (!turn.started || turn.sessionUpdateEmitted || !session.nativeRef || !turn.initMeta) return; turn.sessionUpdateEmitted = true; turn.queue.push(this.event(turn.command, "session-updated", { nativeRef: session.nativeRef, payload: JSON.stringify({ nativeRef: session.nativeRef, ...turn.initMeta }) })); }
   private notice(turn: Turn, category: "rate_limited" | "auth_expired" | "api_error" | "compacting" | "compact_failed" | "compact_ok" | "stderr" | "background_task" | "background_waiting", detail: Record<string, unknown>): void { this.metrics.notices++; turn.queue.push(this.event(turn.command, "provider-notice", { payload: JSON.stringify({ category, ...detail }) }, "best-effort")); }
   // 丢帧必须可观测（SELF.md 规则 9），但「每帧一行」把可观测性做成了噪音：预期内的 partial 帧
@@ -543,9 +595,10 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
   }
   private onExit(session: ClaudeSession, proc: Bun.Subprocess, generation: number, code: number): void {
     if (session.proc !== proc || session.generation !== generation) return; session.proc = undefined; this.resetBackground(session); const turn = session.turn; if (!turn || turn.terminal) return;
+    this.flushDelta(turn);
     if (session.stderrTail) this.notice(turn, "stderr", { tail: session.stderrTail }); turn.terminal = true; turn.queue.push(this.event(turn.command, turn.interruptRequested ? "interrupted" : "failed", turn.interruptRequested ? { reason: "user_interrupt", exitCode: code } : { reason: "provider_exit", exitCode: code })); turn.queue.end();
   }
-  private failTurn(session: ClaudeSession, reason: RunnerReasonCode, detail: string): void { const turn = session.turn; if (!turn || turn.terminal) return; this.notice(turn, "api_error", { message: detail.slice(0, 2_000) }); turn.terminal = true; turn.queue.push(this.event(turn.command, "failed", { reason })); turn.queue.end(); }
+  private failTurn(session: ClaudeSession, reason: RunnerReasonCode, detail: string): void { const turn = session.turn; if (!turn || turn.terminal) return; this.flushDelta(turn); this.notice(turn, "api_error", { message: detail.slice(0, 2_000) }); turn.terminal = true; turn.queue.push(this.event(turn.command, "failed", { reason })); turn.queue.end(); }
   private controlWait(session: ClaudeSession, requestId: string, onAck?: () => void): Promise<void> {
     if (session.controls.has(requestId)) throw providerError("PROVIDER_APPROVAL_STALE", "control request 已在等待 ack");
     return new Promise<void>((resolve, reject) => { const timer = setTimeout(() => { session.controls.delete(requestId); this.metrics.controlTimeouts++; reject(providerError("PROVIDER_NO_ACK", "Claude control request 未确认")); }, this.options.controlAckTimeoutMs); session.controls.set(requestId, { resolve, reject, timer, ...(onAck ? { onAck } : {}) }); });
@@ -579,6 +632,17 @@ function descendantPids(root: number): number[] {
     while (stack.length) for (const child of children.get(stack.pop()!) ?? []) if (child !== root && !found.has(child)) { found.add(child); stack.push(child); }
     return [...found];
   } catch { return []; }
+}
+
+/** 合并流式各帧里实际存在的用量字段：只让正值或首次出现的非负整数覆盖，绝不用 0 抹掉已收到的正值 */
+function mergeRawUsage(prior: StreamUsageState | undefined, raw: unknown): StreamUsageState {
+  const out: StreamUsageState = prior ? { ...prior } : {};
+  if (!plain(raw)) return out;
+  for (const key of ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"] as const) {
+    const v = raw[key];
+    if (Number.isSafeInteger(v) && (v as number) >= 0 && ((v as number) > 0 || out[key] === undefined)) out[key] = v as number;
+  }
+  return out;
 }
 
 /** inputTokens / contextTokens 含缓存读写（kernel 的上下文占用和累计都按这个口径）；拆分另给，统计台账（usage-stats.ts）要分开算 */

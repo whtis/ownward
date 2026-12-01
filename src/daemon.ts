@@ -104,6 +104,7 @@ function traceLife() {
 }
 
 function rotateLog() {
+  rotateLogFile(join(DATA, "logs", "daemon-v4.log"));
   rotateLogFile(join(DATA, "logs", "daemon.log"));
 }
 
@@ -198,7 +199,7 @@ async function main() {
       kind: "decide",
       source: "system",
       title: "Runner 不可用，Session 写操作已暂停",
-      reason: "核心工作台和事件源继续运行；修复 ai.ownward.runner 后重试 Session 操作。",
+      reason: "核心工作台和事件源继续运行；修复 ai.ownward.v4.runner 后重试 Session 操作。",
       ref: {},
     });
   }
@@ -250,7 +251,28 @@ async function main() {
       (await import("./kernel/sessions/service.ts")).onRunnerApprovalRequested((root) => { if (root === DATA) m.kickRunnerApprovalSweep(root); });
     }).catch((e) => log(`approval sweep disabled: ${e instanceof Error ? e.name : "unknown"}`));
   }
-  if (sessionMode !== "off") setInterval(() => { import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`)); }, 10_000);
+  if (sessionMode !== "off") {
+    // 任务 turn 到达终态立即保序唤醒：先让 sweepAgentLedger 把 outcome 落进台账，再让 sweepAssistantReports 投影回主对话；
+    // 10s 定时巡检照常保留作重启/遗漏兜底。
+    let reportKickRunning = false, reportKickDirty = false;
+    const kickReports = () => {
+      if (reportKickRunning) { reportKickDirty = true; return; }
+      reportKickRunning = true;
+      void (async () => {
+        try {
+          do {
+            reportKickDirty = false;
+            await import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`));
+            await import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`));
+          } while (reportKickDirty);
+        } finally { reportKickRunning = false; }
+      })();
+    };
+    void import("./kernel/sessions/service.ts").then((m) => {
+      m.onRunnerTurnTerminal((root) => { if (root === DATA) kickReports(); });
+    }).catch((e) => log(`turn terminal hook: ${e}`));
+    setInterval(() => { import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`)); }, 10_000);
+  }
   if (cfg.assistant?.lark?.enabled === true) {
     void import("./assistant.ts").then(async (m) => {
       const n = await m.assistantRecoverOrphans();

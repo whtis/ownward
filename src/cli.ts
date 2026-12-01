@@ -36,7 +36,8 @@ switch (cmd) {
     await runHeartbeat();
     break;
   case "logs": {
-    const f = join(DATA, "logs", "daemon.log");
+    const v4Log = join(DATA, "logs", "daemon-v4.log");
+    const f = existsSync(v4Log) ? v4Log : join(DATA, "logs", "daemon.log");
     if (existsSync(f)) {
       const lines = readFileSync(f, "utf8").split("\n");
       console.log(lines.slice(-40).join("\n"));

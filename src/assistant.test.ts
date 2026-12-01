@@ -7,7 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { appendLedger } from "./agent-mcp.ts";
 import { NO_CONCLUSION } from "./command-report.ts";
-import { assistantState, orgTurnReplies, recoverOrgPending, sweepOrgMainTurns } from "./assistant.ts";
+import { assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns } from "./assistant.ts";
 import { assistantRecoverOrphans, clipPayload, isModelWritten, LONG_TEXT, MAX_TEXT, parseThread, PAYLOAD_TEXT, planFromDecision, plannerView, verbatimForLong, sweepAssistantReports, textForSend, threadState, useAssistantOutboundForTest, type AssistantMsg, type AssistantOrigin, type RoleBrief, type TaskBrief } from "./assistant.ts";
 import type { CommandDeps } from "./command-report.ts";
 
@@ -543,5 +543,23 @@ describe("一件事一张卡：线程根归一与续接协议", () => {
     const r3 = orgTurnReplies("u-qa", { outcome: "done", report: "按活跃时间倒序展示，支持搜索过滤。\n<!-- thread:u-fold -->" }, [], [], NOW, [], undefined, base);
     expect(r3[0]).toMatchObject({ replyTo: "u-qa", threadId: "u-fold", text: "按活跃时间倒序展示，支持搜索过滤。" });
     expect(r3[0].text).not.toContain("thread:");
+  });
+
+  test("setThreadArchived：收口与放回案头持久化，拒绝非法 ID", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-arch-"));
+    try {
+      expect(readArchivedThreads(root)).toEqual({});
+      expect(setThreadArchived("../bad", true, root).ok).toBe(false);
+      const r1 = setThreadArchived("u-fold", true, root);
+      expect(r1.ok).toBe(true);
+      expect(r1.archived).toBe(true);
+      expect(readArchivedThreads(root)["u-fold"]).toBe(r1.archivedAt);
+      const r2 = setThreadArchived("u-fold", false, root);
+      expect(r2.ok).toBe(true);
+      expect(r2.archived).toBe(false);
+      expect(readArchivedThreads(root)).toEqual({});
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

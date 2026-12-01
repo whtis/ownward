@@ -7,6 +7,8 @@ import { fsyncSync } from "./fs-durable.ts";
 import { basename, join } from "path";
 import { DATA, ROOT, SOURCE_ROOT, cfg, ensureDir, expandHome, fmt, log, run } from "./util.ts";
 import { readRunJournalStrictIndexed, reduceRuns } from "./runs/repository.ts";
+import { RunnerCommandJournal } from "./runner/journals.ts";
+import { SessionRunnerBridgeStore } from "./kernel/sessions/bridge-store.ts";
 import { openAction } from "./actions.ts";
 import { defaultCodexModel } from "./session-options.ts";
 import { configuredRoleEngine, roleEngineOf, type RoleEngineFields } from "./role-engine.ts";
@@ -104,12 +106,19 @@ const TASKS_LOCK_STALE_MS=30_000;
 // 而是回退到内存里最后一份好的。多轮飞行记录刷新放大了并发读写，这道防线很关键（codex review）。
 let lastGoodTasks: WorkTask[] = [];
 
-export function loadTasks(): WorkTask[] {
+export function loadTasksAt(dataRoot = DATA): WorkTask[] {
   try {
-    const t = JSON.parse(readFileSync(TASKS_FILE, "utf8")) as WorkTask[];
-    if (Array.isArray(t)) { lastGoodTasks = t; return t; }
+    const t = JSON.parse(readFileSync(join(dataRoot, "tasks.json"), "utf8")) as WorkTask[];
+    if (Array.isArray(t)) {
+      if (dataRoot === DATA) lastGoodTasks = t;
+      return t;
+    }
   } catch { /* 文件不存在/半截写入：回退最后一份好的，绝不返回空表覆盖 */ }
-  return lastGoodTasks;
+  return dataRoot === DATA ? lastGoodTasks : [];
+}
+
+export function loadTasks(): WorkTask[] {
+  return loadTasksAt(DATA);
 }
 
 function pidAlive(pid:number):boolean{try{process.kill(pid,0);return true;}catch{return false;}}
@@ -562,37 +571,91 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), ...(pick(input.model) ? { model: pick(input.model) } : {}), ...(pick(input.effort) ? { effort: pick(input.effort) } : {}), ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
-/** 检查 bg 任务日志里的退出标记，返回状态刚变化的任务 */
-export function reapExited(): WorkTask[] {
-  const tasks = loadTasks();
-  const changed: WorkTask[] = [];
-  const patches=new Map<string,Partial<WorkTask>>();
-  const patchGuards=new Map<string,{commandId:string;runId:string}>();
-  const runnerRuns = new Map<string, ReturnType<typeof reduceRuns>[number]>();
+function isCompactCommand(
+  commandId: string,
+  bridgeByCommand: ReadonlyMap<string, string | undefined>,
+  getCommandJournal: () => RunnerCommandJournal | null,
+): boolean {
+  const mutationId = bridgeByCommand.get(commandId);
+  if (mutationId?.startsWith("compact:")) return true;
+  if (mutationId?.startsWith("dispatch:")) return false;
   try {
-    for (const run of reduceRuns(readRunJournalStrictIndexed(DATA))) {
-      const old = runnerRuns.get(run.taskId);
-      if (!old || run.firstSequence > old.firstSequence) runnerRuns.set(run.taskId, run);
+    const journal = getCommandJournal();
+    const record = journal?.find(commandId);
+    const raw = record ? journal!.readInput(record) : undefined;
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    const text = typeof parsed?.text === "string" ? parsed.text.trim() : "";
+    const images = Array.isArray(parsed?.images) ? parsed.images : [];
+    return !images.length && /^\/compact(?:\s|$)/.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/** 检查 bg 任务日志里的退出标记，返回状态刚变化的任务。
+ *  /compact 维护轮（自动 compact:* 或手动无图 /compact）不视为业务轮次：不刷新 endedAt / exitCode，不重跑 flight / harvest。 */
+export function reapExitedAt(dataRoot = DATA): WorkTask[] {
+  const tasks = loadTasksAt(dataRoot);
+  const changed: WorkTask[] = [];
+  const patches = new Map<string, Partial<WorkTask>>();
+  const patchGuards = new Map<string, { commandId: string; runId: string }>();
+  const runsByTask = new Map<string, ReturnType<typeof reduceRuns>[number][]>();
+  try {
+    for (const run of reduceRuns(readRunJournalStrictIndexed(dataRoot))) {
+      const list = runsByTask.get(run.taskId);
+      if (list) list.push(run);
+      else runsByTask.set(run.taskId, [run]);
     }
+    for (const list of runsByTask.values()) list.sort((a, b) => b.firstSequence - a.firstSequence);
   } catch (error) {
     // 损坏 journal 必须 fail closed：不猜退出码、不把任务误报完成。
     log(`reap: Runner run journal unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
+  let bridgeByCommand: Map<string, string | undefined> | null = null;
+  const loadBridge = () => {
+    if (bridgeByCommand) return bridgeByCommand;
+    bridgeByCommand = new Map();
+    try {
+      for (const c of new SessionRunnerBridgeStore(dataRoot).list()) bridgeByCommand.set(c.commandId, c.clientMutationId);
+    } catch { /* 无 bridge 文件或单元测试只写 runs.jsonl 时忽略 */ }
+    return bridgeByCommand;
+  };
+  let commandJournal: RunnerCommandJournal | null | undefined;
+  const getCommandJournal = () => {
+    if (commandJournal !== undefined) return commandJournal;
+    commandJournal = existsSync(join(dataRoot, "runner", "commands.jsonl")) ? new RunnerCommandJournal(dataRoot) : null;
+    return commandJournal;
+  };
+  const latestBusinessRun = (t: WorkTask): ReturnType<typeof reduceRuns>[number] | undefined => {
+    const runs = runsByTask.get(t.id);
+    if (!runs?.length) return undefined;
+    const bridge = loadBridge();
+    for (const run of runs) {
+      // 已经与任务当前记录的业务 run 对齐且处于退出态时，无需再读盘判 compact
+      if (t.status !== "running" && t.commandId === run.commandId && t.runId === run.runId) return run;
+      if (isCompactCommand(run.commandId, bridge, getCommandJournal)) continue;
+      return run;
+    }
+    return undefined;
+  };
   for (const t of tasks) {
-    const runner = runnerRuns.get(t.id);
-    if(t.mode==="terminal")continue;const newerRunner=!!(t.engine&&runner&&(t.commandId!==runner.commandId||t.runId!==runner.runId));if(t.status!=="running"&&!newerRunner)continue;
+    if (t.mode === "terminal") continue;
+    const runner = t.engine ? latestBusinessRun(t) : undefined;
+    const newerRunner = !!(t.engine && runner && (t.commandId !== runner.commandId || t.runId !== runner.runId));
+    if (t.status !== "running" && !newerRunner) continue;
     if (t.engine && runner?.status === "unknown_outcome") {
       // Unknown is evidence of uncertainty, never evidence that the business task ended.
       // Keep it out of daemon's terminal/flight/harvest pipeline until a later query
       // proves a real terminal or the owner explicitly settles it.
-      if (!t.uncertain || t.commandId !== runner.commandId || t.runId !== runner.runId) { const patch=runnerTaskPatch(runner)!;Object.assign(t,patch);patches.set(t.id,patch);patchGuards.set(t.id,{commandId:runner.commandId,runId:runner.runId}); }
+      if (!t.uncertain || t.commandId !== runner.commandId || t.runId !== runner.runId) { const patch = runnerTaskPatch(runner)!; Object.assign(t, patch); patches.set(t.id, patch); patchGuards.set(t.id, { commandId: runner.commandId, runId: runner.runId }); }
       openAction({ id: `runner-uncertain:${t.id}`, kind: "decide", source: "runner", title: `任务结果待确认：${t.title || t.task.slice(0, 50)}`, reason: `Runner 无法证明 command ${runner.commandId} 的最终结果；请查询命令或人工收敛。`, ref: { task_id: t.id, note: `command:${runner.commandId}` } });
       continue;
     }
     if (t.engine && runner && ["completed", "failed", "interrupted"].includes(runner.status)) {
-      const patch=runnerTaskPatch(runner)!;Object.assign(t,patch);
-      patches.set(t.id,patch);
-      patchGuards.set(t.id,{commandId:runner.commandId,runId:runner.runId});
+      const patch = runnerTaskPatch(runner)!; Object.assign(t, patch);
+      patches.set(t.id, patch);
+      patchGuards.set(t.id, { commandId: runner.commandId, runId: runner.runId });
       changed.push(t);
       continue;
     }
@@ -604,7 +667,7 @@ export function reapExited(): WorkTask[] {
       t.status = "exited";
       t.exitCode = parseInt(m[1], 10);
       t.endedAt = new Date().toISOString();
-      patches.set(t.id,{status:t.status,exitCode:t.exitCode,endedAt:t.endedAt});
+      patches.set(t.id, { status: t.status, exitCode: t.exitCode, endedAt: t.endedAt });
       changed.push(t);
     } else if (!t.engine && t.pid && !processAlive(t.pid)) {
       // 仅旧式 nohup 任务：进程死了却没留退出标记（nohup 组被 daemon 重启连坐杀掉、或异常死亡）→
@@ -613,13 +676,17 @@ export function reapExited(): WorkTask[] {
       t.status = "exited";
       t.exitCode = 1;
       t.endedAt = new Date().toISOString();
-      patches.set(t.id,{status:t.status,exitCode:t.exitCode,endedAt:t.endedAt});
+      patches.set(t.id, { status: t.status, exitCode: t.exitCode, endedAt: t.endedAt });
       changed.push(t);
       log(`reap: [${t.id}] 进程 ${t.pid} 已消失且无退出标记，按异常退出收敛`);
     }
   }
-  const applied=commitTaskPatchesAt(DATA,patches,patchGuards);
-  return changed.filter(task=>applied.has(task.id));
+  const applied = commitTaskPatchesAt(dataRoot, patches, patchGuards);
+  return changed.filter((task) => applied.has(task.id));
+}
+
+export function reapExited(): WorkTask[] {
+  return reapExitedAt(DATA);
 }
 
 /** pid 存活探测（signal 0 不发信号只查权限/存在） */

@@ -193,6 +193,7 @@ export function reportsBlock(list: MainRequest[]): string {
 
 export type SweepDeps = CommandDeps;
 let sweeping = false;
+let sweepDirty = false;
 
 export async function sweepRequests(deps: SweepDeps, root = DATA, now = Date.now()): Promise<number> {
   let n = 0;
@@ -249,14 +250,25 @@ export async function sweepRequests(deps: SweepDeps, root = DATA, now = Date.now
   }
 }
 
-export async function sweepAgentLedger(): Promise<void> {
-  if (sweeping || !existsSync(ledgerFile())) return;
+let sweepInFlight: Promise<void> | null = null;
+/** 并发调用不丢也不抢跑：正在扫时只记 dirty，并返回同一个在途 Promise（含 dirty 尾重跑）——
+ *  终态唤醒按「落台账 → 投影回主对话」顺序 await 时，台账一定已经写完，不会被 10s 定时那一轮抢在前面而退回等下一个 10s。 */
+export function sweepAgentLedger(): Promise<void> {
+  if (!existsSync(ledgerFile())) return Promise.resolve();
+  if (sweeping && sweepInFlight) { sweepDirty = true; return sweepInFlight; }
   sweeping = true;
-  try {
-    await sweepRequests(await realCommandDeps());
-  } finally {
-    sweeping = false;
-  }
+  sweepInFlight = (async () => {
+    try {
+      do {
+        sweepDirty = false;
+        await sweepRequests(await realCommandDeps());
+      } while (sweepDirty && existsSync(ledgerFile()));
+    } finally {
+      sweeping = false;
+      sweepInFlight = null;
+    }
+  })();
+  return sweepInFlight;
 }
 
 // ---- MCP JSON-RPC HTTP Handler (/mcp/agent) ----

@@ -7,7 +7,7 @@ import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import { classifyVerifyCommand, verifyOutcome } from "../../verify-commands.ts";
 import { killTree } from "../claude-code/adapter.ts";
 import { readAgyTranscript } from "./transcript.ts";
-import { readAgyAgentTools } from "../../agent-tools.ts";
+import { readAgyAgentTools, type AgyMcpServer, type AgyMcpServerStdio } from "../../agent-tools.ts";
 import {
   AGY_PROVIDER_CAPABILITIES, AGY_PROVIDER_ID, agyPermissionReply, agyPromptBlocks, agyTurnUsage, buildAgyAcpArgs,
   normalizeAgyToolCall, parseAgyAccess, parseAgyAddDir, parseAgyApprovalInput, parseAgyNewSession, parseAgySendInput,
@@ -27,6 +27,11 @@ type Turn = {
   sessionUpdateEmitted: boolean;
   killOnSettle: boolean;
   textBuf: string;
+  deltaBuf: string;
+  deltaBytes: number;
+  deltaTimer?: ReturnType<typeof setTimeout>;
+  /** 这一轮是 `/compact`：本轮 usage_update 报的是压缩前的旧占用，不能当成上下文；成功后发 compact_ok 让投影清零 */
+  compact?: boolean;
   thinkingBuf: string;
   seenTools: Set<string>;
   completedTools: Set<string>;
@@ -53,6 +58,7 @@ type AgySession = {
   releaseAfterTurn: boolean;
   initialized: boolean;
   proc?: Bun.Subprocess;
+  idleTimer?: ReturnType<typeof setTimeout>;
   generation: number;
   nextRpcId: number;
   rpcWaiters: Map<number, RpcWaiter>;
@@ -74,6 +80,10 @@ export type AgyProviderOptions = {
   maxInvalidLines?: number;
   maxStdoutBufferBytes?: number;
   stderrRingBytes?: number;
+  deltaFlushMs?: number;
+  deltaMaxBytes?: number;
+  idleTtlMs?: number;
+  extraMcpServers?: readonly AgyMcpServerStdio[];
   dataRoot?: string;
 };
 
@@ -165,8 +175,8 @@ export class AgyRunnerProvider implements RunnerProvider {
   private readonly sessions = new Map<string, AgySession>();
   private readonly eventSequences = new Map<string, number>();
   private closing = false;
-  readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0, aggregatedDeltas: 0, rpcTimeouts: 0 };
-  private readonly options: Required<Omit<AgyProviderOptions, "dataRoot">> & { dataRoot?: string };
+  readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0, aggregatedDeltas: 0, rpcTimeouts: 0, idleReaped: 0 };
+  private readonly options: Required<Omit<AgyProviderOptions, "dataRoot" | "extraMcpServers">> & { dataRoot?: string; extraMcpServers: readonly AgyMcpServerStdio[] };
 
   constructor(
     private readonly agyCommand: readonly string[] = ["agy"],
@@ -180,6 +190,10 @@ export class AgyRunnerProvider implements RunnerProvider {
       maxInvalidLines: options.maxInvalidLines ?? 3,
       maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES,
       stderrRingBytes: options.stderrRingBytes ?? 16 * 1024,
+      deltaFlushMs: options.deltaFlushMs ?? 250,
+      deltaMaxBytes: options.deltaMaxBytes ?? 512,
+      idleTtlMs: options.idleTtlMs ?? 20 * 60_000,
+      extraMcpServers: options.extraMcpServers ? options.extraMcpServers.map((s) => ({ ...s, args: [...s.args], env: s.env.map((e) => ({ ...e })) })) : [],
       dataRoot: options.dataRoot,
     };
   }
@@ -384,11 +398,12 @@ export class AgyRunnerProvider implements RunnerProvider {
     const queue = new AsyncEventQueue();
     const turn: Turn = {
       command, queue, interruptRequested: false, terminal: false, started: false, sessionUpdateEmitted: false,
-      killOnSettle: false, textBuf: "", thinkingBuf: "", seenTools: new Set(), completedTools: new Set(),
+      killOnSettle: false, textBuf: "", deltaBuf: "", deltaBytes: 0, thinkingBuf: "", seenTools: new Set(), completedTools: new Set(),
       toolNames: new Map(), verifyCmds: new Map(), completion, complete,
     };
     await session.mutex.run(() => {
       if (session.turn || session.operation) throw providerError("PROVIDER_SESSION_BUSY", "Antigravity session 正在执行或变更配置");
+      this.clearIdleTimer(session);
       session.turn = turn;
       session.operation = "turn";
     });
@@ -396,6 +411,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       void this.driveTurn(session, turn, promptText, images);
       yield* queue.iterate();
     } finally {
+      this.clearDeltaTimer(turn);
       try {
         if (turn.killOnSettle || session.needsRespawn || session.releaseAfterTurn) await this.stopProcess(session, true);
         await session.mutex.run(() => {
@@ -405,6 +421,8 @@ export class AgyRunnerProvider implements RunnerProvider {
             session.releaseAfterTurn = false;
             session.needsRespawn = false;
             if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
+          } else if (session.proc && this.sessions.get(session.sessionId) === session) {
+            this.armIdleTimer(session);
           }
         });
       } finally {
@@ -415,6 +433,7 @@ export class AgyRunnerProvider implements RunnerProvider {
 
   private async driveTurn(session: AgySession, turn: Turn, promptText: string, images: AgyMaterializedImage[]): Promise<void> {
     const command = turn.command;
+    turn.compact = !images.length && /^\/compact(?:\s|$)/.test(promptText.trim());
     try {
       await this.ensureAcpSession(session, turn);
       if (turn.terminal) return;
@@ -436,6 +455,9 @@ export class AgyRunnerProvider implements RunnerProvider {
       }, "best-effort"));
 
       const cancelled = res?.stopReason === "cancelled" || turn.interruptRequested;
+      // 2026-12-01 实测：agy 的 /compact 那一轮只报一次压缩前的占用（比压之前还略大），之后不再报新值；
+      // 不清零的话 lastCompactCtx 对不上，每 15 分钟就把同一批空闲会话再压一遍
+      if (turn.compact && !cancelled) this.notice(turn, "compact_ok", {});
       turn.terminal = true;
       turn.queue.push(this.event(command, cancelled ? "interrupted" : "completed", cancelled ? { reason: "user_interrupt" } : {}));
       turn.queue.end();
@@ -497,7 +519,12 @@ export class AgyRunnerProvider implements RunnerProvider {
       turn.queue.push(this.event(turn.command, "started", session.nativeRef ? { nativeRef: session.nativeRef } : {}));
     }
 
-    const mcpServers = readAgyAgentTools(this.options.dataRoot, session.sessionId)?.mcpServers ?? [];
+    const ownwardMcp = readAgyAgentTools(this.options.dataRoot, session.sessionId)?.mcpServers ?? [];
+    const seenMcp = new Set(ownwardMcp.map((s) => s.name));
+    const mcpServers: AgyMcpServer[] = [
+      ...ownwardMcp,
+      ...this.options.extraMcpServers.filter((s) => !seenMcp.has(s.name)),
+    ];
     if (!session.nativeRef) {
       const created = await this.rpc(session, "session/new", {
         cwd: session.cwd,
@@ -696,7 +723,10 @@ export class AgyRunnerProvider implements RunnerProvider {
       await mutate(session);
       yield this.event(command, "completed");
     } finally {
-      await session.mutex.run(() => { if (session.operation === operation) session.operation = undefined; });
+      await session.mutex.run(() => {
+        if (session.operation === operation) session.operation = undefined;
+        if (session.proc && !session.turn && !session.operation && this.sessions.get(session.sessionId) === session) this.armIdleTimer(session);
+      });
     }
   }
 
@@ -900,7 +930,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     if (kind === "usage_update") {
       const used = safeToken(update.used), size = safeToken(update.size);
       if (size > 0) session.ctxWindow = size;
-      if (used > 0) {
+      if (used > 0 && !turn.compact) {
         turn.queue.push(this.event(turn.command, "usage", {
           payload: JSON.stringify({
             scope: "request",
@@ -923,8 +953,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       const chunk = update.content.text;
       if (!chunk) return;
       turn.textBuf += chunk;
-      this.metrics.aggregatedDeltas++;
-      turn.queue.push(this.event(turn.command, "delta", { payload: JSON.stringify({ role: "assistant", text: chunk }) }, "best-effort"));
+      this.appendDelta(turn, chunk);
       return;
     }
 
@@ -990,7 +1019,34 @@ export class AgyRunnerProvider implements RunnerProvider {
     }
   }
 
+  private clearDeltaTimer(turn: Turn): void {
+    if (turn.deltaTimer) { clearTimeout(turn.deltaTimer); turn.deltaTimer = undefined; }
+  }
+
+  /** 正文分片聚合（与 textBuf 解耦）：既保留实时流式手感，又大幅压低每块 100B 触发一次 Runner durableBlob + fsync 的写放大 */
+  private appendDelta(turn: Turn, chunk: string): void {
+    if (!chunk || turn.terminal) return;
+    turn.deltaBuf += chunk;
+    turn.deltaBytes += Buffer.byteLength(chunk);
+    if (turn.deltaBytes >= this.options.deltaMaxBytes) { this.flushDelta(turn); return; }
+    if (!turn.deltaTimer && this.options.deltaFlushMs > 0) {
+      turn.deltaTimer = setTimeout(() => { turn.deltaTimer = undefined; if (!turn.terminal) this.flushDelta(turn); }, this.options.deltaFlushMs);
+      turn.deltaTimer.unref?.();
+    }
+  }
+
+  private flushDelta(turn: Turn): void {
+    this.clearDeltaTimer(turn);
+    turn.deltaBytes = 0;
+    if (!turn.deltaBuf || turn.terminal) { turn.deltaBuf = ""; return; }
+    const text = turn.deltaBuf;
+    turn.deltaBuf = "";
+    this.metrics.aggregatedDeltas++;
+    turn.queue.push(this.event(turn.command, "delta", { payload: JSON.stringify({ role: "assistant", text }) }, "best-effort"));
+  }
+
   private flushAssistantSegment(session: AgySession, turn: Turn, tools: Array<{ id: string; name: string; input: Record<string, unknown> }>): void {
+    this.flushDelta(turn);
     const text = turn.textBuf;
     const thinking = turn.thinkingBuf.trim() ? [turn.thinkingBuf.trim()] : [];
     turn.textBuf = "";
@@ -1020,19 +1076,21 @@ export class AgyRunnerProvider implements RunnerProvider {
     }));
   }
 
-  private notice(turn: Turn, category: "rate_limited" | "auth_expired" | "api_error" | "resume_not_found" | "stderr", detail: Record<string, unknown>): void {
+  private notice(turn: Turn, category: "rate_limited" | "auth_expired" | "api_error" | "resume_not_found" | "stderr" | "compact_ok", detail: Record<string, unknown>): void {
     this.metrics.notices++;
     turn.queue.push(this.event(turn.command, "provider-notice", { payload: JSON.stringify({ category, ...detail }) }, "best-effort"));
   }
 
   private onExit(session: AgySession, proc: Bun.Subprocess, generation: number, code: number): void {
     if (session.proc !== proc || session.generation !== generation) return;
+    this.clearIdleTimer(session);
     session.proc = undefined;
     session.initialized = false;
     session.acpLoadedRef = undefined;
     this.rejectAllRpcs(session, providerError("PROVIDER_EXIT", `Antigravity ACP exited (${code})${session.stderrTail ? `: ${session.stderrTail}` : ""}`));
     const turn = session.turn;
     if (!turn || turn.terminal) return;
+    this.flushDelta(turn);
     if (session.stderrTail) this.notice(turn, "stderr", { tail: session.stderrTail });
     if (!turn.started) {
       turn.started = true;
@@ -1055,8 +1113,36 @@ export class AgyRunnerProvider implements RunnerProvider {
     }
   }
 
+  private clearIdleTimer(session: AgySession): void {
+    if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = undefined; }
+  }
+
+  /** 空闲常驻进程 TTL：避免 agy acp + 子 MCP 进程在无任务活动后常驻数小时泄漏；回收时保留 nativeRef，下一轮无感走 session/resume */
+  private armIdleTimer(session: AgySession): void {
+    this.clearIdleTimer(session);
+    if (this.closing || this.options.idleTtlMs <= 0 || !session.proc || session.turn || session.operation) return;
+    const expectedGen = session.generation;
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = undefined;
+      void this.reapIdleSession(session, expectedGen);
+    }, this.options.idleTtlMs);
+    session.idleTimer.unref?.();
+  }
+
+  private async reapIdleSession(session: AgySession, expectedGen: number): Promise<void> {
+    if (this.closing || this.sessions.get(session.sessionId) !== session) return;
+    await session.mutex.run(async () => {
+      if (this.closing || this.sessions.get(session.sessionId) !== session) return;
+      if (session.turn || session.operation || session.pending.size || session.releaseAfterTurn) return;
+      if (session.generation !== expectedGen || !session.proc) return;
+      await this.stopProcess(session, false);
+      this.metrics.idleReaped++;
+    });
+  }
+
   private async stopProcess(session: AgySession, settleActive: boolean): Promise<void> {
     if (session.turn && !settleActive) throw providerError("PROVIDER_SESSION_BUSY", "不能停止 active Antigravity turn");
+    this.clearIdleTimer(session);
     const proc = session.proc;
     if (!proc) return;
     session.proc = undefined;

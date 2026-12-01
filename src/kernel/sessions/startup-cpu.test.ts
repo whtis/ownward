@@ -30,6 +30,11 @@ test("索引签名：快照已分桶时，没有桶的会话就是没有事件�
   const snapshot: any = { journal: new RunnerEventJournal(root), events, commands: new Map(new RunnerCommandJournal(root).readStrict().map((c) => [c.commandId, c])), signature: "x", bySession: new Map() };
   expect(() => service.indexSignature(s.id, snapshot)).not.toThrow();
   expect(service.indexSignature(s.id, snapshot)).toBe(service.indexSignature(s.id));
+  // 命令已分桶时不再线性扫描 commands.values()（消除 O(S×C) 主线程卡顿）
+  const commandsProxy: any = new Proxy(new Map(), { get(target, key) { if (key === "values") throw new Error("全量扫描了 commands"); return Reflect.get(target, key); } });
+  const bucketedSnapshot: any = { ...snapshot, commands: commandsProxy, commandsBySession: new Map(), approvalsBySession: new Map() };
+  expect(() => service.indexSignature(s.id, bucketedSnapshot, s)).not.toThrow();
+  expect(service.indexSignature(s.id, bucketedSnapshot, s)).toBe(service.indexSignature(s.id));
 });
 
 test("会话仓库读缓存：本进程写、别的进程原地改都立刻可见；拿到的记录改了不污染缓存", () => {

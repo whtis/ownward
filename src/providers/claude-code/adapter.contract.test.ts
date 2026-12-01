@@ -337,6 +337,30 @@ describe("Claude Code Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
 
+  test("慢流 text_delta 在完整 assistant 帧之前提前刷出，且从 message_delta 补采网关延迟上报的真实 contextTokens", async () => {
+    const { data, server, client } = await fixture({ deltaFlushMs: 40 });
+    try {
+      await client.request("submit", startBody("slow-stream", "SLOW_DELTA", "session-slow-stream"));
+      // 完整 assistant 在 220ms 后才到；40ms 定时刷新必须在它之前就发出首片 delta
+      let sawEarlyDelta = false;
+      for (let i = 0; i < 20; i++) {
+        const res = await client.queryCommand("slow-stream");
+        const evs = res.body.events as any[];
+        if (evs.some((e) => e.type === "delta") && !evs.some((e) => e.type === "message-completed")) { sawEarlyDelta = true; break; }
+        if (evs.some((e) => e.type === "completed")) break;
+        await Bun.sleep(15);
+      }
+      expect(sawEarlyDelta).toBe(true);
+      const events = await waitTerminal(client, "slow-stream");
+      const bodies = payloads(data, events);
+      const deltaText = bodies.filter((b: any) => b?.role === "assistant" && typeof b?.text === "string" && !("tools" in b)).map((b: any) => b.text).join("");
+      expect(deltaText).toBe("first-second");
+      // assistant 帧 usage 为 0，随后 message_delta 给出真实占用 12000+198000=210000，必须补出一条正值 request usage
+      const reqUsages = bodies.filter((b: any) => b?.scope === "request");
+      expect(reqUsages.some((u: any) => u.contextTokens === 210_000 && u.model === "codex/gpt-6.1-sol")).toBe(true);
+    } finally { client.close(); server.stop(); }
+  });
+
   test("验证类命令按 tool_use_id 配出结论：失败认 Exit code，管道吞掉 / 超时的不下结论；转后台、被拦、非验证命令、只读脚本的不出", async () => {
     const { data, server, client } = await fixture(); try {
       await client.request("submit", startBody("verify", "VERIFY_RESULTS", "session-verify")); await waitTerminal(client, "verify");

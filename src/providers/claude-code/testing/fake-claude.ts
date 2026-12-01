@@ -50,6 +50,19 @@ function onFrame(frame: any) {
     // 其余（thinking_delta / content_block_stop / message_stop…）是预期内忽略的高频帧
     if (text === "PARTIAL_FRAMES") { for (let i = 0; i < 25; i++) write({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "t" } } }); write({ type: "stream_event", event: { type: "message_stop" } }); complete("partial-done"); return; }
     if (text === "MULTI_DELTA") { write({ type: "stream_event", event: { delta: { type: "text_delta", text: "a" } } }); write({ type: "stream_event", event: { delta: { type: "text_delta", text: "b" } } }); write({ type: "stream_event", event: { delta: { type: "text_delta", text: "c" } } }); completeWithUsage("abc", { input_tokens: 1, output_tokens: 1 }); return; }
+    // 慢流：text_delta 在完整 assistant 帧到来之前就应提前 flush 到前端，不能白屏干等到整条完成
+    if (text === "SLOW_DELTA") {
+      write({ type: "stream_event", event: { type: "message_start", message: { id: "msg-slow", model: "codex/gpt-6.1-sol", usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } } });
+      write({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "first-" } } });
+      setTimeout(() => {
+        write({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "second" } } });
+        write({ type: "assistant", message: { id: "msg-slow", model: "codex/gpt-6.1-sol", usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 }, content: [{ type: "text", text: "first-second" }] } });
+        write({ type: "stream_event", event: { type: "message_delta", usage: { input_tokens: 12000, cache_read_input_tokens: 198000, cache_creation_input_tokens: 0, output_tokens: 45 } } });
+        write({ type: "stream_event", event: { type: "message_stop" } });
+        write({ type: "result", is_error: false, usage: { input_tokens: 12000, cache_read_input_tokens: 198000, output_tokens: 45 }, modelUsage: { "codex/gpt-6.1-sol": { inputTokens: 12000, cacheReadInputTokens: 198000, outputTokens: 45, contextWindow: 500_000 } } });
+      }, 220);
+      return;
+    }
     if (text === "NOTICES") { write({ type: "system", subtype: "status", status: "compacting" }); write({ type: "system", subtype: "status", compact_result: "failed", compact_error: "compact boom" }); write({ type: "system", subtype: "status", compact_result: "success" }); write({ type: "system", subtype: "status", status: "some_future_status" }); write({ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: "rate limit exceeded" }] } }); write({ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: "authentication token expired" }] } }); write({ type: "assistant", isSidechain: true, message: { model: "fake", content: [{ type: "text", text: "hidden" }] } }); write({ type: "user", message: { content: [{ type: "tool_result", is_error: true, content: "tool failed" }] } }); complete("notice-done"); return; }
     if (text === "LARGE_TOOL_IMAGE") {
       const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(3 * 1024 * 1024)]).toString("base64");

@@ -155,9 +155,18 @@ export class RunnerEventJournal {
     const memo = crossMemos.get(key);
     const resumable = !!memo && !memo.diagnostics.length && memo.processed <= result.records.length
       && grewInPlace(memo.events, events) && grewInPlace(memo.commands, commandsToken);
+    if (resumable && memo!.processed === result.records.length) {
+      // 无新增事件且 commands 已通过严格读校验：无需重建 command Map 或重跑 fold（50ms 热轮询零拷贝快路径）
+      if (events && commandsToken) { memo!.events = events; memo!.commands = commandsToken; }
+      return { records: result.records, diagnostics: [] };
+    }
     const states = resumable ? memo!.states : new Map<string, EventState>(), diagnostics: JournalDiagnostic[] = [];
-    foldEventHistory(result.records, new Map(commands.map((c) => [c.commandId, c])), states, diagnostics, resumable ? memo!.processed : 0);
-    if (events && commandsToken) crossMemos.set(key, { events, commands: commandsToken, processed: result.records.length, states, diagnostics });
+    const eventsByCommand = resumable ? memo!.eventsByCommand : new Map<string, RunnerEventRecord[]>();
+    const byCommand = resumable && memo!.byCommandToken === commandsToken
+      ? memo!.byCommand
+      : new Map(commands.map((c) => [c.commandId, c]));
+    foldEventHistory(result.records, byCommand, states, diagnostics, resumable ? memo!.processed : 0, eventsByCommand);
+    if (events && commandsToken) crossMemos.set(key, { events, commands: commandsToken, byCommandToken: commandsToken, processed: result.records.length, states, diagnostics, byCommand, eventsByCommand });
     else crossMemos.delete(key);
     return { records: result.records, diagnostics };
   }
@@ -171,6 +180,26 @@ export class RunnerEventJournal {
     const result = this.crossValidate(this.journal.readShared());
     if (result.diagnostics.length) throw new Error(`events.jsonl 有 ${result.diagnostics.length} 条跨 journal 或 lifecycle 损坏记录（${describeDiagnostics(result.diagnostics)}）`);
     return result.records;
+  }
+  /** 按 commandId 增量查已校验的热事件（Runner query-command 50-500ms 高频热路径）：
+   *  先走同口径 crossValidate 保证损坏/换 inode fail-closed，再 O(1) 定位该命令分桶；
+   *  无新事件时直接 O(1) 返回空数组，不再对全量 6 万+ 热事件做 readStrict().filter(...)。 */
+  eventsForCommand(commandId: string, afterSequence = 0): RunnerEventRecord[] {
+    const result = this.crossValidate(this.journal.readShared());
+    if (result.diagnostics.length) throw new Error(`events.jsonl 有 ${result.diagnostics.length} 条跨 journal 或 lifecycle 损坏记录（${describeDiagnostics(result.diagnostics)}）`);
+    if (!result.records.length) return [];
+    const memo = crossMemos.get(join(this.dataRoot, "runner", "events.jsonl"));
+    const bucket = memo && !memo.diagnostics.length && memo.processed === result.records.length
+      ? memo.eventsByCommand.get(commandId)
+      : undefined;
+    if (!bucket) {
+      if (memo && !memo.diagnostics.length && memo.processed === result.records.length) return [];
+      return result.records.filter((event) => event.commandId === commandId && event.sequence > afterSequence);
+    }
+    if (!bucket.length) return [];
+    if (afterSequence > 0 && bucket[bucket.length - 1].sequence <= afterSequence) return [];
+    if (afterSequence <= 0) return [...bucket];
+    return bucket.filter((event) => event.sequence > afterSequence);
   }
   /** 只给归档压缩用：整体重写热 journal。调用方必须保证 records 仍满足全部不变量。 */
   rewriteRetained(base: readonly RunnerEventRecord[], records: readonly RunnerEventRecord[], keepTail?: (record: RunnerEventRecord) => boolean): void { this.journal.rewrite(base, records, keepTail); }
@@ -279,7 +308,7 @@ function crossDiagnostic(line: number, identity: string, error: unknown): Journa
 }
 /** 从 `from` 开始把事件折进 `states`，诊断追加进 `diagnostics`。events 前缀不变时可续算——
  *  这是热路径增量校验的基础（见 RunnerEventJournal.crossValidate）。 */
-function foldEventHistory(events: readonly RunnerEventRecord[], byCommand: Map<string, RunnerCommandRecord>, states: Map<string, EventState>, diagnostics: JournalDiagnostic[], from: number): void {
+function foldEventHistory(events: readonly RunnerEventRecord[], byCommand: Map<string, RunnerCommandRecord>, states: Map<string, EventState>, diagnostics: JournalDiagnostic[], from: number, eventsByCommand?: Map<string, RunnerEventRecord[]>): void {
   for (let index = from; index < events.length; index++) {
     const event = events[index];
     try {
@@ -292,6 +321,10 @@ function foldEventHistory(events: readonly RunnerEventRecord[], byCommand: Map<s
       if (event.type === "dispatching" && state.count > 0) throw new Error("dispatching 不是首个 event");
       if (!state.started && event.type !== "dispatching" && event.type !== "started" && event.type !== "provider-notice" && !terminalBeforeStarted(event.type)) throw new Error("started 前存在非法 event");
       states.set(key, { count: state.count + 1, started: state.started || event.type === "started", terminal: state.terminal || terminalEvent(event.type) });
+      if (eventsByCommand) {
+        const list = eventsByCommand.get(event.commandId);
+        if (list) list.push(event); else eventsByCommand.set(event.commandId, [event]);
+      }
     } catch (e) { diagnostics.push(crossDiagnostic(index + 1, event.eventId, e)); }
   }
 }
@@ -303,7 +336,7 @@ function validateEventHistory(events: readonly RunnerEventRecord[], commands: re
 /** 增量交叉校验的备忘：只在「两个 journal 都同 inode 且只增长、且上次没有任何诊断」时复用。
  *  上次无诊断意味着已处理前缀里每条 event 都成功查到了 command；command 记录不可变、只追加，
  *  所以新增 command 不可能让已通过的前缀反过来失败。一旦出现诊断就退回全量，fail closed。 */
-type CrossMemo = { events: string; commands: string; processed: number; states: Map<string, EventState>; diagnostics: JournalDiagnostic[] };
+type CrossMemo = { events: string; commands: string; byCommandToken: string; processed: number; states: Map<string, EventState>; diagnostics: JournalDiagnostic[]; byCommand: Map<string, RunnerCommandRecord>; eventsByCommand: Map<string, RunnerEventRecord[]> };
 const crossMemos = new Map<string, CrossMemo>();
 function grewInPlace(before: string, after: string): boolean {
   if (!before || !after) return false;

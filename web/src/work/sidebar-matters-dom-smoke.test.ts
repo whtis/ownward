@@ -206,8 +206,19 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect([...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-view-btn")].map((b) => b.dataset.view)).toEqual(["status", "project"]);
   expect(sb.querySelector('[data-view="role"]')).toBeNull();
 
-  // 2. 状态视角：需要你展开（1 条）、活跃人工项 12 条完整展开（无 10 条断头）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
+  // 2. 状态视角：需要你与活跃事项共用统一可折叠组头且默认展开（1 条 + 12 条）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
+  const needsToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="needs-you"]')!;
+  const activeToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="active"]')!;
+  expect(needsToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(activeToggle.getAttribute("aria-expanded")).toBe("true");
   expect(sb.querySelectorAll('[data-group="needs-you"] .nx-sb-matter').length).toBe(1);
+  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
+  // 点击「活跃事项」组头可折叠释放侧栏高度，再点恢复展开
+  await act(async () => { activeToggle.click(); await sleep(20); });
+  expect(activeToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(0);
+  await act(async () => { activeToggle.click(); await sleep(20); });
+  expect(activeToggle.getAttribute("aria-expanded")).toBe("true");
   expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
   const doneToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="done"]')!;
   const autoToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="auto"]')!;

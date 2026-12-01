@@ -342,8 +342,14 @@ fun threadTaskIds(g: AsThread): List<String> {
     return seen.toList()
 }
 
-fun threadHasUnread(g: AsThread, unreadTaskIds: Set<String>): Boolean =
-    unreadTaskIds.isNotEmpty() && threadTaskIds(g).any { it in unreadTaskIds }
+/** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头） */
+fun isThreadArchived(g: AsThread, st: AssistantState?): Boolean {
+    val at = st?.archivedThreads?.get(g.key).orEmpty()
+    return at.isNotEmpty() && (g.lastTs.isEmpty() || g.lastTs <= at)
+}
+
+fun threadHasUnread(g: AsThread, unreadTaskIds: Set<String>, st: AssistantState? = null): Boolean =
+    !isThreadArchived(g, st) && unreadTaskIds.isNotEmpty() && threadTaskIds(g).any { it in unreadTaskIds }
 
 fun asHeroCounts(
     threads: List<AsThread>,
@@ -356,7 +362,7 @@ fun asHeroCounts(
         when (asThreadState(g, st, task).key) {
             "ask" -> ask++
             "run" -> run++
-            "done" -> if (threadHasUnread(g, unreadTaskIds)) newCount++
+            "done" -> if (threadHasUnread(g, unreadTaskIds, st)) newCount++
         }
     }
     return AsHeroCounts(threads.size, ask, run, newCount)
@@ -370,22 +376,24 @@ fun asBentoFiltered(
     unreadTaskIds: Set<String> = emptySet(),
 ): List<AsThread> = when (filter) {
     "all" -> threads
-    "new" -> threads.filter { asThreadState(it, st, task).key == "done" && threadHasUnread(it, unreadTaskIds) }
+    "new" -> threads.filter { asThreadState(it, st, task).key == "done" && threadHasUnread(it, unreadTaskIds, st) }
     else -> threads.filter { asThreadState(it, st, task).key == filter }
 }
 
-/** 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 进活跃区，其余进已收口委托；同优先级按最近活跃倒序 */
+/** 方案 B 分组排序：待拍板 > 异常 > 进行中 > 未读新结论 > 未收口进活跃区，手动收口进已收口委托；同优先级按最近活跃倒序 */
 fun splitBentoThreads(
     threads: List<AsThread>,
     st: AssistantState,
     task: TaskLookup = { "" },
     unreadTaskIds: Set<String> = emptySet(),
 ): AsBentoGroups {
-    fun rank(g: AsThread): Int = when (asThreadState(g, st, task).key) {
-        "ask" -> 0
-        "bad" -> 1
-        "run" -> 2
-        else -> if (threadHasUnread(g, unreadTaskIds)) 3 else 4
+    fun rank(g: AsThread): Int {
+        val k = asThreadState(g, st, task).key
+        if (k == "ask") return 0
+        if (k == "run") return 2
+        if (isThreadArchived(g, st)) return 5
+        if (k == "bad") return 1
+        return if (threadHasUnread(g, unreadTaskIds, st)) 3 else 4
     }
     fun sortBento(list: List<IndexedValue<AsThread>>): List<AsThread> =
         list.sortedWith { a, b ->
@@ -398,7 +406,7 @@ fun splitBentoThreads(
     val active = mutableListOf<IndexedValue<AsThread>>()
     val settled = mutableListOf<IndexedValue<AsThread>>()
     for (iv in threads.withIndex()) {
-        if (rank(iv.value) <= 3) active += iv else settled += iv
+        if (rank(iv.value) <= 4) active += iv else settled += iv
     }
     return AsBentoGroups(sortBento(active), sortBento(settled))
 }

@@ -1298,6 +1298,13 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const r = await assistantChoose(body.askId, body.roleId);
     return json(r, r.ok ? 200 : 409);
   }
+  if (req.method === "POST" && p === "/api/assistant/archive") {
+    const body = await req.json().catch(() => ({})) as { threadId?: unknown; archived?: unknown };
+    if (typeof body.threadId !== "string") return json({ ok: false, msg: "缺 threadId" }, 400);
+    const { setThreadArchived } = await import("./assistant.ts");
+    const r = setThreadArchived(body.threadId, body.archived !== false);
+    return json(r, r.ok ? 200 : 400);
+  }
 
   // ---- 自动批准规则（三态审批的「总是批准」记忆管理） ----
   if (p === "/api/approvals") {

@@ -176,7 +176,7 @@ export class RunnerServer {
     if (request.kind === "resume") { this.draining = false; this.write(connection, response(request, "accepted", { draining: false, activeRuns: [...this.active.keys()] })); return; }
     if (request.kind === "query-command") {
       const query = body as { commandId: string; afterSequence?: number; limit?: number }, command = this.commands.find(query.commandId), after = query.afterSequence ?? 0, limit = query.limit ?? 100;
-      const all = command ? this.events.readStrict().filter((event) => event.commandId === command.commandId && event.sequence > after) : [], events = all.slice(0, limit), truncated = all.length > events.length;
+      const all = command ? this.events.eventsForCommand(command.commandId, after) : [], events = all.slice(0, limit), truncated = all.length > events.length;
       connection.watches.add(query.commandId); this.write(connection, response(request, "command-status", { found: !!command, command: command ?? null, events, truncated, nextSequence: events.at(-1)?.sequence ?? after })); return;
     }
     if (request.kind === "read-history") {

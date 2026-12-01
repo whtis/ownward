@@ -335,6 +335,7 @@ a.nx-link { text-decoration: none; }
 .nx-bento-settled-line { flex: 1; height: 1px; background: var(--border-subtle); }
 .nx-bento-earlier-wrap { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
 .nx-bento-empty { display: flex; flex-direction: column; gap: 8px; }
+.nx-bento-empty .nx-welcome-card, .nx-bento-empty .nx-ob-card { max-width: none; margin: 0; }
 
 @media (max-width: 960px) {
   .nx-bento-grid { grid-template-columns: 1fr; }

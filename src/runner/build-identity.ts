@@ -16,7 +16,8 @@ export async function runnerBuildIdentity(root = process.cwd()): Promise<string>
   // unrelated dashboard preference does not restart a live Runner.
   let providers:Record<string,unknown>={};
   const cfgRoot = process.env.OWNWARD_CONFIG_ROOT ? resolve(process.env.OWNWARD_CONFIG_ROOT) : root;
-  const overlay = process.env.OWNWARD_V4_OVERLAY ? resolve(process.env.OWNWARD_V4_OVERLAY) : "";
+  const rawOverlay = (process.env.OWNWARD_CONFIG_OVERLAY || process.env.OWNWARD_V4_OVERLAY || "").trim();
+  const overlay = rawOverlay ? resolve(rawOverlay) : "";
   const candidates = [resolve(root, "config.default.json"), resolve(cfgRoot, "config.json"), ...(overlay ? [overlay] : [])];
   for (const file of candidates) {
     try {

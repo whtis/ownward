@@ -25,6 +25,12 @@ import { releaseIdleAgyPresence, type AgyLockReleaseOptions } from "../../agy-se
 // 会话投影的 pending[] 从 Decision 来：按数据根单例，和审批入口共享同一份 DecisionStore（投影路径是同步的，所以静态引入）
 import { approvalService as approvalOverlay } from "../approval/service.ts";
 
+/** 识别纯上下文维护轮（自动 /compact 或无图手打 /compact [指令]）：不改写任务终态/endedAt，不吞掉业务通知或打快照。 */
+export function isCompactMaintenanceTurn(text: string, images?: readonly unknown[], clientMutationId?: string): boolean {
+  if (clientMutationId?.startsWith("compact:")) return true;
+  return !(images && images.length > 0) && /^\/compact(?:\s|$)/.test(text.trim());
+}
+
 /** 挂起等后台任务汇报的 run（commandId）。只在内存：daemon 重启后不认识就当忙，退回排队，不会更糟 */
 const HELD_COMMANDS = new Set<string>();
 function heldNotice(dataRoot: string, event: RunnerEventRecord): boolean {
@@ -53,6 +59,12 @@ const SYNC_POLL_MIN_MS = 50, SYNC_POLL_MAX_MS = 500;
 // 以前只有 60s 定时 sweep，规则命中也要等最多一分钟，人往往先看到审批卡片自己点了。
 let approvalRequestedListener: ((dataRoot: string) => void) | null = null;
 export function onRunnerApprovalRequested(listener: ((dataRoot: string) => void) | null): void { approvalRequestedListener = listener; }
+// consume 一拉到任务 turn（start-run/resume-run/send-input）到达终态就异步通知 daemon：
+// 按「sweepAgentLedger 落台账 → sweepAssistantReports 投影回主对话」顺序立即唤醒，把 10s 轮询尾延迟压到亚秒；
+// 控制命令（interrupt / set-options / approval-response）不触发业务回报。
+export type RunnerTurnTerminalInfo = { sessionId: string; taskId: string; commandId: string; runId: string; kind: BridgeCommand["kind"] };
+let turnTerminalListener: ((dataRoot: string, info: RunnerTurnTerminalInfo) => void) | null = null;
+export function onRunnerTurnTerminal(listener: ((dataRoot: string, info: RunnerTurnTerminalInfo) => void) | null): void { turnTerminalListener = listener; }
 /** 每会话同一时刻只跑一个 flush：漏掉的触发会被下一次轮询/下一轮收尾再叫起来 */
 const ACTIVE_QUEUE_DRAINS = new Map<string, Promise<void>>();
 /** 会话状态缓存条数。以前 32——生产 100+ 个会话，侧栏一次 states(all) 就把它整个抖掉，"热"调用和冷调用一样慢。 */
@@ -60,10 +72,11 @@ export const SESSION_STATE_CACHE_LIMIT=256;
 /** 常驻投影器条数（每个持有该会话全部消息，大会话几 MB）；输入 blob 缓存上限（命令文本，很小）。 */
 const PROJECTION_CACHE_LIMIT=64,INPUT_CACHE_LIMIT=5000;
 function runnerJournalSignature(dataRoot:string):string{return["events.jsonl","commands.jsonl"].map(name=>{try{const st=statSync(join(dataRoot,"runner",name));return`${st.size}:${st.mtimeMs}`;}catch{return"0:0";}}).join("|");}
-export type RunnerSnapshot={journal:RunnerEventJournal;events:RunnerEventRecord[];commands:Map<string,RunnerCommandRecord>;signature:string;bySession:Map<string,RunnerEventRecord[]>};
-function bucketBySession(events:readonly RunnerEventRecord[]):Map<string,RunnerEventRecord[]>{const map=new Map<string,RunnerEventRecord[]>();for(const event of events){const list=map.get(event.sessionId);if(list)list.push(event);else map.set(event.sessionId,[event]);}return map;}
-/** 一次读稳整个 runner journal（读前后指纹一致才算稳），顺手按会话分桶——批量投影/索引扫描每个会话时不必各自重扫全部事件。 */
-export function readStableRunnerSnapshot(dataRoot:string,afterRead:()=>void=()=>{}):RunnerSnapshot{let last:RunnerSnapshot|undefined;for(let attempt=0;attempt<3;attempt++){const before=runnerJournalSignature(dataRoot),journal=new RunnerEventJournal(dataRoot),events=journal.readStrict(),commands=new Map(new RunnerCommandJournal(dataRoot).readStrict().map(command=>[command.commandId,command]));afterRead();const after=runnerJournalSignature(dataRoot);last={journal,events,commands,signature:`${after}|seq:${events.at(-1)?.sequence??0}|events:${events.length}|commands:${commands.size}`,bySession:bucketBySession(events)};if(before===after)return last;}return{...last!,signature:`unstable:${crypto.randomUUID()}:${last!.signature}`};}
+export type RunnerSnapshot={journal:RunnerEventJournal;events:RunnerEventRecord[];commands:Map<string,RunnerCommandRecord>;commandsBySession?:Map<string,RunnerCommandRecord[]>;approvalsBySession?:Map<string,{requestId:string;at:string}[]>;signature:string;bySession:Map<string,RunnerEventRecord[]>};
+function bucketBySession(events:readonly RunnerEventRecord[]):{bySession:Map<string,RunnerEventRecord[]>;approvalsBySession:Map<string,{requestId:string;at:string}[]>}{const bySession=new Map<string,RunnerEventRecord[]>(),approvalsBySession=new Map<string,{requestId:string;at:string}[]>();for(const event of events){const list=bySession.get(event.sessionId);if(list)list.push(event);else bySession.set(event.sessionId,[event]);if(event.type==="approval-requested"&&typeof event.approvalRequestId==="string"){const reqs=approvalsBySession.get(event.sessionId);const item={requestId:event.approvalRequestId,at:String(event.at??"")};if(reqs)reqs.push(item);else approvalsBySession.set(event.sessionId,[item]);}}return{bySession,approvalsBySession};}
+function bucketCommandsBySession(commands:Iterable<RunnerCommandRecord>):Map<string,RunnerCommandRecord[]>{const map=new Map<string,RunnerCommandRecord[]>();for(const command of commands){const list=map.get(command.sessionId);if(list)list.push(command);else map.set(command.sessionId,[command]);}return map;}
+/** 一次读稳整个 runner journal（读前后指纹一致才算稳），顺手按会话分桶——批量投影/索引扫描每个会话时不必各自重扫全部事件与命令。 */
+export function readStableRunnerSnapshot(dataRoot:string,afterRead:()=>void=()=>{}):RunnerSnapshot{let last:RunnerSnapshot|undefined;for(let attempt=0;attempt<3;attempt++){const before=runnerJournalSignature(dataRoot),journal=new RunnerEventJournal(dataRoot),events=journal.readStrict(),commands=new Map(new RunnerCommandJournal(dataRoot).readStrict().map(command=>[command.commandId,command]));afterRead();const after=runnerJournalSignature(dataRoot);const{bySession,approvalsBySession}=bucketBySession(events);last={journal,events,commands,commandsBySession:bucketCommandsBySession(commands.values()),approvalsBySession,signature:`${after}|seq:${events.at(-1)?.sequence??0}|events:${events.length}|commands:${commands.size}`,bySession};if(before===after)return last;}return{...last!,signature:`unstable:${crypto.randomUUID()}:${last!.signature}`};}
 class StateLru<K,V> extends Map<K,V>{constructor(private readonly limit:number=SESSION_STATE_CACHE_LIMIT){super();}override get(key:K){const value=super.get(key);if(value!==undefined){super.delete(key);super.set(key,value);}return value;}override set(key:K,value:V){super.delete(key);super.set(key,value);while(this.size>this.limit)super.delete(this.keys().next().value!);return this;}}
 type LiveProjection={projector:RunnerAgentStateProjector;holder:{commands:ReadonlyMap<string,RunnerCommandRecord>};applied:number;lastEventId:string;historyKey:string;archiveKey:string;resetCommandId?:string};
 export function shellQuote(value: string): string { return `'${value.replaceAll("'", `'\"'\"'`)}'`; }
@@ -190,7 +203,15 @@ export class KernelSessionService implements SessionService {
   private async sync(command: BridgeCommand): Promise<boolean> { const events = await this.runner.syncCommand(command.taskId, command.commandId, command.cursor), wasTerminal = command.terminal;
     if (command.clientMutationId === `dispatch:${command.taskId}` && events.some((e) => e.type === "dispatching" || e.type === "started") && durableRunnerReceipt(this.dataRoot, command)) {
       try { await this.markTaskAccepted(command.taskId, command, true); } catch { /* Task projection can be retried from the durable journals. */ }
-    } let cursor = command.cursor, terminal = command.terminal, asked = false; for (const event of events) { cursor = Math.max(cursor, event.sequence); terminal ||= ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type); asked ||= event.type === "approval-requested"; if (event.type === "approval-requested") HELD_COMMANDS.delete(command.commandId); else if (event.type === "provider-notice" && heldNotice(this.dataRoot, event)) HELD_COMMANDS.add(command.commandId); } if (terminal) HELD_COMMANDS.delete(command.commandId); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); command.cursor = cursor; command.terminal = terminal; if (terminal && !wasTerminal) void recordTurnSnapshot(this.dataRoot, command.taskId, { commandId: command.commandId, runId: command.runId, phase: "end" }, { requireStart: true }); if (asked) try { approvalRequestedListener?.(this.dataRoot); } catch { /* 通知失败退回 60s 定时 sweep */ } return terminal; }
+    } let cursor = command.cursor, terminal = command.terminal, asked = false; for (const event of events) { cursor = Math.max(cursor, event.sequence); terminal ||= ["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type); asked ||= event.type === "approval-requested"; if (event.type === "approval-requested") HELD_COMMANDS.delete(command.commandId); else if (event.type === "provider-notice" && heldNotice(this.dataRoot, event)) HELD_COMMANDS.add(command.commandId); } if (terminal) HELD_COMMANDS.delete(command.commandId); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); command.cursor = cursor; command.terminal = terminal; if (terminal && !wasTerminal) {
+      const compactMaintenance = !!command.clientMutationId?.startsWith("compact:");
+      if (!compactMaintenance) void recordTurnSnapshot(this.dataRoot, command.taskId, { commandId: command.commandId, runId: command.runId, phase: "end" }, { requireStart: true });
+      if (!compactMaintenance && (command.kind === "start-run" || command.kind === "resume-run" || command.kind === "send-input")) {
+        const listener = turnTerminalListener, root = this.dataRoot;
+        const info: RunnerTurnTerminalInfo = { sessionId: command.sessionId, taskId: command.taskId, commandId: command.commandId, runId: command.runId, kind: command.kind };
+        if (listener) queueMicrotask(() => { try { listener(root, info); } catch { /* 通知失败退回 10s 定时 sweep */ } });
+      }
+    } if (asked) try { approvalRequestedListener?.(this.dataRoot); } catch { /* 通知失败退回 60s 定时 sweep */ } return terminal; }
   private reserveControl(s: SessionRecord, taskId: string, kind: BridgeCommand["kind"], input: unknown, options: { targetRunId?: string; authorizedRoots?: string[]; authorizedAccess?: KernelGrantedAccess } = {}): BridgeCommand { return this.bridge.reserve({ taskId, sessionId: s.id, providerId: s.providerId, kind, serializedInput: JSON.stringify(input), ...options }).command; }
   private async finishControl(taskId: string, command: BridgeCommand): Promise<void> { try { await this.runner.waitTerminal(taskId, command.commandId, 5_000, command.cursor, command); } finally { const events = runnerCommandEvents(this.dataRoot, command), cursor = events.reduce((n, e) => Math.max(n, e.sequence), command.cursor), terminal = events.some((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type)); if (events.length) this.bridge.advance(command.commandId, cursor, terminal); } }
   private async markTaskAccepted(taskId: string, command: BridgeCommand, recover = false): Promise<void> {
@@ -364,13 +385,22 @@ export class KernelSessionService implements SessionService {
    *  以前用 events.jsonl 的 size:mtime——任何会话追加一条事件，全部会话的缓存一起作废，网页 2.5s 轮询
    *  和侧栏 60s 刷新就变成对整个 journal 的反复重放（2026-09-13 实测 31k blob 逐个读+校验 3.8s，
    *  daemon 每两分钟整段卡死 4-6s）。 */
-  private sessionSignature(s: SessionRecord, events: readonly RunnerEventRecord[], commands: ReadonlyMap<string, RunnerCommandRecord>): string {
+  private sessionSignature(s: SessionRecord, events: readonly RunnerEventRecord[], commands: ReadonlyMap<string, RunnerCommandRecord>, snapshot?: RunnerSnapshot): string {
     let count = 0, last = "";
-    for (const command of commands.values()) if (command.sessionId === s.id) { count++; last = command.commandId; }
-    return `${events.length}:${events.at(-1)?.eventId ?? ""}|${count}:${last}|${s.updatedAt}|${s.historyResetCommandId ?? ""}|${this.historyKey(s)}|${archivedSessionEventsSignature(this.dataRoot, s.id)}|d:${approvalOverlay(this.dataRoot).revision(s.id)}|g:${this.overdueUnjudged(s, events)}`;
+    if (snapshot?.commandsBySession) {
+      const mine = snapshot.commandsBySession.get(s.id);
+      if (mine?.length) { count = mine.length; last = mine[mine.length - 1].commandId; }
+    } else {
+      for (const command of commands.values()) if (command.sessionId === s.id) { count++; last = command.commandId; }
+    }
+    return `${events.length}:${events.at(-1)?.eventId ?? ""}|${count}:${last}|${s.updatedAt}|${s.historyResetCommandId ?? ""}|${this.historyKey(s)}|${archivedSessionEventsSignature(this.dataRoot, s.id)}|d:${approvalOverlay(this.dataRoot).revision(s.id)}|g:${this.overdueUnjudged(s, events, snapshot)}`;
   }
   /** 已过宽限、还没判的审批请求数（见 ApprovalService.overdueUnjudged）：跨过 90s 那一刻指纹变、索引重写，待批准才露得出来 */
-  private overdueUnjudged(s: SessionRecord, events: readonly RunnerEventRecord[]): number {
+  private overdueUnjudged(s: SessionRecord, events: readonly RunnerEventRecord[], snapshot?: RunnerSnapshot): number {
+    if (snapshot?.approvalsBySession && !s.historyResetCommandId) {
+      const reqs = snapshot.approvalsBySession.get(s.id);
+      return reqs?.length ? approvalOverlay(this.dataRoot).overdueUnjudged(s.id, reqs) : 0;
+    }
     const reqs: { requestId: string; at: string }[] = [];
     for (const e of events as readonly any[]) if (e?.type === "approval-requested" && typeof e.approvalRequestId === "string") reqs.push({ requestId: e.approvalRequestId, at: String(e.at ?? "") });
     return reqs.length ? approvalOverlay(this.dataRoot).overdueUnjudged(s.id, reqs) : 0;
@@ -401,18 +431,18 @@ export class KernelSessionService implements SessionService {
     this.inputCache.set(command.commandId, raw);
     return raw;
   }
-  /** 只算指纹不投影：索引扫描先拿它和上次入库的比，没变就连投影都省了。 */
-  indexSignature(id: string, snapshot?: RunnerSnapshot): string | null {
-    const s = this.repo.getById(id) ?? this.repo.getByTaskId(id); if (!s) return null;
+  /** 只算指纹不投影：索引扫描先拿它和上次入库的比，没变就连投影都省了。调用方已有 SessionRecord 时直接传入，省去 repo.getById 线性扫描。 */
+  indexSignature(id: string, snapshot?: RunnerSnapshot, record?: SessionRecord): string | null {
+    const s = record ?? this.repo.getById(id) ?? this.repo.getByTaskId(id); if (!s) return null;
     if (s.archive) return `archive|${this.historyKey(s)}|${s.updatedAt}`;
     if (s.isolated) return `isolated|${this.historyKey(s)}|${s.updatedAt}`;
     const journal = snapshot?.journal ?? new RunnerEventJournal(this.dataRoot);
     const commands = snapshot?.commands ?? new Map(new RunnerCommandJournal(this.dataRoot).readStrict().map((c) => [c.commandId, c]));
-    return this.sessionSignature(s, this.sessionEvents(s, snapshot?.events ?? journal.readStrict(), snapshot), commands);
+    return this.sessionSignature(s, this.sessionEvents(s, snapshot?.events ?? journal.readStrict(), snapshot), commands, snapshot);
   }
   /** 索引/侧栏用：不过 canary 门、不问 runner、不截断消息——纯本地投影。签名没变就不必重写索引。 */
-  projectForIndex(id: string, snapshot?: RunnerSnapshot): { signature: string; state: KernelSessionState } | null {
-    const s = this.repo.getById(id) ?? this.repo.getByTaskId(id); if (!s) return null;
+  projectForIndex(id: string, snapshot?: RunnerSnapshot, record?: SessionRecord): { signature: string; state: KernelSessionState } | null {
+    const s = record ?? this.repo.getById(id) ?? this.repo.getByTaskId(id); if (!s) return null;
     if (s.archive) return { signature: `archive|${this.historyKey(s)}|${s.updatedAt}`, state: this.archivedState(s) };
     if (s.isolated) return { signature: `isolated|${this.historyKey(s)}|${s.updatedAt}`, state: this.isolatedState(s) };
     // 签名里带着这个会话的 Decision 修订号（sessionSignature）：判成问人 / 答掉了，侧栏索引这一行才会重写
@@ -424,7 +454,7 @@ export class KernelSessionService implements SessionService {
     const journal = snapshot?.journal ?? new RunnerEventJournal(this.dataRoot);
     const commands = snapshot?.commands ?? new Map(new RunnerCommandJournal(this.dataRoot).readStrict().map((c) => [c.commandId, c]));
     const events = this.sessionEvents(s, snapshot?.events ?? journal.readStrict(), snapshot);
-    const signature = this.sessionSignature(s, events, commands);
+    const signature = this.sessionSignature(s, events, commands, snapshot);
     const cached = this.stateCache.get(s.id);
     if (cached?.signature === signature) return { signature, state: this.withRecordLease(s, structuredClone(cached.state)) };
     // 增量投影：同一会话的投影器常驻，只 apply 新到的事件；初始历史 / 归档文件 / 重置点变了才整个重建。
@@ -446,7 +476,7 @@ export class KernelSessionService implements SessionService {
     live!.applied = events.length; live!.lastEventId = events.at(-1)?.eventId ?? "";
     this.projections.set(s.id, live!);
     const state = { ...live!.projector.state(), ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.archive ? { alive: false, turn: "idle", partial: "", pending: [], operability: "read-only" as const, archiveState: s.archive.state } : { operability: "active" as const }) } as KernelSessionState;
-    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=[...commands.values()],resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&message.name!==EXTERNAL_SYNC_NAME&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||command.sessionId!==s.id||!["start-run","resume-run","send-input"].includes(command.kind))continue;const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
+    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=snapshot?.commandsBySession?(snapshot.commandsBySession.get(s.id)??[]):[...commands.values()].filter((command)=>command.sessionId===s.id),resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&message.name!==EXTERNAL_SYNC_NAME&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||!["start-run","resume-run","send-input"].includes(command.kind))continue;const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
 // 信封（role-context.ts 角色记忆 / notice-envelope.ts 用户的决定）：只给 Provider 看，会话里各换成一行 system 提示——用户说的话保持原样
 const envelope=splitEnvelopes(normalized),said=envelope.rest;if(!said.trim()&&!images.length)continue;if(envelope.decisions?.length)inputs.push({role:"system",name:"decision",text:decisionsNotice(envelope.decisions),ts:command.acceptedAt});if(envelope.role)inputs.push({role:"system",name:"role",text:roleContextNotice(envelope.role),ts:command.acceptedAt});
 const shown=said;
@@ -630,15 +660,17 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
       }
       throw new KernelMutationError("RUNNER_REQUEST_OUTCOME_UNKNOWN", "原命令的结果仍未知，请按 commandId 查询", reserved.command, true);
     }
+    const initialDispatch = input.clientMutationId === `dispatch:${taskId}`;
+    const compactMaintenance = !initialDispatch && isCompactMaintenanceTurn(input.text, input.images, input.clientMutationId);
     let providerInput: unknown = normalized;
     // Decisions are reserved only for a fresh identity. A repeated mutation above only reads its original receipt.
-    const notices = takeTurnNotices(this.dataRoot, { sessionId: s.id, taskIds: s.taskIds }, input.text, { commandId: reserved.command.commandId, runId: reserved.command.runId });
+    // /compact 维护轮不消费业务通知，避免把决策提示塞进 /compact 破坏指令语义。
+    const notices = compactMaintenance ? null : takeTurnNotices(this.dataRoot, { sessionId: s.id, taskIds: s.taskIds }, input.text, { commandId: reserved.command.commandId, runId: reserved.command.runId });
     if (notices) providerInput = { ...normalized, text: notices.text };
     // 学习证据需要 Runner 动手前完成的基线。其余快照保持异步，提交成功才落 start。
-    const initialDispatch = input.clientMutationId === `dispatch:${taskId}`;
     const skillBaseline = initialDispatch ? preSnapshot(this.dataRoot, taskId, undefined, { roleSkillSourceOnly: true }) : null;
     if (skillBaseline) await skillBaseline;
-    const preShot = skillBaseline ?? preSnapshot(this.dataRoot, taskId);
+    const preShot = compactMaintenance ? null : (skillBaseline ?? preSnapshot(this.dataRoot, taskId));
     try { await this.runner.submit(taskId, s, reserved.command.kind as "start-run" | "resume-run" | "send-input", providerInput, reserved.command); if (preShot) void recordTurnSnapshot(this.dataRoot, taskId, { commandId: reserved.command.commandId, runId: reserved.command.runId, phase: "start" }, { pre: preShot }); }
     catch (error: any) {
       const rejected = error instanceof KernelMutationError && !error.outcomeUnknown;
@@ -650,8 +682,10 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
       }
       throw error;
     }
-    try { await this.markTaskAccepted(taskId, reserved.command); }
-    catch (error: any) { log(`task accepted projection deferred [${taskId}] code=${String(error?.code || error?.name || "TASK_PROJECTION_FAILED")}`); }
+    if (!compactMaintenance) {
+      try { await this.markTaskAccepted(taskId, reserved.command); }
+      catch (error: any) { log(`task accepted projection deferred [${taskId}] code=${String(error?.code || error?.name || "TASK_PROJECTION_FAILED")}`); }
+    }
     void this.consume(reserved.command).catch(() => {}); return { queued: false, commandId: reserved.command.commandId, runId: reserved.command.runId };
   }
   /** 会话是不是还在跑：以 bridge 里未终态的命令为准，并当场向 Runner 同步一次。

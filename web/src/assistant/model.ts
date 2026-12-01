@@ -151,28 +151,59 @@ export function threadBriefTitle(g: Pick<ThreadInput, "user" | "items">): string
   return line.length > 44 ? `${line.slice(0, 44)}…` : line;
 }
 
+/** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头） */
+export function isThreadArchived(g: Pick<ThreadInput, "key" | "lastTs">, st?: Pick<AssistantState, "archivedThreads"> | null): boolean {
+  const at = st?.archivedThreads?.[g.key];
+  return !!at && (!g.lastTs || g.lastTs <= at);
+}
+
 /** 这次打开之前看到哪了（seenAt）：之后回来的结论标「新结论」 */
 export const asIsNew = (g: Thread, seenAt: string) => !!seenAt && g.items.some((m) => m.report && (m.ts || "") > seenAt);
 
-/** 是否属于「未读新结论」：上次离开后回来的结论，或关联看板「有结果」卡片尚未标为已读 */
-export function asIsUnreadNew(g: Thread, seenAt: string, unreadTaskIds?: ReadonlySet<string>): boolean {
+/** 是否属于「未读新结论」：上次离开后回来的结论，或关联看板「有结果」卡片尚未标为已读（已收口或本次已看过的不再标新） */
+export function asIsUnreadNew(
+  g: Thread,
+  seenAt: string,
+  unreadTaskIds?: ReadonlySet<string>,
+  st?: Pick<AssistantState, "archivedThreads"> | null,
+  localSeenKeys?: ReadonlySet<string>,
+): boolean {
+  if (localSeenKeys?.has(g.key)) return false;
+  if (isThreadArchived(g, st)) return false;
   if (asIsNew(g, seenAt)) return true;
   if (!unreadTaskIds?.size) return false;
   return threadTaskIds(g).some((id) => unreadTaskIds.has(id));
 }
 
-export function asCounts(threads: Thread[], st: AssistantState, seenAt: string, task?: TaskLookup, unreadTaskIds?: ReadonlySet<string>) {
+export function asCounts(
+  threads: Thread[],
+  st: AssistantState,
+  seenAt: string,
+  task?: TaskLookup,
+  unreadTaskIds?: ReadonlySet<string>,
+  localSeenKeys?: ReadonlySet<string>,
+) {
   const n = { all: threads.length, run: 0, ask: 0, new: 0 };
   for (const g of threads) {
     const k = asThreadState(g, st, task).key;
     if (k === "run") n.run++;
     if (k === "ask") n.ask++;
-    if (asIsUnreadNew(g, seenAt, unreadTaskIds)) n.new++;
+    if (asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys)) n.new++;
   }
   return n;
 }
-export function asFiltered(threads: Thread[], st: AssistantState, f: AsFilter, seenAt: string, task?: TaskLookup, unreadTaskIds?: ReadonlySet<string>): Thread[] {
-  return f === "all" ? threads : threads.filter((g) => (f === "new" ? asIsUnreadNew(g, seenAt, unreadTaskIds) : asThreadState(g, st, task).key === f));
+export function asFiltered(
+  threads: Thread[],
+  st: AssistantState,
+  f: AsFilter,
+  seenAt: string,
+  task?: TaskLookup,
+  unreadTaskIds?: ReadonlySet<string>,
+  localSeenKeys?: ReadonlySet<string>,
+): Thread[] {
+  return f === "all"
+    ? threads
+    : threads.filter((g) => (f === "new" ? asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) : asThreadState(g, st, task).key === f));
 }
 
 /** 卡片摘要（方案 B 双栏 Bento 瓷砖 2–3 行预览）：优先最近结论 / 助手答复 / 派发说明 / 原话 */
@@ -215,20 +246,22 @@ export function threadTaskIds(g: Pick<ThreadInput, "items">): string[] {
   return [...ids];
 }
 
-/** 方案 B 双栏 Bento 分组与排序：待拍板/异常置顶，其次按最近活跃倒序；将活跃事项与已收口委托分开 */
+/** 方案 B 双栏 Bento 分组与排序：待拍板/异常/进行中/未读新结论/未收口置顶，已手动收口（archived）归入已收口分组 */
 export function splitBentoThreads(
   threads: readonly Thread[],
   st: AssistantState,
   seenAt: string,
   task: TaskLookup = () => "",
   unreadTaskIds?: ReadonlySet<string>,
+  localSeenKeys?: ReadonlySet<string>,
 ): { active: Thread[]; settled: Thread[] } {
   const rank = (g: Thread): number => {
     const k = asThreadState(g, st, task).key;
     if (k === "ask") return 0;
-    if (k === "bad") return 1;
     if (k === "run") return 2;
-    return asIsUnreadNew(g, seenAt, unreadTaskIds) ? 3 : 4;
+    if (isThreadArchived(g, st)) return 5;
+    if (k === "bad") return 1;
+    return asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) ? 3 : 4;
   };
   const byOrder = (a: Thread, b: Thread) => {
     const ra = rank(a), rb = rank(b);
@@ -238,7 +271,7 @@ export function splitBentoThreads(
   const active: Thread[] = [];
   const settled: Thread[] = [];
   for (const g of threads) {
-    if (rank(g) <= 3) active.push(g);
+    if (rank(g) <= 4) active.push(g);
     else settled.push(g);
   }
   active.sort(byOrder);

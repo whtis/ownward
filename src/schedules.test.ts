@@ -2,13 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { assertUserAgent, isProtectedSchedule, runScheduleNow, toggleSchedule, updateSchedule } from "./schedules.ts";
+import { assertUserAgent, classifyOwnwardSchedule, isProtectedSchedule, runScheduleNow, toggleSchedule, updateSchedule } from "./schedules.ts";
 
 describe("protected Runner schedule", () => {
-  test("Runner 永不可编辑，run/toggle/update 在调用 launchctl 前 fail closed", async () => {
-    expect(isProtectedSchedule("ai.ownward.runner")).toBe(true); expect(isProtectedSchedule("example.job")).toBe(false);
+  test("Runner（V4 与旧标签）永不可编辑，run/toggle/update 在调用 launchctl 前 fail closed", async () => {
+    expect(isProtectedSchedule("ai.ownward.v4.runner")).toBe(true);
+    expect(isProtectedSchedule("ai.ownward.runner")).toBe(true);
+    expect(isProtectedSchedule("example.job")).toBe(false);
+    expect(classifyOwnwardSchedule({ label: "ai.ownward.v4.daemon", program: "" })).toMatchObject({ group: "core", role: "主守护" });
+    expect(classifyOwnwardSchedule({ label: "ai.ownward.v4.runner", program: "" })).toMatchObject({ group: "core", role: "任务执行器" });
+    await expect(runScheduleNow("ai.ownward.v4.runner")).rejects.toThrow("受保护");
     await expect(runScheduleNow("ai.ownward.runner")).rejects.toThrow("受保护");
+    await expect(toggleSchedule("ai.ownward.v4.runner", "/tmp/not-used.plist", false)).rejects.toThrow("受保护");
     await expect(toggleSchedule("ai.ownward.runner", "/tmp/not-used.plist", false)).rejects.toThrow("受保护");
+    await expect(updateSchedule("ai.ownward.v4.runner", "/tmp/not-used.plist", { mode: "daily" })).rejects.toThrow("受保护");
     await expect(updateSchedule("ai.ownward.runner", "/tmp/not-used.plist", { mode: "daily" })).rejects.toThrow("受保护");
   });
 });

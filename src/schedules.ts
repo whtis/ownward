@@ -77,7 +77,7 @@ async function parsePlist(path: string): Promise<any | null> {
 export function clearSchedulesCache() { cache = null; }
 
 const UID = process.getuid?.() ?? 501;
-const PROTECTED_SCHEDULE_LABELS = new Set(["ai.ownward.runner"]);
+const PROTECTED_SCHEDULE_LABELS = new Set(["ai.ownward.v4.runner", "ai.ownward.runner"]);
 export const isProtectedSchedule = (label: string) => PROTECTED_SCHEDULE_LABELS.has(label);
 function assertScheduleNotProtected(label: string) { if (PROTECTED_SCHEDULE_LABELS.has(label)) throw new Error(`受保护的系统任务不可从工作台操作: ${label}`); }
 
@@ -85,8 +85,10 @@ function assertScheduleNotProtected(label: string) { if (PROTECTED_SCHEDULE_LABE
 // 只显示这些 + ai.ownward.* 前缀 + 程序指向 ownward 源码根的任务；其余（第三方/用户别的项目/系统服务）默认隐身。
 // 绝不再枚举全机 launchd 服务当健康清单（见 listSchedules 的 ownward 过滤）。
 const OWNWARD_REGISTRY: Record<string, { group: "core" | "connection"; role: string; purpose: string }> = {
-  "ai.ownward.daemon": { group: "core", role: "主守护", purpose: "事件处理与工作台" },
-  "ai.ownward.runner": { group: "core", role: "任务执行器", purpose: "运行 agent 会话" },
+  "ai.ownward.v4.daemon": { group: "core", role: "主守护", purpose: "事件处理与工作台" },
+  "ai.ownward.v4.runner": { group: "core", role: "任务执行器", purpose: "运行 agent 会话" },
+  "ai.ownward.daemon": { group: "core", role: "主守护（旧版）", purpose: "事件处理与工作台" },
+  "ai.ownward.runner": { group: "core", role: "任务执行器（旧版）", purpose: "运行 agent 会话" },
   "com.cloudflare.cloudflared.ownward": { group: "connection", role: "外网隧道", purpose: "手机 / 远程访问工作台" },
 };
 

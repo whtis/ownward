@@ -3,6 +3,7 @@ import { join, resolve } from "path";
 import { ClaudeCodeRunnerProvider } from "../providers/claude-code/adapter.ts";
 import { CodexRunnerProvider } from "../providers/codex/adapter.ts";
 import { AgyRunnerProvider } from "../providers/agy/adapter.ts";
+import { parseAgyExtraMcpServers } from "../agent-tools.ts";
 import { cfg, rotateLogFile } from "../util.ts";
 import { emitCoreLog } from "../kernel/observability/contracts.ts";
 import { createBreaker } from "../heartbeat-breaker.ts";
@@ -16,7 +17,7 @@ if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider
 // CodeBuddy（腾讯）：CLI 是 Claude Code 协议克隆，复用同一 adapter 换命令即可。
 // opt-in（enabled===true 才启）：默认装机没有这个 CLI，别让 resolver 报「未注册」变成常态
 if(cfg.providers?.codebuddy?.enabled===true){const provider=new ClaudeCodeRunnerProvider(command("codebuddy","codebuddy"),process.env,{dataRoot,providerId:"codebuddy"});providers.set(provider.id,provider);}
-if(cfg.providers?.agy?.enabled===true){const provider=new AgyRunnerProvider(command("agy","agy"),process.env,{dataRoot});providers.set(provider.id,provider);}
+if(cfg.providers?.agy?.enabled===true){const extraMcpServers=parseAgyExtraMcpServers(cfg.providers?.agy?.mcpServers);const idleTtlMs=typeof cfg.providers?.agy?.idleTtlMs==="number"&&Number.isFinite(cfg.providers.agy.idleTtlMs)&&cfg.providers.agy.idleTtlMs>=0?cfg.providers.agy.idleTtlMs:undefined;const provider=new AgyRunnerProvider(command("agy","agy"),process.env,{dataRoot,extraMcpServers,...(idleTtlMs!==undefined?{idleTtlMs}:{})});providers.set(provider.id,provider);}
 const resolver: RunnerProviderResolver = (providerId) => {
   const provider=providers.get(providerId);if(provider)return provider;
   throw new Error(`Provider 未注册: ${providerId}`);
@@ -31,7 +32,10 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) process.on(signal, () => { 
 // runner.log 也是 launchd 一路追加，之前完全没有轮转：Provider 帧日志一天能写出几百 MB
 // （2026-09-09 实测 23MB 里 7 万行是同一条丢帧记录）。daemon 只在启动时转一次就够——它重启得勤；
 // runner 可以连着跑几周不重启，所以启动转一次之后还要挂个定时器。
-const runnerLog = join(dataRoot, "logs", "runner.log");
-rotateLogFile(runnerLog);
-setInterval(() => rotateLogFile(runnerLog), 30 * 60_000).unref();
+const rotateRunnerLogs = () => {
+  rotateLogFile(join(dataRoot, "logs", "runner-v4.log"));
+  rotateLogFile(join(dataRoot, "logs", "runner.log"));
+};
+rotateRunnerLogs();
+setInterval(rotateRunnerLogs, 30 * 60_000).unref();
 emitCoreLog({event:"runner-ready",moduleType:"runner",moduleId:"session-runner",operation:"start",msg:`pid=${process.pid}`},console.log);

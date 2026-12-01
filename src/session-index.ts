@@ -133,7 +133,7 @@ export class SessionIndexStore {
   }
   private wipe(): void { for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true }); }
   /** 删库重来：schema 升级、库损坏、或用户点「重建索引」。 */
-  reset(): void { this.db.close(); this.wipe(); this.db = SessionIndexStore.open(this.file); this.db.exec(SCHEMA_SQL); this.db.run("insert into meta(key, value) values ('schema', ?)", [String(SESSION_INDEX_SCHEMA)]); this.refreshPreviewsIfStale(); }
+  reset(): void { this.messageDigests.clear(); this.asksBeforeMemo.clear(); this.db.close(); this.wipe(); this.db = SessionIndexStore.open(this.file); this.db.exec(SCHEMA_SQL); this.db.run("insert into meta(key, value) values ('schema', ?)", [String(SESSION_INDEX_SCHEMA)]); this.refreshPreviewsIfStale(); }
   close(): void { this.db.close(); }
 
   get(key: string): SessionIndexRow | null { const row = this.db.query("select * from sessions where key = ?").get(key) as any; return row ? rowOf(this.healPreview(row)) : null; }
@@ -156,16 +156,28 @@ export class SessionIndexStore {
     catch (error) { log(`session index: 末句自愈没写回（${error instanceof Error ? error.message : error}），这次只改返回值`); }
     return { ...r, last_text: p.lastText, last_role: p.lastRole };
   }
+  /** 各会话最近一次已落库的 user/assistant 正文摘要：仅活动态（delta/usage/turn/pending）变化时跳过整表 delete+insert 与 FTS5 重建 */
+  private readonly messageDigests = new Map<string, string>();
   signatures(): Map<string, string> { return new Map((this.db.query<{ key: string; signature: string }, []>("select key, signature from sessions").all()).map((r) => [r.key, r.signature])); }
   upsert(row: Omit<SessionIndexRow, "indexedAt">, messages: readonly DevMsg[]): void {
+    const indexed: { ord: number; role: string; name: string; ts: string; text: string }[] = [];
+    const hasher = new Bun.CryptoHasher("sha256");
+    messages.forEach((m, ord) => {
+      if (m.role !== "user" && m.role !== "assistant") return;
+      const text = String(m.text ?? "").slice(0, MESSAGE_TEXT_LIMIT);
+      if (!text.trim()) return;
+      const name = m.name ?? "", ts = m.ts ?? "";
+      indexed.push({ ord, role: m.role, name, ts, text });
+      hasher.update(`${ord}\0${m.role}\0${name}\0${ts}\0${text}\n`);
+    });
+    const contentDigest = hasher.digest("hex");
+    const rewriteMessages = this.messageDigests.get(row.key) !== contentDigest;
     const write = this.db.transaction(() => {
-      this.db.run("delete from messages where key = ?", [row.key]);
-      const insert = this.db.prepare("insert into messages(key, ord, role, name, ts, text) values (?, ?, ?, ?, ?, ?)");
-      messages.forEach((m, ord) => {
-        if (m.role !== "user" && m.role !== "assistant") return;
-        const text = String(m.text ?? "").slice(0, MESSAGE_TEXT_LIMIT);
-        if (text.trim()) insert.run(row.key, ord, m.role, m.name ?? "", m.ts ?? "", text);
-      });
+      if (rewriteMessages) {
+        this.db.run("delete from messages where key = ?", [row.key]);
+        const insert = this.db.prepare("insert into messages(key, ord, role, name, ts, text) values (?, ?, ?, ?, ?, ?)");
+        for (const item of indexed) insert.run(row.key, item.ord, item.role, item.name, item.ts, item.text);
+      }
       this.db.run(`insert into sessions(key, kind, session_id, task_id, provider_id, signature, source, msgs, user_msgs, last_text, last_role, last_at, turn, pending_json, indexed_at)
         values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         on conflict(key) do update set kind = excluded.kind, session_id = excluded.session_id, task_id = excluded.task_id, provider_id = excluded.provider_id, signature = excluded.signature, source = excluded.source,
@@ -173,6 +185,10 @@ export class SessionIndexStore {
         [row.key, row.kind, row.sessionId, row.taskId, row.providerId, row.signature, row.source, row.msgs, row.userMsgs, row.lastText, row.lastRole, Math.round(row.lastAt), row.turn, JSON.stringify(row.pending), Date.now()]);
     });
     write();
+    if (rewriteMessages) {
+      this.messageDigests.set(row.key, contentDigest);
+      for (const k of this.asksBeforeMemo.keys()) if (k.startsWith(`${row.key}\0`)) this.asksBeforeMemo.delete(k);
+    }
   }
   /** 一个会话里人的全部问（user 消息，截前 400 字）+ 尾部 tail 条 user / assistant 消息：work-items.ts 切线程用。
    *  只走两条索引查询，不碰会话本体；尾部不算工具与思考，200 条够覆盖最近几问 */
@@ -194,7 +210,7 @@ export class SessionIndexStore {
   }
   /** 窗口之前的问数：消息按 ord 只追加，窗口起点不变就不会变 */
   private readonly asksBeforeMemo = new Map<string, number>();
-  remove(key: string): void { this.db.transaction(() => { this.db.run("delete from messages where key = ?", [key]); this.db.run("delete from sessions where key = ?", [key]); })(); }
+  remove(key: string): void { this.messageDigests.delete(key); this.db.transaction(() => { this.db.run("delete from messages where key = ?", [key]); this.db.run("delete from sessions where key = ?", [key]); })(); }
   /** 滚动裁剪：清理超过 maxAgeDays 未活跃且非运行中会话的 messages 明细（保留 sessions 摘要行），防止索引无限增长。 */
   pruneOldMessages(maxAgeDays = 30, now = Date.now()): number {
     const cutoff = now - Math.max(1, maxAgeDays) * 86_400_000;
@@ -204,7 +220,9 @@ export class SessionIndexStore {
       [cutoff],
     );
     const after = (this.db.query("select count(*) as n from messages").get() as { n: number } | null)?.n ?? 0;
-    return Math.max(0, before - after);
+    const pruned = Math.max(0, before - after);
+    if (pruned > 0) this.messageDigests.clear();
+    return pruned;
   }
   /** 全文搜索：unicode61 词法索引 + 子串精准匹配兜底（去重保序，彻底告别 1.3GB trigram 膨胀）。 */
   search(query: string, limit = 30): SearchHit[] {
@@ -300,18 +318,18 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
   const tasks = loadTasks().filter((t) => t.engine);
   // 只有 runner 会话（source ≠ legacy）的任务才由 journal 投影；legacy 身份记录只是把旧任务登记进仓库，
   // 它们的正文仍在 tasks/<id>.session.json——按 sessionByTask 一刀切会把这些老会话全漏掉
-  const runnerByTask = new Set<string>(), runnerSessions: { id: string; taskIds: string[]; providerId: string }[] = [];
+  const runnerByTask = new Set<string>(), runnerSessions: import("./sessions/repository.ts").SessionRecord[] = [];
   let repoOk = true, runnerOk = true;
   try {
     const { SessionRepository } = await import("./sessions/repository.ts");
     for (const session of new SessionRepository(dataRoot).list()) {
       if (session.source === "legacy") continue;
       for (const taskId of session.taskIds) runnerByTask.add(taskId);
-      runnerSessions.push({ id: session.id, taskIds: [...session.taskIds], providerId: session.providerId });
+      runnerSessions.push(session);
     }
   } catch (error) { repoOk = false; report.errors.push(`repository: ${error instanceof Error ? error.message : error}`); }
 
-  // 1) runner 会话：一次读稳 journal，按会话签名比对，变了的才投影（投影之间让出事件循环——单个大会话投影 ~300ms）
+  // 1) runner 会话：一次读稳 journal，按会话签名比对，变了的才投影（批量扫描每 50 条或投影后让出事件循环，避免连续同步卡死）
   if (runnerSessions.length) {
     try {
       const { KernelSessionService, readStableRunnerSnapshot } = await import("./kernel/sessions/service.ts");
@@ -319,13 +337,14 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
       const snapshot = readStableRunnerSnapshot(dataRoot);
       for (const session of runnerSessions) {
         report.scanned++;
+        if (report.scanned % 50 === 0) await yieldLoop();
         const key = `runner:${session.id}`;
         try {
-          const signature = service.indexSignature(session.id, snapshot);
+          const signature = service.indexSignature(session.id, snapshot, session);
           if (signature === null) continue;
           seen.add(key);
           if (!force && known.get(key) === signature) continue;
-          const view = service.projectForIndex(session.id, snapshot); if (!view) continue;
+          const view = service.projectForIndex(session.id, snapshot, session); if (!view) continue;
           const summary = summarizeMessages(view.state.messages);
           store.upsert({ key, kind: "runner", sessionId: session.id, taskId: session.taskIds.at(-1) ?? session.id, providerId: view.state.providerId ?? session.providerId, signature: view.signature, source: "",
             ...summary, lastAt: Math.max(summary.lastAt, view.state.lastActivityAt || 0), turn: view.state.turn || "",

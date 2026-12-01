@@ -11,7 +11,7 @@ import { forkCodexRollout } from "./fork.ts";
 import { readCodexAgentTools } from "../../agent-tools.ts";
 
 type Event = ProviderEventInput;
-type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string> };
+type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string>; pendingDeltaId?: string; pendingDelta: string; pendingDeltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout> };
 /** forkCopy：分叉复制出来、还没被 codex 认领（thread.started）的 rollout；这一轮没跑起来就删掉，下一轮重新分叉 */
 type Session = { id: string; cwd: string; options: CodexOptions; nativeRef?: string; turn?: Turn; operation?: string; forkCopy?: string };
 class ProviderError extends Error { constructor(readonly code: string, message: string) { super(message); } }
@@ -25,15 +25,15 @@ const now = () => new Date().toISOString();
  *  留着它，本轮一失败它就成了唯一的「解释」，真正的退出原因被顶掉（2026-10-17 实撞：exit 143 只剩这一句） */
 const BENIGN_STDERR = /^Reading additional input from stdin\.\.\.[ \t]*\r?(?:\n|$)/gm;
 
-export type CodexProviderOptions = { dataRoot?: string; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number };
+export type CodexProviderOptions = { dataRoot?: string; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
 export class CodexRunnerProvider implements RunnerProvider {
   readonly id = CODEX_PROVIDER_ID; readonly version = "1.0.0"; readonly capabilities = CODEX_PROVIDER_CAPABILITIES;
-  readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0 };
+  readonly metrics = { invalidLines: 0, droppedFrames: 0, notices: 0, aggregatedDeltas: 0 };
   private sessions = new Map<string, Session>(); private sequences = new Map<string, number>(); private closing = false;
   private options: Required<Omit<CodexProviderOptions, "dataRoot">> & { dataRoot?: string };
   constructor(private command: readonly string[] = ["codex"], private env: Record<string, string | undefined> = process.env, options: CodexProviderOptions = {}) {
     if (!command.length || command.some((x) => !x)) throw new Error("Codex command 非法");
-    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, dataRoot: options.dataRoot };
+    this.options = { maxInvalidLines: options.maxInvalidLines ?? 3, maxStdoutBufferBytes: options.maxStdoutBufferBytes ?? AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, stderrRingBytes: options.stderrRingBytes ?? 16 * 1024, processExitGraceMs: options.processExitGraceMs ?? 5_000, idleTimeoutMs: options.idleTimeoutMs ?? 15 * 60_000, interruptGraceMs: options.interruptGraceMs ?? 5_000, deltaFlushMs: options.deltaFlushMs ?? 250, deltaMaxBytes: options.deltaMaxBytes ?? 512, dataRoot: options.dataRoot };
   }
   readHistory(input: { nativeRef: string; providerHome?: string }) { return readCodexTranscriptAsync(input.nativeRef, input.providerHome, this.env.HOME); }
   async close() { await this.shutdown(); }
@@ -89,9 +89,9 @@ export class CodexRunnerProvider implements RunnerProvider {
   private async *interrupt(c: RunnerCommandRecord): AsyncIterable<Event> { const s = this.sessions.get(c.sessionId), t = s?.turn; if (!t || t.command.runId !== c.runId || t.terminal) throw fail("PROVIDER_RUN_NOT_ACTIVE", "目标 run 不在执行"); if (t.interrupting) throw fail("PROVIDER_SESSION_BUSY", "Codex interrupt 已在处理"); t.interrupting = true; yield this.event(c, "started", s!.nativeRef ? { nativeRef: s!.nativeRef } : {}); t.interrupted = true; if (!this.signal(t, "SIGINT")) { t.interrupted = false; t.interrupting = false; throw fail("PROVIDER_UNAVAILABLE", "Codex interrupt 失败"); } const exited = await Promise.race([t.proc!.exited.then(() => true), Bun.sleep(this.options.interruptGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc!.exited.catch(() => -1); } yield this.event(c, "completed"); }
   private materialize(images: CodexImage[]): { dir?: string; files: string[] } { if (!images.length) return { files: [] }; if (!this.options.dataRoot) throw fail("PROVIDER_INPUT_INVALID", "图片需要 Runner dataRoot"); const root = join(this.options.dataRoot, "runner", "tmp"); mkdirSync(root, { recursive: true, mode: 0o700 }); chmodSync(root, 0o700); const dir = mkdtempSync(join(root, "codex-")); chmodSync(dir, 0o700); const files = images.map((im, i) => { const ext = im.mediaType === "image/jpeg" ? "jpg" : im.mediaType.split("/")[1]!.replace(/[^A-Za-z0-9]/g, "") || "img"; const file = join(dir, `${i}.${ext}`); writeFileSync(file, Buffer.from(readRunnerAttachment(this.options.dataRoot!, im.blob), "base64"), { mode: 0o600 }); return file; }); return { dir, files }; }
   private async *turn(s: Session, c: RunnerCommandRecord, prompt: string, images: CodexImage[]): AsyncIterable<Event> {
-    if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const q = new Queue(); let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; }); const t: Turn = { command: c, queue: q, terminal: false, completion, complete, interrupted: false, interrupting: false, timedOut: false, started: false, stderrTail: "", stderrEmitted: false, lastActivityAt: Date.now(), snapshots: new Map() }; s.turn = t;
+    if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const q = new Queue(); let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; }); const t: Turn = { command: c, queue: q, terminal: false, completion, complete, interrupted: false, interrupting: false, timedOut: false, started: false, stderrTail: "", stderrEmitted: false, lastActivityAt: Date.now(), snapshots: new Map(), pendingDelta: "", pendingDeltaBytes: 0 }; s.turn = t;
     try { const material = this.materialize(images); t.temp = material.dir; const env = { ...this.env }; if (s.options.home.kind === "path") env.CODEX_HOME = s.options.home.path; else delete env.CODEX_HOME; const agentTools = readCodexAgentTools(this.options.dataRoot, s.id); if (agentTools) Object.assign(env, agentTools.env); let proc: Bun.Subprocess; try { proc = Bun.spawn(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, agentTools?.args ?? []), { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }); } catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 Codex CLI"); } t.proc = proc; this.armWatchdog(t); t.outputDone = this.stdout(s, t); t.stderrDone = this.stderr(t); void proc.exited.then(async (code) => { await Promise.allSettled([t.outputDone, t.stderrDone]); this.exited(s, t, code); }); yield* q.iterate(); }
-    finally { clearInterval(t.watchdog); if (t.proc) { const exited = await Promise.race([t.proc.exited.then(() => true), Bun.sleep(this.options.processExitGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc.exited.catch(() => -1); } } if (s.turn === t) s.turn = undefined; this.cleanup(t);
+    finally { this.clearDeltaTimer(t); clearInterval(t.watchdog); if (t.proc) { const exited = await Promise.race([t.proc.exited.then(() => true), Bun.sleep(this.options.processExitGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc.exited.catch(() => -1); } } if (s.turn === t) s.turn = undefined; this.cleanup(t);
       // 分叉件没被 codex 认领（resume 找不到/没起来）：删掉并退回未分叉态，下一轮 start-run 会重新复制
       if (s.forkCopy) { try { rmSync(s.forkCopy, { force: true }); } catch {} s.forkCopy = undefined; s.nativeRef = undefined; }
       t.complete(); }
@@ -113,19 +113,41 @@ export class CodexRunnerProvider implements RunnerProvider {
     if (raw.type === "turn.started") return;
     if (raw.type === "thread.started") { const id = typeof raw.thread_id === "string" ? raw.thread_id : plain(raw.thread) && typeof raw.thread.id === "string" ? raw.thread.id : ""; if (!nativeRefPattern.test(id) || (s.nativeRef && s.nativeRef !== id)) { t.failure = { reason: "provider_protocol_error", message: !nativeRefPattern.test(id) ? "Codex thread.started nativeRef 非 UUID" : "Codex nativeRef 漂移" }; this.signal(t, "SIGKILL"); return; } s.nativeRef = id; s.forkCopy = undefined; t.queue.push(this.event(c, "session-updated", { nativeRef: id, payload: JSON.stringify({ nativeRef: id }) })); return; }
     if ((raw.type === "item.started" || raw.type === "item.updated" || raw.type === "item.completed") && plain(raw.item)) { this.item(t, raw.type, raw.item); return; }
-    if (raw.type === "turn.completed") { const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }
-    if (raw.type === "turn.failed") { this.flushStderr(t); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: raw.error ?? null }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }
+    if (raw.type === "turn.completed") { this.flushDelta(t); const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }
+    if (raw.type === "turn.failed") { this.flushDelta(t); this.flushStderr(t); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: raw.error ?? null }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }
     if (raw.type === "error") { t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: typeof raw.message === "string" ? raw.message : "Codex error" }) }, "best-effort")); return; }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-type:${raw.type}`);
+  }
+  private clearDeltaTimer(t: Turn): void { if (t.deltaTimer) { clearTimeout(t.deltaTimer); t.deltaTimer = undefined; } }
+  /** 按 item ID 隔离的正文 suffix 聚合，压低高频 item.updated 的 Runner 写放大 */
+  private appendDelta(t: Turn, itemId: string, suffix: string): void {
+    if (!suffix || t.terminal) return;
+    if (t.pendingDelta && t.pendingDeltaId !== itemId) this.flushDelta(t);
+    t.pendingDeltaId = itemId;
+    t.pendingDelta += suffix;
+    t.pendingDeltaBytes += Buffer.byteLength(suffix);
+    if (t.pendingDeltaBytes >= this.options.deltaMaxBytes) { this.flushDelta(t); return; }
+    if (!t.deltaTimer && this.options.deltaFlushMs > 0) {
+      t.deltaTimer = setTimeout(() => { t.deltaTimer = undefined; if (!t.terminal) this.flushDelta(t); }, this.options.deltaFlushMs);
+      t.deltaTimer.unref?.();
+    }
+  }
+  private flushDelta(t: Turn): void {
+    this.clearDeltaTimer(t);
+    t.pendingDeltaBytes = 0;
+    if (!t.pendingDelta || t.terminal) { t.pendingDelta = ""; t.pendingDeltaId = undefined; return; }
+    const text = t.pendingDelta; t.pendingDelta = ""; t.pendingDeltaId = undefined; this.metrics.aggregatedDeltas++;
+    t.queue.push(this.event(t.command, "delta", { payload: JSON.stringify({ role: "assistant", text }) }, "best-effort"));
   }
   private item(t: Turn, frameType: string, item: Record<string, unknown>): void {
     const c = t.command, kind = String(item.type || ""), id = typeof item.id === "string" ? item.id : "";
     if (kind === "agent_message" && typeof item.text === "string") {
       if (frameType === "item.started") { if (id) t.snapshots.set(id, item.text); return; }
-      if (frameType === "item.updated") { const prior = id ? t.snapshots.get(id) : undefined; if (prior !== undefined && item.text.startsWith(prior)) { const suffix = item.text.slice(prior.length); if (suffix) t.queue.push(this.event(c, "delta", { payload: JSON.stringify({ role: "assistant", text: suffix }) }, "best-effort")); } else { this.metrics.droppedFrames++; this.logDrop(t, "non-prefix-agent-snapshot"); } if (id) t.snapshots.set(id, item.text); return; }
-      if (id) t.snapshots.delete(id); t.queue.push(this.event(c, "message-completed", { payload: JSON.stringify({ role: "assistant", text: item.text }) })); return;
+      if (frameType === "item.updated") { const prior = id ? t.snapshots.get(id) : undefined; if (prior !== undefined && item.text.startsWith(prior)) { const suffix = item.text.slice(prior.length); if (suffix) this.appendDelta(t, id, suffix); } else { this.metrics.droppedFrames++; this.logDrop(t, "non-prefix-agent-snapshot"); } if (id) t.snapshots.set(id, item.text); return; }
+      this.flushDelta(t); if (id) t.snapshots.delete(id); t.queue.push(this.event(c, "message-completed", { payload: JSON.stringify({ role: "assistant", text: item.text }) })); return;
     }
     if (frameType !== "item.completed") return;
+    this.flushDelta(t);
     if (kind === "error") { this.metrics.notices++; t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "provider_warning", message: typeof item.message === "string" ? item.message : "Codex item error" }) }, "best-effort")); return; }
     const roles: Record<string, string> = { reasoning: "thinking", command_execution: "tool", file_change: "tool", mcp_tool_call: "tool", web_search: "tool", todo_list: "plan", plan: "plan", plan_update: "plan" };
     const role = roles[kind]; if (role) {
@@ -138,7 +160,7 @@ export class CodexRunnerProvider implements RunnerProvider {
     // 锁冲突要排在最前：它的 stderr 里带 "thread/resume failed"，被裸 `resume` 一匹配就成了
     // resume_not_found，而两者的处置完全相反（找不到→新开会话；被占用→先释放持有者）。
     const category = /already has an active writer|thread-store conflict/i.test(tail) ? "lock_conflict" : /auth|login|credential|token expired/i.test(tail) ? "auth_expired" : /rate.?limit|429/i.test(tail) ? "rate_limited" : /thread.*not found|rollout.*not found|resume.*not found/i.test(tail) ? "resume_not_found" : "stderr"; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category, source: "stderr", tail }) }, "best-effort")); }
-  private terminal(t: Turn, type: "completed" | "failed" | "interrupted", reason?: RunnerReasonCode, detail?: Record<string, unknown>) { if (t.terminal) return; if (detail?.message) { this.metrics.notices++; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: detail.message }) }, "best-effort")); } t.terminal = true;
+  private terminal(t: Turn, type: "completed" | "failed" | "interrupted", reason?: RunnerReasonCode, detail?: Record<string, unknown>) { if (t.terminal) return; this.flushDelta(t); if (detail?.message) { this.metrics.notices++; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: detail.message }) }, "best-effort")); } t.terminal = true;
     // codex 吐第一行前就被打断（起进程那一两秒点停）：journal 不收 started 之前的 interrupted，会被 Runner 收成 unknown-outcome。
     // 进程已经起了、用户明确打断，结果是确定的：先补一条 started 再落 interrupted
     if (type === "interrupted" && !t.started) { t.started = true; const ref = this.sessions.get(t.command.sessionId)?.nativeRef; t.queue.push(this.event(t.command, "started", ref ? { nativeRef: ref } : {})); }

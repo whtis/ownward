@@ -12,27 +12,63 @@ function fixture(scenario: string) {
   writeFileSync(join(launchd, "ownward-runner.plist.template"), readFileSync(join(sourceRoot, "launchd", "ownward-runner.plist.template")));
   for (const name of ["entry.ts", "server.ts", "protocol.ts", "build-identity.ts"]) writeFileSync(join(root, "src", "runner", name), readFileSync(join(sourceRoot, "src", "runner", name)));
   mkdirSync(join(root, "src", "providers"));
-  const plist = join(home, "Library", "LaunchAgents", "ai.ownward.runner.plist"); writeFileSync(plist, "OLD\n");
+  const plist = join(home, "Library", "LaunchAgents", "ai.ownward.v4.runner.plist"); writeFileSync(plist, "OLD\n");
   if (scenario === "first" || scenario === "render") unlinkSync(plist);
   const tool = (name: string, body: string) => { const file = join(bin, name); writeFileSync(file, `#!/bin/bash\n${body}\n`); chmodSync(file, 0o755); };
-  tool("id", 'if [ "$1" = "-u" ]; then echo 501; else /usr/bin/id "$@"; fi'); tool("sleep", "exit 0"); tool("plutil", scenario === "render" ? 'exec /usr/bin/plutil "$@"' : "exit 0");
+  tool("id", 'if [ "$1" = "-u" ]; then echo 501; else /usr/bin/id "$@"; fi'); tool("sleep", "exit 0"); tool("plutil", scenario === "render" || scenario === "inherit" ? 'exec /usr/bin/plutil "$@"' : "exit 0");
   tool("launchctl", `echo "$*" >> "$TEST_ROOT/launchctl.log"; n=$(($(cat "$TEST_ROOT/launch-count" 2>/dev/null || echo 0)+1)); echo "$n" > "$TEST_ROOT/launch-count"; if [ "$SCENARIO" = enable ] && [ "$1" = enable ] && [ ! -f "$TEST_ROOT/enable-failed" ]; then touch "$TEST_ROOT/enable-failed"; exit 1; fi; if [ "$SCENARIO" = bootstrap ] && [ "$1" = bootstrap ] && [ ! -f "$TEST_ROOT/bootstrap-failed" ]; then c=$(cat "$TEST_ROOT/bootstrap-count" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$TEST_ROOT/bootstrap-count"; if [ "$c" -le 5 ]; then [ "$c" -eq 5 ] && touch "$TEST_ROOT/bootstrap-failed"; exit 1; fi; fi; exit 0`);
   tool("bun", `if [ "$1" = -e ] || [ "$1" = src/runner/build-identity.ts ]; then exec "$REAL_BUN" "$@"; fi
 echo "$*" >> "$TEST_ROOT/health-args"
 [ "$SCENARIO" = concurrent ] && [ ! -f "$TEST_ROOT/concurrent-held" ] && { touch "$TEST_ROOT/concurrent-held"; /bin/sleep 0.4; }
 if [ "\${2:-}" = --quiesce-control-only ]; then touch "$TEST_ROOT/draining" "$TEST_ROOT/quiesced-once"; echo '{"ok":true,"control":"quiesce"}'; exit 0; fi
 if [ "\${2:-}" = --resume-control-only ]; then [ "$SCENARIO" = resumefail ] && { echo 'resume rpc failed' >&2; exit 1; }; rm -f "$TEST_ROOT/draining"; echo '{"ok":true,"control":"resume"}'; exit 0; fi
-c=$(($(cat "$TEST_ROOT/health-count" 2>/dev/null || echo 0)+1)); echo "$c" > "$TEST_ROOT/health-count"; old=false; grep -q OLD "$HOME/Library/LaunchAgents/ai.ownward.runner.plist" 2>/dev/null && old=true; if $old; then build=old; else build=$("$REAL_BUN" src/runner/build-identity.ts "$TEST_ROOT"); fi; draining=false; [ -f "$TEST_ROOT/draining" ] && draining=true
+c=$(($(cat "$TEST_ROOT/health-count" 2>/dev/null || echo 0)+1)); echo "$c" > "$TEST_ROOT/health-count"; old=false; grep -Eq 'OLD|old-build-id' "$HOME/Library/LaunchAgents/ai.ownward.v4.runner.plist" 2>/dev/null && old=true; if $old; then build=old; else build=$("$REAL_BUN" src/runner/build-identity.ts "$TEST_ROOT"); fi; draining=false; [ -f "$TEST_ROOT/draining" ] && draining=true
 base(){ if $old && [ "$SCENARIO" = legacy ]; then printf '{"ok":true,"pid":111,"draining":false,"activeRuns":[]}\n'; elif $old; then printf '{"ok":true,"pid":111,"runnerApiVersion":1,"capabilities":["quiesce","resume"],"buildIdentity":"old","draining":%s,"activeRuns":[]}\n' "$draining"; else printf '{"ok":true,"pid":222,"runnerApiVersion":1,"capabilities":["quiesce","resume"],"buildIdentity":"%s","draining":%s,"activeRuns":[]}\n' "$build" "$draining"; fi; }
 case "$SCENARIO" in newprovider) if $old && printf '%s' "$*" | grep -q -- --required-provider; then echo '{"ok":false,"errorCode":"RUNNER_PROVIDER_MISSING"}'; exit 1; fi; base;; schema) echo '{"ok":true}';; schema_after_quiesce) if $draining && [ ! -f "$TEST_ROOT/schema-failed" ]; then touch "$TEST_ROOT/schema-failed"; echo '{"ok":true}'; else base; fi;; repair) if $old; then echo 'ENOENT runner.sock' >&2; exit 1; else base; fi;; health) if $old; then base; else exit 1; fi;; timeout|resumefail) if $draining; then echo '{"ok":true,"pid":111,"draining":true,"capabilities":["quiesce","resume"],"activeRuns":["held"]}'; else base; fi;; toctou) if ! $draining && [ -f "$TEST_ROOT/quiesced-once" ]; then base; elif [ "$c" -eq 1 ]; then echo '{"ok":true,"pid":111,"draining":false,"capabilities":["quiesce","resume"],"activeRuns":["a"]}'; elif [ "$c" -eq 2 ]; then echo '{"ok":true,"pid":111,"draining":true,"capabilities":["quiesce","resume"],"activeRuns":[]}'; else echo '{"ok":true,"pid":111,"draining":true,"capabilities":["quiesce","resume"],"activeRuns":["late"]}'; fi;; *) base;; esac`);
   return { root, home, bin, plist, scenario };
 }
 async function run(scenario: string) { const f = fixture(scenario), args = ["bash", "launchd/install-runner.sh", ...(scenario === "repair" ? ["--repair", "CONFIRM_NO_ACTIVE_RUNNER"] : [])], proc = Bun.spawn(args, { cwd: f.root, env: { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT:join(f.root,"data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: scenario, OWNWARD_LANG: "en" }, stdout: "pipe", stderr: "pipe" }); const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]); return { ...f, code, output: out + err, plistPath: f.plist, plist: readFileSync(f.plist, "utf8") }; }
-async function concurrent() { const f = fixture("concurrent"), stale = join(f.home, "Library", "LaunchAgents", ".ai.ownward.runner.install.lock"); mkdirSync(stale); writeFileSync(join(stale, "owner"), "pid=99999999\n"); const env = { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT:join(f.root,"data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "concurrent" }, spawn = () => Bun.spawn(["bash", "launchd/install-runner.sh"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" }), a = spawn(), b = spawn(); return { codes: await Promise.all([a.exited, b.exited]), health: Number(readFileSync(join(f.root, "health-count"), "utf8")) }; }
+async function concurrent() { const f = fixture("concurrent"), stale = join(f.home, "Library", "LaunchAgents", ".ai.ownward.v4.runner.install.lock"); mkdirSync(stale); writeFileSync(join(stale, "owner"), "pid=99999999\n"); const env = { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT:join(f.root,"data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "concurrent" }, spawn = () => Bun.spawn(["bash", "launchd/install-runner.sh"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" }), a = spawn(), b = spawn(); return { codes: await Promise.all([a.exited, b.exited]), health: Number(readFileSync(join(f.root, "health-count"), "utf8")) }; }
 
 describe("Runner installer transactional failures", () => {
   test("first install validates the new build identity", async () => { const r = await run("first"); expect(r.code, r.output).toBe(0); expect(r.plist).not.toBe("OLD\n"); });
-  test("real plutil renders the exact argv array and removes every placeholder", async () => { const r = await run("render"); expect(r.code, r.output).toBe(0); const lint = Bun.spawnSync(["/usr/bin/plutil", "-lint", r.plistPath]); expect(lint.exitCode, lint.stderr.toString()).toBe(0); const converted = Bun.spawnSync(["/usr/bin/plutil", "-convert", "json", "-o", "-", r.plistPath]); expect(converted.exitCode, converted.stderr.toString()).toBe(0); const parsed = JSON.parse(converted.stdout.toString()); expect(parsed.ProgramArguments).toEqual([join(r.bin, "bun"), "src/runner/entry.ts"]); expect(r.plist).not.toContain("__"); });
+  test("real plutil renders the exact argv array and removes every placeholder", async () => { const r = await run("render"); expect(r.code, r.output).toBe(0); const lint = Bun.spawnSync(["/usr/bin/plutil", "-lint", r.plistPath]); expect(lint.exitCode, lint.stderr.toString()).toBe(0); const converted = Bun.spawnSync(["/usr/bin/plutil", "-convert", "json", "-o", "-", r.plistPath]); expect(converted.exitCode, converted.stderr.toString()).toBe(0); const parsed = JSON.parse(converted.stdout.toString()); expect(parsed.Label).toBe("ai.ownward.v4.runner"); expect(parsed.ProgramArguments).toEqual([join(r.bin, "bun"), "src/runner/entry.ts"]); expect(parsed.StandardOutPath).toContain("runner-v4.log"); expect(r.plist).not.toContain("__"); });
+  test("升级已有 V4 plist 时继承拆分数据根、配置根与 OWNWARD_V4_OVERLAY 并刷新 build identity", async () => {
+    const f = fixture("inherit");
+    const splitData = join(f.root, "ext-data"), splitCfg = join(f.root, "ext-cfg"), overlay = join(splitData, "config.v4.json");
+    mkdirSync(splitData, { recursive: true }); mkdirSync(splitCfg, { recursive: true });
+    writeFileSync(join(splitCfg, "config.json"), JSON.stringify({ providers: { agy: { enabled: true } } }));
+    writeFileSync(overlay, JSON.stringify({ providers: { agy: { idleTtlMs: 600000 } } }));
+    const existing = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>ai.ownward.v4.runner</string>
+  <key>WorkingDirectory</key><string>${f.root}</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>OWNWARD_SOURCE_ROOT</key><string>${f.root}</string>
+    <key>OWNWARD_DATA_ROOT</key><string>${splitData}</string>
+    <key>OWNWARD_CONFIG_ROOT</key><string>${splitCfg}</string>
+    <key>OWNWARD_V4_OVERLAY</key><string>${overlay}</string>
+    <key>OWNWARD_COMPAT_V3</key><string>1</string>
+    <key>OWNWARD_RUNNER_BUILD_IDENTITY</key><string>old-build-id</string>
+  </dict>
+</dict></plist>`;
+    writeFileSync(f.plist, existing);
+    const env: Record<string, string> = { ...process.env as Record<string, string>, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "inherit", OWNWARD_LANG: "en" };
+    for (const k of ["OWNWARD_DATA_ROOT", "OWNWARD_CONFIG_ROOT", "OWNWARD_V4_OVERLAY", "OWNWARD_CONFIG_OVERLAY", "OWNWARD_COMPAT_V3", "OWNWARD_BUILD_IDENTITY", "OWNWARD_RUNNER_BUILD_IDENTITY", "OWNWARD_SOURCE_ROOT", "OWNWARD_RELEASE_ROOT"]) delete env[k];
+    const proc = Bun.spawn(["bash", "launchd/install-runner.sh"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+    const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect(code, out + err).toBe(0);
+    const converted = Bun.spawnSync(["/usr/bin/plutil", "-convert", "json", "-o", "-", f.plist]);
+    expect(converted.exitCode).toBe(0);
+    const parsed = JSON.parse(converted.stdout.toString());
+    expect(parsed.EnvironmentVariables.OWNWARD_DATA_ROOT).toBe(splitData);
+    expect(parsed.EnvironmentVariables.OWNWARD_CONFIG_ROOT).toBe(splitCfg);
+    expect(parsed.EnvironmentVariables.OWNWARD_V4_OVERLAY).toBe(overlay);
+    expect(parsed.EnvironmentVariables.OWNWARD_COMPAT_V3).toBe("1");
+    expect(parsed.EnvironmentVariables.OWNWARD_RUNNER_BUILD_IDENTITY).not.toBe("old-build-id");
+    expect(parsed.StandardOutPath).toBe(join(splitData, "logs", "runner-v4.log"));
+  });
   test("healthy upgrade replaces pid/build and succeeds", async () => { const r = await run("success"); expect(r.code, r.output).toBe(0); expect(r.plist).not.toBe("OLD\n"); });
   test("legacy ping without quiesce capability upgrades only through two zero-active checks", async () => { const r = await run("legacy"); expect(r.code, r.output).toBe(0); expect(Number(readFileSync(join(r.root, "health-count"), "utf8"))).toBeGreaterThanOrEqual(3); });
   test("explicit repair audits a proven unreachable Runner before reinstall", async () => { const r = await run("repair"); if (r.code !== 0) throw new Error(`${r.root}\n${r.output || "no output"}`); expect(readFileSync(join(r.root, "data", "runner-repair-audit.log"), "utf8")).toContain("repair-confirmed"); });

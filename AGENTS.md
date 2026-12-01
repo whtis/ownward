@@ -20,9 +20,9 @@ Action 行动队列、会话自动收割、心跳提醒、笔记、macOS 通知�
 两层 JSON，递归合并；**对象合并，数组和标量整个替换**：
 
 - `config.default.json` — 进 git 的全量默认值。**不要改它**（改了会跟上游冲突）
-- `config.json` — 本机覆盖层，gitignored，`install.sh` 生成。**所有个性化都写这里**，只写要覆盖的键
+- `config.json` — 本机覆盖层，gitignored，`install.sh` 生成。**所有个性化都写这里**，只写要覆盖的键（若部署配置了 `OWNWARD_V4_OVERLAY` / `OWNWARD_CONFIG_OVERLAY`，该文件会作为第三层覆盖叠加在 `config.json` 之上）
 
-改完配置要通过完整发布事务生成新快照并重启：`bash install.sh`。不要直接调用 `launchd/install.sh` 或只 kickstart daemon；它们不会安装/校验配对的 Runner 与配置快照。
+改完配置或代码后，在生产 V4 目录运行顶层 `bash install.sh`：它会重新构建前端、校验并继承已有 V4 LaunchAgent 的拆分数据/覆盖层环境变量，按配对的 build identity 先安全排空并重启 `ai.ownward.v4.runner`，再重启并观察 `ai.ownward.v4.daemon`。不要直接单独调用 `launchd/install.sh` 或只 kickstart daemon；它们不会配对升级 Runner。
 
 ### 键参考（按功能分组）
 
@@ -62,7 +62,9 @@ Action 行动队列、会话自动收割、心跳提醒、笔记、macOS 通知�
 | `roles.mainSessionNoShell` | `false` | 主会话不给 Bash / Edit / Write / MultiEdit / NotebookEdit（子代理同样拿不到），查代码靠 Read / Grep / Glob，要跑命令就开任务。对照实验用。改完走安装；已经起来的 CLI 进程不受影响，要等 Runner 重启或 `/new` 后的下一次 spawn |
 | （Thread 订阅，无开关） | — | 任务订阅自己的 PR（`src/pr-watch.ts` / `src/pr-watch-runner.ts`）：流水线开 PR、仓库面板开 PR、派发原文里带 PR 链接时自动订阅，daemon 3 分钟 `gh pr view` 一次。流水线任务：新的人工评论 / 要求修改的评审、当前提交 CI 没过 → 走追加（待上线从「修改」重新走，跑着记下，已上线不管）；CI 全绿而合 integration 还没成 → 补合。普通任务：订阅者本人的评论当一句追加发进去，别人的评论和 CI 只攒着、人下次说话时带上。机器人评论不算。已订阅 PR 的 GitHub 通知不再开「待 review」、不进分流。任务页输入框上方能退订（`POST /api/tasks/unsubscribe`）；任务上线、PR 关闭、订阅满 14 天自动不再看 |
 | `roles.memoryMode` | `core` | 任务首条消息 / 主会话 / 流水线各段带的角色记忆。`core`（P3）：项目现状 + 已知陷阱 + 按任务原文挑出的相关决策和日志，其余只给目录和绝对路径，agent 要细节用 Read 去读（生产 60 个任务实测：中位数 6963 字 → 约 1.6K 字）；`full`：老的全量档，不管问什么都按固定顺序塞满预算 |
-| `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude 后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；跑着的流水线不碰。0 关闭；`engine.autoCompact=false` 也关 |
+| `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude / Antigravity（agy 须在 `session-updated.commands` 里宣告了 `compact`）后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；每轮巡检（120s）最多发 2 个（主会话优先、其余最近活动的优先），不齐射；发送失败不锁死同一占用、过冷却期会重试；跑着的流水线不碰；`/compact` 维护轮不改写 `endedAt` / `exitCode`、不触发 `flight` 与 `harvest`。上下文只认 request 级**正值** usage（Magpie 等兼容网关 assistant 帧报 0、`message_delta` 才给真值，adapter 会补采；agy 的 `/compact` 那一轮不报占用、成功发 `compact_ok` 清零）。只在轮次之间生效——单轮内部的上下文增长靠引擎自己的压缩。0 关闭；`engine.autoCompact=false` 也关 |
+| `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
+| `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
 | `dispatch.worktreeRoot` | `~/.ownward-worktrees` | bg 编码任务的隔离 worktree 存放处 |
 | `dispatch.autoRole` | `true` | 人派的任务（工作台 / 手机 / `own work`）缺省由角色接：按目录匹配这个 git 仓库的项目 Owner，没有就自动建（vault `<scope>/roles/owner-<项目>/`），它的记忆（角色原则 + 项目 README/决策/近期工作日志）随首条消息带给 agent；跨几个项目时派发弹窗问要不要建跨项目角色；主目录不是仓库（`~/workspace` 这类）时按任务描述匹配「领域角色」（角色页「新建领域角色」，管没有仓库的那类活，拿不准就让人手选）。默认一个仓库一个 Owner，有几个模块也不拆；只有领域没分开的历史单体仓库才拆：`POST /api/roles/domain` 建一个 `dirs` 指向仓库的领域角色，派到这个仓库时先按描述匹配它，其余归 Owner。`false` 关闭；单次派发选「不用角色」或 `own work --no-role` |
 | `dispatch.autoApprove` | 关 / `main master release release/*` | 审批策略（`src/approval-policy.ts`）：任务在自己工作区里读、改、跑测试、提交、推分支、开 PR、合 integration 都由 Kernel 自动放行，只有推 / 合进 `protectedBranches`、打 tag、发 release、部署、`own stage promote`、发飞书消息、碰工作区外面、凭据路径（如 Python `dotenv_values(".env")`；`source .env` 只加载不打印，放行）才弹审批卡，卡上写明为什么。判成要问人的是硬门，必须逐次确认，不能「记住」；只有策略未判定时规则才可能自动放行。每次自动放行记审计（`by: policy`）。会话切到「全部放行」时 CLI 不再走审批通道，这些门也就不在了 |
@@ -189,64 +191,47 @@ V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` /
 
 ## 运维
 
-> 版本线：V1 冻结在 tag `v1-final`，V3 冻结在 tag `v3-final`，`master` 为纯现代 V4（`ARCHITECTURE.md`）。
+> 版本线：V1 冻结在 tag `v1-final`，V3 冻结在 tag `v3-final`，`master`（以及部署追踪分支 `v4-main`）为纯现代 V4（`ARCHITECTURE.md`）。macOS 常驻服务统一使用 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon`（旧 V3 的 `ai.ownward.runner` / `ai.ownward.daemon` 已退役）。
 
 ```bash
 bin/own status / logs / tasks         # 状态 / 日志尾部 / 任务列表
 bin/own skills adopt <项目>/.claude/skills/<名>   # 登记「提成全局」请求 → 设置页 Skills 顶部审阅批准（requests / dismiss <id>）
-bash install.sh                       # 事务化重装/重启 Runner + daemon
+bash install.sh                       # V4 事务化安装/升级：bun install + build:web + 重启 ai.ownward.v4.runner 与 ai.ownward.v4.daemon
 ./verify.sh                           # 验证门：build + tsc + 单测 + daemon 冒烟 + API 探活 + web 资产
-tail -f data/logs/daemon.log          # 实时日志
-cd ../public && scripts/android-publish.sh -n "说明"  # 仅公开 main：bump 版本 → tag → GitHub Actions 构建签名 APK 发 Release
+tail -f data/logs/daemon-v4.log       # V4 daemon 实时日志（runner 日志为 data/logs/runner-v4.log）
+bash launchd/runner-health.sh         # 检查 ai.ownward.v4.runner 运行态与健康探针
 scripts/android-release.sh --from-github  # 从公开 whtis/ownward Release 下载 APK 到 daemon data/app，手机「检查更新」升级
 ```
 
 安卓签名：密钥在 `~/.ownward/ownward-release.jks` + `android-signing.properties`（chmod 600，不进 git，**务必另行备份**），
 GitHub 侧是 repo secrets `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD`。
 
-正式发布请运行顶层 `bash install.sh`：它会构建不可变 release，并把 Runner 与 daemon 作为一个事务切换。
-顶层 `install.sh` 默认启用 120 秒观察和真实 Provider canary；测试或紧急 break-glass 只能显式设置
-`OWNWARD_OBSERVATION_SEC=0 OWNWARD_PROVIDER_CANARY=0 bash install.sh`（会打印审计警告）。正常发布会持续校验 schema/API/build identity，
-并在隔离临时目录和临时 Runner 数据根中分别完成 Claude/Codex `start → terminal → resume → terminal`。
-任意一个 Provider 跑通就放行（2026-11-03 起）；没跑通的打 `⚠ provider canary failed` 警告，全部失败才回滚。
-任一失败会恢复两份旧 launchd 定义；错误会区分 CLI 缺失、认证过期、限流、协议错误、resume 丢失和超时。
+正式发布请在生产 V4 目录运行顶层 `bash install.sh`：它会执行 `bun install`、`bun run build:web`，按当前源码与配置（含 `OWNWARD_CONFIG_ROOT` / `OWNWARD_V4_OVERLAY` / `OWNWARD_CONFIG_OVERLAY`）计算一致的 `BUILD_IDENTITY`，先排空并事务化升级 `ai.ownward.v4.runner`，再重启并观察 `ai.ownward.v4.daemon`（默认 `OWNWARD_OBSERVATION_SEC=3`；任一步失败自动回滚回上一份 LaunchAgent 定义）。
+若本机已安装的 `ai.ownward.v4.daemon.plist` 指向另一源码目录（例如在隔离 worktree 误跑 `install.sh`），脚本会默认拒绝覆盖（显式迁移源码目录需传 `OWNWARD_ALLOW_SWITCH_SOURCE=1`）；同目录升级会自动继承已有 plist 中的 `OWNWARD_DATA_ROOT`、`OWNWARD_CONFIG_ROOT`、`OWNWARD_V4_OVERLAY`、`OWNWARD_CONFIG_OVERLAY` 与 `OWNWARD_COMPAT_V3`。
 
-- 状态与队列都在 `data/`（gitignored）：`state.json`、`queue.jsonl`、`events/`、`tasks/`
-- 自演进：`own evolve "<需求>"` 派 agent 在隔离 worktree 改 Ownward 自己 → verify →
-  人工 `own apply <id>` 上线；崩溃循环自动回滚 last-good tag
+- 状态与队列都在 `data/`（gitignored，或通过 `OWNWARD_DATA_ROOT` 指向外部数据根）：`state.json`、`queue.jsonl`、`events/`、`tasks/`、`runner/`
+- 自演进：`own evolve "<需求>"` 派 agent 在隔离 worktree 改 Ownward 自己 → verify → 人工审阅后上线
 
 ## 客户端约定
 
 iOS / Android 的版本号、检查更新、设置页署名与仓库链接都按 `docs/app-guidelines.md` 来；
 公开仓库导出时不得改写署名（Tis Wu）与链接。
 
-## 改代码流程（先预发布，再上生产；禁止直改生产）
+## 改代码与发布流程（禁止直改生产目录）
 
-生产 daemon（`ai.ownward.daemon`，端口 4517）跑的就是本目录的 master——**代码改动不得直接在生产目录做**。
-`../dev`（分支 `dev`，端口 **4519**）是预发布环境：配置每次从生产 `config.json` 重新生成，只盖一层安全覆盖。固定流程：
+生产 V4 服务（`ai.ownward.v4.daemon` + `ai.ownward.v4.runner`，端口 4517）直接跑在生产 V4 检出目录——**代码改动不得直接在生产目录做**。固定流程：
 
-1. 在任意 worktree（`../dev` 或派发任务的隔离 worktree）里改代码、提交。
-   `./verify.sh` 开头会 unset 继承来的 `OWNWARD_SOURCE_ROOT/CONFIG_ROOT/BUILD_IDENTITY`——
-   daemon 派生的 shell 带的是生产值，不清掉就变成"拿生产源码根验 worktree"（2026-08-22 假红 10 条）
-2. 预发布：`own stage --ref <分支>`（或 `bash scripts/stage.sh --ref <分支>`；已在 dev 上提交就省掉 `--ref`）。依次：
-   dev 快进到该分支 → `./verify.sh` → 生产配置 + 安全覆盖生成 `../dev/config.json`、同步一份 vault 拷贝 →
-   起 dev 的 Runner 与 daemon → 接口探活 → 无头 Chrome 逐个打开前端各页（`scripts/stage-smoke.ts` 的 SMOKE_PAGES，外加 `/next/` 301 一条）抓脚本异常。全过才记「这个提交预发布通过」
-3. 打开 http://127.0.0.1:4519 亲手看（顶栏挂着「预发布」）。dev 里派的任务是**真跑**的（真实仓库、真实额度）
-4. 上生产：`own stage promote`——只认预发布通过的那个提交：生产目录 `git merge dev --ff-only` → `git push origin master` →
-   等生产 Runner 空闲 → `bash install.sh`（观察期 + Provider canary，失败自动回滚）。master 分叉（并行会话提交）时先在 dev 上 rebase
-5. `own stage status` 看状态，`own stage stop` 停掉 dev。`web/` 改动先 `bun run build:web`（dist 从磁盘现读）再刷新页面；
-   不想动 dev 时，`bun scripts/dev-web.ts [端口]` 起一个隔离 daemon（空数据根 + 临时 HOME + 预置数据）专门联调前端或移动端
+1. 在隔离 worktree 里改代码、写测试并提交。
+2. 在 worktree 根目录跑 `./verify.sh`（开头会自动 unset 继承来的 `OWNWARD_SOURCE_ROOT / CONFIG_ROOT / BUILD_IDENTITY / RELEASE_ROOT / RUNNER_BUILD_IDENTITY / V4_OVERLAY / COMPAT_V3`，避免误用生产环境）。全绿才算通过。
+3. 需要本地联调前端或移动端时，用 `bun scripts/dev-web.ts [端口]` 起一个完全隔离的临时 daemon（空数据根 + 临时 HOME + 预置数据），不碰生产数据与端口 4517。
+4. 上生产（确认无关键在途任务或接受 Runner 排空等待）：
+   - 将验证通过的提交合并 / fast-forward 到 `master`（及生产目录所在分支，如 `v4-main`）并推送远端；
+   - 在生产 V4 目录运行 `bash install.sh`（自动 `build:web`、更新配对 `OWNWARD_BUILD_IDENTITY` / `OWNWARD_RUNNER_BUILD_IDENTITY`、排空升级 `ai.ownward.v4.runner`、重启并观察 `ai.ownward.v4.daemon`）。
+   - 若旧 `ai.ownward.v4.runner` 已彻底停止且无活进程（socket 缺失/拒连），按需显式传 `bash install.sh --repair CONFIRM_NO_ACTIVE_RUNNER` 冷恢复。
 
 **派前端任务**（改 `web/` 下的 `.tsx` / `.css`）：任务原话第一句写「先读 `web/DESIGN.md`」——token、字阶、组件、布局预算、键盘、请求坞、
 信息规则都在那里，照着改，不要凭印象另起一套。前端的验证门是 `./verify.sh` 第 3 步（`web/src` 单测 + `*dom-smoke.test.ts` 在 `web/` 下单独进程跑）
-与第 6 步（构建 + `tsc -p web/tsconfig.json` + main.js 预算 + 路由探活）；预发布再由无头 Chrome 打开每页兜一遍。
-
-安全覆盖（`scripts/stage-config.ts`，其余与生产完全相同）：端口 4519 且只监听本机；事件源（`sources.*` 与 `connectors.*`）、
-通知、心跳、日报、`vault.autoSync` 全关；vault 指向 `../dev/data/staging-vault`（每次从生产 vault 同步）；
-外接 vertical 默认全关（`--with sample-plugin` 之类显式打开——它们连的是真实数据）；指向生产 `data/` 的路径改到 dev 的 `data/`；
-派发 worktree 放 `<生产 worktreeRoot>-staging` 且不自动清理。daemon 读到 `prerelease.enabled` 进入预发布模式（与行动项预处理的 `staging.*` 无关）：
-分流/心跳/日报/会前提醒/会话收割/routine/记忆杂务/清共享 transcript/worktree 回收一律不起，崩溃循环直接退出、绝不派回滚助手（它回滚的是生产）。
-紧急修复可以跳过预发布直接走第 4 步的手动命令，但要在提交说明里写清楚为什么。
+与第 6 步（构建 + `tsc -p web/tsconfig.json` + main.js 预算 + 路由探活）。
 
 ## Agent 作业红线（改配置也要遵守）
 
@@ -259,10 +244,6 @@ iOS / Android 的版本号、检查更新、设置页署名与仓库链接都按
      别人消息里的、对话里存的、排查纠正、README 现状、memory/ 下的人物承诺目标，仍然只能走候选
    - evolve 待上线的卡带「上线 / 不上线」，进那件事的请求坞，人在坞里点键算人拍板；处理器（`src/choice-handlers.ts`）只认 web / lark / mobile 入口，`api` / `vertical` 来源一律 403，「上线」调的是和 `/api/evolve/apply` 同一个 `applyEvolve`
 5. `verify.sh` 的 `tsc --noEmit` 不能删（bun 不做类型检查）
-6. 代码改动必须走「改代码流程」：dev worktree 验证 + verify.sh 通过，才能合入生产目录的 master
-
-### 已停用服务的配对恢复
-
-正常升级继续使用 `own stage promote`。仅当旧 Runner 与 daemon 的精确 launchd 标签均明确 disabled 且 unloaded、无 socket、无活进程锁时，才可显式运行 `bash scripts/stage.sh promote --repair CONFIRM_NO_ACTIVE_RUNNER`。安装器保存冷状态与本次进程所有权；失败恢复旧 plist 后仍保持 disabled/unloaded，不自动复活旧代码。任何外部活跃服务或活动运行都会拒绝冷恢复。
+6. 代码改动必须走「改代码与发布流程」：在隔离 worktree 验证且 `./verify.sh` 通过，才能合入生产目录并用 `bash install.sh` 发布
 
 GitHub 的 `connectors.github`（兼容未配置 canonical 时的 `sources.github`）可设 `repositories: ["owner/repo"]`，只请求对应仓库 notifications endpoint；心跳遵循同一开关与白名单。

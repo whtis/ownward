@@ -7,7 +7,7 @@ import { effect } from "@preact/signals";
 import type { JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postResult } from "./api.ts";
-import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, type Tab } from "./router.ts";
+import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
 import { daemonState, live, loadError } from "./state.ts";
 import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
 import { t } from "./i18n.ts";
@@ -74,7 +74,15 @@ const needsYou = () => needsYouCount((workItems.value?.items || []) as WorkItemX
 
 function goTab(tab: Tab, after?: () => void) {
   after?.();
-  if (tab === "work") navigate({ tab: "work", item: "assistant", drawer: null, turn: null });
+  if (tab === "work") {
+    if (route.value.tab === "work" && route.value.item === "assistant") {
+      whence.value = null;
+      history.replaceState(null, "", location.pathname + "?tab=work&item=assistant");
+    } else {
+      navigate({ tab: "work", item: "assistant", drawer: null, turn: null }, { fresh: true });
+    }
+    dispatchEvent(new CustomEvent("nx-assistant-home"));
+  }
   else if (tab === "today") navigate({ tab: "today", todayView: null });
   else if (tab === "roles") navigate({ tab: "roles", item: null });
   else navigate({ tab });

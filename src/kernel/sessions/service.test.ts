@@ -6,7 +6,7 @@ import { readRunJournalStrict, RunRepository } from "../../runs/repository.ts";
 import { migrateLegacySessions, SessionRepository } from "../../sessions/repository.ts";
 import type { RunnerEventRecord } from "../../runner/journals.ts";
 import { archiveRunnerEvents, RunnerCommandJournal, RunnerEventJournal } from "../../runner/journals.ts";
-import { KernelSessionService, onRunnerApprovalRequested, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
+import { KernelSessionService, onRunnerApprovalRequested, onRunnerTurnTerminal, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
 import { effectiveSessionMigrationMode } from "./contracts.ts";
 import { cfg } from "../../util.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
@@ -838,5 +838,63 @@ describe("Kernel SessionService fork", () => {
     const r2 = fresh(); origin(r2); const outside = fresh();
     await expect(new KernelSessionService(r2, { mode: "runner", roots: [outside] }, runner).fork("origin", { taskId: "f" }, { roots: [outside], access: "workspace" })).rejects.toThrow();
     expect(new SessionRepository(r2).getById("f")).toBeNull();
+  });
+});
+
+describe("onRunnerTurnTerminal 终态事件唤醒", () => {
+  test("任务 turn 到达终态触发一次回调；控制命令不触发业务回报唤醒", async () => {
+    const root = fresh(); seed(root);
+    const seen: { root: string; kind: string; commandId: string }[] = [];
+    onRunnerTurnTerminal((r, info) => { if (r === root) seen.push({ root: r, kind: info.kind, commandId: info.commandId }); });
+    const provider: RunnerProvider = {
+      async *execute(command) {
+        const base = { commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };
+        yield { ...base, eventId: `${command.commandId}:s`, type: "started", at: new Date().toISOString() };
+        yield { ...base, eventId: `${command.commandId}:c`, type: "completed", at: new Date().toISOString() };
+      },
+    };
+    const server = new RunnerServer(root, () => provider); server.start();
+    try {
+      const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+      const sent = await service.send("task", { text: "hello terminal hook" });
+      for (let i = 0; i < 60 && !seen.length; i++) await Bun.sleep(15);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({ root, kind: "start-run", commandId: sent.commandId });
+      // 控制命令（set-options / new-session 等）不该触发任务汇报唤醒
+      await service.newSession("task");
+      await Bun.sleep(60);
+      expect(seen).toHaveLength(1);
+    } finally { onRunnerTurnTerminal(null); server.stop(); }
+  });
+
+  test("/compact 维护轮不改写 tasks.json 终态/endedAt，也不触发 onRunnerTurnTerminal", async () => {
+    const root = fresh(); seed(root);
+    const endedAt = "2026-11-30T08:00:00.000Z";
+    writeFileSync(join(root, "tasks.json"), JSON.stringify([{
+      id: "task", project: "p", projectDir: root, cwd: root, task: "done",
+      mode: "agy-bg", engine: true, startedAt: "2026-11-30T07:00:00.000Z", endedAt,
+      status: "exited", exitCode: 0, commandId: "orig-cmd", runId: "orig-run",
+    }]));
+    const seen: string[] = [];
+    onRunnerTurnTerminal((r, info) => { if (r === root) seen.push(info.commandId); });
+    const provider: RunnerProvider = {
+      async *execute(command) {
+        const base = { commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId };
+        yield { ...base, eventId: `${command.commandId}:s`, type: "started", at: new Date().toISOString() };
+        yield { ...base, eventId: `${command.commandId}:c`, type: "completed", at: new Date().toISOString() };
+      },
+    };
+    const server = new RunnerServer(root, () => provider); server.start();
+    try {
+      const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+      const res = await service.send("task", { text: "/compact", clientMutationId: "compact:task:1", solo: true });
+      const bridge = new SessionRunnerBridgeStore(root);
+      for (let i = 0; i < 60 && !bridge.isTerminal(res.commandId!); i++) await Bun.sleep(15);
+      expect(bridge.isTerminal(res.commandId!)).toBe(true);
+      await Bun.sleep(40);
+      expect(seen).toHaveLength(0);
+      const task = JSON.parse(readFileSync(join(root, "tasks.json"), "utf8"))[0];
+      expect(task).toMatchObject({ status: "exited", exitCode: 0, endedAt, commandId: "orig-cmd", runId: "orig-run" });
+    } finally { onRunnerTurnTerminal(null); server.stop(); }
   });
 });

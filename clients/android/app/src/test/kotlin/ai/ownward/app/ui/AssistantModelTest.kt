@@ -233,9 +233,13 @@ class AssistantModelTest {
 
     @Test fun `方案 B 分组排序与摘要：待拍板异常进行中未读结论优先，已收口独立分组`() {
         val th = asThreads(ST)
-        val split = splitBentoThreads(th, ST, { if (it == "run1") "running" else "" }, setOf("t6"))
-        assertEquals(listOf("u4", "u5", "u3", "u1", "gone"), split.active.map { it.key })
-        assertEquals(listOf("u2"), split.settled.map { it.key })
+        val unarchived = splitBentoThreads(th, ST, { if (it == "run1") "running" else "" }, setOf("t6"))
+        assertEquals(listOf("u4", "u5", "u3", "u1", "gone", "u2"), unarchived.active.map { it.key })
+        assertEquals(emptyList<String>(), unarchived.settled.map { it.key })
+        val stArch = ST.copy(archivedThreads = mapOf("u2" to iso(NOW), "gone" to iso(NOW)))
+        val split = splitBentoThreads(th, stArch, { if (it == "run1") "running" else "" }, setOf("t6"))
+        assertEquals(listOf("u4", "u5", "u3", "u1"), split.active.map { it.key })
+        assertEquals(listOf("gone", "u2"), split.settled.map { it.key })
         assertEquals(AsHeroCounts(6, 1, 2, 1), asHeroCounts(th, ST, { if (it == "run1") "running" else "" }, setOf("t6")))
         val g1 = th.first { it.key == "u1" }
         assertEquals("ERP", threadPrimaryRole(g1)?.first)

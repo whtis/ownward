@@ -64,16 +64,27 @@ test("方案 B 掌柜案头与 Bento 卡片：无底部常驻输入框、按钮�
   await act(() => { (root.querySelector('[data-act="close-new-card"]') as HTMLButtonElement).click(); });
   expect(root.querySelector(".nx-bento-composer")).toBeNull();
 
-  // 等你拍板（u2）在活跃区默认展开；已收口委托（u1）默认折叠，点开后再点瓷砖展开看详情
-  expect(root.querySelectorAll(".nx-as-block").length).toBe(1);
+  // 等你拍板（u2）在活跃区默认展开；未手动收口的 u1 也在案头（紧凑瓷砖），可点「完成」收进「已收口委托」
+  expect(root.querySelectorAll(".nx-as-block").length).toBe(2);
   expect(root.querySelector('[data-key="u2"]')?.getAttribute("data-expanded")).toBe("true");
+  expect(root.querySelector('[data-key="u1"]')?.getAttribute("data-expanded")).toBe("false");
+  expect(root.querySelector('[data-key="u1"] [data-act="card-seen"]')).toBeNull();
+  expect(root.querySelector('[data-key="u1"] [data-act="card-archive"]')).not.toBeNull();
+  // 点「完成」：发 /api/assistant/archive，卡片移进折叠的「已收口委托（1）」；展开后再点瓷砖看详情
+  posts.length = 0;
+  CUR = { ...ST, archivedThreads: { u1: "2026-11-04T09:05:00Z" } };
+  await act(async () => { (root.querySelector('[data-key="u1"] [data-act="card-archive"]') as HTMLButtonElement).click(); await sleep(30); });
+  expect(posts.some((p) => p.url === "/api/assistant/archive" && p.body.threadId === "u1" && p.body.archived === true)).toBe(true);
+  expect(root.querySelectorAll(".nx-as-block").length).toBe(1);
   const settledToggle = root.querySelector<HTMLButtonElement>('[data-act="toggle-settled"]')!;
   expect(settledToggle.textContent).toContain("1");
   await act(() => { settledToggle.click(); });
   expect(root.querySelectorAll(".nx-as-block").length).toBe(2);
+  expect(root.querySelector('[data-key="u1"] [data-act="card-unarchive"]')).not.toBeNull();
   expect(root.querySelector('[data-key="u1"]')?.getAttribute("data-expanded")).toBe("false");
   await act(() => { (root.querySelector('[data-key="u1"] [data-act="expand-card"]') as HTMLButtonElement).click(); });
   expect(root.querySelector('[data-key="u1"]')?.getAttribute("data-expanded")).toBe("true");
+  CUR = ST;
 
   const mine = root.querySelector('[data-key="u1"] .nx-msg[data-role="user"]')!;
   expect([...mine.children].map((x) => x.className)).toEqual(["nx-cv-av me", "nx-cv-body nx-cv-mine"]);
@@ -126,11 +137,10 @@ test("了解情况：在问的展开带实时计时（只改计时那几个字�
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
   for (let i = 0; i < 100 && !root.querySelector(".nx-as-cons"); i++) await act(async () => { await sleep(20); });
 
-  // 页头芯片 + 展开已收口委托里的 q0 看单条回话元数据行
+  // 页头芯片 + 展开 q0 看单条回话元数据行（未手动收口的已回复卡直接留在案头）
   const chip = root.querySelector(".nx-item-head .nx-as-mode")!;
   expect(chip.textContent).toBe("简化模式");
   expect(chip.getAttribute("title")).toBe("长期会话不可用，正在用一次性分派");
-  await act(() => { (root.querySelector('[data-act="toggle-settled"]') as HTMLButtonElement).click(); });
   await act(() => { (root.querySelector('[data-key="q0"] [data-act="expand-card"]') as HTMLButtonElement).click(); });
   expect(root.querySelector('[data-key="q0"] .nx-msg[data-role="assistant"] .nx-cv-who .nx-as-simple')?.textContent).toBe("简化模式");
 
@@ -304,8 +314,8 @@ test("ask_user 卡：按需载入；每题标题 + 选项（推荐项预选、�
   CUR = ST;
 });
 
-test("新对话：默认只画最后一条分隔线之后的；分隔线后回来的旧结论连同那一问带进来；「查看更早」接上之前的；按钮 / ⌘⇧O 打 /api/assistant/new", async () => {
-  CUR = { messages: [
+test("卡片墙不受历史 /new 分隔线清空：头牌仅保留「新开事卡」唯一入口，末尾有 divider 时仍完整呈现全部卡片与状态台，回首页事件收起临时编辑态", async () => {
+  CUR = { busy: ["n1"], archivedThreads: { o1: "2026-11-08T10:00:00Z", o2: "2026-11-08T10:00:00Z" }, messages: [
     { id: "o1", role: "user", text: "旧问题甲", ts: "2026-11-08T08:00:00Z" },
     { id: "oa", role: "assistant", text: "旧回答甲", ts: "2026-11-08T08:00:05Z", replyTo: "o1" },
     { id: "o2", role: "user", text: "旧问题乙（派出去了）", ts: "2026-11-08T08:01:00Z" },
@@ -313,38 +323,37 @@ test("新对话：默认只画最后一条分隔线之后的；分隔线后回�
     { id: "dv", role: "assistant", text: "—— 新对话 ——", ts: "2026-11-08T09:00:00Z", divider: true },
     { id: "or", role: "assistant", text: "旧任务办完了", ts: "2026-11-08T09:05:00Z", replyTo: "o2", reportFor: "ob", report: { taskId: "t-old", roleName: "ERP", outcome: "done" } },
     { id: "n1", role: "user", text: "新问题", ts: "2026-11-08T09:10:00Z" },
+    { id: "dv2", role: "assistant", text: "—— 新对话 ——", ts: "2026-11-08T10:00:00Z", divider: true },
   ] };
-  const { AssistantView, isNewConversationKey } = await import("./AssistantView.tsx");
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { pollAssistant } = await import("./store.ts");
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+  await act(async () => { await pollAssistant(); await sleep(20); });
   for (let i = 0; i < 100 && !root.querySelector('[data-key="n1"]'); i++) await act(async () => { await sleep(20); });
+
+  // 头牌不再放置与「新开事卡」混淆的「新对话」按钮，也不会渲染把卡片墙清空的分隔线
+  expect(root.querySelector('[data-act="new-conversation"]')).toBeNull();
+  expect(root.querySelector(".nx-as-divider")).toBeNull();
+  expect(root.querySelector(".nx-welcome-card")).toBeNull();
+  expect(root.querySelector(".nx-as-hero-stats")).not.toBeNull();
+
+  // 即使 thread.jsonl 末尾有 divider:true，活跃卡片在上方展开，已收口委托折入「已收口委托」且点开完整可见
   const keys = () => [...root.querySelectorAll(".nx-as-block")].map((b) => b.getAttribute("data-key"));
-  expect(keys()).toEqual(["n1", "o2"]);                       // 方案 B 新卡置顶；旧结论带着它那一问；分隔线之前的「甲」不画
-  expect(root.querySelector('[data-key="o2"]')!.textContent).toContain("旧任务办完了");
-  expect(root.querySelector(".nx-as-divider")).toBeTruthy();
-  const earlier = root.querySelector(".nx-as-earlier") as HTMLElement;
-  expect(earlier.textContent).toContain("2");                  // o1 + oa
-  await act(async () => { earlier.click(); await sleep(0); });
+  expect(keys()).toEqual(["n1"]);
+  const settledToggle = root.querySelector<HTMLButtonElement>('[data-act="toggle-settled"]')!;
+  expect(settledToggle.textContent).toContain("2");
+  await act(async () => { settledToggle.click(); await sleep(0); });
   expect(keys()).toEqual(["n1", "o2", "o1"]);
-  const btn = root.querySelector('[data-act="new-conversation"]') as HTMLButtonElement;
-  expect(btn.disabled).toBe(false);
-  posts.length = 0;
-  await act(async () => { btn.click(); await sleep(10); });
-  expect(posts.map((p) => p.url)).toContain("/api/assistant/new");
-  expect(isNewConversationKey({ key: "O", metaKey: true, ctrlKey: false, shiftKey: true, altKey: false })).toBe(true);
-  expect(isNewConversationKey({ key: "o", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false })).toBe(false);
-  posts.length = 0;
-  await act(async () => { window.dispatchEvent(new (window as any).KeyboardEvent("keydown", { key: "O", metaKey: true, shiftKey: true })); await sleep(10); });
-  expect(posts.map((p) => p.url)).toContain("/api/assistant/new");
+  expect(root.querySelector('[data-key="o2"]')!.textContent).toContain("旧任务办完了");
+
+  // 点「新开事卡」展开编辑器，再点侧栏「主对话」派发 nx-assistant-home 立即收起编辑器回到默认卡片墙首页
+  await act(async () => { (root.querySelector('[data-act="new-card"]') as HTMLButtonElement).click(); await sleep(0); });
+  expect(root.querySelector(".nx-bento-composer")).not.toBeNull();
+  await act(async () => { window.dispatchEvent(new (window as any).CustomEvent("nx-assistant-home")); await sleep(0); });
+  expect(root.querySelector(".nx-bento-composer")).toBeNull();
+
   render(null, root);
-  CUR = { messages: [...CUR.messages, { id: "dv2", role: "assistant", text: "—— 新对话 ——", ts: "2026-11-08T10:00:00Z", divider: true }] };
-  const root2 = document.createElement("div"); document.body.appendChild(root2);
-  await act(() => render(h(AssistantView, { itemId: "assistant" }), root2));
-  const { pollAssistant } = await import("./store.ts");
-  await act(async () => { await pollAssistant(); await sleep(0); });
-  expect((root2.querySelector('[data-act="new-conversation"]') as HTMLButtonElement).disabled).toBe(true);   // 刚开过，不再重复开
-  expect(root2.querySelectorAll(".nx-as-block").length).toBe(0);
-  render(null, root2);
   CUR = ST;
 });
 

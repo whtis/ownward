@@ -289,3 +289,26 @@ describe("事件归档压缩", () => {
     expect(statSync(join(r, "runner", "events.jsonl")).ino).toBe(before.ino);   // 没重写
   });
 });
+
+describe("RunnerEventJournal.eventsForCommand 增量命令索引", () => {
+  test("按 commandId 与 afterSequence 增量读取；换 inode 或追加损坏仍 fail-closed", () => {
+    const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r);
+    const c1 = command("cmd-a"), c2 = command("cmd-b");
+    commands.accept(c1); commands.accept(c2);
+    expect(events.eventsForCommand("cmd-a", 0)).toEqual([]);
+    events.append({ eventId: "a-1", type: "started", at: "2026-01-01T00:00:00.000Z", commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: c1.providerId });
+    events.append({ eventId: "b-1", type: "started", at: "2026-01-01T00:00:01.000Z", commandId: c2.commandId, runId: c2.runId, sessionId: c2.sessionId, providerId: c2.providerId });
+    events.append({ eventId: "a-2", type: "delta", at: "2026-01-01T00:00:02.000Z", commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: c1.providerId, payload: "hi" });
+    expect(events.eventsForCommand("cmd-a", 0).map((e) => e.eventId)).toEqual(["a-1", "a-2"]);
+    expect(events.eventsForCommand("cmd-a", 1).map((e) => e.eventId)).toEqual(["a-2"]);
+    expect(events.eventsForCommand("cmd-a", 2)).toEqual([]);
+    expect(events.eventsForCommand("cmd-b", 0).map((e) => e.eventId)).toEqual(["b-1"]);
+    expect(events.eventsForCommand("cmd-missing", 0)).toEqual([]);
+    // 原地继续追加：增量续算立即可见
+    events.append({ eventId: "a-3", type: "completed", at: "2026-01-01T00:00:03.000Z", commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: c1.providerId });
+    expect(events.eventsForCommand("cmd-a", 2).map((e) => e.eventId)).toEqual(["a-3"]);
+    // 绕过 append 直接写入损坏行：必须 fail-closed
+    appendFileSync(join(r, "runner", "events.jsonl"), JSON.stringify({ schemaVersion: 1, eventId: "bad-1", sequence: 99, type: "started", at: "2026-01-01T00:00:04.000Z", commandId: c2.commandId, runId: c2.runId, sessionId: c2.sessionId, providerId: c2.providerId }) + "\n");
+    expect(() => new RunnerEventJournal(r).eventsForCommand("cmd-a", 0)).toThrow(/损坏/);
+  });
+});

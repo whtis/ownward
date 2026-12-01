@@ -100,14 +100,24 @@ final class AssistantStore {
         if notice == nil { notice = tr("已重发", "Resent") }
     }
 
-    func markSeen(_ ids: [String]) async {
+    func markSeenSilent(_ ids: [String]) async {
         guard !ids.isEmpty else { return }
+        _ = try? await client.workItemsSeen(ids: ids)
+        await refresh()
+    }
+
+    func archive(threadId: String, archived: Bool, unreadIds: [String] = []) async {
+        if archived && !unreadIds.isEmpty {
+            _ = try? await client.workItemsSeen(ids: unreadIds)
+        }
         do {
-            _ = try await client.workItemsSeen(ids: ids)
-            Haptics.success()
-            notice = tr("已标为已读", "Marked as read")
-        } catch let e as ApiError where e.errorCode == "WORK_ITEM_GONE" {
-            notice = tr("已标为已读", "Marked as read")
+            let r = try await client.assistantArchive(threadId: threadId, archived: archived)
+            if !r.ok {
+                notice = r.msg.isEmpty ? tr("操作失败", "Action failed") : r.msg
+                Haptics.error()
+            } else {
+                Haptics.success()
+            }
         } catch {
             notice = error.userMessage
             Haptics.error()
@@ -164,7 +174,7 @@ struct AssistantView: View {
         let bento = st.map { splitBentoThreads(shown, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantBentoGroups(active: [], settled: [])
         let focusInSettled = !focusKey.isEmpty && bento.settled.contains { $0.key == focusKey }
         let continuingInSettled = continuingKey.map { ck in bento.settled.contains { $0.key == ck } } ?? false
-        let settledVisible = bento.active.isEmpty || filter != .all || showSettled || focusInSettled || continuingInSettled
+        let settledVisible = filter != .all || showSettled || focusInSettled || continuingInSettled
         let showNewEditor = showNewCard || (st != nil && threads.isEmpty)
 
         func isExpanded(_ g: AssistantThread) -> Bool {
@@ -299,6 +309,10 @@ struct AssistantView: View {
                                 onToggleExpand: { pinOpen in
                                     let cur = isExpanded(g)
                                     let next = pinOpen ? true : !cur
+                                    if next {
+                                        let ids = unreadBoardIds(for: g)
+                                        if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
+                                    }
                                     withOWAnimation(.snappy) {
                                         expandedKeys[g.key] = next
                                         if !next && continuingKey == g.key { continuingKey = nil }
@@ -306,6 +320,8 @@ struct AssistantView: View {
                                 },
                                 onStartContinue: {
                                     Haptics.tap()
+                                    let ids = unreadBoardIds(for: g)
+                                    if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
                                     showNewCard = false
                                     withOWAnimation(.snappy) {
                                         expandedKeys[g.key] = true
@@ -336,8 +352,21 @@ struct AssistantView: View {
                                         }
                                     }
                                 },
-                                onMarkSeen: { ids in Task { await store.markSeen(ids) } },
-                                openItem: openItem,
+                                onArchive: { archived in
+                                    if archived {
+                                        withOWAnimation(.snappy) {
+                                            expandedKeys[g.key] = false
+                                            if continuingKey == g.key { continuingKey = nil }
+                                        }
+                                    }
+                                    let ids = archived ? unreadBoardIds(for: g) : []
+                                    Task { await store.archive(threadId: g.key, archived: archived, unreadIds: ids) }
+                                },
+                                openItem: { id in
+                                    let ids = unreadBoardIds(for: g)
+                                    if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
+                                    openItem(id)
+                                },
                                 openDispatch: openDispatch,
                                 choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
                                 resend: { m in Task { await store.resend(m) } }
@@ -345,7 +374,13 @@ struct AssistantView: View {
                             .id(g.key)
                         }
 
-                        if !bento.settled.isEmpty && !bento.active.isEmpty && filter == .all {
+                        if bento.active.isEmpty && !bento.settled.isEmpty && filter == .all {
+                            Text(tr("案头已清空，需要时点「新开事卡」或展开下方已收口记录", "Desk cleared — tap New card or expand settled items below"))
+                                .caption()
+                                .padding(.horizontal, 16).padding(.vertical, 10)
+                        }
+
+                        if !bento.settled.isEmpty && filter == .all {
                             Button {
                                 Haptics.tap()
                                 withOWAnimation(.snappy) { showSettled.toggle() }
@@ -421,7 +456,9 @@ struct AssistantView: View {
                                             }
                                         }
                                     },
-                                    onMarkSeen: { ids in Task { await store.markSeen(ids) } },
+                                    onArchive: { archived in
+                                        Task { await store.archive(threadId: g.key, archived: archived) }
+                                    },
                                     openItem: openItem,
                                     openDispatch: openDispatch,
                                     choose: { a, r in Task { await store.choose(askId: a, roleId: r) } },
@@ -667,7 +704,7 @@ private struct AssistantCardShell: View {
     let onStartContinue: () -> Void
     let onCancelContinue: () -> Void
     let onSendReply: () -> Void
-    let onMarkSeen: ([String]) -> Void
+    let onArchive: (_ archived: Bool) -> Void
     let openItem: (String) -> Void
     let openDispatch: () -> Void
     let choose: (_ askId: String, _ roleId: String) -> Void
@@ -679,6 +716,8 @@ private struct AssistantCardShell: View {
         let title = threadBriefTitle(g)
         let role = threadPrimaryRole(g)
         let latestDispatch = g.items.last(where: { $0.dispatch != nil })?.dispatch
+        let archived = isThreadArchived(g, st)
+        let canArchive = !archived && (state.key == .done || state.key == .bad)
 
         if !expanded {
             VStack(alignment: .leading, spacing: 8) {
@@ -721,15 +760,21 @@ private struct AssistantCardShell: View {
                             .background(OW.surface2, in: Capsule())
                     }
                     Spacer()
-                    if !unreadIds.isEmpty {
+                    if canArchive {
                         Button {
                             Haptics.tap()
-                            onMarkSeen(unreadIds)
+                            onArchive(true)
                         } label: {
-                            Label(tr("标为已读", "Mark as read"), systemImage: "checkmark.circle")
+                            Label(tr("完成", "Done"), systemImage: "checkmark.circle")
                                 .font(.owLabelS).foregroundStyle(OW.success)
                         }
                         .buttonStyle(.borderless)
+                    } else if archived {
+                        Button(tr("放回案头", "Restore")) {
+                            Haptics.tap()
+                            onArchive(false)
+                        }
+                        .font(.owLabelS).buttonStyle(.borderless)
                     }
                     if g.user != nil {
                         Button(tr("接着说", "Follow up")) { onStartContinue() }
@@ -843,15 +888,21 @@ private struct AssistantCardShell: View {
                             .font(.owLabelS).buttonStyle(.borderless)
                     }
                     Spacer()
-                    if !unreadIds.isEmpty {
+                    if canArchive {
                         Button {
                             Haptics.tap()
-                            onMarkSeen(unreadIds)
+                            onArchive(true)
                         } label: {
-                            Label(tr("标为已读", "Mark as read"), systemImage: "checkmark.circle")
+                            Label(tr("完成", "Done"), systemImage: "checkmark.circle")
                                 .font(.owLabelS).foregroundStyle(OW.success)
                         }
                         .buttonStyle(.borderless)
+                    } else if archived {
+                        Button(tr("放回案头", "Restore")) {
+                            Haptics.tap()
+                            onArchive(false)
+                        }
+                        .font(.owLabelS).buttonStyle(.borderless)
                     }
                 }
                 .padding(.top, 2)

@@ -90,6 +90,27 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(s.ctxWindow).toBe(1_000_000);
   });
 
+  test("request 级 0 用量不抹平已观测 ctxTokens；压缩成功或 /new 切换 nativeRef 后清零旧观测", () => {
+    const s1 = project([
+      { type: "usage", body: { scope: "request", inputTokens: 0, outputTokens: 0, contextTokens: 0 } },
+      { type: "usage", body: { scope: "request", inputTokens: 180_000, outputTokens: 20, contextTokens: 180_000 } },
+      { type: "usage", body: { scope: "request", inputTokens: 0, outputTokens: 0, contextTokens: 0 } },
+    ]);
+    expect(s1.ctxTokens).toBe(180_000);
+    // 后续更小的真实正值允许正常下调（例如压缩后下一轮）
+    const s2 = project([
+      { type: "usage", body: { scope: "request", contextTokens: 240_000 } },
+      { type: "provider-notice", body: { category: "compact_ok" } },
+    ]);
+    expect(s2.ctxTokens).toBeUndefined();
+    const s3 = project([
+      { type: "session-updated", body: { nativeRef: "n1" } },
+      { type: "usage", body: { scope: "request", contextTokens: 240_000 } },
+      { type: "session-updated", body: { nativeRef: null } },
+    ]);
+    expect(s3.ctxTokens).toBeUndefined();
+  });
+
   test("turn 级 usage 不带 contextWindow（旧 CLI）时 state 不出 ctxWindow 键，前端退回按模型估算", () => {
     const s = project([{ type: "usage", body: { scope: "turn", inputTokens: 10, outputTokens: 1, contextTokens: 10 } }]);
     expect("ctxWindow" in s).toBe(false);

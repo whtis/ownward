@@ -23,7 +23,6 @@ export const SHORTCUTS: [keys: string, what: string][] = [
   ["⌘1 / Ctrl+1", "窄窗口里开关列表抽屉"],
   ["⌘J / Ctrl+J", "开关面板"],
   ["N", "新建"],
-  ["⌘⇧O / Ctrl+Shift+O", "主助手里开新对话（输入框里打 /new 同效）"],
   ["c", "新建（同 N）"],
   ["g w", "去「工作」"],
   ["g t", "去「今日」"],

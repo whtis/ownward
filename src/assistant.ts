@@ -286,6 +286,45 @@ export function assistantImageFile(msgId: string, index: number, root = DATA): {
 
 // ---- 落盘 ----
 const threadFile = (root = DATA) => join(root, "assistant", "thread.jsonl");
+const archivedFile = (root = DATA) => join(root, "assistant", "archived.json");
+export function readArchivedThreads(root = DATA): Record<string, string> {
+  const f = archivedFile(root);
+  if (!existsSync(f)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(f, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof k === "string" && k && typeof v === "string" && v) out[k] = v;
+    }
+    return out;
+  } catch { return {}; }
+}
+export function setThreadArchived(threadId: string, archived = true, root = DATA): { ok: boolean; threadId: string; archived: boolean; archivedAt?: string; msg: string } {
+  const id = String(threadId || "").trim();
+  if (!id || !/^[\w.:-]{1,128}$/.test(id)) return { ok: false, threadId: id, archived, msg: "无效的卡片 ID" };
+  const map = readArchivedThreads(root);
+  let archivedAt: string | undefined;
+  if (archived) {
+    // 取当前时间与该卡片最新消息时间的较大值，避免时钟轻微偏移导致立刻被判为复活
+    const all = readThread(root);
+    const { rootOf } = threadParents(all);
+    let maxTs = now();
+    for (const m of all) {
+      if (m.divider) continue;
+      const k = m.role === "user" ? m.id : m.replyTo || m.id;
+      if (rootOf(k) === id && m.ts && m.ts > maxTs) maxTs = m.ts;
+    }
+    archivedAt = maxTs;
+    map[id] = archivedAt;
+  } else {
+    delete map[id];
+  }
+  ensureDir(join(root, "assistant"));
+  writeFileSync(archivedFile(root), JSON.stringify(map, null, 2) + "\n", { mode: 0o600 });
+  notifyWorkChanged("assistant");
+  return { ok: true, threadId: id, archived, ...(archivedAt ? { archivedAt } : {}), msg: archived ? "已收口" : "已放回案头" };
+}
 export function readThread(root = DATA): AssistantMsg[] {
   const f = threadFile(root);
   if (!existsSync(f)) return [];
@@ -439,8 +478,10 @@ export function assistantState(limit = 200) {
     if (live) return clipPayload({ ...m, roleProposal: live, text: roleProposalText(live) });
     return { ...m, roleProposal: undefined, error: true, text: "角色建议暂时读不到，请刷新页面。" };
   });
+  const archivedThreads = readArchivedThreads();
   return {
     ...s, name: assistantName(), messages,
+    ...(Object.keys(archivedThreads).length ? { archivedThreads } : {}),
     /** 实际生效的路径：配置是 session 且主会话这次能用 = session；配置成 simple、或上一句发给主会话失败了 = simple */
     mode: (sessionModeConfigured() && !orgFailure ? "session" : "simple") as "session" | "simple",
     /** 主会话问角色的「了解情况」（consult-ledger.ts），新的在前 */
@@ -762,67 +803,78 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
 const errText = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/\s+/g, " ").slice(0, 200);
 
 let reportSweeping = false;
-/** 扫一遍派出去还没带回结论的任务（daemon 定时跑）。电平触发：daemon 重启后接着扫，不会漏；一条派发只带回一次。
+let reportSweepDirty = false;
+/** 扫一遍派出去还没带回结论的任务（daemon 定时跑 + 任务终态事件驱动）。电平触发：daemon 重启后接着扫，不会漏；一条派发只带回一次。
  *  判定和主会话是同一份（command-report.ts）：看那条命令的终态，不看消息时间戳 */
 export async function sweepAssistantReports(injected?: CommandDeps, root = DATA, nowMs = Date.now()): Promise<number> {
-  if (reportSweeping) return 0;
+  const auto = !injected && root === DATA;
+  if (reportSweeping) { if (auto) reportSweepDirty = true; return 0; }
   reportSweeping = true;
   let added = 0;
   try {
-    let deps = injected;
-    const getDeps = async () => (deps ??= await realCommandDeps(root));
-    // 主会话的在途：重启后第一次巡检先按 bridge 找回来（测试注入 deps 时不自动找，由用例显式调 recoverOrgPending）
-    if (!injected && !orgRecovered.has(root)) await recoverOrgPending(await getDeps(), root, nowMs);
-    if (orgSet(root).size) added += await sweepOrgMainTurns(await getDeps(), root, nowMs);
-    added += await sweepStrayCards(getDeps, root, nowMs);
-    added += await sweepStrayAsks(getDeps, root, nowMs);
-    const candidates = await sweepRoleProposals(root, nowMs).catch((e) => { log(`assistant: 核对角色建议失败 ${errText(e)}`); return []; });
-    const all = readThread(root);
-    const proposalIds = new Set(all.flatMap((m) => m.roleProposal ? [m.roleProposal.id] : []));
-    const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
-    for (const { proposal, at } of candidates) {
-      const user = users.get(proposal.id);
-      if (!user || proposalIds.has(proposal.id) || orgSet(root).has(proposal.id)) continue;
-      reply(roleProposalMessage(proposal, at), user.origin, root);
-      added++;
-    }
-    const reported = new Set(all.map((m) => m.reportFor).filter(Boolean));
-    const open = all.filter((d) => d.dispatch && !reported.has(d.id) && nowMs - (Date.parse(d.ts) || 0) <= REPORT_MAX_AGE_MS);
-    if (!open.length) return added;   // 绝大多数时候没有在途的，不用碰会话和 journal
-    const byId = new Map(all.map((m) => [m.id, m]));
-    // 主会话派的：结论已由 sweepRequests 按命令终态写进台账，这里只投影（一条请求只带回一次）
-    const viaLedger = open.filter((d) => d.dispatch!.requestId), direct = open.filter((d) => !d.dispatch!.requestId);
-    if (viaLedger.length) {
-      const ledger = new Map(readLedger(root).map((r) => [r.id, r]));
-      for (const d of viaLedger) {
-        const r = ledger.get(d.dispatch!.requestId!);
-        if (!r?.outcome) continue;
-        const { taskId, roleName, project } = d.dispatch!;
-        reply({
-          id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report || "", replyTo: d.replyTo, reportFor: d.id,
-          report: { taskId, roleName, project, outcome: r.outcome, ...(r.truncated ? { truncated: true } : {}) },
-        }, d.replyTo ? byId.get(d.replyTo)?.origin : undefined, root);
-        added++;
-      }
-    }
-    if (!direct.length) return added;
-    const tasks = (await getDeps()).tasks();
-    for (const d of direct) {
-      const { taskId, roleName, project, mode, mutationId } = d.dispatch!;
-      const t = tasks.find((x) => x.id === taskId);
-      // 升级前追加的那句没有记命令身份，对不上是哪一轮：如实说，不拿别的轮次充数
-      const id = mutationId ?? (mode === "new" ? `dispatch:${taskId}` : "");
-      const r = !t ? { outcome: "failed" as const, report: "这个任务已经不在了，结果带不回来。" }
-        : !id ? { outcome: "unknown" as const, report: "这句是升级前追加的，分不清哪一轮是它的结果，去任务里看看。" }
-        : await judgeCommand(await getDeps(), t, id, nowMs - (Date.parse(d.ts) || 0));
-      if (!r) continue;
+    do {
+      if (auto) reportSweepDirty = false;
+      added += await sweepAssistantReportsOnce(injected, root, auto ? Date.now() : nowMs);
+    } while (auto && reportSweepDirty);
+  } finally { reportSweeping = false; }
+  return added;
+}
+
+async function sweepAssistantReportsOnce(injected?: CommandDeps, root = DATA, nowMs = Date.now()): Promise<number> {
+  let added = 0;
+  let deps = injected;
+  const getDeps = async () => (deps ??= await realCommandDeps(root));
+  // 主会话的在途：重启后第一次巡检先按 bridge 找回来（测试注入 deps 时不自动找，由用例显式调 recoverOrgPending）
+  if (!injected && !orgRecovered.has(root)) await recoverOrgPending(await getDeps(), root, nowMs);
+  if (orgSet(root).size) added += await sweepOrgMainTurns(await getDeps(), root, nowMs);
+  added += await sweepStrayCards(getDeps, root, nowMs);
+  added += await sweepStrayAsks(getDeps, root, nowMs);
+  const candidates = await sweepRoleProposals(root, nowMs).catch((e) => { log(`assistant: 核对角色建议失败 ${errText(e)}`); return []; });
+  const all = readThread(root);
+  const proposalIds = new Set(all.flatMap((m) => m.roleProposal ? [m.roleProposal.id] : []));
+  const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
+  for (const { proposal, at } of candidates) {
+    const user = users.get(proposal.id);
+    if (!user || proposalIds.has(proposal.id) || orgSet(root).has(proposal.id)) continue;
+    reply(roleProposalMessage(proposal, at), user.origin, root);
+    added++;
+  }
+  const reported = new Set(all.map((m) => m.reportFor).filter(Boolean));
+  const open = all.filter((d) => d.dispatch && !reported.has(d.id) && nowMs - (Date.parse(d.ts) || 0) <= REPORT_MAX_AGE_MS);
+  if (!open.length) return added;   // 绝大多数时候没有在途的，不用碰会话和 journal
+  const byId = new Map(all.map((m) => [m.id, m]));
+  // 主会话派的：结论已由 sweepRequests 按命令终态写进台账，这里只投影（一条请求只带回一次）
+  const viaLedger = open.filter((d) => d.dispatch!.requestId), direct = open.filter((d) => !d.dispatch!.requestId);
+  if (viaLedger.length) {
+    const ledger = new Map(readLedger(root).map((r) => [r.id, r]));
+    for (const d of viaLedger) {
+      const r = ledger.get(d.dispatch!.requestId!);
+      if (!r?.outcome) continue;
+      const { taskId, roleName, project } = d.dispatch!;
       reply({
-        id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report, replyTo: d.replyTo, reportFor: d.id,
-        report: { taskId, roleName, project, outcome: r.outcome, ...("truncated" in r && r.truncated ? { truncated: true } : {}) },
+        id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report || "", replyTo: d.replyTo, reportFor: d.id,
+        report: { taskId, roleName, project, outcome: r.outcome, ...(r.truncated ? { truncated: true } : {}) },
       }, d.replyTo ? byId.get(d.replyTo)?.origin : undefined, root);
       added++;
     }
-  } finally { reportSweeping = false; }
+  }
+  if (!direct.length) return added;
+  const tasks = (await getDeps()).tasks();
+  for (const d of direct) {
+    const { taskId, roleName, project, mode, mutationId } = d.dispatch!;
+    const t = tasks.find((x) => x.id === taskId);
+    // 升级前追加的那句没有记命令身份，对不上是哪一轮：如实说，不拿别的轮次充数
+    const id = mutationId ?? (mode === "new" ? `dispatch:${taskId}` : "");
+    const r = !t ? { outcome: "failed" as const, report: "这个任务已经不在了，结果带不回来。" }
+      : !id ? { outcome: "unknown" as const, report: "这句是升级前追加的，分不清哪一轮是它的结果，去任务里看看。" }
+      : await judgeCommand(await getDeps(), t, id, nowMs - (Date.parse(d.ts) || 0));
+    if (!r) continue;
+    reply({
+      id: newId(), role: "assistant", ts: new Date(nowMs).toISOString(), text: r.report, replyTo: d.replyTo, reportFor: d.id,
+      report: { taskId, roleName, project, outcome: r.outcome, ...("truncated" in r && r.truncated ? { truncated: true } : {}) },
+    }, d.replyTo ? byId.get(d.replyTo)?.origin : undefined, root);
+    added++;
+  }
   return added;
 }
 

@@ -277,7 +277,7 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
 export class RunnerAgentStateProjector {
   private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
-  private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
+  private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
   constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = 6000) {
     this.messages.push(...structuredClone(initial));
     for (const m of initial) if (m.askUser?.id) this.seenAskToolIds.add(m.askUser.id);
@@ -297,15 +297,26 @@ export class RunnerAgentStateProjector {
       if (isTurn) this.progressed.add(event.commandId);
     }
     else if (event.type === "message-completed") { this.applyMessage(body, event.at, event.commandId); if (isTurn) this.progressed.add(event.commandId); }
-    else if (event.type === "provider-notice") { if (body?.category === "background_waiting") this.awaitingBackground = true; this.applyNotice(body, event.at, event.commandId); }
+    else if (event.type === "provider-notice") {
+      if (body?.category === "background_waiting") this.awaitingBackground = true;
+      // 压缩成功后清空旧的上下文占用观测，直到下一轮真实请求报出新占用，避免旧值滞留触发误压或界面停在 98%
+      if (body?.category === "compact_ok") this.ctxTokens = 0;
+      this.applyNotice(body, event.at, event.commandId);
+    }
     else if (event.type === "session-updated" && body && typeof body === "object") {
       if (Array.isArray(body.commands)) this.commands = body.commands.filter((c: unknown): c is string => typeof c === "string").slice(0, 300);
       if (typeof body.model === "string" && body.model) this.model = body.model;
+      if (body.nativeRef === null) { this.lastNativeRef = undefined; this.ctxTokens = 0; }
+      else if (typeof body.nativeRef === "string" && body.nativeRef) {
+        if (this.lastNativeRef && this.lastNativeRef !== body.nativeRef) this.ctxTokens = 0;
+        this.lastNativeRef = body.nativeRef;
+      }
     }
     else if (event.type === "approval-requested") this.pending.push(pendingView(event.approvalRequestId, body, event.at));
     else if (event.type === "usage" && body && typeof body === "object") {
-      // ctx 占用只认 request 级 usage（assistant 帧单次；turn 级是整轮聚合，拿它会算出 274%——SELF.md 血泪）
-      if (body.scope === "request" && Number.isFinite(body.contextTokens)) this.ctxTokens = body.contextTokens;
+      // ctx 占用只认 request 级正值（assistant / message_delta 单次；兼容网关流式首块常报 0，绝不能拿 0 把已观测上下文抹回 0；
+      // turn 级是整轮聚合，拿它会算出 274%——SELF.md 血泪）
+      if (body.scope === "request" && Number.isFinite(body.contextTokens) && body.contextTokens > 0) this.ctxTokens = body.contextTokens;
       // 窗口大小只有 turn 级（result 帧的 modelUsage）才带：没它前端只能按模型名猜，1M 窗口的模型会被按 200k 算出 300%
       if (body.scope === "turn" && Number.isFinite(body.contextWindow) && body.contextWindow > 0) this.ctxWindow = body.contextWindow;
       // turn 级累计出 legacy 别名（input/output/total）：web 的 token pill 和安卓的信息面板
