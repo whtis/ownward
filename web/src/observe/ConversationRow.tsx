@@ -29,7 +29,7 @@ export function ConversationRow({ r, on, onOpen = open }: { r: AllRow; on: boole
     : r.kind === "assistant" ? <RoleAv name={assistantInitial()} kind="assistant" size={32} />
     : <RoleAv name={r.who} color={roleColor(undefined, r.project)} size={32} />;
   return (
-    <div class="nx-row" role="option" aria-selected={on} aria-current={on ? "true" : undefined} tabIndex={0} data-on={on ? "true" : undefined} data-kind={r.kind}
+    <div class="nx-row" role="option" aria-selected={on} aria-current={on ? "true" : undefined} tabIndex={0} data-on={on ? "true" : undefined} data-kind={r.kind} data-observation-id={r.kind === "cc" ? r.key : undefined}
       onClick={() => onOpen(r)} onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onOpen(r); } }}>
       {av}
       <div class="nx-row-body">

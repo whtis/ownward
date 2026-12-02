@@ -18,8 +18,32 @@ enum Config {
         return args[i + 1]
     }
 
+    // The LaunchAgent owns its config root and optional overlay. Read only the
+    // dashboard port so a Finder relaunch can reconnect to a source installation.
+    static let servicePort: Int = {
+        let env = ProcessInfo.processInfo.environment
+        let home = env["HOME"] ?? NSHomeDirectory()
+        let label = env["OWNWARD_DAEMON_LABEL"] ?? "ai.ownward.v4.daemon"
+        let plist = URL(fileURLWithPath: home).appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        guard let job = NSDictionary(contentsOf: plist) as? [String: Any],
+              let vars = job["EnvironmentVariables"] as? [String: String],
+              let source = job["WorkingDirectory"] as? String else {
+            return Int(env["OWNWARD_DASHBOARD_PORT"] ?? "") ?? 4517
+        }
+        let configRoot = vars["OWNWARD_CONFIG_ROOT"] ?? source
+        let local = URL(fileURLWithPath: configRoot).appendingPathComponent("config.json").path
+        for file in [vars["OWNWARD_CONFIG_OVERLAY"], vars["OWNWARD_V4_OVERLAY"], local].compactMap({ $0 }) {
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: (file as NSString).expandingTildeInPath)),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let dashboard = json["dashboard"] as? [String: Any],
+                  let port = dashboard["port"] as? Int, (1...65535).contains(port) else { continue }
+            return port
+        }
+        return 4517
+    }()
+
     static let base: URL = {
-        let raw = arg("--url") ?? UserDefaults.standard.string(forKey: "url") ?? "http://127.0.0.1:4517"
+        let raw = arg("--url") ?? UserDefaults.standard.string(forKey: "url") ?? "http://127.0.0.1:\(servicePort)"
         return URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw) ?? URL(string: "http://127.0.0.1:4517")!
     }()
 
@@ -104,6 +128,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
             window.center()
         }
 
+        NotificationCenter.default.addObserver(self, selector: #selector(setupProgress), name: DesktopSetup.updated, object: nil)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -130,6 +155,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     func load(_ url: URL) {
         pendingURL = url
+        let setup = DesktopSetup.shared
+        if DesktopSetup.isLocal && (setup.holdsWorkbench || (setup.needsUpgrade && !setup.attemptedUpgrade)) {
+            startRetry()
+            setup.start()
+            setupProgress()
+            return
+        }
         webView.load(URLRequest(url: url))
     }
 
@@ -144,7 +176,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     // MARK: 菜单动作（经响应链落到当前窗口）
 
     @objc func reloadPage(_ sender: Any?) {
-        if retryTimer != nil, let u = pendingURL { load(u) } else { webView.reload() }
+        if retryTimer != nil, let u = pendingURL { DesktopSetup.shared.retry(); load(u) } else { webView.reload() }
     }
     @objc func goBackPage(_ sender: Any?) { webView.goBack() }
     @objc func goForwardPage(_ sender: Any?) { webView.goForward() }
@@ -195,6 +227,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         if action.shouldPerformDownload { decisionHandler(.download); return }
         guard let url = action.request.url, let scheme = url.scheme?.lowercased() else { decisionHandler(.allow); return }
+        if scheme == "ownward-setup" {
+            decisionHandler(.cancel)
+            if webView.url?.scheme == "about" && retryTimer != nil { reloadPage(nil) }
+            return
+        }
         if scheme == "about" || Config.sameOrigin(url) { decisionHandler(.allow); return }
         // blob: / data: 只给内嵌和下载用（下载在上面已经分走）：不许整页换成一段来路不明的 HTML，挂着 Ownward 的标题栏
         if scheme == "blob" || scheme == "data" { decisionHandler(action.targetFrame?.isMainFrame ?? true ? .cancel : .allow); return }
@@ -215,7 +252,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let u = webView.url, Config.sameOrigin(u) { stopRetry(); onFirstLoad?(self); onFirstLoad = nil }
+        guard let url = webView.url, Config.sameOrigin(url) else { return }
+        if DesktopSetup.isLocal && DesktopSetup.shared.holdsWorkbench {
+            startRetry()
+            setupProgress()
+            return
+        }
+        stopRetry()
+        DesktopSetup.shared.connected()
+        onFirstLoad?(self)
+        onFirstLoad = nil
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { handleLoadError(error) }
@@ -227,11 +273,27 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
         if e.domain == "WebKitErrorDomain" && e.code == 102 { return }   // 帧加载被打断（转成下载等），不是连不上
         let unreachable = e.domain == NSURLErrorDomain && [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorNotConnectedToInternet].contains(e.code)
+        if unreachable && DesktopSetup.isLocal {
+            startRetry()
+            DesktopSetup.shared.start()
+            setupProgress()
+            return
+        }
         showOffline(unreachable ? "Ownward 没在运行，或正在重启" : "页面没载进来：\(e.localizedDescription)", detail: Config.base.absoluteString)
         startRetry()
     }
 
-    private func showOffline(_ title: String, detail: String) {
+    @objc private func setupProgress() {
+        guard retryTimer != nil && DesktopSetup.isLocal else { return }
+        switch DesktopSetup.shared.phase {
+        case .idle: break
+        case .running(let step): showOffline("正在初始化 Ownward", detail: step, progress: true)
+        case .finished: showOffline("服务已启动", detail: "正在连接本机工作台…", progress: true)
+        case .failed(let detail): showOffline("本机服务启动失败", detail: detail, retry: true)
+        }
+    }
+
+    private func showOffline(_ title: String, detail: String, progress: Bool = false, retry: Bool = false) {
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") }
         let html = """
         <!doctype html><meta charset="utf-8"><title>Ownward</title>
@@ -243,8 +305,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
           h1 { font-size: 17px; font-weight: 600; margin: 0; } p { margin: 0; color: var(--dim); }
           code { font: 12px ui-monospace, Menlo, monospace; }
         </style>
-        <main><h1>\(esc(title))</h1><p>连上就自动回到刚才那页（每 2 秒试一次）。</p><p><code>\(esc(detail))</code></p>
-        <p>没在跑的话：<code>launchctl kickstart -k gui/$(id -u)/ai.ownward.v4.daemon</code></p></main>
+        <main><h1>\(esc(title))</h1><p>\(esc(detail))</p>
+        \(progress ? "<p><progress aria-label='初始化进度'></progress></p>" : "")
+        \(retry ? "<p><a href='ownward-setup:retry'>重试</a></p>" : "")
+        </main>
         """
         webView.loadHTMLString(html, baseURL: nil)
     }
@@ -257,14 +321,19 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     }
     private func stopRetry() { retryTimer?.invalidate(); retryTimer = nil }
 
+    private var mayReconnect: Bool {
+        retryTimer != nil && !(DesktopSetup.isLocal && DesktopSetup.shared.holdsWorkbench)
+    }
+
     private func probe() {
+        guard mayReconnect else { return }
         var req = URLRequest(url: Config.url("/api/state"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
         req.httpMethod = "GET"
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
             guard let code = (resp as? HTTPURLResponse)?.statusCode, code < 500, let self else { return }
             DispatchQueue.main.async { [self] in
                 MainActor.assumeIsolated {
-                    guard self.retryTimer != nil else { return }
+                    guard self.mayReconnect else { return }
                     self.stopRetry()
                     self.load(self.pendingURL ?? Config.base)
                 }
@@ -560,22 +629,6 @@ final class Snapshot: NSObject, WKScriptMessageHandler {
                 print("eval: \(e.map { "error \($0.localizedDescription)" } ?? String(describing: r ?? "nil"))")
                 shoot()
             }
-        }
-    }
-}
-
-// MARK: - 入口
-
-@main
-enum OwnwardMain {
-    static func main() {
-        MainActor.assumeIsolated {
-            let app = NSApplication.shared
-            let delegate = AppDelegate()
-            AppDelegate.shared = delegate
-            app.delegate = delegate
-            app.setActivationPolicy(Snapshot.requested ? .accessory : .regular)
-            app.run()
         }
     }
 }

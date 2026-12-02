@@ -1,6 +1,7 @@
 package ai.ownward.app.ui
 
 import ai.ownward.app.R
+import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentRole
 import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.AskUserPick
@@ -256,9 +257,9 @@ fun AssistantScreen(
     var st by remember { mutableStateOf<AssistantState?>(null) }
     var work by remember { mutableStateOf<List<WorkItem>>(emptyList()) }
     var topics by remember { mutableStateOf<List<ai.ownward.app.data.TopicView>>(emptyList()) }
-    var activeEngine by remember { mutableStateOf<ai.ownward.app.data.ActiveEngineResponse?>(null) }
     var assistantName by remember { mutableStateOf("Ownward") }
-    var showEngineSheet by remember { mutableStateOf(false) }
+    var newEngine by rememberSaveable { mutableStateOf<ActiveEngineSpec?>(null) }
+    var replyEngines by rememberSaveable { mutableStateOf(mapOf<String, ActiveEngineSpec>()) }
     var error by remember { mutableStateOf<String?>(null) }
     var filter by rememberSaveable { mutableStateOf("all") }
     var showNewCard by rememberSaveable { mutableStateOf(false) }
@@ -276,7 +277,6 @@ fun AssistantScreen(
         try { st = client.assistant(); error = null } catch (e: Exception) { if (e is CancellationException) throw e; error = e.message }
         runCatching { client.workItems() }.onSuccess { work = it.items }
         runCatching { client.topics() }.onSuccess { topics = it.topics }
-        runCatching { client.activeEngine() }.getOrNull()?.takeIf { it.ok }?.let { activeEngine = it }
         runCatching { client.state() }.getOrNull()?.assistantName?.trim()?.takeIf { it.isNotEmpty() }?.let { assistantName = it }
     }
     Poller(key = "assistant") {
@@ -403,8 +403,9 @@ fun AssistantScreen(
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID())
+                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), engine = newEngine)
                 if (r.ok) {
+                    newEngine = null
                     newInput = ""
                     showNewCard = false
                     filter = "all"
@@ -417,14 +418,22 @@ fun AssistantScreen(
         }
     }
 
+    @Composable
+    fun ReplyEnginePicker(threadKey: String) {
+        DraftEnginePicker(client, replyEngines[threadKey]) { selected ->
+            replyEngines = if (selected == null) replyEngines - threadKey else replyEngines + (threadKey to selected)
+        }
+    }
+
     fun sendReply(threadKey: String) {
         val text = replyInput.trim()
         if (text.isEmpty() || sending) return
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = threadKey)
+                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = threadKey, engine = replyEngines[threadKey])
                 if (r.ok) {
+                    replyEngines = replyEngines - threadKey
                     replyInput = ""
                     continuingKey = null
                     expandedKeys = expandedKeys + (threadKey to true)
@@ -472,13 +481,11 @@ fun AssistantScreen(
             item(key = "hero") {
                 ShopkeeperHeroCard(
                     name = assistantName,
-                    engineLabel = globalEnginePillLabel(activeEngine),
                     counts = counts,
                     hasThreads = threads.isNotEmpty(),
                     filter = filter,
                     onFilter = { next -> filter = if (filter == next) "all" else next },
                     onClearFilter = { filter = "all" },
-                    onOpenEngine = { showEngineSheet = true },
                     onNewCard = {
                         continuingKey = null
                         showNewCard = true
@@ -495,6 +502,7 @@ fun AssistantScreen(
                         busy = sending,
                         canCollapse = threads.isNotEmpty(),
                         onClose = { showNewCard = false },
+                        enginePicker = { DraftEnginePicker(client, newEngine) { newEngine = it } },
                         onSend = ::sendNewCard,
                     )
                 }
@@ -570,6 +578,7 @@ fun AssistantScreen(
                             continuingKey = g.key
                         },
                         onCancelContinue = { continuingKey = null },
+                        enginePicker = { ReplyEnginePicker(g.key) },
                         onSendReply = { sendReply(g.key) },
                         onArchive = { archiveThread(g, it) },
                         onAnswer = { askId, text, picks ->
@@ -648,6 +657,7 @@ fun AssistantScreen(
                                 continuingKey = g.key
                             },
                             onCancelContinue = { continuingKey = null },
+                            enginePicker = { ReplyEnginePicker(g.key) },
                             onSendReply = { sendReply(g.key) },
                             onArchive = { archiveThread(g, it) },
                             onAnswer = { askId, text, picks ->
@@ -681,29 +691,18 @@ fun AssistantScreen(
         }
     }
 
-    if (showEngineSheet) {
-        EngineTupleSheet(
-            client = client,
-            mode = EngineSheetMode.GlobalDefault(
-                current = activeEngine,
-                onApplied = { activeEngine = it },
-            ),
-            onDismiss = { showEngineSheet = false },
-        )
-    }
+
 }
 
-/** 方案 B 掌柜迎宾头牌（Android）：阿柴徽章 + 今日状态台筛选 + 引擎切换 + 主按钮「＋ 新开事卡」 */
+/** 方案 B 掌柜迎宾头牌（Android）：阿柴徽章 + 今日状态台筛选 + 主按钮「＋ 新开事卡」 */
 @Composable
 private fun ShopkeeperHeroCard(
     name: String,
-    engineLabel: String,
     counts: AsHeroCounts,
     hasThreads: Boolean,
     filter: String,
     onFilter: (String) -> Unit,
     onClearFilter: () -> Unit,
-    onOpenEngine: () -> Unit,
     onNewCard: () -> Unit,
 ) {
     Surface(
@@ -742,19 +741,6 @@ private fun ShopkeeperHeroCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = ownwardColors.Surface2,
-                    modifier = Modifier.clickable(onClick = onOpenEngine),
-                ) {
-                    Text(
-                        "$engineLabel ▾",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                     )
                 }
             }
@@ -816,6 +802,7 @@ private fun InlineNewCardComposer(
     busy: Boolean,
     canCollapse: Boolean,
     onClose: () -> Unit,
+    enginePicker: @Composable () -> Unit,
     onSend: () -> Unit,
 ) {
     val canSend = !busy && input.trim().isNotEmpty()
@@ -829,6 +816,7 @@ private fun InlineNewCardComposer(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("新开一张事卡", "Start a new card"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.weight(1f))
+                enginePicker()
                 if (canCollapse) {
                     TextButton(onClick = onClose) { Text(tr("收起", "Close"), style = MaterialTheme.typography.labelSmall) }
                 }
@@ -887,6 +875,7 @@ private fun AsCardShell(
     onToggleExpand: (pinOpen: Boolean) -> Unit,
     onStartContinue: () -> Unit,
     onCancelContinue: () -> Unit,
+    enginePicker: @Composable () -> Unit,
     onSendReply: () -> Unit,
     onArchive: (Boolean) -> Unit,
     onAnswer: suspend (askId: String, text: String, picks: List<AskUserPick>) -> Boolean,
@@ -1046,6 +1035,7 @@ private fun AsCardShell(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("卡内追问", "In-card follow-up"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.weight(1f))
+                        enginePicker()
                         TextButton(onClick = onCancelContinue) { Text(tr("取消", "Cancel"), style = MaterialTheme.typography.labelSmall) }
                     }
                     Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

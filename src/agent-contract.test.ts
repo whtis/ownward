@@ -75,7 +75,7 @@ describe("legacy session disk reconciliation", () => {
 describe("server API and SSE wire contract", () => {
   test("core route names and event names are frozen", () => {
     expect(CORE_API_PATHS).toEqual(["/api/state", "/api/feed", "/api/tasks", "/api/events"]);
-    expect(SSE_EVENT_NAMES).toEqual(["state", "feed", "tasks", "inbox", "work", "decision"]);
+    expect(SSE_EVENT_NAMES).toEqual(["state", "feed", "tasks", "inbox", "work", "decision", "onboarding"]);
   });
 
   test("SSE frame used by server is valid and client subscribes to every event", () => {

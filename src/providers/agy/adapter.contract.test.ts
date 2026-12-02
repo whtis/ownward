@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { RunnerClient } from "../../runner/client.ts";
@@ -186,6 +186,31 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
 
+  test("noShell 会话在本机默认放行命令时仍拒绝原生命令，保留模型和 MCP", async () => {
+    const home = root(), cli = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(cli, { recursive: true });
+    const original = JSON.stringify({ model: "custom", toolPermission: "always-proceed", permissions: { allow: ["command(*)", "write_file(*)", "mcp(ownward/*)"] } });
+    writeFileSync(join(cli, "settings.json"), original);
+    const { data, server, client } = await fixture({}, { HOME: home });
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      const start = startBody("guarded", "ASK_PERM_CMD", "guarded");
+      const input = JSON.parse(start.input);
+      input.options.access = "bypass";
+      await client.request("submit", { ...start, input: JSON.stringify(input) });
+      const events = await waitTerminal(client, "guarded");
+      expect(events.at(-1)?.type).toBe("completed");
+      expect(events.some((e) => e.type === "approval-requested")).toBe(false);
+      expect(JSON.stringify(payloads(data, events))).toContain("denied-handled");
+      const tmp = join(data, "runner", "tmp"), dirs = readdirSync(tmp);
+      expect(dirs).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(tmp, dirs[0], "settings.json"), "utf8"))).toMatchObject({
+        model: "custom", toolPermission: "strict", permissions: { allow: ["mcp(ownward/*)"], ask: ["command(*)", "write_file(*)"] },
+      });
+      expect(readFileSync(join(cli, "settings.json"), "utf8")).toBe(original);
+    } finally { client.close(); server.stop(); }
+  });
   test("双向权限审批（string 类型 JSON-RPC id）支持批准并产出结构化测试验证结论，以及拒绝分支", async () => {
     const { data, server, client } = await fixture();
     try {

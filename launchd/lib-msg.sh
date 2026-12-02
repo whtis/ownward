@@ -26,6 +26,7 @@ ownward_build_launchd_path() {
     seen="${seen}${d}:"
     result="${result:+${result}:}${d}"
   }
+  if [ -n "${OWNWARD_BUN:-}" ]; then _ownward_add_path "$(dirname "$OWNWARD_BUN")"; fi
   _ownward_add_path "$HOME/.local/bin"
   _ownward_add_path "$HOME/.bun/bin"
   for dir in \

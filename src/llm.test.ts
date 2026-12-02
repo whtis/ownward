@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { isFailoverEligible, llmJson, parseJson, providerError, repairJsonLossless, reportFailover, runWithFailover, safeProviderReason, shouldNotifyFailover } from "./llm.ts";
+import { isFailoverEligible, llmJson, parseJson, providerError, queryProviderJson, repairJsonLossless, reportFailover, runWithFailover, safeProviderReason, shouldNotifyFailover } from "./llm.ts";
 import { cfg } from "./util.ts";
 
 /** 生产原话（daemon.log，2026-10-20 起 38 次，旧正则一次没认出来、0 次切到 codex） */
@@ -195,6 +195,29 @@ describe("llmJson：claude -p 撞 5 小时限额 → 切 codex 并通知", () =>
     expect(sends).toBe(1);
     expect(stored.llmFailoverNotice.at).toBe(new Date(now).toISOString());
   });
+});
+
+test("简化模式的单次模型和深度传到实际 CLI 参数", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ownward-turn-engine-"));
+  const bin = join(dir, "model"), previousLlm = cfg.llm, previousAgy = cfg.providers.agy;
+  writeFileSync(bin, `#!${process.execPath}
+const args = process.argv.slice(2);
+const output = JSON.stringify({ args });
+const i = args.indexOf("--output-last-message");
+if (i >= 0) await Bun.write(args[i + 1], output);
+else console.log(output);
+`, { mode: 0o755 });
+  try {
+    cfg.llm = { ...previousLlm, claudeBin: bin, codexBin: bin, codebuddyBin: bin };
+    cfg.providers.agy = { ...previousAgy, command: [bin] };
+    for (const provider of ["claude", "codebuddy", "codex", "agy"] as const) {
+      const result = await queryProviderJson(provider, "reply with JSON", { model: "selected-model", effort: "low" });
+      const args: string[] = result.value.args;
+      expect(args[args.indexOf(provider === "codex" ? "-m" : "--model") + 1]).toBe("selected-model");
+      if (provider === "codex") expect(args).toContain('model_reasoning_effort="low"');
+      else expect(args[args.indexOf("--effort") + 1]).toBe("low");
+    }
+  } finally { cfg.llm = previousLlm; cfg.providers.agy = previousAgy; rmSync(dir, { recursive: true, force: true }); }
 });
 
 describe("llmJson 解析：只做无损修复，截断输出一律 null", () => {

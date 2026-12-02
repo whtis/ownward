@@ -36,6 +36,8 @@ struct ClientWireTests {
         // POST /api/assistant/send → {"ok":true,"id":"mw23z397-vwknk","msg":"已收到"}；同 cid 重发回同一个 id；空文本 400 {"ok":false,"msg":"内容为空"}
         #expect(try wire(OwnwardClient.assistantSendBody(text: "手机端联调：看看日报编号", clientMutationId: "m-ios-1")) == #"{"clientMutationId":"m-ios-1","text":"手机端联调：看看日报编号"}"#)
         #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: nil)) == #"{"text":"x"}"#)
+        let engine = ActiveEngineSpec(provider: "codex", model: "m1", effort: "high")
+        #expect(try wire(OwnwardClient.assistantSendBody(text: "x", clientMutationId: nil, threadId: "card", engine: engine)) == #"{"engine":{"effort":"high","model":"m1","provider":"codex"},"text":"x","threadId":"card"}"#)
         #expect(try wire(OwnwardClient.assistantSendBody(text: "截短版", clientMutationId: "m-ios-2", resendOf: "u1")) == #"{"clientMutationId":"m-ios-2","resendOf":"u1","text":"截短版"}"#)
         // ask_user 卡「提交」：带 answers {askId, picks}；同一张卡再交回 {"ok":true,"id":"<原来那句>","msg":"这张卡已经答过了"}
         #expect(try wire(OwnwardClient.assistantSendBody(text: "我的选择：\n1. 范围？ → 只改网页", clientMutationId: "m-ios-3",

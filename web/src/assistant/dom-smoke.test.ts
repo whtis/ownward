@@ -540,3 +540,44 @@ test("单卡专注视图（itemId=as:<key>）：只渲染当前事卡的多轮�
     expect(posts.some((p) => p.url === "/api/assistant/archive" && p.body.threadId === "c1" && p.body.archived === true)).toBe(true);
   } finally { render(null, root); root.remove(); CUR = ST; }
 });
+
+test("新卡和专注卡内选模型只随本轮发送，下一份草稿跟随侧栏", async () => {
+  const { ActiveEnginePill } = await import("../ActiveEnginePill.tsx");
+  const { daemonState } = await import("../state.ts");
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { pollAssistant } = await import("./store.ts");
+  const previous = daemonState.value;
+  const global = { provider: "agy", model: "gemini-4-carbon", effort: "high" };
+  daemonState.value = { ...previous, activeEngine: global } as typeof previous;
+  const root = document.createElement("div"); document.body.appendChild(root);
+  const mount = async (itemId: string) => {
+    await act(() => render(h("div", {}, h(ActiveEnginePill, {}), h(AssistantView, { key: itemId, itemId })), root));
+    await act(async () => { await pollAssistant(); await sleep(10); });
+  };
+  const click = async (el: Element | null) => { expect(el).toBeTruthy(); await act(async () => { (el as HTMLElement).click(); await sleep(5); }); };
+  try {
+    posts.length = 0;
+    for (const threadId of [undefined, "u2"]) {
+      await mount(threadId ? `as:${threadId}` : "assistant");
+      if (!threadId) await click(root.querySelector('[data-act="new-card"]'));
+      await click(root.querySelector(".nx-etp-trigger"));
+      await click([...root.querySelectorAll('[role="tab"]')].find(el => el.textContent === "Claude")!);
+      await click(root.querySelector('.nx-etp-eff[title="low"]'));
+      await click([...root.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes("sonnet"))!);
+      expect(root.querySelector(".nx-etp-trigger")?.textContent).toContain("sonnet");
+      expect(root.querySelector(".nx-sb-engine")?.textContent).toContain("AGY");
+      const input = root.querySelector("textarea")!;
+      input.value = "按这个模型执行"; input.dispatchEvent(new Event("input", { bubbles: true }));
+      await click(root.querySelector(".nx-send"));
+      expect(posts.filter(p => p.url === "/api/assistant/send").at(-1)?.body).toMatchObject({
+        text: "按这个模型执行", ...(threadId && { threadId }), engine: { provider: "claude", model: "sonnet", effort: "low" },
+      });
+      expect(daemonState.value?.activeEngine).toEqual(global);
+      if (!threadId) {
+        await click(root.querySelector('[data-act="new-card"]'));
+        expect(root.querySelector(".nx-etp-trigger")?.textContent).toContain("AGY");
+      }
+    }
+    expect(posts.some(p => p.url === "/api/engine/active")).toBe(false);
+  } finally { render(null, root); root.remove(); daemonState.value = previous; }
+});

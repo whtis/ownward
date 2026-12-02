@@ -6,7 +6,8 @@
 .nx-new-btn .nx-nav-ic { stroke-width: 1.8; }
 
 /* ============ 浮层 / 选择器 ============ */
-.nx-overlay { position: fixed; inset: 0; z-index: 40; display: grid; place-items: start center; padding: 10vh 16px 16px; background: #0005; }
+/* Keep the centering track within the viewport even with long, unwrapped contact descriptions. */
+.nx-overlay { position: fixed; inset: 0; z-index: 40; display: grid; grid-template-columns: minmax(0, 1fr); place-items: start center; padding: 10vh 16px 16px; background: #0005; }
 .nx-picker {
   display: flex; flex-direction: column; gap: 10px; width: min(520px, 100%); max-height: min(640px, 80vh); padding: 14px;
   border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); box-shadow: var(--shadow-popover);

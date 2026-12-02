@@ -4,6 +4,7 @@
 // 草稿按 item id 存（同一个对象的半句话切走再回来还在）。两条路都收图（2026-11-05 起）：图跟着首轮一起交给接手的角色。
 import type { ComponentChildren } from "preact";
 import { useEffect } from "preact/hooks";
+import type { EngineTuple } from "../EngineTuplePicker.tsx";
 import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
@@ -37,10 +38,10 @@ export function DraftHead({ name, sub, av, acts }: { name: string; sub: string; 
 const wireImages = (images: ComposerImage[]) => images.map(({ media_type, data }) => ({ media_type, data }));
 
 // cmid 由 Composer 给：和这份原文绑定，失败后原样重发复用（评审 M2）
-export const sendAssistant: ComposerSend = async (text, images, cmid = mutationId()) => (await sendToAssistant(text, cmid, images)).ok;
+export const sendAssistant: ComposerSend = async (text, images, cmid = mutationId(), engine) => (await sendToAssistant(text, cmid, images, undefined, engine)).ok;
 
-async function sendRole(roleId: string, text: string, images: ComposerImage[]): Promise<boolean> {
-  const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text, ...(images.length ? { images: wireImages(images) } : {}) });
+async function sendRole(roleId: string, text: string, images: ComposerImage[], engine?: EngineTuple): Promise<boolean> {
+  const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text, ...(engine && { engine }), ...(images.length ? { images: wireImages(images) } : {}) });
   if (!r.ok) { toast(t(r.msg || "没派出去"), "bad"); return false; }
   toast(t(r.msg || "已派出"));
   await refreshWork();
@@ -62,7 +63,7 @@ export function Draft({ itemId }: { itemId: string }) {
           <p class="nx-dim">{t("派出去的事在工作列表里看进展，角色带回的结论也会回到主助手的对话里。")}</p>
         </div></div>
         <Composer item={pseudoItem(itemId, assistantName())} target={{ kind: "assistant" }} dev={null} task={null} placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", assistantName())}
-          onSend={async (text, imgs, cmid) => { const ok = await sendAssistant(text, imgs, cmid); if (ok) navigate({ item: "assistant" }, { replace: true }); return ok; }} />
+          onSend={async (...message) => { const ok = await sendAssistant(...message); if (ok) navigate({ item: "assistant" }, { replace: true }); return ok; }} />
       </section>
     );
   }
@@ -76,7 +77,7 @@ export function Draft({ itemId }: { itemId: string }) {
         <p class="nx-dim">{t("直接派给它：发出去就是一个新会话，在右侧单独跟进。")}</p>
       </div></div>
       <Composer item={pseudoItem(itemId, role?.name || roleId, role?.primaryProject)} target={{ kind: "assistant" }} dev={null} task={null} busy={missing}
-        placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", role?.name || roleId)} onSend={(text, imgs) => sendRole(roleId, text, imgs)} />
+        placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", role?.name || roleId)} onSend={(text, imgs, _cmid, engine) => sendRole(roleId, text, imgs, engine)} />
     </section>
   );
 }

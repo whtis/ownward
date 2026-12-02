@@ -19,9 +19,9 @@ const opts = { access: "workspace-write" as const, extraDirs: [] as string[], ho
 const NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426650", OLD_NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426651", OTHER_NATIVE = "019ffae9-ad07-7ef0-ab0a-761b9a426652";
 const cmd = [process.execPath, join(import.meta.dir, "testing", "fake-codex.ts")];
 const body = (id: string, text: string, sessionId = `session-${id}`) => ({ commandId: id, kind: "start-run", runId: `run-${id}`, sessionId, providerId: "codex", input: JSON.stringify({ text, cwd: tmpdir(), images: [], options: opts }) });
-async function fixture(extra = {}, withBreaker = false) {
+async function fixture(extra = {}, withBreaker = false, env: Record<string, string> = {}) {
   const data = mkdtempSync(join(tmpdir(), "ownward-codex-provider-")); roots.push(data);
-  const p = new CodexRunnerProvider(cmd, { ...process.env, NODE_ENV: "test", OWNWARD_CODEX_FAKE: "1", FAKE_CODEX_THREAD_ID: NATIVE }, { dataRoot: data, ...extra }); providers.push(p);
+  const p = new CodexRunnerProvider(cmd, { ...process.env, NODE_ENV: "test", OWNWARD_CODEX_FAKE: "1", FAKE_CODEX_THREAD_ID: NATIVE, ...env }, { dataRoot: data, ...extra }); providers.push(p);
   const breaker = createBreaker(join(data, "heartbeat"));
   const server = new RunnerServer(data, (id) => { if (id !== "codex") throw new Error("unregistered"); return p; }, withBreaker ? { breaker } : {});
   server.start();
@@ -80,6 +80,54 @@ describe("Codex session fork", () => {
 describe("Codex Runner Provider contract", () => {
   test("read-history 从真实 Codex rollout fixture 恢复", async () => { const home = mkdtempSync(join(tmpdir(), "ownward-codex-home-")); roots.push(home); const dir = join(home, ".codex/sessions/2026/08/17"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "rollout-fixture.jsonl"), [JSON.stringify({ type: "session_meta", payload: { id: NATIVE } }), JSON.stringify({ timestamp: "2026-08-01T00:00:00Z", type: "event_msg", payload: { type: "user_message", message: "question" } }), JSON.stringify({ timestamp: "2026-08-01T00:00:01Z", type: "event_msg", payload: { type: "agent_message", message: "answer" } }), ""].join("\n")); const provider = new CodexRunnerProvider(cmd, { ...process.env, HOME: home }); providers.push(provider); expect(await provider.readHistory({ nativeRef: NATIVE })).toEqual([{ role: "user", text: "question", ts: "2026-08-01T00:00:00Z" }, { role: "assistant", text: "answer", ts: "2026-08-01T00:00:01Z" }]); });
   test("capability 对齐真实 CLI，不伪造 approval；resume 的 ref/正文都在 option terminator 后", () => { expect([...CODEX_PROVIDER_CAPABILITIES]).toEqual(["stream", "resume", "interrupt", "images", "tools", "add-dir", "set-access", "set-options", "new-session", "model", "effort", "fork"]); const args = buildCodexArgs(["codex"], { ...opts, effort: "high", extraDirs: ["/tmp"] }, "hi", [], NATIVE), resume = args.indexOf("resume"); for (const flag of ["--model", "--config", "--sandbox", "--add-dir", "--json", "--color", "--skip-git-repo-check"]) expect(args.indexOf(flag)).toBeLessThan(resume); expect(args.slice(resume)).toEqual(["resume", "--", NATIVE, "hi"]); expect(args.slice(0, resume)).toEqual(expect.arrayContaining(["--config", 'model_reasoning_effort="high"'])); });
+  test("指令预算取实际会话 home：新建和续聊补 128 KiB，尊重用户已有的更大值", async () => {
+    const userHome = mkdtempSync(join(tmpdir(), "ownward-budget-"));
+    roots.push(userHome);
+    const defaultHome = join(userHome, ".codex");
+    const alternate = join(userHome, "alternate");
+    mkdirSync(defaultHome);
+    mkdirSync(alternate);
+    writeFileSync(join(alternate, "config.toml"), "project_doc_max_bytes = 262_144 # custom\n");
+    const { data, client, server } = await fixture({}, false, { HOME: userHome, CODEX_HOME: alternate });
+    const budgetFlag = "--config|project_doc_max_bytes=131072";
+    async function run(input: ReturnType<typeof body>) {
+      await client.request("submit", input);
+      const events = await terminal(client, input.commandId);
+      expect(events.at(-1)?.type).toBe("completed");
+      return JSON.stringify(payloads(data, events));
+    }
+    try {
+      // default 会话清掉继承的 CODEX_HOME，真正读的是 HOME/.codex。
+      expect(await run(body("budget-default", "one", "budget"))).toContain(budgetFlag);
+      writeFileSync(join(defaultHome, "config.toml"), "project_doc_max_bytes = 32768\n[other]\nproject_doc_max_bytes = 262144\n");
+      const send = { ...body("budget-resume", "two", "budget"), kind: "send-input", input: JSON.stringify({ text: "two", images: [] }) };
+      const reply = await run(send);
+      expect(reply.indexOf(budgetFlag)).toBeGreaterThan(-1);
+      expect(reply.indexOf(budgetFlag)).toBeLessThan(reply.indexOf("resume|--"));
+      const start = body("budget-higher", "three");
+      const input = JSON.parse(start.input);
+      input.options.home = { kind: "path", path: alternate };
+      expect(await run({ ...start, input: JSON.stringify(input) })).not.toContain("project_doc_max_bytes=");
+    } finally { client.close(); server.stop(); }
+  });
+  test("主助手 noShell 在 full-access 或带额外目录时仍只读，保留 Ownward MCP", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      const start = body("guarded", "show args", "guarded");
+      const input = JSON.parse(start.input);
+      input.options.access = "full-access";
+      input.options.extraDirs = [tmpdir()];
+      await client.request("submit", { ...start, input: JSON.stringify(input) });
+      const reply = JSON.stringify(payloads(data, await terminal(client, "guarded")));
+      expect(reply).toContain("--sandbox|read-only");
+      expect(reply).toContain("features.shell_tool=false");
+      expect(reply).toContain("mcp_servers.ownward.url=");
+      expect(reply).not.toContain("--dangerously-bypass");
+      expect(reply).not.toContain("--add-dir");
+    } finally { client.close(); server.stop(); }
+  });
   test("model/effort matrix 与合法值 contract", () => {
     expect(DEFAULT_CODEX_MODEL).toBe("gpt-5.6-sol");
     expect(CODEX_EFFORTS).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);

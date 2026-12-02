@@ -1,7 +1,7 @@
 // 指定目录派任务（地址 item=new:dir）：旧「派新任务」弹窗的全部字段与行为，移到中间栏。
 // 目录（手输 / 浏览 / 最近目录）· 附加目录 · 角色（自动匹配 / 不用 / 指定；预览 /api/roles/resolve，跨项目提议、领域候选手选）·
 // 任务描述 · 图片（W1a images.ts 同一条压缩流水线）/ 文件（/api/uploads）· 后台 / 引擎 / worktree · 模型 / 深度 / 权限（能力表 catalog.ts）。
-// 默认值来自 /api/state 的 dispatchDefaults；派发 → POST /api/work，被拒就把服务端原话摆在表单里（规则 9）。
+// 引擎选择跟随 /api/state 的 activeEngine，目录与权限来自 dispatchDefaults；派发 → POST /api/work，被拒就把服务端原话摆在表单里（规则 9）。
 // 方案论证（Vet）：按钮用当前目录 / 描述 / 引擎 / 点名的角色发起（vets/start.ts，import()），成了打开论证抽屉；
 // 论证「带约束派发」结案时会把目录与完善后的描述预填进来（vets/prefill.ts），派出去了才把那条论证结案。
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -15,7 +15,7 @@ import type { RolePreview } from "../types.ts";
 import { imageFits, prepareImage, type ComposerImage } from "../work/images.ts";
 import { RoleAv } from "../roles/bits.tsx";
 import { loadRoles, roles } from "../roles/store.ts";
-import { capOf, caps, defaultProvider, dialogChoice, PROVIDERS, providerEfforts, providerEnabled, refreshCatalog } from "./catalog.ts";
+import { capOf, caps, defaultProvider, dialogChoice, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
 import { DirPicker } from "./DirPicker.tsx";
 import { DraftHead } from "./Draft.tsx";
 import { dirsKey, dispatchBody, MATCHING_MSG, PICK_MSG, pickCandidates, roleHint, roleOptions, roleSubmit, validateDispatch } from "./dispatch-model.ts";
@@ -30,11 +30,13 @@ export function DispatchForm() {
   const c = caps.value;
   const [dir, setDir] = useState(d.dir || ""), [extra, setExtra] = useState<string[]>([]), [task, setTask] = useState("");
   const [bg, setBg] = useState(true), [worktree, setWorktree] = useState(true);
-  const [provider, setProvider] = useState(() => defaultProvider(c, d));
-  // sel = 显式要的型号 / 深度（打开时是 dispatch.defaults，之后是人在下拉里点的）；切引擎清掉，交回「默认」（同旧 fillWorkProviderOptions）
-  const [sel, setSel] = useState<{ model?: string; effort?: string }>(() => ({ model: d.model || "", effort: d.effort || "" }));
-  const init = useMemo(() => dialogChoice(c, provider, sel), []);
-  const [model, setModel] = useState(init.model), [effort, setEffort] = useState(init.effort);
+  // 新版 daemon 的「自动」由服务端结合角色解析。人手选前，草稿实时跟随侧栏。
+  const active = daemonState.value?.activeEngine;
+  const [selection, setSelection] = useState<{ provider: string; model?: string; effort?: string } | null>(null);
+  const inherited = active ?? { ...d, provider: defaultProvider(c, d) };
+  const requested = selection ?? inherited;
+  const provider = providerEnabled(c, requested.provider) ? requested.provider : "";
+  const ch = dialogChoice(c, provider, provider ? requested : {});
   const [perm, setPerm] = useState(d.permission && !(d.permission === "bypass" && !full) ? d.permission : "");
   const [choice, setChoice] = useState("auto"), [preview, setPreview] = useState<{ p: RolePreview | null; task: string; dirs: string; err: string }>({ p: null, task: "", dirs: "", err: "" });
   const [crossSkip, setCrossSkip] = useState<string[]>([]);
@@ -50,11 +52,6 @@ export function DispatchForm() {
     // 目录刷新后按当前选择重画：选中的型号还有效就留着
     void refreshCatalog();
   }, []);
-  // 换了引擎 / 目录刷新了：型号 / 深度按 workDialogChoice 重算（切引擎时沿用当前值）
-  const ch = dialogChoice(c, provider, sel, { model, effort });
-  useEffect(() => { if (ch.model !== model) setModel(ch.model); if (ch.effort !== effort) setEffort(ch.effort); }, [c, provider, ch.model, ch.effort]);
-  useEffect(() => { if (!providerEnabled(c, provider)) { const first = PROVIDERS.find((p) => providerEnabled(c, p)); if (first) setProvider(first); } }, [c]);
-
   const key = dirsKey(dir, extra, bg);
   /** 角色预览：目录 / 附加目录 / 后台开关一变就问（防抖），按描述匹配时描述变了也问；模型还没判完最多再问三次 */
   const ask = (delay: number) => {
@@ -114,17 +111,24 @@ export function DispatchForm() {
 
   const submit = async () => {
     setFail("");
-    const fields = { dir, task, extraDirs: bg ? extra : [], bg, provider, worktree, model, effort, permission: perm, images, uploadScope: up.files.value.length ? up.scope : undefined };
-    const bad = validateDispatch({ ...fields, extraDirs: extra }, providerEfforts(c, provider, model));
+    const explicit = provider && (selection || !active);
+    const fields = {
+      dir, task, extraDirs: bg ? extra : [], bg, worktree, permission: perm, images,
+      provider: explicit ? provider : "", model: explicit ? ch.model : "", effort: explicit ? ch.effort : "",
+      uploadScope: up.files.value.length ? up.scope : undefined,
+    };
+    const bad = validateDispatch({ ...fields, extraDirs: extra }, ch.efforts);
     if (bad) { toast(t(bad), "bad"); return; }
     const rs = roleSubmit(ctx, task.trim());
     if ("block" in rs) { toast(t(rs.block), "bad"); if (rs.block !== PICK_MSG) ask(0); return; }
     setBusy(true);
-    const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/work", dispatchBody(fields, rs.role));
+    const body = dispatchBody(fields, rs.role);
+    const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/work",
+      selection && provider ? { ...body, model: ch.model, effort: ch.effort } : body);
     setBusy(false);
     if (!r.ok) { setFail(r.msg || t("派发失败")); toast(t(r.msg || "派发失败"), "bad"); return; }
     toast(r.msg || t("已派发"));
-    setTask(""); setImages([]); clearUploads(up);
+    setTask(""); setSelection(null); setImages([]); clearUploads(up);
     navigate(r.task?.id ? { item: r.task.id, view: "chat", turn: null } : { item: null }, { replace: true });
     void refreshWork();
   };
@@ -193,11 +197,11 @@ export function DispatchForm() {
           <div class="nx-f-grid">
             <label class="nx-check-l"><input type="checkbox" checked={bg} onChange={(e) => { const v = (e.target as HTMLInputElement).checked; setBg(v); if (!v && extra.length) { setExtra([]); toast(t("terminal 模式已清除附加目录")); } }} /> {t("后台运行")}</label>
             <label class="nx-check-l"><input type="checkbox" checked={worktree} onChange={(e) => setWorktree((e.target as HTMLInputElement).checked)} /> {t("worktree 隔离")}</label>
-            <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { setSel({}); setProvider((e.target as HTMLSelectElement).value); }}>
-              {PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
-            <label class="nx-field">{t("模型")}<select class="nx-select" value={ch.model} onChange={(e) => { const v = (e.target as HTMLSelectElement).value; setSel({ model: v }); setModel(v); }}>
+            <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { const provider = e.currentTarget.value; setSelection(provider ? { provider } : null); }}>
+              <option value="">{t("跟随全局默认")}</option>{PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
+            <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider} value={ch.model} onChange={(e) => setSelection({ provider, model: e.currentTarget.value, effort: ch.effort })}>
               <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
-            <label class="nx-field">{t("思考深度")}<select class="nx-select" value={ch.effort} onChange={(e) => { const v = (e.target as HTMLSelectElement).value; setSel(({ effort: _drop, ...rest }) => rest); setEffort(v); }}>
+            <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!provider} value={ch.effort} onChange={(e) => setSelection({ provider, model: ch.model, effort: e.currentTarget.value })}>
               <option value="">{t(ch.effortLabel)}</option>{ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>
               <option value="">{t(full && d.permission !== "safe" ? "默认（全部放行）" : "默认（要审批）")}</option>{full && <option value="bypass">{t("全部放行（bypass）")}</option>}<option value="safe">{t("需要审批（safe）")}</option></select></label>

@@ -191,7 +191,7 @@ export interface RolePreview {
 /** GET /api/assistant（src/assistant.ts threadState） */
 export interface AssistantMsg {
   id: string; role: "user" | "assistant"; text: string; ts: string; replyTo?: string; threadId?: string; error?: boolean; reportFor?: string; resolves?: string;
-  delivery?: "withdrawn" | "breaker-rejected";
+  delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
   resendOf?: string;
   /** 「新对话」分隔线（POST /api/assistant/new）：主会话在这里丢了上下文重开 */
   divider?: true;
@@ -250,11 +250,12 @@ export interface AssistantState {
   /** 「了解情况」记录，最近 50 条，新的在前 */
   activity?: AssistantActivity[];
   control?: AssistantTurnControl;
+  controls?: AssistantTurnControl[];
   breaker?: BreakerIncident;
 }
 /** /api/cc/sessions 的一行（CC 与 codex 合并） */
-export interface CcSessionMeta { id: string; cwd: string; project: string; title: string; firstUser?: string; mtime: number; active: boolean; kind?: string }
-export interface CcRead { messages: { role: string; text: string; name?: string; ts?: string; images?: string[]; askUser?: AssistantAskUser }[]; offset: number; truncated: boolean; revision?: string }
+export interface CcSessionMeta { id: string; roleId?: string; roleName?: string; cwd: string; project: string; title: string; firstUser?: string; mtime: number; active: boolean; kind?: string }
+export interface CcRead { messages: { role: string; text: string; name?: string; ts?: string; images?: string[]; askUser?: AssistantAskUser }[]; offset: number; truncated: boolean; before?: number; revision?: string }
 /** /api/fs/dirs */
 export interface FsDirs { ok: boolean; msg?: string; path: string | null; parent: string | null; entries: { name: string; path: string; git?: boolean }[]; truncated?: boolean }
 

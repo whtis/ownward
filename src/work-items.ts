@@ -121,7 +121,7 @@ export interface WorkAssistantMsg {
   /** ask_user 卡：answer 是 /api/assistant 投影时补的（用户在卡上提交过） */
   askUser?: { id: string; answer?: unknown };
   answers?: { askId: string };
-  delivery?: "withdrawn" | "breaker-rejected";
+  delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
   roleProposal?: Pick<import("./role-proposals.ts").RoleProposalView, "status" | "dispatch" | "taskId">;
   report?: { taskId: string; outcome: string };
 }

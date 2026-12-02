@@ -29,6 +29,9 @@ describe("V4 hot-reload config & CLI probe", () => {
         activeEngine: { provider: "agy" },
       });
 
+      const buddy = applyConfigPatches({ merge: { activeEngine: { provider: "codebuddy", effort: "minimal" } } }, files);
+      expect(buddy.snapshot.effective.activeEngine).toMatchObject({ provider: "codebuddy", effort: "minimal" });
+
       // Stale digest 被拦截（409）
       const staleReq = new Request("http://localhost/api/config", {
         method: "POST",

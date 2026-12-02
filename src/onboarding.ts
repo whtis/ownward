@@ -5,23 +5,24 @@
 //    - roles-only：零 Token 秒建项目 Owner 角色 + 授权目录 + 关联历史检索；
 //    - distill（推荐）：秒建角色 + 后台精选每项目最近 5 条核心会话与仓库文档，提炼初始 README 与候选记忆（走人工晋升门）；
 //    - full：在 distill 基础上将近期最多 10 条历史会话整理写入项目工作日志 log/。
-import { existsSync, mkdirSync, readFileSync, appendFileSync } from "fs";
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync } from "fs";
+import { createHash, randomUUID } from "crypto";
 import { homedir } from "os";
-import { dirname, join } from "path";
-import { defaultAllowedRoots } from "./config-roots.ts";
+import { basename, dirname, isAbsolute, join } from "path";
 import { probeInstalledClis, type CliProbeSnapshot, type ProbedCliId } from "./config/cli-probe.ts";
 import { applyConfigPatches, loadSettings, type SettingsFiles } from "./config/index.ts";
 import { currentEffectiveEngine } from "./engine-router.ts";
-import { writeFileAtomic } from "./fs-durable.ts";
-import { extractObservedConversation } from "./harvest.ts";
+import { fsyncSync, writeFileAtomic } from "./fs-durable.ts";
 import { isWithin } from "./path-within.ts";
-import { projectDir, type Scope } from "./paths.ts";
+import { projectDir, projectsDir, scopeDir, type Scope } from "./paths.ts";
 import { projectIdentity, type ProjectIdentity } from "./project-identity.ts";
 import { isSkeletonReadme } from "./project-knowledge.ts";
 import { createProjectCandidate, ensureProjectHome } from "./project-memory.ts";
 import { ensureProjectOwner, findProjectOwner, isWithinRoleVault } from "./role-auto.ts";
 import { activeVault, listRoles } from "./roles.ts";
 import { DATA, fmt, log } from "./util.ts";
+
+import { indexImportedSessions } from "./onboarding-index.ts";
 
 export type OnboardingDepth = "roles-only" | "distill" | "full";
 
@@ -53,6 +54,8 @@ export interface DiscoveredProject {
 export interface OnboardingPersistState {
   completedAt: string | null;
   dismissedAt: string | null;
+  pending?: ImportLedger;
+  receipts?: Array<{ requestId: string; job: OnboardingJobState }>;
   lastImport?: {
     at: string;
     depth: OnboardingDepth;
@@ -77,7 +80,11 @@ export interface OnboardingJobState {
 
 export interface ObservedSessionSummary {
   id: string;
-  provider: ProbedCliId;
+  provider: "claude" | "agy" | "codex";
+  identity?: ProjectIdentity | null;
+  project?: string;
+  size?: number;
+  firstUser?: string;
   cwd: string;
   title: string;
   mtime: number;
@@ -128,29 +135,27 @@ interface OnboardingDeps {
   dataDir: () => string;
   probeClis: () => CliProbeSnapshot;
   listObserved: () => Promise<ObservedSessionSummary[]>;
-  extractSession: (id: string, maxChars: number) => Promise<{ text: string; project: string; cwd: string }>;
+  extractTexts: (ids: string[], maxChars: number) => Promise<string[]>;
+  identifyDirs: (dirs: string[]) => Promise<Array<ProjectIdentity | null>>;
   identityOf: (dir: string) => ProjectIdentity | null;
   spawnInstall: (cmd: string[], timeoutMs: number) => Promise<{ code: number; stderr: string }>;
   llmDistill: (prompt: string) => Promise<any | null>;
 }
 
-async function defaultListObserved(): Promise<ObservedSessionSummary[]> {
-  const [{ listCcSessions }, { listCodexSessions }, { listAgySessions }] = await Promise.all([
-    import("./cc-sessions.ts"),
-    import("./codex-sessions.ts"),
-    import("./agy-sessions.ts"),
-  ]);
-  const out: ObservedSessionSummary[] = [];
-  for (const s of listCcSessions(80)) {
-    if (s.cwd) out.push({ id: s.id, provider: "claude", cwd: s.cwd, title: s.title || s.firstUser || "", mtime: s.mtime || 0 });
-  }
-  for (const s of listCodexSessions(60)) {
-    if (s.cwd) out.push({ id: s.id, provider: "codex", cwd: s.cwd, title: s.title || s.firstUser || "", mtime: s.mtime || 0 });
-  }
-  for (const s of listAgySessions(60)) {
-    if (s.cwd) out.push({ id: s.id, provider: "agy", cwd: s.cwd, title: s.title || s.firstUser || "", mtime: s.mtime || 0 });
-  }
-  return out.sort((a, b) => b.mtime - a.mtime);
+export type ScanRequest = { kind: "sessions" } | { kind: "roots"; dirs: string[] } | { kind: "texts"; ids: string[]; maxChars: number };
+function scanInWorker<T>(request: ScanRequest): Promise<T> {
+  const worker = new Worker(new URL("./onboarding-scan-worker.ts", import.meta.url).href, { type: "module" });
+  return new Promise<T>((resolve, reject) => {
+    worker.onmessage = (event) => event.data.error ? reject(new Error(event.data.error)) : resolve(event.data.result);
+    worker.onerror = (event) => reject(new Error(event.message));
+    worker.postMessage(request);
+  }).finally(() => worker.terminate());
+}
+
+let discovery: Promise<ObservedSessionSummary[]> | null = null;
+function defaultListObserved(): Promise<ObservedSessionSummary[]> {
+  discovery ??= scanInWorker<ObservedSessionSummary[]>({ kind: "sessions" }).finally(() => { discovery = null; });
+  return discovery;
 }
 
 async function defaultSpawnInstall(cmd: string[], timeoutMs: number): Promise<{ code: number; stderr: string }> {
@@ -176,37 +181,36 @@ const realDeps: OnboardingDeps = {
   dataDir: () => DATA,
   probeClis: () => probeInstalledClis(),
   listObserved: defaultListObserved,
-  extractSession: (id, maxChars) => extractObservedConversation(id, maxChars),
+  extractTexts: (ids, maxChars) => scanInWorker({ kind: "texts", ids, maxChars }),
+  identifyDirs: (dirs) => scanInWorker({ kind: "roots", dirs }),
   identityOf: (dir) => projectIdentity(dir),
   spawnInstall: defaultSpawnInstall,
   llmDistill: async (prompt) => (await import("./llm.ts")).llmJson(prompt, { timeoutMs: 90_000, quiet: true }),
 };
 
 let deps: OnboardingDeps = realDeps;
-let currentJob: OnboardingJobState = {
-  id: "",
-  status: "idle",
-  depth: "distill",
-  totalProjects: 0,
-  doneProjects: 0,
-  rolesCreated: 0,
-  rolesExisting: 0,
-  candidatesCreated: 0,
-  logsWritten: 0,
-  currentProject: "",
-  message: "",
-  updatedAt: "",
+interface ImportLedger {
+  requestId?: string;
+  authorized?: ProjectIdentity[];
+  dirs: string[];
+  prepared: string[];
+  finished: string[];
+  job: OnboardingJobState;
+}
+
+const idleJob: OnboardingJobState = {
+  id: "", status: "idle", depth: "distill", totalProjects: 0, doneProjects: 0,
+  rolesCreated: 0, rolesExisting: 0, candidatesCreated: 0, logsWritten: 0,
+  currentProject: "", message: "", updatedAt: "",
 };
+
+let active: Promise<void> | null = null;
+let publishJob: ((job: OnboardingJobState) => void) | undefined;
 
 export function useOnboardingForTest(overrides: Partial<OnboardingDeps> | null) {
   deps = overrides ? { ...realDeps, ...overrides } : realDeps;
-  if (!overrides) {
-    currentJob = {
-      id: "", status: "idle", depth: "distill", totalProjects: 0, doneProjects: 0,
-      rolesCreated: 0, rolesExisting: 0, candidatesCreated: 0, logsWritten: 0,
-      currentProject: "", message: "", updatedAt: "",
-    };
-  }
+  if (overrides?.identityOf && !overrides.identifyDirs) deps.identifyDirs = async (dirs) => dirs.map(deps.identityOf);
+  publishJob = undefined;
 }
 
 function stateFile(): string {
@@ -221,6 +225,8 @@ export function readOnboardingPersist(): OnboardingPersistState {
     return {
       completedAt: typeof raw?.completedAt === "string" ? raw.completedAt : null,
       dismissedAt: typeof raw?.dismissedAt === "string" ? raw.dismissedAt : null,
+      ...(Array.isArray(raw?.receipts) ? { receipts: raw.receipts } : {}),
+      ...(raw?.pending?.job?.id && Array.isArray(raw.pending.dirs) ? { pending: raw.pending } : {}),
       ...(raw?.lastImport && typeof raw.lastImport === "object" ? { lastImport: raw.lastImport } : {}),
     };
   } catch {
@@ -232,7 +238,7 @@ function writeOnboardingPersist(patch: Partial<OnboardingPersistState>): Onboard
   const next: OnboardingPersistState = { ...readOnboardingPersist(), ...patch };
   const f = stateFile();
   mkdirSync(dirname(f), { recursive: true });
-  writeFileAtomic(f, JSON.stringify(next, null, 2) + "\n");
+  writeFileAtomic(f, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   return next;
 }
 
@@ -253,13 +259,19 @@ export function buildCliSpecs(probe: CliProbeSnapshot = deps.probeClis()): Onboa
   }));
 }
 
-export async function scanOnboardingState() {
-  const persist = readOnboardingPersist();
+export function onboardingProgress() {
+  const { pending, receipts: _receipts, ...state } = readOnboardingPersist();
+  return { ok: true, state, job: pending?.job ?? idleJob };
+}
+
+export async function scanOnboardingState(welcome = false) {
+  const progress = onboardingProgress();
   const engine = currentEffectiveEngine();
   const clis = buildCliSpecs(engine.detectedClis);
   const roles = listRoles({ includeArchived: true });
   const activeRoles = roles.filter((r) => r.status === "active");
-  const sessions = await deps.listObserved().catch(() => [] as ObservedSessionSummary[]);
+  const hideDiscovery = welcome && (progress.state.completedAt || progress.state.dismissedAt || activeRoles.length > 0);
+  const sessions = hideDiscovery ? [] : await deps.listObserved();
 
   const byKey = new Map<string, {
     id: ProjectIdentity;
@@ -270,7 +282,7 @@ export async function scanOnboardingState() {
   }>();
 
   for (const s of sessions) {
-    const id = deps.identityOf(s.cwd);
+    const id = s.identity === undefined ? deps.identityOf(s.cwd) : s.identity;
     if (!id || isWithinRoleVault(id.root)) continue;
     const key = `${id.scope}:${id.slug}`;
     let bucket = byKey.get(key);
@@ -316,15 +328,14 @@ export async function scanOnboardingState() {
   });
 
   return {
-    ok: true,
-    state: persist,
+    ...onboardingProgress(),
     activeEngine: engine.activeEngine,
     resolvedEngine: engine.resolved,
     clis,
     projects,
     totalSessions: sessions.length,
     existingRolesCount: activeRoles.length,
-    job: { ...currentJob },
+
   };
 }
 
@@ -366,11 +377,15 @@ function readRepoDocSnippet(repoDir: string): string {
   const parts: string[] = [];
   for (const name of ["AGENTS.md", "CLAUDE.md", "README.md", "package.json"]) {
     const p = join(repoDir, name);
-    if (!existsSync(p)) continue;
+    let fd: number | undefined;
     try {
-      const content = readFileSync(p, "utf8").trim();
+      if (!lstatSync(p, { throwIfNoEntry: false })?.isFile()) continue;
+      fd = openSync(p, "r");
+      const buffer = Buffer.alloc(7200);
+      const size = readSync(fd, buffer, 0, buffer.length, 0);
+      const content = buffer.subarray(0, size).toString("utf8").trim();
       if (content) parts.push(`--- ${name} ---\n${content.slice(0, 1800)}`);
-    } catch {}
+    } catch { /* optional repository documentation */ } finally { if (fd !== undefined) closeSync(fd); }
     if (parts.length >= 2) break;
   }
   return parts.join("\n\n").slice(0, 3200);
@@ -411,223 +426,270 @@ function writeInitialProjectOverview(id: ProjectIdentity, overview: string, pitf
   return true;
 }
 
-async function runDistillJob(
-  jobId: string,
-  targets: Array<{ id: ProjectIdentity; roleId: string; sessions: ObservedSessionSummary[] }>,
-  depth: OnboardingDepth,
-) {
+type Target = { id: ProjectIdentity; roleId: string; sessions: ObservedSessionSummary[] };
+
+async function distillPrompt(target: Target, depth: OnboardingDepth) {
   const maxSessions = depth === "full" ? 8 : 5;
-  for (const target of targets) {
-    if (currentJob.id !== jobId) return;
-    currentJob = {
-      ...currentJob,
-      currentProject: target.id.label || target.id.slug,
-      message: `正在提炼 ${target.id.label || target.id.slug}…`,
-      updatedAt: new Date().toISOString(),
-    };
-    try {
-      const picked = target.sessions.slice(0, maxSessions);
-      const snippets: string[] = [];
-      for (const s of picked) {
-        const ex = await deps.extractSession(s.id, depth === "full" ? 3200 : 2400).catch(() => ({ text: "", project: "", cwd: "" }));
-        if (ex.text.trim().length >= 80) {
-          snippets.push(`### 会话 (${s.provider}) ${s.title || s.id}\n${ex.text}`);
-        }
-      }
-      const repoDocs = readRepoDocSnippet(target.id.root);
-      if (!snippets.length && !repoDocs) {
-        currentJob = { ...currentJob, doneProjects: currentJob.doneProjects + 1, updatedAt: new Date().toISOString() };
-        continue;
-      }
-      const prompt = [
-        "你是代码仓库长期记忆整理助手。请根据该项目的文档片段与近期真实开发对话，提炼项目现状、关键避坑约定和历史工作摘要。",
-        "输出严格 JSON（不要代码块）：",
-        "{",
-        '  "overview": "<2-4句话概括项目核心职责、技术栈与近期推进重点，不超过260字>",',
-        '  "pitfalls": ["<关键边界或已知陷阱，最多3条，每条不超过80字>"],',
-        '  "candidates": [',
-        '    {"text": "<值得长期记住的架构约定、测试门禁或排障铁律，不超过180字>", "evidence": "<来自哪次会话或文档的依据，不超过120字>"}',
-        "  ],",
-        '  "logs": [',
-        '    {"title": "<简短改动标题，<=20字>", "problem": "<背景或问题>", "solution": "<关键实现与结论>"}',
-        "  ]",
-        "}",
-        `要求：candidates 精选 1-3 条真正高价值的长期约定（宁缺毋滥）；logs 提炼 ${depth === "full" ? "2-5" : "1-2"} 条代表性推进记录。`,
-        "",
-        `项目：${target.id.label || target.id.slug} (${target.id.root})`,
-        ...(repoDocs ? ["", "=== 仓库文档片段 ===", repoDocs] : []),
-        ...(snippets.length ? ["", "=== 近期开发会话 ===", snippets.join("\n\n").slice(0, 14_000)] : []),
-      ].join("\n");
-
-      const res = await deps.llmDistill(prompt);
-      if (res && typeof res === "object") {
-        const overview = typeof res.overview === "string" ? res.overview : "";
-        const pitfalls = Array.isArray(res.pitfalls) ? res.pitfalls.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 3) : [];
-        if (overview) writeInitialProjectOverview(target.id, overview, pitfalls);
-
-        const cands = Array.isArray(res.candidates) ? res.candidates.slice(0, 4) : [];
-        let addedCands = 0;
-        for (const c of cands) {
-          const text = typeof c?.text === "string" ? c.text.trim() : "";
-          const evidence = typeof c?.evidence === "string" ? c.evidence.trim() : "导入自本机历史 CLI 对话";
-          if (text.length < 8) continue;
-          const r = createProjectCandidate(target.id.slug, target.id.scope, {
-            text: text.slice(0, 900),
-            evidence: evidence.slice(0, 1800),
-            sourceChatId: "onboarding",
-            sourceRoleId: target.roleId,
-          });
-          if (r.ok) addedCands++;
-        }
-
-        const logs = Array.isArray(res.logs) ? res.logs.slice(0, depth === "full" ? 5 : 2) : [];
-        let addedLogs = 0;
-        for (const l of logs) {
-          const title = typeof l?.title === "string" ? l.title.trim().slice(0, 50) : "";
-          const problem = typeof l?.problem === "string" ? l.problem.trim() : "";
-          const solution = typeof l?.solution === "string" ? l.solution.trim() : "";
-          if (!title || (!problem && !solution)) continue;
-          const entry = [
-            `## ${fmt(new Date(), "time")} | ${target.id.slug} | ${title}（历史导入）`,
-            `- **Problem**: ${problem || "(历史对话导入)"}`,
-            `- **Solution**: ${solution || "(见会话记录)"}`,
-            "", "",
-          ].join("\n");
-          const logDir = join(projectDir(target.id.slug, target.id.scope, activeVault().root), "log");
-          mkdirSync(logDir, { recursive: true });
-          appendFileSync(join(logDir, `${fmt(new Date(), "date").slice(0, 7)}.md`), entry, "utf8");
-          addedLogs++;
-        }
-
-        currentJob = {
-          ...currentJob,
-          doneProjects: currentJob.doneProjects + 1,
-          candidatesCreated: currentJob.candidatesCreated + addedCands,
-          logsWritten: currentJob.logsWritten + addedLogs,
-          updatedAt: new Date().toISOString(),
-        };
-      } else {
-        currentJob = { ...currentJob, doneProjects: currentJob.doneProjects + 1, updatedAt: new Date().toISOString() };
-      }
-    } catch (e) {
-      log(`onboarding distill error [${target.id.slug}]: ${String((e as Error)?.message || e)}`);
-      currentJob = { ...currentJob, doneProjects: currentJob.doneProjects + 1, updatedAt: new Date().toISOString() };
+  const picked = target.sessions.slice(0, maxSessions);
+  const snippets: string[] = [];
+  const texts = await deps.extractTexts(picked.map(s => s.id), depth === "full" ? 3200 : 2400);
+  for (const [i, s] of picked.entries()) {
+    const text = texts[i] || "";
+    if (text.trim().length >= 80) {
+      snippets.push(`### 会话 (${s.provider}) ${s.title || s.id}\n${text}`);
     }
   }
-  if (currentJob.id === jobId) {
-    currentJob = {
-      ...currentJob,
-      status: "done",
-      currentProject: "",
-      message: `已完成 ${currentJob.doneProjects} 个项目的记忆沉淀（新增 ${currentJob.candidatesCreated} 条候选记忆）`,
-      updatedAt: new Date().toISOString(),
-    };
-  }
+  const repoDocs = readRepoDocSnippet(target.id.root);
+  if (!snippets.length && !repoDocs) return "";
+  return [
+    "你是代码仓库长期记忆整理助手。请根据该项目的文档片段与近期真实开发对话，提炼项目现状、关键避坑约定和历史工作摘要。",
+    "输出严格 JSON（不要代码块）：",
+    "{",
+    '  "overview": "<2-4句话概括项目核心职责、技术栈与近期推进重点，不超过260字>",',
+    '  "pitfalls": ["<关键边界或已知陷阱，最多3条，每条不超过80字>"],',
+    '  "candidates": [',
+    '    {"text": "<值得长期记住的架构约定、测试门禁或排障铁律，不超过180字>", "evidence": "<来自哪次会话或文档的依据，不超过120字>"}',
+    "  ],",
+    '  "logs": [',
+    '    {"title": "<简短改动标题，<=20字>", "problem": "<背景或问题>", "solution": "<关键实现与结论>"}',
+    "  ]",
+    "}",
+    `要求：candidates 精选 1-3 条真正高价值的长期约定（宁缺毋滥）；logs 提炼 ${depth === "full" ? "2-5" : "1-2"} 条代表性推进记录。`,
+    "",
+    `项目：${target.id.label || target.id.slug} (${target.id.root})`,
+    ...(repoDocs ? ["", "=== 仓库文档片段 ===", repoDocs] : []),
+    ...(snippets.length ? ["", "=== 近期开发会话 ===", snippets.join("\n\n").slice(0, 14_000)] : []),
+  ].join("\n");
+
 }
 
-export async function importOnboardingProjects(
-  input: { dirs?: unknown; depth?: unknown },
-  opts: { files?: SettingsFiles; onConfigApplied?: () => void } = {},
-) {
-  const rawDirs = Array.isArray(input.dirs) ? input.dirs.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : [];
-  const depth: OnboardingDepth = input.depth === "roles-only" || input.depth === "full" ? input.depth : "distill";
-  if (!rawDirs.length) {
-    return { ok: false, status: 400, msg: "请至少勾选一个要导入的项目目录" };
+function rejectLink(path: string) {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`项目记忆不能写入软链：${path}`);
+}
+
+function importProjectHome(id: ProjectIdentity) {
+  const { root } = activeVault();
+  if (id.scope) rejectLink(scopeDir(id.scope, root));
+  rejectLink(projectsDir(id.scope, root));
+  rejectLink(projectDir(id.slug, id.scope, root));
+  const home = ensureProjectHome(id.slug, id.scope);
+  if (home.ok === false) throw new Error(home.msg);
+  for (const name of ["README.md", "_candidates", "log"]) rejectLink(join(home.dir, name));
+  return home.dir;
+}
+
+async function distillProject(target: Target, ledger: ImportLedger) {
+  // A job's saved model output wins over changed transcripts on restart. The content
+  // receipt also avoids charging for identical material on a later explicit reimport.
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 24);
+  const plans = join(deps.dataDir(), "onboarding-plans");
+  const file = join(plans, digest(ledger.job.id + target.id.root) + ".json");
+  let plan = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+  const depth = ledger.job.depth;
+  if (!plan) {
+    const prompt = await distillPrompt(target, depth);
+    if (!prompt) return { addedCands: 0, addedLogs: 0 };
+    const key = digest(prompt);
+    if (existsSync(join(plans, key + ".done"))) return { addedCands: 0, addedLogs: 0 };
+    const result = await deps.llmDistill(prompt);
+    if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("模型未返回记忆提炼结果");
+    plan = { at: ledger.job.updatedAt, key, result };
+    mkdirSync(plans, { recursive: true });
+    writeFileAtomic(file, JSON.stringify(plan), { mode: 0o600 });
+  }
+  const receipt = join(plans, plan.key + ".done");
+  if (existsSync(receipt)) return { addedCands: 0, addedLogs: 0 };
+  const res = plan.result;
+  const planDate = plan.at;
+  const home = importProjectHome(target.id);
+  const overview = typeof res.overview === "string" ? res.overview : "";
+  const pitfalls = Array.isArray(res.pitfalls) ? res.pitfalls.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 3) : [];
+  if (overview) writeInitialProjectOverview(target.id, overview, pitfalls);
+
+  const cands = Array.isArray(res.candidates) ? res.candidates.slice(0, 4) : [];
+  let addedCands = 0;
+  for (const c of cands) {
+    const text = typeof c?.text === "string" ? c.text.trim() : "";
+    const evidence = typeof c?.evidence === "string" ? c.evidence.trim() : "导入自本机历史 CLI 对话";
+    if (text.length < 8) continue;
+    const candidateId = "onboarding-" + digest(text);
+    const candidateFile = join(home, "_candidates", candidateId + ".md");
+    rejectLink(candidateFile);
+    if (existsSync(candidateFile)) continue;
+    const r = createProjectCandidate(target.id.slug, target.id.scope, {
+      text: text.slice(0, 900),
+      evidence: evidence.slice(0, 1800),
+      sourceChatId: "onboarding",
+      sourceRoleId: target.roleId,
+    }, { candidateId });
+    if (r.ok === false) throw new Error(r.msg);
+    addedCands++;
   }
 
-  const seen = new Set<string>();
-  const identities: ProjectIdentity[] = [];
-  for (const d of rawDirs.slice(0, 20)) {
-    const id = deps.identityOf(d);
-    if (!id || isWithinRoleVault(id.root)) continue;
-    const key = `${id.scope}:${id.slug}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    identities.push(id);
-  }
-  if (!identities.length) {
-    return { ok: false, status: 400, msg: "所选目录不是有效的 Git 代码仓库" };
+  const logs = depth === "full" && Array.isArray(res.logs) ? res.logs.slice(0, 5) : [];
+  let addedLogs = 0;
+  for (const l of logs) {
+    const title = typeof l?.title === "string" ? l.title.trim().slice(0, 50) : "";
+    const problem = typeof l?.problem === "string" ? l.problem.trim() : "";
+    const solution = typeof l?.solution === "string" ? l.solution.trim() : "";
+    if (!title || (!problem && !solution)) continue;
+    const marker = "<!-- onboarding:" + digest(title + "\n" + solution) + " -->";
+    const entry = [
+      marker,
+      `## ${fmt(new Date(), "time")} | ${target.id.slug} | ${title}（历史导入）`,
+      `- **Problem**: ${problem || "(历史对话导入)"}`,
+      `- **Solution**: ${solution || "(见会话记录)"}`,
+      "", "",
+    ].join("\n");
+    const logDir = join(home, "log");
+    mkdirSync(logDir, { recursive: true });
+    const logFile = join(logDir, `${fmt(new Date(planDate), "date").slice(0, 7)}.md`);
+    rejectLink(logFile);
+    const fd = openSync(logFile, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      if (readFileSync(fd, "utf8").includes(marker)) continue;
+      appendFileSync(fd, entry);
+      fsyncSync(fd);
+      addedLogs++;
+    } finally { closeSync(fd); }
   }
 
-  // 自动将用户显式勾选的仓库目录纳入 allowedRoots，保证导入后立即可派发任务
-  try {
-    const { snapshot } = loadSettings(opts.files);
-    const configuredRoots = Array.isArray((snapshot.effective as any)?.architecture?.allowedRoots)
-      ? ((snapshot.effective as any).architecture.allowedRoots as string[])
-      : [];
-    const baseRoots = configuredRoots.length ? configuredRoots : defaultAllowedRoots(join(import.meta.dir, ".."));
-    const missingRoots = identities
-      .map((id) => id.root)
-      .filter((r) => !baseRoots.some((allowed) => isWithin(allowed, r)));
-    if (missingRoots.length) {
-      const mergedRoots = [...new Set([...baseRoots, ...missingRoots])];
-      applyConfigPatches({
-        sourceDigest: snapshot.sourceDigest,
-        patches: [{ op: "set", path: "/architecture/allowedRoots", value: mergedRoots }],
-      }, opts.files);
-      opts.onConfigApplied?.();
+  writeFileAtomic(receipt, "done\n", { mode: 0o600 });
+  writeFileAtomic(file, JSON.stringify({ key: plan.key }), { mode: 0o600 });
+  return { addedCands, addedLogs };
+}
+
+type ImportOptions = { files?: SettingsFiles; onConfigApplied?: () => void };
+
+function authorizeRoots(identities: ProjectIdentity[], opts: ImportOptions) {
+  const { snapshot } = loadSettings(opts.files);
+  const roots = (snapshot.effective.architecture as { allowedRoots?: string[] })?.allowedRoots;
+  const base = Array.isArray(roots) ? roots : [];
+  const missing = identities.map((id) => id.root).filter((dir) => !base.some((root) => isWithin(root, dir)));
+  if (!missing.length) return;
+  applyConfigPatches({
+    sourceDigest: snapshot.sourceDigest,
+    patches: [{ op: "set", path: "/architecture/allowedRoots", value: [...new Set([...base, ...missing])] }],
+  }, opts.files);
+  opts.onConfigApplied?.();
+}
+
+function checkpoint(ledger: ImportLedger, patch: Partial<OnboardingJobState>) {
+  ledger.job = { ...ledger.job, ...patch, updatedAt: new Date().toISOString() };
+  writeOnboardingPersist({ pending: ledger });
+  publishJob?.(ledger.job);
+}
+
+async function runImport(ledger: ImportLedger, opts: ImportOptions) {
+  let identities = ledger.authorized;
+  if (!identities) {
+    const byRoot = new Map<string, ProjectIdentity>();
+    const resolved = await deps.identifyDirs(ledger.dirs);
+    for (const [index, id] of resolved.entries()) {
+      if (!id || isWithinRoleVault(id.root)) throw new Error(`无效的项目目录：${ledger.dirs[index]}`);
+      byRoot.set(id.root, id);
     }
-  } catch (e) {
-    log(`onboarding allowedRoots update skipped: ${String((e as Error)?.message || e)}`);
+    identities = [...byRoot.values()];
+    authorizeRoots(identities, opts);
+    ledger.authorized = identities;
+    checkpoint(ledger, { totalProjects: identities.length });
   }
-
-  const allSessions = await deps.listObserved().catch(() => [] as ObservedSessionSummary[]);
-  let rolesCreated = 0;
-  let rolesExisting = 0;
-  const distillTargets: Array<{ id: ProjectIdentity; roleId: string; sessions: ObservedSessionSummary[] }> = [];
-
+  const sessions = await deps.listObserved();
+  const targets = [];
+  const depth = ledger.job.depth;
   for (const id of identities) {
-    ensureProjectHome(id.slug, id.scope);
-    const r = ensureProjectOwner(id);
-    if (!r.ok) continue;
-    if (r.created) rolesCreated++; else rolesExisting++;
-    const projSessions = allSessions.filter((s) => {
-      const sid = deps.identityOf(s.cwd);
-      return sid && sid.scope === id.scope && sid.slug === id.slug;
+    if (ledger.finished.includes(id.root)) continue;
+    importProjectHome(id);
+    const owner = ensureProjectOwner(id);
+    if (owner.ok === false) throw new Error(owner.msg);
+    const selected = sessions.filter((s) => (s.identity === undefined ? deps.identityOf(s.cwd) : s.identity)?.root === id.root);
+    indexImportedSessions(deps.dataDir(), selected.map((s) => ({
+      id: s.id, kind: s.provider, projectDir: id.root, cwd: s.cwd, title: s.title,
+      mtime: s.mtime, size: s.size ?? 0, firstUser: s.firstUser ?? "", project: s.project || basename(s.cwd), active: false,
+    })));
+    const first = !ledger.prepared.includes(id.root);
+    if (first) ledger.prepared.push(id.root);
+    if (depth === "roles-only") ledger.finished.push(id.root);
+    checkpoint(ledger, {
+      totalProjects: identities.length, doneProjects: ledger.finished.length,
+      currentProject: id.label, rolesCreated: ledger.job.rolesCreated + Number(first && owner.created),
+      rolesExisting: ledger.job.rolesExisting + Number(first && !owner.created),
     });
-    distillTargets.push({ id, roleId: r.role.id, sessions: projSessions });
+    targets.push({ id, roleId: owner.role.id, sessions: selected });
+    await Bun.sleep(0);
   }
-
-  const nowIso = new Date().toISOString();
-  writeOnboardingPersist({
-    completedAt: nowIso,
-    lastImport: { at: nowIso, depth, projects: identities.map((x) => x.slug) },
-  });
-
-  const jobId = `ob-${Date.now().toString(36)}`;
-  if (depth === "roles-only" || !distillTargets.length) {
-    currentJob = {
-      id: jobId,
-      status: "done",
-      depth,
-      totalProjects: distillTargets.length,
-      doneProjects: distillTargets.length,
-      rolesCreated,
-      rolesExisting,
-      candidatesCreated: 0,
-      logsWritten: 0,
-      currentProject: "",
-      message: `已就绪：新建 ${rolesCreated} 个项目角色${rolesExisting ? `（${rolesExisting} 个已存在）` : ""}`,
-      updatedAt: nowIso,
-    };
-    return { ok: true, status: 200, rolesCreated, rolesExisting, job: { ...currentJob } };
+  if (depth !== "roles-only") {
+    for (const target of targets) {
+      checkpoint(ledger, { currentProject: target.id.label, message: "正在提炼核心记忆" });
+      const { addedCands, addedLogs } = await distillProject(target, ledger);
+      ledger.finished.push(target.id.root);
+      checkpoint(ledger, {
+        doneProjects: ledger.finished.length, candidatesCreated: ledger.job.candidatesCreated + addedCands,
+        logsWritten: ledger.job.logsWritten + addedLogs,
+      });
+    }
   }
+  checkpoint(ledger, { status: "done", currentProject: "", message: `已导入 ${ledger.finished.length} 个项目` });
+}
 
-  currentJob = {
-    id: jobId,
-    status: "running",
-    depth,
-    totalProjects: distillTargets.length,
-    doneProjects: 0,
-    rolesCreated,
-    rolesExisting,
-    candidatesCreated: 0,
-    logsWritten: 0,
-    currentProject: distillTargets[0]?.id.label || distillTargets[0]?.id.slug || "",
-    message: `已建好角色，正在后台提炼 ${distillTargets.length} 个项目的核心记忆…`,
-    updatedAt: nowIso,
+function scheduleImport(ledger: ImportLedger, opts: ImportOptions) {
+  if (active) return;
+  // Return the durable receipt to the HTTP client before the first filesystem scan or Git call.
+  active = Bun.sleep(0).then(() => runImport(ledger, opts)).catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    checkpoint(ledger, { status: "error", message });
+    log(`onboarding import: ${message}`);
+  }).finally(() => { active = null; });
+}
+
+/** The daemon owns one serial importer. A new process resumes the persisted request. */
+export function startOnboardingImports(publish: (job: OnboardingJobState) => void, opts: ImportOptions = {}) {
+  publishJob = publish;
+  const ledger = readOnboardingPersist().pending;
+  if (ledger?.job.status === "running") scheduleImport(ledger, opts);
+}
+
+export function importOnboardingProjects(input: { dirs?: unknown; depth?: unknown; requestId?: unknown }, opts: ImportOptions = {}) {
+  if (!Array.isArray(input.dirs) || !input.dirs.length || input.dirs.length > 20 ||
+      !input.dirs.every((dir) => typeof dir === "string" && dir.length <= 4096 && isAbsolute(dir) && !dir.includes("\0"))) {
+    return { ok: false, status: 400, msg: "请勾选 1–20 个有效的项目目录" };
+  }
+  const dirs = [...new Set(input.dirs as string[])].sort();
+  const depth = input.depth === "roles-only" || input.depth === "full" ? input.depth : "distill";
+  const requestId = typeof input.requestId === "string" ? input.requestId.slice(0, 100) : undefined;
+  const { pending, completedAt, receipts = [] } = readOnboardingPersist();
+  const prior = requestId && receipts.find((r) => r.requestId === requestId);
+  if (prior) {
+    const job = prior.job.id === pending?.job.id ? pending.job : prior.job;
+    return { ok: true, status: job.status === "running" ? 202 : 200, job };
+  }
+  const same = pending && pending.job.depth === depth && JSON.stringify(dirs) === JSON.stringify(pending.dirs);
+  if (pending?.job.status === "done" && ((requestId && requestId === pending.requestId) || (!requestId && same))) {
+    return { ok: true, status: 200, job: pending.job };
+  }
+  if (pending?.job.status === "running") {
+    if (!same) return { ok: false, status: 409, msg: "上一批项目仍在后台导入" };
+    if (requestId && requestId !== pending.requestId) {
+      writeOnboardingPersist({ receipts: [...receipts, { requestId, job: pending.job }].slice(-100) });
+    }
+    scheduleImport(pending, opts);
+    return { ok: true, status: 202, job: pending.job };
+  }
+  const at = new Date().toISOString();
+  const ledger: ImportLedger = same && pending.job.status === "error" ? pending : {
+    requestId, dirs, prepared: [], finished: [],
+    job: { ...idleJob, id: randomUUID(), depth, totalProjects: dirs.length },
   };
-  void runDistillJob(jobId, distillTargets, depth);
-
-  return { ok: true, status: 200, rolesCreated, rolesExisting, job: { ...currentJob } };
+  ledger.job = { ...ledger.job, status: "running", message: "正在导入角色与历史会话", updatedAt: at };
+  const past = pending && pending !== ledger
+    ? receipts.map((r) => r.job.id === pending.job.id ? { ...r, job: pending.job } : r)
+    : receipts;
+  if (pending?.requestId && pending !== ledger) past.push({ requestId: pending.requestId, job: pending.job });
+  writeOnboardingPersist({
+    receipts: past.slice(-100),
+    completedAt: completedAt ?? at, lastImport: { at, depth, projects: dirs.map((dir) => basename(dir)) }, pending: ledger,
+  });
+  publishJob?.(ledger.job);
+  scheduleImport(ledger, opts);
+  return { ok: true, status: 202, job: ledger.job };
 }

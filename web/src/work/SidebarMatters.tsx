@@ -3,6 +3,7 @@
 // - 状态视角：需要你（暖色置顶展开）→ 活跃人工事项（展开）→ 已完成·更早（默认折叠，点开按需拉取合并 /api/dev/recent）→ 自动例行（默认折叠）；
 // - 项目视角：原地二级折叠组（按最近活跃排序），点击事项右侧直切会话，左栏全程 248px 不横跳。
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { ObserveSidebar } from "../observe/ObserveSidebar.tsx";
 import { asThreads } from "../assistant/model.ts";
 import { assistant } from "../assistant/store.ts";
 import { t } from "../i18n.ts";
@@ -72,6 +73,9 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
   const mode = groupMode.value;
   const board = (workItems.value?.items || []) as WorkItemX[];
+  useEffect(() => {
+    if (r.tab === "work" && r.item?.startsWith("cc:")) setGroupMode("observe");
+  }, [r.tab, r.item]);
   const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:")) ? r.item : null;
   const selected = currentId ? (selectedItem.value as WorkItemX | null) : null;
 
@@ -82,7 +86,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const doneOpen = isSidebarGroupOpen("done", false);
   const autoOpen = isSidebarGroupOpen("auto", false);
   const missingOnBoard = !!currentId && !currentId.startsWith("as:") && !!workItems.value && !board.some((it) => it.id === currentId);
-  const includeHistory = mode !== "status" || doneOpen || autoOpen || recentLoaded.value || missingOnBoard;
+  const includeHistory = mode !== "observe" && (mode === "project" || doneOpen || autoOpen || recentLoaded.value || missingOnBoard);
 
   useEffect(() => {
     if (includeHistory && !recentLoaded.value) void refreshRecent();
@@ -112,7 +116,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     : [];
 
   const pool = mergeSidebarPool(board, recent.value, includeHistory, selected, isArchivedNow, olderAsks);
-  const groups = buildSidebarGroups(pool, mode, currentId);
+  const groups = mode === "observe" ? [] : buildSidebarGroups(pool, mode, currentId);
 
   // 从 ⌘K / 今日页 / 深链打开位于默认折叠组内的事项时，自动展开对应二级组并保证激活行可见
   const hitGroup = groupContainingItem(groups, currentId);
@@ -311,7 +315,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
       <div class="nx-sb-sec-hd">
         <span>{t("事项")}</span>
         <div class="nx-sb-views" role="group" aria-label={t("分组方式")} title={t("切换分组视角（⌘G）")}>
-          {(["status", "project"] as const).map((m) => (
+          {(["status", "project", "observe"] as const).map((m) => (
             <button
               key={m}
               type="button"
@@ -321,14 +325,14 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
               aria-pressed={mode === m}
               onClick={() => setGroupMode(m)}
             >
-              {t(m === "status" ? "状态" : "项目")}
+              {t(m === "status" ? "状态" : m === "project" ? "项目" : "旁观")}
             </button>
           ))}
         </div>
       </div>
-      {workStale.value && <div class="nx-sb-stale" role="status">{t("列表可能过期")}</div>}
+      {mode !== "observe" && workStale.value && <div class="nx-sb-stale" role="status">{t("列表可能过期")}</div>}
       <div class="nx-sb-matters" ref={scrollRef} onScroll={onScroll}>
-        {groups.length === 0 ? (
+        {mode === "observe" ? <ObserveSidebar selected={r.item} onOpen={openMatter} visible /> : groups.length === 0 ? (
           <div class="nx-sb-empty">
             <span>{empty}</span>
             {workItems.value && !recentLoaded.value && (

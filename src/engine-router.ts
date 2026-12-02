@@ -212,23 +212,24 @@ export function resolveEngineSpec(input: ResolveEngineInput = {}): ResolvedEngin
   const explicitModel = opt(input.explicit?.model);
   const explicitEffort = opt(input.explicit?.effort);
 
-  const pickedModel = explicitModel
-    ?? activeModel
-    ?? roleModel
-    ?? defaultsModel
-    ?? legacyModel
-    ?? (providerId === "codex" && input.fillDefaultCodexModel ? defaultCodexModel(input.codexFallbackModel) : undefined);
+  // 完整的局部选择用空串表示「引擎默认」；旧调用只给部分字段时继续逐层继承。
+  const completeTuple = !!explicitProviderRaw && typeof input.explicit?.model === "string" && typeof input.explicit?.effort === "string";
+  const inheritedModel = activeModel ?? roleModel ?? defaultsModel ?? legacyModel;
+  const fallbackModel = providerId === "codex" && input.fillDefaultCodexModel ? defaultCodexModel(input.codexFallbackModel) : undefined;
+  const pickedModel = (completeTuple ? explicitModel : explicitModel ?? inheritedModel) ?? fallbackModel;
 
-  const pickedEffort = explicitEffort
-    ?? activeEffort
-    ?? roleEffort
-    ?? defaultsEffort
-    ?? legacyEffort;
+  // 部分覆盖（例如只传 model）仍继承兼容的档位。
+  const compatible = (model: string | undefined) => !explicitModel || explicitModel === model;
+  const inheritedEffort = (compatible(activeModel) ? activeEffort : undefined)
+    ?? (compatible(roleModel) ? roleEffort : undefined)
+    ?? (compatible(defaultsModel) ? defaultsEffort : undefined)
+    ?? (compatible(legacyModel) ? legacyEffort : undefined);
+  const pickedEffort = completeTuple ? explicitEffort : explicitEffort ?? inheritedEffort;
 
   // 显式调用若传错参数直接报错；来自磁盘 role.json / 旧配置的失效型号做优雅降级
   const strict = explicitModel !== undefined || explicitEffort !== undefined;
   const clean = sanitizeOptions(providerId, pickedModel, pickedEffort, strict);
-  const finalModel = clean.model ?? (providerId === "codex" && input.fillDefaultCodexModel ? defaultCodexModel(input.codexFallbackModel) : undefined);
+  const finalModel = clean.model ?? fallbackModel;
   const notes = [degradedNote, clean.note].filter(Boolean).join("；");
 
   return {

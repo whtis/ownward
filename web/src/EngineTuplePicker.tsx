@@ -13,7 +13,7 @@ export interface EngineTuple {
 }
 
 export interface EngineTuplePickerProps {
-  mode: "global" | "session";
+  mode: "global" | "draft" | "session";
   anchor: HTMLElement | null;
   portal?: boolean;
   ariaLabel: string;
@@ -85,7 +85,7 @@ export function EngineTuplePicker({
 
   useEffect(() => {
     void refreshCatalog();
-    if (mode === "global") {
+    if (mode !== "session") {
       void getJSON<{ detectedClis?: Record<string, { installed?: boolean }> }>("/api/engine/active")
         .then((res) => {
           const d = res?.detectedClis || {};
@@ -162,7 +162,7 @@ export function EngineTuplePicker({
         ...(pos.bottom !== undefined ? { bottom: `${pos.bottom}px` } : { top: `${pos.top ?? 64}px` }),
       }}
     >
-      {mode === "global" && (
+      {mode !== "session" && (
         <div class="nx-etp-seg" role="tablist" aria-label={t("引擎")}>
           <button
             type="button"
@@ -171,7 +171,7 @@ export function EngineTuplePicker({
             class="nx-etp-seg-btn"
             data-on={provider === "" ? "true" : undefined}
             disabled={saving}
-            title={t("跟随各角色配置的默认引擎")}
+            title={t(mode === "draft" ? "跟随侧栏活跃引擎" : "跟随各角色配置的默认引擎")}
             onClick={() => {
               setProvider(""); setModel(""); setEffort("");
               void onApply({ provider: "", model: "", effort: "" }, { keepOpen: false });
@@ -210,7 +210,7 @@ export function EngineTuplePicker({
 
       {activeProvider && (
         <div class="nx-etp-models" role="listbox" aria-label={t("模型")}>
-          {mode === "global" && (
+          {mode !== "session" && (
             <button
               type="button"
               role="option"
@@ -260,7 +260,7 @@ export function EngineTuplePicker({
         <div class="nx-etp-eff-bar">
           <span class="nx-etp-eff-lbl">{t("深度")}</span>
           <div class="nx-etp-effs" role="group" aria-label={t("思考深度")}>
-            {mode === "global" && (
+            {mode !== "session" && (
               <button
                 type="button"
                 class="nx-etp-eff"

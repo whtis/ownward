@@ -9,7 +9,7 @@ import { t } from "../i18n.ts";
 import { formatImportError } from "../lazy.tsx";
 import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
-import { refreshWork } from "../state/work.ts";
+import { groupMode, refreshWork, setGroupMode } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { CcRead } from "../types.ts";
 import { Md, MsgImages, UserText } from "../work/bits.tsx";
@@ -52,6 +52,7 @@ function Msg({ m, idx, all }: { m: M; idx: number; all: M[] }) {
 export function ObserveView({ itemId }: { itemId: string }) {
   const id = itemId.slice(3);
   const [acc, setAcc] = useState<CcAcc>(CC_EMPTY), [err, setErr] = useState(""), [adopting, setAdopting] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const accRef = useRef(acc);
   const meta = ccSessions.value?.find((x) => x.id === id);
@@ -78,15 +79,31 @@ export function ObserveView({ itemId }: { itemId: string }) {
   }, [id]);
   const follow = useFollow(acc, id);
 
+  async function loadEarlier() {
+    const { before, revision } = accRef.current;
+    if (!before || loadingEarlier) return;
+    setLoadingEarlier(true);
+    try {
+      const page = await getJSON<CcRead>(`/api/cc/session?id=${encodeURIComponent(id)}&before=${before}&revision=${encodeURIComponent(revision || "")}`);
+      const current = accRef.current;
+      if (page.revision !== revision || current.revision !== revision || current.before !== before) return;
+      if (!Array.isArray(page.messages)) throw new Error(t("会话读取失败"));
+      const next = { ...current, msgs: [...page.messages, ...current.msgs], before: page.before, truncated: page.truncated };
+      accRef.current = next;
+      setAcc(next);
+    } catch (e) { toast((e as Error).message, "bad"); }
+    finally { setLoadingEarlier(false); }
+  }
   const adopt = async () => {
     setAdopting(true);
     try {
       const cap = await postResult<{ adoptToken?: string; msg?: string }>("/api/cc/adopt-capability", { id });
       if (!cap.ok || !cap.adoptToken) { toast(t(cap.ok ? "无法签发接管凭证" : cap.msg || "无法签发接管凭证"), "bad"); return; }
-      const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/cc/adopt", { id, adoptToken: cap.adoptToken });
+      const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/cc/adopt", { id, adoptToken: cap.adoptToken, roleId: meta?.roleId });
       if (!r.ok || !r.task?.id) { toast(t(r.msg && !r.ok ? r.msg : "接管失败"), "bad"); return; }
       toast(t(r.msg || "已接管"), "info");
-      if ((route.value.tab === "work" && route.value.item === itemId) || route.value.tab === "sources") {
+      if ((route.value.tab === "work" && route.value.item === itemId) || route.value.tab === "plugins") {
+        if (groupMode.value === "observe") setGroupMode("status");
         navigate({ tab: "work", item: r.task.id, view: "chat", turn: null });
       }
       void refreshWork();
@@ -104,13 +121,14 @@ export function ObserveView({ itemId }: { itemId: string }) {
       <div class="nx-status" data-tone={meta?.active ? "run" : "done"}>
         <span class="nx-status-text">{t("Ownward 之外开的会话：这里只看不写。要在这里接着聊，先接管到引擎（接管后变成一个 Ownward 任务）。")}</span>
         <span class="nx-status-acts">
-          <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{t(adopting ? "正在接管…" : "接管到引擎")}</button>
+          <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{adopting ? t("正在接管…") : meta?.roleName ? t("由 {0} 接管", meta.roleName) : t("接管到引擎")}</button>
           <button type="button" class="nx-btn sm ghost" onClick={() => void harvest()}>{t("收割成日志")}</button>
         </span>
       </div>
       <div class="nx-chat nx-main" ref={follow.ref} onScroll={follow.onScroll} data-follow="">
         <div class="nx-chat-col nx-main-col">
-          {acc.truncated && <div class="nx-divider"><span>{t("长会话已截断前文")}</span></div>}
+          {acc.before ? <div class="nx-divider"><button type="button" class="nx-link" disabled={loadingEarlier} onClick={() => void loadEarlier()}>{t(loadingEarlier ? "正在载入…" : "查看更早的对话")}</button></div>
+            : acc.truncated && <div class="nx-divider"><span>{t("长会话已截断前文")}</span></div>}
           {err && <div class={acc.msgs.length ? "nx-stale" : "nx-state"} data-state="error">{t("会话读取失败：{0}", err)}</div>}
           {!err && !acc.msgs.length && <div class="nx-state" data-state={loaded ? undefined : "loading"}>{t(loaded ? "这个会话还没有可显示的消息" : "正在载入…")}</div>}
           {folded.map((f) => f.msgs

@@ -176,7 +176,7 @@ jobs:
             echo "release 已存在，只更新资产"
             gh release upload "$TAG" "$APK" dist/android.json dist/SHA256SUMS --clobber
           else
-            ARGS=(--verify-tag --title "Android $NAME ($CODE)" --notes-file dist/RELEASE_NOTES.md --generate-notes)
+            ARGS=(--verify-tag --latest=false --title "Android $NAME ($CODE)" --notes-file dist/RELEASE_NOTES.md --generate-notes)
             [ "$PRE" = "true" ] && ARGS+=(--prerelease)
             gh release create "$TAG" "$APK" dist/android.json dist/SHA256SUMS "${ARGS[@]}"
           fi

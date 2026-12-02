@@ -1156,7 +1156,7 @@ data class ActiveEngineSpec(
     val provider: String = "",
     val model: String = "",
     val effort: String = "",
-)
+) : java.io.Serializable
 
 @Serializable
 data class ResolvedEngineSpec(

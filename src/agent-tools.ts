@@ -90,6 +90,7 @@ function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: strin
   url: string;
   token: string;
   noShell: boolean;
+  kind?: string;
   tools: readonly string[];
   timeout: number;
 } | null {
@@ -104,6 +105,7 @@ function readParsedAgentToolsFile(dataRoot: string | undefined, sessionId: strin
       url: v.url,
       token: v.token,
       noShell: v.noShell === true,
+      kind: v.kind,
       tools: toolNamesOf(v.tools),
       timeout,
     };
@@ -140,11 +142,15 @@ export function agentToolArgs(url: string, opts: { noShell?: boolean; tools?: re
 }
 
 /** Claude Code 读取入口 */
-export function readAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string> } | null {
+export function readAgentTools(dataRoot: string | undefined, sessionId: string, provider = "claude"): { args: string[]; env: Record<string, string> } | null {
   const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
   if (!parsed) return null;
+  const codebuddy = provider === "codebuddy";
+  if (codebuddy && !(parsed.kind === "org-main" && parsed.noShell)) return null;
+  const args = agentToolArgs(parsed.url, { noShell: parsed.noShell, tools: parsed.tools, toolTimeoutMs: parsed.timeout });
+  if (codebuddy) args.push("--tools", "Read,Glob,Grep", "--strict-mcp-config");
   return {
-    args: agentToolArgs(parsed.url, { noShell: parsed.noShell, tools: parsed.tools, toolTimeoutMs: parsed.timeout }),
+    args,
     env: { [AGENT_TOKEN_ENV]: parsed.token, ...(parsed.timeout ? { [MCP_TOOL_TIMEOUT_ENV]: String(parsed.timeout) } : {}) },
   };
 }
@@ -160,10 +166,11 @@ export function agyMcpServers(url: string, token: string): AgyMcpServerHttp[] {
 }
 
 /** Antigravity ACP 读取入口 */
-export function readAgyAgentTools(dataRoot: string | undefined, sessionId: string): { mcpServers: AgyMcpServerHttp[]; env: Record<string, string> } | null {
+export function readAgyAgentTools(dataRoot: string | undefined, sessionId: string): { mcpServers: AgyMcpServerHttp[]; env: Record<string, string>; noShell: boolean } | null {
   const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
   if (!parsed) return null;
   return {
+    noShell: parsed.noShell,
     mcpServers: agyMcpServers(parsed.url, parsed.token),
     env: { [AGENT_TOKEN_ENV]: parsed.token },
   };
@@ -184,10 +191,11 @@ export function codexAgentToolArgs(url: string, opts: { toolTimeoutMs?: number }
 }
 
 /** Codex CLI 读取入口 */
-export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string> } | null {
+export function readCodexAgentTools(dataRoot: string | undefined, sessionId: string): { args: string[]; env: Record<string, string>; noShell: boolean } | null {
   const parsed = readParsedAgentToolsFile(dataRoot, sessionId);
   if (!parsed) return null;
   return {
+    noShell: parsed.noShell,
     args: codexAgentToolArgs(parsed.url, { toolTimeoutMs: parsed.timeout }),
     env: { [AGENT_TOKEN_ENV]: parsed.token },
   };

@@ -37,13 +37,14 @@ function ExternalSessionsTab() {
   );
 }
 
-export function SourcesPage() {
+export function SourcesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const sources = (daemonState.value?.sources || null) as Record<string, unknown> | null;
   const [want, setWant] = useState<string | null>(readSaved);
   const tab = pickTab(want, sources), vis = visibleTabs(sources);
   const go = (k: SourceTab) => { setWant(k); save(k); };
+  const Tag = embedded ? "div" : "main";
   return (
-    <main class="nx-src" aria-labelledby="nx-src-title">
+    <Tag class={embedded ? "nx-src nx-src-embedded" : "nx-src"} aria-labelledby="nx-src-title">
       <header class="nx-src-head">
         <h1 id="nx-src-title">{t("来源")}</h1>
         <nav class="nx-segctl" role="tablist" aria-label={t("来源")}>
@@ -55,6 +56,6 @@ export function SourcesPage() {
       <div class="nx-src-body" data-tab={tab}>
         {tab === "lark" ? <LarkTab /> : tab === "observe" ? <ExternalSessionsTab /> : <FeedTab />}
       </div>
-    </main>
+    </Tag>
   );
 }

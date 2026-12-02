@@ -4,7 +4,7 @@
 import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AssistantMsg } from "./assistant.ts";
-import { dispatchTask, durableLaunchReceipt, loadTasks, type WorkTask } from "./dispatch.ts";
+import { dispatchEngine, dispatchTask, durableLaunchReceipt, loadTasks, type WorkTask } from "./dispatch.ts";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { SessionRunnerBridgeStore } from "./kernel/sessions/bridge-store.ts";
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
@@ -13,7 +13,7 @@ import type { Scope } from "./paths.ts";
 import { projectIdentity, type ProjectIdentity } from "./project-identity.ts";
 import { ensureDomainRole, ensureProjectOwner, findProjectOwner, isWithinRoleVault } from "./role-auto.ts";
 import { activeVault, listRoles, resolveRole, type Role } from "./roles.ts";
-import { appendLedger, isWorkTask, newRequestId, readLedger, ROLE_ACTIVE_LIMIT, serial } from "./agent-mcp.ts";
+import { appendLedger, newRequestId, readLedger, serial } from "./agent-mcp.ts";
 import { runnerCommandRecord } from "./kernel/sessions/runner-consumer.ts";
 import { SessionRepository } from "./sessions/repository.ts";
 import { DATA, cfg, ensureDir, expandHome, workbenchUrl } from "./util.ts";
@@ -299,11 +299,10 @@ export async function confirmRoleProposal(body: Record<string, unknown>, injecte
           if (current.ok === false || current.role.scope !== c.scope || current.role.status !== "active" || current.role.conflict) throw new ProposalError("角色不再可用，未交办", roleId);
           // A no-repo role must not gain an implicit repo redirect after the user confirmed it.
           if (!p!.repo && current.role.dirs.length) throw new ProposalError("角色的工作目录已改变，请重新确认", roleId);
-          if (d.tasks().filter((t) => t.roleId === roleId && isWorkTask(t) && t.status === "running").length >= ROLE_ACTIVE_LIMIT) throw new ProposalError("这个角色在办事项已到上限，稍后重试", roleId);
         }
         p!.attempt = newRequestId(); p!.status = "preparing"; delete p!.msg; update();
         try {
-          const task = await d.dispatch({ dir, prompt: user!.text, images, role: roleId ?? "none", mainRequestId: p!.attempt, modelInput: p!.request?.modelInput ?? false, permission: "safe", ordinary: true, isolateNonGit: !p!.repo, ...(c.action === "once" ? { confirmedScope: c.scope } : {}) });
+          const task = await d.dispatch({ dir, prompt: user!.text, images, ...dispatchEngine(user!.engine), role: roleId ?? "none", mainRequestId: p!.attempt, modelInput: p!.request?.modelInput ?? false, permission: "safe", ordinary: true, isolateNonGit: !p!.repo, ...(c.action === "once" ? { confirmedScope: c.scope } : {}) });
           p!.status = "dispatched"; p!.taskId = task.id; p!.msg = "已交办"; update();
           syncLedger(p!, task, user!, d.root);
         } catch (e) {

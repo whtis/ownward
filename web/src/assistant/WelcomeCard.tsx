@@ -13,7 +13,7 @@ export function WelcomeCard({ onSamplePrompt }: { onSamplePrompt: (text: string)
 
   useEffect(() => {
     let alive = true;
-    void getJSON<OnboardingPayload>("/api/onboarding/state")
+    void getJSON<OnboardingPayload>("/api/onboarding/state?welcome")
       .then((res) => {
         if (!alive || !res) return;
         setPayload(res);
@@ -30,6 +30,7 @@ export function WelcomeCard({ onSamplePrompt }: { onSamplePrompt: (text: string)
       <OnboardingCard
         initial={payload}
         mode="inline"
+        onImported={() => { setExpanded(false); setPayload(null); }}
         onDismiss={() => {
           setExpanded(false);
           void postResult("/api/onboarding/dismiss", {});
@@ -56,7 +57,7 @@ export function WelcomeCard({ onSamplePrompt }: { onSamplePrompt: (text: string)
       </div>
       <p class="nx-dim">{t("无需预先配置复杂角色：直接告诉总管你要做什么，或从本机历史对话一键导入常驻项目。")}</p>
       <div class="nx-welcome-acts">
-        <button type="button" class="nx-btn sm" data-act="expand-onboarding" onClick={() => setExpanded(true)}>
+        <button type="button" class="nx-btn sm" data-act="expand-onboarding" onClick={() => { setPayload(null); setExpanded(true); }}>
           {t("导入历史对话与项目")}
         </button>
         <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ item: "new:dir" })}>

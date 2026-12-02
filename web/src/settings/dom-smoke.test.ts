@@ -122,19 +122,14 @@ test("分节导航：点「审批」→ 地址 ?tab=settings&item=approvals，�
   render(null, root);
 });
 
-test("Skills 分节：展示外部插件面板并支持启停切换", async () => {
+test("Skills 分节：引导前往一级「插件」中心统一管理插件与连接器", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const root = await mount(h(SettingsPage, {}));
   const btn = [...root.querySelectorAll(".nx-set-nav-item")].find((b) => b.getAttribute("data-section") === "skills") as HTMLElement;
   await act(async () => { btn.click(); await sleep(20); });
-  await until(() => root.querySelector('[data-plugin-id="oncall-triage"]'));
-  const row = root.querySelector('[data-plugin-id="oncall-triage"]') as HTMLElement;
-  expect(row.textContent).toContain("线上工单初筛助手");
-  expect(row.textContent).toContain("oncall_triage_case");
-  calls.length = 0;
-  const toggleBtn = [...row.querySelectorAll("button")].find((b) => b.textContent?.includes("停用插件")) as HTMLElement;
-  await act(async () => { toggleBtn.click(); await sleep(20); });
-  expect(calls.find((c) => c.url === "/api/plugins/oncall-triage/toggle")?.body).toEqual({ enabled: false });
-  await until(() => row.textContent?.includes("插件已停用"));
+  await until(() => [...root.querySelectorAll("button")].some((b) => b.textContent?.includes("前往「插件」中心")));
+  const jumpBtn = [...root.querySelectorAll("button")].find((b) => b.textContent?.includes("前往「插件」中心")) as HTMLElement;
+  await act(async () => { jumpBtn.click(); await sleep(20); });
+  expect(location.search).toBe("?tab=plugins");
   render(null, root);
 });

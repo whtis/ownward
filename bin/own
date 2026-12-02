@@ -1,6 +1,5 @@
 #!/bin/bash
 # Ownward 命令行入口
-BUN="$(command -v bun || echo /opt/homebrew/bin/bun)"
 SCRIPT_PATH="$0"
 while [ -L "$SCRIPT_PATH" ]; do
   LINK_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
@@ -11,4 +10,10 @@ while [ -L "$SCRIPT_PATH" ]; do
   esac
 done
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+BUN="$SCRIPT_DIR/bun"
+if [ -x "$BUN" ]; then
+  desktop="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
+  export OWNWARD_CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$desktop/config}" OWNWARD_DATA_ROOT="${OWNWARD_DATA_ROOT:-$desktop/data}"
+fi
+[ -x "$BUN" ] || BUN="$(command -v bun || echo /opt/homebrew/bin/bun)"
 exec "$BUN" "$SCRIPT_DIR/../src/cli.ts" "$@"

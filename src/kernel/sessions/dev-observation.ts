@@ -11,9 +11,10 @@ export function devObservationDto<T extends CcSessionMeta>(meta: T): Omit<T, "_p
 }
 
 /** An offset belongs to one transcript file. A resumed rollout can have a different prefix and size. */
-export function readDevObservation<T extends { offset: number }>(path: string, after: number, revision: string | null, read: (path: string, after: number) => T): T & { revision?: string } {
-  if (revision === null) return read(path, after);
+export function readDevObservation<T extends { offset: number }>(path: string, after: number, revision: string | null, read: (path: string, after: number, before?: number, fullText?: boolean) => T, before?: number): T & { revision?: string } {
+  if (!Number.isSafeInteger(after) || after < 0 || (before !== undefined && (!Number.isSafeInteger(before) || before <= 0))) throw new Error("无效的会话偏移");
+  if (revision === null) return read(path, after, before);
   const { dev, ino, birthtimeNs } = statSync(path, { bigint: true });
   const current = createHash("sha256").update(`${path}\0${dev}:${ino}:${birthtimeNs}`).digest("base64url");
-  return { ...read(path, revision === current ? after : 0), revision: current };
+  return { ...read(path, revision === current ? after : 0, revision === current ? before : undefined, true), revision: current };
 }

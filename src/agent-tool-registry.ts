@@ -125,6 +125,8 @@ export const AGENT_TOOL_MODULES: readonly string[] = [
   "./delegation.ts",
   "./orchestrator/tools.ts",
   "./shift/mcp-tools.ts",
+  "./plugins/mcp-gateway-tools.ts",
+  "./portfolio/index.ts",
 ];
 let loaded: Promise<void> | null = null;
 /** 处理 /mcp/agent 请求、给会话发授权文件之前调一次；之后是空操作（同时加载 ~/.ownward/plugins 工具） */

@@ -6,10 +6,11 @@ import { t } from "./i18n.ts";
 import { ChunkFailed } from "./lazy.tsx";
 // 这几页的 CSS 在 styles.ts（唯一的样式清单，入口带出成 main.css），不跟着 chunk 走
 
-export type LazyName = "today" | "settings" | "palette";
+export type LazyName = "today" | "plugins" | "settings" | "palette";
 type C = FunctionComponent<Record<string, never>>;
 const LOADERS: Record<LazyName, () => Promise<C>> = {
   today: () => import("./today/TodayPage.tsx").then((m) => m.TodayPage as C),
+  plugins: () => import("./plugins/PluginsPage.tsx").then((m) => m.PluginsPage as C),
   settings: () => import("./settings/SettingsPage.tsx").then((m) => m.SettingsPage as C),
   palette: () => import("./palette/Palette.tsx").then((m) => m.Palette as C),
 };

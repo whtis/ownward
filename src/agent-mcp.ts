@@ -11,7 +11,7 @@ import { LOST_AFTER_MS, judgeCommand, realCommandDeps, type CommandDeps, type Co
 
 export { reportFromCommand, type TurnMsg } from "./command-report.ts";
 
-export const ROLE_ACTIVE_LIMIT = 3, DEDUPE_MS = 10 * 60_000;
+export const DEDUPE_MS = 10 * 60_000;
 
 /** 长期控制会话（org-main 及历史遗留 role-main）不算独立工作事项，不进收割与回收。 */
 export function isWorkTask(t: Pick<WorkTask, "kind">): boolean {

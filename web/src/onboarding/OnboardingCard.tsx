@@ -2,10 +2,10 @@
 // 1. 选择 / 一键安装 CLI 工具并设为主力引擎；
 // 2. 自动聚合本机 ~/.claude / ~/.codex / ~/.gemini/antigravity-cli 历史会话对应的 Git 项目；
 // 3. 用户可选三档沉淀深度（仅建角色与索引 / 提炼核心记忆 / 完整归档日志），支持后台异步提炼进度追踪。
-import { useEffect, useState } from "preact/hooks";
-import { getJSON, postJSON, postResult } from "../api.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { getJSON, mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
-import { loadRoles } from "../roles/store.ts";
+import { onboardingJob, receiveOnboardingJob } from "./progress.ts";
 import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
@@ -47,6 +47,7 @@ export interface OnboardingJob {
   candidatesCreated: number;
   logsWritten: number;
   currentProject: string;
+  updatedAt?: string;
   message: string;
 }
 
@@ -85,7 +86,6 @@ export function OnboardingCard({
   const [data, setData] = useState<OnboardingPayload | null>(initial ?? null);
   const [loading, setLoading] = useState(!initial?.clis);
   const [installingCli, setInstallingCli] = useState("");
-  const [settingEngine, setSettingEngine] = useState("");
   const [selectedDirs, setSelectedDirs] = useState<Set<string>>(() => {
     const projs = initial?.projects || [];
     const rec = projs.filter((p) => p.recommended).map((p) => p.dir);
@@ -109,7 +109,7 @@ export function OnboardingCard({
         }
       }
     } catch {
-      /* ignore transient fetch error */
+      toast(t("历史会话读取失败，请重新检测"), "bad");
     } finally {
       setLoading(false);
     }
@@ -118,35 +118,6 @@ export function OnboardingCard({
   useEffect(() => {
     if (!initial?.clis) void refresh(true);
   }, []);
-
-  useEffect(() => {
-    if (data?.job?.status !== "running") return;
-    const timer = setInterval(() => { void refresh(false); }, 2000);
-    return () => clearInterval(timer);
-  }, [data?.job?.status]);
-
-  const pickPrimaryCli = async (cliId: string) => {
-    setSettingEngine(cliId);
-    try {
-      const res = await postJSON<{ ok?: boolean; activeEngine?: { provider: string; model: string; effort?: string }; msg?: string }>(
-        "/api/engine/active",
-        { provider: cliId, model: "", effort: "" },
-      );
-      if (res?.ok === false) {
-        toast(res.msg || t("切换主力引擎失败"), "bad");
-        return;
-      }
-      if (daemonState.value && res?.activeEngine) {
-        daemonState.value = { ...daemonState.value, activeEngine: { provider: res.activeEngine.provider, model: res.activeEngine.model, effort: res.activeEngine.effort || "" } };
-      }
-      setData((prev) => prev ? { ...prev, activeEngine: { provider: cliId, model: "", effort: "" } } : prev);
-      toast(t("已将 {0} 设为默认主力引擎", cliId));
-    } catch (e) {
-      toast(String((e as Error)?.message || t("切换主力引擎失败")), "bad");
-    } finally {
-      setSettingEngine("");
-    }
-  };
 
   const installCli = async (cli: OnboardingCli) => {
     setInstallingCli(cli.id);
@@ -180,6 +151,7 @@ export function OnboardingCard({
     });
   };
 
+  const receipt = useRef({ key: "", id: "" });
   const submitImport = async () => {
     const dirs = [...selectedDirs];
     if (!dirs.length) {
@@ -188,21 +160,19 @@ export function OnboardingCard({
     }
     setSubmitting(true);
     try {
+      const key = JSON.stringify([dirs.sort(), depth]);
+      if (receipt.current.key !== key) receipt.current = { key, id: mutationId() };
       const r = await postResult<{ rolesCreated?: number; rolesExisting?: number; job?: OnboardingJob; msg?: string }>(
         "/api/onboarding/import",
-        { dirs, depth },
+        { dirs, depth, requestId: receipt.current.id },
       );
       if (!r.ok) {
         toast(r.msg || t("导入项目失败"), "bad");
         return;
       }
-      if (r.job) setData((prev) => prev ? { ...prev, job: r.job } : prev);
-      void loadRoles();
+      if (r.job) receiveOnboardingJob(r.job);
       onImported?.();
-      toast(depth === "roles-only"
-        ? t("已导入 {0} 个项目角色", dirs.length)
-        : t("角色已就绪，正在后台提炼核心记忆…"));
-      await refresh(false);
+      navigate({ tab: "work", item: "assistant", drawer: null, turn: null });
     } finally {
       setSubmitting(false);
     }
@@ -210,8 +180,8 @@ export function OnboardingCard({
 
   const clis = data?.clis || [];
   const projects = data?.projects || [];
-  const activeProv = data?.activeEngine?.provider || (daemonState.value?.activeEngine as { provider?: string } | undefined)?.provider || "";
-  const job = data?.job;
+  const activeProv = daemonState.value?.activeEngine?.provider ?? data?.activeEngine?.provider ?? "";
+  const job = onboardingJob.value ?? data?.job;
   const anyCliInstalled = clis.some((c) => c.installed);
   const depthMeta = DEPTH_OPTS.find((d) => d.id === depth) || DEPTH_OPTS[1]!;
 
@@ -220,7 +190,7 @@ export function OnboardingCard({
       <div class="nx-ob-head">
         <div>
           <h2 class="nx-ob-title">{t("快速接入开发环境与历史记忆")}</h2>
-          <p class="nx-dim nx-ob-sub">{t("选定本机 CLI 引擎，并将过往终端会话按项目沉淀为长期角色与记忆。")}</p>
+          <p class="nx-dim nx-ob-sub">{t("检查本机 CLI，并按项目导入过往终端会话。")}</p>
         </div>
         <div class="nx-ob-head-acts">
           <button type="button" class="nx-btn sm ghost" onClick={() => void refresh(false)}>{t("重新检测")}</button>
@@ -236,10 +206,10 @@ export function OnboardingCard({
         <div class="nx-dim nx-ob-loading">{t("正在扫描本机 CLI 与历史会话…")}</div>
       ) : (
         <>
-          <section class="nx-ob-sec" aria-label={t("第 1 步 · 选择或安装 CLI 引擎")}>
+          <section class="nx-ob-sec" aria-label={t("第 1 步 · 检查或安装 CLI 引擎")}>
             <div class="nx-ob-sec-hd">
               <span class="nx-ob-step">1</span>
-              <strong>{t("选择或安装主力 CLI 引擎")}</strong>
+              <strong>{t("检查或安装 CLI 引擎")}</strong>
               {!anyCliInstalled && <span class="nx-ob-warn">{t("尚未检出可用 CLI，请先安装并登录任一工具")}</span>}
             </div>
             <div class="nx-ob-clis">
@@ -258,14 +228,6 @@ export function OnboardingCard({
                     <div class="nx-ob-cli-acts">
                       {c.installed ? (
                         <>
-                          <button
-                            type="button"
-                            class="nx-btn sm"
-                            disabled={isPrimary || settingEngine === c.id}
-                            onClick={() => void pickPrimaryCli(c.id)}
-                          >
-                            {isPrimary ? t("已选为主力") : t("设为主力")}
-                          </button>
                           <button type="button" class="nx-btn sm ghost" title={c.loginCmd} onClick={() => copyCmd(c.loginCmd)}>
                             {t("登录命令")}
                           </button>
@@ -400,7 +362,7 @@ export function OnboardingCard({
                     type="button"
                     class="nx-btn primary"
                     data-act="submit-onboarding-import"
-                    disabled={submitting || selectedDirs.size === 0 || (depth !== "roles-only" && !anyCliInstalled)}
+                    disabled={submitting || job?.status === "running" || selectedDirs.size === 0 || (depth !== "roles-only" && !anyCliInstalled)}
                     onClick={() => void submitImport()}
                   >
                     {submitting ? t("正在导入…") : t("导入选中的 {0} 个项目", selectedDirs.size)}

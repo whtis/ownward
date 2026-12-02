@@ -95,6 +95,11 @@ class AssistantModelTest {
     }
 
     @Test fun `主助手三个 POST 的 body（与 src workbench ts 逐字对齐）`() {
+        val engine = ai.ownward.app.data.ActiveEngineSpec("codex", "m1", "high")
+        assertEquals(
+            """{"text":"x","threadId":"card","engine":{"provider":"codex","model":"m1","effort":"high"}}""",
+            assistantSendBody("x", threadId = "card", engine = engine).toString(),
+        )
         assertEquals("""{"text":"改日报"}""", assistantSendBody("改日报").toString())
         assertEquals("""{"text":"改日报","clientMutationId":"m-1"}""", assistantSendBody("改日报", "m-1").toString())
         assertEquals("""{"text":"截短版","clientMutationId":"m-2","resendOf":"u1"}""", assistantSendBody("截短版", "m-2", "u1").toString())

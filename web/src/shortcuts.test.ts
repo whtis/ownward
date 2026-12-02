@@ -19,15 +19,14 @@ describe("resolveKey", () => {
     expect(k("x")).toBeNull();
   });
   test("1–6 切 tab（DESIGN §8）", () => {
-    expect(["1", "2", "3", "4", "5", "6"].map((x) => (k(x) as { tab?: string })?.tab)).toEqual(["work", "today", "roles", "sources", "notes", "settings"]);
+    expect(["1", "2", "3", "4", "5", "6"].map((x) => (k(x) as { tab?: string })?.tab)).toEqual(["work", "today", "roles", "notes", "plugins", "settings"]);
     expect(k("7")).toBeNull();
-    expect(k("8")).toBeNull();
     expect(k("0")).toBeNull();
   });
-  test("g 前缀：g w / g t / g o / g n / g s", () => {
+  test("g 前缀：g w / g t / g r / g n / g p / g o / g s", () => {
     expect(k("g")).toEqual({ kind: "prefix" });
     expect(k("c", { pendingG: true })).toEqual({ kind: "calendar" });
-    expect(["w", "t", "r", "o", "n", "s"].map((x) => (k(x, { pendingG: true }) as { tab?: string })?.tab)).toEqual(["work", "today", "roles", "sources", "notes", "settings"]);
+    expect(["w", "t", "r", "n", "p", "o", "s"].map((x) => (k(x, { pendingG: true }) as { tab?: string })?.tab)).toEqual(["work", "today", "roles", "notes", "plugins", "plugins", "settings"]);
     expect(k("j", { pendingG: true })).toBeNull();
   });
   test("Space 是 peek，但焦点在按钮 / 链接上时归它们自己；↑ ↓ 只在焦点已经在列表里时算上下", () => {
@@ -75,7 +74,7 @@ describe("resolveKey", () => {
   });
   test("快捷键表列全了任务书要的键（W5 的 + DESIGN §8 的）", () => {
     const keys = SHORTCUTS.map(([x]) => x).join(" | ");
-    for (const x of ["?", "1-6", "j / k", "↓ / ↑", "Space", "Enter", "Esc", "⌘G", "⌘1", "⌘J", "N", "g w", "g t", "g s", "/", "c", "a", "d", "⌘K", "End", "Home"]) expect(keys).toContain(x);
+    for (const x of ["?", "1-6", "j / k", "↓ / ↑", "Space", "Enter", "Esc", "⌘G", "⌘1", "⌘J", "N", "g w", "g t", "g p", "g s", "/", "c", "a", "d", "⌘K", "End", "Home"]) expect(keys).toContain(x);
   });
 });
 

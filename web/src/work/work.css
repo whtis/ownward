@@ -324,7 +324,7 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 }
 .nx-slash button { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: none; color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .nx-slash button[data-on="true"], .nx-slash button:hover { background: var(--surface-active); }
-.nx-thumbs { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px 0; }
+.nx-thumbs { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
 .nx-thumb { position: relative; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-subtle); }
 .nx-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .nx-thumb button { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border: 0; border-radius: 9px; background: #000a; color: #fff; font-size: 10px; cursor: pointer; }

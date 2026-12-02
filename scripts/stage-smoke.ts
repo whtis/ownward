@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { launchCdp } from "./cdp.ts";
+import { draftModelCheck } from "./stage-model-smoke.ts";
 
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 /** 要冒烟的整页（label 只用于报告和独立 profile 目录名） */
@@ -16,7 +17,7 @@ export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", 
   { label: "next-work-library", path: "/?tab=work&item=work-library" },
   { label: "next-today", path: "/?tab=today" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
   { label: "next-settings-general", path: "/?tab=settings&item=general" },
-  { label: "next-sources", path: "/?tab=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
+  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
 
 /** 「一件事」页要一个真实存在的 id：取被测 daemon 看板上的第一张卡（任务 / 线程优先，它们有会话可拉）；看板空着就不测这一页 */
 export async function smokeItemPage(base: string): Promise<{ label: string; path: string } | null> {
@@ -315,9 +316,9 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
         })()`);
         if (wideSb.railMode !== "wide" || wideSb.railWidth !== 248) errors.push(`桌面工作区未保持 248px 稳定宽侧栏（mode=${wideSb.railMode}, width=${wideSb.railWidth}）`);
         if (wideSb.legacyLink) errors.push("侧栏仍残留旧 work-library 跳页入口");
-        if (wideSb.views.join(",") !== "status,project") errors.push("侧栏缺少 状态/项目 视角轻切换");
+        if (wideSb.views.join(",") !== "status,project,observe") errors.push("侧栏缺少 状态/项目/旁观 视角轻切换");
         if (wideSb.selected !== new URL(baseline.route, base).searchParams.get("item")) errors.push("宽侧栏未保底高亮当前会话事项");
-        for (const view of ["project", "status"] as const) {
+        for (const view of ["project", "observe", "status"] as const) {
           if (!await clickVisible(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"]`)) {
             errors.push(`宽侧栏无法切换到 ${view} 视角`);
             continue;
@@ -362,6 +363,45 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
       if (!await ready(`new URLSearchParams(location.search).get('tab') === 'work' && new URLSearchParams(location.search).get('item') === 'assistant' && !document.querySelector('[data-act="work-library"]')${phone ? "" : " && document.querySelector('.nx-shell')?.getAttribute('data-rail') === 'wide'"}`)) {
         errors.push("旧 work-library 书签未规范化回主对话或未保持宽侧栏");
       }
+      // 手机在主助手详情页收起了导航与新建浮钮；用同一选择器的键盘入口。
+      if (phone) await cdp.ev("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }))");
+      else await click(".nx-new-btn");
+      if (!await ready(exists(".nx-picker .nx-contact-s"))) errors.push("新建联系人选择器未打开");
+      else {
+        const centered = await cdp.ev<boolean>(`(() => {
+          const panel = document.querySelector('.nx-picker');
+          panel.querySelector('.nx-contact-s').textContent = '较长的角色说明'.repeat(60);
+          const rect = panel.getBoundingClientRect();
+          return rect.left >= 0 && rect.right <= innerWidth && Math.abs(rect.left + rect.width / 2 - innerWidth / 2) <= 1;
+        })()`);
+        if (!centered) errors.push("长角色说明让新建弹窗偏离视口中心");
+        await click('.nx-contact[data-key="assistant"]');
+      }
+      // Composer restores the draft's text and attachments on mount, then sets the textarea height.
+      if (!await ready("document.querySelector('.nx-draft textarea')?.style.height")) errors.push("没有打开主助手新会话草稿");
+      else {
+        const modelError = await draftModelCheck(cdp);
+        if (modelError) errors.push(modelError);
+        const { root } = await cdp.send("DOM.getDocument");
+        const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector: ".nx-draft input[type=file]" });
+        await cdp.send("DOM.setFileInputFiles", { nodeId, files: [join(import.meta.dir, "../web/public/achai.png")] });
+        if (!await ready(exists(".nx-draft .nx-thumb"))) errors.push("新会话没有显示附图");
+        else {
+          await cdp.ev("document.querySelector('.nx-draft textarea').focus()");
+          for (const type of ["keyDown", "keyUp"]) {
+            await cdp.send("Input.dispatchKeyEvent", { type, key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 });
+          }
+          const clear = await cdp.ev<boolean>(`(() => {
+            const box = document.querySelector('.nx-draft'), input = box.querySelector('textarea');
+            const style = getComputedStyle(input);
+            const ring = style.outlineStyle === 'none' ? 0 : Math.max(0, parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset));
+            const gap = input.getBoundingClientRect().top - box.querySelector('.nx-thumb').getBoundingClientRect().bottom;
+            return input.matches(':focus-visible') && gap - ring >= 4;
+          })()`);
+          if (!clear) errors.push("附图和输入框聚焦描边之间缺少间距");
+          await click(".nx-draft .nx-thumb button");
+        }
+      }
       await cdp.open(`${base}/?tab=calendar&date=2026-11-18&calendarView=month`, { ...size, waitMs: 120 });
       if (!await ready(`${exists('.nx-cal-grid.month')} && new URLSearchParams(location.search).get('tab') === 'today' && new URLSearchParams(location.search).get('todayView') === 'calendar' && new URLSearchParams(location.search).get('date') === '2026-11-18'`)) errors.push("旧日历书签未保留月视图和日期");
       if (!await click('.nx-td-view [data-view="todos"]') || !await ready(exists('.nx-td-layout'))) errors.push("今日未切到待办");
@@ -391,6 +431,8 @@ if (import.meta.main) {
   const root = mkdtempSync(join(tmpdir(), "ownward-stage-smoke-"));
   let failed = 0;
   try {
+    const { smokeOnboarding } = await import("./onboarding-smoke.ts");
+    await smokeOnboarding();
     const itemPage = await smokeItemPage(base);
     if (!itemPage) console.log("   ⚠️ 看板上没有任何一件事，跳过一件事页");
     const approvalPage = await smokeApprovalPage(base);

@@ -81,7 +81,7 @@ export function mutationId(): string {
 
 /* ============ SSE ============ */
 
-export const SSE_EVENTS = ["state", "feed", "tasks", "inbox", "work", "decision"] as const;
+export const SSE_EVENTS = ["state", "feed", "tasks", "inbox", "work", "decision", "onboarding"] as const;
 export type SseEvent = (typeof SSE_EVENTS)[number];
 
 export type LiveStatus = { ok: boolean; retries: number; retryInMs: number };

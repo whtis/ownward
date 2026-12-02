@@ -11,7 +11,7 @@ import { BreakerNotice } from "./BreakerNotice.tsx";
 import { refreshSession } from "../state/session.ts";
 import type { BreakerIncident } from "../types.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { mutationId, postJSON } from "../api.ts";
+import { mutationId } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
@@ -90,7 +90,7 @@ function takeStranded(key: string): ComposerImage[] { const v = stranded.get(key
 /** onSend / placeholder（W2）：草稿态（＋ 新建选了对象、还没有会话）、主助手视图、随便问借这个输入框，发到哪由调用方定；
  *  返回 true = 发出去了（清草稿、记历史），false = 没发出去（原样放回）。不给就按 target 走原来的路。
  *  above：输入框上方的附加行（角色工作区的「当前上下文快捷切换」/ 已归档说明），跟着同一列宽走。 */
-export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string) => Promise<boolean>;
+export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple) => Promise<boolean>;
 export function Composer({ item, target, dev, task, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession }: {
   item: WorkItem; target: ComposeTarget; dev: DevMessages | null; task: WorkItemDetail | null;
   onSend?: ComposerSend; placeholder?: string; busy?: boolean;
@@ -99,10 +99,12 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   const ref = useRef<HTMLTextAreaElement>(null);
   const [images, setImages] = useState<ComposerImage[]>([]);
   const [menu, setMenu] = useState<{ name: string; desc: string }[]>([]), [menuSel, setMenuSel] = useState(0);
-  const [pop, setPop] = useState<"" | "config" | "relay" | "global" | "approval">(""), [sending, setSending] = useState(false), [savingEng, setSavingEng] = useState(false), [drag, setDrag] = useState(false);
+  const [pop, setPop] = useState<"" | "config" | "relay" | "draft" | "approval">(""), [sending, setSending] = useState(false), [savingEng, setSavingEng] = useState(false), [drag, setDrag] = useState(false);
   const chipRef = useRef<HTMLButtonElement>(null), approvalPopRef = useRef<HTMLSpanElement>(null);
   const hist = useRef({ i: -1, stash: "", mute: false });
   const draftKey = item.id;
+  const [choice, setChoice] = useState<{ key: string; engine: EngineTuple } | null>(null);
+  const engine = choice?.key === draftKey ? choice.engine : undefined;
   const histKey = target.kind === "session" ? `task:${target.sessionId}` : target.kind === "assistant" ? "assistant" : "";
   const sessionId = target.kind === "session" ? target.sessionId : "";
   const running = dev?.turn === "running";
@@ -178,7 +180,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
     const snapshot = el.value, text = snapshot.trim();
     if (!text && !images.length) { if (opts.reopen) { toast(t("先在输入框写下要改什么")); el.focus(); } return; }
     if (!canInput) { toast(t("输入权不在 Ownward，先点「接管输入」"), "bad"); return; }
-    const pics = images, key = draftKey, sig = sendSig(text, pics);
+    const pics = images, key = draftKey, sig = sendSig(text, pics) + (engine ? JSON.stringify(engine) : "");
     const prev = retryIds.get(key), cmid = prev && prev.sig === sig ? prev.cmid : mutationId();
     // 发送途中就登记：回包前人又原样发一遍（切走再切回来）也带同一个 id
     retryIds.set(key, { sig, cmid });
@@ -187,8 +189,8 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
     el.value = ""; grow(); commit([]); setMenu([]); setSending(true); setDraft(key, "");
     let ok = false;
     try {
-      if (onSend) ok = await onSend(text, pics, cmid);
-      else if (target.kind === "assistant") ok = (await sendToAssistant(text, cmid, pics)).ok;
+      if (onSend) ok = await onSend(text, pics, cmid, engine);
+      else if (target.kind === "assistant") ok = (await sendToAssistant(text, cmid, pics, undefined, engine)).ok;
       else {
         const local = text.match(/^\/(model|effort)(?:\s+(\S+))?$/);
         if (local && !pics.length) {
@@ -197,7 +199,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
         } else ok = (await sendToSession(target.sessionId, text, pics, cmid, opts)).ok;
       }
     } finally { setSending(false); }
-    if (ok) { if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
+    if (ok) { if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
     // 没发出去：原话只回到它自己那件事（评审 H1）。等回包的这段时间人可能已经切到别的事——这个输入框（或它的 DOM）
     // 已经属于另一件事，往里写就是把 A 的话塞进 B、再按 Enter 就发错会话。那时只写回 A 的草稿存储，图片暂存等 A 再打开时领回
     if (liveKey.current === key && ref.current === el) {
@@ -369,7 +371,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
             </>;
           })()}
           {target.kind === "assistant" && (() => {
-            const ae = (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
+            const ae = engine || (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
             const p = ae.provider || "";
             const c = caps.value;
             const mName = p && ae.model ? (p === "codex" ? c.codexInfo[ae.model]?.displayName : p === "agy" ? c.agyInfo[ae.model]?.displayName : undefined) || ae.model : "";
@@ -378,36 +380,20 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
               : t("跟随角色");
             return (
               <span class="nx-pop-anchor">
-                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" title={t("影响新派发的任务；已在跑的会话保持各自引擎（点击切换）")} onClick={() => setPop(pop === "global" ? "" : "global")}>
+                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" disabled={sending} title={t("选择本次发送的模型与思考深度")} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
                   <span>{label}</span>
                   <span class="nx-eng-chev" aria-hidden="true">▾</span>
                 </button>
-                {pop === "global" && (
+                {pop === "draft" && (
                   <EngineTuplePicker
-                    mode="global"
+                    mode="draft"
                     anchor={chipRef.current}
-                    ariaLabel={t("派发默认引擎")}
+                    ariaLabel={t("本次发送的引擎")}
                     value={{ provider: p, model: ae.model || "", effort: ae.effort || "" }}
-                    saving={savingEng}
                     onClose={() => setPop("")}
-                    onApply={async (next: EngineTuple, opts?: { keepOpen?: boolean }) => {
-                      setSavingEng(true);
-                      try {
-                        const res = await postJSON<{ ok?: boolean; activeEngine?: { provider: string; model: string; effort?: string }; msg?: string }>(
-                          "/api/engine/active",
-                          { provider: next.provider, model: next.provider ? next.model : "", effort: next.provider ? next.effort : "" },
-                        );
-                        if (res?.ok === false) { toast(res.msg || t("切换活跃引擎失败"), "bad"); return; }
-                        if (daemonState.value && res?.activeEngine) daemonState.value = { ...daemonState.value, activeEngine: { provider: res.activeEngine.provider, model: res.activeEngine.model, effort: res.activeEngine.effort || "" } };
-                        if (!opts?.keepOpen) {
-                          toast(next.provider ? t("已切换活跃引擎：{0}", [next.provider, next.model, next.effort].filter(Boolean).join(" / ")) : t("已恢复跟随角色默认引擎"));
-                          setPop("");
-                        }
-                      } catch (e) {
-                        toast(String((e as Error)?.message || t("切换活跃引擎失败")), "bad");
-                      } finally {
-                        setSavingEng(false);
-                      }
+                    onApply={(next, opts) => {
+                      setChoice(next.provider ? { key: draftKey, engine: next } : null);
+                      if (!opts?.keepOpen) setPop("");
                     }}
                   />
                 )}

@@ -343,7 +343,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     if(session.options.effort&&!supportsEffort){this.metrics.effortUnsupported++;throw providerError("PROVIDER_CAPABILITY_UNSUPPORTED",capability.state==="failed"?`${this.id} CLI 无法确认 --effort 支持，已拒绝启动`:`${this.id} CLI 不支持 --effort，已拒绝启动`);}
     const supportsPermissionPromptTool=capability.state!=="ready"||capability.permissionPromptTool;
     // 角色主会话的工具（agent-tools.ts）：只有带这份授权文件的会话才加，其余会话参数不变
-    const agentTools = this.id === CLAUDE_PROVIDER_ID ? readAgentTools(this.options.dataRoot, session.sessionId) : null;
+    const agentTools = readAgentTools(this.options.dataRoot, session.sessionId, this.id);
     let proc: Bun.Subprocess; try { proc = Bun.spawn([...buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), ...(agentTools?.args ?? [])], { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...cleanEnv, ...agentTools?.env } }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
     session.proc = proc; void this.readStdout(session, proc, generation); void this.readStderr(session, proc, generation); void proc.exited.then((code) => this.onExit(session, proc, generation, code));
   }

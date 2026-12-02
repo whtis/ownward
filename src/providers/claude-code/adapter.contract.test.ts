@@ -642,6 +642,15 @@ describe("Claude Code Runner Provider contract", () => {
       const events = await waitTerminal(client, "cb-start");
       expect(events.at(-1)?.type).toBe("completed");
       expect(payloads(data, events).some((value) => value.text?.includes("reply:hello") && value.text?.includes("envleak:none"))).toBe(true);
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools/card-buddy.json"), JSON.stringify({
+        url: "http://localhost/mcp", token: "test-card-token", noShell: true, kind: "org-main", tools: ["dispatch_task"],
+      }));
+      await client.request("submit", { ...startBody("cb-card", "local", "card-buddy"), providerId: "codebuddy" });
+      const card = payloads(data, await waitTerminal(client, "cb-card")).find(value => value.text?.includes("reply:local"))?.text;
+      expect(card).toContain("--tools|Read,Glob,Grep|--strict-mcp-config");
+      expect(card).toContain("mcp__ownward__dispatch_task");
+      expect(card).not.toContain("test-card-token");
       // transcript 是 codebuddy 私有格式（~/.codebuddy/projects，非 CC 帧）：readHistory 显式拒绝，不许静默读错家目录
       await expect(provider.readHistory({ nativeRef: "any" })).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
     } finally { client.close(); server.stop(); }

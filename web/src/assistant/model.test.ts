@@ -43,6 +43,17 @@ describe("asThreads（旧 web/tasks.js）", () => {
     expect(asThreadState({ ...bad, items: [m("e", "assistant", NOW, { error: true })] }, ST)).toEqual({ key: "bad", label: "出错了" });
   });
 
+  test("独立模型的两张卡同时运行时，各自显示本卡轮次", () => {
+    const controls = [
+      { active: { commandId: "first", messageId: "u1", waiting: false }, queued: [] },
+      { active: { commandId: "second", messageId: "u2", waiting: true }, queued: [] },
+    ];
+    const st = { ...ST, controls, control: controls[0] };
+    const threads = asThreads(st);
+    expect(asThreadState(threads.find(t => t.key === "u1")!, st).label).toBe("本轮正在处理");
+    expect(asThreadState(threads.find(t => t.key === "u2")!, st).label).toBe("本轮等待你决定");
+  });
+
   test("新结论、状态条计数与筛选", () => {
     const th = asThreads(ST), seen = iso(NOW - H);
     expect(th.filter((g) => asIsNew(g, seen)).map((g) => g.key)).toEqual(["gone"]);
@@ -177,7 +188,7 @@ describe("ask_user 卡还在不在等你（src/work-items.ts askWaiting 同口�
     expect(asThreadState(g(), st())).toEqual({ key: "ask", label: "等你回答" });
     const typed = st([m("u8", "user", NOW - 0.5 * H)]);
     expect(askWaiting(typed.messages[1], typed.messages)).toBe(false);
-    for (const delivery of ["withdrawn", "breaker-rejected"] as const) {
+    for (const delivery of ["withdrawn", "breaker-rejected", "engine-rejected"] as const) {
       const unsent = st([m("u8", "user", NOW - 0.5 * H, { delivery })]);
       expect(asThreadState(g(), unsent)).toEqual({ key: "ask", label: "等你回答" });
     }

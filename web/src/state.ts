@@ -5,6 +5,7 @@ import { lang, locale } from "./i18n.ts";
 import { configureTime } from "./time.ts";
 import { refreshWork, setWorkItems } from "./state/work.ts";
 import { onDecisionEvent } from "./state/decisions.ts";
+import type { OnboardingJob } from "./onboarding/OnboardingCard.tsx";
 import { approvalPolicy, type ApprovalPolicyState } from "./state/approval-policy.ts";
 import { setAssistantName } from "./state/assistant-name.ts";
 
@@ -21,6 +22,7 @@ export type DaemonState = {
   approval?: ApprovalPolicyState;
   /** 主助手的显示名（config assistant.name）。老 daemon 没有 → Ownward */
   assistantName?: string;
+  activeEngine?: { provider: string; model: string; effort: string };
   [k: string]: unknown;
 };
 export type Task = { id: string; status?: string; title?: string; task?: string; ccSessionId?: string; [k: string]: unknown };
@@ -76,6 +78,7 @@ export function startLive() {
     // 工作看板整份推送（连上时一帧，之后有变化就推，节流 1s）：列表只靠它，不轮询
     work: (d) => setWorkItems(d),
     // 一条审批变了（要问人 / 答了 / 过期）：看着的会话立刻刷新，列表的 pending 跟上
+    onboarding: (d) => { void import("./onboarding/progress.ts").then((m) => m.receiveOnboardingJob(d as OnboardingJob)); },
     decision: (d) => onDecisionEvent(d),
     inbox: (d) => { const rev = (d as { rev?: number })?.rev; if (typeof rev === "number") inboxRev.value = rev; },
   });

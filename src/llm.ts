@@ -164,7 +164,7 @@ export async function llmJson(prompt: string, opts: { timeoutMs?: number; quiet?
   return runWithFailover(
     engine,
     fallback,
-    (provider) => queryProviderJson(provider, prompt, { timeoutMs, model: provider === engine ? opts.model : undefined }),
+    (provider) => queryProviderJson(provider, prompt, { timeoutMs, model: provider === "claude" && provider === engine ? opts.model : undefined }),
     opts.quiet ? async () => {} : (state, primary, fb, error) => reportFailover(state, primary, fb, error, opts.failoverDeps),
     opts.quiet ? () => {} : clearFailoverNotice,
     opts.onFailure,
@@ -174,13 +174,13 @@ export async function llmJson(prompt: string, opts: { timeoutMs?: number; quiet?
 export async function queryProviderJson(
   provider: LlmEngine,
   prompt: string,
-  opts: { timeoutMs?: number; model?: string } = {}
+  opts: { timeoutMs?: number; model?: string; effort?: string } = {}
 ): Promise<ProviderResult> {
   const timeoutMs = opts.timeoutMs ?? 180_000;
-  if (provider === "codex") return viaCodex(prompt, timeoutMs);
-  if (provider === "codebuddy") return viaCodebuddy(prompt, timeoutMs);
-  if (provider === "agy") return viaAgy(prompt, timeoutMs);
-  return viaClaude(prompt, timeoutMs, opts.model);
+  if (provider === "codex") return viaCodex(prompt, timeoutMs, opts.model, opts.effort);
+  if (provider === "codebuddy") return viaCodebuddy(prompt, timeoutMs, opts.model, opts.effort);
+  if (provider === "agy") return viaAgy(prompt, timeoutMs, opts.model, opts.effort);
+  return viaClaude(prompt, timeoutMs, opts.model, opts.effort);
 }
 
 /** run() 超时只给 code=124、stderr 为空；不补一句 "timed out" 的话 isFailoverEligible 判不出来，备用引擎永远不接手。
@@ -191,7 +191,7 @@ export function providerError(r: { code: number; stdout: string; stderr: string 
   return [r.stdout.trim().slice(-500), r.stderr.trim().slice(-500)].filter(Boolean).join("\n");
 }
 
-async function viaClaude(prompt: string, timeoutMs: number, model?: string): Promise<ProviderResult> {
+async function viaClaude(prompt: string, timeoutMs: number, model?: string, effort?: string): Promise<ProviderResult> {
   const args = [
     "-p", prompt,
     "--model", model || cfg.llm?.claudeModel || "haiku",
@@ -201,6 +201,7 @@ async function viaClaude(prompt: string, timeoutMs: number, model?: string): Pro
     "--append-system-prompt",
     rules() + "\n\n不要使用任何工具。最终回复必须是且只能是一个 JSON 对象，不要 markdown 代码块，不要任何解释文字。",
   ];
+  if (effort) args.push("--effort", effort);
   const rawBin = cfg.llm?.claudeBin || "claude";
   const bin = resolveCliBinary(rawBin) || rawBin;
   const r = await run([bin, ...args], {
@@ -220,9 +221,10 @@ async function viaClaude(prompt: string, timeoutMs: number, model?: string): Pro
  *  全部同款，所以参数照搬 viaClaude。唯一不能共用的是型号名——两家型号体系完全不同
  *  （codebuddy 是 glm/kimi/hunyuan 那一套），所以 claudeModel 绝不能顺手复用：没配 codebuddyModel
  *  就不给 --model，让 CLI 用它自己的默认，比传一个它不认识的名字直接报错强。 */
-async function viaCodebuddy(prompt: string, timeoutMs: number): Promise<ProviderResult> {
+async function viaCodebuddy(prompt: string, timeoutMs: number, model?: string, effort?: string): Promise<ProviderResult> {
   const args = ["-p", prompt];
-  if (cfg.llm?.codebuddyModel) args.push("--model", cfg.llm.codebuddyModel);
+  if (model || cfg.llm?.codebuddyModel) args.push("--model", model || cfg.llm.codebuddyModel);
+  if (effort) args.push("--effort", effort);
   args.push(
     "--max-turns", "3",
     "--disallowedTools", "Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebFetch", "WebSearch", "Task", "TodoWrite", "NotebookEdit",
@@ -245,15 +247,15 @@ async function viaCodebuddy(prompt: string, timeoutMs: number): Promise<Provider
   return { value: parseJson(r.stdout) };
 }
 
-async function viaCodex(prompt: string, timeoutMs: number): Promise<ProviderResult> {
+async function viaCodex(prompt: string, timeoutMs: number, model?: string, effort?: string): Promise<ProviderResult> {
   const dir = mkdtempSync(join(tmpdir(), "ownward-llm-"));
   const outFile = join(dir, "last.txt");
   const args = [
     "exec", "--sandbox", "read-only", "--skip-git-repo-check",
-    "-c", "model_reasoning_effort=\"medium\"",
+    "-c", `model_reasoning_effort=${JSON.stringify(effort || "medium")}`,
     "-C", ROOT, "--output-last-message", outFile,
   ];
-  if (cfg.llm?.codexModel) args.push("-m", cfg.llm.codexModel);
+  if (model || cfg.llm?.codexModel) args.push("-m", model || cfg.llm.codexModel);
   args.push(prompt);
   try {
     const rawBin = cfg.llm?.codexBin || "codex";
@@ -272,7 +274,7 @@ async function viaCodex(prompt: string, timeoutMs: number): Promise<ProviderResu
   }
 }
 
-async function viaAgy(prompt: string, timeoutMs: number): Promise<ProviderResult> {
+async function viaAgy(prompt: string, timeoutMs: number, model?: string, effort?: string): Promise<ProviderResult> {
   const fullPrompt = [
     rules(),
     "",
@@ -286,7 +288,8 @@ async function viaAgy(prompt: string, timeoutMs: number): Promise<ProviderResult
     : (cfg.llm?.agyBin || "agy");
   const bin = resolveCliBinary(rawBin) || rawBin;
   const args = ["-p", fullPrompt, "--output-format", "text", "--disable-slash-commands", "--sandbox"];
-  if (cfg.llm?.agyModel) args.push("--model", cfg.llm.agyModel);
+  if (model || cfg.llm?.agyModel) args.push("--model", model || cfg.llm.agyModel);
+  if (effort) args.push("--effort", effort);
   const r = await run([bin, ...args], { timeoutMs, cwd: ROOT, input: "" });
   if (r.code !== 0) {
     const error = providerError(r);

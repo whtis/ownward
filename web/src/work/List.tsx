@@ -13,7 +13,7 @@ import { afterFirstScreen } from "../first-screen.ts";
 import { refreshAllExtras } from "../observe/store.ts";
 
 export function List() {
-  const data = workItems.value, f = listFilter.value, sel = route.value.item, mode = groupMode.value;
+  const data = workItems.value, f = listFilter.value, sel = route.value.item, mode = groupMode.value === "project" ? "project" : "status";
   const board = (data?.items || []) as WorkItemX[];
   // 含更早的：看板只收最近 3 天，打开「含更早」（或有搜索词）就把没上看板的会话也并进来，同一套分组
   const searching = !!f.query.trim();

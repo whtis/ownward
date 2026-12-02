@@ -24,6 +24,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,7 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import ai.ownward.app.data.ActiveEngineResponse
+import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.ui.theme.ownwardColors
@@ -50,9 +51,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 
 sealed class EngineSheetMode {
-    data class GlobalDefault(
-        val current: ActiveEngineResponse?,
-        val onApplied: (ActiveEngineResponse) -> Unit,
+    data class Draft(
+        val current: ActiveEngineSpec?,
+        val onApplied: (ActiveEngineSpec?) -> Unit,
     ) : EngineSheetMode()
 
     data class Session(
@@ -62,12 +63,14 @@ sealed class EngineSheetMode {
     ) : EngineSheetMode()
 }
 
-fun globalEnginePillLabel(active: ActiveEngineResponse?): String {
-    if (active == null) return tr("派发默认", "Default")
-    val p = active.activeEngine.provider
-    if (p.isEmpty()) return tr("派发默认 · 跟随角色", "Default · Auto")
-    val m = active.activeEngine.model.ifEmpty { p }
-    return tr("派发默认 · $m", "Default · $m")
+@Composable
+fun DraftEnginePicker(client: OwnwardClient, selection: ActiveEngineSpec?, onApplied: (ActiveEngineSpec?) -> Unit) {
+    var presented by remember { mutableStateOf(false) }
+    TextButton(onClick = { presented = true }) {
+        Text(selection?.let { it.model.ifEmpty { it.provider } } ?: tr("默认模型", "Default model"),
+            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    if (presented) EngineTupleSheet(client, EngineSheetMode.Draft(selection, onApplied), onDismiss = { presented = false })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -77,14 +80,14 @@ fun EngineTupleSheet(
     mode: EngineSheetMode,
     onDismiss: () -> Unit,
 ) {
-    val isGlobal = mode is EngineSheetMode.GlobalDefault
+    val isDraft = mode is EngineSheetMode.Draft
     val sessionState = (mode as? EngineSheetMode.Session)?.state
     val currentSessionProvider = sessionState?.let(::agentProvider) ?: "claude"
 
     var provider by remember {
         mutableStateOf(
             when (mode) {
-                is EngineSheetMode.GlobalDefault -> mode.current?.activeEngine?.provider.orEmpty()
+                is EngineSheetMode.Draft -> mode.current?.provider.orEmpty()
                 is EngineSheetMode.Session -> agentProvider(mode.state)
             }
         )
@@ -92,7 +95,7 @@ fun EngineTupleSheet(
     var model by remember {
         mutableStateOf(
             when (mode) {
-                is EngineSheetMode.GlobalDefault -> mode.current?.activeEngine?.model.orEmpty()
+                is EngineSheetMode.Draft -> mode.current?.model.orEmpty()
                 is EngineSheetMode.Session -> mode.state.model.orEmpty()
             }
         )
@@ -100,16 +103,9 @@ fun EngineTupleSheet(
     var effort by remember {
         mutableStateOf(
             when (mode) {
-                is EngineSheetMode.GlobalDefault -> mode.current?.activeEngine?.effort.orEmpty()
+                is EngineSheetMode.Draft -> mode.current?.effort.orEmpty()
                 is EngineSheetMode.Session -> mode.state.effort.orEmpty()
             }
-        )
-    }
-    var resolvedFallbackLabel by remember {
-        mutableStateOf(
-            (mode as? EngineSheetMode.GlobalDefault)?.current?.resolved?.let { r ->
-                listOf(r.provider, r.model).filter { it.isNotEmpty() }.joinToString(" · ")
-            }.orEmpty()
         )
     }
     var catalogModels by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
@@ -123,14 +119,6 @@ fun EngineTupleSheet(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
-        if (mode is EngineSheetMode.GlobalDefault && mode.current == null) {
-            runCatching { client.activeEngine() }.getOrNull()?.takeIf { it.ok }?.let { fresh ->
-                provider = fresh.activeEngine.provider
-                model = fresh.activeEngine.model
-                effort = fresh.activeEngine.effort
-                resolvedFallbackLabel = listOf(fresh.resolved.provider, fresh.resolved.model).filter { it.isNotEmpty() }.joinToString(" · ")
-            }
-        }
         runCatching { client.providerCatalogRaw() }.getOrNull()?.let { root ->
             val enMap = mutableMapOf<String, Boolean>()
             (root["enabled"] as? JsonObject)?.forEach { (k, v) ->
@@ -189,15 +177,10 @@ fun EngineTupleSheet(
         return catalogEfforts[p]?.takeIf { it.isNotEmpty() } ?: workProviderEfforts(p, m)
     }
 
-    val allowEmptyModelEffort = isGlobal || provider == currentSessionProvider
+    val allowEmptyModelEffort = isDraft || provider == currentSessionProvider
     val blockReason = sessionState?.let(::handoffBlockReason)
     val isNoop = when (mode) {
-        is EngineSheetMode.GlobalDefault -> {
-            val cur = mode.current
-            cur != null && cur.activeEngine.provider == provider
-                && cur.activeEngine.model == (if (provider.isEmpty()) "" else model)
-                && cur.activeEngine.effort == (if (provider.isEmpty()) "" else effort)
-        }
+        is EngineSheetMode.Draft -> (mode.current ?: ActiveEngineSpec()) == ActiveEngineSpec(provider, model, effort)
         is EngineSheetMode.Session -> sessionConfigIsNoop(
             currentSessionProvider, mode.state.model.orEmpty(), mode.state.effort.orEmpty(),
             provider, model, effort,
@@ -205,13 +188,13 @@ fun EngineTupleSheet(
     }
 
     val providerChoices = buildList {
-        if (isGlobal) add("" to tr("跟随角色", "Auto"))
+        if (isDraft) add("" to tr("默认", "Default"))
         for ((k, lbl) in listOf("agy" to "AGY", "claude" to "Claude", "codex" to "Codex")) {
-            if (enabledProviders[k] != false || provider == k || (!isGlobal && currentSessionProvider == k)) {
+            if (enabledProviders[k] != false || provider == k || (!isDraft && currentSessionProvider == k)) {
                 add(k to lbl)
             }
         }
-        if (enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isGlobal && currentSessionProvider == "codebuddy")) {
+        if (enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isDraft && currentSessionProvider == "codebuddy")) {
             add("codebuddy" to "CodeBuddy")
         }
     }
@@ -220,7 +203,7 @@ fun EngineTupleSheet(
         confirmUnknown = false
         errorMsg = null
         provider = next
-        if (next.isEmpty() || isGlobal) {
+        if (next.isEmpty() || isDraft) {
             model = ""
             effort = ""
         } else if (next == currentSessionProvider && sessionState != null) {
@@ -242,18 +225,9 @@ fun EngineTupleSheet(
         scope.launch {
             try {
                 when (mode) {
-                    is EngineSheetMode.GlobalDefault -> {
-                        val res = client.setActiveEngine(
-                            provider = provider,
-                            model = if (provider.isEmpty()) "" else model,
-                            effort = if (provider.isEmpty()) "" else effort,
-                        )
-                        if (!res.ok) {
-                            errorMsg = res.msg.ifBlank { tr("保存失败", "Failed to save") }
-                        } else {
-                            mode.onApplied(res)
-                            onDismiss()
-                        }
+                    is EngineSheetMode.Draft -> {
+                        mode.onApplied(if (provider.isEmpty()) null else ActiveEngineSpec(provider, model, effort))
+                        onDismiss()
                     }
                     is EngineSheetMode.Session -> {
                         val effM = if (!allowEmptyModelEffort && model.isEmpty()) workProviderHandoffModel(provider) else model
@@ -295,12 +269,12 @@ fun EngineTupleSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                if (isGlobal) tr("新派发默认引擎", "Dispatch default engine") else tr("本会话引擎配置", "Session engine"),
+                if (isDraft) tr("本次发送的引擎", "Message engine") else tr("本会话引擎配置", "Session engine"),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                if (isGlobal) tr("作用于新派发与主助手路由，不改变已在跑会话。", "Applies to new dispatches & routing; running sessions keep their engine.")
+                if (isDraft) tr("仅用于这次发送。", "Applies to this message.")
                 else tr("仅调整当前会话（保留有界上下文接力）。", "Applies to this session only (retains bounded context)."),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -323,25 +297,7 @@ fun EngineTupleSheet(
                 }
             }
 
-            if (provider.isEmpty()) {
-                Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface1, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(tr("跟随角色配置", "Follow role configuration"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            tr("派发时优先采用目标角色自身的引擎与模型；角色未专门指定时走系统兜底。", "Uses each role's configured engine & model first, falling back to system defaults."),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (resolvedFallbackLabel.isNotEmpty()) {
-                            Text(
-                                tr("当前兜底：$resolvedFallbackLabel", "Current fallback: $resolvedFallbackLabel"),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                }
-            } else {
+            if (provider.isNotEmpty()) {
                 // 2. Model
                 val models = modelsFor(provider)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -425,7 +381,7 @@ fun EngineTupleSheet(
             val ctaTitle = when {
                 saving -> tr("应用中…", "Applying…")
                 confirmUnknown -> tr("理解风险，继续切换", "Understand risk & continue")
-                isGlobal -> tr("设为派发默认", "Set as dispatch default")
+                isDraft -> tr("用于本次发送", "Use for this message")
                 provider == currentSessionProvider -> tr("应用到本会话", "Apply to session")
                 else -> tr("切换引擎并接力", "Switch engine & relay")
             }

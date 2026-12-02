@@ -14,7 +14,6 @@ import { t } from "./i18n.ts";
 import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
 import { needsYouCount, type WorkItemX } from "./work/list-model.ts";
 import { QuotaBars, startUsage } from "./work/meters.tsx";
-import { ActiveEnginePill } from "./ActiveEnginePill.tsx";
 import { toast, toastNow } from "./state/toast.ts";
 import { TextDialog } from "./work/TextDialog.tsx";
 import { MoreMenu } from "./MoreMenu.tsx";
@@ -31,17 +30,20 @@ import { bindA11y } from "./a11y.ts";
 import { bindViewport, isPhone } from "./viewport.ts";
 import { bindShortcuts, shortcutsOpen } from "./shortcuts.ts";
 import { closeDrawer, panelOpen } from "./state/drawer.ts";
+import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
+
+const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
+const ImportProgress = lazyPage(() => import("./onboarding/ImportProgress.tsx").then((m) => m.ImportProgress), { quiet: true });
 
 const WorkPage = lazyPage(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
 const SidebarMatters = lazyPage<{ onNavigate?: () => void }>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
 effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work") SidebarMatters.preload(); });
-const SourcesPage = lazyPage(() => import("./sources/SourcesPage.tsx").then((m) => m.SourcesPage));
 const RolesPage = lazyPage(() => import("./role-workspace/RolesPage.tsx").then((m) => m.RolesPage));
 const NotesPage = lazyPage(() => import("./notes/NotesPage.tsx").then((m) => m.NotesPage));
 
 const PRELOAD: Partial<Record<Tab, () => void>> = {
-  work: () => WorkPage.preload(), today: () => preloadPage("today"), settings: () => preloadPage("settings"),
-  roles: () => RolesPage.preload(), sources: () => SourcesPage.preload(), notes: () => NotesPage.preload(),
+  work: () => WorkPage.preload(), today: () => preloadPage("today"), plugins: () => preloadPage("plugins"), settings: () => preloadPage("settings"),
+  roles: () => RolesPage.preload(), notes: () => NotesPage.preload(),
 };
 function prefetchNeighbors(tab: Tab) {
   const idle = (fn: () => void) => { const ric = (globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void }).requestIdleCallback; if (ric) ric(fn, { timeout: 2_000 }); else setTimeout(fn, 200); };
@@ -55,20 +57,20 @@ const ICON: Record<Tab | "chat", JSX.Element> = {
   work: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
   today: <><rect x="3.2" y="4.2" width="13.6" height="12.6" rx="2.2" /><path d="M3.2 8.2h13.6M7 2.8v2.6M13 2.8v2.6" /></>,
   roles: <><circle cx="8" cy="6.4" r="2.6" /><path d="M2.8 16v-1.2a5.2 4.1 0 0 1 10.4 0V16m.2-11.8a2.5 2.5 0 0 1 0 4.8m1.8 2a3.8 3.8 0 0 1 2 3.3V16" /></>,
-  sources: <><path d="M3 9.4 17 3.2l-4.5 13.6-3-5.5z" /><path d="m9.5 11.3 3.3-3.3" /></>,
   notes: <><path d="M5 2.8h7l3.2 3.2v11.2H5z" /><path d="M11.8 2.8v3.4h3.4M7.6 10h4.8M7.6 13h4.8" /></>,
+  plugins: <><rect x="3.2" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="11" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="3.2" y="11" width="5.8" height="5.8" rx="1.4" /><path d="M13.9 11.2v5.4M11.2 13.9h5.4" /></>,
   settings: <><circle cx="10" cy="10" r="2.5" /><path d="M10 2.8v2.3M10 14.9v2.3M2.8 10h2.3M14.9 10h2.3M5 5l1.6 1.6M13.4 13.4 15 15M5 15l1.6-1.6M13.4 6.6 15 5" /></>,
   chat: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
 };
 
 const LABEL: Record<Tab, string> = {
-  work: "主对话", today: "今日", roles: "角色与记忆", notes: "笔记库", sources: "来源", settings: "系统设置",
+  work: "主对话", today: "今日", roles: "角色与记忆", notes: "笔记库", plugins: "插件", settings: "系统设置",
 };
 const SHORT_LABEL: Record<Tab, string> = {
-  work: "对话", today: "今日", roles: "角色", notes: "笔记", sources: "来源", settings: "设置",
+  work: "对话", today: "今日", roles: "角色", notes: "笔记", plugins: "插件", settings: "设置",
 };
-const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "sources"];
-const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", sources: "4", notes: "5", settings: "6" };
+const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "plugins"];
+const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", notes: "4", plugins: "5", settings: "6" };
 
 const needsYou = () => needsYouCount((workItems.value?.items || []) as WorkItemX[], pendingDecisions.value);
 
@@ -85,6 +87,7 @@ function goTab(tab: Tab, after?: () => void) {
   }
   else if (tab === "today") navigate({ tab: "today", todayView: null });
   else if (tab === "roles") navigate({ tab: "roles", item: null });
+  else if (tab === "plugins") navigate({ tab: "plugins", item: null });
   else navigate({ tab });
 }
 
@@ -207,23 +210,12 @@ function ButlerNavRow({ onNavigate }: { onNavigate?: () => void }) {
 
 function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) {
   if (tab === "work") return <ButlerNavRow onNavigate={onNavigate} />;
-  const on = route.value.tab === tab;
+  const r = route.value;
+  const on = r.tab === tab && !(tab === "plugins" && r.item && pinnedViews.value.some((v) => v.id === r.item));
   const badge = tab === "today" ? needsYou() : 0;
   return (
-    <button
-      type="button"
-      class="nx-nav-item"
-      data-nav-key={tab}
-      data-on={on ? "true" : undefined}
-      aria-current={on ? "page" : undefined}
-      title={`${t(LABEL[tab])} (${KEY_HINT[tab]})`}
-      aria-keyshortcuts={KEY_HINT[tab]}
-      onClick={() => goTab(tab, onNavigate)}
-    >
-      <span class="nx-nav-l">
-        <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg>
-        <span class="nx-nav-label">{t(LABEL[tab])}</span>
-      </span>
+    <button type="button" class="nx-nav-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={`${t(LABEL[tab])} (${KEY_HINT[tab]})`} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab, onNavigate)}>
+      <span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg><span class="nx-nav-label">{t(LABEL[tab])}</span></span>
       {badge > 0 && <span class="nx-rail-badge" aria-label={t("{0} 件需要你", badge)}>{badge}</span>}
     </button>
   );
@@ -265,7 +257,12 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
       <BrandBar onClose={onClose} />
       <div class="nx-nav">
         {PRIMARY_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
+        {pinnedViews.value.map((v) => {
+          const on = route.value.tab === "plugins" && route.value.item === v.id;
+          return <button key={v.id} type="button" class="nx-nav-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => { onClose?.(); navigate({ tab: "plugins", item: v.id }); }}><span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d={viewIconPath(v.icon)} /></svg><span class="nx-nav-label">{t(v.name)}</span></span></button>;
+        })}
       </div>
+      <ImportProgress />
       <SidebarMattersSlot onNavigate={onClose} />
       <div class="nx-sb-foot">
         <div class="nx-sb-btm">
@@ -283,8 +280,9 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
 
 function SlimRail({ onExpand }: { onExpand: () => void }) {
   const r = route.value, badge = needsYou(), custom = assistantName() !== DEFAULT_ASSISTANT_NAME;
+  const activePinned = r.tab === "plugins" && !!r.item && pinnedViews.value.some((v) => v.id === r.item);
   const slimBtn = (tab: Tab) => {
-    const on = r.tab === tab;
+    const on = r.tab === tab && !(tab === "plugins" && activePinned);
     const lbl = tab === "work" && custom ? assistantName() : t(SHORT_LABEL[tab]);
     const fullTitle = tab === "work" && custom ? `${assistantName()} · ${t("主对话")} (${KEY_HINT[tab]})` : `${t(LABEL[tab])} (${KEY_HINT[tab]})`;
     const tabBadge = tab === "today" ? badge : 0;
@@ -304,7 +302,18 @@ function SlimRail({ onExpand }: { onExpand: () => void }) {
           <svg class="nx-slim-exp-ic" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
         </button>
       </div>
-      <div class="nx-slim-nav">{PRIMARY_TABS.map(slimBtn)}</div>
+      <div class="nx-slim-nav">
+        {PRIMARY_TABS.map(slimBtn)}
+        {pinnedViews.value.map((v) => {
+          const on = r.tab === "plugins" && r.item === v.id;
+          return (
+            <button key={`pin:${v.id}`} type="button" class="nx-slim-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => navigate({ tab: "plugins", item: v.id })}>
+              <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d={viewIconPath(v.icon)} /></svg>
+              <span>{t(v.shortName || v.name).slice(0, 6)}</span>
+            </button>
+          );
+        })}
+      </div>
       <button type="button" class="nx-slim-item nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={openPicker}>
         <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" /></svg><span>{t("新建")}</span>
       </button>
@@ -339,7 +348,10 @@ function MobileBar() {
 function MobileMore() {
   const r = route.value;
   if (r.tab === "work" && r.item) return null;
-  const entries = (["roles", "sources", "notes", "settings"] as const).map((tab) => ({ key: tab, label: LABEL[tab], run: () => goTab(tab) }));
+  const entries = [
+    ...(["roles", "notes", "plugins", "settings"] as const).map((tab) => ({ key: tab, label: LABEL[tab], run: () => goTab(tab) })),
+    ...pinnedViews.value.map((v) => ({ key: `pin:${v.id}`, label: v.name, run: () => navigate({ tab: "plugins", item: v.id }) })),
+  ];
   return <div class="nx-m-more"><MoreMenu entries={entries} label="更多页面" /></div>;
 }
 
@@ -353,7 +365,7 @@ function Fab() {
   );
 }
 
-const W3_PAGES: Partial<Record<Tab, "today" | "settings">> = { today: "today", settings: "settings" };
+const W3_PAGES: Partial<Record<Tab, "today" | "plugins" | "settings">> = { today: "today", plugins: "plugins", settings: "settings" };
 
 export function peekWorkRow(rowId: string | undefined, sidebar: boolean): boolean {
   const r = route.value;
@@ -375,6 +387,7 @@ export function App() {
     v4ShellActive.value = true;
     paletteHooks.openNew = openPicker; bindPaletteHotkey(); startNotify(); startUsage();
     bindA11y(); bindViewport();
+    afterFirstScreen(() => void refreshPinnedViews());
     bindShortcuts({
       go: (tab) => goTab(tab), goCalendar: () => navigate(TODAY_CALENDAR), back: escBack, openNew: openPicker, openSearch: () => { paletteOpen.value = true; },
       peek: peekWorkRow,
@@ -409,7 +422,8 @@ export function App() {
         </>
       )}
       <div class="nx-stage">
-        {tab === "work" ? <WorkPage /> : tab === "roles" ? <RolesPage /> : tab === "sources" ? <SourcesPage /> : tab === "notes" ? <NotesPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
+        {tab === "work" && <ImportProgress />}
+        {tab === "work" ? <WorkPage /> : tab === "roles" ? <RolesPage /> : tab === "notes" ? <NotesPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
       </div>
       <MobileBar />
       <MobileMore />

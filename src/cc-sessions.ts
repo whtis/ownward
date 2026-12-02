@@ -5,6 +5,7 @@
 //   model === '<synthetic>' → 只有 "No response requested."（拒绝工具占位）是噪音，
 //     其余（限流/登录过期/API 错）是必须透出的真错误——别一刀切丢；
 //   toolUseResult 为 string → 用户拒绝 sentinel。
+import { observationWindow } from "./observation-window.ts";
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from "fs";
 import { isAbsolute, join, normalize, relative, sep } from "path";
 import { stripRoleContext } from "./role-context.ts";
@@ -233,32 +234,17 @@ function toolBrief(name: string, input: any): string {
 }
 
 /**
- * 按字节偏移增量读消息。after=0 且文件很大时只从尾部 256KB 起读（旁观不需要考古全程）。
+ * 按字节偏移增量读消息。首屏读最近一页，before 向前分页。
  * 返回新偏移供下次轮询；文件变小（截断重建）时从 0 重读。
  */
-export function readCcMessages(path: string, after = 0): { messages: CcMessage[]; offset: number; truncated: boolean } {
-  const size = statSync(path).size;
-  if (size < after) after = 0; // 截断重建
-  let from = after;
-  let truncated = false;
-  const CAP = 256 * 1024;
-  if (from === 0 && size > CAP) { from = size - CAP; truncated = true; }
-  if (from >= size) return { messages: [], offset: size, truncated: false };
-
-  let text = readBytes(path, from, size - from);
-  // 掐掉半截首行——skip 必须在切片「之前」量，切片后 text.indexOf 会指到第二个换行、算错 offset
-  let skip = 0;
-  if (truncated) { skip = text.indexOf("\n") + 1; text = text.slice(skip); }
-  // 尾部可能是写了一半的行：留到下一轮
-  const lastNl = text.lastIndexOf("\n");
-  const consumed = lastNl === -1 ? 0 : lastNl + 1;
-  const offset = from + skip + consumed;
-
+export function readCcMessages(path: string, after = 0, before?: number, fullText = false) {
+  const { text, offset, start, skipped } = observationWindow(path, after, before);
+  const truncated = after === 0 && start > 0;
   const messages: CcMessage[] = [];
   // 图片仓的 key：transcript 文件名（session uuid）——meta.id 带 "<hashDir>/" 前缀不能进 URL 段
   const imgKey = path.split(sep).pop()!.replace(/\.jsonl$/, "");
   let prevReject = false;
-  for (const line of text.slice(0, consumed).split("\n")) {
+  for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let e: any;
     try { e = JSON.parse(line); } catch { continue; }
@@ -277,7 +263,7 @@ export function readCcMessages(path: string, after = 0): { messages: CcMessage[]
         continue;
       }
       const t = extractText(msg?.content).trim();
-      if (t) messages.push({ role: "assistant", text: t.slice(0, 32_000), ts: e.timestamp });
+      if (t) messages.push({ role: "assistant", text: fullText ? t : t.slice(0, 32_000), ts: e.timestamp });
       for (const c of Array.isArray(msg?.content) ? msg.content : []) {
         if (c?.type !== "tool_use") continue;
         // TodoWrite：还原成 TUI 那样的任务清单（✓ 完成 / ▶ 进行中 / ○ 待办），别当普通工具行丢显示
@@ -308,8 +294,9 @@ export function readCcMessages(path: string, after = 0): { messages: CcMessage[]
       if (prevReject && /^\[Request interrupted/.test(t)) { prevReject = false; continue; }
       prevReject = false;
       if (!t || isScaffold(e, t)) continue;
-      messages.push({ role: "user", text: t.slice(0, 32_000), ts: e.timestamp });
+      messages.push({ role: "user", text: fullText ? t : t.slice(0, 32_000), ts: e.timestamp });
     }
   }
-  return { messages, offset, truncated };
+  if (skipped) messages.push({ role: "system", name: "warning", text: "单条记录过大，已跳过" });
+  return { messages, offset, truncated, ...(truncated ? { before: start } : {}) };
 }

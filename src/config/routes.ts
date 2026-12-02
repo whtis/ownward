@@ -76,8 +76,9 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
     return json({ ok: true, topics: loadTopics().slice(-50).reverse() });
   }
   if (req.method === "GET" && p === "/api/onboarding/state") {
-    const { scanOnboardingState } = await import("../onboarding.ts");
-    return json(await scanOnboardingState());
+    const { onboardingProgress, scanOnboardingState } = await import("../onboarding.ts");
+    if (url.searchParams.has("progress")) return json(onboardingProgress());
+    return json(await scanOnboardingState(url.searchParams.has("welcome")));
   }
   if (req.method === "POST" && p === "/api/onboarding/dismiss") {
     const why = ctx.humanWriteDenial?.() ?? null;

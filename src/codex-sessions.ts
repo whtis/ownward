@@ -182,12 +182,12 @@ export function findCodexSessionFresh(stableId: string, homes: ReadonlyArray<rea
 
 /** rollout → 消息列表（增量字节读，同 CC 旁观语义）。
  *  顺带抽出最新执行计划（update_plan）+ token 用量（token_count），给进度视图用 */
-export function readCodexMessages(path: string, after = 0): { messages: CcMessage[]; offset: number; truncated: boolean; plan?: { text: string; status: string }[]; tokens?: { input?: number; output?: number; total?: number } } {
-  const window=readCodexRolloutWindow(path,after),offset=window.offset,truncated=window.truncated;
-  if(!window.lines.length)return{messages:[],offset,truncated};
+export function readCodexMessages(path: string, after = 0, before?: number, fullText = false): { before?: number; messages: CcMessage[]; offset: number; truncated: boolean; plan?: { text: string; status: string }[]; tokens?: { input?: number; output?: number; total?: number } } {
+  const window=readCodexRolloutWindow(path,after,before),offset=window.offset,truncated=window.truncated;
+  if(!window.lines.length)return{messages:[],offset,truncated,before:window.before};
 
   const messages: CcMessage[] = [];
-  const decoder = new CodexRolloutDecoder(4000);
+  const decoder = new CodexRolloutDecoder(fullText ? Number.MAX_SAFE_INTEGER : 4000);
   let plan: { text: string; status: string }[] | undefined;
   let tokens: { input?: number; output?: number; total?: number } | undefined;
   for (const line of window.lines) {
@@ -222,7 +222,7 @@ export function readCodexMessages(path: string, after = 0): { messages: CcMessag
       messages.push({ role: "tool", name: p.name || "tool", text: brief, ts });
     }
   }
-  return { messages, offset, truncated, plan, tokens };
+  return { messages, offset, truncated, plan, tokens, before: window.before };
 }
 
 export function clearCodexListCache() { listCache = null; }

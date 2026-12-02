@@ -261,8 +261,8 @@ class OwnwardClient(
     // ---- 主助手（src/assistant.ts；body 与 web Draft / AssistantView 同形） ----
     suspend fun assistant(): AssistantState = get("/api/assistant")
 
-    suspend fun assistantSend(text: String, clientMutationId: String? = null, resendOf: String? = null, threadId: String? = null): AssistantResult =
-        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId))
+    suspend fun assistantSend(text: String, clientMutationId: String? = null, resendOf: String? = null, threadId: String? = null, engine: ActiveEngineSpec? = null): AssistantResult =
+        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId, engine))
 
     /** ask_user 卡上「提交」：text 是「我的选择：…」（服务端按 picks 重新生成正文），answers 带卡 id 与每题选了什么；
      *  同一张卡没回包重点复用同一个 clientMutationId。卡已经答过了服务端回 ok + msg「这张卡已经答过了」，也算成功 */
@@ -549,13 +549,6 @@ class OwnwardClient(
         })
 
     suspend fun activeEngine(): ActiveEngineResponse = get("/api/engine/active")
-
-    suspend fun setActiveEngine(provider: String, model: String, effort: String): ActiveEngineResponse =
-        post("/api/engine/active", buildJsonObject {
-            put("provider", provider)
-            put("model", model)
-            put("effort", effort)
-        })
 
     suspend fun providerCatalogRaw(): JsonObject = get("/api/providers/catalog")
 

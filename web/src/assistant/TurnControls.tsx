@@ -3,11 +3,11 @@ import { postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
-import type { AssistantControlRequest, AssistantState } from "../types.ts";
+import type { AssistantControlRequest, AssistantState, AssistantTurnControl } from "../types.ts";
 import { refreshAssistant } from "./store.ts";
 
-export function TurnControls({ state }: { state: AssistantState }) {
-  const { active, queued, stalled } = state.control ?? { queued: [] };
+export function TurnControls({ state, control }: { state: AssistantState; control: AssistantTurnControl }) {
+  const { active, queued, stalled } = control;
   const [confirmId, setConfirmId] = useState<string>();
   const [stopId, setStopId] = useState<string>();
   const [pending, setPending] = useState(false);

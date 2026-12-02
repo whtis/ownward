@@ -21,7 +21,7 @@ import type { AskPick, AssistantActivity, AssistantMsg, AssistantState } from ".
 import { Md, Sq, UserText } from "../work/bits.tsx";
 import { BackButton } from "../work/BackButton.tsx";
 import { BreakerNotice } from "../work/BreakerNotice.tsx";
-import { Composer, focusComposer } from "../work/Composer.tsx";
+import { Composer, focusComposer, type ComposerSend } from "../work/Composer.tsx";
 import { Dock } from "../work/Dock.tsx";
 import { SelectionShare } from "../share/selection-entry.ts";
 import { bucketOf, itemStatus, roleColor } from "../work/list-model.ts";
@@ -54,6 +54,7 @@ import {
   threadTaskIds,
   turnAutoFoldable,
   turnFoldSummary,
+  visibleTurnControls,
   type AsFilter,
   type TaskLookup,
   type Thread,
@@ -259,7 +260,7 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
       {turn.items.map((m) => {
         const matchedTopic = m.dispatch ? topicsByTask.get(m.dispatch.taskId) : undefined;
         return m.error && !m.roleProposal ? <div key={m.id} class="nx-alert" data-kind="error" role="alert">{m.text}
-          {m.delivery === "breaker-rejected" && u && canRetry && <button type="button" class="nx-btn sm ghost" disabled={!!st.breaker} onClick={() => onResend(u.id)}>{t("重发")}</button>}
+          {(m.delivery === "breaker-rejected" || m.delivery === "engine-rejected") && u && canRetry && <button type="button" class="nx-btn sm ghost" disabled={!!st.breaker} onClick={() => onResend(u.id)}>{t("重发")}</button>}
         </div>
         : m.report ? <Report key={m.id} m={m} go={go} />
         : (
@@ -290,7 +291,7 @@ function BentoCard({
   onToggleExpand: (key: string, pinOpen?: boolean) => void;
   onContinue: (g: Thread) => void;
   onCancelContinue: () => void;
-  onSendReply: (threadKey: string, text: string, imgs: import("../work/images.ts").ComposerImage[], cmid: string) => Promise<boolean>;
+  onSendReply: (threadKey: string, ...message: Parameters<ComposerSend>) => Promise<boolean>;
   onChoose: (a: string, r: string) => void;
   onResend: (id: string) => void;
   onAnswer: OnAnswer;
@@ -425,7 +426,7 @@ function BentoCard({
               </div>
             }
             placeholder={t("接着「{0}」说，不用重复前文（Enter 发送，Esc 取消）", title)}
-            onSend={(text, imgs, cmid) => onSendReply(g.key, text, imgs, cmid)}
+            onSend={(...message) => onSendReply(g.key, ...message)}
           />
         </div>
       )}
@@ -452,13 +453,13 @@ function BentoCard({
 }
 
 function FocusedCardView({
-  g, st, seenAt, localSeenKeys, consults, topicsByTask, hasTurn, asking, activeSessionId,
+  g, st, seenAt, localSeenKeys, consults, topicsByTask, asking,
   onSendReply, onChoose, onResend, onAnswer, onMarkCardSeen, onArchive, onShare,
 }: {
   g: Thread; st: AssistantState; seenAt: string; localSeenKeys: ReadonlySet<string>;
   consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>;
-  hasTurn: boolean; asking: string[]; activeSessionId: string;
-  onSendReply: (threadKey: string, text: string, imgs: import("../work/images.ts").ComposerImage[], cmid: string) => Promise<boolean>;
+  asking: string[];
+  onSendReply: (threadKey: string, ...message: Parameters<ComposerSend>) => Promise<boolean>;
   onChoose: (a: string, r: string) => void;
   onResend: (id: string) => void;
   onAnswer: OnAnswer;
@@ -478,6 +479,8 @@ function FocusedCardView({
   const resolved = new Set(st.resolvedAsks || []);
   const turns = g.turns?.length ? g.turns : [{ key: g.key, user: g.user, items: g.items, lastTs: g.lastTs }];
   const turnKeys = new Set(turns.map((x) => x.key));
+  const controls = visibleTurnControls(st, turnKeys);
+  const hasTurn = controls.length > 0;
   const go = (taskId: string) => { onMarkCardSeen(g); navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
   const title = boardAskItem?.headline || threadBriefTitle(g);
   const rawPrompt = String(g.user?.text || "").replace(/\s+/g, " ").trim();
@@ -520,7 +523,7 @@ function FocusedCardView({
           {(st.breaker || hasTurn || asking.length > 0) && (
             <div class="nx-as-notices">
               {st.breaker && <BreakerNotice key={st.breaker.incidentId} incident={st.breaker} refresh={() => { void refreshAssistant(); void refreshWork(); }} />}
-              {hasTurn && <TurnControls state={st} />}
+              {controls.map(c => <TurnControls key={c.active?.commandId || c.stalled?.commandId || c.queued[0]?.queueId} state={st} control={c} />)}
               {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
             </div>
           )}
@@ -557,7 +560,7 @@ function FocusedCardView({
         </div>
         <SelectionShare key={`focus:${g.key}`} scroll={focusScrollRef} context={() => ({ title: title || assistantName(), messages: allCardMsgs.map((x) => ({ role: x.role, text: x.text, ts: x.ts, images: (x.images || []).map((i) => i.file) })) })} />
       </div>
-      {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}
+      {controls.map(c => c.active?.sessionId && <Dock key={c.active.sessionId} sessionId={c.active.sessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />)}
       <Composer
         key={`as-focus:${g.key}`}
         item={pseudoItem(`assistant:${g.key}`, assistantName())}
@@ -567,7 +570,7 @@ function FocusedCardView({
         breaker={st.breaker}
         onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
         placeholder={t("接着这件事跟 {0} 说（Enter 发送，Shift+Enter 换行）", assistantName())}
-        onSend={(text, imgs, cmid) => onSendReply(g.key, text, imgs, cmid)}
+        onSend={(...message) => onSendReply(g.key, ...message)}
       />
     </section>
   );
@@ -769,11 +772,10 @@ export function AssistantView({ itemId }: { itemId: string }) {
     return r.ok;
   };
 
-  const turn = st?.control;
-  const activeSessionId = turn?.active?.sessionId || "";
-  const activeWaiting = turn?.active?.waiting === true;
-  useEffect(() => { if (activeWaiting) void refreshPending(); }, [turn?.active?.commandId, activeWaiting]);
-  const hasTurn = !!(turn?.active || turn?.queued.length || turn?.stalled);
+  const controls = visibleTurnControls(st);
+  const waiting = controls.filter(c => c.active?.waiting).map(c => c.active!.commandId).join("|");
+  useEffect(() => { if (waiting) void refreshPending(); }, [waiting]);
+  const hasTurn = controls.length > 0;
   const busy = hasTurn || (st?.busy || []).length > 0;
 
   const shareContext = (messages = st?.messages || []) => ({
@@ -803,8 +805,8 @@ export function AssistantView({ itemId }: { itemId: string }) {
 
   const showNewCardEditor = composerOpen || (!!st && threads.length === 0) || (!!st?.breaker && !continuing);
 
-  const sendReplyToThread = async (threadKey: string, text: string, imgs: import("../work/images.ts").ComposerImage[], cmid: string) => {
-    const res = await sendToAssistant(text, cmid, imgs, threadKey);
+  const sendReplyToThread = async (threadKey: string, ...[text, imgs, cmid, engine]: Parameters<ComposerSend>) => {
+    const res = await sendToAssistant(text, cmid, imgs, threadKey, engine);
     if (res.ok) { setContinuing(null); setFilter("all"); }
     await Promise.all([refreshAssistant(), refreshWork()]);
     return res.ok;
@@ -846,9 +848,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
         localSeenKeys={localSeenKeys}
         consults={consults.byThread.get(focused.key)}
         topicsByTask={topicsByTask}
-        hasTurn={hasTurn}
         asking={asking}
-        activeSessionId={activeSessionId}
         onSendReply={sendReplyToThread}
         onChoose={(a, r) => void choose(a, r)}
         onResend={(id) => void resend(id)}
@@ -968,7 +968,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
           {(st?.breaker || hasTurn || asking.length > 0) && (
             <div class="nx-as-notices">
               {st?.breaker && !showNewCardEditor && !continuing && <BreakerNotice key={st.breaker.incidentId} incident={st.breaker} refresh={() => { void refreshAssistant(); void refreshWork(); }} />}
-              {hasTurn && st && <TurnControls state={st} />}
+              {st && controls.map(c => <TurnControls key={c.active?.commandId || c.stalled?.commandId || c.queued[0]?.queueId} state={st} control={c} />)}
               {asking.length > 0 && <div class="nx-as-asking" role="status">{t("正在问 {0}…", joinNames(asking))}</div>}
             </div>
           )}
@@ -993,8 +993,8 @@ export function AssistantView({ itemId }: { itemId: string }) {
                   breaker={st?.breaker}
                   onBreakerReset={() => { setComposerOpen(true); void refreshAssistant(); void refreshWork(); }}
                   placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", assistantName())}
-                  onSend={async (text, imgs, cmid) => {
-                    const res = await sendToAssistant(text, cmid, imgs);
+                  onSend={async (text, imgs, cmid, engine) => {
+                    const res = await sendToAssistant(text, cmid, imgs, undefined, engine);
                     if (res.ok) {
                       setComposerOpen(false);
                       setFilter("all");
@@ -1062,7 +1062,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
           context={() => shareContext(shown.flatMap((g) => (g.turns?.length ? g.turns : [{ user: g.user, items: g.items }]).flatMap(({ user, items }) => user ? [user, ...items] : items)))}
         />
       </div>
-      {activeSessionId && <Dock sessionId={activeSessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />}
+      {controls.map(c => c.active?.sessionId && <Dock key={c.active.sessionId} sessionId={c.active.sessionId} includeDecisions onDecided={() => { void refreshAssistant(); }} />)}
     </section>
   );
 }

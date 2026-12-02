@@ -98,15 +98,27 @@ export function asThreads(st: Pick<AssistantState, "messages"> | null | undefine
   return [...groups.values()].sort((a, b) => (a.lastTs < b.lastTs ? -1 : a.lastTs > b.lastTs ? 1 : 0));
 }
 
+export function visibleTurnControls(state?: AssistantState | null, turnIds?: ReadonlySet<string>) {
+  const all = state?.controls ?? (state?.control ? [state.control] : []);
+  if (!turnIds) return all;
+  const belongs = (id?: string) => !!id && turnIds.has(id);
+  return all.map(({ active, queued, stalled }) => ({
+    active: belongs(active?.messageId) ? active : undefined,
+    queued: queued.filter(q => belongs(q.messageId)),
+    stalled: belongs(stalled?.messageId) ? stalled : undefined,
+  })).filter(c => c.active || c.queued.length || c.stalled);
+}
+
 const OUTCOME_BAD: Record<string, string> = { interrupted: "被停掉了", cancelled: "没有下发" };
 /** 这一块现在什么状态：run 在跑 / ask 等你 / done 办完 / bad 出了问题 */
 export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLookup = () => ""): { key: ThreadKey; label: string } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
   const memberIds = new Set(g.turns?.length ? g.turns.map((t) => t.key) : [g.key]);
-  const current = st.control?.active;
-  if (current?.messageId && memberIds.has(current.messageId)) return current.waiting ? { key: "ask", label: "本轮等待你决定" } : { key: "run", label: "本轮正在处理" };
-  if (st.control?.stalled?.messageId && memberIds.has(st.control.stalled.messageId)) return { key: "bad", label: "有一轮卡在等待结果" };
-  if (st.control?.queued.some((entry) => memberIds.has(entry.messageId))) return { key: "run", label: "消息排队中" };
+  const controls = visibleTurnControls(st, memberIds);
+  if (controls.some(c => c.active?.waiting)) return { key: "ask", label: "本轮等待你决定" };
+  if (controls.some(c => c.active)) return { key: "run", label: "本轮正在处理" };
+  if (controls.some(c => c.stalled)) return { key: "bad", label: "有一轮卡在等待结果" };
+  if (controls.some(c => c.queued.length)) return { key: "run", label: "消息排队中" };
   if ([...memberIds].some((id) => busy.has(id))) return st.breaker ? { key: "bad", label: "后台 AI 已暂停" } : { key: "run", label: "正在安排" };
   if ([...memberIds].some((id) => orphans.has(id))) return { key: "bad", label: "没处理完" };
   if (g.items.some((m) => m.ask && !resolved.has(m.id))) return { key: "ask", label: "等你选角色" };

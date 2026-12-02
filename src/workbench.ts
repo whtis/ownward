@@ -1140,7 +1140,13 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if(req.method==="POST"&&p==="/api/dev/handoff"){
     const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
     if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
-    if(body.providerId!=="claude"&&loadTasks().some((t)=>t.id===body.id&&(t.kind==="role-main"||t.kind==="org-main")))return json({ok:false,msg:"主会话试点只支持 Claude：换引擎后就没有开任务的工具了"},400);
+    if (body.providerId !== "claude" && loadTasks().some(t => t.id === body.id && (t.kind === "role-main" || t.kind === "org-main"))) {
+      // 旧移动端也用 handoff 调当前模型；同引擎在 Kernel 内走 reconfigure，沿用原会话授权。
+      const { SessionRepository } = await import("./sessions/repository.ts");
+      if (new SessionRepository(DATA).getByTaskId(body.id)?.providerId !== body.providerId) {
+        return json({ ok: false, msg: "主会话跨引擎接力需要继承原工具授权；可以在当前引擎内切换模型"}, 400);
+      }
+    }
     try{const result=await(await sessionService(body.id)).service.handoff(body.id,{providerId:body.providerId,...(body.model?{model:body.model}:{}),...(body.effort?{effort:body.effort}:{}),...(body.reason?{reason:body.reason}:{}),...(body.confirmUnknownOutcome===true?{confirmUnknownOutcome:true}:{})});return json({ok:true,msg:(result as {inPlace?:boolean}).inPlace?`已就地切换${body.model?` 模型 ${body.model}`:""}${body.effort?` 深度 ${body.effort}`:""}，下一轮生效`:`已接力到 ${body.providerId}`,...result});}catch(e){return sessionError(e);}
   }
   // 分叉：带着完整上下文新开一个任务会话，原会话不受影响（不打断、不抢输入权）
@@ -1293,6 +1299,9 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (req.method === "POST" && p === "/api/assistant/send") {
     const got = await readAssistantBody();
     if (got instanceof Response) return got;
+    const { assistantEngine } = await import("./assistant.ts");
+    let engine;
+    try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
     const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; answers?: unknown; threadId?: unknown };
     const { assistantImagesOf, assistantNew, assistantSend, isNewConversationCommand, textForSend } = await import("./assistant.ts");
     // 主助手里打 /new、/clear：开新对话（不发给主会话当普通话——以前它被原样透传给 CLI，界面上看不出重开没有）
@@ -1302,7 +1311,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
     const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
     // answers：ask_user 卡上点「提交」发的（{ askId, picks }）；同一张卡再交回原来那句，不再发给主会话
-    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId);
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine);
     return json(r, r.ok ? 200 : 400);
   }
   if (req.method === "POST" && p === "/api/assistant/new") {
@@ -1315,8 +1324,10 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     if (got instanceof Response) return got;
     const body = got as { roleId?: unknown; text?: unknown; images?: unknown };
     if (typeof body.roleId !== "string" || typeof body.text !== "string") return json({ ok: false, msg: "缺 roleId / text" }, 400);
-    const { dispatchToRole } = await import("./assistant.ts");
-    const r = await dispatchToRole(body.roleId, body.text, body.images);
+    const { dispatchToRole, assistantEngine } = await import("./assistant.ts");
+    let engine;
+    try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
+    const r = await dispatchToRole(body.roleId, body.text, body.images, engine);
     return json(r, r.ok ? 200 : 409);
   }
   if (req.method === "POST" && p === "/api/assistant/role-proposal") {
@@ -1378,23 +1389,33 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const { listCodexSessions } = await import("./codex-sessions.ts");
     const { listAgySessions } = await import("./agy-sessions.ts");
     const { devObservationDto } = await import("./kernel/sessions/dev-observation.ts");
-    let agy = listAgySessions();
-    if (agy.length) {
-      // Ownward 自己派发的 agy-bg 或已接管成任务卡的 agy 会话已有正式任务卡片，不在「旁观外部会话」里重复列出
-      try {
-        const { SessionRepository } = await import("./sessions/repository.ts");
-        const taskIds = new Set(loadTasks().map((t) => t.id));
-        const owned = new Set<string>();
-        for (const s of new SessionRepository(DATA).list()) {
-          if (s.providerId !== "agy" || s.archive || !s.taskIds.some((tid) => taskIds.has(tid))) continue;
-          if (s.nativeRef) owned.add(s.nativeRef);
-          for (const prev of s.previousRefs ?? []) owned.add(prev);
-        }
-        if (owned.size) agy = agy.filter((x) => !owned.has(x.conversationId));
-      } catch { /* 读取失败不挡旁观列表 */ }
+    const { readImportedSessions } = await import("./onboarding-index.ts");
+    const { observedProjectMatcher } = await import("./observed-projects.ts");
+    const { listRoles } = await import("./roles.ts");
+    const { SessionRepository } = await import("./sessions/repository.ts");
+    const imported = readImportedSessions();
+    const byId = new Map(imported.map((s) => [s.id, s]));
+    const latest = [...listCcSessions(), ...listCodexSessions(), ...listAgySessions()];
+    const sessions = new Map([...imported, ...latest].map((s) => [s.id, s]));
+    if (!sessions.size) return json([]);
+    const owned = new Set<string>();
+    const taskIds = new Set(loadTasks().map((t) => t.id));
+    for (const s of new SessionRepository(DATA).list()) {
+      if (!s.taskIds.some((id) => taskIds.has(id))) continue;
+      for (const ref of [s.nativeRef, ...(s.previousRefs ?? [])]) {
+        if (ref) owned.add(s.providerId + ":" + ref);
+      }
     }
-    const all = [...listCcSessions(), ...listCodexSessions(), ...agy].sort((a, b) => b.mtime - a.mtime);
-    return json(all.map((meta: any) => devObservationDto(meta)));
+    const match = observedProjectMatcher(listRoles());
+    const result = [];
+    for (const meta of sessions.values()) {
+      const provider = meta.id.startsWith("cdx:") ? "codex" : meta.id.startsWith("agy:") ? "agy" : "claude";
+      const native = provider === "claude" ? meta.id.split("/").pop() : meta.id.split(":").at(-1);
+      if (owned.has(provider + ":" + native)) continue;
+      const role = match(meta.cwd, byId.get(meta.id)?.projectDir);
+      result.push({ ...devObservationDto(meta), ...(role ? { roleId: role.id, roleName: role.name } : {}) });
+    }
+    return json(result.sort((a, b) => b.mtime - a.mtime));
   }
   if (req.method === "POST" && p === "/api/cc/adopt-capability") {
     try {
@@ -1410,18 +1431,19 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const id = url.searchParams.get("id") || "";
     const after = parseInt(url.searchParams.get("after") || "0", 10);
     const revision = url.searchParams.get("revision");
+    const before = url.searchParams.has("before") ? Number(url.searchParams.get("before")) : undefined;
     try {
       const { readDevObservation } = await import("./kernel/sessions/dev-observation.ts");
       if (id.startsWith("cdx:")) {
         const { codexSessionPath, readCodexMessages } = await import("./codex-sessions.ts");
-        return json(readDevObservation(codexSessionPath(id), after, revision, readCodexMessages));
+        return json(readDevObservation(codexSessionPath(id), after, revision, readCodexMessages, before));
       }
       if (id.startsWith("agy:")) {
         const { agySessionPath, readAgyMessages } = await import("./agy-sessions.ts");
-        return json(readDevObservation(agySessionPath(id), after, revision, readAgyMessages));
+        return json(readDevObservation(agySessionPath(id), after, revision, readAgyMessages, before));
       }
       const { ccSessionPath, readCcMessages } = await import("./cc-sessions.ts");
-      return json(readDevObservation(ccSessionPath(id), after, revision, readCcMessages));
+      return json(readDevObservation(ccSessionPath(id), after, revision, readCcMessages, before));
     } catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 404); }
   }
   if (req.method === "POST" && p === "/api/cc/harvest") {

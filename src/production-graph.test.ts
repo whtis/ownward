@@ -11,7 +11,15 @@ const source = (file: string) => readFileSync(join(root, file), "utf8");
 describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回流仍在", () => {
   test("① 不加载已删除的旧版话题层与角色常驻主会话；V4 挂载 Topic × Master 编排工具", () => {
     expect(AGENT_TOOL_MODULES).not.toContain("./topics.ts");
-    expect(AGENT_TOOL_MODULES).toEqual(["./org-main.ts", "./ask-user.ts", "./delegation.ts", "./orchestrator/tools.ts", "./shift/mcp-tools.ts"]);
+    expect(AGENT_TOOL_MODULES).toEqual([
+      "./org-main.ts",
+      "./ask-user.ts",
+      "./delegation.ts",
+      "./orchestrator/tools.ts",
+      "./shift/mcp-tools.ts",
+      "./plugins/mcp-gateway-tools.ts",
+      "./portfolio/index.ts",
+    ]);
     expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master"]);
   });
 

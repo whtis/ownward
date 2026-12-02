@@ -90,13 +90,13 @@ function codexRelevant(entry: any): boolean {
     || entry?.type === "response_item" && (payload.type === "message" || payload.type === "function_call");
 }
 /** Reverse JSONL scan: oversized complete rows are boundary-scanned but never buffered. */
-export function readCodexRolloutWindow(path: string, after = 0): { lines: string[]; offset: number; truncated: boolean } {
-  const size = statSync(path).size;if(size<after)after=0;const fd=openSync(path,"r");
+export function readCodexRolloutWindow(path: string, after = 0, before?: number): { lines: string[]; offset: number; truncated: boolean; before?: number } {
+  const fileSize = statSync(path).size, size = Math.min(fileSize, before ?? fileSize);if(size<after)after=0;const fd=openSync(path,"r");
   try {
     const last=previousNewline(fd,size),completeEnd=last<0?0:last+1;if(completeEnd<=after)return{lines:[],offset:completeEnd,truncated:false};
     const reversed:string[]=[],maxLine=AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES;let cursor=completeEnd,bytes=0,truncated=completeEnd<size;
-    while(cursor>after&&reversed.length<CODEX_SEMANTIC_LINES&&bytes<CODEX_SEMANTIC_BYTES){const lineEnd=cursor-1,prior=previousNewline(fd,lineEnd),lineStart=prior+1;if(lineStart<after){truncated=true;break;}const length=lineEnd-lineStart;if(length>maxLine){truncated=true;cursor=lineStart;continue;}const out=Buffer.allocUnsafe(length),read=readSync(fd,out,0,length,lineStart),line=out.subarray(0,read).toString("utf8");let relevant=false;try{relevant=codexRelevant(JSON.parse(line));}catch{}if(relevant){if(bytes+read>CODEX_SEMANTIC_BYTES){truncated=true;break;}reversed.push(line);bytes+=read;}cursor=lineStart;}
-    if(cursor>after)truncated=true;return{lines:reversed.reverse(),offset:completeEnd,truncated};
+    while(cursor>after&&reversed.length<CODEX_SEMANTIC_LINES&&bytes<CODEX_SEMANTIC_BYTES){const lineEnd=cursor-1,prior=previousNewline(fd,lineEnd),lineStart=prior+1;if(lineStart<after){truncated=true;break;}const length=lineEnd-lineStart;if(length>maxLine){truncated=true;cursor=lineStart;continue;}const out=Buffer.allocUnsafe(length),read=readSync(fd,out,0,length,lineStart),line=out.subarray(0,read).toString("utf8");let relevant=false;try{relevant=codexRelevant(JSON.parse(line));}catch{}if(relevant){if(reversed.length && bytes+read>CODEX_SEMANTIC_BYTES){truncated=true;break;}reversed.push(line);bytes+=read;}cursor=lineStart;}
+    if(cursor>after)truncated=true;return{lines:reversed.reverse(),offset:completeEnd,truncated,...(cursor > after ? {before:cursor} : {})};
   } finally { closeSync(fd); }
 }
 function headLines(path: string): string[] { const size = statSync(path).size; return chunk(path, 0, Math.min(size, 96 * 1024)).split("\n").filter(Boolean); }

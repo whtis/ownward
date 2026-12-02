@@ -63,6 +63,21 @@ describe("V4 动态引擎路由器 resolveEngineSpec", () => {
     });
   });
 
+  test("局部换型号不继承旧型号的专属深度", () => {
+    const activeEngine = { provider: "agy", model: "gemini-4-neon", effort: "xhigh" };
+    const local = resolveEngineSpec({ explicit: { provider: "agy", model: "gemini-4-carbon" }, activeEngine });
+    expect(local).toEqual({ providerId: "agy", model: "gemini-4-carbon", source: "explicit" });
+    expect(resolveEngineSpec({ activeEngine }).effort).toBe("xhigh");
+  });
+
+  test("完整局部选择清空模型或深度时跟随引擎，旧调用省略字段仍继承配置", () => {
+    const activeEngine = { provider: "claude", model: "opus", effort: "high" };
+    expect(resolveEngineSpec({ explicit: { provider: "claude", model: "", effort: "" }, activeEngine }))
+      .toEqual({ providerId: "claude", source: "explicit" });
+    expect(resolveEngineSpec({ explicit: { provider: "claude" }, activeEngine }))
+      .toMatchObject({ model: "opus", effort: "high" });
+  });
+
   test("退市或非法角色模型（如 codex/gpt-5.0-retired）优雅降级，绝不阻塞派发", () => {
     const res = resolveEngineSpec({
       role: { engine: "codex", model: "gpt-5.0-retired", effort: "xhigh" },

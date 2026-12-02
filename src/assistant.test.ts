@@ -7,7 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { appendLedger } from "./agent-mcp.ts";
 import { NO_CONCLUSION } from "./command-report.ts";
-import { assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns } from "./assistant.ts";
+import { assistantEngine, assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns } from "./assistant.ts";
 import { assistantRecoverOrphans, clipPayload, isModelWritten, LONG_TEXT, MAX_TEXT, parseThread, PAYLOAD_TEXT, planFromDecision, plannerView, verbatimForLong, sweepAssistantReports, textForSend, threadState, useAssistantOutboundForTest, type AssistantMsg, type AssistantOrigin, type RoleBrief, type TaskBrief } from "./assistant.ts";
 import type { CommandDeps } from "./command-report.ts";
 
@@ -18,6 +18,14 @@ const roles: RoleBrief[] = [
 ];
 const tasks: TaskBrief[] = [{ id: "20261029-f3k2", title: "派发弹窗最近目录排序", roleId: "owner-internal", roleName: "ownward Owner", project: "internal", status: "running" }];
 const ctx = (userText = "修一下排序") => ({ roles, tasks, userText });
+
+test("局部引擎只接受允许的 provider、model 与 effort", () => {
+  expect(assistantEngine(undefined)).toBeUndefined();
+  expect(assistantEngine({ provider: "claude", model: "", effort: "", access: "full-access" })).toEqual({ provider: "claude" });
+  for (const invalid of [null, {}, { provider: 1 }, { provider: "unknown" }, { provider: "claude", effort: 1 }, { provider: "claude", effort: "ultra" }]) {
+    expect(() => assistantEngine(invalid)).toThrow();
+  }
+});
 
 describe("planFromDecision", () => {
   test("dispatch：角色在白名单里就派；instruction 为空用原话，宁可原样转交也不派空任务", () => {
@@ -387,6 +395,19 @@ describe("Ownward 主会话（session 模式）：一轮到终态 → 主对话�
     expect(await sweepAssistantReports(deps(), t.root, NOW)).toBe(1);
     expect(await sweepAssistantReports(deps(), t.root, NOW)).toBe(0);
     expect(t.read()[2]).toMatchObject({ reportFor: card.id, replyTo: "u1", text: "改好了，PR #12", report: { taskId: "t1", roleName: "ownward Owner", project: "internal", outcome: "done", truncated: true } });
+  });
+
+  test("两张卡并发重启恢复：分别从绑定会话投影回各自的消息", async () => {
+    const t = thread({ id: "u1", role: "user", text: "默认", ts: at(5) },
+      { id: "u2", role: "user", text: "默认已切换", engineScope: "default:2026-11-06", engine: { provider: "claude", model: "sonnet" }, ts: at(5) });
+    const local = { ...org, id: "local", orgCardKey: JSON.stringify(["default:2026-11-06", "claude", "sonnet", ""]) };
+    const d = deps({ tasks: () => [org, local],
+      command: (session, mid) => session === (mid === "assistant:u1" ? "s-org-1" : "s-local") ? { commandId: mid, createdAt: at(4) } : null,
+      state: async (task) => ({ messages: [{ role: "assistant", text: task.id, ts: at(2) }] }),
+    });
+    expect(await recoverOrgPending(d, t.root, NOW)).toBe(2);
+    expect(await sweepOrgMainTurns(d, t.root, NOW)).toBe(2);
+    expect(t.read().slice(-2).map((row) => [row.replyTo, row.text])).toEqual([["u1", org.id], ["u2", local.id]]);
   });
 
   test("这一轮失败：也有一条带原因的回话（规则 9），飞书来的照常送回", async () => {

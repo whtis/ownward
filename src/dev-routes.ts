@@ -4,10 +4,12 @@ import { homedir } from "os";
 import { join, resolve } from "path";
 import { listActions, resolveActionExact } from "./actions.ts";
 import { releaseIdleAgyPresence } from "./agy-sessions.ts";
-import { adoptAccess, addTask, loadTasks, removeTask, startWork, type WorkOptions, type WorkTask } from "./dispatch.ts";
+import { adoptAccess, addTask, loadTasks, removeTask, startWork, updateTask, type WorkOptions, type WorkTask } from "./dispatch.ts";
 import { findFlightRecord } from "./flight-record.ts";
 import { listPrs, prAct, prDetail, prDiff, setPrIgnored } from "./github-pr.ts";
 import { devSessionCandidates, type ConsumedCandidate } from "./kernel/sessions/dev-candidates.ts";
+import { observedProjectMatcher } from "./observed-projects.ts";
+import { listRoles } from "./roles.ts";
 import { isWithin } from "./path-within.ts";
 import { openInEditor, repoAct, repoDiff, repoStatus, repoTurnDiff, repoTurns } from "./repo-panel.ts";
 import { adoptedSessionFor, createNewSessionService } from "./session-service.ts";
@@ -95,6 +97,7 @@ export function scopedTasks(
   };
   return Object.freeze({
     async startWork(input) {
+      const explicitTuple = input?.provider && typeof input.model === "string" && typeof input.effort === "string";
       input = {
         ...input,
         ...(["model", "effort", "permission"] as const).reduce((out, key) => ({
@@ -139,8 +142,8 @@ export function scopedTasks(
         codex: input.codex,
         provider: input.provider,
         worktree: input.worktree,
-        model: input.model,
-        effort: input.effort,
+        model: explicitTuple ? input.model ?? "" : input.model,
+        effort: explicitTuple ? input.effort ?? "" : input.effort,
         permission,
         extraDirs,
         images: input.images,
@@ -157,7 +160,25 @@ export function scopedTasks(
   });
 }
 
-export async function adoptSessionCandidate(candidate: ConsumedCandidate) {
+const adopting = new Map<string, Promise<WorkTask>>();
+
+export async function adoptSessionCandidate(candidate: ConsumedCandidate, expectedRole?: string): Promise<WorkTask> {
+  const key = `${candidate.provider}:${candidate.nativeId}`;
+  const pending = adopting.get(key);
+  if (pending) {
+    const task = await pending;
+    if (expectedRole && expectedRole !== task.roleId) throw new Error("会话已由其他角色接管");
+    return task;
+  }
+  const work = performAdoption(candidate, expectedRole);
+  adopting.set(key, work);
+  try { return await work; } finally { adopting.delete(key); }
+}
+
+async function performAdoption(candidate: ConsumedCandidate, expectedRole?: string): Promise<WorkTask> {
+  const match = observedProjectMatcher(listRoles());
+  const role = match(candidate.cwd);
+  if (expectedRole && role?.id !== expectedRole) throw new Error("项目角色已改变，请刷新后再接管");
   const providerId = candidate.provider === "codex" ? "codex" : candidate.provider === "agy" ? "agy" : "claude";
   const bound = adoptedSessionFor(providerId, candidate.nativeId);
   if (providerId === "agy" && (!bound || bound.control !== "ownward")) {
@@ -166,7 +187,13 @@ export async function adoptSessionCandidate(candidate: ConsumedCandidate) {
   const reused = bound ? loadTasks().find((t) => t.id === bound.id || bound.taskIds.includes(t.id)) ?? null : null;
   const id = reused?.id ?? `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
   const mode = candidate.provider === "codex" ? "codex-bg" : candidate.provider === "agy" ? "agy-bg" : "claude-bg";
-  const task = reused ?? { id, project: candidate.project, projectDir: candidate.cwd, cwd: candidate.cwd, task: `接管 ${candidate.provider}：${candidate.title.slice(0, 80)}`, mode, kind: "adopted", engine: true, startedAt: new Date().toISOString(), status: "done", harvested: true } as any;
+  if (reused?.roleId && expectedRole && reused.roleId !== expectedRole) throw new Error("会话已由其他角色接管");
+  const binding = role ? { roleId: role.id, roleName: role.name, roleScope: role.scope, roleProject: role.primaryProject } : {};
+  const task: WorkTask = reused ?? {
+    id, ...binding, project: candidate.project, projectDir: candidate.cwd, cwd: candidate.cwd,
+    task: `接管 ${candidate.provider}：${candidate.title.slice(0, 80)}`,
+    mode, kind: "adopted", engine: true, startedAt: new Date().toISOString(), status: "done", harvested: true,
+  };
   if (!reused) await addTask(task);
   try {
     if (candidate.provider === "codex") {
@@ -180,6 +207,7 @@ export async function adoptSessionCandidate(candidate: ConsumedCandidate) {
     if (!reused) await removeTask(id);
     throw error;
   }
+  if (reused && !reused.roleId && reused.kind === "adopted" && role) return updateTask(id, binding) ?? task;
   return task;
 }
 
@@ -245,10 +273,10 @@ export async function routeDevDomain(req: Request, url: URL): Promise<Response |
   }
 
   if (req.method === "POST" && p === "/api/cc/adopt") {
-    const body = await req.json() as { id: string; adoptToken?: string };
+    const body = await req.json() as { id: string; adoptToken?: string; roleId?: string };
     try {
       if (!body.adoptToken) return json({ ok: false, msg: "接管凭证缺失，请刷新会话列表后重试", errorCode: "DEV_SESSION_CANDIDATE_INVALID" }, 400);
-      const task = await adoptSessionCandidate(devSessionCandidates.consume(body.adoptToken));
+      const task = await adoptSessionCandidate(devSessionCandidates.consume(body.adoptToken), body.roleId);
       return json({ ok: true, msg: `已接管 [${task.id}]，可以直接续聊`, task });
     } catch (e) { return json({ ok: false, msg: message(e) }, 400); }
   }

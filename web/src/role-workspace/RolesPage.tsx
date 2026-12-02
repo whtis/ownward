@@ -54,7 +54,7 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
         case "create": return page.current?.querySelector<HTMLElement>('[data-act="create-role"]');
         case "manage": return page.current?.querySelector<HTMLElement>("[data-role-manage]");
         case "heading": return page.current?.querySelector<HTMLElement>("#nx-role-chat-title");
-        case "session": return Array.from(page.current?.querySelectorAll<HTMLElement>(".nx-rw-session, [data-act='role-profile'], [data-act='new-session'], [data-act='continue-active']") ?? [])
+        case "session": return Array.from(page.current?.querySelectorAll<HTMLElement>("[data-role-observe] [data-kind=cc], .nx-rw-session, [data-act='role-profile'], [data-act='new-session'], [data-act='continue-active']") ?? [])
           .find((el) => (el.dataset.id ?? (el.dataset.act === "new-session" ? "new-session" : el.dataset.act === "continue-active" ? "continue-active" : "profile")) === focus.id);
         default: {
           const row = Array.from(list.current?.querySelectorAll<HTMLElement>("[data-role-key]") ?? []).find((el) => el.dataset.roleKey === focus.id);
@@ -139,7 +139,7 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
       </div>
     </aside>
     <div class="nx-rw-center">
-      {onboardingOpen ? <div class="nx-ob-page-wrap"><OnboardingPane mode="page" onDismiss={() => navigate({ tab: "roles", item: null })} onImported={() => reloadRoles()} /></div>
+      {onboardingOpen ? <div class="nx-ob-page-wrap"><OnboardingPane mode="page" onDismiss={() => navigate({ tab: "roles", item: null })} /></div>
         : managedItem ? <RolesPane key={managedItem} itemId={managedItem} />
         : selected ? <RoleChat itemId={selected} initial={initial} name={name} onOpen={(id) => openWork(id, { kind: "session", id: id.startsWith("role:") ? "profile" : id.startsWith("new:") ? "new-session" : id === initial?.roles.find((r) => `role-chat:${r.roleId}` === selected)?.activeTaskId ? "continue-active" : id })} />
         : <p class="nx-state">{t("选择角色查看会话")}</p>}

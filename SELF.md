@@ -156,11 +156,11 @@ src/capture.ts       自动收割：定时扫描 ~/.claude/projects 全部 trans
                      cwd 在 vault 里的一律算内部不收（Ownward 主会话、停用的无仓库主会话的 transcript 不当第一人称素材，红线 4）
 src/command-report.ts 一条命令有结论了吗：按命令终态判，不按消息时间戳。主会话台账和主助手带回共用（judgeCommand / reportFromCommand）；要对得上命令，追加的话必须带 clientMutationId + solo 独占一帧
 src/role-main.ts     角色主会话（试点）：长期会话 + list_my_tasks / start_task / continue_task（/mcp/agent）；结论按命令判定、不经模型转述直接显示；收到过模型输入的任务打 modelInput，不算人的决策证据（红线 4）
-                     闸只有两道：同角色在办 ≤ 3、10 分钟去重（没有每日配额，2026-11-07 去掉）。只给有 git 仓库的角色开：没仓库（领域角色、dirs 为空的职能负责人）
+                     只给有 git 仓库的角色开：没仓库（领域角色、dirs 为空的职能负责人）
                      ensureRoleMain 抛 MainError（code ROLE_MAIN_NO_REPO；话写给模型：自己读 vault、要办事就 dispatch_task，人工入口 /api/roles/main/open 换成对人的一句）；仓库判定 roleRepoDir 按目录缓存 5 分钟；以前建的 mainNoRepo 主会话由巡检 retireNoRepoMains 收掉
                      （SessionRepository.remove → 删 agent-tools 授权 → removeTask；会话在跑 / 有排队 / 这个角色还有没收尾的 consult 就下一轮再收；会话在接力链上或已归档删不了就当终态、记录留着）。主会话被 consult 问的那一轮里开任务 / 追加由 guard 拒掉
-src/org-main.ts      Ownward 主会话（多角色编排阶段 1）：全局一条 kind=org-main 的 Runner 会话，第一次说话才建（ensureOrgMain 串行、失败回滚）；
-                     cwd=vault 根、不开 worktree、永远 noShell，模型 assistant.model，工具超时 consultTimeoutSec+30s。工具（/mcp/agent，kinds=org-main）：
+src/org-main.ts      Ownward 主会话（多角色编排阶段 1）：默认共享一条 kind=org-main 的 Runner 会话。事卡指定引擎时按事卡和模型选项使用独立会话，均在第一次发送时创建（ensureOrgMain 串行、失败回滚）；
+                     cwd=vault 根、不开 worktree、永远 noShell，默认引擎由侧栏与派发配置解析，工具超时 consultTimeoutSec+30s。工具（/mcp/agent，kinds=org-main）：
                      list_roles / list_tasks（只读；list_roles 带 consultable = 有 git 仓库、能 consult）、dispatch_task / follow_task（id 只认服务端查表；限额与去重照 role-main；verbatim 原文照转；
                      模型写的打 modelInput；记 main-requests.jsonl 带 userMsgId）。userMsgIdOf：正在跑的回合命令 assistant:<id>[:后缀] → 那句 user，
                      consult_role 同一规则。orgMainOutgoing：首轮 / 指令或名字变了带 prompts/assistant.md 信封，未读结论随下一句带上。
@@ -441,7 +441,7 @@ prompts/owner.md           owner 个人画像（gitignored，install.sh 生成�
 prompts/heartbeat.md       心跳检查清单（行为即配置，阈值以此为准）
 prompts/assistant.md       主助手分派规则（交给谁 / 追加 / 问人 / 直接回答；行为即配置）
 config.default.json        全量默认配置（进 git）；config.json 是本机覆盖层（gitignored）
-AGENTS.md                  配置与进阶指南（面向配置 agent 与用户，不注入决策）
+AGENTS.md                  仓库开发与配置约定；完整配置表和运维手册见 docs/configuration.md
 ```
 
 ## 修改守则

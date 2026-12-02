@@ -1,7 +1,7 @@
-// V4 极简跨引擎 Skills 纳管与符号链接同步 + 外部文件约定插件（~/.ownward/plugins）管理面板。
+// V4 极简跨引擎 Skills 纳管与符号链接同步（远程连接器、本地插件与自定义功能已统一收口至左侧「插件」中心）。
 import { useEffect, useState } from "preact/hooks";
-import { safeUrl } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
+import { navigate } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { Panel } from "./bits.tsx";
 import { rawGet, rawPost } from "./net.ts";
@@ -23,29 +23,6 @@ interface SkillScanPayload {
   scannedAt: string;
 }
 
-interface PluginEntry {
-  id: string;
-  name: string;
-  version: string;
-  description: string;
-  displayDir?: string;
-  enabled: boolean;
-  state: "ready" | "disabled" | "error";
-  error?: string;
-  tools: string[];
-  larkPrefixes: string[];
-  roles: string[];
-  allowedCommands: string[];
-  hasSkill: boolean;
-  shiftsCount: number;
-  webUrl?: string;
-}
-interface PluginListPayload {
-  ok: boolean;
-  pluginsRoot: string;
-  plugins: PluginEntry[];
-}
-
 const TARGETS: readonly SkillTarget[] = ["claude", "codex", "agents"];
 
 export function SkillsSection() {
@@ -53,10 +30,6 @@ export function SkillsSection() {
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState("");
   const [q, setQ] = useState("");
-
-  const [pluginData, setPluginData] = useState<PluginListPayload | null>(null);
-  const [pluginErr, setPluginErr] = useState("");
-  const [pluginBusy, setPluginBusy] = useState("");
 
   const load = async (scan = false) => {
     setBusy(scan ? "scan" : "load");
@@ -67,23 +40,8 @@ export function SkillsSection() {
     setData(r.body);
   };
 
-  const loadPlugins = async (refresh = false) => {
-    setPluginBusy(refresh ? "refresh" : "load");
-    const r = await rawGet<PluginListPayload>(refresh ? "/api/plugins?refresh=1" : "/api/plugins");
-    setPluginBusy("");
-    if (!r.ok) { setPluginErr(r.message || t("插件读取失败")); return; }
-    setPluginErr("");
-    setPluginData({
-      ok: true,
-      pluginsRoot: r.body?.pluginsRoot || "~/.ownward/plugins",
-      plugins: Array.isArray(r.body?.plugins) ? r.body.plugins : [],
-    });
-    if (refresh) toast(t("插件已刷新"));
-  };
-
   useEffect(() => {
     void load(false);
-    void loadPlugins(false);
   }, []);
 
   const syncOne = async (name: string) => {
@@ -117,28 +75,21 @@ export function SkillsSection() {
     toast(failed ? t("{0} 个 Skill 同步失败", failed) : t("全部 Skill 已同步"), failed ? "bad" : "info");
   };
 
-  const togglePluginItem = async (p: PluginEntry) => {
-    const nextEnabled = p.state === "disabled" || !p.enabled;
-    setPluginBusy(`toggle:${p.id}`);
-    const r = await rawPost<PluginListPayload>(`/api/plugins/${encodeURIComponent(p.id)}/toggle`, { enabled: nextEnabled });
-    setPluginBusy("");
-    if (!r.ok) { toast(r.message || t("插件操作失败"), "bad"); return; }
-    setPluginData({
-      ok: true,
-      pluginsRoot: r.body?.pluginsRoot || pluginData?.pluginsRoot || "~/.ownward/plugins",
-      plugins: Array.isArray(r.body?.plugins) ? r.body.plugins : [],
-    });
-    toast(nextEnabled ? t("已启用插件 {0}", p.name) : t("已停用插件 {0}", p.name));
-  };
-
   const list = (data?.skills || []).filter((s) => {
     const k = q.trim().toLowerCase();
     return !k || s.name.toLowerCase().includes(k) || s.description.toLowerCase().includes(k) || s.displayPath.toLowerCase().includes(k);
   });
-  const plugins = pluginData?.plugins || [];
 
   return (
     <>
+      <Panel title="插件与连接器已迁至「插件」中心" desc="飞书 / GitHub / Gmail、IBKR / 长桥远程 MCP 连接器、本地标准插件及自定义功能视图均已收口至左侧「插件」一级入口统一管理。">
+        <div class="nx-f-row">
+          <button type="button" class="nx-btn sm primary" onClick={() => navigate({ tab: "plugins", item: null })}>
+            {t("前往「插件」中心")}
+          </button>
+        </div>
+      </Panel>
+
       <Panel title="Skills 跨引擎同步" desc="统一纳管到 ~/.ownward/skills 并以符号链接同步至 Claude / Codex / Antigravity (.agents)">
         <div class="nx-f-row" style={{ marginBottom: "12px" }}>
           <input class="nx-search" type="search" value={q} placeholder={t("搜索 Skill 名称或描述…")} onInput={(e) => setQ((e.currentTarget as HTMLInputElement).value)} />
@@ -178,60 +129,6 @@ export function SkillsSection() {
                         {t("解除链接")}
                       </button>
                     )}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Panel>
-
-      <Panel title="外部插件" desc="扫描 ~/.ownward/plugins 下的文件约定插件（MCP 工具、飞书指令前缀、角色 Skill 注入）">
-        <div class="nx-f-row" style={{ marginBottom: "12px" }}>
-          {pluginData && (
-            <span class="nx-dim">
-              {t("插件目录")}：<code class="mono">{pluginData.pluginsRoot}</code> · {t("共发现 {0} 个插件", plugins.length)}
-            </span>
-          )}
-          <button type="button" class="nx-btn sm" disabled={!!pluginBusy} onClick={() => void loadPlugins(true)}>
-            {pluginBusy === "refresh" ? t("扫描中…") : t("刷新插件")}
-          </button>
-        </div>
-        {pluginErr && <div class="nx-state" data-state="error">{pluginErr}</div>}
-        {!pluginData && !pluginErr && <div class="nx-state" data-state="loading">{t("正在加载外部插件…")}</div>}
-        {pluginData && !plugins.length && <div class="nx-state" data-state="empty">{t("尚未安装外部插件（可将插件目录放入 ~/.ownward/plugins）")}</div>}
-        {plugins.length > 0 && (
-          <div class="nx-set-groups">
-            {plugins.map((p) => (
-              <div key={p.id} class="nx-set-field" data-plugin-id={p.id}>
-                <div class="nx-set-field-l">
-                  <div>
-                    <b>{p.name}</b> <span class="mono nx-dim">({p.id} v{p.version})</span>
-                  </div>
-                  {p.description && <div class="nx-dim">{p.description}</div>}
-                  {p.error && <div class="nx-dim" style={{ color: "var(--bad)" }}>{p.error}</div>}
-                  <span class="nx-set-badges">
-                    <span class="nx-tag" data-tone={p.state === "ready" ? "ok" : p.state === "error" ? "bad" : undefined}>
-                      {p.state === "ready" ? t("插件已就绪") : p.state === "error" ? t("插件异常") : t("插件已停用")}
-                    </span>
-                    {p.hasSkill && <span class="nx-tag" data-tone="ok">{t("含 SKILL.md")}</span>}
-                    {p.tools.length > 0 && <span class="nx-tag">{t("MCP 工具：{0}", p.tools.join(", "))}</span>}
-                    {p.larkPrefixes.length > 0 && <span class="nx-tag">{t("飞书前缀：{0}", p.larkPrefixes.join(" / "))}</span>}
-                    {p.roles.length > 0 && <span class="nx-tag">{t("绑定角色：{0}", p.roles.join(", "))}</span>}
-                    {p.allowedCommands.length > 0 && <span class="nx-tag">{t("命令白名单：{0}", p.allowedCommands.join(", "))}</span>}
-                    {p.shiftsCount > 0 && <span class="nx-tag">{t("定时钩子：{0}", p.shiftsCount)}</span>}
-                  </span>
-                </div>
-                <div class="nx-set-field-r">
-                  <span class="nx-set-field-acts">
-                    {safeUrl(p.webUrl) && (
-                      <a class="nx-btn sm ghost" href={safeUrl(p.webUrl)} target="_blank" rel="noopener noreferrer">
-                        {t("打开面板")}
-                      </a>
-                    )}
-                    <button type="button" class="nx-btn sm" disabled={!!pluginBusy} onClick={() => void togglePluginItem(p)}>
-                      {pluginBusy === `toggle:${p.id}` ? t("处理中…") : p.state === "disabled" || !p.enabled ? t("启用插件") : t("停用插件")}
-                    </button>
                   </span>
                 </div>
               </div>

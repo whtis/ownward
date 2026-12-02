@@ -4,6 +4,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
+import { daemonState } from "../state.ts";
 import { navigate } from "../router.ts";
 import { formatTime } from "../time.ts";
 import { capOf, caps, providerEfforts, refreshCatalog } from "../new/catalog.ts";
@@ -19,14 +20,12 @@ import {
 const EFFORT_LABELS: Record<string, string> = { minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极限" };
 
 function optionsFor(f: Field): [string, string][] | null {
-  if (f.pointer === "/dispatch/defaults/model" || f.pointer === "/activeEngine/model") {
-    const prefix = f.pointer.startsWith("/activeEngine/") ? "/activeEngine" : "/dispatch/defaults";
-    const p = String(shownAt(`${prefix}/provider`) || "claude");
+  if (f.pointer === "/dispatch/defaults/model") {
+    const p = String(shownAt("/dispatch/defaults/provider") || "claude");
     return [["", "跟随引擎默认"], ...capOf(caps.value, p).models.map((m) => [m, m] as [string, string])];
   }
-  if (f.pointer === "/dispatch/defaults/effort" || f.pointer === "/activeEngine/effort") {
-    const prefix = f.pointer.startsWith("/activeEngine/") ? "/activeEngine" : "/dispatch/defaults";
-    const p = String(shownAt(`${prefix}/provider`) || "claude"), m = String(shownAt(`${prefix}/model`) || "");
+  if (f.pointer === "/dispatch/defaults/effort") {
+    const p = String(shownAt("/dispatch/defaults/provider") || "claude"), m = String(shownAt("/dispatch/defaults/model") || "");
     return [["", "跟随引擎默认"], ...providerEfforts(caps.value, p, m).map((e) => [e, EFFORT_LABELS[e] || e] as [string, string])];
   }
   if (f.pointer === "/timezone") return [["auto", "跟随系统默认"], ...TZ_LIST.map((z) => [z, z] as [string, string])];
@@ -106,6 +105,12 @@ function ArrayInput({ f, id, value }: { f: Field; id: string; value: unknown }) 
 const fid = (p: string) => `nx-set-f-${p.replace(/[^A-Za-z0-9]/g, "_")}`;
 
 function FieldRow({ f }: { f: Field }) {
+  if (f.pointer.startsWith("/activeEngine/")) {
+    const active = daemonState.value?.activeEngine;
+    const key = pointerParts(f.pointer).at(-1) as "provider" | "model" | "effort";
+    const value = active?.[key] ?? shownAt(f.pointer);
+    return <div class="nx-set-field" data-field={f.pointer}><span>{fieldLabel(f.pointer, t)}</span><span>{String(value || t("自动"))}</span></div>;
+  }
   const dirty = draft.value.has(f.pointer), overridden = snap.value?.provenance?.[f.pointer] === "override";
   const issue = localIssues.get(f.pointer) || validation.value?.issues?.find((x) => x.path === f.pointer)?.message;
   return (

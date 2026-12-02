@@ -53,15 +53,13 @@ async function validateNow() {
 /** 改一个字段。派发默认引擎变了，模型 / 深度跟着回到那家的默认（旧 settingChanged 的联动：2026-09-05「codex + opus」） */
 export function setField(pointer: string, value: unknown) {
   let d = withValue(draft.value, pointer, value, snap.value);
-  if (pointer === "/dispatch/defaults/provider" || pointer === "/activeEngine/provider") {
-    const prefix = pointer.startsWith("/activeEngine/") ? "/activeEngine" : "/dispatch/defaults";
+  if (pointer === "/dispatch/defaults/provider") {
     const cap = capOf(caps.value, String(value || "claude")), model = value ? cap.defaultModel || "" : "";
-    d = withValue(d, `${prefix}/model`, model, snap.value);
-    d = withValue(d, `${prefix}/effort`, model ? defaultEffort(caps.value, String(value), model) : "", snap.value);
-  } else if (pointer === "/dispatch/defaults/model" || pointer === "/activeEngine/model") {
-    const prefix = pointer.startsWith("/activeEngine/") ? "/activeEngine" : "/dispatch/defaults";
-    const p = String(shown(`${prefix}/provider`, d) || "claude");
-    d = withValue(d, `${prefix}/effort`, value ? defaultEffort(caps.value, p, String(value)) : "", snap.value);
+    d = withValue(d, "/dispatch/defaults/model", model, snap.value);
+    d = withValue(d, "/dispatch/defaults/effort", model ? defaultEffort(caps.value, String(value), model) : "", snap.value);
+  } else if (pointer === "/dispatch/defaults/model") {
+    const p = String(shown("/dispatch/defaults/provider", d) || "claude");
+    d = withValue(d, "/dispatch/defaults/effort", value ? defaultEffort(caps.value, p, String(value)) : "", snap.value);
   }
   draft.value = d; scheduleValidate();
 }

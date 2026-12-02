@@ -18,10 +18,12 @@ import { DATA, ROOT, TZ, cfg, expandHome, fmt, loadState, log, onConfigReload } 
 import { handleWorkbench } from "./workbench.ts";
 import { notifyWorkChanged, setWorkBroadcaster, workItemsSnapshot } from "./work-items.ts";
 import { connectorSourceSnapshot } from "./connector-config.ts";
+import { onboardingProgress, startOnboardingImports } from "./onboarding.ts";
 import { routeConfig } from "./config/routes.ts";
 import { routeSkills } from "./skills/routes.ts";
 import { routeShifts } from "./shift/routes.ts";
 import { routePlugins } from "./plugins/loader.ts";
+import { routePortfolio } from "./portfolio/index.ts";
 import { highRiskMode, type HighRiskMode } from "./approval.ts";
 
 /** 前端（web/，Preact + Bun 打包）的构建产物；见 scripts/build-web.ts。它就是 / */
@@ -31,7 +33,7 @@ export const WEB_PUBLIC = join(ROOT, "web", "public");
 const UI_SESSION_COOKIE = "ownward_ui_session";
 const sseClients = new Set<ReadableStreamDefaultController>();
 export const CORE_API_PATHS = ["/api/state", "/api/feed", "/api/tasks", "/api/events"] as const;
-export const SSE_EVENT_NAMES = ["state", "feed", "tasks", "inbox", "work", "decision"] as const;
+export const SSE_EVENT_NAMES = ["state", "feed", "tasks", "inbox", "work", "decision", "onboarding"] as const;
 
 let inboxRevision = 1;
 export function broadcastInbox(reason?: string) {
@@ -309,7 +311,8 @@ export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
   return /^\/api\/decisions\/[^/]+$/.test(path) || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
-    || path === "/api/assistant/role-proposal" || /^\/api\/plugins\/[a-z0-9][a-z0-9-]{1,39}\/toggle$/.test(path);
+    || path === "/api/assistant/role-proposal" || /^\/api\/plugins\/[a-z0-9][a-z0-9-]{1,39}\/toggle$/.test(path)
+    || /^\/api\/plugins\/(?:oauth\/(?:start|complete|disconnect)|custom-apps(?:\/remove)?|link|unlink|views(?:\/(?:pin|toggle|remove|mcp-data))?)$/.test(path);
 }
 /** 人工写接口的门：页面会话（ui_session cookie + same-origin），或远程模式下带对了 token（移动端 Bearer / 远程浏览器 cookie）。
  *  纯本机、无 Origin 的请求（curl、脚本、agent）一律不认。返回 null = 放行 */
@@ -339,6 +342,7 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
   };
   const issuedHumanDenial = (req: Request, tokenAuthed: boolean) => humanWriteDenial(req, { tokenAuthed })
     ?? (tokenAuthed || ownsBrowserSession(req) ? null : "页面会话已失效，请重新打开 dashboard 首页");
+  startOnboardingImports((job) => broadcast("onboarding", job));
   watchFeed();
   onConfigReload(() => broadcast("state", stateSnapshot()));
   // 审批：要问人的 Decision 变了（新的要问人 / 被答掉 / 超时）推一条最新状态；策略 / 规则当场放行的不推。只推真实数据根的（测试根不进广播）
@@ -530,6 +534,8 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
       if (shiftsResponse) return shiftsResponse;
       const pluginsResponse = await routePlugins(req, url);
       if (pluginsResponse) return pluginsResponse;
+      const portfolioResponse = await routePortfolio(req, url);
+      if (portfolioResponse) return portfolioResponse;
       if (p === "/api/system/connectors") return json(await (await import("./connectors.ts")).connectorDiagnostics());
       if (isDevDomainRoute(p)) {
         const dev = await routeDevDomain(req, url);
@@ -552,6 +558,8 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             ctrl = c;
             sseClients.add(c);
             c.enqueue(formatSseEvent("state", stateSnapshot()));
+            const job = onboardingProgress().job;
+            if (job.id) c.enqueue(formatSseEvent("onboarding", job));
             c.enqueue(formatSseEvent("inbox", { rev: inboxRevision, at: new Date().toISOString() }));
             // 首帧带一份整的看板，客户端不必再单拉。复用 1s 内的缓存 / 正在算的那趟：每条新连接都现算一份全量太贵（评审第 5 条）；
             // 那一趟若开始于某次变化之前，变化本身会触发 publish（单飞，算完补算），新结果照样推到这条连接上

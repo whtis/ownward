@@ -26,4 +26,5 @@ import "./roles/roles.css";
 
 import "./role-workspace/workspace.css";
 import "./assistant/assistant-today.css";
+import "./plugins/plugins.css";
 import "./v4-polish.css";

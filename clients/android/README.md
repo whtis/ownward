@@ -51,12 +51,8 @@ ANDROID_HOME=~/Library/Android/sdk ./gradlew :app:testReleaseUnitTest :app:assem
 - App「设置 → 检查更新」并发请求公开 Pages 的 `https://whtis.github.io/ownward/android.json` 与 daemon 的 `/api/app/android`，按更高的 `versionCode` 择优（避免任一通道滞后掩盖新版）；同版本时优先走 `downloadUrl`，直链下载失败自动回退 daemon 的 `/app/ownward.apk`，并校验 SHA-256。
 - 服务端 `versionCode` > 本机 → 弹窗「以后再说 / 立即更新」；带 `force_update: true` 时不给「以后再说」。
 
-### 发 Alpha 前的清单
+### 四端统一正式发行
 
-1. 在内部仓把要发的改动合进主线、导出到公开仓 `main`（`docs/public-maintenance.md`）。
-2. 定版本号：当前 `versionName` 是 `1.8.1`（stable）。同一个 `1.8.1` 上不能再发 alpha / beta——要发 V3 这一轮的 Alpha，
-   需要你明确决定新版本号（例如 `--version 1.9.0 --channel alpha`，新功能按约定是 minor），并同步根 `package.json`。
-3. `scripts/android-publish.sh --dry-run --channel alpha --version <X.Y.Z> -n "<说明>"` 看一眼，再去掉 `--dry-run` 真发；
-   说明可取 `clients/android/RELEASE_NOTES.zh.md` / `.en.md`。
-4. `gh run list --workflow android-release.yml -R whtis/ownward` 等构建完，生产 checkout 里 `scripts/android-release.sh --from-github <tag>`。
-5. 真机「设置 → 检查更新」确认能看到新版本并装上。
+四端升版时，先在内部合流提交中对齐版本和构建号，通过预发布并导出公开快照。在公开仓库的该次 `main` 提交上打附注标签 `android-v<versionName>+<versionCode>` 并推送。工作流会核对 Gradle 的两个值、构建签名 APK 并触发 Pages 刷新。发行说明见 [中文版](RELEASE_NOTES.zh.md) 和 [English](RELEASE_NOTES.en.md)。
+
+在生产检出运行 `scripts/android-release.sh --from-github <tag>`，核对 `data/app/android.json` 的版本以及 APK 的 SHA-256。GitHub 的 Latest 由四端统一发行的 `vX.Y.Z` 记录承载，Android 安装包使用独立的 `android-v*` 下载链接。

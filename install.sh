@@ -7,43 +7,51 @@ cd "$(dirname "$0")"
 
 REPAIR_ARGS=()
 NO_LAUNCHD=0
+UI=app
+BUNDLED=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --build-only|--no-launchd)
       NO_LAUNCHD=1
       shift
       ;;
+    --browser|--no-app) UI=browser; shift ;;
+    --bundled) BUNDLED=1; UI=none; shift ;;
     --repair)
       if [ "${2:-}" = "CONFIRM_NO_ACTIVE_RUNNER" ]; then
         REPAIR_ARGS=(--repair CONFIRM_NO_ACTIVE_RUNNER)
         shift 2
       else
-        echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+        echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
         exit 64
       fi
       ;;
     -h|--help)
-      echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]"
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]"
       exit 0
       ;;
     *)
-      echo "Usage: bash install.sh [--no-launchd|--build-only] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
       exit 64
       ;;
   esac
 done
 
 # ── 1. 平台与依赖检查 ──────────────────────────────────────────
-if [ "$NO_LAUNCHD" = 0 ] && [ "$(uname)" != "Darwin" ]; then
+LINUX_FOREGROUND=0
+if [ "$NO_LAUNCHD" = 0 ] && [ "$(uname)" = Linux ]; then
+  NO_LAUNCHD=1
+  LINUX_FOREGROUND=1
+elif [ "$NO_LAUNCHD" = 0 ] && [ "$(uname)" != "Darwin" ]; then
   msg "❌ LaunchAgent installation requires macOS (pass --no-launchd / --build-only for build+init only)" \
       "❌ 常驻服务安装目前仅支持 macOS（仅构建与初始化可传 --no-launchd / --build-only）" >&2
   exit 1
 fi
 
-command -v git >/dev/null 2>&1 || {
+if [ "$BUNDLED" = 0 ] && ! command -v git >/dev/null 2>&1; then
   msg "❌ Git is required (macOS: xcode-select --install)" "❌ 需要 git（macOS 可运行 xcode-select --install）" >&2
   exit 1
-}
+fi
 
 [ -d "$HOME/.bun/bin" ] && case ":$PATH:" in *":$HOME/.bun/bin:"*) ;; *) export PATH="$HOME/.bun/bin:$PATH" ;; esac
 if ! command -v bun >/dev/null 2>&1; then
@@ -60,6 +68,7 @@ fi
 
 # 同步探测常见 CLI 目录（与 src/config/cli-probe.ts 一致）
 PATH="$(ownward_build_launchd_path):$PATH"
+if [ "$BUNDLED" = 1 ]; then PATH="$(pwd)/bin:$PATH"; fi
 export PATH
 
 command -v agy >/dev/null 2>&1 || command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || command -v codebuddy >/dev/null 2>&1 || {
@@ -90,10 +99,16 @@ if [ "$NO_LAUNCHD" = 0 ]; then
 fi
 
 # ── 2. 安装 npm 依赖并构建前端产物（防首装 503） ───────────────
-msg "· Installing dependencies (bun install)..." "· 安装依赖（bun install）…"
-bun install
-msg "· Building web workbench (bun run build:web)..." "· 构建 Web 工作台（bun run build:web）…"
-bun run build:web
+if [ "$BUNDLED" = 1 ]; then
+  test -x bin/bun
+  test -f web/dist/index.html
+  test -f node_modules/croner/package.json
+else
+  msg "· Installing dependencies (bun install)..." "· 安装依赖（bun install）…"
+  bun install
+  msg "· Building web workbench (bun run build:web)..." "· 构建 Web 工作台（bun run build:web）…"
+  bun run build:web
+fi
 
 # ── 3. 初始化运行时目录与本机配置 ─────────────────────────────
 DATA_ROOT="${OWNWARD_DATA_ROOT:-$(pwd)/data}"
@@ -101,27 +116,30 @@ CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$(pwd)}"
 mkdir -p "$HOME/.ownward/skills" "$HOME/.ownward/plugins" "$DATA_ROOT/logs" "$DATA_ROOT/secrets" prompts
 chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs" "$DATA_ROOT/secrets"
 
-if [ "$(ownward_realpath "$CONFIG_ROOT")" = "$(ownward_realpath "$(pwd)")" ]; then
-  if [ ! -f config.json ]; then
+if [ "$BUNDLED" = 1 ] || [ "$(ownward_realpath "$CONFIG_ROOT")" = "$(ownward_realpath "$(pwd)")" ]; then
+  mkdir -p "$CONFIG_ROOT/prompts"
+  if [ ! -f "$CONFIG_ROOT/config.json" ]; then
     OWNER_NAME=""
     VAULT_ROOT="~/Documents/ownward-vault"
+    if [ "$BUNDLED" = 1 ]; then VAULT_ROOT="~/.ownward/vault"; fi
     if [ -t 0 ]; then
       read -r -p "$(msg "What should Ownward call you? (used in notifications and drafts; optional)" "你的称呼（通知/文档草稿里怎么称呼你，可留空）"): " OWNER_NAME || true
       read -r -p "$(msg "Vault directory for work logs and notes (press Enter for ${VAULT_ROOT})" "vault 目录（工作日志与笔记落盘处，回车用默认 ${VAULT_ROOT}）"): " V || true
       [ -n "${V:-}" ] && VAULT_ROOT="$V"
     fi
-    OWNER_NAME="$OWNER_NAME" VAULT_ROOT="$VAULT_ROOT" bun -e '
+    OWNWARD_INSTALL_CONFIG="$CONFIG_ROOT/config.json" OWNWARD_BUNDLED="$BUNDLED" OWNER_NAME="$OWNER_NAME" VAULT_ROOT="$VAULT_ROOT" bun -e '
       const cfg = { owner: { name: process.env.OWNER_NAME || "" }, vault: { root: process.env.VAULT_ROOT || "~/Documents/ownward-vault" } };
-      await Bun.write("config.json", JSON.stringify(cfg, null, 2) + "\n");
+      if (process.env.OWNWARD_BUNDLED === "1") Object.assign(cfg, { architecture: { allowedRoots: [] } });
+      await Bun.write(process.env.OWNWARD_INSTALL_CONFIG, JSON.stringify(cfg, null, 2) + "\n");
     '
     msg "✅ Created config.json (local overrides, never committed; see config.default.json for every option)" "✅ config.json 已生成（本机覆盖层，永不进 git；全部可配项见 config.default.json）"
   else
     msg "· config.json already exists; skipping config generation" "· config.json 已存在，跳过配置生成"
   fi
-  bun scripts/config-bootstrap.ts "$(pwd)/config.json" "$(pwd)" >/dev/null
-  if [ ! -f prompts/owner.md ]; then
+  bun scripts/config-bootstrap.ts "$CONFIG_ROOT/config.json" "$(pwd)" >/dev/null
+  if [ ! -f "$CONFIG_ROOT/prompts/owner.md" ]; then
     NAME_LINE="$(grep -o '"name": *"[^"]*"' "$CONFIG_ROOT/config.json" 2>/dev/null | head -1 | sed 's/.*: *"\(.*\)"/\1/' || true)"
-    cat > prompts/owner.md <<EOF
+    cat > "$CONFIG_ROOT/prompts/owner.md" <<EOF
 # Owner 画像（个人，不进 git）
 
 - 称呼：${NAME_LINE:-（未填写）}
@@ -139,6 +157,7 @@ CLI_DIR="$HOME/.local/bin"
 mkdir -p "$CLI_DIR"
 for CLI_NAME in own; do
   CLI_TARGET="$(pwd)/bin/$CLI_NAME"
+  if [ "$BUNDLED" = 1 ]; then CLI_TARGET="$HOME/.ownward/desktop/current/bin/$CLI_NAME"; fi
   CLI_LINK="$CLI_DIR/$CLI_NAME"
   if [ ! -e "$CLI_LINK" ] && [ ! -L "$CLI_LINK" ]; then
     ln -s "$CLI_TARGET" "$CLI_LINK"
@@ -151,6 +170,15 @@ for CLI_NAME in own; do
 done
 
 if [ "$NO_LAUNCHD" = 1 ]; then
+  if [ "$LINUX_FOREGROUND" = 1 ]; then
+    PORT="$(bun -e 'import {cfg} from "./src/util.ts"; console.log(cfg.dashboard?.port || 4517)')"
+    URL="http://127.0.0.1:$PORT"
+    msg "Linux foreground mode: start bun src/runner/entry.ts and bun run daemon, then open $URL." \
+        "Linux 前台模式：分别启动 bun src/runner/entry.ts 和 bun run daemon，然后打开 $URL。"
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] && command -v xdg-open >/dev/null && curl -fsS --max-time 2 "$URL/api/state" >/dev/null 2>&1; then
+      xdg-open "$URL" >/dev/null 2>&1 &
+    fi
+  fi
   echo
   msg "✅ Ownward build & initialization completed (--no-launchd; LaunchAgents skipped)." \
       "✅ Ownward 构建与本机初始化完成（--no-launchd，未变更 LaunchAgents）。"
@@ -160,11 +188,30 @@ fi
 # ── 5. 先安装/升级独立 Runner，再安装/重启 daemon ─────────────
 : "${OWNWARD_OBSERVATION_SEC:=3}"
 export OWNWARD_OBSERVATION_SEC
+[ "$BUNDLED" = 0 ] || echo "OWNWARD_STEP 正在启动 Runner…"
 bash launchd/install-runner.sh ${REPAIR_ARGS[@]+"${REPAIR_ARGS[@]}"}
+[ "$BUNDLED" = 0 ] || echo "OWNWARD_STEP 正在启动工作台服务…"
 bash launchd/install.sh
 
 echo
-msg "🚀 Ownward is installed. Web workbench: http://127.0.0.1:4517" "🚀 装好了。Web 工作台：http://127.0.0.1:4517"
+msg "🚀 Ownward is installed. The workbench service is ready." "🚀 装好了。工作台服务已就绪"
 msg "   CLI: own status" "   CLI：own status"
 msg "   If your shell can't find own, add ~/.local/bin to your PATH" "   若 shell 找不到 own，请把 ~/.local/bin 加入 PATH"
 msg "   Lark / Gmail / GitHub / stock sources are off by default; see AGENTS.md to enable them" "   飞书 / Gmail / GitHub / 股票默认关闭，开启方法见 AGENTS.md"
+
+
+# Only a local Aqua login can present an application. SSH users can open the
+# printed address themselves (or forward the configured port).
+if [ "$UI" != none ]; then
+  PORT="$(bun -e 'import {cfg} from "./src/util.ts"; console.log(cfg.dashboard?.port || 4517)')"
+  URL="http://127.0.0.1:$PORT"
+  if [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] && [ "$(stat -f %Su /dev/console)" = "$(id -un)" ]; then
+    if [ "$UI" = app ]; then
+      bash clients/macos/build.sh --install --url "$URL"
+    else
+      open "$URL"
+    fi
+  else
+    msg "Open $URL to continue." "打开 $URL 继续。"
+  fi
+fi

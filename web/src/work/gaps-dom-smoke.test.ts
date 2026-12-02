@@ -283,3 +283,25 @@ test("旁观会话（W8-F1）：默认不进主列表，收在底部「旁观的
   setFilter({ mode: "inbox", query: "" }); ccSessions.value = null; delete replies["/api/cc/sessions"];
   localStorage.removeItem("ownward-next-sections-open");
 });
+
+test("任务卡切模型只重配当前会话，保留侧栏的默认档位", async () => {
+  const { ActiveEnginePill } = await import("../ActiveEnginePill.tsx");
+  const { daemonState } = await import("../state.ts");
+  const { Composer } = await import("./Composer.tsx");
+  const globalEngine = { provider: "codex", model: "gpt-5.6-sol", effort: "medium" };
+  daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: globalEngine };
+  const dev = { messages: [], turn: "idle", backend: "claude", model: "sonnet", effort: "high" };
+  const root = mount();
+  await act(() => render(h("div", {}, h(ActiveEnginePill, {}), h(Composer, {
+    item: item("one-card", "done"), target: { kind: "session", sessionId: "one-card" }, dev, task: null,
+  })), root));
+  const title = root.querySelector(".nx-sb-engine")?.getAttribute("title");
+  calls.length = 0;
+  await click(root.querySelector(".nx-eng-chip"));
+  await click([...root.querySelectorAll(".nx-etp-model")].find(b => b.textContent?.includes("opus"))!);
+  expect(posts("/api/dev/reconfigure").map(c => c.body)).toEqual([{ id: "one-card", model: "opus" }]);
+  expect(calls.some(c => c.url === "/api/engine/active" && c.body)).toBe(false);
+  expect(root.querySelector(".nx-sb-engine")?.getAttribute("title")).toBe(title);
+  expect(daemonState.value.activeEngine).toEqual(globalEngine);
+  render(null, root);
+});

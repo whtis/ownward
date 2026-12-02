@@ -27,7 +27,9 @@ export interface WorkTask {
   engine?: boolean;       // claude-bg 走会话引擎（可追问/审批/中断），false 为旧式单发
   model?: string;
   effort?: string;
-  kind?: "evolve" | "routine" | "adopted" | "forked" | "role-main" | "org-main";  // evolve=自演进（verify+审批上线）；routine=文档写入任务；adopted=接管外部会话（非运行，无退出码）；forked=从另一个会话分叉；role-main=角色主会话（role-main.ts）；org-main=Ownward 主会话（org-main.ts，全局一条）
+  kind?: "evolve" | "routine" | "adopted" | "forked" | "role-main" | "org-main";  // evolve=自演进（verify+审批上线）；routine=文档写入任务；adopted=接管外部会话（非运行，无退出码）；forked=从另一个会话分叉；role-main=角色主会话（role-main.ts）；org-main=主助手会话（org-main.ts）
+  orgCardKey?: string;    // 显式选引擎的主助手事卡会话，按卡和引擎组合复用
+  orgRetired?: boolean;
   forkOf?: string;        // 分叉来源任务 id（kind=forked）
   verify?: "running" | "pass" | "fail";
   applied?: boolean;      // 演进任务已合并上线
@@ -559,6 +561,10 @@ export function adoptAccess(c: Parameters<typeof defaultDispatchPermission>[0] =
   return defaultDispatchPermission(c) === "bypass" ? "full-access" : "workspace";
 }
 export const DISPATCH_TASK_CAPABILITIES = Object.freeze(["tasks", "tasks:full-access"] as const);
+export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["provider"]>; model?: string; effort?: string }) {
+  return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
+}
+
 export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
@@ -568,7 +574,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), ...(pick(input.model) ? { model: pick(input.model) } : {}), ...(pick(input.effort) ? { effort: pick(input.effort) } : {}), ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(

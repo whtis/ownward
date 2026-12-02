@@ -9,7 +9,7 @@ import type { WorkTask } from "./dispatch.ts";
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
 import { agentToolNamesFor, loadAgentTools } from "./agent-tool-registry.ts";
 import { appendLedger, readLedger, type ToolCaller } from "./agent-mcp.ts";
-import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
+import { dispatchTaskTool, ensureOrgMain, followTaskTool, listRolesTool, listTasksTool, orgDraftDefault, orgMainOutgoing, orgMainToolTimeoutMs, proposeRoleTool, useOrgMainDepsForTest, userMsgIdOf, type OrgMainDeps } from "./org-main.ts";
 import { roleProposal } from "./role-proposals.ts";
 import { cfg } from "./util.ts";
 
@@ -78,6 +78,39 @@ describe("ensureOrgMain", () => {
     expect(a).toMatchObject({ kind: "org-main", cwd: "/vault", projectDir: "/vault", mode: "claude-bg", engine: true, modelInput: true, harvested: true, status: "exited" });
     expect(a.model).toBeTruthy();
     expect(a.title).toContain("主会话");
+  });
+  test("连续新草稿共享新默认；切回自动模式后重新解析", async () => {
+    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine;
+    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; };
+    const shared = { ...ORG, model: "sonnet", effort: "low" };
+    world({ list: [shared], grant: async () => {}, createSession: async ({ taskId }) => ({ id: taskId }) });
+    cfg.dispatch.defaults = { provider: "claude", model: "sonnet", effort: "low" };
+    cfg.activeEngine = { provider: "claude", model: "opus", effort: "high" };
+    const first = orgDraftDefault();
+    expect(first.engine).toEqual(cfg.activeEngine);
+    const b = await ensureOrgMain(user("new-1", "第一张", first));
+    expect((await ensureOrgMain(user("new-2", "第二张", orgDraftDefault()))).id).toBe(b.id);
+    expect((await ensureOrgMain()).id).toBe(shared.id);
+    cfg.activeEngine = { provider: "", model: "", effort: "" };
+    expect(orgDraftDefault()).toEqual({});
+    cfg.dispatch.defaults.model = "haiku";
+    expect(orgDraftDefault().engine).toEqual({ provider: "claude", model: "haiku", effort: "low" });
+    expect(shared.model).toBe("sonnet");
+  });
+  test("卡内选择只传给本卡 Runner；其他卡与全局主会话各自复用原绑定", async () => {
+    const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
+    const global = structuredClone(cfg.activeEngine);
+    world({ grant: async () => {}, createSession: async (input) => { sessions.push(input); return { id: input.taskId }; } });
+    const engine = { provider: "claude", model: "sonnet", effort: "low" } as const;
+    const local = await ensureOrgMain(user("card1", "新卡", { engine }));
+    const follow = await ensureOrgMain(user("follow1", "追问", { threadId: "card1", engine }));
+    const other = await ensureOrgMain(user("card2", "另一张卡", { engine }));
+    expect(follow.id).toBe(local.id);
+    expect(other.id).not.toBe(local.id);
+    expect(await ensureOrgMain()).toBe(ORG);
+    expect(sessions).toHaveLength(2);
+    for (const session of sessions) expect(session).toMatchObject({ providerId: "claude", model: "sonnet", effort: "low" });
+    expect(cfg.activeEngine).toEqual(global);
   });
   test("建会话失败：回滚任务、错误抛给调用方（降级到老路径）；下次再建", async () => {
     let fail = true;
@@ -195,7 +228,13 @@ describe("工具：id 只认服务端查表", () => {
   });
 });
 
-describe("dispatch_task：限额、去重、台账、红线 4", () => {
+describe("dispatch_task：派发、去重、台账、红线 4", () => {
+  test("主助手开子任务时使用本轮用户选的完整元组", async () => {
+    const engine = { provider: "claude", model: "sonnet", effort: "low" } as const;
+    const w = world({ users: [user("u1", "派活", { engine })], current: "u1" });
+    await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "派活", engine: "codex", model: "ignored-model" });
+    expect(w.dispatched[0]).toMatchObject(engine);
+  });
   test("派出去：台账 requested(userMsgId) → task(dispatch:<id>)；模型写的指令打 modelInput；附图转过去", async () => {
     const w = world({ users: [user("u1", "修一下排序", { images: [{ file: "u1-0.png", mediaType: "image/png" }] })], current: "u1" });
     const r: any = await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "把派发弹窗最近目录按时间倒序" });
@@ -235,12 +274,10 @@ describe("dispatch_task：限额、去重、台账、红线 4", () => {
     await dispatchTaskTool(caller(), { role: "owner-voice-bot", instruction: "修排序" });
     expect(w.dispatched).toHaveLength(2);
   });
-  test("同角色在办到 3 个：拒绝并列出来；没有每日配额（今天已派过很多次照派）", async () => {
+  test("同角色已有三个在办仍能派第四个，也没有每日配额", async () => {
     const w = world({ list: [ORG, ...["a", "b", "c"].map((id) => task(id, { roleId: "owner-internal", status: "running" }))] });
-    await expect(dispatchTaskTool(caller(), { role: "owner-internal", instruction: "再来一个" })).rejects.toThrow("3 个上限");
-    expect(w.dispatched).toHaveLength(0);
     for (let i = 0; i < 40; i++) appendLedger({ ev: "requested", id: `old-${i}`, roleId: "x", mainTaskId: "other", kind: "start", text: `t${i}`, at: new Date().toISOString() }, w.root);
-    await dispatchTaskTool(caller(), { role: "owner-voice-bot", instruction: "再来一个" });
+    await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "再来一个" });
     expect(w.dispatched).toHaveLength(1);
   });
   test("这一轮已经被停掉（sessionLive=false）：不派", async () => {
@@ -312,6 +349,39 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
     out.commit();
     expect(readLedger(w.root)[0].read).toBe(true);
     expect((await orgMainOutgoing(t, "再下一句", { nativeRef: "n1", busy: false }, w.root, instr)).text).toBe("再下一句");
+  });
+
+  test("跨引擎续卡携带有界的本卡中间要求和纠正，回切补齐，连续同一会话沿用原生历史", async () => {
+    const w = world({ list: [{ ...ORG }] }), main = w.list[0];
+    const engine = { provider: "claude", model: "haiku", effort: "low" } as const;
+    const current = user("u-next", "照刚才的改", { threadId: "u-root" });
+    const rows = [
+      user("u-root", "整理方案"), user("u-spec", "需要日文摘要", { threadId: "u-root" }),
+      { id: "a-spec", role: "assistant", text: "已记录日文要求", replyTo: "u-spec", ts: NOW },
+      user("u-correct", "纠正：摘要要用英文", { threadId: "u-root", engine }),
+      { id: "a-correct", role: "assistant", text: "已调整语言", replyTo: "u-correct", ts: NOW },
+      user("u-other", "其他卡的私有背景"), current,
+      user("u-future", "发送之后才排入的纠正", { threadId: "u-root" }),
+    ];
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+    appendLedger({ ev: "requested", id: "r-other", mainTaskId: main.id, kind: "start", roleId: "", text: "另一个委托", userMsgId: "u-other", at: NOW }, w.root);
+    appendLedger({ ev: "reported", id: "r-other", outcome: "done", report: "其他卡的未读回报", at: NOW }, w.root);
+    for (const nativeRef of [null, "existing-A"]) {
+      const out = await orgMainOutgoing(main, current.text, { nativeRef, busy: false }, w.root, instr, current);
+      for (const detail of ["需要日文摘要", "已记录日文要求", "纠正：摘要要用英文", "已调整语言"]) expect(out.text).toContain(detail);
+      expect(out.text).not.toContain("其他卡的");
+      expect(out.text).not.toContain("发送之后才排入");
+      out.commit();
+      expect(readLedger(w.root).find(r => r.id === "r-other")?.read).not.toBe(true);
+    }
+    const blank = await orgMainOutgoing(main, "新开卡", { nativeRef: null, busy: false }, w.root, instr, user("new-card", "新开卡", { engine }));
+    expect(blank.text).not.toContain("其他卡的");
+    expect(blank.text).not.toContain("需要日文摘要");
+    const continuous = await orgMainOutgoing(main, current.text, { nativeRef: "existing-B", busy: false }, w.root, instr, { ...current, engine });
+    expect(continuous.text).not.toContain("该卡最近的对话");
+    expect(continuous.text).not.toContain("需要日文摘要");
+    expect(continuous.text).toContain("已调整语言");
   });
 
   test("点卡片「接着说」（user.threadId）：即使主会话正忙排队，也带上该卡首问、最近回复与关联任务；底部裸发则带【当前对话卡片】索引", async () => {

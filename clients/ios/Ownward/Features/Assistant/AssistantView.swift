@@ -10,7 +10,6 @@ final class AssistantStore {
     var state: AssistantState?
     var work: [WorkItem] = []
     var topics: [TopicView] = []
-    var activeEngine: ActiveEngineResponse?
     var assistantName: String = "Ownward"
     var error: String?
     var notice: String?
@@ -59,7 +58,6 @@ final class AssistantStore {
         } catch { self.error = error.userMessage }
         if let w = try? await client.workItems() { work = w.items }
         if let tp = try? await client.topics() { topics = tp.topics }
-        if let ae = try? await client.activeEngine(), ae.ok { activeEngine = ae }
         if let snap = try? await client.state(), let name = snap.assistantName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             assistantName = name
         }
@@ -73,11 +71,11 @@ final class AssistantStore {
         return busy ? .milliseconds(1500) : .seconds(10)
     }
 
-    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil) async -> Bool {
+    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil) async -> Bool {
         sending = true
         defer { sending = false }
         do {
-            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId)
+            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine)
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
             Haptics.success()
             await refresh()
@@ -145,7 +143,8 @@ struct AssistantView: View {
     @State private var replyCid = mutationId()
     @State private var expandedKeys: [String: Bool] = [:]
     @State private var scrolledToFocus = false
-    @State private var showEngineSheet = false
+    @State private var newEngine: ActiveEngineSpec?
+    @State private var replyEngines: [String: ActiveEngineSpec] = [:]
     @FocusState private var newFocused: Bool
     @FocusState private var replyFocused: Bool
 
@@ -200,11 +199,9 @@ struct AssistantView: View {
                     ShopkeeperHeroCard(
                         name: store.assistantName,
                         simpleMode: st?.mode == "simple",
-                        engineLabel: globalEnginePillLabel(store.activeEngine),
                         counts: counts,
                         hasThreads: !threads.isEmpty,
                         filter: $filter,
-                        onOpenEngine: { Haptics.tap(); showEngineSheet = true },
                         onNewCard: {
                             Haptics.tap()
                             continuingKey = nil
@@ -220,6 +217,7 @@ struct AssistantView: View {
                     if showNewEditor {
                         InlineNewCardComposer(
                             assistantName: store.assistantName,
+                            enginePicker: DraftEnginePicker(client: client, selection: $newEngine),
                             text: $newText,
                             busy: store.sending,
                             canCollapse: !threads.isEmpty,
@@ -232,7 +230,8 @@ struct AssistantView: View {
                                 let t = newText.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !t.isEmpty else { return }
                                 Task {
-                                    if await store.send(t, cid: newCid) {
+                                    if await store.send(t, cid: newCid, engine: newEngine) {
+                                        newEngine = nil
                                         newText = ""
                                         newCid = mutationId()
                                         withOWAnimation(.snappy) {
@@ -304,6 +303,7 @@ struct AssistantView: View {
                                 consults: consults.byThread[g.key] ?? [],
                                 topics: blockTopics,
                                 store: store,
+                                enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                 replyText: $replyText,
                                 replyFocused: $replyFocused,
                                 onToggleExpand: { pinOpen in
@@ -340,7 +340,8 @@ struct AssistantView: View {
                                     let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
                                     guard !t.isEmpty else { return }
                                     Task {
-                                        if await store.send(t, cid: replyCid, threadId: g.key) {
+                                        if await store.send(t, cid: replyCid, threadId: g.key, engine: replyEngines[g.key]) {
+                                            replyEngines[g.key] = nil
                                             replyText = ""
                                             replyCid = mutationId()
                                             withOWAnimation(.snappy) {
@@ -414,6 +415,7 @@ struct AssistantView: View {
                                     consults: consults.byThread[g.key] ?? [],
                                     topics: blockTopics,
                                     store: store,
+                                    enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                     replyText: $replyText,
                                     replyFocused: $replyFocused,
                                     onToggleExpand: { pinOpen in
@@ -444,7 +446,8 @@ struct AssistantView: View {
                                         let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
                                         guard !t.isEmpty else { return }
                                         Task {
-                                            if await store.send(t, cid: replyCid, threadId: g.key) {
+                                            if await store.send(t, cid: replyCid, threadId: g.key, engine: replyEngines[g.key]) {
+                                                replyEngines[g.key] = nil
                                                 replyText = ""
                                                 replyCid = mutationId()
                                                 withOWAnimation(.snappy) {
@@ -506,25 +509,16 @@ struct AssistantView: View {
         }
         .refreshable { await store.refresh() }
         .poll(id: "assistant") { await store.refresh(); return store.pollInterval }
-        .sheet(isPresented: $showEngineSheet) {
-            EngineTupleSheet(
-                client: client,
-                mode: .globalDefault(current: store.activeEngine, onApplied: { store.activeEngine = $0 })
-            )
-            .presentationDetents([.medium, .large])
-        }
     }
 }
 
-/// 方案 B 掌柜迎宾头牌（移动端）：阿柴掌柜徽章 + 今日状态台可点击筛选 + 引擎切换 + 主按钮「＋ 新开事卡」
+/// 掌柜案头与「新开事卡」入口
 private struct ShopkeeperHeroCard: View {
     let name: String
     let simpleMode: Bool
-    let engineLabel: String
     let counts: AssistantHeroCounts
     let hasThreads: Bool
     @Binding var filter: AssistantFilter
-    let onOpenEngine: () -> Void
     let onNewCard: () -> Void
 
     var body: some View {
@@ -557,16 +551,6 @@ private struct ShopkeeperHeroCard: View {
                         .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Button(action: onOpenEngine) {
-                    HStack(spacing: 4) {
-                        Circle().fill(OW.accent).frame(width: 6, height: 6)
-                        Text(engineLabel).font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(OW.textDim)
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(OW.surface2, in: Capsule())
-                }
-                .buttonStyle(.plain)
             }
 
             if hasThreads {
@@ -638,6 +622,7 @@ private struct HeroStatPill: View {
 /// 顶部按钮触发的新开事卡内联编辑卡（替代底部常驻输入框）
 private struct InlineNewCardComposer: View {
     let assistantName: String
+    let enginePicker: DraftEnginePicker
     @Binding var text: String
     let busy: Bool
     let canCollapse: Bool
@@ -651,6 +636,7 @@ private struct InlineNewCardComposer: View {
             HStack {
                 Text(tr("新开一张事卡", "Start a new card")).font(.owLabel).foregroundStyle(OW.text)
                 Spacer()
+                enginePicker
                 if canCollapse {
                     Button(tr("收起", "Close")) { Haptics.tap(); onClose() }
                         .font(.owLabelS).buttonStyle(.borderless)
@@ -698,6 +684,7 @@ private struct AssistantCardShell: View {
     let consults: [AssistantActivity]
     let topics: [TopicView]
     let store: AssistantStore
+    let enginePicker: DraftEnginePicker
     @Binding var replyText: String
     @FocusState.Binding var replyFocused: Bool
     let onToggleExpand: (_ pinOpen: Bool) -> Void
@@ -854,6 +841,7 @@ private struct AssistantCardShell: View {
                         HStack(spacing: 6) {
                             Text(tr("卡内追问", "In-card follow-up")).font(.owLabelS).foregroundStyle(OW.accent)
                             Spacer()
+                            enginePicker
                             Button(tr("取消", "Cancel")) { Haptics.tap(); onCancelContinue() }
                                 .font(.owLabelS).buttonStyle(.borderless)
                         }

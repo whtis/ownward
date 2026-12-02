@@ -70,7 +70,7 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
   },
   approvals: { policy: { title: "策略", custom: true } },
   models: {
-    active: { title: "当前活跃引擎", desc: "全局动态活跃档位（覆盖静态 role.json 偏好，一键切主力引擎/模型）" },
+    active: { title: "当前活跃引擎", desc: "在侧边栏底部切换全局默认引擎、模型和思考深度。" },
     dispatch: { title: "派发默认", desc: "派发表单默认用哪个引擎、模型、深度；模型与深度的选项跟着默认引擎变" },
     assistant: { title: "主助手", desc: "主会话用的模型" },
     chat: { title: "候选模型表", desc: "各引擎可选模型清单与默认深度", adv: true },

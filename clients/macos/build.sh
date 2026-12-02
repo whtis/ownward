@@ -4,25 +4,37 @@
 #   clients/macos/build.sh             构建到 clients/macos/build/Ownward.app
 #   clients/macos/build.sh --install   构建并装到 ~/Applications/Ownward.app（在跑的先退出，装完打开）
 #
-# 版本：CFBundleShortVersionString = 根 package.json 的 version；CFBundleVersion = YYYYMMDDN（当天第 N 次构建，
-# 按已装的那份递增，见全局开发规范 1a）。连哪个 daemon：默认 http://127.0.0.1:4517，改用 `defaults write ai.ownward.desktop url <地址>`。
+# 版本：CFBundleShortVersionString = 根 package.json 的 version；CFBundleVersion = Android release versionCode。
+# 连哪个 daemon：默认 http://127.0.0.1:4517，改用 `defaults write ai.ownward.desktop url <地址>`。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="$HERE/build"; APP="$OUT/Ownward.app"; DEST="$HOME/Applications/Ownward.app"
-INSTALL=0; [ "${1:-}" = "--install" ] && INSTALL=1
+INSTALL=0; DMG=0; URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --install) INSTALL=1; shift ;;
+    --dmg) DMG=1; shift ;;
+    --url) URL="${2:?--url requires a URL}"; shift 2 ;;
+    *) echo "Usage: $0 [--dmg] [--install [--url URL]]" >&2; exit 64 ;;
+  esac
+done
+SIGN_ID="${OWNWARD_SIGN_IDENTITY:--}"
+NOTARY_PROFILE="${OWNWARD_NOTARY_PROFILE:-}"
+if [ -n "$NOTARY_PROFILE" ] && [ "$SIGN_ID" = "-" ]; then
+  echo "Notarization requires OWNWARD_SIGN_IDENTITY (Developer ID Application)." >&2; exit 64
+fi
 
 VERSION=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/package.json")
 [ -n "$VERSION" ] || { echo "package.json 里读不到 version" >&2; exit 1; }
-TODAY=$(date +%Y%m%d); N=1
-PREV=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$DEST/Contents/Info.plist" 2>/dev/null || true)
-if [ "${PREV:0:8}" = "$TODAY" ]; then N=$(( ${PREV:8} + 1 )); fi
-BUILD="$TODAY$N"
+BUILD="$(awk '/versionCode = [0-9]+/ {print $3; exit}' "$ROOT/clients/android/app/build.gradle.kts")"
+[[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "Missing release build number" >&2; exit 65; }
 
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "== 编译（${VERSION} / ${BUILD}）"
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
   -framework Cocoa -framework WebKit -framework Carbon -framework QuartzCore \
-  "$HERE/Ownward.swift" \
+  -file-prefix-map "$ROOT"=. \
+  "$HERE/AppMain.swift" "$HERE/Ownward.swift" "$HERE/DesktopSetup.swift" \
   "$HERE/Pet/PetModels.swift" \
   "$HERE/Pet/PetRenderer.swift" \
   "$HERE/Pet/OwnwardClient.swift" \
@@ -72,7 +84,38 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
-codesign --force --sign - "$APP" >/dev/null 2>&1
+cp "$HERE/bootstrap.sh" "$APP/Contents/Resources/bootstrap.sh"
+if [ "$DMG" = 1 ]; then
+  bash "$HERE/bundle-runtime.sh" "$APP"
+fi
+sign_args=(--force --sign "$SIGN_ID")
+if [ "$SIGN_ID" != "-" ]; then
+  sign_args+=(--options runtime --timestamp)
+  if [ "$DMG" = 1 ]; then
+    codesign "${sign_args[@]}" --entitlements "$HERE/bun.entitlements" "$APP/Contents/Helpers/bun"
+  fi
+fi
+codesign "${sign_args[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
+
+if [ "$DMG" = 1 ]; then
+  image="$OUT/Ownward-macOS-$(uname -m).dmg"
+  image_stage="$(mktemp -d)"
+  trap 'rm -rf "$image_stage"' EXIT
+  mkdir "$image_stage/volume"
+  ditto "$APP" "$image_stage/volume/Ownward.app"
+  ln -s /Applications "$image_stage/volume/Applications"
+  hdiutil create -fs HFS+ -format UDZO -volname Ownward -srcfolder "$image_stage/volume" "$image_stage/Ownward.dmg"
+  if [ "$SIGN_ID" != "-" ]; then codesign "${sign_args[@]}" "$image_stage/Ownward.dmg"; fi
+  if [ -n "$NOTARY_PROFILE" ]; then
+    xcrun notarytool submit "$image_stage/Ownward.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$image_stage/Ownward.dmg"
+    xcrun stapler validate "$image_stage/Ownward.dmg"
+  fi
+  mv -f "$image_stage/Ownward.dmg" "$image"
+  (cd "$OUT" && shasum -a 256 "$(basename "$image")" > "$(basename "$image").sha256")
+  echo "== $image"
+fi
 echo "== 构建完成：${APP}"
 
 if [ "$INSTALL" = 1 ]; then
@@ -82,5 +125,5 @@ if [ "$INSTALL" = 1 ]; then
   if pgrep -x Ownward >/dev/null; then echo "!! Ownward 还在运行（可能有弹框挡着退出），先手动退出再装" >&2; exit 1; fi
   mkdir -p "$HOME/Applications"; rm -rf "$DEST"; ditto "$APP" "$DEST"
   echo "== 已安装：${DEST}"
-  open "$DEST"
+  if [ -n "$URL" ]; then open "$DEST" --args --url "$URL"; else open "$DEST"; fi
 fi

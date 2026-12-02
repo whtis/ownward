@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { loadTasks } from "./dispatch.ts";
 import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/bridge-store.ts";
 import { SessionInputQueueStore, type QueuedItem } from "./kernel/sessions/input-queue.ts";
-import { orgMainTask } from "./org-main.ts";
 import { RunnerClient } from "./runner/client.ts";
 import { RunnerCommandJournal, RunnerEventJournal, type RunnerCommandRecord, type RunnerEventRecord } from "./runner/journals.ts";
 import { SessionRepository } from "./sessions/repository.ts";
@@ -25,11 +24,22 @@ const TERMINAL = new Set(["completed", "failed", "interrupted", "unknown-outcome
 const RECOVER_AFTER_MS = 300_000;
 export const assistantMessageId = (mutation?: string) => mutation?.startsWith("assistant:") ? mutation.slice("assistant:".length) : undefined;
 
-export function assistantSessionBinding() {
-  const task = orgMainTask(loadTasks());
-  const session = task && new SessionRepository(DATA).getByTaskId(task.id);
-  if (!task || !session || session.archive || session.isolated || session.control !== "ownward") return null;
-  return { task, session };
+export function assistantSessionBindings() {
+  const repository = new SessionRepository(DATA);
+  return loadTasks().filter(t => t.kind === "org-main" && !t.orgRetired).flatMap(task => {
+    const session = repository.getByTaskId(task.id);
+    return session && !session.archive && !session.isolated && session.control === "ownward" ? [{ task, session }] : [];
+  });
+}
+
+export function assistantBindingFor(request: AssistantControlRequest) {
+  const bindings = assistantSessionBindings();
+  if (request.action === "withdraw") {
+    const queues = new SessionInputQueueStore(DATA);
+    return bindings.find(({ session }) => queues.list(session.id).some(row => row.id === request.target));
+  }
+  const command = new SessionRunnerBridgeStore(DATA).list().find(c => c.commandId === request.target);
+  return bindings.find(({ session }) => session.id === command?.sessionId);
 }
 
 export function projectAssistantControl(input: {
@@ -61,17 +71,17 @@ export function projectAssistantControl(input: {
 }
 
 /** Fetch live ownership only while there is a candidate. Offline Runner cannot prove a stale turn. */
-export async function assistantTurnControl(): Promise<AssistantTurnControl> {
+export async function assistantTurnControls(): Promise<AssistantTurnControl[]> {
   const root = DATA;
   try {
-    const binding = assistantSessionBinding();
-    if (!binding) return { queued: [] };
-    const id = binding.session.id;
+    const ids = new Set(assistantSessionBindings().map(b => b.session.id));
+    if (!ids.size) return [];
     const queue = new SessionInputQueueStore(root);
     const bridge = new SessionRunnerBridgeStore(root);
-    const commands = bridge.list(id);
+    const liveCommands = () => bridge.list().filter(c => ids.has(c.sessionId) && !c.terminal);
+    let commands = liveCommands();
     let activeIds: Set<string> | null = null;
-    if (commands.some((row) => !row.terminal && (TURN_KINDS.has(row.kind) || row.kind === "new-session"))) {
+    if (commands.some(row => TURN_KINDS.has(row.kind) || row.kind === "new-session")) {
       let client: RunnerClient | undefined;
       try {
         client = new RunnerClient(root, 600);
@@ -82,14 +92,18 @@ export async function assistantTurnControl(): Promise<AssistantTurnControl> {
         const code = (error as NodeJS.ErrnoException)?.code;
         if ((code === "ENOENT" || code === "ECONNREFUSED") && !existsSync(join(root, "runner", ".instance-lock"))) activeIds = new Set();
       } finally { client?.close(); }
+      commands = liveCommands();
     }
-    // Re-read after IPC so a freshly settled or dequeued item is not offered as actionable.
-    const current = bridge.list(id);
-    const hasActive = activeIds && current.some((row) => activeIds!.has(row.commandId));
-    const events = hasActive ? new RunnerEventJournal(root).readStrict().filter((event) => event.sessionId === id) : [];
-    const receipts = hasActive ? new RunnerCommandJournal(root).readStrict().filter((row) => row.sessionId === id && row.kind === "approval-response") : [];
-    return projectAssistantControl({ commands: current, queued: queue.list(id), activeIds, events, receipts, now: Date.now() });
-  } catch { return { queued: [] }; }
+    const queuedSessions = new Set(queue.sessions().filter(id => ids.has(id)));
+    const candidates = new Set([...commands.map(c => c.sessionId), ...queuedSessions]);
+    const hasActive = activeIds && commands.some(c => activeIds.has(c.commandId));
+    const events = hasActive ? new RunnerEventJournal(root).readStrict() : [];
+    const receipts = hasActive ? new RunnerCommandJournal(root).readStrict().filter(c => c.kind === "approval-response") : [];
+    return [...candidates].map(id => projectAssistantControl({
+      commands: commands.filter(c => c.sessionId === id), queued: queuedSessions.has(id) ? queue.list(id) : [],
+      activeIds, events: events.filter(e => e.sessionId === id), receipts: receipts.filter(r => r.sessionId === id), now: Date.now(),
+    })).filter(control => control.active || control.stalled || control.queued.length);
+  } catch { return []; }
 }
 
 export function assistantControlTarget(root: string, sessionId: string, target: string) {

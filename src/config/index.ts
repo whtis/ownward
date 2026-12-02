@@ -3,7 +3,8 @@ import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { ensureApiToken } from "../api-token.ts";
 import { canonicalConnectorOverlay } from "../connector-config.ts";
-import { CLAUDE_EFFORTS, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair } from "../session-options.ts";
+import { ROLE_ENGINES } from "../role-engine.ts";
+import { effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair } from "../session-options.ts";
 import { CONFIG_ROOT, DATA, envConfigOverlayFile, ROOT, mergeDeep, reloadConfig, writeFileAtomic } from "../util.ts";
 import { probeInstalledClis, type CliProbeSnapshot } from "./cli-probe.ts";
 import { OBJECT_LEAF_PATHS, buildSettingsSchema, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
@@ -164,8 +165,8 @@ function validateEnginePair(prefix: string, spec: { provider?: unknown; model?: 
     if (effort && (!isAgyEffort(effort) || !isAgyModelEffortPair(model || undefined, effort))) {
       issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "Antigravity 模型与思考深度组合不受支持" });
     }
-  } else if (provider === "claude" && effort && !CLAUDE_EFFORTS.includes(effort as typeof CLAUDE_EFFORTS[number])) {
-    issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "claude 思考深度不受支持" });
+  } else if ((provider === "claude" || provider === "codebuddy") && effort && !effortsForProvider(provider).some((e) => e === effort)) {
+    issues.push({ path: `${prefix}/effort`, code: "VALUE", message: `${provider} 思考深度不受支持` });
   }
 }
 
@@ -177,8 +178,8 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
     issues.push({ path, code: "VALUE", message: "端口必须是 1–65535 的整数" });
   }
   if (path === "/dashboard/listen" && value !== "local" && value !== "all") issues.push({ path, code: "VALUE", message: "监听范围只能是 local 或 all" });
-  if ((path === "/dispatch/defaults/provider" || path === "/activeEngine/provider") && value !== "" && !["claude", "codex", "agy"].includes(value as string)) {
-    issues.push({ path, code: "VALUE", message: "引擎只能是 agy、claude 或 codex" });
+  if ((path === "/dispatch/defaults/provider" || path === "/activeEngine/provider") && value !== "" && !ROLE_ENGINES.some((engine) => engine === value)) {
+    issues.push({ path, code: "VALUE", message: `引擎只能是 ${ROLE_ENGINES.join(" / ")}` });
   }
   if (path === "/dispatch/defaults/permission" && value !== "" && value !== "safe" && value !== "bypass") {
     issues.push({ path, code: "VALUE", message: "默认权限只能是 safe 或 bypass" });

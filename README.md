@@ -14,6 +14,8 @@ English | [简体中文](README.zh-CN.md)
 
 ## Up and running in 3 minutes
 
+**Apple Silicon Macs running macOS 14 or later** can [download the desktop DMG](https://github.com/whtis/ownward/releases/latest/download/Ownward-macOS-arm64.dmg). Drag Ownward to Applications and open it. The window shows local service setup and then opens onboarding. If macOS blocks an unnotarized build, verify the SHA-256 on the release page, then choose **Open Anyway** under **System Settings → Privacy & Security**.
+
 **Zero-ceremony out of the box**:
 - **Works with whichever CLI you already have**: log in to **any single** supported CLI — **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **CodeBuddy**. Ownward probes installed CLIs dynamically at runtime (and even boots cleanly before any CLI is installed).
 - **No manual boilerplate**: `./install.sh` installs [Bun](https://bun.sh) if needed, bundles the web workbench, auto-detects your system language and local IANA timezone in `config.json`, and initializes a plain Markdown vault at `~/Documents/ownward-vault/`.
@@ -22,14 +24,13 @@ English | [简体中文](README.zh-CN.md)
 git clone https://github.com/whtis/ownward.git
 cd ownward
 ./install.sh
-open http://127.0.0.1:4517
 ```
 
 <details>
 <summary>Linux / foreground mode & optional native clients (macOS app · iOS · Android · CLI)</summary>
 
 - **Linux / foreground mode (no `launchd`)**: run `./install.sh --no-launchd && bun run daemon`, and start the isolated session runner in a second terminal with `bun src/runner/entry.ts`.
-- **Native macOS window**: run `clients/macos/build.sh --install` to build a zero-dependency WebKit app at `~/Applications/Ownward.app`.
+- **macOS source install**: `./install.sh` opens Ownward.app after starting the services. Use `./install.sh --browser` for the browser interface.
 - **4-tab Android & iOS apps**: grab the signed APK from [GitHub Releases](https://github.com/whtis/ownward/releases) or build iOS with Xcode ([clients/ios/README.md](clients/ios/README.md)). In **Settings → System**, set `dashboard.listen` to `"all"` to generate `data/secrets/api-token.txt`, then pair over Tailscale or TLS (see [remote access guide](docs/remote-access.md)).
 - **`own` CLI**:
   ```bash
@@ -85,7 +86,7 @@ bun install --frozen-lockfile && ./verify.sh
 ```
 
 - **Architecture & codebase map**: [ARCHITECTURE.md](ARCHITECTURE.md) · [SELF.md](SELF.md)
-- **Configuration & Feishu / GitHub / Gmail connectors**: [AGENTS.md](AGENTS.md) · [Remote access guide](docs/remote-access.md)
+- **Configuration & Feishu / GitHub / Gmail connectors**: [Configuration guide](docs/configuration.md) · [Remote access guide](docs/remote-access.md)
 - **Zero-boilerplate plugin example**: [examples/plugins/oncall-triage](examples/plugins/oncall-triage)
 - **Native client guides**: [macOS](clients/macos/README.md) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
 - **Changelog & contributing**: [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)

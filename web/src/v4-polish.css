@@ -343,3 +343,11 @@ button.nx-chip:disabled { opacity: 0.72; }
 .nx-ob-job-done { color: var(--text-secondary); }
 .nx-set-onboard-row { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
 .nx-rw-sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.nx-import-progress { display: grid; gap: 5px; padding: 6px 14px; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.nx-import-progress progress { width: 100%; height: 4px; accent-color: var(--accent); }
+.nx-import-progress[data-import-progress="error"] { color: var(--danger); }
+.nx-stage > .nx-import-progress { display: none; }
+@media (max-width: 640px) {
+  .nx-stage > .nx-import-progress { display: grid; flex: none; border-bottom: 1px solid var(--border-subtle); }
+}

@@ -1,5 +1,5 @@
 // Ownward 主会话（org-main，多角色编排阶段 1 工作包 A）：主助手从一次性 llmJson 分派器换成一条长期存在的 Runner 会话。
-// 全局只有一条（tasks.json 里 kind: "org-main"），第一次说话时才建；cwd 是 vault 根，不开 worktree、永远没有 shell，
+// 默认主会话按日共用；事卡单独选引擎时按卡与配置组合绑定会话。都在第一次说话时才建；cwd 是 vault 根，不开 worktree、永远没有 shell，
 // 只靠 Read / Grep / Glob 看各角色与项目的记忆，靠本文件登记的工具（/mcp/agent）看在岗角色和任务、派活、追加。
 // 和用户的对话仍然只在 data/assistant/thread.jsonl：assistant.ts 把每句话发进来（clientMutationId = assistant:<那句 id>，solo），
 // 再按命令终态把这一轮的最后一句和派发卡投影回线程（sweepOrgMainTurns）；`/api/assistant` 契约不变，只是改成投影。
@@ -11,7 +11,7 @@
 import { readFileSync } from "fs";
 import { basename, join } from "path";
 import { DATA, ROOT, cfg, fmt, log } from "./util.ts";
-import { addTask, defaultDispatchPermission, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
+import { addTask, defaultDispatchPermission, dispatchEngine, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
 import { activeVault } from "./roles.ts";
 import { isArchived } from "./archived-sessions.ts";
 import { SessionRunnerBridgeStore, type BridgeCommand } from "./kernel/sessions/bridge-store.ts";
@@ -19,7 +19,7 @@ import type { SessionInput, SessionMutationResult } from "./kernel/sessions/cont
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
 import { registerAgentTool, loadAgentTools, type ToolCaller } from "./agent-tool-registry.ts";
 import { wrapRoleContext } from "./role-context.ts";
-import { DEDUPE_MS, MainError, ROLE_ACTIVE_LIMIT, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
+import { DEDUPE_MS, MainError, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
 import { assistantName } from "./assistant-name.ts";
 import { SessionRepository } from "./sessions/repository.ts";
 import { probeInstalledClis } from "./config/cli-probe.ts";
@@ -39,8 +39,17 @@ export function orgMainToolTimeoutMs(c: { assistant?: { consultTimeoutSec?: unkn
   const s = Number(c?.assistant?.consultTimeoutSec);
   return (Number.isFinite(s) && s > 0 ? s : 300) * 1000 + 30_000;
 }
-export function orgMainTask(tasks: WorkTask[]): WorkTask | undefined {
-  return tasks.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasks.findLast((t) => t.kind === "org-main");
+type OrgTurn = Pick<AssistantMsg, "id" | "threadId" | "engineScope" | "engine">;
+function orgCardKey(user?: OrgTurn): string | undefined {
+  const engine = user?.engine;
+  if (!engine) return undefined;
+  const scope = user.engineScope || user.threadId || user.id;
+  return JSON.stringify([scope, engine.provider, engine.model || "", engine.effort || ""]);
+}
+export function orgMainTask(tasks: WorkTask[], user?: OrgTurn): WorkTask | undefined {
+  const key = orgCardKey(user);
+  const matches = (task: WorkTask) => task.kind === "org-main" && task.orgCardKey === key;
+  return tasks.findLast((task) => matches(task) && !task.orgRetired) ?? tasks.findLast(matches);
 }
 
 // ---- 依赖（生产走真实实现；单测整份替换，不碰真实 tasks.json / Runner） ----
@@ -101,33 +110,50 @@ let deps: OrgMainDeps = realDeps;
 export const orgMainDeps = (): OrgMainDeps => deps;
 export function useOrgMainDepsForTest(patch: Partial<OrgMainDeps> | null): void { deps = patch ? { ...realDeps, ...patch } : realDeps; }
 
+function defaultOrgSpec() {
+  return resolveEngineSpec({ activeEngine: cfg.activeEngine, dispatchDefaults: cfg.dispatch?.defaults,
+    legacyFallback: { model: orgMainModel() }, detectedClis: deps.detectedClis() });
+}
+
+/** 已有主会话与当前默认不同，给这次发送单独绑定当前默认，以便并发、排队和恢复。 */
+export function orgDraftDefault(): Pick<AssistantMsg, "engine" | "engineScope"> {
+  const shared = orgMainTask(deps.tasks());
+  if (!shared || shared.orgRetired) return {};
+  const { providerId, model, effort } = defaultOrgSpec();
+  if (shared.mode === `${providerId}-bg` && shared.model === model && shared.effort === effort) return {};
+  return { engineScope: `default:${fmt(new Date(), "date")}`, engine: { provider: providerId, ...(model && { model }), ...(effort && { effort }) } };
+}
+
 // ---- 建主会话 ----
-/** 全局一条，第一次说话时才建：不发消息、不花 token。已存在就重发一次授权文件（模型 / 超时改了，下次 spawn 生效） */
-export function ensureOrgMain(): Promise<WorkTask> {
+/** 复用当前卡的引擎绑定或共享主会话。这里只建会话并签发工具授权，不发话。 */
+export function ensureOrgMain(user?: OrgTurn): Promise<WorkTask> {
+  const cardKey = orgCardKey(user);
   return serial(ORG_KEY, async () => {
     const today = fmt(new Date(), "date");
-    const existing = deps.tasks().findLast((t) => t.kind === "org-main" && !(t as any).orgRetired);
-    if (existing) {
+    const existing = orgMainTask(deps.tasks(), user);
+    if (existing && !existing.orgRetired) {
       const s = deps.sessionOf(existing.id);
       const startedMs = existing.startedAt ? Date.parse(existing.startedAt) : NaN;
       const startedDay = Number.isFinite(startedMs) ? fmt(new Date(startedMs), "date") : today;
       const busyNow = s ? deps.commands(s.id).some((c) => !c.terminal && TURN_KINDS.has(c.kind)) : false;
-      if (startedDay === today || busyNow) {
+      if (cardKey || startedDay === today || busyNow) {
         if (s) { await deps.grant(s.id); return existing; }
         const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : "claude";
         const session = await deps.createSession({ taskId: existing.id, cwd: existing.cwd, model: existing.model, effort: existing.effort, providerId });
         await deps.grant(session.id);
         return existing;
       }
-      deps.updateTask(existing.id, { orgRetired: true } as any);
+      deps.updateTask(existing.id, { orgRetired: true });
       log(`org main rotated for ${today}: retired [${existing.id}] (${startedDay})`);
     }
-    const spec = resolveEngineSpec({ activeEngine: cfg.activeEngine, dispatchDefaults: cfg.dispatch?.defaults, legacyFallback: { model: orgMainModel() }, detectedClis: deps.detectedClis() });
+    const spec = user?.engine
+      ? { providerId: user.engine.provider, model: user.engine.model, effort: user.engine.effort }
+      : defaultOrgSpec();
     const root = deps.vaultRoot(), model = spec.model, name = assistantName();
     const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
     const t: WorkTask = {
       id, project: basename(root) || "vault", projectDir: root, cwd: root, task: `${name} 主会话`, title: `${name} 主会话`, mode: `${spec.providerId}-bg`, engine: true, kind: "org-main", model, ...(spec.effort ? { effort: spec.effort } : {}),
-      modelInput: true, startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
+      ...(cardKey && { orgCardKey: cardKey }), modelInput: true, startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
     };
     deps.addTask(t);
     try {
@@ -286,20 +312,17 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
     }
     const seen = readLedger(root).find((r) => sameRequest(r, org, "start", text, now, (x) => x.roleId === role.id));
     if (seen?.taskId) return { task_id: seen.taskId, role: role.id, deduped: true, note: "10 分钟内给这个角色开过同样的任务，返回原任务。结论会直接显示给用户，不要轮询" };
-    if (!zeroRole) {
-      const active = deps.tasks().filter((t) => t.roleId === role.id && isActivity(t) && t.status === "running");
-      if (active.length >= ROLE_ACTIVE_LIMIT) throw new MainError(`${role.name} 同时在办已到 ${ROLE_ACTIVE_LIMIT} 个上限：${active.map((t) => `${t.id}「${oneLine(t.title || t.task, 30)}」`).join("、")}。能接着做的用 follow_task，否则告诉用户等一等。`);
-    }
     const id = newRequestId();
     appendLedger({ ev: "requested", id, roleId: role.id, mainTaskId: org, kind: "start", text, at: new Date().toISOString(), ...(user ? { userMsgId: user.id } : {}), ...(threadId ? { threadId } : {}) }, root);
     let task: WorkTask;
     try {
       const images = await deps.images(user);
       // 评审 M3：request id 和 modelInput 在建任务时一次写好（透传到 startWork），不是开出来再补——中间崩了 sweep 查不回、红线 4 也漏
-      const explicitEngine = optStr(args.engine) as "claude" | "codex" | "agy" | undefined;
-      const explicitModel = optStr(args.model);
-      const explicitEffort = optStr(args.effort);
-      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...(explicitEngine ? { provider: explicitEngine } : {}), ...(explicitModel ? { model: explicitModel } : {}), ...(explicitEffort ? { effort: explicitEffort } : {}), ...(images.length ? { images } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
+      const engine = dispatchEngine(user?.engine) ?? {
+        provider: optStr(args.engine) as "claude" | "codex" | "agy" | undefined,
+        model: optStr(args.model), effort: optStr(args.effort),
+      };
+      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...engine, ...(images.length ? { images } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
     } catch (e) {
       const msg = `没派出去（${role.name}）：${String((e as Error)?.message || e).slice(0, 300)}`;
       // 工具报错它当场就知道了：台账同时记成已读，不在下一句话里再说一遍
@@ -385,7 +408,13 @@ function recentCarryOverDigest(root: string): string {
   }
 }
 
-async function buildThreadHints(root: string, user?: AssistantMsg, busy?: boolean): Promise<{ inline: string; context: string }> {
+function cardHistoryLine(m: AssistantMsg): string {
+  const text = m.text.trim();
+  const excerpt = text.length <= 480 ? text : `${text.slice(0, 320)}…${text.slice(-160)}`;
+  return `- ${m.role === "user" ? "用户" : "主助手"}：${JSON.stringify(excerpt)}`;
+}
+
+async function buildThreadHints(root: string, user: AssistantMsg | undefined, nativeRef: string | null, busy: boolean): Promise<{ inline: string; context: string; memberIds?: Set<string> }> {
   if (!user) return { inline: "", context: "" };
   try {
     const { currentConversationSlice, readThread, threadParents } = await import("./assistant.ts");
@@ -394,7 +423,12 @@ async function buildThreadHints(root: string, user?: AssistantMsg, busy?: boolea
     if (user.threadId) {
       const { rootOf } = threadParents(all);
       const targetRoot = rootOf(user.threadId);
-      const members = all.filter((m) => !m.divider && m.id !== user.id && rootOf(m.role === "user" ? m.id : (m.replyTo || m.id)) === targetRoot);
+      const index = all.findIndex((m) => m.id === user.id);
+      const preceding = index < 0 ? all : all.slice(0, index);
+      const members = preceding.filter((m) => !m.divider && rootOf(m.role === "user" ? m.id : (m.replyTo || m.id)) === targetRoot);
+      const memberIds = new Set(members.filter((m) => m.role === "user").map((m) => m.id));
+      const previousTurn = members.findLast((m) => m.role === "user");
+      const carryHistory = !nativeRef || orgCardKey(previousTurn) !== orgCardKey(user);
       const firstUser = members.find((m) => m.role === "user")?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
       const lastReply = [...members].reverse().find((m) => m.role === "assistant" && !m.error && m.text)?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
       const taskIds = [...new Set(members.map((m) => m.dispatch?.taskId).filter(Boolean) as string[])];
@@ -402,11 +436,15 @@ async function buildThreadHints(root: string, user?: AssistantMsg, busy?: boolea
       const lines = [
         `【当前消息在续事项卡片 thread_id=${targetRoot}】`,
         ...(firstUser ? [`- 该卡首问：${firstUser}`] : []),
-        ...(lastReply ? [`- 该卡最近回复：${lastReply}`] : []),
+        ...(carryHistory
+          ? ["该卡最近的对话（仅供上下文）：", ...members.filter((m) => m.text.trim()).slice(-10).map(cardHistoryLine)]
+          : lastReply ? [`- 该卡最近回复：${lastReply}`] : []),
         `- 已关联任务：${taskIds.length ? taskIds.join("、") : "尚无（本轮若拍板开工请调 dispatch_task，会自动归入此卡）"}`,
       ];
-      return { inline: `${lines.join("\n")}\n\n`, context: "" };
+      return { inline: `${lines.join("\n")}\n\n`, context: "", memberIds };
     }
+    // 手选模型新开一张卡时没有前文，其他卡的摘要和未读结论留在各自的会话中。
+    if (user.engine && !user.engineScope?.startsWith("default:")) return { inline: "", context: "", memberIds: new Set([user.id]) };
     if (busy) return { inline: "", context: "" };
     const cur = currentConversationSlice(all).filter((m) => m.id !== user.id && !m.divider);
     if (!cur.length) return { inline: "", context: "" };
@@ -438,14 +476,17 @@ async function buildThreadHints(root: string, user?: AssistantMsg, busy?: boolea
 
 export async function orgMainOutgoing(t: WorkTask, text: string, state: { nativeRef: string | null; busy: boolean }, root = DATA, instructions = orgMainInstructions, user?: AssistantMsg): Promise<{ text: string; commit: () => void }> {
   if (/^\/\S/.test(text.trim())) return { text, commit: () => {} };
-  const hints = await buildThreadHints(root, user, state.busy);
+  const hints = await buildThreadHints(root, user, state.nativeRef, state.busy);
   const bodyText = `${hints.inline}${text}`;
   if (state.busy) return { text: bodyText, commit: () => {} };
   const name = assistantName(), body = instructions(name);
   const hash = new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 16);
-  const fresh = !state.nativeRef || t.mainMemoryHash !== hash, unread = unreadReports(t.id, root);
+  const fresh = !state.nativeRef || t.mainMemoryHash !== hash;
+  const cardOnly = !!user?.threadId || !!hints.memberIds;
+  const unread = unreadReports(t.id, root).filter((r) => !cardOnly ||
+    (r.userMsgId && hints.memberIds?.has(r.userMsgId)) || (r.threadId && hints.memberIds?.has(r.threadId)));
   if (!fresh && !unread.length && !hints.context) return { text: bodyText, commit: () => {} };
-  const carry = fresh && !state.nativeRef ? recentCarryOverDigest(root) : "";
+  const carry = fresh && !state.nativeRef && !cardOnly ? recentCarryOverDigest(root) : "";
   const parts = [...(fresh ? [body] : []), ...(carry ? [carry] : []), reportsBlock(unread), ...(hints.context ? [hints.context] : [])].filter(Boolean);
   return {
     text: wrapRoleContext({ id: "org-main", name, projects: [] }, parts.join("\n\n")) + bodyText,
@@ -482,7 +523,7 @@ registerAgentTool({ name: "dispatch_task", kinds: ["org-main"],
     effort: { type: "string", description: "可选：单次显式指定思考深度（low / medium / high / xhigh / max）" },
     thread_id: { type: "string", description: "可选：当用户这句话是在续【当前对话卡片】里某张已有卡片（如先讨论完方案、现在拍板说「修 / 可以开始改」）时，填入对应的 thread_id，使任务与结论归入原卡片；新事项不填" },
   }, additionalProperties: false },
-  description: "给一个角色派新任务：独立会话，git 仓库照常开 worktree；权限档跟派发默认值（bypass 且 allowFullAccess 开着就全放行，不逐条审批）。用户这一轮附的图会自动转过去。立刻返回 task_id。结论会直接显示给用户，用户下次说话时你也会知道，不要轮询、不要等。同一角色同时在办最多 3 个。",
+  description: "给一个角色派新任务：独立会话，git 仓库照常开 worktree；权限档跟派发默认值（bypass 且 allowFullAccess 开着就全放行，不逐条审批）。用户这一轮附的图会自动转过去。立刻返回 task_id。结论会直接显示给用户，用户下次说话时你也会知道，不要轮询、不要等。",
   handler: (c, a) => dispatchTaskTool(c, a) });
 registerAgentTool({ name: "follow_task", kinds: ["org-main"],
   inputSchema: { type: "object", properties: {

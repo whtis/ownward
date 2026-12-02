@@ -172,7 +172,7 @@ afterAll(() => {
   win.close();
 });
 
-test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、状态/项目双档切换与深链保底展开", async () => {
+test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、状态/项目/旁观切换与深链保底展开", async () => {
   // 模拟老用户 localStorage 里遗留已移除的 "role" 视角：首次加载 state/work.ts 自动平滑回退为 "status"
   localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
   const { App } = await import("../app.tsx");
@@ -204,8 +204,8 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   // 等待按需拆包的 SidebarMatters 与看板数据就绪
   await until(() => root.querySelector('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="active"]'));
   const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
-  // 视角切换只保留「状态 | 项目」两档，不再出现「角色」胶囊
-  expect([...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-view-btn")].map((b) => b.dataset.view)).toEqual(["status", "project"]);
+  // 视角切换提供「状态 | 项目 | 旁观」，不再出现「角色」胶囊
+  expect([...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-view-btn")].map((b) => b.dataset.view)).toEqual(["status", "project", "observe"]);
   expect(sb.querySelector('[data-view="role"]')).toBeNull();
 
   // 2. 状态视角：需要你与活跃事项共用统一可折叠组头且默认展开（1 条 + 12 条）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
@@ -290,7 +290,14 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(shell.getAttribute("data-rail")).toBe("wide");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-2"]')?.getAttribute("aria-current")).toBe("true");
 
-  // ⌘G 快捷键在 status ↔ project 两档之间切换（不再经过已移除的 role）
+  // ⌘G 循环切换项目、旁观、状态。切标签保留主区会话。
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
+    await sleep(20);
+  });
+  expect(workState.groupMode.value).toBe("observe");
+  expect(router.route.value.item).toBe("act-2");
+  expect(calls).toContain("/api/cc/sessions");
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
     await sleep(20);
@@ -301,11 +308,7 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
     await sleep(20);
   });
   expect(workState.groupMode.value).toBe("project");
-  await act(async () => {
-    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
-    await sleep(20);
-  });
-  expect(workState.groupMode.value).toBe("status");
+  await act(() => workState.setGroupMode("status"));
 
   // 5. 深链 / ⌘K 打开默认折叠组内的事项：先把自动例行收起，再导航到 auto-hist-1，自动展开并高亮
   workState.setSidebarGroupOpen("auto", false);

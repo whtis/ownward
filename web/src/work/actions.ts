@@ -7,6 +7,7 @@ import { refreshSession } from "../state/session.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
 import type { ComposerImage } from "./images.ts";
+import type { EngineTuple } from "../EngineTuplePicker.tsx";
 import { assistantName } from "../state/assistant-name.ts";
 
 export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string };
@@ -38,10 +39,11 @@ export async function reconfigure(id: string, patch: { model?: string; effort?: 
   return r.ok;
 }
 
-export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string): Promise<SendOutcome> {
+export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple): Promise<SendOutcome> {
   const r = await postResult<{ msg?: string }>("/api/assistant/send", {
     text, clientMutationId: cmid,
     ...(threadId ? { threadId } : {}),
+    ...(engine ? { engine } : {}),
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
   });
   if (!r.ok) { toast(t(r.msg || "没发出去"), "bad"); return { ok: false }; }

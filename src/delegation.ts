@@ -93,7 +93,6 @@ export async function delegateTask(caller: ToolCaller, args: Record<string, unkn
       visited.add(ancestor.id);
       ancestor = ancestor.delegation ? tasks.find((t) => t.id === ancestor!.delegation!.parentTaskId) : undefined;
     }
-    if (tasks.filter((t) => t.roleId === roleId && t.status === "running").length >= 3) throw new Error("目标角色已有 3 个在办事项，暂不新增");
     const dir = deps.directory(role), at = new Date().toISOString();
     appendLedger({ ev: "requested", id, roleId, mainTaskId: parent.id, kind: "start", text, delegationPurpose: purpose, at }, deps.root);
     try {

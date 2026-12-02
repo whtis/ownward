@@ -24,7 +24,7 @@ import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } fro
 import { join } from "path";
 import { DATA, cfg, ensureDir, log, ROOT } from "./util.ts";
 import { listRoles } from "./roles.ts";
-import { dispatchTask, loadTasks, updateTask } from "./dispatch.ts";
+import { dispatchEngine, dispatchTask, loadTasks, updateTask } from "./dispatch.ts";
 import { LOST_AFTER_MS, NO_CONCLUSION, judgeCommand, realCommandDeps, type CommandDeps, type CommandOutcome } from "./command-report.ts";
 import { readLedger, type MainRequest } from "./agent-mcp.ts";
 import { askAnswerText, askFallbackText, asksFile, readAsks, validatePicks, type AskPick, type AskQuestion, type AskRecord } from "./ask-ledger.ts";
@@ -32,8 +32,10 @@ import type { WorkTask } from "./dispatch.ts";
 import { notifyWorkChanged } from "./work-items.ts";
 import { IMAGE_TYPES, validateImageInputs } from "./image-input.ts";
 import { assistantName } from "./assistant-name.ts";
-import { orgMainTask } from "./org-main.ts";
-import { assistantControlTarget, assistantMessageId, assistantSessionBinding, assistantTurnControl, type AssistantControlRequest } from "./assistant-control.ts";
+import { defaultCodexModel } from "./session-options.ts";
+import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
+import { orgDraftDefault, orgMainTask } from "./org-main.ts";
+import { assistantControlTarget, assistantMessageId, assistantBindingFor, assistantSessionBindings, assistantTurnControls, type AssistantControlRequest } from "./assistant-control.ts";
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
 import { getBreakerIncident } from "./heartbeat-breaker.ts";
 import { roleProposal, roleProposalText, sweepRoleProposals, type RoleProposalView } from "./role-proposals.ts";
@@ -44,7 +46,23 @@ export interface AssistantDispatch { taskId: string; roleId?: string; roleName?:
 export interface AssistantAsk { options: { roleId: string; name: string; why?: string }[]; instruction: string }
 /** 这句话从哪来的（没有 = 工作台 / App）。目前只有飞书私聊：chatId 是回话要发回的会话，messageId 是那条消息 */
 export interface AssistantOrigin { kind: "lark"; chatId: string; messageId: string }
+export interface AssistantEngine { provider: RoleProviderId; model?: string; effort?: string }
+/** HTTP 输入只提取 provider/model/effort 三个字段，并复用会话创建时的组合校验。 */
+export function assistantEngine(raw: unknown): AssistantEngine | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw as Partial<Record<keyof AssistantEngine, unknown>> | null;
+  if (!value || typeof value.provider !== "string" || !value.provider.trim()
+      || (value.model !== undefined && typeof value.model !== "string")
+      || (value.effort !== undefined && typeof value.effort !== "string")) throw new Error("本次发送的引擎配置无效");
+  const provider = value.provider.trim();
+  const effort = typeof value.effort === "string" ? value.effort.trim() : undefined;
+  const model = (typeof value.model === "string" && value.model.trim()) || (provider === "codex" && effort ? defaultCodexModel(cfg.llm?.codexModel) : undefined);
+  const { providerId, ...options } = roleEngineOf({ engine: provider, model, effort });
+  return { provider: providerId, ...options };
+}
 export interface AssistantMsg {
+  engineScope?: string;       // 默认档共享 default:<日期>；重发和作答沿用原消息的路由键
+  engine?: AssistantEngine;   // 只绑定这一句；队列、重试和模型工具按消息身份取值
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -59,7 +77,7 @@ export interface AssistantMsg {
   resolves?: string;          // 回应的是哪张选角色卡（点了某个角色之后派出去的那条）
   error?: boolean;
   /** Runner never received this input. The original message and any attachments remain in the thread. */
-  delivery?: "withdrawn" | "breaker-rejected";
+  delivery?: "withdrawn" | "breaker-rejected" | "engine-rejected";
   resendOf?: string;          // 重发的是哪条明确被熔断拒收的原消息
   reportFor?: string;         // 这是哪条派发的结果（一条派发只带回一次）
   report?: AssistantReport;
@@ -554,48 +572,59 @@ export interface AssistantNewDeps {
 }
 const realNewDeps: AssistantNewDeps = {
   orgBusy: async () => {
-    const OM = await import("./org-main.ts"), org = OM.orgMainTask(loadTasks());
-    if (!org) return false;
     const { createSessionService } = await import("./session-service.ts");
-    const st: any = await createSessionService(org.id, [org.cwd]).state(org.id).catch(() => null);
-    return st?.turn === "running" || !!st?.queued?.length;
+    for (const { task } of assistantSessionBindings()) {
+      const state = await createSessionService(task.id, [task.cwd]).state(task.id);
+      if (state.turn === "running" || state.queued?.length) return true;
+    }
+    return false;
   },
   resetOrg: async () => {
-    const OM = await import("./org-main.ts"), org = OM.orgMainTask(loadTasks());
-    if (!org) return;
-    const { SessionRepository } = await import("./sessions/repository.ts");
-    if (!new SessionRepository(DATA).getByTaskId(org.id)) return;
     const { createSessionService } = await import("./session-service.ts");
-    await createSessionService(org.id, [org.cwd]).newSession(org.id);
-    // 下一句话重新带上指令信封（orgMainOutgoing 按 mainMemoryHash 判 fresh）：清空上下文后它不记得自己是谁
-    updateTask(org.id, { mainMemoryHash: "" });
+    const bindings = assistantSessionBindings();
+    const shared = bindings.find(({ task }) => !task.orgCardKey);
+    if (shared) {
+      const { task } = shared;
+      await createSessionService(task.id, [task.cwd]).newSession(task.id);
+      updateTask(task.id, { mainMemoryHash: "" });
+    }
+    // 新对话之后再打开旧事卡时，由卡片历史建立新上下文。
+    for (const { task } of bindings) if (task.orgCardKey) updateTask(task.id, { orgRetired: true });
   },
 };
 /** 主助手开新对话：主会话丢上下文重开 + 对话记录里插一条分隔线（旧记录不删，界面默认只画分隔线之后的）。
  *  主助手还在处理某句话、或主会话这一轮在跑：不重开，照实说——打断会把正在办的事丢掉 */
+const resettingConversations = new Set<string>();
 export async function assistantNew(origin?: AssistantOrigin, deps: AssistantNewDeps = realNewDeps, root = DATA): Promise<{ ok: boolean; id?: string; msg: string }> {
-  if (inFlight(root).size || (sessionModeConfigured() && await deps.orgBusy())) return { ok: false, msg: "主助手这一轮还在处理，等它答完再开新对话" };
-  const last = readThread(root).at(-1);
-  if (last?.divider) return { ok: true, id: last.id, msg: "已经是新对话了" };
-  if (sessionModeConfigured()) {
-    try { await deps.resetOrg(); }
-    catch (e) { return { ok: false, msg: `主会话没能重开：${errText(e)}` }; }
+  if (resettingConversations.has(root)) return { ok: false, msg: "主助手正在开新对话，请稍后再试" };
+  resettingConversations.add(root);
+  try {
+    if (inFlight(root).size || (sessionModeConfigured() && await deps.orgBusy())) return { ok: false, msg: "主助手这一轮还在处理，等它答完再开新对话" };
+    const last = readThread(root).at(-1);
+    if (last?.divider) return { ok: true, id: last.id, msg: "已经是新对话了" };
+    if (sessionModeConfigured()) {
+      await deps.resetOrg();
+    }
+    const m = reply({ id: newId(), role: "assistant", text: DIVIDER_TEXT, ts: now(), divider: true }, origin, root);
+    orgFailure = null;
+    return { ok: true, id: m.id, msg: "已开新对话" };
+  } catch (e) {
+    return { ok: false, msg: `主会话没能重开：${errText(e)}` };
+  } finally {
+    resettingConversations.delete(root);
   }
-  const m = reply({ id: newId(), role: "assistant", text: DIVIDER_TEXT, ts: now(), divider: true }, origin, root);
-  orgFailure = null;
-  return { ok: true, id: m.id, msg: "已开新对话" };
 }
 
 export async function assistantControlState() {
-  const control = await assistantTurnControl();
+  const controls = await assistantTurnControls();
+  const control = controls.find(c => c.active) ?? controls[0];
   const breaker = sessionModeConfigured() ? getBreakerIncident() : null;
-  const hasControl = control.active || control.queued.length || control.stalled;
-  return { ...(hasControl && { control }), ...(breaker && { breaker }) };
+  return { ...(control && { control }), ...(controls.length > 1 && { controls }), ...(breaker && { breaker }) };
 }
 
-/** Browser actions resolve the singleton on the server. An old tab may only act on the target it rendered. */
+/** Resolve the rendered command/queue id against the owning assistant session. */
 export async function mutateAssistantTurn(request: AssistantControlRequest) {
-  const binding = assistantSessionBinding();
+  const binding = assistantBindingFor(request);
   const changed = () => ({ ok: false as const, errorCode: "ASSISTANT_TURN_CHANGED", msg: "这条消息的状态已变化，请刷新后查看" });
   if (!binding) return changed();
   const { task, session } = binding;
@@ -635,7 +664,7 @@ export async function mutateAssistantTurn(request: AssistantControlRequest) {
   return { ok: true as const, msg: response };
 }
 
-export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string): { ok: boolean; id?: string; msg: string; errorCode?: string } {
+export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine): { ok: boolean; id?: string; msg: string; errorCode?: string } {
   let t = String(text || "").trim();
   if (!t && !answers) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发（图会一起转给接手的角色）" : "内容为空" };
   if (t.length > MAX_TEXT) return { ok: false, msg: `太长了（${t.length} 字）：一句话最多 ${MAX_TEXT} 字，拆开发` };
@@ -643,35 +672,45 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   const all = cid || resendOf || answers || explicitThread ? readThread() : [];
   const dup = cid ? all.find((m) => m.role === "user" && m.cid === cid) : undefined;
   if (dup) return { ok: true, id: dup.id, msg: "已收到" };
-  const failedSource = resendOf && !answers && all.some((m) => m.role === "assistant" && m.replyTo === resendOf && m.delivery === "breaker-rejected")
+  if (resettingConversations.has(DATA)) return { ok: false, msg: "主助手正在开新对话，请稍后再发" };
+  const failedSource = resendOf && !answers && all.some((m) => m.role === "assistant" && m.replyTo === resendOf && (m.delivery === "breaker-rejected" || m.delivery === "engine-rejected"))
     ? all.find((m) => m.role === "user" && m.id === resendOf && !m.answers) : undefined;
   if (failedSource) {
     const retry = all.find((m) => m.role === "user" && m.resendOf === failedSource.id);
     if (retry) return { ok: true, id: retry.id, msg: "已收到" };
   }
+  let sourceTurn = resendOf ? all.find((m) => m.id === resendOf && m.role === "user") : undefined;
   let ans: AssistantMsg["answers"];
   let threadId: string | undefined;
   if (answers !== undefined && answers !== null) {
     const r = resolveAnswers(all, answers);
     if ("msg" in r) return { ok: false, msg: r.msg };
     if ("dup" in r) return { ok: true, id: r.dup.id, msg: "这张卡已经答过了" };
+    const question = all.find((m) => m.askUser?.id === r.answers.askId);
+    sourceTurn = all.find((m) => m.role === "user" && m.id === question?.replyTo);
     ans = r.answers;
     threadId = r.threadId;
     t = r.text;   // 正文以 picks 为准，客户端带来的正文不用（评审 L2）
   } else if (explicitThread) {
     threadId = resolveThreadRoot(all, explicitThread);
     if (!threadId) return { ok: false, msg: "要续的那张卡片不存在，请刷新后再试" };
-  } else if (failedSource?.threadId) {
-    threadId = resolveThreadRoot(all, failedSource.threadId) ?? failedSource.threadId;
+  } else if (failedSource) {
+    threadId = resolveThreadRoot(all, failedSource.id);
   }
   if (!origin && sessionModeConfigured()) {
     const incident = getBreakerIncident();
     if (incident) return { ok: false, errorCode: "RUNNER_BREAKER_PAUSED", msg: `主会话暂时无法发送：${incident.reason}` };
   }
+  let engineScope = sourceTurn?.engine && (sourceTurn.engineScope || sourceTurn.threadId || sourceTurn.id);
+  if (sourceTurn) engine = sourceTurn.engine;
+  else if (!engine && !origin) {
+    if (sessionModeConfigured()) ({ engine, engineScope } = orgDraftDefault());
+    else if (cfg.activeEngine?.provider) engine = assistantEngine(cfg.activeEngine);
+  }
   const id = newId(), saved = saveAssistantImages(id, images);
   if ("msg" in saved) return { ok: false, msg: saved.msg };
   const pics = [...reuse, ...saved.images];
-  const m = append({ id, role: "user", text: t, ts: now(), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(threadId ? { threadId } : {}), ...(pics.length ? { images: pics } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
+  const m = append({ id, role: "user", text: t, ts: now(), ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(threadId ? { threadId } : {}), ...(pics.length ? { images: pics } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
   pending.add(m.id);
   chain = chain.then(() => handle(m)).catch((e) => {
     // 处理链自己炸了（角色清单读不出来这类）：也要给这句一个下文，不然工作台只见 orphan、手机上一片安静（规则 9）
@@ -692,6 +731,11 @@ async function handle(user: AssistantMsg): Promise<void> {
           text: `这句还没发送：${reason}。恢复后可以重发。` }, user.origin);
         return;
       }
+      if (user.engine) {
+        reply({ id: newId(), role: "assistant", ts: now(), replyTo: user.id, error: true,
+          delivery: "engine-rejected", text: `未能在本卡启动 ${user.engine.provider}：${errText(e)}` }, user.origin);
+        return;
+      }
       // 规则 9：不吞——这句照常有下文（老路径），回话上标 mode: "simple"，原因进日志和 assistantState().mode
       orgFailure = errText(e);
       log(`assistant: Ownward 主会话这次用不了，${user.id} 走老路径：${orgFailure}`);
@@ -705,7 +749,7 @@ async function handle(user: AssistantMsg): Promise<void> {
 async function sendToOrgMain(user: AssistantMsg): Promise<void> {
   const images = loadAssistantImages(user);
   const OM = await import("./org-main.ts");
-  const org = await OM.ensureOrgMain();
+  const org = await OM.ensureOrgMain(user);
   const { SessionRepository } = await import("./sessions/repository.ts");
   const session = new SessionRepository(DATA).getByTaskId(org.id);
   if (!session) throw new Error("主会话没有会话记录");
@@ -757,9 +801,19 @@ ${history || "（无）"}
 ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.images.length} 张图：派新任务或追加时会原样转给接手的角色。你看不到图，别猜图里是什么；要用到图就派出去或追加，不要直接回答。）` : ""}`;
   let raw: RawDecision | null = null;
   try {
-    const { llmJson } = await import("./llm.ts");
-    raw = await llmJson(prompt, { timeoutMs: 120_000 });
-  } catch (e) { log(`assistant: 分派引擎调用失败 ${e}`); }
+    const { llmJson, queryProviderJson } = await import("./llm.ts");
+    if (user.engine) {
+      const result = await queryProviderJson(user.engine.provider, prompt, { timeoutMs: 120_000, model: user.engine.model, effort: user.engine.effort });
+      if (result.value === null) throw new Error(result.error || "模型没有返回有效回复");
+      raw = result.value;
+    } else raw = await llmJson(prompt, { timeoutMs: 120_000 });
+  } catch (e) {
+    log(`assistant: 分派引擎调用失败 ${e}`);
+    if (user.engine) {
+      reply({ id: newId(), role: "assistant", ts: now(), replyTo: user.id, error: true, delivery: "engine-rejected", text: `本次选择的 ${user.engine.provider} 执行失败：${errText(e)}` }, user.origin);
+      return;
+    }
+  }
   const plan = verbatimForLong(planFromDecision(raw, { roles, tasks, userText: user.text, threadIds: new Set(rootUsers.keys()) }), user.text);
   await execute(plan, user.id, undefined, fallback);
 }
@@ -801,7 +855,7 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
   }
   try {
     const images = loadAssistantImages(user);
-    const task = await dispatchTask({ dir: plan.role.dir, prompt: plan.instruction, role: plan.role.id, ordinary: true, ...(images.length ? { images } : {}) });
+    const task = await dispatchTask({ dir: plan.role.dir, prompt: plan.instruction, role: plan.role.id, ...dispatchEngine(user?.engine), ordinary: true, ...(images.length ? { images } : {}) });
     // t.task 存的是模型写的指令。派发入口过 vertical 的字段白名单，带不进去，只能派完立刻补；收割要等任务结束，赶得上
     if (modelWritten) updateTask(task.id, { modelInput: true });
     say({ ...base, text: plan.reply || `交给 ${plan.role.name} 了`,
@@ -952,10 +1006,11 @@ async function recoverOrgPendingInner(deps: CommandDeps, root: string, nowMs: nu
   const all = readThread(root), answered = new Set(all.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!)), busy = inFlight(root);
   const cands = all.filter((u) => u.role === "user" && !answered.has(u.id) && !busy.has(u.id) && nowMs - (Date.parse(u.ts) || 0) <= REPORT_MAX_AGE_MS);
   if (!cands.length) return 0;
-  const org = orgMainTask(deps.tasks()), session = org ? deps.session(org) : null;
-  if (!session) return 0;
+  const tasks = deps.tasks();
   let n = 0;
   for (const u of cands) {
+    const org = orgMainTask(tasks, u), session = org && deps.session(org);
+    if (!session) continue;
     const mid = `assistant:${u.id}`;
     if (deps.queued(session.id, mid) || deps.command(session.id, mid)) { orgSet(root).add(u.id); n++; }
   }
@@ -970,7 +1025,7 @@ export async function sweepOrgMainTurns(deps: CommandDeps, root = DATA, nowMs = 
   if (!mine.size) return 0;
   const all = readThread(root), byId = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
   const answered = new Set(all.filter((m) => m.role === "assistant" && m.replyTo).map((m) => m.replyTo!));
-  const tasks = deps.tasks(), org = orgMainTask(tasks);
+  const tasks = deps.tasks();
   let added = 0, ledger: MainRequest[] | null = null, asks: AskRecord[] | null = null;
   const lost = (u: AssistantMsg | undefined, why: string) => {
     if (!u) return;
@@ -981,6 +1036,7 @@ export async function sweepOrgMainTurns(deps: CommandDeps, root = DATA, nowMs = 
   for (const id of [...mine]) {
     const u = byId.get(id);
     if (!u || answered.has(id)) { mine.delete(id); continue; }
+    const org = orgMainTask(tasks, u);
     if (!org) { lost(u, "主会话不在了"); continue; }
     const age = nowMs - (Date.parse(u.ts) || 0);
     let r: Awaited<ReturnType<typeof judgeCommand>>;
@@ -990,10 +1046,10 @@ export async function sweepOrgMainTurns(deps: CommandDeps, root = DATA, nowMs = 
     if (r.outcome === "cancelled" || !deps.session(org)) { lost(u, r.outcome === "cancelled" ? "被撤回或会话被重置" : "主会话没有会话记录"); continue; }
     mine.delete(id);
     ledger ??= readLedger(root);
-    asks ??= readAsks(root).filter((a) => a.orgTaskId === org.id);
+    asks ??= readAsks(root);
     let proposal: RoleProposalView | undefined;
     try { proposal = roleProposal(id, root); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
-    for (const m of orgTurnReplies(id, r, ledger.filter((q) => q.mainTaskId === org.id), tasks, nowMs, asks, proposal, all)) { reply(m, u.origin, root); added++; }
+    for (const m of orgTurnReplies(id, r, ledger.filter((q) => q.mainTaskId === org.id), tasks, nowMs, asks.filter((a) => a.orgTaskId === org.id), proposal, all)) { reply(m, u.origin, root); added++; }
   }
   return added;
 }
@@ -1014,10 +1070,10 @@ async function sweepStrayCards(getDeps: () => Promise<CommandDeps>, root: string
   const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
   const stray = readLedger(root).filter((q) => q.taskId && !carded.has(q.id) && nowMs - (Date.parse(q.at) || 0) <= REPORT_MAX_AGE_MS);
   if (!stray.length) { strayChecked.set(root, mtime); return 0; }
-  const tasks = (await getDeps()).tasks(), org = tasks.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasks.findLast((t) => t.kind === "org-main");
+  const tasks = (await getDeps()).tasks();
   let added = 0, deferred = false;
   for (const q of stray) {
-    if (!org || q.mainTaskId !== org.id) continue;
+    if (!tasks.some((t) => t.kind === "org-main" && t.id === q.mainTaskId && !t.orgRetired)) continue;
     if (q.userMsgId && mine.has(q.userMsgId)) { deferred = true; continue; }
     const u = q.userMsgId ? users.get(q.userMsgId) : undefined;
     // 这句话的主回合还没投影（重启后还没找回、或刚发出）：等它那一轮一起出卡，不抢在正文前面；已经是 orphan 的不等，卡挂在它下面
@@ -1042,10 +1098,10 @@ async function sweepStrayAsks(getDeps: () => Promise<CommandDeps>, root: string,
   const stray = readAsks(root).filter((a) => !carded.has(a.id) && nowMs - (Date.parse(a.at) || 0) <= REPORT_MAX_AGE_MS);
   if (!stray.length) { strayAsksChecked.set(root, mtime); return 0; }
   const users = new Map(all.filter((m) => m.role === "user").map((m) => [m.id, m]));
-  const tasksForAsk = (await getDeps()).tasks(), org = tasksForAsk.findLast((t) => t.kind === "org-main" && !(t as any).orgRetired) ?? tasksForAsk.findLast((t) => t.kind === "org-main");
+  const tasks = (await getDeps()).tasks();
   let added = 0, deferred = false;
   for (const a of stray) {
-    if (!org || a.orgTaskId !== org.id) continue;
+    if (!tasks.some((t) => t.kind === "org-main" && t.id === a.orgTaskId && !t.orgRetired)) continue;
     if (a.userMsgId && mine.has(a.userMsgId)) { deferred = true; continue; }
     const u = a.userMsgId ? users.get(a.userMsgId) : undefined;
     if (u && !all.some((m) => m.role === "assistant" && m.replyTo === u.id) && !orphaned(u, mine, root, nowMs)) { deferred = true; continue; }
@@ -1057,7 +1113,7 @@ async function sweepStrayAsks(getDeps: () => Promise<CommandDeps>, root: string,
 }
 
 /** 角色时间线里「开新任务」：直接派给这个角色（人自己点的，不过模型）。同一道 allowedRoots 闸、权限逐条审批 */
-export async function dispatchToRole(roleId: string, text: string, images?: unknown): Promise<{ ok: boolean; msg: string; taskId?: string }> {
+export async function dispatchToRole(roleId: string, text: string, images?: unknown, engine?: AssistantEngine): Promise<{ ok: boolean; msg: string; taskId?: string }> {
   const t = String(text || "").trim();
   if (!t) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发" : "内容为空" };
   const v = validateImageInputs(images);
@@ -1066,7 +1122,7 @@ export async function dispatchToRole(roleId: string, text: string, images?: unkn
   if (!role) return { ok: false, msg: "这个角色现在不可用（可能已归档）" };
   try {
     const pics = v.images.map((im) => ({ media_type: im.mediaType, data: im.bin.toString("base64") }));
-    const task = await dispatchTask({ dir: role.dir, prompt: t, role: role.id, ordinary: true, ...(pics.length ? { images: pics } : {}) });
+    const task = await dispatchTask({ dir: role.dir, prompt: t, role: role.id, ordinary: true, ...dispatchEngine(engine), ...(pics.length ? { images: pics } : {}) });
     return { ok: true, msg: `已派给 ${role.name}`, taskId: task.id };
   } catch (e) { return { ok: false, msg: `没派出去：${errText(e)}` }; }
 }

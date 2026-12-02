@@ -70,9 +70,10 @@ test("paused org-main can withdraw its exact unsent message and drain an old res
     cfg.dashboard = { port: portReservation.port, listen: "all" };
     portReservation.stop(true);
     cfg.assistant = { mode: "session" };
+    cfg.activeEngine = { provider: "claude", model: "opus", effort: "" };
     cfg.notify = { macos: false, lark: false };
     cfg.verticals = { dev: { enabled: false }, strategy: { enabled: false }, externalPaths: [] };
-    writeFileSync(join(DATA, "tasks.json"), JSON.stringify([{ id: "org", kind: "org-main", mode: "claude-bg", status: "done", cwd: DATA }]));
+    writeFileSync(join(DATA, "tasks.json"), JSON.stringify(["org", "card-org", "other-task"].map(id => ({ id, kind: id === "other-task" ? undefined : "org-main", ...(id === "card-org" && { orgCardKey: "card" }), mode: "claude-bg", model: "opus", status: "done", cwd: DATA }))));
     const session = new SessionRepository(DATA).reserve({ taskId: "org", providerId: "claude", cwd: DATA });
     const bridge = new SessionRunnerBridgeStore(DATA);
     const { command } = bridge.reserve({ taskId: "org", sessionId: session.id, providerId: "claude", kind: "send-input", serializedInput: "{}", clientMutationId: "assistant:old" });
@@ -124,6 +125,19 @@ test("paused org-main can withdraw its exact unsent message and drain an old res
       throw new Error("assistant fixture state did not settle");
     };
     try {
+      const cardSession = new SessionRepository(DATA).reserve({ taskId: "card-org", providerId: "claude", cwd: DATA });
+      const otherSession = new SessionRepository(DATA).reserve({ taskId: "other-task", providerId: "claude", cwd: DATA });
+      const cardQueued = parseQueued("本卡追加", [], "assistant:card-msg", true);
+      const otherQueued = parseQueued("普通会话", [], "assistant:other-msg", true);
+      queue.push(cardSession.id, cardQueued);
+      queue.push(otherSession.id, otherQueued);
+      const concurrent = await snapshot();
+      expect(concurrent.controls.flatMap(c => c.queued).map(q => q.queueId).sort()).toEqual([queued.id, cardQueued.id].sort());
+      expect(await post(control, { action: "withdraw", target: otherQueued.id })).toMatchObject({ status: 409 });
+      expect(await post(control, { action: "withdraw", target: cardQueued.id })).toMatchObject({ status: 200 });
+      expect(queue.list(otherSession.id)).toEqual([otherQueued]);
+      expect(queue.list(cardSession.id)).toEqual([]);
+      queue.remove(otherSession.id, otherQueued.id);
       const before = await snapshot();
       expect(before.control).toEqual({ queued: [{ queueId: queued.id, messageId: "next" }], stalled: { commandId: command.commandId, messageId: "old" } });
       expect(before.breaker).toMatchObject({ status: "paused", reason: "登录认证失效" });

@@ -184,6 +184,52 @@ switch (cmd) {
     console.error("用法: own skills <list | sync <name> | unlink <name>>");
     process.exit(1);
   }
+  case "plugin":
+  case "plugins": {
+    const sub = process.argv[3] || "list";
+    const arg = process.argv[4];
+    const rest = process.argv.slice(3);
+    const idFlagIdx = rest.indexOf("--id");
+    const explicitId = idFlagIdx >= 0 ? rest[idFlagIdx + 1] : undefined;
+    const { linkPlugin, loadPlugins, runPluginMonitorsOnce, togglePlugin, unlinkPlugin } = await import("./plugins/loader.ts");
+    const { listRemoteMcpAppStatuses } = await import("./plugins/mcp-oauth.ts");
+    if (sub === "list") {
+      const plugins = await loadPlugins({ force: true });
+      const apps = listRemoteMcpAppStatuses();
+      console.log("=== 远程应用连接器 (MCP OAuth) ===");
+      for (const a of apps) {
+        console.log(`  [${a.status.padEnd(12)}] ${a.id.padEnd(16)} ${a.name}  (${a.mcpUrl})`);
+      }
+      console.log("\n=== 本地标准插件 (~/.ownward/plugins) ===");
+      if (!plugins.length) console.log("  (暂无插件)");
+      for (const p of plugins) {
+        console.log(`  [${p.state.padEnd(8)}] ${p.manifest.id.padEnd(18)} v${p.manifest.version.padEnd(8)} tools=${p.toolNames.length}  ${p.displayDir}`);
+      }
+      break;
+    }
+    if (sub === "link" && arg) {
+      const r = await linkPlugin(arg, { id: explicitId, replace: rest.includes("--replace") });
+      console.log(`✅ 已接入插件 [${r.id}]: ${r.linkPath} → ${r.targetDir}`);
+      break;
+    }
+    if (sub === "unlink" && arg) {
+      const ok = await unlinkPlugin(arg, { force: rest.includes("--force") });
+      console.log(ok ? `✅ 已移除插件 [${arg}]` : `插件不存在: ${arg}`);
+      break;
+    }
+    if ((sub === "enable" || sub === "disable") && arg) {
+      await togglePlugin(arg, sub === "enable");
+      console.log(`✅ 已${sub === "enable" ? "启用" : "停用"}插件 [${arg}]`);
+      break;
+    }
+    if (sub === "monitors-now") {
+      const n = await runPluginMonitorsOnce({ force: true });
+      console.log(`✅ 已执行插件监控巡检，发出 ${n} 条通知`);
+      break;
+    }
+    console.error("用法: own plugin <list | link <dir> [--id <id>] [--replace] | unlink <id> [--force] | enable <id> | disable <id> | monitors-now>");
+    process.exit(1);
+  }
   case "stage": {
     const { join } = await import("path");
     const proc = Bun.spawn(["bash", join(import.meta.dir, "..", "scripts", "stage.sh"), ...process.argv.slice(3)], { stdio: ["inherit", "inherit", "inherit"] });

@@ -8,6 +8,7 @@ import { roleById } from "../roles/store.ts";
 import { closeRoleHistory, navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
+import { RoleObservations } from "../observe/ObserveSidebar.tsx";
 import { BackButton } from "../work/BackButton.tsx";
 import { headlineOf, recentAsItem } from "../work/list-model.ts";
 import { newWorkItem, roleKey } from "./model.ts";
@@ -157,11 +158,12 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
         <div class="nx-rw-session-scroll" data-nav-list>
           {loadError ? <div class="nx-state" data-state="error" role="alert">{t("会话列表没拉到：{0}", loadError)} <button type="button" class="nx-link" onClick={() => { setLoadError(""); setAttempt(attempt + 1); }}>{t("重试")}</button></div>
             : !history ? <div class="nx-state" data-state="loading" role="status">{t("正在载入…")}</div>
-            : !history.items.length ? <div class="nx-state">{t("还没有会话")}</div>
+            : !history.items.length ? <div class="nx-state">{t(role?.type === "project" ? "还没有 Ownward 会话" : "还没有会话")}</div>
             : [...history.items].reverse().map((row) => {
               const item = board.find((card) => card.id === row.id && card.kind === "task") || recentAsItem(row);
               return <SessionRow key={row.id} entry={{ item, row }} onOpen={openSession} />;
             })}
+          {role?.type === "project" && <RoleObservations roleId={roleId} onOpen={openSession} />}
         </div>
         {canCreate && (
           <form class="nx-rc-quick" onSubmit={(e) => { e.preventDefault(); void sendQuick(); }}>

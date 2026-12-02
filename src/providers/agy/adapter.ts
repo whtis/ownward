@@ -1,4 +1,6 @@
-import { realpathSync, statSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import { homedir } from "os";
+import { join, relative } from "path";
 import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES } from "../../runner/agent-images.ts";
 import { readRunnerAttachment } from "../../runner/attachments.ts";
 import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journals.ts";
@@ -13,6 +15,26 @@ import {
   normalizeAgyToolCall, parseAgyAccess, parseAgyAddDir, parseAgyApprovalInput, parseAgyNewSession, parseAgySendInput,
   parseAgySetOptions, parseAgyStartInput, withAgyOptions, type AgyImage, type AgyMaterializedImage, type AgySessionOptions,
 } from "./protocol.ts";
+
+// ACP 1.5 的顶层 --settings 不传入 acp。--cli_dir_name 只换 CLI 设置/日志目录，登录、对话仍在原 app data。
+function noShellCliSettings(dataRoot: string, cliRoot: string): string {
+  let base: Record<string, any> = {};
+  try { base = JSON.parse(readFileSync(join(cliRoot, "settings.json"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  const permissions = base.permissions ?? {};
+  const guarded = ["command(*)", "write_file(*)"];
+  const settings = { ...base, toolPermission: "strict", permissions: {
+    ...permissions,
+    allow: (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule)),
+    ask: [...(permissions.ask ?? []), ...guarded],
+  } };
+  const parent = join(dataRoot, "runner", "tmp");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const dir = mkdtempSync(join(parent, "agy-noshell-"));
+  try { writeFileSync(join(dir, "settings.json"), JSON.stringify(settings), { mode: 0o600 }); }
+  catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
+  return dir;
+}
 
 type EventInput = ProviderEventInput;
 type RpcWaiter = { method: string; resolve: (value: any) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
@@ -43,6 +65,7 @@ type Turn = {
 
 type AgySession = {
   sessionId: string;
+  noShell?: boolean;
   cwd: string;
   options: AgySessionOptions;
   nativeRef?: string;
@@ -536,7 +559,9 @@ export class AgyRunnerProvider implements RunnerProvider {
       session.nativeRef = id;
       session.acpLoadedRef = id;
       this.captureSessionMeta(session, created);
-      if (session.options.access === "standard") {
+      if (session.noShell) {
+        await this.rpc(session, "session/set_mode", { sessionId: id, modeId: "default" }, this.options.handshakeTimeoutMs);
+      } else if (session.options.access === "standard") {
         await this.rpc(session, "session/set_mode", { sessionId: id, modeId: "accept-edits" }, this.options.handshakeTimeoutMs).catch(() => {});
       }
     } else if (session.acpLoadedRef !== session.nativeRef) {
@@ -550,7 +575,9 @@ export class AgyRunnerProvider implements RunnerProvider {
       if (!id || id !== session.nativeRef) throw providerError("PROVIDER_PROTOCOL_ERROR", "agy acp session/resume nativeRef 不一致");
       session.acpLoadedRef = id;
       this.captureSessionMeta(session, resumed);
-      if (session.options.access === "standard") {
+      if (session.noShell) {
+        await this.rpc(session, "session/set_mode", { sessionId: id, modeId: "default" }, this.options.handshakeTimeoutMs);
+      } else if (session.options.access === "standard") {
         await this.rpc(session, "session/set_mode", { sessionId: id, modeId: "accept-edits" }, this.options.handshakeTimeoutMs).catch(() => {});
       }
     }
@@ -752,9 +779,17 @@ export class AgyRunnerProvider implements RunnerProvider {
     session.appliedModel = undefined;
     session.appliedEffort = undefined;
     session.stderrTail = "";
+    session.noShell = agentTools?.noShell === true;
     let proc: Bun.Subprocess;
+    let cliDir: string | undefined;
     try {
-      proc = Bun.spawn(buildAgyAcpArgs(this.agyCommand, session.options), {
+      const args = buildAgyAcpArgs(this.agyCommand, session.noShell ? { access: "standard", extraDirs: [] } : session.options);
+      if (session.noShell) {
+        const cliRoot = join(cleanEnv.HOME || homedir(), ".gemini", "antigravity-cli");
+        cliDir = noShellCliSettings(this.options.dataRoot!, cliRoot);
+        args.push("--cli_dir_name", relative(cliRoot, cliDir));
+      }
+      proc = Bun.spawn(args, {
         cwd: session.cwd,
         stdin: "pipe",
         stdout: "pipe",
@@ -762,8 +797,10 @@ export class AgyRunnerProvider implements RunnerProvider {
         env: cleanEnv,
       });
     } catch {
+      if (cliDir) rmSync(cliDir, { recursive: true, force: true });
       throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Antigravity CLI");
     }
+    if (cliDir) void proc.exited.then(() => rmSync(cliDir, { recursive: true, force: true })).catch(() => {});
     session.proc = proc;
     void this.readStdout(session, proc, generation);
     void this.readStderr(session, proc, generation);
@@ -896,6 +933,15 @@ export class AgyRunnerProvider implements RunnerProvider {
     const requestId = String(rpcId);
     const tc = plain(params.toolCall) ? params.toolCall : {};
     const normalized = normalizeAgyToolCall(tc.name, tc.args ?? tc.rawInput, tc.kind);
+    // 受限主会话只把读工具、用户提问和 MCP 交给正常审批。未知的原生工具也不能成为旁路。
+    if (session.noShell && !String(tc.name).startsWith("mcp_") &&
+        !["Read", "Grep", "Glob", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
+      const deny = Array.isArray(params.options) && params.options.some((o) => o?.kind === "reject_once")
+        ? agyPermissionReply(rpcId, false, params.options)
+        : { jsonrpc: "2.0", id: rpcId, result: { outcome: { outcome: "cancelled" } } };
+      this.writeJson(session, deny);
+      return;
+    }
     const options = Array.isArray(params.options) ? params.options : [];
     session.pending.set(requestId, { requestId, rpcId, runId: turn.command.runId, options, reserved: false });
     turn.queue.push(this.event(turn.command, "approval-requested", {

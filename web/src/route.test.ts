@@ -105,11 +105,14 @@ describe("W4：笔记 path / 方案论证 vet", () => {
 });
 
 describe("adjacentTabs（首屏后预取哪两页的 chunk）", () => {
-  test("左轨上的左右邻居，两头只有一个", async () => {
+  test("左轨上的左右邻居，两头只有一个，且旧 sources/portfolio 书签跳进 plugins 子视图", async () => {
     const { adjacentTabs } = await import("./route.ts");
     expect(adjacentTabs("work")).toEqual(["today"]);
-    expect(adjacentTabs("sources")).toEqual(["roles", "notes"]);
-    expect(adjacentTabs("settings")).toEqual(["notes"]);
+    expect(adjacentTabs("roles")).toEqual(["today", "notes"]);
+    expect(adjacentTabs("plugins")).toEqual(["notes", "settings"]);
+    expect(adjacentTabs("settings")).toEqual(["plugins"]);
+    expect(parseRoute("?tab=sources")).toMatchObject({ tab: "plugins", item: "sources" });
+    expect(parseRoute("?tab=portfolio")).toMatchObject({ tab: "plugins", item: "portfolio" });
   });
 });
 
@@ -130,7 +133,7 @@ describe("W10：来处（Whence，DESIGN §8 回退一条链）", () => {
   test("placeOf：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名", () => {
     for (const [q, name] of [["?tab=work&item=assistant", "主助手"], ["?tab=work&item=as%3Ax", "主助手"], ["?tab=work&item=cc%3A1", "旁观"],
       ["?tab=work&item=roles", "角色"], ["?tab=work&item=role%3Ax", "角色"], ["?tab=work&item=new%3Adir", "新建"], ["?tab=work&item=pr%3Ar%231", "PR"],
-      ["?tab=work&item=t1", "收件箱"], ["?tab=work", "收件箱"], ["?tab=today", "今日"], ["?tab=notes", "笔记"], ["?tab=sources", "来源"]] as const) {
+      ["?tab=work&item=t1", "收件箱"], ["?tab=work", "收件箱"], ["?tab=today", "今日"], ["?tab=notes", "笔记"], ["?tab=plugins", "插件"], ["?tab=sources", "来源"], ["?tab=portfolio", "资产"]] as const) {
       expect({ q, name: placeOf(at(q)) }).toEqual({ q, name });
     }
   });

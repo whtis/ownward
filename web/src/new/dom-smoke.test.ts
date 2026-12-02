@@ -97,3 +97,29 @@ test("派发表单：默认值来自 dispatchDefaults；点名角色带出它的
   expect(location.search).toBe("?tab=work&item=20261104-wkok");
   render(null, root);
 });
+
+test("派发草稿单独选模型，派出后回到侧栏的活跃模型", async () => {
+  const { daemonState } = await import("../state.ts");
+  const { DispatchForm } = await import("./DispatchForm.tsx");
+  const { ActiveEnginePill } = await import("../ActiveEnginePill.tsx");
+  const active = { provider: "claude", model: "opus", effort: "high" };
+  daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: active, dispatchDefaults: { dir: "/ws/erp", provider: "agy" } };
+  const root = await mount(h("div", {}, h(ActiveEnginePill, {}), h(DispatchForm, {})));
+  const [provider, model, effort] = root.querySelectorAll<HTMLSelectElement>(".nx-f-grid select");
+  const pill = root.querySelector(".nx-sb-engine")!;
+  const previousTitle = pill.getAttribute("title");
+  expect([provider.value, model.value, effort.value]).toEqual(["claude", "opus", "high"]);
+
+  await act(() => setVal(provider, "codex"));
+  await act(() => setVal(model, "gpt-5.6-sol"));
+  await act(() => setVal(effort, "medium"));
+  calls.length = 0;
+  await act(async () => { setVal(root.querySelector("#nx-w-role"), "none"); await sleep(10); });
+  await act(async () => { (root.querySelector('button[type="submit"]') as HTMLElement).click(); await sleep(40); });
+  expect(calls.find(c => c.url === "/api/work")?.body).toMatchObject({ provider: "codex", model: "gpt-5.6-sol", effort: "medium" });
+  expect([provider.value, model.value, effort.value]).toEqual(["claude", "opus", "high"]);
+  expect(daemonState.value.activeEngine).toEqual(active);
+  expect(pill.getAttribute("title")).toBe(previousTitle);
+  expect(calls.some(c => c.url === "/api/engine/active" && c.body)).toBe(false);
+  render(null, root);
+});

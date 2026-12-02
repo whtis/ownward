@@ -235,6 +235,30 @@ async function main() {
     if (ready.length) log(`plugins: 已加载 ${ready.length} 个插件（${ready.map((p) => p.manifest.id).join(", ")}）`);
     if (!staging) await m.syncPluginShifts({ plugins: list });
   }).catch((e) => log(`plugins start: ${e}`));
+  if (!staging) {
+    setInterval(() => {
+      void import("./plugins/loader.ts").then((m) => m.runPluginMonitorsOnce()).catch((e) => log(`plugin monitors: ${e}`));
+    }, 60_000);
+    setInterval(async () => {
+      try {
+        const { findAttentionMcpApps } = await import("./plugins/mcp-oauth.ts");
+        const { notify } = await import("./notify.ts");
+        const port = cfg.dashboard?.port || 4517;
+        const base = cfg.notify?.workbenchUrl?.trim() || `http://localhost:${port}`;
+        for (const app of findAttentionMcpApps()) {
+          await notify(`${app.name} 授权已失效，需要重新连接`, {
+            source: app.category === "broker" ? "stock" : "system",
+            level: "act",
+            key: `mcp-oauth-expired:${app.id}`,
+            context: [app.lastError || "远程 MCP 访问令牌已过期"],
+            link: `${base.replace(/\/+$/, "")}/?tab=portfolio`,
+          });
+        }
+      } catch (e) {
+        log(`mcp oauth health sweep: ${e}`);
+      }
+    }, 30 * 60_000);
+  }
   await import("./connectors.ts").then((m) => m.startConnectors()).catch((e) => log(`connectors runtime start: ${e instanceof Error ? e.name : "unknown"}`));
 
   const triageMs = (cfg.triage.intervalMin || 20) * 60_000;

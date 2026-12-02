@@ -1,17 +1,21 @@
 // 新用户 Onboarding 单元测试：
 // 验证历史会话按项目聚合、CLI 白名单安装与回退、allowedRoots 自动放行、三档沉淀深度（roles-only / distill / full）及 HUMAN_ONLY 门禁。
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { routeConfig } from "./config/routes.ts";
 import {
+  onboardingProgress,
+  startOnboardingImports,
   dismissOnboarding,
   importOnboardingProjects,
   installOnboardingCli,
   scanOnboardingState,
   useOnboardingForTest,
 } from "./onboarding.ts";
+import { fmt } from "./util.ts";
+import { readImportedSessions } from "./onboarding-index.ts";
 import type { ProjectIdentity } from "./project-identity.ts";
 import { listProjectCandidates } from "./project-memory.ts";
 import { useRoleAutoForTest } from "./role-auto.ts";
@@ -63,6 +67,11 @@ function createSandbox() {
     idMap,
     files: { defaultFile: join(cfgDir, "config.default.json"), overrideFile: join(cfgDir, "config.json") },
   };
+}
+
+async function waitImport() {
+  for (let i = 0; i < 300 && onboardingProgress().job.status === "running"; i++) await Bun.sleep(10);
+  return onboardingProgress().job;
 }
 
 describe("V4 Onboarding backend", () => {
@@ -143,11 +152,9 @@ describe("V4 Onboarding backend", () => {
       listObserved: async () => [
         { id: "agy:1", provider: "agy", cwd: sb.repoA, title: "实现双令牌滑动轮换", mtime: Date.now() - 1000 },
       ],
-      extractSession: async () => ({
-        text: "[USER] 请给网关加 OAuth2 双令牌轮换并保留 30s 宽限窗口\n\n[ASSISTANT] 已完成双令牌滑动轮换与幂等宽限期实现并通过全部测试。",
-        project: "api-gateway",
-        cwd: sb.repoA,
-      }),
+      extractTexts: async () => [
+        "[USER] 请给网关加 OAuth2 双令牌轮换并保留 30s 宽限窗口\n\n[ASSISTANT] 已完成双令牌滑动轮换与幂等宽限期实现并通过全部测试。",
+      ],
       llmDistill: async () => {
         llmCalls++;
         return {
@@ -166,7 +173,8 @@ describe("V4 Onboarding backend", () => {
     // 1) roles-only：0 Token 立即建角 + 写 allowedRoots
     const r1 = await importOnboardingProjects({ dirs: [sb.repoB], depth: "roles-only" }, { files: sb.files });
     expect(r1.ok).toBe(true);
-    expect(r1.rolesCreated).toBe(1);
+    expect(r1.job?.status).toBe("running");
+    expect((await waitImport()).rolesCreated).toBe(1);
     expect(llmCalls).toBe(0);
     const savedCfg = JSON.parse(readFileSync(sb.files.overrideFile, "utf8"));
     expect(savedCfg.architecture.allowedRoots).toContain(sb.repoB);
@@ -174,11 +182,8 @@ describe("V4 Onboarding backend", () => {
     // 2) distill：后台提炼初始 README、候选记忆（走人工晋升门）与日志
     const r2 = await importOnboardingProjects({ dirs: [sb.repoA], depth: "distill" }, { files: sb.files });
     expect(r2.ok).toBe(true);
-    for (let i = 0; i < 40; i++) {
-      const cur = await scanOnboardingState();
-      if (cur.job.status === "done") break;
-      await Bun.sleep(15);
-    }
+    expect((await waitImport()).status).toBe("done");
+    expect(readImportedSessions(sb.data).map(s => [s.id, s.projectDir])).toEqual([["agy:1", sb.repoA]]);
     expect(llmCalls).toBe(1);
     expect(listRoles().map((r) => r.primaryProject).sort()).toEqual(["api-gateway", "web-portal"]);
 
@@ -193,8 +198,102 @@ describe("V4 Onboarding backend", () => {
       expect(cands.candidates[0]?.text).toContain("30s 并发幂等窗口");
     }
 
+    expect(onboardingProgress().job.logsWritten).toBe(0);
+    importOnboardingProjects({ dirs: [sb.repoA], depth: "full" }, { files: sb.files });
+    expect((await waitImport()).logsWritten).toBe(1);
+    importOnboardingProjects({ dirs: [sb.repoA], depth: "full", requestId: "explicit-new-import" }, { files: sb.files });
+    expect((await waitImport()).logsWritten).toBe(0);
+    expect(llmCalls).toBe(2);
+    expect(readImportedSessions(sb.data).length).toBe(1);
     const logFiles = readdirSync(join(sb.vault, "projects", "api-gateway", "log"));
     expect(logFiles.length).toBe(1);
+  });
+
+  test("落盘并响应在任何扫描或建角色之前；并发确认共用任务，daemon 重启可恢复", async () => {
+    const sb = createSandbox();
+    let release!: () => void;
+    const scanner = new Promise<void>((ok) => { release = ok; });
+    let reads = 0;
+    useOnboardingForTest({
+      dataDir: () => sb.data, identityOf: (dir) => sb.idMap.get(dir) ?? null,
+      listObserved: async () => { reads++; await scanner; return []; },
+    });
+    const statuses: string[] = [];
+    let afterFirstProject = "";
+    startOnboardingImports(job => {
+      statuses.push(job.status);
+      if (job.doneProjects === 1) afterFirstProject = readFileSync(join(sb.data, "onboarding.json"), "utf8");
+    }, { files: sb.files });
+    const input = { dirs: [sb.repoA, sb.repoB], depth: "roles-only" };
+    const result = importOnboardingProjects(input, { files: sb.files });
+    expect(result.status).toBe(202);
+    expect(onboardingProgress().state.completedAt).toBeTruthy();
+    expect(reads).toBe(0);
+    expect(listRoles()).toHaveLength(0);
+    expect(JSON.parse(readFileSync(sb.files.overrideFile, "utf8")).architecture.allowedRoots).not.toContain(sb.repoA);
+    const parallel = { ...input, requestId: "other-window" };
+    expect(importOnboardingProjects(parallel, { files: sb.files }).job?.id).toBe(result.job?.id);
+    expect(importOnboardingProjects(input, { files: sb.files }).job?.id).toBe(result.job?.id);
+    expect(importOnboardingProjects({ dirs: [sb.repoA], depth: "roles-only" }).status).toBe(409);
+    release();
+    expect((await waitImport()).doneProjects).toBe(2);
+    expect(statuses.filter(s => s === "running").length).toBeGreaterThan(1);
+    expect(statuses.at(-1)).toBe("done");
+    const replay = importOnboardingProjects(input, { files: sb.files });
+    expect(replay.status).toBe(200);
+    expect(replay.job?.id).toBe(result.job?.id);
+    expect(reads).toBe(1);
+    expect(importOnboardingProjects(parallel, { files: sb.files }).job?.status).toBe("done");
+    // A directory that was already finished may no longer exist, or the user may
+    // have revoked authorization while the daemon was stopped.
+    sb.idMap.delete(sb.repoA);
+    writeFileSync(sb.files.overrideFile, JSON.stringify({ architecture: { allowedRoots: [sb.repoB] } }));
+    writeFileSync(join(sb.data, "onboarding.json"), afterFirstProject);
+    startOnboardingImports(() => {}, { files: sb.files });
+    expect((await waitImport()).status).toBe("done");
+    expect(JSON.parse(readFileSync(sb.files.overrideFile, "utf8")).architecture.allowedRoots).toEqual([sb.repoB]);
+    expect(listRoles()).toHaveLength(2);
+  });
+
+  test("重试沿用已生成的记忆计划，即使仓库在两轮之间已改变", async () => {
+    const sb = createSandbox();
+    const logDir = join(sb.vault, "projects", "api-gateway", "log");
+    let llmCalls = 0;
+    useOnboardingForTest({
+      dataDir: () => sb.data, identityOf: (dir) => sb.idMap.get(dir) ?? null,
+      listObserved: async () => [], extractTexts: async () => [],
+      llmDistill: async () => {
+        llmCalls++;
+        rmSync(logDir, { recursive: true });
+        symlinkSync(sb.root, logDir);
+        return { overview: "原项目概况", logs: [{ title: "导入", solution: "原始日志" }] };
+      },
+    });
+    const input = { dirs: [sb.repoA], depth: "full" };
+    importOnboardingProjects(input, { files: sb.files });
+    expect((await waitImport()).status).toBe("error");
+    unlinkSync(logDir);
+    mkdirSync(logDir);
+    const outside = join(sb.root, "outside.md");
+    writeFileSync(outside, "untouched");
+    const monthFile = join(logDir, fmt(new Date(), "date").slice(0, 7) + ".md");
+    symlinkSync(outside, monthFile);
+    importOnboardingProjects(input, { files: sb.files });
+    expect((await waitImport()).status).toBe("error");
+    expect(readFileSync(outside, "utf8")).toBe("untouched");
+    unlinkSync(monthFile);
+    const readme = join(sb.vault, "projects", "api-gateway", "README.md");
+    unlinkSync(readme);
+    symlinkSync(outside, readme);
+    importOnboardingProjects(input, { files: sb.files });
+    expect((await waitImport()).status).toBe("error");
+    expect(readFileSync(outside, "utf8")).toBe("untouched");
+    unlinkSync(readme);
+    writeFileSync(join(sb.repoA, "README.md"), "Changed after interruption");
+    importOnboardingProjects(input, { files: sb.files });
+    expect((await waitImport()).status).toBe("done");
+    expect(llmCalls).toBe(1);
+    expect(readFileSync(join(logDir, readdirSync(logDir)[0]!), "utf8")).toContain("原始日志");
   });
 
   test("所有写操作路由均受 HUMAN_ONLY 保护，拒绝后台 agent 自调", async () => {

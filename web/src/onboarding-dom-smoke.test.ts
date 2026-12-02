@@ -51,7 +51,7 @@ beforeAll(async () => {
         ok: true,
         rolesCreated: body?.dirs?.length || 1,
         rolesExisting: 0,
-        job: { id: "j1", status: "done", depth: body?.depth || "distill", totalProjects: 1, doneProjects: 1, rolesCreated: 1, rolesExisting: 0, candidatesCreated: 2, logsWritten: 1, currentProject: "", message: "已完成 1 个项目的记忆沉淀" },
+        job: { id: "j1", status: "running", depth: body?.depth || "distill", totalProjects: 1, doneProjects: 1, rolesCreated: 1, rolesExisting: 0, candidatesCreated: 2, logsWritten: 1, currentProject: "", message: "已完成 1 个项目的记忆沉淀" },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
@@ -93,13 +93,31 @@ test("全新空库首屏自动展开引导卡，支持切换沉淀深度并导�
   await act(async () => { submitBtn.click(); await flush(30); });
 
   const imp = calls.find((c) => c.url === "/api/onboarding/import");
-  expect(imp?.body).toEqual({ dirs: ["/Users/dev/workspace/api-gateway"], depth: "full" });
+  expect(imp?.body).toMatchObject({ requestId: expect.any(String), dirs: ["/Users/dev/workspace/api-gateway"], depth: "full" });
 
-  // 点「跳过，直接开始」可收起为紧凑卡片
-  const skipBtn = root.querySelector('[data-act="dismiss-onboarding"]') as HTMLElement;
-  await act(async () => { skipBtn.click(); await flush(20); });
+  expect(root.querySelector(".nx-ob-card")).toBeNull();
   expect(root.querySelector(".nx-welcome-card")).not.toBeNull();
-  expect(calls.some((c) => c.url === "/api/onboarding/dismiss")).toBe(true);
+  expect(calls.some((c) => c.url === "/api/onboarding/dismiss")).toBe(false);
+  const { onboardingJob, receiveOnboardingJob } = await import("./onboarding/progress.ts");
+  const { ImportProgress } = await import("./onboarding/ImportProgress.tsx");
+  await act(() => render(h(ImportProgress, {}), root));
+  expect(root.querySelector("progress")).not.toBeNull();
+  await act(() => receiveOnboardingJob({ ...onboardingJob.value!, status: "done" }));
+  expect(root.querySelector("progress")).toBeNull();
 
   render(null, root);
+});
+
+test("SSE 重连时只收到另一批导入的完成帧，角色和已打开的旁观列表仍会刷新", async () => {
+  const { onboardingJob, receiveOnboardingJob } = await import("./onboarding/progress.ts");
+  const { ccSessions } = await import("./observe/store.ts");
+  ccSessions.value = [];
+  onboardingJob.value = null;
+  receiveOnboardingJob({
+    id: "missed-import", status: "done", depth: "roles-only", totalProjects: 1, doneProjects: 1,
+    rolesCreated: 1, rolesExisting: 0, candidatesCreated: 0, logsWritten: 0, currentProject: "", message: "",
+  });
+  await flush(20);
+  expect(calls.some((c) => c.url === "/api/roles")).toBe(true);
+  expect(calls.some((c) => c.url === "/api/cc/sessions")).toBe(true);
 });

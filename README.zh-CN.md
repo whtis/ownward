@@ -14,6 +14,8 @@
 
 ## 3 分钟跑起来
 
+**macOS 14 及以上 · Apple Silicon**　[下载 Ownward 桌面端（DMG）](https://github.com/whtis/ownward/releases/latest/download/Ownward-macOS-arm64.dmg)。将 Ownward 拖进「应用程序」并打开，窗口会显示本机服务的初始化进度，随后进入首次引导。如 macOS 拦截未经公证的安装包，请先核对发行页的 SHA-256，再到「系统设置 → 隐私与安全性」中点「仍要打开」。
+
 **真正开箱即用**：
 - **不绑定单一引擎**：本机只需登录 **Antigravity (`agy`)**、**Claude Code (`claude`)**、**Codex (`codex`)** 或 **CodeBuddy** 中的**任意一个**即可直接运行（运行时自动探测可用 CLI；即使暂未安装 CLI 也能先启动工作台）。
 - **零手工预配**：自动补装 [Bun](https://bun.sh)、构建前端、跟随系统语言与本地时区生成 `config.json`，并在 `~/Documents/ownward-vault/` 初始化纯 Markdown 记忆库。
@@ -22,14 +24,13 @@
 git clone https://github.com/whtis/ownward.git
 cd ownward
 ./install.sh
-open http://127.0.0.1:4517
 ```
 
 <details>
 <summary>Linux / 前台模式与多端可选入口（macOS 原生壳 · iOS · Android · CLI）</summary>
 
 - **Linux / 前台模式（跳过 `launchd`）**：执行 `./install.sh --no-launchd && bun run daemon`，并在另一终端启动独立执行器 `bun src/runner/entry.ts`。
-- **macOS 原生桌面窗口**：执行 `clients/macos/build.sh --install` 一键生成零依赖的 `~/Applications/Ownward.app`。
+- **macOS 源码安装**：`./install.sh` 启动服务后会打开 Ownward.app。使用 `./install.sh --browser` 可打开浏览器版。
 - **Android / iOS 四标签客户端**：Android 可在 [GitHub Releases](https://github.com/whtis/ownward/releases) 下载签名 APK，iOS 按 [clients/ios/README.md](clients/ios/README.md) 使用 Xcode 编译。在工作台「设置 → 系统」将 `dashboard.listen` 设为 `"all"` 生成 `data/secrets/api-token.txt`，通过 Tailscale 或 TLS 接入即可配对（详见 [远程访问指南](docs/remote-access.md)）。
 - **`own` 命令行直派**：
   ```bash
@@ -85,7 +86,7 @@ bun install --frozen-lockfile && ./verify.sh
 ```
 
 - **架构与代码地图**：[ARCHITECTURE.md](ARCHITECTURE.md) · [SELF.md](SELF.md)
-- **配置与飞书 / GitHub / Gmail 连接器**：[AGENTS.md](AGENTS.md) · [远程访问指南](docs/remote-access.md)
+- **配置与飞书 / GitHub / Gmail 连接器**：[配置手册](docs/configuration.md) · [远程访问指南](docs/remote-access.md)
 - **零样板插件开发示例**：[examples/plugins/oncall-triage](examples/plugins/oncall-triage)
 - **原生客户端构建**：[macOS](clients/macos/README.md) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
 - **变更记录与贡献指南**：[CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)

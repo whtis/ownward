@@ -18,7 +18,7 @@
 
 token 必须匹配实际 Session 和当前事项，且输入权仍归 Ownward。只有活跃的 start-run/resume-run/send-input 能派工；控制命令不构成授权轮次。consult 只读轮、跨 work/private、范围缺失的历史任务、来源角色已归档或改归属均不派工。目标目录按真实路径核对 allowedRoots；没有 dirs 的角色只用自己的内部工作区。角色主会话开出的子任务默认使用 full-access，仍受 `architecture.allowFullAccess` 总闸保护；普通协作任务继续采用 workspace 权限。非 Git 子任务也使用任务级 cwd，位于 ~/.ownward/workspaces/<运行时命名空间>，不会从源码 checkout/data 继承 Ownward 的仓库、AGENTS 或 Git 证据。
 
-协作最多三层、每个 root 最多十六个保留的协作任务、目标角色最多三个在办事项，不交回已有上游角色。请求去重在同 root 串行区完成，目标角色与主助手派工共享角色锁。在实际取得锁后重新核对原 commandId/runId 和输入权，父轮次停止、切换或释放输入权后排队请求不再开工。
+协作最多三层、每个 root 最多十六个保留的协作任务，不交回已有上游角色。请求去重在同 root 串行区完成，目标角色与主助手派工共享角色锁。在实际取得锁后重新核对原 commandId/runId 和输入权，父轮次停止、切换或释放输入权后排队请求不再开工。
 
 ## 回报与继续工作
 
@@ -37,6 +37,6 @@ token 必须匹配实际 Session 和当前事项，且输入权仍归 Ownward。
 - `./verify.sh` 七项全部通过：3181 个 Bun 测试、服务/API 冒烟、前端构建及类型检查、55 份契约形状与 16 份 payload 比对。首屏 JS gzip 88320 B，在现有 88 KiB 预算内。
 - Android `WorkModelTest` 与 `PayloadDecodeTest`：21 项通过；iOS 对应两组用实际源文件组成临时 SwiftPM 包，在 macOS 上执行：22 项通过。两端与 web 使用相同的“有父折子、筛选缺父保留子”预期表。未制作或安装移动端发行包。
 - 本机 Google Chrome 在 1440 px 和 390 px 检查摘要及展开视图，未发现脚本异常；协作摘要位于对话滚动区之外，默认跟随最新消息也不会藏掉入口。组件回归验证子事项跳转、失败回报展开与链接过滤。
-- 独立只读评审已通过。排队后取消授权、跨 root 并发限额、PR 重试保留新消息、scratch 工作区继承宿主 Git、聚合卡污染自身状态等发现均已修复并补回归。
+- 独立只读评审已通过。排队后取消授权、跨 root 并发派工、PR 重试保留新消息、scratch 工作区继承宿主 Git、聚合卡污染自身状态等发现均已修复并补回归。
 
 模型执行集成使用桩 Provider；真实 Claude Code + Anthropic 兼容网关的模型生成尚未端到端联调。未恢复旧生产服务，未启用或迁移现有自动化，未推送或发布。

@@ -2,6 +2,7 @@
 // 会话正文落在 ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl，
 // 元数据（workspace / title / status / 子代理层级）落在 ~/.gemini/antigravity-cli/conversation_summaries.db，
 // 活跃占用锁在 ~/.gemini/antigravity-cli/presence/<id>.lock（flock 独占锁，进程活着即持锁、退出即释锁）。
+import { observationWindow } from "./observation-window.ts";
 import { Database } from "bun:sqlite";
 import { dlopen, FFIType } from "bun:ffi";
 import { closeSync, existsSync, openSync, readSync, readdirSync, statSync, type Stats } from "fs";
@@ -565,27 +566,9 @@ function agyToolBrief(input: Record<string, unknown>): string {
 }
 
 /** 按字节增量读 agy transcript.jsonl，与 CC / Codex 旁观语义一致 */
-export function readAgyMessages(path: string, after = 0): { messages: CcMessage[]; offset: number; truncated: boolean } {
-  const size = statSync(path).size;
-  if (size < after) after = 0;
-  let from = after;
-  let truncated = false;
-  const CAP = 256 * 1024;
-  if (from === 0 && size > CAP) { from = size - CAP; truncated = true; }
-  if (from >= size) return { messages: [], offset: size, truncated: false };
-
-  let text = readBytes(path, from, size - from);
-  let skip = 0;
-  if (truncated) {
-    const nl = text.indexOf("\n");
-    if (nl === -1) return { messages: [], offset: from, truncated: true };
-    skip = nl + 1;
-    text = text.slice(skip);
-  }
-  const lastNl = text.lastIndexOf("\n");
-  const consumed = lastNl === -1 ? 0 : lastNl + 1;
-  const offset = from + skip + consumed;
-
+export function readAgyMessages(path: string, after = 0, before?: number, fullText = false) {
+  const { text, offset, start, skipped } = observationWindow(path, after, before);
+  const truncated = after === 0 && start > 0;
   const messages: CcMessage[] = [];
   let fullByStep: Map<number, string> | null = null;
   const resolveContent = (e: any): string => {
@@ -596,18 +579,18 @@ export function readAgyMessages(path: string, after = 0): { messages: CcMessage[
     }
     return typeof e?.content === "string" ? e.content : "";
   };
-  for (const line of text.slice(0, consumed).split("\n")) {
+  for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let e: any;
     try { e = JSON.parse(line); } catch { continue; }
     const ts = typeof e?.created_at === "string" ? e.created_at : undefined;
     if (e?.type === "USER_INPUT" && typeof e.content === "string") {
       const value = unwrapAgyUserContent(resolveContent(e));
-      if (value) messages.push({ role: "user", text: value.slice(0, 32_000), ...(ts ? { ts } : {}) });
+      if (value) messages.push({ role: "user", text: fullText ? value : value.slice(0, 32_000), ...(ts ? { ts } : {}) });
     } else if (e?.type === "PLANNER_RESPONSE") {
       const content = resolveContent(e);
       if (content.trim()) {
-        messages.push({ role: "assistant", text: content.trim().slice(0, 32_000), ...(ts ? { ts } : {}) });
+        messages.push({ role: "assistant", text: fullText ? content.trim() : content.trim().slice(0, 32_000), ...(ts ? { ts } : {}) });
       }
       if (Array.isArray(e.tool_calls)) {
         for (let idx = 0; idx < e.tool_calls.length; idx++) {
@@ -631,7 +614,8 @@ export function readAgyMessages(path: string, after = 0): { messages: CcMessage[
       if (errText.trim()) messages.push({ role: "system", name: "error", text: `⚠️ ${errText.trim().slice(0, 300)}`, ...(ts ? { ts } : {}) });
     }
   }
-  return { messages, offset, truncated };
+  if (skipped) messages.push({ role: "system", name: "warning", text: "单条记录过大，已跳过" });
+  return { messages, offset, truncated, ...(truncated ? { before: start } : {}) };
 }
 
 export function clearAgyListCache(): void {

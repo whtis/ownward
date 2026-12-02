@@ -1,20 +1,28 @@
-// V4 半屏三元组引擎选择面板（Provider × Model × Thinking Depth）：
-// 同一组件服务两处作用域，文案严格区分：
-// 1) 主对话顶栏「派发默认」：读写 /api/engine/active（支持「跟随角色」Auto + AGY / Claude / Codex / CodeBuddy）；
-// 2) 任务会话详情顶栏「本会话」：复用 handoffBlockReason 与 /api/dev/handoff 实现会话内换模型或跨引擎接力。
 import SwiftUI
 
 enum EngineSheetMode {
-    case globalDefault(current: ActiveEngineResponse?, onApplied: (ActiveEngineResponse) -> Void)
+    case draft(current: ActiveEngineSpec?, onApplied: (ActiveEngineSpec?) -> Void)
     case session(state: AgentState, store: TaskSessionStore)
 }
 
-func globalEnginePillLabel(_ active: ActiveEngineResponse?) -> String {
-    guard let a = active else { return tr("派发默认", "Default") }
-    let p = a.activeEngine.provider
-    if p.isEmpty { return tr("派发默认 · 跟随角色", "Default · Auto") }
-    let m = a.activeEngine.model.isEmpty ? p : a.activeEngine.model
-    return tr("派发默认 · \(m)", "Default · \(m)")
+struct DraftEnginePicker: View {
+    let client: OwnwardClient
+    @Binding var selection: ActiveEngineSpec?
+    @State private var presented = false
+
+    var body: some View {
+        Button {
+            presented = true
+        } label: {
+            Label(selection.map { $0.model.isEmpty ? $0.provider : $0.model } ?? tr("默认模型", "Default model"), systemImage: "cpu")
+                .font(.owLabelS).lineLimit(1)
+        }
+        .buttonStyle(.borderless)
+        .sheet(isPresented: $presented) {
+            EngineTupleSheet(client: client, mode: .draft(current: selection, onApplied: { selection = $0 }))
+                .presentationDetents([.medium, .large])
+        }
+    }
 }
 
 struct EngineTupleSheet: View {
@@ -30,13 +38,12 @@ struct EngineTupleSheet: View {
     @State private var codexEffortsByModel: [String: [String]] = [:]
     @State private var agyEffortsByModel: [String: [String]] = [:]
     @State private var enabledProviders: [String: Bool] = [:]
-    @State private var resolvedFallbackLabel: String = ""
     @State private var saving = false
     @State private var confirmUnknown = false
     @State private var errorMsg: String?
 
-    private var isGlobal: Bool {
-        if case .globalDefault = mode { return true }
+    private var isDraft: Bool {
+        if case .draft = mode { return true }
         return false
     }
 
@@ -51,8 +58,8 @@ struct EngineTupleSheet: View {
 
     private var providerChoices: [(key: String, label: String)] {
         var list: [(String, String)] = []
-        if isGlobal {
-            list.append(("", tr("跟随角色", "Auto")))
+        if isDraft {
+            list.append(("", tr("默认", "Default")))
         }
         let core: [(String, String)] = [
             ("agy", "AGY"),
@@ -60,11 +67,11 @@ struct EngineTupleSheet: View {
             ("codex", "Codex"),
         ]
         for (k, lbl) in core {
-            if enabledProviders[k] != false || provider == k || (!isGlobal && currentSessionProvider == k) {
+            if enabledProviders[k] != false || provider == k || (!isDraft && currentSessionProvider == k) {
                 list.append((k, lbl))
             }
         }
-        if enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isGlobal && currentSessionProvider == "codebuddy") {
+        if enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isDraft && currentSessionProvider == "codebuddy") {
             list.append(("codebuddy", "CodeBuddy"))
         }
         return list
@@ -96,7 +103,7 @@ struct EngineTupleSheet: View {
     }
 
     private var allowEmptyModelEffort: Bool {
-        if isGlobal { return true }
+        if isDraft { return true }
         return provider == currentSessionProvider
     }
 
@@ -107,11 +114,8 @@ struct EngineTupleSheet: View {
 
     private var isNoop: Bool {
         switch mode {
-        case .globalDefault(let cur, _):
-            guard let cur else { return false }
-            return cur.activeEngine.provider == provider
-                && cur.activeEngine.model == (provider.isEmpty ? "" : model)
-                && cur.activeEngine.effort == (provider.isEmpty ? "" : effort)
+        case .draft(let cur, _):
+            return (cur ?? .defaultValue) == ActiveEngineSpec(provider: provider, model: model, effort: effort)
         case .session(let s, _):
             return sessionConfigIsNoop(
                 currentProvider: agentProvider(s),
@@ -129,8 +133,8 @@ struct EngineTupleSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(
-                        isGlobal
-                            ? tr("作用于新派发与主助手路由，不改变已在跑会话。", "Applies to new dispatches & routing; running sessions keep their engine.")
+                        isDraft
+                            ? tr("仅用于这次发送。", "Applies to this message.")
                             : tr("仅调整当前会话（保留有界上下文接力）。", "Applies to this session only (retains bounded context).")
                     )
                     .font(.owBodyS)
@@ -159,21 +163,7 @@ struct EngineTupleSheet: View {
                         }
                     }
 
-                    if provider.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(tr("跟随角色配置", "Follow role configuration"))
-                                .font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text)
-                            Text(tr("派发时优先采用目标角色自身的引擎与模型；角色未专门指定时走系统兜底。", "Uses each role's configured engine & model first, falling back to system defaults."))
-                                .font(.owBodyS).foregroundStyle(OW.textDim)
-                            if !resolvedFallbackLabel.isEmpty {
-                                Text(tr("当前兜底：\(resolvedFallbackLabel)", "Current fallback: \(resolvedFallbackLabel)"))
-                                    .font(.owLabelS).foregroundStyle(OW.accent)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
-                    } else {
+                    if !provider.isEmpty {
                         // 2. Model 选择
                         let models = modelsFor(provider)
                         VStack(alignment: .leading, spacing: 8) {
@@ -236,7 +226,7 @@ struct EngineTupleSheet: View {
                 .padding(16)
             }
             .background(OW.bg)
-            .navigationTitle(isGlobal ? tr("新派发默认引擎", "Dispatch default engine") : tr("本会话引擎配置", "Session engine"))
+            .navigationTitle(isDraft ? tr("本次发送的引擎", "Message engine") : tr("本会话引擎配置", "Session engine"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -251,7 +241,7 @@ struct EngineTupleSheet: View {
     private var ctaTitle: String {
         if saving { return tr("应用中…", "Applying…") }
         if confirmUnknown { return tr("理解风险，继续切换", "Understand risk & continue") }
-        if isGlobal { return tr("设为派发默认", "Set as dispatch default") }
+        if isDraft { return tr("用于本次发送", "Use for this message") }
         return provider == currentSessionProvider
             ? tr("应用到本会话", "Apply to session")
             : tr("切换引擎并接力", "Switch engine & relay")
@@ -310,7 +300,7 @@ struct EngineTupleSheet: View {
             effort = ""
             return
         }
-        if isGlobal {
+        if isDraft {
             model = ""
             effort = ""
         } else if next == currentSessionProvider, let s = sessionState {
@@ -327,18 +317,10 @@ struct EngineTupleSheet: View {
 
     private func bootstrap() async {
         switch mode {
-        case .globalDefault(let cur, _):
-            if let cur {
-                provider = cur.activeEngine.provider
-                model = cur.activeEngine.model
-                effort = cur.activeEngine.effort
-                resolvedFallbackLabel = [cur.resolved.provider, cur.resolved.model].filter { !$0.isEmpty }.joined(separator: " · ")
-            } else if let fresh = try? await client.activeEngine(), fresh.ok {
-                provider = fresh.activeEngine.provider
-                model = fresh.activeEngine.model
-                effort = fresh.activeEngine.effort
-                resolvedFallbackLabel = [fresh.resolved.provider, fresh.resolved.model].filter { !$0.isEmpty }.joined(separator: " · ")
-            }
+        case .draft(let cur, _):
+            provider = cur?.provider ?? ""
+            model = cur?.model ?? ""
+            effort = cur?.effort ?? ""
         case .session(let s, _):
             provider = agentProvider(s)
             model = s.model ?? ""
@@ -388,25 +370,9 @@ struct EngineTupleSheet: View {
         errorMsg = nil
 
         switch mode {
-        case .globalDefault(_, let onApplied):
-            do {
-                let res = try await client.setActiveEngine(
-                    provider: provider,
-                    model: provider.isEmpty ? "" : model,
-                    effort: provider.isEmpty ? "" : effort
-                )
-                if !res.ok {
-                    Haptics.error()
-                    errorMsg = res.msg.isEmpty ? tr("保存失败", "Failed to save") : res.msg
-                    return
-                }
-                Haptics.success()
-                onApplied(res)
-                dismiss()
-            } catch {
-                Haptics.error()
-                errorMsg = error.userMessage
-            }
+        case .draft(_, let onApplied):
+            onApplied(provider.isEmpty ? nil : ActiveEngineSpec(provider: provider, model: model, effort: effort))
+            dismiss()
 
         case .session(let s, let store):
             let curProv = agentProvider(s)

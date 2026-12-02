@@ -46,7 +46,7 @@ export function observeRows(list: CcSessionMeta[], tasks: Parameters<typeof exte
   return externalSessions(list, tasks).map((s): AllRow => ({
     key: `cc:${s.id}`, kind: "cc", title: s.title || s.project || s.id, who: s.project || "?", project: s.project, lastAt: s.mtime || 0,
     tone: s.active ? "run" : "", status: s.active ? "正在写入" : "外部会话，只读旁观",
-    tag: s.kind === "codex" ? "旁观 · codex" : s.kind === "agy" ? "旁观 · agy" : "旁观", live: s.active, cwd: s.cwd,
+    tag: s.kind === "codex" ? "旁观 · codex" : s.kind === "agy" ? "旁观 · agy" : "旁观 · Claude Code", live: s.active, cwd: s.cwd,
   }));
 }
 

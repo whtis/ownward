@@ -12,7 +12,7 @@ export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "not
 export type PalTarget = { route: Partial<Route> } | { action: string } | { href: string };
 export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
 
-export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["sources", "来源"], ["notes", "笔记"], ["settings", "设置"]];
+export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["notes", "笔记"], ["plugins", "插件"], ["settings", "设置"]];
 export const ACTIONS: [string, string][] = [["new", "新建"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
 
 type Tr = (k: string, ...a: Array<string | number>) => string;
@@ -23,6 +23,8 @@ export function localItems(p: { sections: readonly { id: string; label: string; 
   const out: PalItem[] = [];
   for (const [tab, name] of PAGES) out.push({ key: `page:${tab}`, group: "page", label: t("去 · {0}", t(name)), hint: t("页面"), target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}) } } });
   out.push({ key: "page:calendar", group: "page", label: t("去 · {0}", t("日历")), hint: t("今日"), target: { route: { ...TODAY_CALENDAR, item: null } } });
+  out.push({ key: "page:portfolio", group: "page", label: t("去 · {0}", t("资产总览")), hint: t("插件"), target: { route: { tab: "plugins", item: "portfolio" } } });
+  out.push({ key: "page:sources", group: "page", label: t("去 · {0}", t("消息与外部会话")), hint: t("插件"), target: { route: { tab: "plugins", item: "sources" } } });
   for (const s of p.sections) out.push({ key: `set:${s.id}`, group: "page", label: t("设置 · {0}", t(s.label)), hint: t(s.desc), target: { route: { tab: "settings", item: s.id } } });
   for (const [a, name] of ACTIONS) out.push({ key: `act:${a}`, group: "action", label: t(name), hint: t("动作"), target: { action: a } });
   for (const w of p.work) out.push({ key: `item:${w.id}`, group: "item", label: w.title || w.id, hint: [w.who?.roleName || w.who?.project, w.reason].filter(Boolean).join(" · "), target: { route: { tab: "work", item: w.id } } });

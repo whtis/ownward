@@ -219,18 +219,25 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
 
   test("adoptSessionCandidate 支持外部 agy 会话建卡为 agy-bg 并保持幂等", async () => {
     const root = fresh("ownward-adopt-agy-");
-    const cwd = join(root, "repo");
-    mkdirSync(cwd, { recursive: true });
+    const repo = join(root, "repo"), checkout = join(root, "linked"), cwd = join(checkout, "subdir");
+    const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args]).exitCode).toBe(0);
+    git("init", "-q", repo);
+    git("-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "commit", "-q", "--allow-empty", "-m", "fixture");
+    git("-C", repo, "worktree", "add", "-q", "--detach", checkout, "HEAD");
+    mkdirSync(cwd);
     const q = (v: unknown) => JSON.stringify(v);
     const script = [
       `const {adoptSessionCandidate}=await import(${q(join(process.cwd(), "src/dev-routes.ts"))});`,
       `const {loadTasks}=await import(${q(join(process.cwd(), "src/dispatch.ts"))});`,
       `const {SessionRepository}=await import(${q(join(process.cwd(), "src/sessions/repository.ts"))});`,
+      `const {useVaultForTest,createRole}=await import(${q(join(process.cwd(), "src/roles.ts"))});`,
+      `useVaultForTest(${q(join(root,"vault"))},[""]);`,
+      `const role=createRole({id:"owner-test",type:"project",name:"test Owner",primaryProject:"repo",projects:["repo"],dirs:[${q(repo)}],scope:""});if(!role.ok)throw new Error(role.msg);`,
       `const base={provider:"agy",nativeId:"conv-agy-adopt-1",cwd:${q(cwd)},project:"repo"};`,
-      `const first=await adoptSessionCandidate({...base,title:"接管外部 agy"});`,
+      `const [first,concurrent]=await Promise.all([adoptSessionCandidate({...base,title:"接管外部 agy"}),adoptSessionCandidate({...base,title:"并发接管"})]);`,
       `const second=await adoptSessionCandidate({...base,title:"重复接管 agy"});`,
       `const sess=new SessionRepository(${q(root)}).getByTaskId(first.id);`,
-      `console.log(JSON.stringify({first,second,ids:loadTasks().map(t=>t.id),sess}));`,
+      `console.log(JSON.stringify({first,second,concurrent,ids:loadTasks().map(t=>t.id),sess}));`,
     ].join("");
     const proc = Bun.spawn([process.execPath, "--eval", script], {
       cwd: process.cwd(),
@@ -242,7 +249,9 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
     const r = JSON.parse(out.trim().split("\n").at(-1)!);
     expect(r.first.mode).toBe("agy-bg");
     expect(r.first.kind).toBe("adopted");
+    expect(r.first.roleId).toBe("owner-test");
     expect(r.second.id).toBe(r.first.id);
+    expect(r.concurrent.id).toBe(r.first.id);
     expect(r.ids).toEqual([r.first.id]);
     expect(r.sess).toMatchObject({ providerId: "agy", nativeRef: "conv-agy-adopt-1", control: "ownward" });
   });

@@ -298,9 +298,21 @@ export PATH="$launch_path"
 PROD="$PROD"
 BUN="$BUN"
 echo "[deferred-promote] waiting for production Runner activeRuns === 0 ..."
-for i in \$(seq 1 180); do
+unknown=0
+while :; do
   active="\$(cd "\$PROD" && "\$BUN" src/runner/health.ts 2>/dev/null | "\$BUN" -e 'try{console.log(JSON.parse(await Bun.stdin.text()).activeRuns.length)}catch{console.log("?")}')"
-  [ "\$active" = "0" ] && break
+  case "\$active" in
+    0) break ;;
+    ''|*[!0-9]*)
+      unknown=\$((unknown + 1))
+      if [ "\$unknown" -ge 180 ]; then
+        echo "[deferred-promote] Runner health unavailable; retry with own stage promote."
+        echo "INSTALL_EXIT 1"
+        exit 1
+      fi
+      ;;
+    *) unknown=0 ;;
+  esac
   sleep 3
 done
 cd "\$PROD" || exit 1

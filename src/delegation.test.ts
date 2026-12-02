@@ -97,14 +97,14 @@ test("同一句用户消息重试复用原回报信封，不因消费或新回�
   expect(() => delegationOutgoing(f.parent, "修改了原话", f.root, "human-message-1")).toThrow("重试");
 });
 
-test("不同主事项同时派给同一角色，共享三个在办上限", async () => {
+test("不同主事项同时派给同一角色，可以开到第四个在办任务", async () => {
   const f = fixture(), secondRoot = task("another-root", "owner-c");
   f.tasks.push(secondRoot, task("busy-1", "owner-b"), task("busy-2", "owner-b"));
   const start = f.deps.start;
   f.deps.start = async (...args) => { await Bun.sleep(10); return start(...args); };
-  const result = await Promise.allSettled([delegateTask(f.caller, input, f.deps), delegateTask({ ...f.caller, mainTask: secondRoot }, input, f.deps)]);
-  expect(result.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-  expect(f.tasks.filter((t) => t.roleId === "owner-b" && t.status === "running")).toHaveLength(3);
+  const result = await Promise.all([delegateTask(f.caller, input, f.deps), delegateTask({ ...f.caller, mainTask: secondRoot }, input, f.deps)]);
+  expect(new Set(result.map((r) => r.task_id)).size).toBe(2);
+  expect(f.tasks.filter((t) => t.roleId === "owner-b" && t.status === "running")).toHaveLength(4);
 });
 
 test("冻结的是完整上下文，重试身份按原始输入校验；新到PR动静保持待投递", () => {

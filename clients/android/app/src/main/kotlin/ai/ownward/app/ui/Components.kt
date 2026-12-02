@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -752,14 +753,21 @@ fun OwnwardComposer(
             color = ownwardColors.Surface2,
             border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
         ) {
-            Row(Modifier.heightIn(min = 52.dp).padding(6.dp), verticalAlignment = Alignment.Bottom) {
+            val actionSize = 48.dp
+            // Use visual lines so a soft wrap moves the controls to the bottom too.
+            var multiline by remember { mutableStateOf(false) }
+            Row(
+                Modifier.padding(6.dp),
+                verticalAlignment = if (multiline) Alignment.Bottom else Alignment.CenterVertically,
+            ) {
                 if (onPickImages != null) IconButton(
                     onClick = onPickImages,
                     enabled = canSend,
+                    modifier = Modifier.size(actionSize),
                 ) { Icon(Icons.Filled.Add, tr("附件", "Attach"), tint = ownwardColors.TextDim) }
                 else Spacer(Modifier.width(8.dp))
                 Box(
-                    Modifier.weight(1f).padding(horizontal = 6.dp, vertical = 9.dp),
+                    Modifier.weight(1f).heightIn(min = actionSize).padding(horizontal = 6.dp, vertical = 9.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     BasicTextField(
@@ -767,6 +775,7 @@ fun OwnwardComposer(
                         onValueChange = onInput,
                         enabled = canSend,
                         maxLines = 6,
+                        onTextLayout = { multiline = it.lineCount > 1 },
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = ownwardColors.Text),
                         cursorBrush = SolidColor(ownwardColors.Accent),
                         modifier = Modifier.fillMaxWidth(),
@@ -786,6 +795,7 @@ fun OwnwardComposer(
                 val still = reduceMotion()
                 AnimatedContent(
                     targetState = mode,
+                    modifier = Modifier.size(actionSize).wrapContentSize(Alignment.Center),
                     transitionSpec = {
                         if (still) androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
                         else (fadeIn(tween(180)) + scaleIn(initialScale = 0.7f, animationSpec = tween(180)))

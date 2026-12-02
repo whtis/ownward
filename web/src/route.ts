@@ -12,7 +12,7 @@
 // 搜索结果、功能节里的「用的模型」只读行、⌘K 设置项都用它。
 import { paneKind } from "./new/route-kinds.ts";
 
-export const TABS = ["work", "today", "roles", "sources", "notes", "settings"] as const;
+export const TABS = ["work", "today", "roles", "notes", "plugins", "settings"] as const;
 export type Tab = (typeof TABS)[number];
 /** 旧三页签的名字：只为向后兼容保留类型（navigate({ view }) 还能编译），parseRoute 永远不会把它放进地址 */
 export const VIEWS = ["conclusion", "chat", "process"] as const;
@@ -47,6 +47,8 @@ function drawerOf(drawer: string | null, view: string | null): DrawerState {
 export function parseRoute(search: string): Route {
   const q = new URLSearchParams(search);
   const tab = q.get("tab");
+  if (tab === "sources") return parseRoute("?tab=plugins&item=sources");
+  if (tab === "portfolio") return parseRoute("?tab=plugins&item=portfolio");
   const item = (q.get("item") || "").trim();
   const turnRaw = q.get("turn");
   const turn = turnRaw !== null && /^\d{1,7}$/.test(turnRaw) ? Number(turnRaw) : null;
@@ -153,11 +155,15 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
  *  回去就是 history.go(-depth)，地址、面板、定位都还原；via = 来处的名字（头部「‹ 主助手」）。刷新 / 直接打开的地址没有来处 */
 export type Whence = { from: Route; depth: number; via: string };
 
-const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: "角色", sources: "来源", notes: "笔记", settings: "设置" };
+const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: "角色", notes: "笔记", plugins: "插件", settings: "设置" };
 const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观", roles: "角色", dir: "新建", draft: "新建", pr: "PR", today: "今日", "role-chat": "角色会话" };
 /** 一个地址叫什么（来处的名字）：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名 */
 export function placeOf(r: Route): string {
-  return r.tab === "work" ? PANE_PLACE[paneKind(r.item) || ""] || "收件箱" : r.todayView === "calendar" ? "日历" : PLACE[r.tab];
+  if (r.tab === "work") return PANE_PLACE[paneKind(r.item) || ""] || "收件箱";
+  if (r.todayView === "calendar") return "日历";
+  if (r.tab === "plugins" && r.item === "sources") return "来源";
+  if (r.tab === "plugins" && r.item === "portfolio") return "资产";
+  return PLACE[r.tab];
 }
 /** 来处是列表里点的行（工作页上普通的一件事 / 没选中）：桌面上列表一直在，不算来处；手机上列表是一页，算 */
 export const WORK_SIDEBAR = "工作列表";

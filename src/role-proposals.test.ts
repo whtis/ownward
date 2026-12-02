@@ -156,6 +156,7 @@ describe("human-confirmed role proposals", () => {
     const firstAttempt = f.stored().attempt;
     expect((await f.confirm()).ok).toBe(false);
     expect(tries).toBe(1);
+    for (const id of ["busy-a", "busy-b", "busy-c"]) f.tasks.push(task(f.root, { id, roleId: f.roles[0].id }));
     expect((await f.confirm({ action: "retry" })).ok).toBe(true);
     expect(f.creates()).toBe(1);
     expect(tries).toBe(2);

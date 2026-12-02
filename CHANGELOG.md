@@ -2,6 +2,14 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.4.0] — 2026-12-02
+
+- Onboarding opens the workbench as soon as your import choices are saved. Follow project owners and session history as they appear in the sidebar.
+- Open **Observe** beside **Status** and **Project** to read local CLI sessions. Project roles also list matching conversations and can take them over.
+- On Apple Silicon, install the macOS app from the DMG. The app starts the local services and opens onboarding in its own window.
+- Web, iOS and Android keep a conversation’s model choice separate from the sidebar default. The Web contact picker opens in the center, and Android aligns the bottom input bar.
+- Plugins share one navigation entry. The portfolio view can be pinned and multiple tasks can run under the same role.
+
 ## [4.3.0] — 2026-12-02
 
 ### Main Assistant, Sidebar & Conversation UI

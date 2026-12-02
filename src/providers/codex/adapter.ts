@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { readRunnerAttachment } from "../../runner/attachments.ts";
 import { AGENT_IMAGE_PROVIDER_LINE_MAX_BYTES, normalizeCodexContentImages } from "../../runner/agent-images.ts";
@@ -24,6 +24,20 @@ const now = () => new Date().toISOString();
 /** codex exec 见 stdin 不是终端就先在 stderr 说这一句（我们给的是 /dev/null，读到 EOF 立刻往下跑）：每轮都有，什么也不说明。
  *  留着它，本轮一失败它就成了唯一的「解释」，真正的退出原因被顶掉（2026-10-17 实撞：exit 143 只剩这一句） */
 const BENIGN_STDERR = /^Reading additional input from stdin\.\.\.[ \t]*\r?(?:\n|$)/gm;
+
+const PROJECT_DOC_BUDGET = 128 * 1024;
+
+function projectDocBudgetArgs(codexHome: string): string[] {
+  try {
+    const config = Bun.TOML.parse(readFileSync(join(codexHome, "config.toml"), "utf8")) as Record<string, unknown>;
+    const budget = config.project_doc_max_bytes;
+    if (typeof budget === "number" && budget >= PROJECT_DOC_BUDGET) return [];
+  } catch (error) {
+    // 不可读或解析失败时交给 CLI 处理原配置，避免误盖更大的值。
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+  }
+  return ["--config", `project_doc_max_bytes=${PROJECT_DOC_BUDGET}`];
+}
 
 export type CodexProviderOptions = { dataRoot?: string; maxInvalidLines?: number; maxStdoutBufferBytes?: number; stderrRingBytes?: number; processExitGraceMs?: number; idleTimeoutMs?: number; interruptGraceMs?: number; deltaFlushMs?: number; deltaMaxBytes?: number };
 export class CodexRunnerProvider implements RunnerProvider {
@@ -90,7 +104,20 @@ export class CodexRunnerProvider implements RunnerProvider {
   private materialize(images: CodexImage[]): { dir?: string; files: string[] } { if (!images.length) return { files: [] }; if (!this.options.dataRoot) throw fail("PROVIDER_INPUT_INVALID", "图片需要 Runner dataRoot"); const root = join(this.options.dataRoot, "runner", "tmp"); mkdirSync(root, { recursive: true, mode: 0o700 }); chmodSync(root, 0o700); const dir = mkdtempSync(join(root, "codex-")); chmodSync(dir, 0o700); const files = images.map((im, i) => { const ext = im.mediaType === "image/jpeg" ? "jpg" : im.mediaType.split("/")[1]!.replace(/[^A-Za-z0-9]/g, "") || "img"; const file = join(dir, `${i}.${ext}`); writeFileSync(file, Buffer.from(readRunnerAttachment(this.options.dataRoot!, im.blob), "base64"), { mode: 0o600 }); return file; }); return { dir, files }; }
   private async *turn(s: Session, c: RunnerCommandRecord, prompt: string, images: CodexImage[]): AsyncIterable<Event> {
     if (s.turn || s.operation) throw fail("PROVIDER_SESSION_BUSY", "Codex session 正在执行"); const q = new Queue(); let complete!: () => void; const completion = new Promise<void>((resolve) => { complete = resolve; }); const t: Turn = { command: c, queue: q, terminal: false, completion, complete, interrupted: false, interrupting: false, timedOut: false, started: false, stderrTail: "", stderrEmitted: false, lastActivityAt: Date.now(), snapshots: new Map(), pendingDelta: "", pendingDeltaBytes: 0 }; s.turn = t;
-    try { const material = this.materialize(images); t.temp = material.dir; const env = { ...this.env }; if (s.options.home.kind === "path") env.CODEX_HOME = s.options.home.path; else delete env.CODEX_HOME; const agentTools = readCodexAgentTools(this.options.dataRoot, s.id); if (agentTools) Object.assign(env, agentTools.env); let proc: Bun.Subprocess; try { proc = Bun.spawn(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, agentTools?.args ?? []), { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }); } catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 Codex CLI"); } t.proc = proc; this.armWatchdog(t); t.outputDone = this.stdout(s, t); t.stderrDone = this.stderr(t); void proc.exited.then(async (code) => { await Promise.allSettled([t.outputDone, t.stderrDone]); this.exited(s, t, code); }); yield* q.iterate(); }
+    try {
+      const material = this.materialize(images);
+      t.temp = material.dir;
+      const env = { ...this.env };
+      if (s.options.home.kind === "path") env.CODEX_HOME = s.options.home.path;
+      else delete env.CODEX_HOME;
+      const agentTools = readCodexAgentTools(this.options.dataRoot, s.id);
+      if (agentTools) Object.assign(env, agentTools.env);
+      const configArgs = [...projectDocBudgetArgs(this.codexHome(s.options)), ...(agentTools?.args ?? [])];
+      const args = buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell);
+      let proc: Bun.Subprocess;
+      try { proc = Bun.spawn(args, { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }); }
+      catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 Codex CLI"); }
+      t.proc = proc; this.armWatchdog(t); t.outputDone = this.stdout(s, t); t.stderrDone = this.stderr(t); void proc.exited.then(async (code) => { await Promise.allSettled([t.outputDone, t.stderrDone]); this.exited(s, t, code); }); yield* q.iterate(); }
     finally { this.clearDeltaTimer(t); clearInterval(t.watchdog); if (t.proc) { const exited = await Promise.race([t.proc.exited.then(() => true), Bun.sleep(this.options.processExitGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc.exited.catch(() => -1); } } if (s.turn === t) s.turn = undefined; this.cleanup(t);
       // 分叉件没被 codex 认领（resume 找不到/没起来）：删掉并退回未分叉态，下一轮 start-run 会重新复制
       if (s.forkCopy) { try { rmSync(s.forkCopy, { force: true }); } catch {} s.forkCopy = undefined; s.nativeRef = undefined; }

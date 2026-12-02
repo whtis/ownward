@@ -39,6 +39,14 @@ describe("全引擎 /mcp/agent 工具注入契约（Claude / Agy ACP / Codex）"
       const disallowed = claude.args[claude.args.indexOf("--disallowedTools") + 1]!;
       for (const tool of [...NO_SHELL_TOOLS, ...EPHEMERAL_CRON_TOOLS]) expect(disallowed).toContain(tool);
 
+      const buddy = readAgentTools(root, "sess-1", "codebuddy")!;
+      expect(buddy.args[buddy.args.indexOf("--tools") + 1]).toBe("Read,Glob,Grep");
+      expect(buddy.args).toContain("--strict-mcp-config");
+      expect(buddy.args).toContain("mcp__ownward__list_roles,mcp__ownward__dispatch_task");
+      expect(buddy.args.join(" ")).not.toContain(secret);
+      writeFileSync(agentToolsFile(root, "ordinary"), JSON.stringify({ url: "http://localhost/mcp", token: secret, kind: "task" }));
+      expect(readAgentTools(root, "ordinary", "codebuddy")).toBeNull();
+
       // 2. Antigravity ACP：生成标准 HTTP MCP Server 描述（走 stdin JSON-RPC 注入，不进 argv）
       const agy = readAgyAgentTools(root, "sess-1")!;
       expect(agy).not.toBeNull();

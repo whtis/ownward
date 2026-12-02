@@ -95,6 +95,7 @@ describe("V4 staging mode in daemon & workbench", () => {
   };
   const shared = [
     "syncPluginShifts",
+    "runPluginMonitorsOnce",
     "runTriage()",
     "shiftService().start()",
     "setTimeout(sweep, 120_000)",

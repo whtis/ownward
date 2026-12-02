@@ -21,10 +21,15 @@
 ```bash
 clients/macos/build.sh             # 构建到 clients/macos/build/Ownward.app
 clients/macos/build.sh --install   # 装到 ~/Applications/Ownward.app 并打开
+clients/macos/build.sh --dmg       # 为当前 CPU 架构构建含后台的拖拽安装包
+clients/macos/smoke-dmg.sh clients/macos/build/Ownward-macOS-arm64.dmg
 ```
 
-只要 Xcode 命令行工具（swiftc、iconutil），零依赖、ad-hoc 签名、本机用。最低 macOS 14。
-版本号 = 根 package.json 的 version；构建号 YYYYMMDDN，按已装的那份当天递增。
+桌面端支持 macOS 14 及以上。源码安装需要 Xcode 命令行工具；打包 DMG 还需要 Bun、Git 和网络。发行前在已脱敏的公开版本检出运行打包命令，脚本从当前提交提取后台源码、按锁文件安装依赖、构建工作台，打入 Bun 和许可证说明。版本取根 package.json，构建号取 Android versionCode。
+
+DMG 内的 Ownward.app 可拖至「应用程序」。第一次打开会在窗口里显示初始化进度，后台按构建号存入 `~/.ownward/desktop/releases`，配置与运行数据分别保存在同级的 `config`、`data` 目录，笔记默认写入 `~/.ownward/vault`。准备就绪后进入 Onboarding。覆盖安装更新的 DMG 时，应用会先排空 Runner，再切换到新版本，沿用原数据。已通过源码安装的用户沿用原服务与其工作台端口。默认使用 ad-hoc 签名；如系统阻止首次打开，可尝试打开一次后进入「系统设置 → 隐私与安全性 → 仍要打开」。
+
+发布者可设置 `OWNWARD_SIGN_IDENTITY` 为 Developer ID Application 签名身份，设置 `OWNWARD_NOTARY_PROFILE` 为 `xcrun notarytool store-credentials` 保存的钥匙串配置名。脚本会等待公证、装订凭证，生成 DMG 和对应的 .sha256 文件。
 
 ## 连哪个 daemon
 

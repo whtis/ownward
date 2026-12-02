@@ -21,19 +21,20 @@ function writeLS(key: string, v: unknown) { try { localStorage.setItem(key, JSON
 
 /** 分组方式：按状态 / 按项目（⌘G 切换；旧缓存值 "role" 自动回退为 "status"） */
 const GROUP_KEY = "ownward-next-work-group";
-export function normalizeGroupMode(v: unknown): GroupMode {
-  return v === "project" ? "project" : "status";
+export type SidebarMode = GroupMode | "observe";
+export function normalizeGroupMode(v: unknown): SidebarMode {
+  return v === "project" || v === "observe" ? v : "status";
 }
-export function readGroupMode(): GroupMode {
-  return readLS(GROUP_KEY, (v): v is GroupMode => v === "status" || v === "project", "status");
+export function readGroupMode(): SidebarMode {
+  return readLS(GROUP_KEY, (v): v is SidebarMode => v === normalizeGroupMode(v), "status");
 }
-export const groupMode = signal<GroupMode>(readGroupMode());
-export function setGroupMode(m: GroupMode) {
+export const groupMode = signal<SidebarMode>(readGroupMode());
+export function setGroupMode(m: SidebarMode) {
   const safe = normalizeGroupMode(m);
   groupMode.value = safe;
   writeLS(GROUP_KEY, safe);
 }
-export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : "status");
+export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : groupMode.value === "project" && v4ShellActive.value ? "observe" : "status");
 
 /** V4 宽侧栏二级折叠组的开合（已完成·更早 / 自动例行 / 各项目组，默认折叠） */
 const SB_OPEN_KEY = "ownward-v4-sb-groups";

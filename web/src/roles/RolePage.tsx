@@ -13,6 +13,7 @@ import { toast } from "../state/toast.ts";
 import { setGroupMode, setSidebarGroupOpen } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
 import type { DevRecentItem } from "../types.ts";
+import { RoleObservations } from "../observe/ObserveSidebar.tsx";
 import { DraftHead } from "../new/Draft.tsx";
 import { api, fullRoles, loadFullRoles, loadRoleDetail, projectTargets, roleTargets } from "./data.ts";
 import { roleKind } from "./model.ts";
@@ -289,6 +290,7 @@ export function RolePage({ id }: { id: string }) {
           </section>
         )}
 
+        {expert && !archived && <RoleObservations roleId={role.id} onOpen={(item) => navigate({ tab: "work", item, drawer: null, turn: null })} />}
         {mine && (
           <section class="nx-rl-block" aria-label={t("会话")}>
             <div class="nx-rl-block-h"><b>{t("会话")}</b>{mine.length > 0 && <span class="nx-tag">{mine.length}</span>}<span class="nx-dim">{t("它接过的任务，点开继续")}</span>
