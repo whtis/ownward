@@ -3,7 +3,6 @@
 import { createHash } from "crypto";
 import type { WorkTask } from "./dispatch.ts";
 import type { Decision } from "./kernel/approval/decision.ts";
-import { pipelineNodes } from "./pipeline.ts";
 import { projectWorkItems, workItemTitle, type WorkSourceRow } from "./work-items.ts";
 
 export interface DevRecentItem {
@@ -29,14 +28,6 @@ export interface DevRecentItem {
   msgs: number;
   userMsgs: number;
   last: string;
-  pipeline?: {
-    status: string;
-    route?: string;
-    note?: string;
-    released?: true;
-    prUrl?: string;
-    nodes: { stage: string; label: string; state: string; n: number; model?: string }[];
-  };
 }
 export type RoleSessionItem = DevRecentItem & { archived: boolean };
 export interface RoleSessionSummary {
@@ -79,7 +70,6 @@ function ordinaryTask(task: WorkTask): boolean {
 /** Uses task metadata only when a newly created task is not in the cached index projection yet. */
 function emptyRow(task: WorkTask): DevRecentItem {
   const provider = task.mode.endsWith("-bg") ? task.mode.slice(0, -3) : "claude";
-  const pl = task.pipeline;
   return {
     id: task.id, project: task.project, title: task.title || String(task.task || "").slice(0, 80), askTitle: workItemTitle(task),
     ...(task.roleId ? { roleId: task.roleId } : {}), ...(task.roleName ? { roleName: task.roleName } : {}),
@@ -87,10 +77,6 @@ function emptyRow(task: WorkTask): DevRecentItem {
     mode: task.mode, backend: provider, providerId: provider, status: task.status, exitCode: task.exitCode,
     uncertain: !!task.uncertain, runnerState: { pending: [], turn: "" }, startedAt: task.startedAt,
     lastAt: Date.parse(task.endedAt || task.startedAt) || 0, msgs: 0, userMsgs: 0, last: "",
-    ...(pl ? { pipeline: { status: pl.status, ...(pl.route ? { route: pl.route } : {}),
-      ...(pl.note ? { note: pl.note.slice(0, 200) } : {}), ...(pl.released ? { released: true as const } : {}),
-      ...(pl.prUrl ? { prUrl: pl.prUrl } : {}),
-      nodes: pipelineNodes(pl).map(({ stage, label, state, n, model }) => ({ stage, label, state, n, ...(model ? { model } : {}) })) } } : {}),
   };
 }
 
@@ -173,11 +159,8 @@ export function queryRoleSessions(input: {
     if (awaitingRunner) summary.pending++;
     else if (running) summary.running++;
     const task = tasks.get(row.id)!;
-    // A pipeline can be between Runner turns, and a new approval can precede the index update.
-    const pipeline = task.pipeline?.status === "running" ? task.pipeline : null;
-    if (!row.archived && !task.mainNoRepo && (awaitingRunner || running || pipeline)) {
-      const stage = pipeline?.runs.at(-1);
-      const activeAt = Math.max(row.lastAt, Date.parse(stage?.endedAt || stage?.startedAt || "") || 0,
+    if (!row.archived && !task.mainNoRepo && (awaitingRunner || running)) {
+      const activeAt = Math.max(row.lastAt,
         ...(pending.get(row.id) ?? []).filter((d) => d.kind !== "signoff").map((d) => Date.parse(d.requestedAt) || 0));
       if (activeAt > (activeAtByRole.get(roleId) ?? -Infinity)) {
         activeAtByRole.set(roleId, activeAt);
@@ -186,21 +169,19 @@ export function queryRoleSessions(input: {
     }
   }
   const attentionRows = visible.filter((row) => !row.archived).map((row) => {
-    const task = tasks.get(row.id)!;
     const humanPending = input.decisions === undefined ? row.runnerState.pending :
       (pending.get(row.id) ?? []).map((d) => ({ toolName: d.kind === "question" ? "AskUserQuestion" : d.kind === "signoff" ? "拍板" : d.subject?.toolName, brief: d.subject?.brief }));
     // Attention is per task, including role-main without any messages yet. No thread/index cap applies.
     // Signoffs participate before the shared work projection drops old completed cards.
-    return { ...row, kind: undefined, pipeline: task.pipeline ? emptyRow(task).pipeline : undefined,
+    return { ...row, kind: undefined,
       runnerState: { ...row.runnerState, pending: humanPending } };
   });
   const attention = projectWorkItems(attentionRows as WorkSourceRow[], null, null, { since: 0, seen: {} }, input.now ?? Date.now());
   for (const card of attention) {
-    if (card.column !== "needs-you" || !(card.pending > 0 || card.acts.includes("retry") || card.acts.includes("released"))) continue;
+    if (card.column !== "needs-you" || !(card.pending > 0)) continue;
     const task = tasks.get(card.id)!, row = rows.get(card.id)!, summary = summaries.get(row.roleId || "")!;
-    const run = task.pipeline?.runs.at(-1);
     const at = (pending.get(card.id) ?? []).map((d) => d.requestedAt).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ||
-      run?.endedAt || run?.startedAt || new Date(row.lastAt || 0).toISOString();
+      new Date(row.lastAt || 0).toISOString();
     const previous = summary.attention;
     summary.attention = { count: (previous?.count ?? 0) + 1,
       ...(previous && (Date.parse(previous.requestedAt) < Date.parse(at) || (Date.parse(previous.requestedAt) === Date.parse(at) && previous.taskId < task.id))

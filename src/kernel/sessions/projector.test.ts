@@ -330,6 +330,20 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0].text).toContain("限流");
   });
+  test("agy pending question 带图被拒：pending_question_text_only 与历史 api_error 均投影为中文提示", () => {
+    const expected = "⚠️ 当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片";
+    const sNew = project([
+      { type: "provider-notice", body: { category: "pending_question_text_only", message: "Images can't answer the agent's pending question; reply in text" } },
+      { type: "failed", reason: "provider_result_error" },
+    ], "agy");
+    expect(sNew.messages).toEqual([expect.objectContaining({ role: "system", name: "error", text: expected })]);
+
+    const sLegacy = project([
+      { type: "provider-notice", body: { category: "api_error", message: "Images can't answer the agent's pending question; reply in text" } },
+      { type: "failed", reason: "provider_result_error" },
+    ], "agy");
+    expect(sLegacy.messages).toEqual([expect.objectContaining({ role: "system", name: "error", text: expected })]);
+  });
   test("completed 与用户自己按的 interrupted 不加噪音", () => {
     expect(project([{ type: "completed" }]).messages).toHaveLength(0);
     expect(project([{ type: "interrupted", reason: "user_interrupt" }]).messages).toHaveLength(0);

@@ -1,6 +1,7 @@
 // ask_user 卡的纯逻辑：一开始选上什么、点一下怎么变、能不能提交、发给主助手的那句话。只给 AskUserCard.tsx 用（和它进同一个按需 chunk；
 // 卡还在不在等你 askWaiting 在 model.ts，主对话的块状态要用）。
 import type { AskPick, AssistantAskUser } from "../types.ts";
+import { findSessionAskResolution } from "../conversation/split.ts";
 
 type Tr = (key: string, ...args: Array<string | number>) => string;
 const zh: Tr = (key) => key;
@@ -90,7 +91,7 @@ export function parseAskPicksFromText(card: Pick<AssistantAskUser, "questions">,
 }
 
 /** 推导会话流中某张问题卡是否已作答：
- *  1) 卡片之后出现过 user 消息 → 已作答（能还原点选则高亮选项，自由文本作答则进入只读已答态）；
+ *  1) 卡片之后出现过未被即刻拒收/报错的有效 user 消息 → 已作答（能还原点选则高亮选项，自由文本作答则进入只读已答态）；
  *  2) 同轮内卡片之后已有后续工具或模型正文（如经请求坞作答后继续执行）→ 已作答只读；
  *  3) 否则处于待作答可点选态。 */
 export function resolveSessionAskAnswer(
@@ -99,21 +100,13 @@ export function resolveSessionAskAnswer(
   askIndex: number,
 ): AssistantAskUser["answer"] | undefined {
   if (card.answer) return card.answer;
-  for (let j = askIndex + 1; j < msgs.length; j++) {
-    const m = msgs[j]!;
-    if (m.role === "user") {
-      const parsed = parseAskPicksFromText(card, m.text || "");
-      return parsed
-        ? { ts: m.ts || "", picks: parsed }
-        : { ts: m.ts || "", picks: [], freeform: true };
-    }
+  const res = findSessionAskResolution(msgs, askIndex);
+  if (!res) return undefined;
+  if (res.kind === "user") {
+    const parsed = parseAskPicksFromText(card, res.msg.text || "");
+    return parsed
+      ? { ts: res.msg.ts || "", picks: parsed }
+      : { ts: res.msg.ts || "", picks: [], freeform: true };
   }
-  for (let j = askIndex + 1; j < msgs.length; j++) {
-    const m = msgs[j]!;
-    if (m.role === "assistant" && (m.text || "").trim()) return { ts: m.ts || "", picks: [], freeform: true };
-    if (m.role === "tool" && m.name !== "AskUserQuestion" && m.name !== "ask_question" && m.name !== "image") {
-      return { ts: m.ts || "", picks: [], freeform: true };
-    }
-  }
-  return undefined;
+  return { ts: res.msg.ts || "", picks: [], freeform: true };
 }

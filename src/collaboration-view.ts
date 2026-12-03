@@ -38,13 +38,12 @@ export function collaborationView(taskId: string, tasks: readonly WorkTask[], re
       : request?.outcome && request.outcome !== "done" ? "failed"
       : task.exitCode !== undefined && task.exitCode !== 0 ? "failed"
       : request?.outcome === "done" ? "reported" : "ended";
-    if (task?.pipeline?.status === "waiting" || task?.pipeline?.status === "stopped" || task?.pipeline?.status === "done" && !task.pipeline.released) state = "waiting";
     nodes.push({
       id: entry.id, taskId: task?.id ?? null, parentTaskId: entry.parentTaskId, depth: entry.depth,
       title: (task?.title || task?.task || request?.text || "原任务已不在").split("\n")[0].slice(0, 120),
       roleName: task?.roleName || request?.roleId || "原角色已不在", purpose: task?.delegation?.purpose ?? request?.delegationPurpose ?? "work", state,
       summary: (request?.report || card?.conclusion || (!task ? request?.outcome ? "派工未成功，查看回报" : "正在核对是否已派出，不会自动重派" : "")).slice(0, 6000),
-      prUrl: task?.pipeline?.prUrl || card?.links.prUrl || "",
+      prUrl: card?.links.prUrl || "",
     });
     // 无论 tasks 中的顺序如何，每个请求/父子关系只走一次；旧数据没有 delegation 时沿用持久请求台账。
     for (const r of requests.filter((r) => r.mainTaskId === entry.id)) {

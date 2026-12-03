@@ -140,7 +140,7 @@ export const PORTFOLIO_SEED_VIEW: CustomViewSpec = {
         { key: "all", label: "全部" },
         { key: "us", label: "美股", field: "market", equals: "US" },
         { key: "hk", label: "港股", field: "market", equals: "HK" },
-        { key: "options", label: "含期权", field: "optionContracts", gt: 0 },
+        { key: "options", label: "含期权", field: "hasOptions", equals: true },
       ],
       columns: [
         { key: "underlying", label: "标的", path: "underlying", subPath: "name", align: "left", format: "text" },

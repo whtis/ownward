@@ -1,3 +1,4 @@
+import { createHash } from "crypto";
 import { isAbsolute } from "path";
 import { parseAskOptionLabel } from "../../ask-questions.ts";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
@@ -232,6 +233,20 @@ export function normalizeAgyToolCall(rawName: unknown, rawArgs: unknown, rawKind
   }
 
   return { toolName: name, input: args, approvalPayload: { kind: "tool", toolName: name, input: args } };
+}
+
+const RUNNER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/** AGY ACP 子进程发出的 JSON-RPC request id 按进程从 "1" 自增；同一会话重启/回收子进程后又会从 "1" 开始。
+ *  绑定 runId 生成全局唯一的 approvalRequestId，避免撞上历史已收敛的 approval-response / Decision；
+ *  adapter 的 pending 表仍保留原始 rpcId 给 JSON-RPC 回包。 */
+export function agyApprovalRequestId(runId: string, rpcId: string | number): string {
+  const candidate = `${runId}:${String(rpcId)}`;
+  if (RUNNER_ID_RE.test(candidate)) return candidate;
+  const hash = createHash("sha256").update(String(rpcId)).digest("hex").slice(0, 24);
+  const rawPrefix = runId.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 100);
+  const prefix = rawPrefix && /^[A-Za-z0-9]/.test(rawPrefix) ? rawPrefix : `r${rawPrefix}`;
+  return `${prefix}:${hash}`;
 }
 
 /** 构造 ACP session/request_permission 的答复：只选单次 allow_once / reject_once，绝不向 CLI 写入 always_allow，

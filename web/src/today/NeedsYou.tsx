@@ -4,13 +4,11 @@
 // 多选 / 批量只对行动项（/api/actions/state 收 ids）：入口是分区头右侧的幽灵按钮「批量」，不常驻。
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
-import { postResult } from "../api.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { phaseOf, resetPhase } from "../state/decisions.ts";
-import { toast } from "../state/toast.ts";
-import { markSeen, refreshWork } from "../state/work.ts";
+import { markSeen } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
 import { settledText } from "../work/decision-model.ts";
 import { DecisionKeys } from "../work/DecisionKeys.tsx";
@@ -42,27 +40,6 @@ function DecisionCard({ d, item }: { d: DecisionView; item: WorkItemX | null }) 
       {d.kind !== "signoff" && ks.sessionWhy && ph.k !== "settled" && <div class="nx-td-note">{t(ks.sessionWhy)}</div>}
       {ph.k === "error" && <div class="nx-td-err" role="alert">{t("没答上：{0}", ph.msg)} <button type="button" class="nx-link" onClick={() => resetPhase(d.id)}>{t("知道了")}</button></div>}
     </Card>
-  );
-}
-
-function ReleaseCard({ it }: { it: WorkItemX }) {
-  const n = familyCount(it);
-  const parts = [it.reason, it.who?.project].filter(Boolean);
-  if (n > 1) parts.push(t("同一件事派了 {0} 次，这里只留最新一次", n));
-  const released = async () => {
-    const r = await postResult<{ msg?: string }>("/api/pipeline/released", { id: it.id });
-    toast(r.ok ? t(r.msg || "已标记上线") : r.msg, r.ok ? "info" : "bad");
-    void refreshWork();
-  };
-  return (
-    <Card glyph="check" dataKind="release" title={<>{t("{0}：可发布，等你放行", itemHeadline(it))}{n > 1 && <Times n={n} />}</>} why={parts.join(dot)}
-      acts={<>
-        <button type="button" class="nx-btn sm" onClick={() => navigate({ tab: "work", item: it.id, drawer: "changes" })}>{t("看改动")}</button>
-        {safeUrl(it.links?.prUrl || it.pipeline?.prUrl) && <a class="nx-btn sm" href={safeUrl(it.links?.prUrl || it.pipeline?.prUrl)} target="_blank" rel="noopener">{t("开 PR")}</a>}
-        <ConfirmButton cls="nx-btn sm" label={t("标记已上线")} ask={t("部署由你完成；这里只把它标为已上线，确定？")} onConfirm={released} />
-        {it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost" onClick={() => void markSeen([it.id])}>{t("标记已读")}</button>}
-        <OpenLink id={it.id} />
-      </>} />
   );
 }
 
@@ -99,17 +76,11 @@ function Fold({ id, label, n, children, tools }: { id: string; label: string; n:
 
 function ItemCard({ c }: { c: Extract<NeedCard, { kind: "item" }> }) {
   const it = c.item, n = familyCount(it);
-  const retry = async () => {
-    const r = await postResult<{ msg?: string }>("/api/pipeline/retry", { id: it.id });
-    toast(r.ok ? t(r.msg || "已重来") : r.msg, r.ok ? "info" : "bad");
-    void refreshWork();
-  };
   return (
     <Card glyph={cardGlyph(c)} dataKind="item" title={<>{itemHeadline(it)}{n > 1 && <Times n={n} />}</>}
       why={[it.reason || t("等你处理"), it.who?.roleName || it.who?.project, it.lastAt ? t("等了 {0}", ago(it.lastAt)) : ""].filter(Boolean).join(dot)}
       acts={<>
         {it.kind === "ask" ? <button type="button" class="nx-btn sm" onClick={() => navigate({ tab: "work", item: "assistant" })}>{t("去回复主助手")}</button> : <button type="button" class="nx-btn sm" onClick={() => openItem(it.id)}>{t("打开这件事 →")}</button>}
-        {it.acts.includes("retry") && <button type="button" class="nx-btn sm" onClick={retry}>{t("从这一段重来")}</button>}
         {it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost" onClick={() => void markSeen([it.id])}>{t("标记已读")}</button>}
       </>} />
   );
@@ -158,7 +129,6 @@ export function NeedsYou({ summary, loading, error, boardError, initialLimit }: 
       {boardError && <div class="nx-state" data-state="error">{boardError}</div>}
       {empty && !boardError && <div class="nx-td-empty">{t("今天没有需要你的事")}</div>}
       {visible.map((c) => c.kind === "decision" ? <DecisionCard key={c.key} d={c.d} item={c.item} />
-        : c.kind === "release" ? <ReleaseCard key={c.key} it={c.item} />
         : c.kind === "pr" ? <PrCard key={c.key} it={c.item} />
         : c.kind === "item" ? <ItemCard key={c.key} c={c} />
         : <ActionCard key={c.key} a={c.a} glyph={cardGlyph(c)} multi={multi} picked={live.has(c.a.id)} onPick={(on) => pick(c.a.id, on)} />)}

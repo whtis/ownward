@@ -1,5 +1,5 @@
 // 进行中卡（在跑 / 等你，DESIGN.md §6）：头行 ● 在跑 或 ◐ 已暂停等你批准 · 第 n 轮 · 第 m 步 · 已用；
-// 进度行 ✓ 计划 ✓ 实现 ● 测试 ○ 评审 ○ PR（来自 pipeline brief 的节点）；一段「上一轮交付 / 这一轮在做」。读数都来自会话 view-model 与看板投影，没有就不画。
+// 进度行 + 一段「上一轮交付 / 这一轮在做」。读数都来自会话 view-model 与看板投影，没有就不画。
 import { segmentDurationMs } from "../conversation/split.ts";
 import type { ConvModel } from "../conversation/view-model.ts";
 import { t } from "../i18n.ts";
@@ -13,14 +13,12 @@ const oneLine = (s: unknown, n: number) => String(s ?? "").replace(/\s+/g, " ").
 export function RunningCard({ item, task, model, dev, pending }: { item: WorkItem; task: WorkItemDetail | null; model: ConvModel; dev: DevMessages; pending: PendingItem[] }) {
   const segs = model.segs, last = segs[segs.length - 1];
   const waiting = pending.length > 0;
-  const pl = task?.pipeline || null;
-  const stopped = !!pl && (pl.status === "waiting" || pl.status === "stopped");
-  const state = waiting || stopped ? "ask" : model.bgWaiting ? "wait" : "run";
+  const state = waiting ? "ask" : model.bgWaiting ? "wait" : "run";
   const head = waiting ? t(pending.every((p) => pendingKind(p) === "question") ? "已暂停，等你回答" : "已暂停，等你批准")
-    : stopped ? (pl!.note || t("流水线停下了")) : model.bgWaiting ? t("等后台任务汇报") : t("在跑");
+    : model.bgWaiting ? t("等后台任务汇报") : t("在跑");
   const n = segs.length, m = last?.tools || 0;
   const elapsed = last ? durationText(segmentDurationMs(last, model.msgs), t) : "";
-  const prog = steps(item.pipeline?.nodes || item.nodes);
+  const prog = steps(item.nodes);
   // 上一轮交付：上一段最后一条进主对话的回复；这一轮在做：计划里进行中的 > 正在跑的工具 > 思考 > 流式尾巴
   const prev = segs.length > 1 ? segs[segs.length - 2] : null;
   const prevSay = prev ? [...prev.main].reverse().map((i) => model.msgs[i]).find((x) => x.role === "assistant")?.text : "";

@@ -1,6 +1,6 @@
 // 自动化与 Shift 定时任务面板（V4 统一定时调度中心）：
 // 支持持久化 Shift 的完整 CRUD（cron+tz / every / at / dates）、绑定角色与目录、会话形态与投递档位、
-// 可选引擎/模型覆盖、最近 30 条运行历史抽屉、立即运行/启停/删除；下方保留心跳/日报/分流配置块。
+// 可选引擎/模型覆盖、最近 30 条运行历史抽屉、立即运行/启停/删除；下方保留心跳/分流配置块。
 import { useEffect, useState } from "preact/hooks";
 import { getJSON, postJSON } from "../api.ts";
 import { t } from "../i18n.ts";

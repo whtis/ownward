@@ -114,32 +114,40 @@ if [ -n "$(git -C "$TARGET" status --porcelain)" ]; then
 fi
 [ "$(git -C "$TARGET" branch --show-current)" = "main" ] || { echo "Public target must be on main." >&2; exit 65; }
 
+SOURCE_SHA=$(git -C "$SOURCE" rev-parse --verify 'HEAD^{commit}')
 REMOTE=$(git -C "$TARGET" remote get-url origin 2>/dev/null || true)
 case "$REMOTE" in
   git@github.com:whtis/ownward.git|https://github.com/whtis/ownward.git) ;;
   *) echo "Public target origin must be whtis/ownward (got: ${REMOTE:-none})." >&2; exit 65 ;;
 esac
+if git -C "$SOURCE" cat-file -e "$SOURCE_SHA:.gitmodules" 2>/dev/null; then
+  echo "Public candidate must not contain .gitmodules." >&2
+  exit 66
+fi
+# Include directories; pipefail also rejects an incomplete tree listing.
+git -C "$SOURCE" ls-tree -r -t -z --full-tree --format='%(objectmode)%x09%(path)' "$SOURCE_SHA" | (
+  shopt -s nocasematch
+  while IFS= read -r -d '' entry; do
+    mode=${entry%%$'\t'*}
+    path=${entry#*$'\t'}
+    case "${path##*/}" in config.json.cutover-*.before)
+      echo 'Public export blocked: config.json.cutover-*.before in candidate tree.' >&2; exit 66 ;;
+    esac
+    case "$mode" in
+      120000) echo "Public candidate must not contain symlinks: $path" >&2; exit 66 ;;
+      160000) echo "Public candidate must not contain submodules: $path" >&2; exit 66 ;;
+    esac
+    case "$path" in config.json|config.json/*|.env|.env/*|data/*|prompts/owner.md)
+      echo "Public candidate contains a private runtime path: $path" >&2; exit 66 ;;
+    esac
+  done
+)
+
 git -C "$TARGET" fetch --quiet origin main
 [ "$(git -C "$TARGET" rev-parse HEAD)" = "$(git -C "$TARGET" rev-parse origin/main)" ] || {
   echo "Public target is not up to date with origin/main; pull it first." >&2
   exit 65
 }
-
-if git -C "$SOURCE" cat-file -e HEAD:.gitmodules 2>/dev/null; then
-  echo "Public candidate must not contain .gitmodules." >&2
-  exit 66
-fi
-while IFS= read -r -d '' entry; do
-  mode=${entry%%$'\t'*}
-  path=${entry#*$'\t'}
-  case "$mode" in
-    120000) echo "Public candidate must not contain symlinks: $path" >&2; exit 66 ;;
-    160000) echo "Public candidate must not contain submodules: $path" >&2; exit 66 ;;
-  esac
-  case "$path" in config.json|config.json/*|.env|.env/*|data/*|prompts/owner.md)
-    echo "Public candidate contains a private runtime path: $path" >&2; exit 66 ;;
-  esac
-done < <(git -C "$SOURCE" ls-tree -r -z --full-tree --format='%(objectmode)%x09%(path)' HEAD)
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/ownward-public-export.XXXXXX")
 ARCHIVE=$(mktemp "${TMPDIR:-/tmp}/ownward-public-export.XXXXXX")
@@ -150,7 +158,7 @@ cleanup() {
   rm -f "$ARCHIVE"
 }
 trap cleanup EXIT
-git -C "$SOURCE" archive --format=tar HEAD > "$ARCHIVE"
+git -C "$SOURCE" archive --format=tar "$SOURCE_SHA" > "$ARCHIVE"
 tar -xf "$ARCHIVE" -C "$STAGE"
 
 while IFS= read -r marker || [ -n "$marker" ]; do
@@ -213,8 +221,7 @@ fi
 if [ -z "$MESSAGE" ]; then MESSAGE="release: Ownward $SOURCE_VERSION"; fi
 PUBLIC_AUTHOR_NAME=${OWNWARD_PUBLIC_AUTHOR_NAME:-"Ownward contributors"}
 PUBLIC_AUTHOR_EMAIL=${OWNWARD_PUBLIC_AUTHOR_EMAIL:-"ownward@users.noreply.github.com"}
-SOURCE_SHA=$(git -C "$SOURCE" rev-parse HEAD | tr '[:upper:]' '[:lower:]')
-SOURCE_SHA_SHORT=$(git -C "$SOURCE" rev-parse --short HEAD | tr '[:upper:]' '[:lower:]')
+SOURCE_SHA_SHORT=$(git -C "$SOURCE" rev-parse --short "$SOURCE_SHA")
 for public_text in "$MESSAGE" "$PUBLIC_AUTHOR_NAME" "$PUBLIC_AUTHOR_EMAIL"; do
   lower_txt=$(printf '%s' "$public_text" | tr '[:upper:]' '[:lower:]')
   if [[ "$lower_txt" == *"$SOURCE_SHA"* || "$lower_txt" == *"$SOURCE_SHA_SHORT"* ]]; then

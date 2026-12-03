@@ -64,8 +64,34 @@ Before tagging a public release (`vX.Y.Z`):
    and push an `android-v*` tag only when shipping a new Android APK.
 3. Do **not** copy private Git history, runtime `data/`, `config.json`,
    credentials, `~/.ownward/plugins/*`, or organization-specific text into the
-   public snapshot.
+   public snapshot. Cutover backups (`config.json.cutover-*.before`) can contain
+   live plugin credentials. The exporter rejects them anywhere in the snapshot;
+   staging rejects them anywhere in the candidate commit’s reachable history,
+   even if a later commit deleted the backup.
 4. Preserve author credit and public links verbatim: keep `Tis Wu`, `whtis`,
    `https://github.com/whtis/ownward`, and `https://whtis.github.io/ownward/`
    unchanged across Settings footers and documentation (see
    `docs/app-guidelines.md` §3).
+
+### Automated desktop & Pages release
+
+Use `scripts/public-release.sh` to run the full public export and release tag flow in one step:
+
+```sh
+bash scripts/public-release.sh --target /path/to/public-ownward --dry-run
+bash scripts/public-release.sh --target /path/to/public-ownward [--with-android]
+```
+
+Pushing `vX.Y.Z` to `whtis/ownward` triggers `.github/workflows/macos-release.yml` (builds `Ownward-macOS-arm64.dmg`, `.sha256`, and `macos.json`, then creates/updates the `Latest` GitHub Release), which automatically triggers `.github/workflows/pages.yml` to refresh `site/macos.json` for desktop in-app update checks.
+
+For direct `git push` from a development clone, install `scripts/pre-push` as its
+executable Git `pre-push` hook. With the default hooks directory, run this from
+its permanent primary checkout (the hook is shared by all linked worktrees):
+
+```sh
+ln -s "$PWD/scripts/pre-push" "$(git rev-parse --git-path hooks/pre-push)"
+```
+
+If you use `core.hooksPath` or already have a hook, integrate the check into
+that hook instead of replacing it (pass the same ref-update input to both).
+Git does not install hooks on clone; this local protection is not a server rule.

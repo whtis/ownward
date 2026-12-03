@@ -13,18 +13,13 @@ import {
 const NOW = Date.parse("2026-11-03T12:00:00Z");
 const H = 3_600_000;
 const iso = (ms: number) => new Date(ms).toISOString();
-const nodes = (states: Record<string, string>) => ["triage", "plan", "implement", "test", "review", "fix", "ship", "release"].map((stage) => ({ stage, label: ({ triage: "判断", plan: "方案", implement: "实现", test: "自测", review: "评审", fix: "修改", ship: "推分支 / PR / 合 integration", release: "待上线" } as any)[stage], state: (states[stage] ?? "pending") as any, n: 1 }));
 const row = (o: any): WorkSourceRow => ({ project: "erp", roleName: "ERP", mode: "claude-bg", status: "running", runnerState: { pending: [], turn: "idle" }, msgs: 3, last: "", startedAt: iso(NOW - 5 * H), ...o });
 const RECENT = [
-  row({ id: "run1", title: "Add paging", lastAt: NOW - 1 * H, runnerState: { pending: [], turn: "running" }, pipeline: { status: "running", route: "code", nodes: nodes({ triage: "done", plan: "done", implement: "running" }) } }),
+  row({ id: "run1", title: "Add paging", lastAt: NOW - 1 * H, runnerState: { pending: [], turn: "running" } }),
   row({ id: "ask1", title: "Needs approval", lastAt: NOW - 2 * H, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } }),
-  row({ id: "rel1", title: "CORS fix", lastAt: NOW - 3 * H, pipeline: { status: "done", route: "simple", prUrl: "https://github.com/o/r/pull/7", note: "已推分支、开 PR 并合进 integration", nodes: nodes({ triage: "done", plan: "skipped", implement: "done", test: "done", review: "done", fix: "skipped", ship: "done", release: "waiting" }) } }),
-  row({ id: "stop1", title: "Stuck one", lastAt: NOW - 4 * H, pipeline: { status: "waiting", route: "code", note: "评审 3 轮还有意见，停下等你", nodes: nodes({ triage: "done", plan: "done", implement: "done", test: "done", review: "waiting" }) } }),
   row({ id: "fail1", title: "Broken", lastAt: NOW - 5 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } }),
-  row({ id: "do1", title: "Report", lastAt: NOW - 6 * H, last: "507 条要关单。\n\n依据……", pipeline: { status: "answered", route: "do", nodes: nodes({ triage: "done", implement: "done" }) } }),
+  row({ id: "do1", title: "Report", lastAt: NOW - 6 * H, last: "507 条要关单。\n\n依据……" }),
   row({ id: "plain1", title: "Plain idle", lastAt: NOW - 7 * H, last: "做完了" }),
-  row({ id: "shipped1", title: "Shipped", lastAt: NOW - 8 * H, status: "exited", exitCode: 143, runnerState: { pending: [], turn: "" }, pipeline: { status: "done", released: true, route: "simple", nodes: nodes({ triage: "done", implement: "done", test: "done", review: "done", ship: "done", release: "done" }) } }),
-  row({ id: "answered1", title: "Answered", lastAt: NOW - 8 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" }, pipeline: { status: "answered", route: "answer", nodes: nodes({ triage: "done" }) } }),
   row({ id: "old1", title: "Old done", lastAt: NOW - 100 * H, last: "很早的结论" }),
   row({ id: "main1", title: "ERP 主会话", kind: "role-main", lastAt: NOW - 1 * H }),
 ];
@@ -43,32 +38,28 @@ describe("搬自 旧 web/board.test.ts 的用例表", () => {
   test("每件事进对的列；角色主会话和 3 天前的结论不上看板；原话替换英文标题", () => {
     const items = projectWorkItems(RECENT, ASSISTANT, null, { since: NOW - 10 * H, seen: {} }, NOW);
     const by = Object.fromEntries(items.map((x) => [x.id, x]));
-    expect(Object.keys(by).sort()).toEqual(["answered1", "as:u2", "as:u3", "as:u4", "ask1", "do1", "fail1", "plain1", "rel1", "run1", "shipped1", "stop1"].sort());
-    expect(Object.fromEntries(items.map((x) => [x.id, x.column]))).toEqual({ "as:u3": "running", run1: "running", "as:u4": "needs-you", "as:u2": "done", ask1: "needs-you", rel1: "needs-you", stop1: "needs-you", fail1: "needs-you", do1: "done", plain1: "done", shipped1: "done", answered1: "done" });   // 流水线有结论的不因会话退出码进「等你」
+    expect(Object.keys(by).sort()).toEqual(["as:u2", "as:u3", "as:u4", "ask1", "do1", "fail1", "plain1", "run1"].sort());
+    expect(Object.fromEntries(items.map((x) => [x.id, x.column]))).toEqual({ "as:u3": "running", run1: "running", "as:u4": "needs-you", "as:u2": "done", ask1: "needs-you", fail1: "needs-you", do1: "done", plain1: "done" });
     expect(by.run1.title).toBe("给客户列表加分页，前端也要改");          // 主助手派的：用原话
-    expect(fmtNodes(by.run1)).toContain("实现:running");
-    expect(by.rel1).toMatchObject({ acts: ["pr", "released"] });
-    expect(by.stop1).toMatchObject({ reason: "评审 3 轮还有意见，停下等你", acts: ["retry", "open"] });
-    expect(fmtNodes(by.do1)).toBe("判断:done,办理:done");                    // 不改代码的活：两个节点
+    expect(fmtNodes(by.run1)).toBe("判断:done,办理:running");
+    expect(fmtNodes(by.do1)).toBe("判断:done,办理:done");
     expect(fmtNodes(by.plain1)).toBe("判断:done,办理:done");
     expect(by.do1.conclusion).toBe("507 条要关单。");                       // 结论只露第一段
     expect(by["as:u2"]).toMatchObject({ column: "done", conclusion: "go 1.23.0，上一条结果里已经有了。", fresh: true });
-    // 搬过来顺带钉住的：待批准的计数、等你选角色的动作、链接
+    // 搬过来顺带钉住的：待批准的计数、等你选角色的动作
     expect(by.ask1).toMatchObject({ reason: "待批准", pending: 1, acts: ["open"] });
     expect(by["as:u4"]).toMatchObject({ kind: "ask", reason: "等你选角色", acts: ["choose"] });
-    expect(by.rel1.links).toEqual({ sessionId: "rel1", prUrl: "https://github.com/o/r/pull/7" });
   });
-  test("看过：失败的「知道了」挪进有结论并收起；三列计数（等你：待批准、待上线、停下、选角色）", () => {
+  test("看过：失败的「知道了」挪进有结论并收起；三列计数（等你：待批准、选角色）", () => {
     const items = projectWorkItems(RECENT, ASSISTANT, null, { since: NOW - 10 * H, seen: { fail1: NOW - 5 * H, plain1: NOW - 7 * H } }, NOW);
     expect(items.find((x) => x.id === "fail1")).toMatchObject({ column: "done", seen: true });
     expect(items.find((x) => x.id === "plain1")).toMatchObject({ column: "done", seen: true });
-    expect(workColumns(items)["needs-you"]).toBe(4);
+    expect(workColumns(items)["needs-you"]).toBe(2);
     expect(items.filter((x) => x.column === "done" && x.seen).length).toBe(2);
   });
-  test("PR：请你 review 的、自己的卡住了 / 可以合了进「等你」；流水线自己开的 PR 不重复；等待中的不上", () => {
+  test("PR：请你 review 的、自己的卡住了 / 可以合了进「等你」；等待中的不上", () => {
     const prs = [
       { repo: "o/r", number: 207, title: "Allow CORS", author: "xwl", updatedAt: iso(NOW - H), bucket: "review", ignored: false },
-      { repo: "o/r", number: 7, title: "same as task", updatedAt: iso(NOW - H), bucket: "mine", state: "ready" },
       { repo: "o/r", number: 8, title: "Mine red", updatedAt: iso(NOW - H), bucket: "mine", state: "ci-fail" },
       { repo: "o/r", number: 9, title: "Mine waiting", updatedAt: iso(NOW - H), bucket: "mine", state: "waiting" },
       { repo: "o/r", number: 10, title: "Ignored", updatedAt: iso(NOW - H), bucket: "review", ignored: true },
@@ -226,12 +217,6 @@ describe("线程切分", () => {
     const msgs = [m("user", "修个 bug", 3), m("assistant", "修好了", 2), m("user", "/compact", 1), m("user", "【PR 上你的新评论】\n改个名", 0.5), m("assistant", "改了", 0.4)];
     const items = projectWorkItems([row({ id: "t3", task: "修个 bug", lastAt: NOW - 0.4 * H, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
     expect(items.map((x) => [x.id, x.kind])).toEqual([["t3", "task"]]);
-  });
-  test("走流水线的任务不切（每段都发一条 user 消息，那是一件事的几段）", () => {
-    ord = 0;
-    const msgs = [m("user", "方案阶段……", 3), m("assistant", "方案", 2.9), m("user", "实现阶段……", 2), m("assistant", "实现了", 1.9)];
-    const items = projectWorkItems([row({ id: "t4", task: "加个开关", lastAt: NOW - H, pipeline: { status: "running", route: "code", nodes: nodes({ triage: "done", plan: "done", implement: "running" }) }, convo: convoOf(msgs) })], null, null, { since: 0, seen: {} }, NOW);
-    expect(items.map((x) => [x.id, x.kind, x.title])).toEqual([["t4", "task", "加个开关"]]);
   });
   test("角色主会话按问切（哪怕只问过一件）；V3 之前的主会话照旧不上看板", () => {
     ord = 0;

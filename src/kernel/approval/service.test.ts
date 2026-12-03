@@ -413,3 +413,80 @@ describe("W7 ① 已通知手机（DESIGN.md §9.8）", () => {
     expect(phone.sent).toEqual([]);
   });
 });
+
+describe("ApprovalService：跨 run 复用相同 requestId 的防御隔离", () => {
+  test("非 AGY Provider 在新一轮复用已收敛的 requestId 时，不被旧 Decision 吞掉且仍可正常审批", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-approval-reuse-")), cwd = join(root, "repo"); mkdirSync(cwd);
+    const repo = new SessionRepository(root);
+    repo.reserve({ taskId: "task", providerId: "claude", cwd, access: "workspace" });
+    let runCount = 0;
+    let release!: () => void;
+    const responses: { runId: string; requestId?: string; response: string }[] = [];
+    const ev = (command: any, type: string, extra: Record<string, unknown> = {}) => ({
+      eventId: `${command.commandId}:${type}`, type, at: new Date().toISOString(),
+      commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, ...extra,
+    }) as any;
+    const provider: RunnerProvider = {
+      async *execute(command, input) {
+        if (command.kind === "approval-response") {
+          const parsed = JSON.parse(input);
+          responses.push({ runId: command.runId, requestId: command.approvalRequestId, response: parsed.response });
+          yield ev(command, "started");
+          release();
+          yield ev(command, "completed");
+          return;
+        }
+        runCount++;
+        const gate = new Promise<void>((r) => { release = r; });
+        yield ev(command, "started", { nativeRef: "nat-reuse-1" });
+        yield ev(command, "approval-requested", { approvalRequestId: "1", payload: JSON.stringify(bash(runCount === 1 ? "git push -u origin HEAD" : "git push origin main")) });
+        await gate;
+        yield ev(command, "completed");
+      },
+    };
+    const server = new RunnerServer(root, () => provider); server.start();
+    cleanups.push(() => { release?.(); server.stop(); rmSync(root, { recursive: true, force: true }); });
+    const sessions = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const svc = new ApprovalService(root, { policy: { conf: on, lookups }, onPending: () => {} });
+
+    // Run 1：requestId="1" 被策略自动放行，写入 task:1 (decided)
+    await sessions.send("task", { text: "turn 1" });
+    for (let i = 0; i < 300; i++) {
+      if (new RunnerEventJournal(root).readStrict().some((e) => e.type === "approval-requested")) break;
+      await Bun.sleep(10);
+    }
+    await svc.onRequested();
+    for (let i = 0; i < 300 && responses.length < 1; i++) await Bun.sleep(10);
+    for (let i = 0; i < 300; i++) {
+      await sessions.state("task");
+      if (reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "completed")) break;
+      await Bun.sleep(10);
+    }
+    expect(svc.get("task:1")?.state).toBe("decided");
+
+    // Run 2：同一会话新一轮再次发出裸 requestId="1"（需人工审批）
+    await sessions.send("task", { text: "turn 2" });
+    for (let i = 0; i < 300; i++) {
+      await sessions.state("task");
+      const reqs = new RunnerEventJournal(root).readStrict().filter((e) => e.type === "approval-requested");
+      if (reqs.length >= 2 && reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "running")) break;
+      await Bun.sleep(10);
+    }
+    await svc.onRequested();
+    const pending = svc.list({ state: "pending", taskId: "task" });
+    expect(pending).toHaveLength(1);
+    expect(pending[0].requestId).toBe("1");
+    expect(pending[0].id).toBe(`task:${pending[0].runId}:1`);
+
+    // 再次 onRequested 幂等，不重复建单
+    await svc.onRequested();
+    expect(svc.list({ state: "pending", taskId: "task" })).toHaveLength(1);
+
+    // 人工批准：用原始 requestId="1" 正确回传给 Run 2，并收敛
+    const decided = await svc.decide(pending[0].id, { choice: "allow" }, "web");
+    expect(decided.state).toBe("decided");
+    expect(responses).toHaveLength(2);
+    expect(responses[1]).toMatchObject({ runId: pending[0].runId, requestId: "1", response: "allow" });
+    expect(svc.list({ state: "pending", taskId: "task" })).toEqual([]);
+  });
+});

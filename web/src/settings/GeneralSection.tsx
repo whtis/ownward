@@ -5,6 +5,7 @@ import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { askConfirm } from "./Confirm.tsx";
+import { AboutSection } from "./AboutSection.tsx";
 import { Blocks } from "./ControlFields.tsx";
 import { readLangPref, switchLang, type LangPref } from "./lang.ts";
 import {
@@ -197,5 +198,8 @@ function Language() {
 }
 
 export function GeneralSection() {
-  return <Blocks sec="general" slots={{ lang: <Language />, skin: <Skins /> }} />;
+  return <>
+    <Blocks sec="general" slots={{ lang: <Language />, skin: <Skins /> }} />
+    <AboutSection />
+  </>;
 }

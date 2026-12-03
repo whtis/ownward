@@ -40,7 +40,7 @@ export function isoWeek(d = new Date()): string {
 }
 
 /** 各环节的最小记忆包 */
-export function memoryPack(kind: "triage" | "heartbeat" | "routine" | "chat" | "digest" | "agent", project?: string): string {
+export function memoryPack(kind: "triage" | "heartbeat" | "routine" | "chat" | "agent", project?: string): string {
   ensureSeed();
   const parts: string[] = [];
   const add = (label: string, file: string, cap?: number) => {
@@ -74,10 +74,6 @@ export function memoryPack(kind: "triage" | "heartbeat" | "routine" | "chat" | "
       add("本周目标", goals, 1000);
       add("进行中的承诺", "commitments.md", 1000);
       break;
-    case "digest":
-      add("本周目标（日报围绕目标组织）", goals, 1500);
-      add("进行中的承诺", "commitments.md", 1500);
-      break;
     case "agent": {
       if (project) {
         const readme = projectReadme(project);
@@ -90,17 +86,32 @@ export function memoryPack(kind: "triage" | "heartbeat" | "routine" | "chat" | "
   return parts.length ? `\n=== 记忆（vault memory/，可能过时，与事实冲突以事实为准）===\n${parts.join("\n\n")}\n` : "";
 }
 
-/** 决策候选按项目分流（纯函数）：属于某个有负责角色的项目（项目 Owner / 领域角色的主项目）就进那个项目的
- *  候选——在角色页审，审的时候有那个项目的上下文；人物/承诺/目标和说不清归属的决策留在当日这份。
+/** 候选记忆按归属分流（纯函数）：
+ *  1) 角色判断准则/协作约定（role_principle / principle）或归属到指定在岗角色（如 lead）的跨项目决策 → 进该角色候选（角色页审）；
+ *  2) 属于有负责角色项目的决策（decision + project in owned）→ 进项目候选（角色页审）；
+ *  3) 人物/承诺/目标和说不清归属的 → 留在当日全局候选。
  *  2026-10 生产数据：memory/_candidates 积了 33 天 73 条没人合，其中 49 条决策大多写明了该进哪个项目。 */
-export function routeCandidates(cands: any[], owned: Set<string>): { toProject: Array<{ slug: string; c: any }>; rest: any[] } {
-  const toProject: Array<{ slug: string; c: any }> = [], rest: any[] = [];
+export function routeCandidates(
+  cands: any[],
+  owned: Set<string>,
+  roleIds: Set<string> = new Set(),
+): { toProject: Array<{ slug: string; c: any }>; toRole: Array<{ roleId: string; c: any }>; rest: any[] } {
+  const toProject: Array<{ slug: string; c: any }> = [], toRole: Array<{ roleId: string; c: any }> = [], rest: any[] = [];
   for (const c of cands) {
+    const type = String(c?.type ?? "").trim().toLowerCase();
     const slug = String(c?.project ?? "").trim().toLowerCase();
-    if (c?.type === "decision" && owned.has(slug)) toProject.push({ slug, c });
-    else rest.push(c);
+    const roleId = String(c?.role ?? "").trim().toLowerCase();
+    if ((type === "role_principle" || type === "principle") && roleId && roleIds.has(roleId)) {
+      toRole.push({ roleId, c });
+    } else if (type === "decision" && owned.has(slug)) {
+      toProject.push({ slug, c });
+    } else if (type === "decision" && roleId && roleIds.has(roleId)) {
+      toRole.push({ roleId, c });
+    } else {
+      rest.push(c);
+    }
   }
-  return { toProject, rest };
+  return { toProject, toRole, rest };
 }
 
 /** 证据是不是出自「我自己的开发记录」（当天会话收割 + 任务）：模型给的证据按标点切段，够长的段一半以上
@@ -117,29 +128,34 @@ export function evidenceInOwnWork(evidence: string, ownWork: string): boolean {
 
 /** 日报后跑：从当天工作记录提取候选记忆。
  *  有负责角色的项目的决策：证据出自我自己的开发记录（ownWork）就直接记入 decisions.md（自动、去重、可撤销），
- *  否则进项目候选；其余（人物/承诺/目标/说不清归属的）进当日 _candidates 等人合。
- *  返回当日候选文件（没有就 null）、分进项目候选的条数、自动记入的条数 */
-export async function extractCandidates(material: string, ownWork = ""): Promise<{ file: string | null; routed: number; recorded: number }> {
+ *  否则进项目候选；角色判断准则/协作约定/跨项目角色决策进对应角色候选（roles/<id>/_candidates/，永不自动写正式文件）；
+ *  其余（人物/承诺/目标/说不清归属的）进当日 _candidates 等人合。
+ *  返回当日候选文件（没有就 null）、分进项目候选的条数、自动记入的条数、分进角色候选的条数 */
+export async function extractCandidates(material: string, ownWork = ""): Promise<{ file: string | null; routed: number; recorded: number; roleRouted: number }> {
   ensureSeed();
   const today = fmt(new Date(), "date");
   const file = join(MEM, "_candidates", `${today}.md`);
-  // 每天只提一次：当日文件在、或者当天已经提过（全部分给了项目、一份当日文件都没写）都算。
-  // 只认文件的话，全分出去的那天每次手动重跑日报都会再分一遍，项目候选里攒出一模一样的重复条目
-  if (existsSync(file) || loadState().memoryCandidatesDay === today) return { file: null, routed: 0, recorded: 0 };
-  // 有负责角色的项目：决策直接分给它（候选门不变，只是换了个审的地方）
-  const { listRoles } = await import("./roles.ts");
-  const ownedRoles = listRoles().filter((r) => r.scope === WORK_SCOPE && r.type === "project" && !r.conflict && r.primaryProject);
+  // 每天只提一次：当日文件在、或者当天已经提过（全部分给了项目/角色、一份当日文件都没写）都算。
+  // 只认文件的话，全分出去的那天每次手动重跑日报都会再分一遍，项目/角色候选里攒出一模一样的重复条目
+  if (existsSync(file) || loadState().memoryCandidatesDay === today) return { file: null, routed: 0, recorded: 0, roleRouted: 0 };
+  // 有负责角色的项目 + 在岗角色（用于分流角色原则/协作约定/跨项目角色决策）
+  const { listRoles, createRoleCandidate } = await import("./roles.ts");
+  const activeWorkRoles = listRoles().filter((r) => r.scope === WORK_SCOPE && !r.conflict);
+  const ownedRoles = activeWorkRoles.filter((r) => r.type === "project" && r.primaryProject);
   const owned = new Set(ownedRoles.map((r) => r.primaryProject));
+  const roleIds = new Set(activeWorkRoles.map((r) => r.id));
 
   const res = await llmJson([
     "从下面的当日工作记录中提取值得长期记住的候选记忆。宁缺毋滥，只要会影响未来判断的稳定事实：",
     "- 新的承诺（谁答应了谁什么、什么时候要）",
     "- 新的本周/项目目标或目标变化",
     "- 新认识的关键人物/角色关系",
-    "- 重要决策及理由",
+    "- 重要决策及理由（项目级写 project，跨项目角色拍板写 role）",
+    "- 角色判断原则/用户纠偏/跨角色协作约定与禁区（type 写 role_principle 并填 role，只提可跨次复用的稳定工作准则，不放单个项目的代码事实）",
     "严格要求：每条必须带原文证据（记录里明确说了的），禁止推断和脑补；没有值得记的就输出空数组。",
-    `输出严格 JSON：{"candidates": [{"type": "commitment|goal|person|decision", "text": "<一句话>", "evidence": "<原文引用>", "suggest": "<建议写进哪个文件>", "project": "<决策属于下面哪个项目就填它的 slug；跨项目、说不清或不是决策就空串>"}]}`,
+    `输出严格 JSON：{"candidates": [{"type": "commitment|goal|person|decision|role_principle", "text": "<一句话>", "evidence": "<原文引用>", "suggest": "<建议写进哪个文件>", "project": "<项目级决策属于下面哪个项目就填它的 slug；否则空串>", "role": "<角色原则/协作约定或跨项目角色决策属于下面哪个角色就填它的 id；否则空串>"}]}`,
     ...(ownedRoles.length ? ["", "=== 有负责角色的项目（slug：角色）===", ...ownedRoles.map((r) => `- ${r.primaryProject}：${r.name}`)] : []),
+    ...(activeWorkRoles.length ? ["", "=== 在岗角色（id：名称 · 职责）===", ...activeWorkRoles.map((r) => `- ${r.id}：${r.name}${r.description ? ` · ${r.description.replace(/\s+/g, " ").slice(0, 60)}` : ""}`)] : []),
     "",
     "=== 当日记录 ===",
     material.slice(0, 30_000),
@@ -150,12 +166,12 @@ export async function extractCandidates(material: string, ownWork = ""): Promise
   ].join("\n"));
 
   const all = res?.candidates;
-  if (!Array.isArray(all)) { log("memory: 候选记忆没提出来（模型没给结果），下次日报再试"); return { file: null, routed: 0, recorded: 0 }; }
+  if (!Array.isArray(all)) { log("memory: 候选记忆没提出来（模型没给结果），下次日报再试"); return { file: null, routed: 0, recorded: 0, roleRouted: 0 }; }
   updateState((s) => { s.memoryCandidatesDay = today; });
-  if (!all.length) { log("memory: 今天没有候选记忆"); return { file: null, routed: 0, recorded: 0 }; }
+  if (!all.length) { log("memory: 今天没有候选记忆"); return { file: null, routed: 0, recorded: 0, roleRouted: 0 }; }
 
-  const { toProject, rest } = routeCandidates(all.slice(0, 8), owned);
-  let routed = 0, recorded = 0;
+  const { toProject, toRole, rest } = routeCandidates(all.slice(0, 8), owned, roleIds);
+  let routed = 0, recorded = 0, roleRouted = 0;
   const { createProjectCandidate, appendProjectDecision } = await import("./project-memory.ts");
   for (const { slug, c } of toProject) {
     // 我自己做的决定（证据在我的会话/任务记录里）：直接记入，不让人再审一遍自己的决定
@@ -170,10 +186,19 @@ export async function extractCandidates(material: string, ownWork = ""): Promise
     if (r.ok) routed++;
     else { log(`memory: 决策候选分给 ${slug} 没成功，留在当日候选里：${(r as { msg: string }).msg}`); rest.push(c); }
   }
+  for (const { roleId, c } of toRole) {
+    // 角色原则/决策严格走候选人工审批门（红线 4），永不自动改写正式文件
+    const r = createRoleCandidate(roleId, {
+      text: String(c.text ?? "").slice(0, 1000), evidence: String(c.evidence ?? "").slice(0, 2000), sourceChatId: `digest:${today}`,
+    });
+    if (r.ok) roleRouted++;
+    else { log(`memory: 角色候选分给 ${roleId} 没成功，留在当日候选里：${(r as { msg: string }).msg}`); rest.push(c); }
+  }
   if (recorded) log(`memory: ${recorded} 条自己开发记录里的决策自动记入了项目 decisions.md（角色页可撤销）`);
   if (routed) log(`memory: ${routed} 条决策候选分进了项目候选（角色页审）`);
+  if (roleRouted) log(`memory: ${roleRouted} 条角色原则/决策候选分进了角色候选（角色页审）`);
   const cands = rest;
-  if (!cands.length) return { file: null, routed, recorded };
+  if (!cands.length) return { file: null, routed, recorded, roleRouted };
 
   const md = [
     "---", `date: ${today}`, "status: pending_review", "---", "",
@@ -190,7 +215,7 @@ export async function extractCandidates(material: string, ownWork = ""): Promise
   mkdirSync(join(MEM, "_candidates"), { recursive: true });
   writeFileSync(file, md);
   log(`memory: ${cands.length} 条候选 → ${file}`);
-  return { file, routed, recorded };
+  return { file, routed, recorded, roleRouted };
 }
 
 /** 工作/私人项目范围：公司文档（站会/周会/owner 周报/日报）绝不能出现私人项目。
@@ -239,20 +264,24 @@ export async function sweepMemoryChores() {
   const { openAction, resolveAction, resolveActionExact } = await import("./actions.ts");
   const { readdirSync, statSync } = await import("fs");
 
-  // 1) 候选记忆待确认
-  const candDir = join(MEM, "_candidates");
-  const cands = existsSync(candDir) ? readdirSync(candDir).filter((f) => f.endsWith(".md")) : [];
-  if (cands.length) {
-    openAction({
-      id: "memory:candidates",
-      kind: "decide",
-      source: "dispatch",
-      title: `记忆候选待确认（${cands.length} 份）`,
-      reason: "值得的并进正式记忆文件，不要的整段删掉；处理完删除候选文件即消",
-      ref: { note: join(candDir, cands.sort().pop()!) },
-    });
-  } else {
-    resolveAction("memory:candidates", "processed");
+  // 1) 候选记忆待确认（按 scope 扫描：work 沿用原 id 兼容既有状态，private 独立开卡供今日页直达）
+  for (const scope of ALL_SCOPES) {
+    const candDir = join(memoryDir(scope), "_candidates");
+    const cands = existsSync(candDir) ? readdirSync(candDir).filter((f) => f.endsWith(".md")) : [];
+    const actionId = scope === WORK_SCOPE ? "memory:candidates" : `memory:candidates:${scope}`;
+    const label = scope === "private" ? "个人记忆候选待确认" : "记忆候选待确认";
+    if (cands.length) {
+      openAction({
+        id: actionId,
+        kind: "decide",
+        source: "dispatch",
+        title: `${label}（${cands.length} 份）`,
+        reason: "值得的并进正式记忆文件，不要的整段删掉；处理完删除候选文件即消",
+        ref: { note: join(candDir, cands.sort().pop()!) },
+      });
+    } else {
+      resolveAction(actionId, "processed");
+    }
   }
 
   // 1b) 项目记忆候选（日报分给项目的决策、对话里存的项目候选）：在角色页审，同样浮到收件箱——
@@ -296,6 +325,39 @@ export async function sweepMemoryChores() {
       });
     }
   } catch (e) { log(`memory: 项目记忆候选巡检失败：${e}`); }
+
+  // 1c) 角色记忆候选（roles/<id>/_candidates/）：同项目候选一样按高水位浮到收件箱，避免沉底没人审
+  try {
+    const { listRoles, listRoleCandidates } = await import("./roles.ts");
+    let n = 0, newest = "", top = { id: "", n: 0 };
+    const names: string[] = [];
+    for (const r of listRoles()) {
+      if (r.conflict) continue;
+      const c = listRoleCandidates(r.id);
+      if (!c.ok || !c.candidates.length) continue;
+      n += c.candidates.length; names.push(r.name);
+      if (c.candidates.length > top.n) top = { id: r.id, n: c.candidates.length };
+      for (const x of c.candidates) if (x.createdAt > newest) newest = x.createdAt;
+    }
+    const cur = (loadState().roleCandidatesAction || {}) as { id?: string; hwm?: string };
+    if (!n) {
+      if (cur.id) { resolveActionExact(cur.id, "processed"); updateState((s) => { delete s.roleCandidatesAction; }); }
+    } else {
+      let id = cur.id || "";
+      if (!id || newest > (cur.hwm || "")) {
+        if (id) resolveActionExact(id, "superseded");
+        id = `memory:role-candidates:${newest.replace(/[^0-9]/g, "")}`;
+        const next = { id, hwm: newest };
+        updateState((s) => { s.roleCandidatesAction = next; });
+      }
+      openAction({
+        id, kind: "decide", source: "dispatch",
+        title: `角色记忆候选待审（${n} 条）`,
+        reason: `点「去审候选」直接打开角色页审阅并晋升到原则/决策/待办：${names.slice(0, 5).join("、")}${names.length > 5 ? ` 等 ${names.length} 个角色` : ""}`,
+        ref: top.id ? { role_id: top.id } : {},
+      });
+    }
+  } catch (e) { log(`memory: 角色记忆候选巡检失败：${e}`); }
 
   // 2) 每周目标：单文件 goals.md 原地滚动（不再按周攒文件）。
   //    新的一周把 week 字段翻新、上周目标留作编辑基线、置顶提示；删掉提示行即算确认。

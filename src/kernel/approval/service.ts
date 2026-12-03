@@ -131,7 +131,7 @@ export class ApprovalService {
     const out: unknown[] = [], grace = this.deps.unjudgedGraceMs ?? UNJUDGED_GRACE_MS, now = this.now();
     for (const raw of pending) {
       const p = raw as Record<string, any>;
-      const d = typeof p?.requestId === "string" ? this.store.byRequestId(sessionId, p.requestId) : null;
+      const d = typeof p?.requestId === "string" ? this.store.byRequestId(sessionId, p.requestId, typeof p?.runId === "string" ? p.runId : undefined) : null;
       // rememberLimit：直接用 Decision 上的派生字段（rememberLimitOf 一处算；未判的旧形状才在这里现算）
       // 提问再带上 Decision 归一化过的问句 / 选项（含 description）/ multiSelect：Runner 的旧形状只有选项文字，丢了多选
       if (d) { if (d.state === "pending") out.push({ ...p, decisionId: d.id, kind: d.kind, policy: d.policy, rememberLimit: d.rememberLimit, ...(d.notified ? { notified: d.notified } : {}), ...(d.precheck ? { precheck: d.precheck } : {}), ...(d.kind === "question" ? { question: d.subject.question ?? "", options: d.subject.options ?? [], multiSelect: d.subject.multiSelect === true } : {}) }); continue; }
@@ -185,14 +185,13 @@ export class ApprovalService {
     for (const p of pending) {
       const s = sessionOf(p.sessionId);
       if (!s) continue;
-      const id = decisionId(taskIdOf(s), p.requestId);
+      const { id, existing: d } = this.resolveDecisionId(taskIdOf(s), p);
       if (this.inflight.has(id)) continue;
-      const d = this.store.get(id);
       this.inflight.add(id);
       try {
         // 停机超过 6 小时再起来：首见就已超时——直接兜底拒绝收敛，不先发卡再在 60s 后超时（评审第 6 条）
-        if (!d && p.stale) await this.expire(this.baseDecision(p, payloadOf(p), s), "timeout");
-        else if (!d) await this.intake(p, payloadOf(p), s, notifiedBefore.has(`${p.sessionId}:${p.requestId}`));
+        if (!d && p.stale) await this.expire(this.baseDecision(p, payloadOf(p), s, id), "timeout");
+        else if (!d) await this.intake(p, payloadOf(p), s, notifiedBefore.has(`${p.sessionId}:${p.requestId}`), id);
         else if (d.state === "pending" && approvalModeOf(s) === "all-access" && d.kind !== "question") { if (await this.autoAnswer(d, "all-access", payloadOf(p)) === "gone") this.markGone(d); }
         else if (d.state === "pending" && sweep && p.stale) await this.expire(d, "timeout");
       } catch (e) { log(`approval [${id}]: ${errName(e)}`); }
@@ -200,8 +199,9 @@ export class ApprovalService {
     }
     // 对账：journal 说这条已经不在等了（轮次结束 / 别处答过），Decision 还挂着 pending → 收敛，免得界面上一直挂着
     for (const r of resolved) {
-      const d = this.store.byRequestId(r.sessionId, r.requestId);
+      const d = this.store.byRequestId(r.sessionId, r.requestId, r.runId);
       if (!d || d.state !== "pending" || this.inflight.has(d.id)) continue;
+      if (r.runId && d.runId && d.runId !== r.runId) continue;
       const at = new Date(this.now()).toISOString();
       if (r.resolution === "turn-ended") this.commit({ ...d, state: "expired", outcome: { by: "timeout", choice: "deny", at, note: "turn-ended" } });
       else {
@@ -215,10 +215,23 @@ export class ApprovalService {
     if (sweep) { try { this.store.compact(this.now(), new Set(pending.map((p) => `${p.sessionId}\0${p.requestId}`))); } catch (e) { log(`decisions compact: ${errName(e)}`); } }
   }
 
+  /** 为一次挂起审批确定稳定 Decision id：默认 `${taskId}:${requestId}`；若已被同会话其它 run 占用，切到 `${taskId}:${runId}:${requestId}` 避免跨 run 复用被旧记录吞掉。 */
+  private resolveDecisionId(taskId: string, p: Pick<PendingApproval, "sessionId" | "runId" | "requestId">): { id: string; existing: Decision | null } {
+    const byRun = this.store.byRequestId(p.sessionId, p.requestId, p.runId);
+    if (byRun) return { id: byRun.id, existing: byRun };
+    const baseId = decisionId(taskId, p.requestId);
+    const prior = this.store.get(baseId);
+    if (prior && prior.runId && p.runId && prior.runId !== p.runId) {
+      const scopedId = decisionId(taskId, `${p.runId}:${p.requestId}`);
+      return { id: scopedId, existing: this.store.get(scopedId) };
+    }
+    return { id: baseId, existing: prior };
+  }
+
   /** 首见：判一次。能自动答 → 答 + decided；答不了（Runner 那边已经不在等）就什么也不记；其余 → pending + 可见性 */
-  private async intake(p: PendingApproval, payload: unknown, s: SessionRecord, alreadyNotified = false): Promise<void> {
+  private async intake(p: PendingApproval, payload: unknown, s: SessionRecord, alreadyNotified = false, id?: string): Promise<void> {
     const { kind, subject, input } = subjectFromPayload(payload), taskId = taskIdOf(s), mode = approvalModeOf(s);
-    const base0 = this.baseDecision(p, payload, s);
+    const base0 = this.baseDecision(p, payload, s, id);
     let verdict = null;
     if (kind !== "question" && subject.toolName !== "unknown-tool" && mode !== "all-access") {
       try { verdict = await policyVerdict(payload, s, this.deps.policy?.conf ?? policyConfig(cfg.dispatch?.autoApprove, cfg.dashboard?.port), this.deps.policy?.lookups); }
@@ -240,9 +253,9 @@ export class ApprovalService {
     void this.notifyPhone(base, false);
   }
 
-  private baseDecision(p: PendingApproval, payload: unknown, s: SessionRecord): Decision {
+  private baseDecision(p: PendingApproval, payload: unknown, s: SessionRecord, id?: string): Decision {
     const { kind, subject } = subjectFromPayload(payload), taskId = taskIdOf(s);
-    return withRememberLimit({ id: decisionId(taskId, p.requestId), taskId, sessionId: p.sessionId, requestId: p.requestId, runId: p.runId, kind, subject, policy: null, state: "pending", requestedAt: p.at });
+    return withRememberLimit({ id: id ?? decisionId(taskId, p.requestId), taskId, sessionId: p.sessionId, requestId: p.requestId, runId: p.runId, kind, subject, policy: null, state: "pending", requestedAt: p.at });
   }
   /** Runner 那边已经不在等了：收敛成 expired（note=gone），不再进判定链 */
   private markGone(d: Decision): void {
@@ -375,13 +388,13 @@ export class ApprovalService {
       let payload: unknown = null; try { const raw = journal.readPayload(p.event as any); payload = raw ? JSON.parse(raw) : null; } catch { /* 读不出来：留给人 */ }
       const remembered = approvalRuleToRemember(payload);
       if (!remembered) continue;
-      const id = decisionId(taskId, p.requestId);
+      const { id, existing: prior } = this.resolveDecisionId(taskId, p);
       if (this.inflight.has(id)) continue;
       this.inflight.add(id);
       try {
         await svc.respondApproval(sessionId, p.requestId, { allow: true });
         logApproveAll(taskId, p.requestId, remembered, this.dataRoot);
-        const prior = this.store.get(id), { kind, subject } = subjectFromPayload(payload);
+        const { kind, subject } = subjectFromPayload(payload);
         const base: Decision = prior ?? withRememberLimit({ id, taskId, sessionId, requestId: p.requestId, runId: p.runId, kind, subject, policy: null, state: "pending", requestedAt: p.at });
         if (base.state === "pending") this.commit({ ...base, state: "decided", outcome: { by: "all-access", choice: "allow", at: new Date(this.now()).toISOString() } });
         approved++;

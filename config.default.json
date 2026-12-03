@@ -37,10 +37,6 @@
     "enabled": true,
     "intervalMin": 30
   },
-  "digest": {
-    "enabled": false,
-    "time": "02:00"
-  },
   "triage": {
     "intervalMin": 20,
     "maxBatch": 50
@@ -76,28 +72,6 @@
     "roleMatchModel": "haiku",
     "codexBin": "codex",
     "codexModel": "gpt-5.6-sol"
-  },
-  "pipeline": {
-    "coding": {
-      "enabled": false,
-      "roles": [],
-      "integrationBranch": "integration",
-      "mergeMethod": "merge",
-      "maxTestRounds": 2,
-      "maxReviewRounds": 3,
-      "planReviewMinFiles": 4,
-      "skip": [],
-      "projects": {},
-      "stages": {
-        "triage": { "model": "sonnet" },
-        "plan": { "model": "fable" },
-        "planReview": { "model": "opus" },
-        "implement": { "model": "opus" },
-        "test": { "model": "sonnet" },
-        "review": { "model": "opus", "provider": "claude" },
-        "fix": { "model": "opus" }
-      }
-    }
   },
   "watchdog": {
     "enabled": true,

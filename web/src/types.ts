@@ -7,8 +7,7 @@ import type { Msg } from "./conversation/fold.ts";
 export type WorkColumn = "needs-you" | "running" | "done";
 export type WorkNodeState = "pending" | "running" | "done" | "failed" | "waiting" | "skipped";
 export interface WorkNode { stage?: string; label: string; state: WorkNodeState; model?: string; n?: number }
-export type WorkAct = "open" | "retry" | "pr" | "released" | "prLink" | "assistant" | "choose" | "seen";
-export interface WorkPipelineBrief { status: string; route?: string; note?: string; released?: true; prUrl?: string; nodes: { stage: string; label: string; state: WorkNodeState; n: number; model?: string }[] }
+export type WorkAct = "open" | "prLink" | "assistant" | "choose" | "seen";
 /** 家族（同一项目、同一句原话、24h 内重复派发的 task 卡）：ids 按 lastAt 倒序，latest=true 只标代表条——列表只画代表条（×count），其余折在它下面 */
 export interface WorkFamily { key: string; count: number; ids: string[]; latest: boolean }
 export interface WorkItem {
@@ -29,7 +28,6 @@ export interface WorkItem {
   lastAt: number;
   startedAt?: string;
   links: { sessionId: string; threadIndex?: number; prUrl?: string; url?: string };
-  pipeline?: WorkPipelineBrief;
   seen: boolean;
   fresh: boolean;
   acts: WorkAct[];
@@ -113,24 +111,10 @@ export interface ApprovalRuleView {
 /** POST /api/approvals/revoke-many 的回包 */
 export interface ApprovalRevokeManyResult { msg?: string; revoked: number; backup: string | null }
 export interface QueuedView { id?: string; text?: string; btw?: boolean; images?: number }
-/** artifacts 按段不同（src/work-item.ts stageArtifacts）；Kernel 段：verify / stage = { passed, command, exitCode, tail } 或 { skipped, reason }，
- *  ship = { prUrl, base, nothing }，ci = { state: pass | fail | none, failed, url } */
-export interface PipelineRunView {
-  stage: string; label: string; n: number; model: string; provider: string; startedAt: string; endedAt: string; outcome: string; note: string;
-  followUp: string; summary: string; artifacts: Record<string, unknown>;
-}
-export interface PipelineDetail {
-  status: string; route: string; note: string; prUrl: string; base: string; integrated: boolean; released: boolean; releasedAt: string;
-  release: { reached?: string[]; released?: boolean; releasedWhen?: string[] };
-  nodes: { stage: string; label: string; state: WorkNodeState; n: number; model?: string; note?: string; summary?: string }[];
-  runs: PipelineRunView[];
-  addenda: { at: string; text?: string }[];
-}
 /** GET /api/work/items/:id 的 item（src/work-item.ts workItemView） */
 export interface WorkItemDetail {
   id: string; title: string; task: string; roleName: string; roleId: string; project: string; projectDir: string; branch: string; kind: string;
   status: string; exitCode?: number; startedAt: string; endedAt: string; pending: number; turn: string; final: string;
-  pipeline: PipelineDetail | null;
 }
 export interface WorkThreadSlice { index: number; fromOrd: number; toOrd?: number; ask: string; startedAt: string; messages: { role: string; text: string; ts: string }[] }
 export interface CollaborationView {
@@ -158,7 +142,6 @@ export interface DevMessages {
   backend?: string; providerId?: string; control?: string; resume?: { id: string; tool: string; cmd: string } | null;
   plan?: { text: string; status: string }[]; tokens?: { total?: number; input?: number; output?: number }; model?: string; effort?: string; commands?: string[];
   ctxTokens?: number; ctxWindow?: number; fullAccess?: boolean; operability?: string; cwd?: string; extraDirs?: string[];
-  pipeline?: { status: string; note?: string; prUrl?: string; roleId?: string; projectDir?: string; release?: { released?: boolean } };
   omitted?: number; lineage?: unknown[];
   /** 会话审批档位（KernelSessionService.withDecisions）；老 daemon 没有 */
   approvalMode?: ApprovalMode;

@@ -62,7 +62,7 @@ export function projectAssistantControl(input: {
   if (active) {
     const own = input.events.filter((row) => row.runId === active.runId);
     const settled = new Set(own.filter((row) => row.type === "completed" || row.type === "failed").map((row) => row.commandId));
-    const approved = new Set(input.receipts?.filter((row) => row.kind === "approval-response" && settled.has(row.commandId)).map((row) => row.approvalRequestId));
+    const approved = new Set(input.receipts?.filter((row) => row.kind === "approval-response" && row.runId === active.runId && settled.has(row.commandId)).map((row) => row.approvalRequestId));
     const waiting = own.some((row) => row.type === "approval-requested" && !approved.has(row.approvalRequestId));
     return { queued, active: { commandId: active.commandId, messageId: assistantMessageId(active.clientMutationId), sessionId: active.sessionId, waiting } };
   }

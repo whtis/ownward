@@ -19,6 +19,13 @@ describe("Custom Views 自定义功能视图注册表与 REST 路由", () => {
       expect(views.map((v) => v.id)).toEqual(["portfolio", "sources"]);
       expect(views[0]?.kind).toBe("declarative");
       expect(views[0]?.dataSource?.path).toBe("/api/portfolio");
+      const holdingsSection = views[0]?.sections?.find((s) => s.id === "holdings");
+      expect(holdingsSection?.filters?.find((f) => f.key === "options")).toEqual({
+        key: "options",
+        label: "含期权",
+        field: "hasOptions",
+        equals: true,
+      });
       expect(pinned).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });

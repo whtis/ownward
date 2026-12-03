@@ -1,7 +1,7 @@
-# Ownward for Android 4.4.0
+# Ownward for Android 4.5.0
 
-Build 202612022.
+Build 202612031.
 
-Choose the model and reasoning effort for a turn in the assistant card. Tasks dispatched by that turn inherit the selection. New cards continue to use the sidebar default.
+Fixes truncated conclusions, adds collapsible inline ask cards inside conversations, and improves long-message wrapping and wide Markdown table scrolling alongside per-run approval isolation.
 
-The bottom input bar is centered. Check for updates in Settings or install the signed APK from the release page.
+Check for updates in Settings or install the signed APK from the release page.

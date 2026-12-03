@@ -56,8 +56,8 @@ describe("设置项定位 field（2026-11-09）", () => {
     expect(routeToSearch(r)).toBe("?tab=settings&item=models&field=%2Fdispatch%2Fdefaults%2Fmodel");
     expect(parseRoute("?tab=work&item=a&field=%2Fx").field).toBeNull();
     for (const bad of ["x", "/a b", '/a"]', "/<b>", ""]) expect(parseRoute(`?tab=settings&field=${encodeURIComponent(bad)}`).field).toBeNull();
-    expect(mergeRoute(r, { item: "pipeline" }).field).toBeNull();
-    expect(mergeRoute(r, { item: "pipeline", field: "/pipeline/coding/skip" }).field).toBe("/pipeline/coding/skip");
+    expect(mergeRoute(r, { item: "dispatch" }).field).toBeNull();
+    expect(mergeRoute(r, { item: "dispatch", field: "/watchdog/enabled" }).field).toBe("/watchdog/enabled");
     expect(mergeRoute(r, { field: "/llm/engine" })).toMatchObject({ item: "models", field: "/llm/engine" });
     expect(sameRoute(r, parseRoute("?tab=settings&item=models"))).toBe(false);
   });

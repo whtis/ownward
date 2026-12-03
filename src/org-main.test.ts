@@ -46,7 +46,6 @@ function world(over: Partial<OrgMainDeps> & { list?: WorkTask[]; users?: Assista
     userMsg: async (id) => users.find((u) => u.id === id),
     images: async (m) => (m?.images ?? []).map(() => ({ media_type: "image/png", data: "AA==" })),
     dispatch: async (input) => { dispatched.push(input); const t = task(`t-${++seq}`, { roleId: input.role, status: "running" }); list.push(t); return t; },
-    pipelineFollowUp: async () => null,
     send: async (taskId, input) => { sent.push({ taskId, input }); return { queued: false }; },
     archived: () => false, snapshot: async () => ({ turn: "running" }),
     detectedClis: () => null,
@@ -195,10 +194,9 @@ describe("工具：id 只认服务端查表", () => {
     await expect(dispatchTaskTool(caller(), { role: "owner-made-up", instruction: "x" })).rejects.toThrow("list_roles");
     expect(w.dispatched).toHaveLength(0);
   });
-  test("follow_task：不存在 / 主会话 / 已归档 / 已上线的任务都不追加", async () => {
-    const w = world({ list: [ORG, task("rm", { kind: "role-main" }), task("arch"), task("rel", { pipeline: { released: true } as any })], archived: (t) => t.id === "arch" });
+  test("follow_task：不存在 / 主会话 / 已归档的任务都不追加", async () => {
+    const w = world({ list: [ORG, task("rm", { kind: "role-main" }), task("arch")], archived: (t) => t.id === "arch" });
     for (const id of ["nope", "rm", "org-1", "arch"]) await expect(followTaskTool(caller(), { task_id: id, message: "x" })).rejects.toThrow("list_tasks");
-    await expect(followTaskTool(caller(), { task_id: "rel", message: "x" })).rejects.toThrow("已经上线");
     expect(w.sent).toHaveLength(0);
   });
   test("list_tasks：编出来的角色报错；排除主会话、routine；只要引擎任务", async () => {
@@ -314,12 +312,6 @@ describe("follow_task", () => {
     expect(readLedger(w.root)[0].outcome).toBe("failed");
     world({ list: [ORG, task("t1")], send: async () => { throw Object.assign(new Error("超时"), { outcomeUnknown: true }); } });
     expect(await followTaskTool(caller(), { task_id: "t1", message: "y" })).toMatchObject({ note: expect.stringContaining("不要重发") });
-  });
-  test("流水线任务走 pipelineFollowUp，不直接发进当前那一段", async () => {
-    const w = world({ list: [ORG, task("p1", { pipeline: { status: "running", runs: [] } as any })], pipelineFollowUp: async () => "已记下，从「修改」重新走" });
-    const r: any = await followTaskTool(caller(), { task_id: "p1", message: "改一下" });
-    expect(r.note).toContain("重新走");
-    expect(w.sent).toHaveLength(0);
   });
 });
 

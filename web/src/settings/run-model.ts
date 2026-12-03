@@ -3,13 +3,12 @@ import type { DecisionView } from "../types.ts";
 import type { ScheduleSpecView, ScheduleView } from "./types.ts";
 import type { DotTone } from "./bits.tsx";
 
-export const SOURCE_NAMES: [string, string][] = [["lark", "飞书"], ["github", "GitHub"], ["gmail", "Gmail"], ["stock", "股票"]];
+export const SOURCE_NAMES: [string, string][] = [["lark", "飞书"], ["github", "GitHub"]];
 
-/** 一个事件源：没启用 = 空心；gmail 没授权 = 坏；否则按最近心跳的年龄（飞书 2h、其余 30min 为一档，4 档内黄，再久红） */
-export function sourceHealth(key: string, st: { sources?: Record<string, boolean>; health?: Record<string, string>; gmailConfigured?: boolean } | null, now = Date.now()): { tone: DotTone; text: string; at?: string } {
+/** 一个事件源：没启用 = 空心；否则按最近心跳的年龄（飞书 2h、其余 30min 为一档，4 档内黄，再久红） */
+export function sourceHealth(key: string, st: { sources?: Record<string, boolean>; health?: Record<string, string> } | null, now = Date.now()): { tone: DotTone; text: string; at?: string } {
   const enabled = !!st?.sources?.[key];
   if (!enabled) return { tone: "hollow", text: "未启用" };
-  if (key === "gmail" && !st?.gmailConfigured) return { tone: "bad", text: "未授权" };
   const ts = st?.health?.[key];
   const age = ts ? (now - Date.parse(ts)) / 1000 : Infinity, slow = key === "lark" ? 7200 : 1800;
   return { tone: age < slow ? "ok" : age < slow * 4 ? "warn" : "bad", text: ts ? "最近心跳" : "还没有心跳", at: ts };

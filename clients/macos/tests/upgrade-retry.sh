@@ -36,7 +36,8 @@ if [ ! -e "$HOME/attempted" ]; then touch "$HOME/attempted"; echo fixture-upgrad
 touch "$HOME/retried"
 EOF
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
-  "$src/tests/UpgradeRetry.swift" "$src/Ownward.swift" "$src/DesktopSetup.swift" "$src"/Pet/*.swift -o "$bundle/MacOS/Retry"
+  -framework CryptoKit \
+  "$src/tests/UpgradeRetry.swift" "$src/Ownward.swift" "$src/DesktopSetup.swift" "$src/DesktopUpdater.swift" "$src"/Pet/*.swift -o "$bundle/MacOS/Retry"
 codesign --force --sign - "$sandbox/Retry.app"
 port="$(cat "$fixture_port_file")"
 env -i HOME="$fixture_home" CFFIXED_USER_HOME="$fixture_home" PATH=/usr/bin:/bin \

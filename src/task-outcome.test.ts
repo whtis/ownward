@@ -47,19 +47,17 @@ describe("applyTaskOutcome", () => {
 });
 
 describe("与 A6「只播一次」的口径", () => {
-  test("非流水线任务的中断不算结束：不播「编码任务结束」、不算失败翻转", () => {
+  test("任务中断不算结束：不播「编码任务结束」、不算失败翻转", () => {
     expect(endOutcome({ exitCode: 130 } as any)).toBeNull();
     expect(endOutcome({ exitCode: 143 } as any)).toBeNull();
     expect(endOutcome({ exitCode: 1 } as any)).toBe(false);
     expect(endOutcome({ exitCode: 0 } as any)).toBe(true);
-    // 流水线任务仍只看终态，退出码不参与
-    expect(endOutcome({ exitCode: 130, pipeline: { status: "done", runs: [], route: "code" } } as any)).toBe(true);
   });
   test("daemon 接线：reapOne 里先播结束、再走 applyTaskOutcome", () => {
     const daemon = readFileSync(join(import.meta.dir, "daemon.ts"), "utf8");
     const reap = daemon.slice(daemon.indexOf("const reapOne = async"), daemon.indexOf("const finished = reapExited()"));
     expect(reap.indexOf("announceTaskEnd(t,")).toBeGreaterThan(0);
-    expect(reap.indexOf("announceTaskEnd(t,")).toBeLessThan(reap.indexOf("applyTaskOutcome(t,"));
+    expect(reap.indexOf("announceTaskEnd(t,")).toBeLessThan(reap.indexOf("applyTaskOutcome(t)"));
     expect(reap).not.toContain("openAction(");   // 开单只在 task-outcome.ts 一处
   });
 });

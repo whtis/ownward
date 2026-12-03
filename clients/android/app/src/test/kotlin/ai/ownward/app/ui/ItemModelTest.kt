@@ -95,4 +95,22 @@ class ItemModelTest {
         assertEquals(0, feedErrors(f[1]))
         assertEquals(emptyList<Turn>(), splitTurns(emptyList()))
     }
+
+    @Test fun `结论正文：截断的 report 不盖住完整的 item final，保留状态型短 report`() {
+        val full = "A".repeat(4000) + "\n第二段完整结论" + "B".repeat(3000)
+        // 1) assistant clipPayloadText 4000 字截断尾巴 → 改用完整 final
+        val clipped4k = "A".repeat(4000) + "\n…（原文共 6000 字，已完整交给角色，这里只显示开头）"
+        assertEquals(full, conclusionText(clipped4k, full))
+        // 2) command-report 6000 字纯前缀截断 → 改用完整 final
+        assertEquals(full, conclusionText(full.take(6000), full))
+        // 3) 剥离 final 末尾的「值得记住的」段落，不泄漏内部笔记
+        val fullWithMemo = full + "\n\n## 值得记住的\n- 内部条目"
+        assertEquals(full, conclusionText(clipped4k, fullWithMemo))
+        // 4) 短正文完全一致时也剥离「值得记住的」
+        assertEquals("已修复", conclusionText("已修复", "已修复\n## 值得记住的\n- 内部"))
+        // 5) report 为空时退回 final
+        assertEquals(full, conclusionText("", full))
+        // 6) report 不是 final 的前缀（如中断/失败说明）→ 保留 report
+        assertEquals("这一轮被人停掉了，没有结论。", conclusionText("这一轮被人停掉了，没有结论。", "中途旁白内容"))
+    }
 }

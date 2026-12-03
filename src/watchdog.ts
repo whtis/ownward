@@ -1,12 +1,12 @@
 // 看门狗推一把（P7，2026-11-03）。以前卡住只在今日页「注意力」里亮一下（attention.ts，8 分钟没动静），人不在就一直卡着。
 // 现在：跑着的会话超过 stuckMinutes（缺省 8）没有任何动作、也没有正在跑的命令 → 推一把：
-//   普通任务打断这一轮，接一句「汇报进度 / 提出需要的决定」；流水线任务打断后重跑这一段（同一段只重跑一次，不算「被人停掉」）。
+//   普通任务打断这一轮，接一句「汇报进度 / 提出需要的决定」。
 // 推过还卡 → 开 Action + 通知人。在跑长命令的不推（那是在干活），超过 toolMinutes（缺省 30）才找人。看门狗不杀进程。
 // 主会话（Ownward 主会话 org-main、角色主会话 role-main）也看：它们长期存在、任务状态一直是 exited，按「这一轮在跑」判。
 // 推一把 = 只中断这一轮，不接那句「汇报进度」——那句话发进主会话会多出一轮不对应任何人话的回合，结果投影不到主对话；
 // 中断后由现有投影给那句话一个「被打断」的下文（主对话 / consult「没等到」），人可以重发。
 import { cfg, log } from "./util.ts";
-import { loadTasks, mutateTasks, updateTask, type WorkTask } from "./dispatch.ts";
+import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
 
 export interface WatchdogConf { enabled: boolean; stuckMs: number; toolMs: number }
 export function watchdogConfig(raw: any): WatchdogConf {
@@ -56,8 +56,6 @@ export interface WatchdogIO {
   send(t: WorkTask, text: string, mutationId: string): Promise<void>;
   escalate(t: WorkTask, why: string): void;
   patch(id: string, p: Partial<WorkTask>): void;
-  /** 流水线：重读最新的任务，若这一段还在跑就标 watchdogRetry 并落盘（同步一次读改写，不拿旧快照覆盖推进器的进度）。返回是否标上 */
-  markRetry(id: string): boolean;
   now(): number;
 }
 /** 一个任务看一眼，返回做了什么（测试用） */
@@ -65,13 +63,8 @@ export async function watchOne(t: WorkTask, conf: WatchdogConf, io: WatchdogIO):
   const now = io.now(), s = await io.state(t), v = verdictOf(s, now, conf), move = nextMove(v, t.watchdog, now);
   const mins = Math.floor((now - (s.lastActivityAt ?? now)) / 60_000);
   if (move === "nudge") {
-    if (t.pipeline?.status === "running" && !io.markRetry(t.id)) return "none";
     io.patch(t.id, { watchdog: { ...(t.watchdog ?? {}), nudgedAt: new Date(now).toISOString() } });
-    if (t.pipeline?.status === "running") {
-      // 流水线：标记这一段是看门狗打断的，推进器据此重跑这一段，而不是当成「被人停掉」。
-      // 扫描开头拿的是快照，中途推进器可能已经推进了——所以在 markRetry 里重读最新的再改；那一段已经结束就不打断
-      await io.interrupt(t);
-    } else if (isMainSession(t)) {
+    if (isMainSession(t)) {
       await io.interrupt(t);
     } else {
       await io.interrupt(t);
@@ -105,15 +98,6 @@ function realIO(): WatchdogIO {
     state: async (t) => (await svc(t)).state(t.id) as any,
     interrupt: async (t) => { await (await svc(t)).interrupt(t.id); },
     send: async (t, text, mutationId) => { await (await svc(t)).send(t.id, { text, images: [], clientMutationId: mutationId, solo: true }); },
-    markRetry(id) {
-      let ok = false;
-      mutateTasks((tasks) => {
-        const p = tasks.find((x) => x.id === id)?.pipeline, cur = p?.runs[p.runs.length - 1];
-        if (p?.status === "running" && cur && !cur.endedAt) { cur.watchdogRetry = true; ok = true; }
-        return tasks;
-      });
-      return ok;
-    },
     escalate(t, why) {
       void (async () => {
         const { openAction } = await import("./actions.ts"), { notify } = await import("./notify.ts"), { taskLink } = await import("./util.ts");

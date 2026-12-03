@@ -101,21 +101,9 @@ export async function realCommandDeps(root = DATA): Promise<CommandDeps> {
   };
 }
 
-/** 流水线任务的「结论」是整条线的结论，不是第一段（判断）的：没走完就不报，走完 / 停下报一句 */
-export function pipelineOutcome(t: WorkTask): { outcome: CommandOutcome; report: string } | null {
-  const p = t.pipeline;
-  if (!p || p.status === "running") return null;
-  const last = [...p.runs].reverse().find((r) => r.summary);
-  if (p.status === "answered") return { outcome: "done", report: last?.summary || "（判断段没有留下回答，去任务里看看）" };
-  if (p.status === "done") return { outcome: "done", report: [p.note, p.prUrl ? `PR：${p.prUrl}` : ""].filter(Boolean).join("\n") };
-  if (p.status === "stopped") return { outcome: "interrupted", report: p.note || "流水线被人停掉了。" };
-  return { outcome: "failed", report: `流水线停下等你：${p.note || "原因不明，去任务里看看"}` };
-}
-
 /** null = 还没结论，下一轮再看（等审批、在跑、排队、一时读不出来都走这里）。
- *  ageMs 是从发出这件事算起多久了：只用来判「丢了」，刚发出的不误报。流水线任务看整条线（pipelineOutcome） */
+ *  ageMs 是从发出这件事算起多久了：只用来判「丢了」，刚发出的不误报 */
 export async function judgeCommand(deps: CommandDeps, t: WorkTask, mutationId: string, ageMs: number): Promise<{ outcome: CommandOutcome; report: string; truncated?: boolean } | null> {
-  if (t.pipeline) return pipelineOutcome(t);
   const d = await judgeCommandDetail(deps, t, mutationId, ageMs);
   if (!d) return null;
   const { window: _w, finalText: _f, ...out } = d;

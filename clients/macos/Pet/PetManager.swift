@@ -148,6 +148,9 @@ final class OwnwardPetManager: NSObject {
     var onOpenRoute: ((String) -> Void)?
     /// 开关变化通知（同步更新 Ownward 顶栏菜单勾选状态）
     var onEnabledChanged: ((Bool) -> Void)?
+    /// 点击菜单栏更新提示时的回调（由 AppDelegate 注入）
+    var onCheckUpdate: (() -> Void)?
+    private var availableUpdateLabel: String?
 
     private(set) var isPetEnabled: Bool {
         get {
@@ -251,6 +254,12 @@ final class OwnwardPetManager: NSObject {
         btn.toolTip = "Ownward 阿柴 · \(snapshot.hoverSummary(for: s, demo: isDemo))"
     }
 
+    func setAvailableUpdateLabel(_ label: String?) {
+        guard availableUpdateLabel != label else { return }
+        availableUpdateLabel = label
+        statusItem?.menu = buildMenu()
+    }
+
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -258,6 +267,11 @@ final class OwnwardPetManager: NSObject {
         let statusLine = NSMenuItem(title: snapshot.hoverSummary(for: activeState, demo: demoState != nil), action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+        if let ver = availableUpdateLabel {
+            let upItem = NSMenuItem(title: "有新版本 \(ver) 可更新…", action: #selector(triggerUpdate), keyEquivalent: "")
+            upItem.target = self
+            menu.addItem(upItem)
+        }
         menu.addItem(.separator())
 
         let toggleItem = NSMenuItem(
@@ -388,5 +402,9 @@ final class OwnwardPetManager: NSObject {
 
     @objc private func openAssistantRoute() {
         onOpenRoute?("/?tab=work&item=assistant")
+    }
+
+    @objc private func triggerUpdate() {
+        onCheckUpdate?()
     }
 }

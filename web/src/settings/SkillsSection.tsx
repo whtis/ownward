@@ -82,7 +82,7 @@ export function SkillsSection() {
 
   return (
     <>
-      <Panel title="插件与连接器已迁至「插件」中心" desc="飞书 / GitHub / Gmail、IBKR / 长桥远程 MCP 连接器、本地标准插件及自定义功能视图均已收口至左侧「插件」一级入口统一管理。">
+      <Panel title="插件与连接器已迁至「插件」中心" desc="飞书 / GitHub、IBKR / 长桥远程 MCP 连接器、本地标准插件及自定义功能视图均已收口至左侧「插件」一级入口统一管理。">
         <div class="nx-f-row">
           <button type="button" class="nx-btn sm primary" onClick={() => navigate({ tab: "plugins", item: null })}>
             {t("前往「插件」中心")}

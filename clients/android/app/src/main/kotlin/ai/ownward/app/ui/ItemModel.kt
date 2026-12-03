@@ -146,6 +146,24 @@ fun overviewBoxes(pl: PipelineDetail): List<OverviewBox> {
 /** 线程卡的结论：这一问最后一条 assistant 回复 */
 fun threadAnswer(msgs: List<ai.ownward.app.data.WorkThreadMsg>): String = msgs.lastOrNull { it.role == "assistant" && it.text.isNotBlank() }?.text.orEmpty()
 
+private val REPORT_CLIP_SUFFIX = Regex("\\n…（原文共 \\d+ 字[^）]*）$")
+private val MEMO_TAIL = Regex("\\n[#*\\s]*值得记住的[\\s\\S]*$")
+
+/** 非流水线任务的结论正文：当 assistant 台账的 report 只是 item.final 的截断前缀（4000 / 6000 字上限）时，
+ *  改用完整的 item.final（去掉末尾的「值得记住的」段落），避免安卓结论页显示不全。 */
+fun conclusionText(report: String, finalText: String): String {
+    val rep = report.trim()
+    val fin = finalText.trim()
+    if (rep.isEmpty()) return fin
+    if (fin.isEmpty()) return rep
+    val finBody = fin.replace(MEMO_TAIL, "").trim().ifEmpty { fin }
+    val repCore = rep.replace(REPORT_CLIP_SUFFIX, "").removeSuffix("…").trimEnd()
+    if (repCore.isNotEmpty() && finBody.length > repCore.length && (finBody.startsWith(rep) || finBody.startsWith(repCore))) {
+        return finBody
+    }
+    return rep
+}
+
 /* ---------------- 过程：一次一轮 ---------------- */
 /**
  * 一轮 = 一条 user 消息到下一条 user 之前；第一条 user 之前的（系统提示、角色记忆）单独一轮「开场」，n=0；其余 n 从 1 数。

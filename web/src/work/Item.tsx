@@ -36,12 +36,12 @@ const Drawer = lazyPage<Parameters<typeof DrawerComponent>[0]>(() => import("./D
 // 输入框上方的角色上下文条（当前上下文快捷切换 / 已归档说明）按需拆出去：只在这里出现，不占首屏预算
 const MatterBar = lazyPage<{ item: WorkItem; task: WorkItemDetail | null }>(() => import("../role-workspace/MatterBar.tsx").then((m) => m.MatterBar), { quiet: true });
 
-/** 流水线一行（只在有结论时显示在汇报卡下）：✓ 分流 › ✓ 实现 › … › ◆ 可发布，等你 */
-function PipelineLine({ item }: { item: WorkItem }) {
-  const list = steps(item.pipeline?.nodes?.length ? item.pipeline.nodes : item.nodes);
+/** 进度一行（只在有结论时显示在汇报卡下）：✓ 判断 › ✓ 办理 */
+function StepsLine({ item }: { item: WorkItem }) {
+  const list = steps(item.nodes);
   if (list.length < 2) return null;
   return (
-    <div class="nx-pl-line" aria-label={t("流水线")}>
+    <div class="nx-pl-line" aria-label={t("进度")}>
       {list.map((s, i) => (
         <span key={i}>
           {i > 0 && <span class="nx-pl-arrow" aria-hidden="true">›</span>}
@@ -77,7 +77,6 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   const drawerOpen = !!panel;
   const livePending = model?.live && dev ? dev.pending || [] : [];
   const errs = model ? latestErrors(model) : 0;
-  const pl = task?.pipeline || null;
   const agent = item.who?.roleName || item.who?.project || "agent";
   const head = headlineOf(item);
   const own = item.who?.color && /^#[0-9a-f]{6}$/i.test(item.who.color) ? item.who.color : roleColor(item.who?.roleName, item.who?.project);
@@ -153,15 +152,13 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
 
   // 头卡：在跑 / 等你 → 进行中卡；有结论 → 汇报卡；都不是（补出来的行、空会话）就不画卡，主区只有对话。
   // 主区一律从最新消息开始（W8-F2）；头卡在滚动区开头，Home / 上翻回到它
-  const pipelineStatus = pl?.status ?? item.pipeline?.status;
-  const running = !!model && !!dev && (model.running || livePending.length > 0 ||
-    (model.live && (pipelineStatus === "running" || pipelineStatus === "waiting" || pipelineStatus === "stopped")));
+  const running = !!model && !!dev && (model.running || livePending.length > 0);
   const failed = item.failed || (task?.status === "exited" && task.exitCode != null && task.exitCode !== 0);
-  const hasReport = !!(pl || d?.data?.report || task?.final || item.conclusion || thread || failed ||
+  const hasReport = !!(d?.data?.report || task?.final || item.conclusion || thread || failed ||
     (item.column === "done" && !item.unjudged && model?.msgs.some((msg) => msg.role === "assistant" && msg.text?.trim())));
   const headCard = !model || !dev ? null
     : running ? <RunningCard item={item} task={task} model={model} dev={dev} pending={livePending} />
-    : hasReport ? <><ReportCard item={item} data={d?.data || null} model={model} sessionId={sessionId} /><PipelineLine item={item} /></> : null;
+    : hasReport ? <><ReportCard item={item} data={d?.data || null} model={model} sessionId={sessionId} /><StepsLine item={item} /></> : null;
   const canMarkHeadSeen = !running && !failed && item.acts.includes("seen") && !item.seen;
 
   return (

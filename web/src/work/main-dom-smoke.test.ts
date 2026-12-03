@@ -71,10 +71,9 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
     { role: "tool", name: "Bash", text: "./verify.sh", ts: ts(2), verify: { label: "verify", scope: "verify", ok: true } },
     { role: "assistant", text: "加好了，测试通过。", ts: ts(13) },
   ];
-  const it = item("t1", "done", { headline: "给 sum.ts 加 multiply", title: "给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。", conclusion: "加好了", acts: ["seen"], family: { key: "fam:t1", count: 3, ids: ["t1", "t0", "t9"], latest: true },
-    nodes: [{ stage: "triage", label: "分流", state: "done" }, { stage: "implement", label: "实现", state: "done" }, { stage: "test", label: "测试", state: "done" }, { stage: "release", label: "上线", state: "waiting" }] });
-  const task = taskOf("t1", { pipeline: { status: "done", route: "code", note: "", prUrl: "", base: "main", integrated: false, released: false, releasedAt: "", release: {}, nodes: [], addenda: [],
-    runs: [run("implement", { summary: "sum.ts 新增 multiply(a, b)，签名和导出方式与已有的 sum 一致。" }), run("test", { verdict: { passed: true, failed: [] } }), run("review", { verdict: "pass" })] } });
+  const it = item("t1", "done", { headline: "给 sum.ts 加 multiply", title: "给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。", conclusion: "sum.ts 新增 multiply(a, b)，签名和导出方式与已有的 sum 一致。", acts: ["seen"], family: { key: "fam:t1", count: 3, ids: ["t1", "t0", "t9"], latest: true },
+    nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "done" }] });
+  const task = taskOf("t1", { final: "sum.ts 新增 multiply(a, b)，签名和导出方式与已有的 sum 一致。" });
   const root = await open("t1", it, task, devOf(msgs), { drawer: "off" });
   expect(root.querySelector(".nx-head-title")?.textContent).toContain("给 sum.ts 加 multiply");
   expect(root.querySelector(".nx-head-fam")?.textContent).toContain("×3");
@@ -82,13 +81,13 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
   expect([...root.querySelectorAll(".nx-head-chips .nx-chip")].map((x) => x.textContent)).toEqual(["p2-sandbox", "Owner", "claude · sonnet", "ownward/t1"]);
   expect(root.querySelector(".nx-view-tab")).toBeNull();          // 三页签没了
   expect(root.querySelector(".nx-drawer")).toBeNull();            // drawer=off：面板关着
-  expect(root.querySelector(".nx-report-outcome")?.textContent).toBe("✓ 可发布");
+  expect(root.querySelector(".nx-report-outcome")?.textContent).toBe("✓ 已答");
   expect(root.querySelector(".nx-report-head")?.textContent).toContain("verify 通过");
   expect(root.querySelector(".nx-report-body")?.textContent).toContain("sum.ts 新增 multiply(a, b)");
   await act(flush);
   expect(root.querySelector(".nx-metric .nx-ds")?.textContent).toBe("2 个文件 +31 −2");
-  expect([...root.querySelectorAll(".nx-metric b")].map((x) => x.textContent)).toEqual(["通过", "通过", "未开"]);
-  expect(root.querySelector(".nx-pl-line")?.textContent).toContain("✓ 分流›✓ 实现›✓ 测试›◆ 上线，等你");
+  expect([...root.querySelectorAll(".nx-metric b")].map((x) => x.textContent)).toEqual(["未开"]);
+  expect(root.querySelector(".nx-pl-line")?.textContent).toContain("✓ 判断›✓ 办理");
   // 有结论、没在跑：主区也从最新消息开始（W8-F2 撤了 W7 的 start=top；贴底与「↓ 最新」见 follow-dom-smoke）；汇报卡仍是滚动区第一块，Home / 上翻回到它
   const chat = root.querySelector(".nx-chat") as HTMLElement;
   expect(chat.hasAttribute("data-start")).toBe(false);
@@ -211,7 +210,7 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   expect(root.querySelector(".nx-proc-foot")?.textContent).toContain("任务号 t3 · /ws/p · 审批 策略自动");
   await act(flush);
   expect(root.querySelector(".nx-ptab[data-tab='changes'] .nx-ds")?.textContent).toBe("+4 −0");
-  expect(root.querySelector(".nx-ptab[data-tab='checks'] .nx-ptab-trail")?.textContent).toBe("0/5");
+  expect(root.querySelector(".nx-ptab[data-tab='checks'] .nx-ptab-trail")?.textContent).toBe("0/4");
   // 改动页
   await click(root.querySelector(".nx-ptab[data-tab='changes']"));
   await act(flush);
@@ -229,8 +228,8 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   // ⌘⇧4 → 检查页
   await act(async () => { dispatchEvent(new KeyboardEvent("keydown", { code: "Digit4", key: "4", metaKey: true, shiftKey: true, bubbles: true })); await flush(); });
   expect(location.search).toContain("drawer=checks");
-  expect(root.querySelector(".nx-checks-top")?.textContent).toBe("这件事没走编码流水线，下面是从会话记录里找到的");   // 没走流水线：不写「还差」
-  expect([...root.querySelectorAll(".nx-checks-list dt")].map((x) => x.textContent)).toEqual(["—verify", "—测试", "—评审", "—预发布", "—PR CI"]);
+  expect(root.querySelector(".nx-checks-top")?.textContent).toBe("以下检查项来自会话验证记录与仓库状态");
+  expect([...root.querySelectorAll(".nx-checks-list dt")].map((x) => x.textContent)).toEqual(["—verify", "—测试", "—预发布", "—PR CI"]);
   // 任务页：审批档位就地切换，附全局默认链接
   await click(root.querySelector(".nx-ptab[data-tab='task']"));
   expect(root.querySelector('.nx-approval-mode .nx-mode-seg [data-mode="ask"][data-on="true"]')).toBeTruthy();
@@ -537,6 +536,69 @@ test("会话内 AGY ask_question：长方案正文保留在主对话、多题问
   render(null, root);
   const { navigate } = await import("../router.ts");
   navigate({ item: null, drawer: null, turn: null });
+});
+
+test("AGY 存在未答提问卡时：失败的带图追问不锁死卡片，且输入框在附图发送前拦截并保留草稿与图片", async () => {
+  replies["/api/dev/repo"] = { status: 200, body: { branch: "ownward/t-agy-guard", dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "", recentLog: "", isWorktree: true, gitOk: true, upstream: true, pr: null } };
+  const askCard = {
+    id: "call_guard_1",
+    questions: [
+      { id: "q1", question: "请确认执行范围：", options: [{ label: "方案 A", description: "", recommended: true as const }, { label: "方案 B", description: "" }] },
+    ],
+  };
+  const msgsWithRejected = [
+    { role: "user", text: "旧的直接删了", ts: ts(0) },
+    { role: "tool", name: "AskUserQuestion", text: "请确认执行范围：", askUser: askCard, ts: ts(10) },
+    { role: "user", text: "📎×1 怎么移动端这个会话内容没有完全显示", ts: ts(20) },
+    { role: "system", name: "error", text: "⚠️ 当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片", ts: ts(21) },
+  ];
+  const it = item("t-agy-guard", "done");
+  const root = await open("t-agy-guard", it, taskOf("t-agy-guard"), devOf(msgsWithRejected, { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }), { drawer: "off" });
+  for (let i = 0; i < 60 && !root.querySelector(".nx-as-q"); i++) await act(flush);
+
+  // 1) 失败轮次不把提问卡误判为已回答，仍可点选提交
+  const qCard = root.querySelector(".nx-chat .nx-as-q")!;
+  expect(qCard.getAttribute("data-answered")).toBeNull();
+  expect(qCard.querySelector(".nx-as-q-h")?.textContent).toBe("需要你确认");
+  expect(qCard.querySelector('[data-act="submit"]')).not.toBeNull();
+
+  // 2) 输入框占位提示纯文字回答；附图后点发送被前端拦截，不发 /api/dev/send，文字与图片均保留
+  const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
+  expect(ta.placeholder).toContain("暂不支持附图");
+  const savedReader = g.FileReader;
+  g.FileReader = class {
+    result = "";
+    onload: (() => void) | null = null;
+    readAsDataURL() { this.result = "data:image/png;base64,iVBORw0KGgo="; queueMicrotask(() => this.onload?.()); }
+  };
+  try {
+    const fileInput = root.querySelector('.nx-composer input[type="file"]') as HTMLInputElement;
+    const imgFile = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], "shot.png", { type: "image/png" });
+    Object.defineProperty(fileInput, "files", { value: [imgFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await flush();
+    });
+    expect(root.querySelectorAll(".nx-composer .nx-thumb")).toHaveLength(1);
+
+    ta.value = "带图追问";
+    calls.length = 0;
+    await click(root.querySelector(".nx-composer .nx-send"));
+    expect(calls.filter((c) => c.url === "/api/dev/send")).toHaveLength(0);
+    expect(ta.value).toBe("带图追问");
+    expect(root.querySelectorAll(".nx-composer .nx-thumb")).toHaveLength(1);
+
+    // 3) 去掉图片后纯文字可正常发送
+    await click(root.querySelector(".nx-composer .nx-thumb button"));
+    expect(root.querySelectorAll(".nx-composer .nx-thumb")).toHaveLength(0);
+    await click(root.querySelector(".nx-composer .nx-send"));
+    expect(calls.filter((c) => c.url === "/api/dev/send")).toHaveLength(1);
+  } finally {
+    g.FileReader = savedReader;
+    render(null, root);
+    const { navigate } = await import("../router.ts");
+    navigate({ item: null, drawer: null, turn: null });
+  }
 });
 
 test("派任务与追问用户气泡：含附件前缀 + Markdown 多级列表/代码/标题/引用/链接安全渲染且分层，普通短消息保持紧凑自然换行", async () => {

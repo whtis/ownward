@@ -362,3 +362,25 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
 @media (prefers-reduced-motion: reduce) { .nx-use-body, .nx-use-s1, .nx-use-s2, .nx-use-role-bar { transition: none; } }
 
 .nx-automation-evidence { overflow-wrap: anywhere; }
+
+/* 关于与更新（GeneralSection 底部） */
+.nx-set-about-list { display: flex; flex-direction: column; gap: 0; }
+.nx-set-about-row, .nx-set-about-link {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 0; border-bottom: 1px solid var(--border-subtle); font-size: 13px; color: var(--text-primary);
+}
+.nx-set-about-list > :first-child { padding-top: 2px; }
+.nx-set-about-list > :last-child { border-bottom: 0; padding-bottom: 2px; }
+.nx-set-about-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.nx-set-about-main b { font-weight: 500; color: var(--text-primary); }
+.nx-set-about-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nx-set-about-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.nx-set-about-link { text-decoration: none; border-radius: var(--radius-control); margin: 0 -8px; padding: 10px 8px; transition: background-color 120ms ease; }
+.nx-set-about-link:hover { background: var(--surface-hover); }
+.nx-set-about-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-set-about-notes {
+  display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding: 10px 12px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-control); background: var(--surface-2);
+  font-size: 12.5px; line-height: 1.55; color: var(--text-secondary);
+}
+.nx-set-about-notes p { margin: 0; white-space: pre-wrap; }

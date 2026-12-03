@@ -68,12 +68,12 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
       else leaves.push(p);
     };
     walk(conf, "");
-    expect(leaves.length).toBeGreaterThan(70);
+    expect(leaves.length).toBeGreaterThan(50);
     expect(leaves.filter((p) => !hasLabel(p))).toEqual([]);
   });
   test("同一个末段在不同位置给不同的名字", () => {
     expect(leafLabel("/llm/claudeModel")).toBe("后台 Claude 模型");
-    expect(leafLabel("/pipeline/coding/stages/review/model")).toBe("评审阶段模型");
+    expect(leafLabel("/assistant/model")).toBe("主助手模型");
     expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
     expect(leafLabel("/strategy/monitor/intervalMin")).toBe("盘中监控间隔（分钟）");
     expect(groupLabel("chat/providers")).toBe("对话可选模型");

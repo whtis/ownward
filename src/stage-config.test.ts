@@ -11,7 +11,6 @@ const prod = {
   dashboard: { port: 4517, listen: "all" },
   notify: { macos: true, lark: true, larkUserId: "ou_x" },
   heartbeat: { enabled: true, intervalMin: 10 },
-  digest: { enabled: true },
   vault: { root: "~/ownward-vault/work-log", autoSync: true, workRemoteMatch: "acme-org" },
   sources: { lark: { enabled: true }, github: { enabled: true }, gmail: { enabled: true }, stock: { enabled: false, watchlist: ["TSLA.US"] } },
   connectors: { lark: { enabled: true, pollMin: 3 }, github: { enabled: true }, gmail: { enabled: true } },
@@ -42,7 +41,7 @@ describe("staging config = production config + V4 safety overlay", () => {
     expect(c.prerelease).toEqual({ enabled: true });
     expect(c.dashboard).toEqual({ port: STAGING_PORT, listen: "local" });
     expect(c.notify).toEqual({ macos: false, lark: false, larkUserId: "ou_x" });
-    expect([c.heartbeat.enabled, c.digest.enabled, c.proactive.enabled, c.support.enabled, c.strategy.enabled]).toEqual([false, false, false, false, false]);
+    expect([c.heartbeat.enabled, c.proactive.enabled, c.support.enabled, c.strategy.enabled]).toEqual([false, false, false, false]);
     expect(c.assistant).toEqual({ lark: { enabled: false }, name: "Ownward" });
     expect(overrides).toContain("assistant.lark.enabled");
     expect(c.vault).toEqual({ root: `${DEV}/data/staging-vault`, autoSync: false, workRemoteMatch: "acme-org" });
@@ -104,7 +103,6 @@ describe("V4 staging mode in daemon & workbench", () => {
     "m.sweepHarvest()",
     "sweepDaemonTranscripts",
     "sweepMeetingReminders",
-    "sweepDigest",
     "runHeartbeat()",
     "sweepBreakerNotices",
   ];
@@ -118,6 +116,16 @@ describe("V4 staging mode in daemon & workbench", () => {
     const reap = main.slice(main.indexOf("const reapOne = async"));
     expect(reap.indexOf("if (staging) return;")).toBeGreaterThan(-1);
     expect(reap.indexOf("if (staging) return;")).toBeLessThan(reap.indexOf("await harvestTask(t)"));
+  });
+
+  test("built-in daily-digest scheduler, route, and config are retired", () => {
+    const workbench = readFileSync(join(import.meta.dir, "workbench.ts"), "utf8");
+    const defaults = JSON.parse(readFileSync(join(import.meta.dir, "..", "config.default.json"), "utf8"));
+    expect(src).not.toContain("daily-digest");
+    expect(src).not.toContain("sweepDigest");
+    expect(workbench).not.toContain("/api/digest/run");
+    expect("digest" in defaults).toBe(false);
+    expect(existsSync(join(import.meta.dir, "daily-digest.ts"))).toBe(false);
   });
 
   test("the V4 workbench marks a staging instance", () => {

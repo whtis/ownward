@@ -45,7 +45,7 @@ describe("Android 更新分发链路（工作流 + 发布脚本 + 服务端路�
   test("pages.yml 监听 android-release 完成事件，并在生成元数据时按最高 versionCode 选包且提取干净说明与 sha256", () => {
     const pagesYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
     expect(pagesYml).toContain("workflow_run:");
-    expect(pagesYml).toContain('workflows: ["android-release"]');
+    expect(pagesYml).toContain('"android-release"');
     expect(pagesYml).toContain("types: [completed]");
     expect(pagesYml).toContain("github.repository == 'whtis/ownward'");
     expect(pagesYml).toContain("github.event.workflow_run.conclusion == 'success'");
@@ -276,6 +276,206 @@ exit 2
       expect(out.headBody).toBe("");
       expect(out.getStatus).toBe(200);
       expect(out.getBody).toBe("0123456789abcdef");
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("macOS 桌面端更新分发链路（工作流 + Pages 元数据 + 服务端 /api/app/macos）", () => {
+  test("macos-release.yml 生成 macos.json 并在默认 tag 说明时回退提取 CHANGELOG.md", () => {
+    const yml = readFileSync(join(REPO_ROOT, ".github", "workflows", "macos-release.yml"), "utf8");
+    const pyMatch = yml.match(/python3 - "\$NAME" "\$BUILD" "\$ARCH" "\$NOTES" "\$DMG_SHA" > dist\/macos\.json <<'MACOS_META_PY'\n([\s\S]*?)\n\s*MACOS_META_PY/);
+    expect(pyMatch).not.toBeNull();
+    const pyScript = pyMatch![1]
+      .split("\n")
+      .map((line) => line.replace(/^ {10}/, ""))
+      .join("\n");
+
+    const work = mkdtempSync(join(tmpdir(), "ownward-macos-rel-yml-"));
+    try {
+      writeFileSync(
+        join(work, "CHANGELOG.md"),
+        "# Changelog\n\n## [4.5.0] — 2026-12-03\n\n- 新增桌面端检查更新与一键外发\n\n## [4.4.0] — 2026-12-02\n\n- 旧说明\n",
+      );
+      const sha = "d".repeat(64);
+      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.5.0", "202612031", "arm64", "Ownward 4.5.0", sha], { cwd: work });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
+        ok: true,
+        versionName: "4.5.0",
+        build: 202612031,
+        arch: "arm64",
+        minMacOS: "14.0",
+        notes: "- 新增桌面端检查更新与一键外发",
+        sha256: sha,
+      });
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test("pages.yml 监听 macos-release 完成事件，按 build 择优生成 site/macos.json 并兼容无 macos.json 的旧版 Release", () => {
+    const pagesYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
+    expect(pagesYml).toContain('workflows: ["android-release", "macos-release"]');
+
+    const pyMatch = pagesYml.match(/python3 - <<'MACOS_PY'\n([\s\S]*?)\n\s*MACOS_PY/);
+    expect(pyMatch).not.toBeNull();
+    const pyScript = pyMatch![1]
+      .split("\n")
+      .map((line) => line.replace(/^ {10}/, ""))
+      .join("\n");
+
+    const work = mkdtempSync(join(tmpdir(), "ownward-pages-macos-"));
+    try {
+      const binDir = join(work, "bin");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(join(work, "site"), { recursive: true });
+      const shaNew = "e".repeat(64);
+      const shaOld = "f".repeat(64);
+      const fakeGh = join(binDir, "gh");
+      writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+url = args[1] if len(args) > 1 else ""
+if url == "repos/whtis/ownward/releases?per_page=50":
+  print(json.dumps([
+    {
+      "draft": False, "prerelease": True, "tag_name": "v4.9.0-beta.1", "published_at": "2026-12-09T00:00:00Z",
+      "assets": [{"name": "Ownward-macOS-arm64.dmg", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.9.0-beta.1/Ownward-macOS-arm64.dmg"}]
+    },
+    {
+      "draft": False, "prerelease": False, "tag_name": "android-v4.4.0+202612022", "published_at": "2026-12-02T10:20:00Z",
+      "assets": []
+    },
+    {
+      "draft": False, "prerelease": False, "tag_name": "v4.4.0", "published_at": "2026-12-02T10:18:00Z",
+      "html_url": "https://github.com/whtis/ownward/releases/tag/v4.4.0",
+      "body": "Legacy 4.4.0 notes",
+      "assets": [
+        {"name": "Ownward-macOS-arm64.dmg", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.4.0/Ownward-macOS-arm64.dmg"},
+        {"name": "Ownward-macOS-arm64.dmg.sha256", "url": "https://api.github.com/assets/sha-old"}
+      ]
+    },
+    {
+      "draft": False, "prerelease": False, "tag_name": "v4.5.0", "published_at": "2026-12-03T11:00:00Z",
+      "html_url": "https://github.com/whtis/ownward/releases/tag/v4.5.0",
+      "body": "raw body",
+      "assets": [
+        {"name": "Ownward-macOS-arm64.dmg", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg"},
+        {"name": "macos.json", "url": "https://api.github.com/assets/macos-meta"}
+      ]
+    }
+  ]))
+elif url == "https://api.github.com/assets/sha-old":
+  print("${shaOld}  Ownward-macOS-arm64.dmg")
+elif url == "https://api.github.com/assets/macos-meta":
+  print(json.dumps({"ok": True, "versionName": "4.5.0", "build": 202612031, "arch": "arm64", "minMacOS": "14.0", "notes": "桌面端检查更新上线", "sha256": "${shaNew}"}))
+else:
+  sys.exit(2)
+`,
+      );
+      chmodSync(fakeGh, 0o755);
+
+      const proc = Bun.spawnSync(["python3", "-c", pyScript], {
+        cwd: work,
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+      });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      const generated = JSON.parse(readFileSync(join(work, "site", "macos.json"), "utf8"));
+      expect(generated).toEqual({
+        ok: true,
+        versionName: "4.5.0",
+        build: 202612031,
+        arch: "arm64",
+        minMacOS: "14.0",
+        notes: "桌面端检查更新上线",
+        downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+        releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.5.0",
+        sha256: shaNew,
+      });
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test("parseMacosReleaseMeta 拦截非法下载域，且 /api/app/macos 代理校验远端 feed 并带 no-cache", async () => {
+    const { parseMacosReleaseMeta } = await import("./server.ts");
+    expect(parseMacosReleaseMeta({
+      ok: true,
+      versionName: "4.5.0",
+      build: 202612031,
+      downloadUrl: "https://evil.example.com/Ownward.dmg",
+    })).toBeNull();
+    expect(parseMacosReleaseMeta({
+      ok: true,
+      versionName: "4.5.0",
+      build: 202612031,
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+      sha256: "ABCDEF",
+    })).toMatchObject({
+      ok: true,
+      versionName: "4.5.0",
+      build: 202612031,
+      sha256: "abcdef",
+    });
+
+    const dataRoot = mkdtempSync(join(tmpdir(), "ownward-macos-route-"));
+    try {
+      const script = `
+        const feed = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch(req) {
+            const p = new URL(req.url).pathname;
+            if (p === "/macos.json") {
+              return Response.json({
+                ok: true,
+                versionName: "4.5.0",
+                build: 202612031,
+                notes: "远端桌面版说明",
+                downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+                sha256: "${"a".repeat(64)}",
+              });
+            }
+            return new Response("not found", { status: 404 });
+          },
+        });
+        process.env.OWNWARD_MACOS_UPDATE_URL = "http://127.0.0.1:" + feed.port + "/macos.json";
+        const { cfg } = await import(${JSON.stringify(join(REPO_ROOT, "src", "util.ts"))});
+        cfg.verticals = { ...(cfg.verticals || {}), dev: { enabled: false }, strategy: { enabled: false }, externalPaths: [] };
+        const { startServer } = await import(${JSON.stringify(join(REPO_ROOT, "src", "server.ts"))});
+        const server = startServer({ port: 0 });
+        try {
+          const res = await fetch("http://127.0.0.1:" + server.port + "/api/app/macos?remote=1");
+          console.log(JSON.stringify({
+            status: res.status,
+            cache: res.headers.get("cache-control"),
+            body: await res.json(),
+          }));
+        } finally {
+          server.stop(true);
+          feed.stop(true);
+        }
+        process.exit(0);
+      `;
+      const dirs = prepareRoot(dataRoot);
+      const proc = Bun.spawnSync([process.execPath, "-e", script], {
+        cwd: REPO_ROOT,
+        env: isolatedEnv(dirs),
+      });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      const out = JSON.parse(proc.stdout.toString().trim().split("\n").pop() ?? "");
+      expect(out.status).toBe(200);
+      expect(out.cache).toBe("no-cache");
+      expect(out.body).toMatchObject({
+        ok: true,
+        versionName: "4.5.0",
+        build: 202612031,
+        notes: "远端桌面版说明",
+      });
     } finally {
       rmSync(dataRoot, { recursive: true, force: true });
     }

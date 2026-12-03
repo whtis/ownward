@@ -73,8 +73,25 @@ enum Web {
         c.applicationNameForUserAgent = "OwnwardDesktop/\(Config.version)"
         c.preferences.isElementFullscreenEnabled = true
         c.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let desktopScript = """
+        (() => {
+          window.__ownwardDesktop = {
+            isDesktop: true,
+            version: \(jsonLiteral(Config.version)),
+            build: \(Int(Config.build) ?? 0),
+            post: (action) => { try { webkit.messageHandlers.ownwardDesktop.postMessage({ action }); } catch (_) {} }
+          };
+        })();
+        """
+        c.userContentController.addUserScript(WKUserScript(source: desktopScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if let logger { attachLogger(c, logger) }
         return c
+    }
+
+    private static func jsonLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let arr = String(data: data, encoding: .utf8) else { return "\"\"" }
+        return String(arr.dropFirst().dropLast())
     }
 
     /// 截图模式：页面里的报错（脚本异常、未处理的 Promise、console.error、资源载不进来）转给原生打到 stdout
@@ -96,7 +113,7 @@ enum Web {
 // MARK: - 一个窗口
 
 @MainActor
-final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     let webView: WKWebView
     private var observers: [NSKeyValueObservation] = []
     private var retryTimer: Timer?
@@ -129,6 +146,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         }
 
         NotificationCenter.default.addObserver(self, selector: #selector(setupProgress), name: DesktopSetup.updated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(pushUpdaterState), name: DesktopUpdater.stateChanged, object: nil)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "ownwardDesktop")
+        webView.configuration.userContentController.add(self, name: "ownwardDesktop")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -219,7 +239,36 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     func windowWillClose(_ notification: Notification) {
         retryTimer?.invalidate(); retryTimer = nil
+        NotificationCenter.default.removeObserver(self)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "ownwardDesktop")
         onClose?(self)
+    }
+
+    // MARK: WKScriptMessageHandler（仅同源主框架可调原生桌面更新桥接）
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "ownwardDesktop",
+              message.frameInfo.isMainFrame,
+              let reqURL = message.frameInfo.request.url,
+              Config.sameOrigin(reqURL),
+              let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+        switch action {
+        case "getState":
+            pushUpdaterState()
+        case "checkUpdate":
+            DesktopUpdater.shared.checkForUpdates(userInitiated: true, presentUI: false)
+        case "installUpdate":
+            DesktopUpdater.shared.installAvailableUpdate(presentUI: false)
+        default:
+            break
+        }
+    }
+
+    @objc private func pushUpdaterState() {
+        guard let url = webView.url, Config.sameOrigin(url) else { return }
+        let json = DesktopUpdater.shared.statePayloadJSON()
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('ownward:desktop-update',{detail:\(json)}));") { _, _ in }
     }
 
     // MARK: WKNavigationDelegate
@@ -260,6 +309,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         }
         stopRetry()
         DesktopSetup.shared.connected()
+        pushUpdaterState()
         onFirstLoad?(self)
         onFirstLoad = nil
     }
@@ -418,17 +468,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windows: [BrowserWindowController] = []
     private var petManager: OwnwardPetManager?
     private var petMenuItem: NSMenuItem?
+    private var updateMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = buildMenu()
         if Snapshot.requested { Snapshot.run(self); return }
+        NotificationCenter.default.addObserver(self, selector: #selector(syncUpdateMenu), name: DesktopUpdater.stateChanged, object: nil)
         openMainWindow()
         let pm = OwnwardPetManager()
         pm.onOpenRoute = { [weak self] path in self?.openRoute(path) }
         pm.onEnabledChanged = { [weak self] on in self?.petMenuItem?.state = on ? .on : .off }
+        pm.onCheckUpdate = { DesktopUpdater.shared.presentAvailableOrCheck() }
         pm.start()
         petManager = pm
         petMenuItem?.state = pm.isPetEnabled ? .on : .off
+        syncUpdateMenu()
+        DesktopUpdater.shared.scheduleBackgroundCheckIfNeeded()
         NSApp.activate()
     }
 
@@ -498,6 +553,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func newWindow(_ sender: Any?) { openMainWindow() }
 
+    @objc func checkForUpdates(_ sender: Any?) {
+        DesktopUpdater.shared.checkForUpdates(userInitiated: true, presentUI: true)
+    }
+
+    @objc private func syncUpdateMenu() {
+        if let release = DesktopUpdater.shared.availableRelease {
+            updateMenuItem?.title = "有新版本可更新（v\(release.versionName)）…"
+            petManager?.setAvailableUpdateLabel("v\(release.versionName)")
+        } else {
+            updateMenuItem?.title = "检查更新…"
+            petManager?.setAvailableUpdateLabel(nil)
+        }
+    }
+
     @objc func showAbout(_ sender: Any?) {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Ownward",
@@ -520,8 +589,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: key); i.keyEquivalentModifierMask = mods; i.target = target
             return i
         }
+        let updateItem = item("检查更新…", #selector(checkForUpdates(_:)), target: self)
+        updateMenuItem = updateItem
         let app = sub("Ownward", [
             item("关于 Ownward", #selector(showAbout(_:)), target: self),
+            updateItem,
             .separator(),
             item("设置…", #selector(BrowserWindowController.openSettings(_:)), ","),
             .separator(),

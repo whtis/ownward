@@ -7,8 +7,10 @@ import ai.ownward.app.data.AskUserPick
 import ai.ownward.app.data.AskUserQuestion
 import ai.ownward.app.data.AssistantAskUser
 import ai.ownward.app.data.AssistantState
+import ai.ownward.app.data.DevMsg
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -91,5 +93,53 @@ class AskModelTest {
         AskDrafts.markSent(id)
         assertTrue(AskDrafts.isSent(id))
         assertEquals(null, AskDrafts.picks(id))
+    }
+
+    @Test fun `会话内 DevMsg askUser 解码与已答推导（含跳过失败轮次）`() {
+        val raw = """{"role":"tool","name":"AskUserQuestion","text":"1. 改动范围多大？","ts":"2026-12-03T06:00:00Z",
+            "askUser":{"id":"tool-ask-1","questions":[{"id":"q1","question":"改动范围多大？","options":[{"label":"只改网页","recommended":true},{"label":"三端一起"}]}]}}"""
+        val askMsg = AppJson.decodeFromString<DevMsg>(raw)
+        assertTrue(isAskToolMsg(askMsg))
+        val card = askMsg.askUser!!
+        assertEquals("tool-ask-1", card.id)
+
+        // 1) 未回答
+        val base = listOf(
+            DevMsg("user", "给个方案", ts = "2026-12-03T05:59:00Z"),
+            DevMsg("assistant", "方案正文", ts = "2026-12-03T05:59:30Z"),
+            askMsg,
+        )
+        assertNull(resolveSessionAskAnswer(card, base, 2))
+
+        // 2) 用户带图发问被直接拒收（产生进展前出现 system error）→ 不误标已答
+        val rejected = base + listOf(
+            DevMsg("user", "看截图", ts = "2026-12-03T06:01:00Z"),
+            DevMsg("system", "当前有待回答的提问卡，AGY 暂不支持带图回答", name = "error", ts = "2026-12-03T06:01:01Z"),
+        )
+        assertNull(resolveSessionAskAnswer(card, rejected, 2))
+
+        // 3) 失败轮次之后，用户再用结构化选项回答 → 还原点选结果
+        val formatted = askAnswerText(card, listOf(AskUserPick("q1", listOf("三端一起"))))
+        val answered = rejected + listOf(
+            DevMsg("user", formatted, ts = "2026-12-03T06:02:00Z"),
+            DevMsg("assistant", "好的，按三端一起执行", ts = "2026-12-03T06:02:10Z"),
+        )
+        val res = resolveSessionAskAnswer(card, answered, 2)!!
+        assertFalse(res.freeform)
+        assertEquals("2026-12-03T06:02:00Z", res.ts)
+        assertEquals(listOf(AskUserPick("q1", listOf("三端一起"))), res.picks)
+
+        // 4) 自由文本回答 → freeform=true
+        val freeform = base + listOf(DevMsg("user", "选第二个就行", ts = "2026-12-03T06:03:00Z"))
+        val resFree = resolveSessionAskAnswer(card, freeform, 2)!!
+        assertTrue(resFree.freeform)
+        assertEquals(emptyList<AskUserPick>(), resFree.picks)
+
+        // 5) 多选题含中文顿号与英文逗号都能准确解析
+        val multi = askAnswerText(CARD, listOf(AskUserPick("q1", listOf("三端一起")), AskUserPick("q2", listOf("预发布", "先不上"))))
+        assertEquals(
+            listOf(AskUserPick("q1", listOf("三端一起")), AskUserPick("q2", listOf("预发布", "先不上"))),
+            parseAskPicksFromText(CARD, multi),
+        )
     }
 }

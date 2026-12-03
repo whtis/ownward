@@ -20,7 +20,18 @@ class LangCoverageTest {
             "WorkModel.kt" to setOf("失败|没过|待确认"),         // itemStatus：匹配服务端 reason 原文判 bad / wait
             "SettingsScreen.kt" to setOf("中文"),                 // 语言选项用本族语写，两种界面下都是「中文」
             "DecisionModel.kt" to setOf("、"),                    // multiAnswer：多选答案拼给 agent 的分隔符（与 web 同表），不是界面文案
-            "AskModel.kt" to setOf("这张卡已经答过了"),          // 匹配服务端 assistantSend 的回包原文（答过的卡幂等），界面上另走 tr
+            "ItemModel.kt" to setOf(
+                """\\n…（原文共 \\d+ 字[^）]*）$""",                // conclusionText：识别 assistant clipPayloadText 截断尾巴
+                """\\n[#*\\s]*值得记住的[\\s\\S]*$""",              // conclusionText：剥离仅用于内部收割的末尾段落
+            ),
+            "AskModel.kt" to setOf(
+                "这张卡已经答过了",                               // 匹配服务端 assistantSend 的回包原文（答过的卡幂等），界面上另走 tr
+                """后台任务 \\S+ → (completed|success|succeeded|done)(?![\\w-])""", // isFailureSystemMsg：排除后台完成通知
+                """本轮失败|进程退出 \\(code -?\\d+\\)""",          // isFailureSystemMsg：匹配 legacy 失败系统消息
+                "没选，按默认",                                   // parseAskPicksFromText：解析客户端已发出的中文默认选项文案
+                "、",                                             // parseAskPicksFromText：解析多选分隔符
+                "我的选择：",                                     // parseAskPicksFromText：解析客户端已发出的中文回答前缀
+            ),
         )
 
         /** V3 之前的旧页面，还没收进词典：文件名 → 最多允许的未翻字面量条数（只许往下调） */

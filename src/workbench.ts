@@ -91,10 +91,6 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
       for (const tp of loadTopics()) if (tp.masterTaskId) topicMasterTaskIds.add(tp.masterTaskId);
     } catch {}
     const originCtx = buildAssistantOriginContext({ assistant: asState, ledger, orgTaskIds, topicMasterTaskIds });
-    const { pipelineNodes } = await import("./pipeline.ts");
-    // 工作看板的卡片要画一行节点：只带每段的状态，不带结论正文（详情页另取）
-    const brief = (pl: import("./pipeline.ts").PipelineState) => ({ status: pl.status, ...(pl.route ? { route: pl.route } : {}), ...(pl.note ? { note: pl.note.slice(0, 200) } : {}), ...(pl.released ? { released: true } : {}), ...(pl.prUrl ? { prUrl: pl.prUrl } : {}),
-      nodes: pipelineNodes(pl).map((n) => ({ stage: n.stage, label: n.label, state: n.state, n: n.n, ...(n.model ? { model: n.model } : {}) })) });
     const shiftTaskIds = new Set<string>();
     try {
       const { loadShifts } = await import("./shift/store.ts");
@@ -120,8 +116,7 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
           ...(origin.fromAssistant ? { fromAssistant: true as const } : {}),
           ...(origin.excluded ? { nonAssistant: true as const } : {}),
           mode: t.mode, backend: provider, providerId: provider, status: t.status, exitCode: t.exitCode, uncertain: !!t.uncertain,
-          runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key,
-          ...(t.pipeline ? { pipeline: brief(t.pipeline) } : {}) };
+          runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key };
       })
       .sort((a, b) => b.lastAt - a.lastAt || (+new Date(b.startedAt) || 0) - (+new Date(a.startedAt) || 0) || (a.id < b.id ? 1 : -1));
     return list;
@@ -149,8 +144,8 @@ export async function workItemDetail(id: string) {
     const last = [...(st.messages ?? [])].reverse().find((m: any) => m.role === "assistant" && typeof m.text === "string" && m.text.trim());
     finalText = last?.text ?? "";
   } catch { /* 会话读不出来就只给任务和流水线 */ }
-  const { workItemView } = await import("./work-item.ts"), P = await import("./pipeline.ts");
-  const item = workItemView(task, { conf: P.pipelineConfig(cfg.pipeline?.coding), finalText: extra.thread ? extra.report : finalText, pending: extra.thread && extra.card?.column === "done" ? 0 : pending, turn });
+  const { workItemView } = await import("./work-item.ts");
+  const item = workItemView(task, { finalText: extra.thread ? extra.report : finalText, pending: extra.thread && extra.card?.column === "done" ? 0 : pending, turn });
   // 人对这件事做过的决定（最近 20 条，含已告诉 agent 的）：consumedAt 为空 = 还在等 agent 下一轮
   const notices = noticeService().list({ taskId: task.id }).slice(-20);
   const { collaborationView } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { workItemsSnapshot } = await import("./work-items.ts");
@@ -728,15 +723,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     }));
   }
 
-  // ---- 日报（?date=YYYY-MM-DD 补生成指定日） ----
-  if (req.method === "POST" && p === "/api/digest/run") {
-    const { runDailyDigest } = await import("./daily-digest.ts");
-    try {
-      const f = await runDailyDigest(true, url.searchParams.get("date") || undefined);
-      return json({ ok: !!f, msg: f ? `日报已生成: ${basename(f)}` : "今天没什么可总结的（或生成失败）" });
-    } catch (e) { return json({ ok: false, msg: String(e instanceof Error ? e.message : e) }, 500); }
-  }
-
   // ---- 今日会议 ----
   if (p === "/api/calendar/today") {
     const { todayMeetings } = await import("./calendar.ts");
@@ -968,7 +954,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       } catch { /* 旧数据或仓库暂不可读时使用任务快照 */ }
       // 主会话：任务结论是显示项，不是命令（不花 token）；按时间并进去
       let shown = state as any;
-      if (task?.pipeline) { const P = await import("./pipeline.ts"), conf = P.pipelineConfig(cfg.pipeline?.coding); shown = { ...shown, pipeline: { status: task.pipeline.status, note: task.pipeline.note, prUrl: task.pipeline.prUrl, base: task.pipeline.base, integrated: task.pipeline.integrated, roleId: task.roleId, projectDir: task.projectDir, release: { ...P.releaseProgress(task.pipeline, conf), releasedWhen: conf.releasedWhen }, nodes: P.pipelineNodes(task.pipeline, { pendingApproval: (state.pending ?? []).length > 0 }) } }; }
       if (task?.subscriptions?.length || task?.threadInbox?.length) shown = { ...shown, threads: { keys: task.subscriptions ?? [], inbox: (task.threadInbox ?? []).length } };
       const breaker = state.control === "ownward" && state.operability !== "read-only"
         ? (await import("./heartbeat-breaker.ts")).getBreakerIncident()
@@ -1104,17 +1089,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     try {
       const service = (await sessionService(body.id)).service;
       let outgoing = (body.text || "") + uploadTrailerText, sent = () => {};
-      // 流水线任务：人说的话是对这个改动的追加（重新入线 / 跑着就记下），不直接发进当前那一段；已上线拒绝。斜杠命令照常。
-      // 查询 / 调研答完了：接着最后那一段的会话聊（enterPipelineChat），人点「按流水线改」（reopen）才重新入线
-      if (!/^\/\S/.test(String(body.text || "").trim()) && loadTasks().some((t) => t.id === body.id && t.pipeline)) {
-        const PR = await import("./pipeline-runner.ts");
-        if (!PR.enterPipelineChat(body.id, body.reopen === true)) {
-          try { const r = PR.pipelineFollowUp(body.id, outgoing); if (r) return json({ ok: true, queued: false, pipeline: r.kind, msg: PR.followUpMessage(r) }); }
-          catch (e) { if (e instanceof PR.PipelineFollowUpError) return json({ ok: false, code: e.code, msg: e.message }, 409); throw e; }
-        }
-      }
       // 普通任务：人不在时 PR 上攒下的动静（别人的评论、CI），这次说话一起带上，只当上下文
-      const ordinary = loadTasks().find((t) => t.id === body.id && t.engine && t.roleId && !t.kind && !t.pipeline && !t.verticalId);
+      const ordinary = loadTasks().find((t) => t.id === body.id && t.engine && t.roleId && !t.kind && !t.verticalId);
       let inboxKeys: string[] = [];
       if (!/^\/\S/.test(String(body.text || "").trim()) && loadTasks().some((t) => t.id === body.id && t.threadInbox?.length)) {
         const inbox = await import("./pr-watch-runner.ts");
@@ -1185,16 +1161,6 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const body = await req.json().catch(() => ({})) as { id?: string; key?: string };
     const ok = (await import("./pr-watch-runner.ts")).unsubscribe(String(body.id || ""), String(body.key || ""));
     return json({ ok, msg: ok ? "已退订：这个 PR 的动静不再进这个任务" : "没有这条订阅" }, ok ? 200 : 404);
-  }
-  if (req.method === "POST" && p === "/api/pipeline/released") {
-    const body = await req.json().catch(() => ({})) as { id?: string; source?: string };
-    const r = (await import("./pipeline-runner.ts")).markReleased(String(body.id || ""), "user", noticeSource(body.source));
-    return json(r, r.ok ? 200 : 409);
-  }
-  if (req.method === "POST" && p === "/api/pipeline/retry") {
-    const body = await req.json().catch(() => ({})) as { id?: string; reason?: string; source?: string };
-    const r = (await import("./pipeline-runner.ts")).retryPipeline(String(body.id || ""), { reason: typeof body.reason === "string" ? body.reason : "", source: noticeSource(body.source) });
-    return json(r, r.ok ? 200 : 409);
   }
   if (req.method === "POST" && p === "/api/dev/interrupt") {
     const body = await req.json() as { id: string };
@@ -1607,9 +1573,12 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
 
     const PM = await import("./project-memory.ts");
     if (req.method === "GET" && p === "/api/roles") {
-      const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" }).map((r: any) =>
-        r.type === "project" && r.primaryProject && !r.conflict && r.status !== "archived"
-          ? { ...r, pendingCandidates: PM.countProjectCandidates(r.primaryProject, r.scope) } : r)
+      const roles = R.listRoles({ includeArchived: url.searchParams.get("archived") === "1" }).map((r: any) => {
+        if (r.conflict || r.status === "archived") return r;
+        const projPending = r.type === "project" && r.primaryProject ? PM.countProjectCandidates(r.primaryProject, r.scope) : 0;
+        const rolePending = R.countRoleCandidates(r.id);
+        return { ...r, pendingCandidates: projPending + rolePending };
+      })
         .map((r: any) => {
           if (r.conflict || r.status !== "active") return r;
           return { ...r, mainSession: false, mainTaskId: "", mainCanDiscard: false };

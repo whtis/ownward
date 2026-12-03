@@ -33,11 +33,7 @@ export type WorkColumn = "needs-you" | "running" | "done";
 export type WorkNodeState = "pending" | "running" | "done" | "failed" | "waiting" | "skipped";
 export interface WorkNode { stage?: string; label: string; state: WorkNodeState; model?: string; n?: number }
 /** 卡上能点的动作（web 渲染用；判定和判列是同一处，所以放在投影里） */
-export type WorkAct = "open" | "retry" | "pr" | "released" | "prLink" | "assistant" | "choose" | "seen";
-export interface WorkPipelineBrief {
-  status: string; route?: string; note?: string; released?: true; prUrl?: string;
-  nodes: { stage: string; label: string; state: WorkNodeState; n: number; model?: string }[];
-}
+export type WorkAct = "open" | "prLink" | "assistant" | "choose" | "seen";
 /** 家族（W6 信息规则「归并」）：同一项目、同一句原话（normalizeAsk 后相同）、startedAt 相差 ≤ 24h 的 task 卡归为一族。
  *  族内每张卡都带：ids 按 lastAt 倒序、count = ids.length；latest=true 只标代表条（列优先 needs-you > running > done，再按 lastAt 最新）。
  *  列表只画代表条（标 ×count，展开看各次），columns 三个计数也只数代表条。thread / ask / pr 不归并 */
@@ -57,7 +53,7 @@ export interface WorkItem {
   /** color：角色表里这个角色的颜色（#rrggbb）；没配 / 不是角色会话就不带，前端按名字哈希兜底 */
   who: { roleId?: string; roleName: string; project: string; color?: string };
   column: WorkColumn;
-  /** 为什么在这一列：待批准 / 流水线停下了 / 待上线 / 失败 / 已上线 / 请你 Review …；没有特别原因是 "" */
+  /** 为什么在这一列：待批准 / 失败 / 请你 Review …；没有特别原因是 "" */
   reason: string;
   /** 等你批准 / 答复的项数（runnerState.pending 的计数） */
   pending: number;
@@ -69,7 +65,6 @@ export interface WorkItem {
   lastAt: number;
   startedAt?: string;
   links: { sessionId: string; threadIndex?: number; prUrl?: string; url?: string };
-  pipeline?: WorkPipelineBrief;
   seen: boolean;
   fresh: boolean;
   acts: WorkAct[];
@@ -106,7 +101,6 @@ export interface WorkSourceRow {
   status: string; exitCode?: number | null; uncertain?: boolean;
   runnerState: { pending: { toolName?: string; brief?: string }[]; turn: string };
   startedAt: string; lastAt: number; last: string; userMsgs?: number;
-  pipeline?: WorkPipelineBrief;
   task?: string; modelInput?: boolean;
   automated?: true;
   fromAssistant?: true;
@@ -266,18 +260,12 @@ export function taskState(s: Pick<WorkSourceRow, "runnerState" | "uncertain" | "
   return null;
 }
 
-/** 一个任务的节点：改代码的画流水线；其余（不改代码的流水线、没走流水线的任务）画「判断 › 办理」 */
-export function workNodes(s: Pick<WorkSourceRow, "pipeline">, state: { key: string } | null): WorkNode[] {
-  const pl = s.pipeline;
-  if (pl && Array.isArray(pl.nodes) && pl.route !== "answer" && pl.route !== "do")
-    return pl.nodes.map((n) => ({ stage: n.stage, label: n.stage === "ship" ? "PR" : n.label, state: n.state, ...(n.model ? { model: n.model } : {}), n: n.n }));
-  const work = pl ? (pl.nodes || []).find((n) => n.stage === (pl.route === "do" ? "implement" : "triage")) : undefined;
-  const tri = pl ? (pl.nodes || []).find((n) => n.stage === "triage") : undefined;
-  const doing: WorkNodeState = work ? work.state
-    : state?.key === "running" ? "running" : state?.key === "pending" ? "waiting" : state?.key === "failed" || state?.key === "uncertain" ? "failed" : "done";
+/** 一个任务的节点：「判断 › 办理」 */
+export function workNodes(state: { key: string } | null): WorkNode[] {
+  const doing: WorkNodeState = state?.key === "running" ? "running" : state?.key === "pending" ? "waiting" : state?.key === "failed" || state?.key === "uncertain" ? "failed" : "done";
   return [
-    { label: "判断", state: tri ? (tri.state === "running" ? "running" : "done") : "done", ...(tri?.model ? { model: tri.model } : {}) },
-    { label: "办理", state: pl?.route === "answer" ? "done" : doing, ...(work?.model ? { model: work.model } : {}) },
+    { label: "判断", state: "done" },
+    { label: "办理", state: doing },
   ];
 }
 
@@ -538,7 +526,7 @@ export function threadMode(row: WorkSourceRow, since: number): "threads" | "mult
     if (legacy || !row.convo || !askCount(row.convo)) return k === "pending" || k === "failed" ? "single" : "skip";
     return "threads";
   }
-  if (row.pipeline || !row.convo || askCount(row.convo) < 2) return "single";
+  if (!row.convo || askCount(row.convo) < 2) return "single";
   return "multi";
 }
 
@@ -566,16 +554,12 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     now - lastAt <= FAIL_FRESH_MS ? { column: "needs-you", failed: true } : { column: "done", failed: true, aged: "failure" };
   /** 一张跟着会话状态走的卡（普通任务卡、多问会话的最后一条线程） */
   const live = (s: WorkSourceRow, base: Draft) => {
-    const state = taskState(s), pl = s.pipeline, seenIt = seenAt(base.id, base.lastAt);
-    const it = { ...base, nodes: workNodes(s, state), pending: (s.runnerState?.pending ?? []).length, column: "done" as WorkColumn, reason: "", acts: [] as WorkAct[] };
+    const state = taskState(s), seenIt = seenAt(base.id, base.lastAt);
+    const it = { ...base, nodes: workNodes(state), pending: (s.runnerState?.pending ?? []).length, column: "done" as WorkColumn, reason: "", acts: [] as WorkAct[] };
     if (state?.key === "pending") Object.assign(it, { column: "needs-you", reason: state.label, acts: ["open"] });
-    else if (pl && (pl.status === "waiting" || pl.status === "stopped")) Object.assign(it, { column: "needs-you", reason: pl.note || "流水线停下了", acts: ["retry", "open"] });
-    else if (pl && pl.status === "done" && !pl.released) Object.assign(it, { column: "needs-you", reason: pl.note || "待上线", acts: [pl.prUrl ? "pr" : "", "released"].filter(Boolean) });
-    // 流水线有了结论（答完了 / 已上线）就以它为准：会话后来怎么退出的（daemon 重启、被关掉）不算这件事失败
-    else if (pl && (pl.status === "answered" || (pl.status === "done" && pl.released))) Object.assign(it, { column: "done", reason: pl.released ? "已上线" : "", acts: ["seen"] });
-    else if (state?.key === "running" || pl?.status === "running") Object.assign(it, { column: "running" });
+    else if (state?.key === "running") Object.assign(it, { column: "running" });
     else if ((state?.key === "failed" || state?.key === "uncertain") && !seenIt) Object.assign(it, { ...failedCard(it.lastAt), reason: state.label, acts: ["open", "seen"] });
-    else Object.assign(it, { column: "done", reason: pl?.released ? "已上线" : "", acts: ["seen"] });
+    else Object.assign(it, { column: "done", reason: "", acts: ["seen"] });
     finish(it);
   };
   for (const s of recent || []) {
@@ -586,8 +570,8 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
     const title = workItemTitle(s, a.ask);
     const fromAssistant = isAssistantSourceRow(s, asTasks);
     const base: Draft = { id: s.id, kind: "task", title, headline: workHeadline("task", title, s.title), who, pending: 0, nodes: [], conclusion: workSummary(a.report, s.last),
-      lastAt: s.lastAt || 0, ...(s.startedAt ? { startedAt: s.startedAt } : {}), links: { sessionId: s.id, ...(s.pipeline?.prUrl ? { prUrl: s.pipeline.prUrl } : {}) },
-      ...(s.pipeline ? { pipeline: s.pipeline } : {}), ...(s.automated ? { automated: true as const } : {}), ...(fromAssistant ? { fromAssistant: true as const } : {}) };
+      lastAt: s.lastAt || 0, ...(s.startedAt ? { startedAt: s.startedAt } : {}), links: { sessionId: s.id },
+      ...(s.automated ? { automated: true as const } : {}), ...(fromAssistant ? { fromAssistant: true as const } : {}) };
     if (mode === "single") { live(s, base); continue; }
     const threads = splitThreads(s.convo!);
     if (mode === "multi") {
@@ -603,7 +587,6 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       const tt = first ? base.title : oneLine(t.ask, 90);
       const tb: Draft = { ...base, id: `${s.id}#${t.n}`, kind: "thread", title: tt, headline: workHeadline("thread", tt), conclusion,
         startedAt: t.askTs || base.startedAt, links: { sessionId: s.id, threadIndex: t.n } };
-      delete (tb as Partial<Draft>).pipeline;
       if (t.last) { live(s, { ...tb, lastAt: s.lastAt || 0 }); continue; }
       const lastAt = Math.max(...t.msgs.map((m) => Date.parse(m.ts) || 0), Date.parse(t.askTs) || 0);
       finish({ ...tb, lastAt, nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "done" }], column: "done", reason: "", acts: ["seen"] });
@@ -640,12 +623,10 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       finish(it, archivedSeen);
     }
   }
-  // PR（原 PR 页并进来）：别人请你 review 的、自己的 PR 卡住了 / 可以合了 → 等你。流水线自己开的 PR 已经在任务卡上，不重复
-  const taskPrs = new Set((recent || []).map((s) => s.pipeline?.prUrl).filter(Boolean));
+  // PR（原 PR 页并进来）：别人请你 review 的、自己的 PR 卡住了 / 可以合了 → 等你
   for (const p of prs || []) {
     if (!p || p.ignored || !p.repo || !p.number) continue;
     const url = `https://github.com/${p.repo}/pull/${p.number}`;
-    if (taskPrs.has(url)) continue;
     const reason = p.bucket === "review" ? `请你 Review${p.author ? ` · ${p.author}` : ""}` : PR_ACT[p.state || ""];
     if (!reason) continue;
     // 没点过「不再提醒」（或点的时候理由和现在不一样）：7 天内有动静 → 需要你，更早的 → done 列 aged=pr（前端折起来的「PR · n」组）；
@@ -784,7 +765,7 @@ async function cachedPrs(now: number): Promise<WorkPr[]> {
 
 /** 读消息的预算：只读 3 天内有动静、可能要切线程的会话，尾部 ≤ THREAD_TAIL 条 */
 function wantsConvo(r: RecentRow, now: number): boolean {
-  return !!r.ik && r.lastAt >= now - WORK_DAYS * DAY && !r.pipeline && (r.kind === "role-main" || (r.userMsgs ?? 0) >= 2);
+  return !!r.ik && r.lastAt >= now - WORK_DAYS * DAY && (r.kind === "role-main" || (r.userMsgs ?? 0) >= 2);
 }
 
 /** 拼一份投影的输入：最近会话（同 /api/dev/recent，不含已归档）+ 主助手 + PR 缓存 + 看过 */

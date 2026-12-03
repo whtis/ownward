@@ -495,13 +495,16 @@ export class RunnerAgentStateProjector {
     const bg = body.category === "background_task", bgCurrent = bg && /^后台任务 \S+ → /.test(detail);
     const warning = body.category === "provider_warning" || (bg && !bgCurrent);
     if (body.category === "provider_warning") { if (this.warned.has(detail)) return; this.warned.add(detail); }
+    const pendingQuestionTextOnlyMsg = "⚠️ 当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片";
+    const isPendingQuestionImgErr = /images\s+can['’]t\s+answer\s+the\s+agent['’]s\s+pending\s+question/i.test(detail);
     const map: Record<string, string> = {
       compacting: "⏳ 正在压缩上下文（/compact）…",
       compact_ok: "✅ 上下文已压缩",
       compact_failed: `⚠️ 压缩失败${detail ? `：${detail}` : ""}`,
       rate_limited: `⚠️ 撞到限流${detail ? `：${detail}` : ""}`,
       auth_expired: `⚠️ 登录过期${detail ? `：${detail}` : ""}`,
-      api_error: `⚠️ ${detail}`,
+      pending_question_text_only: pendingQuestionTextOnlyMsg,
+      api_error: isPendingQuestionImgErr ? pendingQuestionTextOnlyMsg : `⚠️ ${detail}`,
       stderr: `⚠️ stderr: ${detail}`,
       provider_warning: `⚠️ ${PROVIDER_LABEL[this.session.providerId] ?? this.session.providerId} 警告（本轮照常继续）：${detail || "provider 警告"}`,
       lock_conflict: `⚠️ 会话被另一个进程占用，本轮没跑起来${detail ? `：${detail}` : ""}\n多半是终端里还开着同一个会话（codex resume / claude --resume），先退出它再续聊`,

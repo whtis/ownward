@@ -2,6 +2,14 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.5.0] — 2026-12-03
+
+- **macOS desktop updater & About/Updates UI**: added built-in desktop update checks, an **About & Updates** settings section, DMG SHA-256 verification, and an automated Apple Silicon DMG release workflow.
+- **Plugins Hub redesign**: rebuilt the **Plugins** view with directory navigation, hairline rows, and an inspector drawer, and retired legacy built-in source entries.
+- **Android readability & ask-card fixes**: fixed truncated conclusions, collapsible inline ask cards in conversations, long message wrapping, and horizontal scrolling for wide Markdown tables.
+- **Approval isolation & multi-engine reliability**: scoped approval requests per run, tightened no-shell external MCP boundaries with main-assistant pending-approval fallback, kept unanswered ask cards intact on failed turns with image-reply hints, and pre-approved Ownward orchestration MCP tools for Codex no-shell sessions.
+- **Role memory closure, Shift cleanup & security guards**: completed the role memory candidate review loop, added multi-scope memory candidate reminders, replaced built-in `daily-digest` with explicit `Shift` rule IDs, removed the retired coding pipeline, and added guards blocking cutover config backups from commits and public exports.
+
 ## [4.4.0] — 2026-12-02
 
 - Onboarding opens the workbench as soon as your import choices are saved. Follow project owners and session history as they appear in the sidebar.

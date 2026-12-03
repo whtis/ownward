@@ -176,13 +176,19 @@ export function readAgyAgentTools(dataRoot: string | undefined, sessionId: strin
   };
 }
 
-/** Codex CLI `--config` MCP 注入参数（密钥通过 bearer_token_env_var 从子进程环境变量读取，不暴露在 ps argv 中） */
+/** Codex CLI `--config` MCP 注入参数（密钥通过 bearer_token_env_var 从子进程环境变量读取，不暴露在 ps argv 中）。
+ *  显式设置 default_tools_approval_mode="approve" 只对 Ownward 自身受鉴权且按 kind 过滤的 /mcp/agent 生效：
+ *  noShell 主会话启用 approval_policy="never" + read-only 沙箱、普通会话采用非交互 workspace-write 时，
+ *  Codex 默认 auto 模式会对未标 readOnlyHint 的编排工具（dispatch_task / follow_task / ask_user 等）触发
+ *  "MCP tool call requires approval, but approval policy is never"，预批 ownward 服务可放行编排而不放松原生沙箱。 */
 export function codexAgentToolArgs(url: string, opts: { toolTimeoutMs?: number } = {}): string[] {
   const args = [
     "--config",
     `mcp_servers.ownward.url=${JSON.stringify(url)}`,
     "--config",
     `mcp_servers.ownward.bearer_token_env_var=${JSON.stringify(AGENT_TOKEN_ENV)}`,
+    "--config",
+    'mcp_servers.ownward.default_tools_approval_mode="approve"',
   ];
   if (opts.toolTimeoutMs && opts.toolTimeoutMs >= 1000) {
     args.push("--config", `mcp_servers.ownward.tool_timeout_sec=${Math.ceil(opts.toolTimeoutMs / 1000)}`);

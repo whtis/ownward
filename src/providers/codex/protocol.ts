@@ -81,7 +81,8 @@ export function buildCodexArgs(command: readonly string[], options: CodexOptions
   if (options.effort) args.push("--config", `model_reasoning_effort=${JSON.stringify(options.effort)}`);
   if (extraConfigArgs.length) args.push(...extraConfigArgs);
   if (noShell) {
-    // 主助手只靠 MCP 编排。即使派发缺省为全权限，也不给原生命令、可写目录或升级审批。
+    // 主助手只靠 Ownward MCP 编排（由 agent-tools 显式预批 mcp_servers.ownward）。
+    // 即使派发缺省为全权限，也不给原生命令、可写目录、第三方 MCP 或升级审批。
     args.push("--config", "features.shell_tool=false", "--config", 'approval_policy="never"', "--sandbox", "read-only");
   } else {
     if (options.access === "full-access") args.push("--dangerously-bypass-approvals-and-sandbox");

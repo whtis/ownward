@@ -1,8 +1,8 @@
 // 自定义功能视图新建/编辑弹窗：支持「声明式数据看板（API / MCP 工具数据源）」与「插件/本地 Web 页面嵌入」。
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { rawPost } from "../settings/net.ts";
-import { applyPinnedViews, type PinnedViewItem, type ViewIconName } from "../state/pinned-views.ts";
+import { applyPinnedViews, viewIconPath, type PinnedViewItem, type ViewIconName } from "../state/pinned-views.ts";
 import { toast } from "../state/toast.ts";
 import type { CustomViewSpec } from "./DeclarativeView.tsx";
 
@@ -69,6 +69,17 @@ export function ViewEditorDialog({
     ),
   );
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const applyPreset = (preset: "signals" | "strategies") => {
     if (preset === "signals") {
@@ -168,7 +179,7 @@ export function ViewEditorDialog({
   return (
     <div class="nx-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="nx-picker nx-plg-modal" role="dialog" aria-modal="true" aria-labelledby="nx-ve-title">
-        <div class="nx-picker-h">
+        <div class="nx-picker-h nx-plg-modal-h">
           <b id="nx-ve-title">{isEdit ? t("编辑自定义功能") : t("新建自定义功能")}</b>
           {!isEdit && (
             <div class="nx-plg-presets">
@@ -185,27 +196,43 @@ export function ViewEditorDialog({
           <div class="nx-plg-form-grid">
             <label>
               <span>{t("功能 ID（英文/连字符）")}</span>
-              <input type="text" class="nx-in" required disabled={isEdit} placeholder="例如 option-radar" value={id} onInput={(e) => setId((e.currentTarget as HTMLInputElement).value)} />
+              <input type="text" class="nx-plg-input mono" required disabled={isEdit} placeholder="例如 option-radar" value={id} onInput={(e) => setId((e.currentTarget as HTMLInputElement).value)} />
             </label>
             <label>
               <span>{t("功能名称")}</span>
-              <input type="text" class="nx-in" required placeholder="例如 期权异动看板" value={name} onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)} />
+              <input type="text" class="nx-plg-input" required placeholder="例如 期权异动看板" value={name} onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)} />
             </label>
             <label>
               <span>{t("侧栏简称（≤6字）")}</span>
-              <input type="text" class="nx-in" maxLength={6} placeholder="例如 期权" value={shortName} onInput={(e) => setShortName((e.currentTarget as HTMLInputElement).value)} />
+              <input type="text" class="nx-plg-input" maxLength={6} placeholder="例如 期权" value={shortName} onInput={(e) => setShortName((e.currentTarget as HTMLInputElement).value)} />
             </label>
-            <label>
-              <span>{t("图标")}</span>
-              <select class="nx-in" value={icon} onChange={(e) => setIcon((e.currentTarget as HTMLSelectElement).value as ViewIconName)}>
-                {ICONS.map((ic) => <option key={ic.id} value={ic.id}>{t(ic.label)} ({ic.id})</option>)}
-              </select>
-            </label>
+          </div>
+
+          <div class="nx-plg-icon-field">
+            <span class="nx-plg-field-lbl">{t("图标")}</span>
+            <div class="nx-plg-icon-grid" role="radiogroup" aria-label={t("图标")}>
+              {ICONS.map((ic) => (
+                <button
+                  key={ic.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={icon === ic.id}
+                  class="nx-plg-icon-opt"
+                  data-on={icon === ic.id ? "true" : undefined}
+                  onClick={() => setIcon(ic.id)}
+                >
+                  <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">
+                    <path d={viewIconPath(ic.id)} />
+                  </svg>
+                  <span>{t(ic.label)}</span>
+                </button>
+              ))}
+            </div>
           </div>
 
           <label>
             <span>{t("一句话说明")}</span>
-            <input type="text" class="nx-in" value={description} placeholder={t("说明这个自定义功能的数据来源与用途")} onInput={(e) => setDescription((e.currentTarget as HTMLInputElement).value)} />
+            <input type="text" class="nx-plg-input" value={description} placeholder={t("说明这个自定义功能的数据来源与用途")} onInput={(e) => setDescription((e.currentTarget as HTMLInputElement).value)} />
           </label>
 
           <div class="nx-plg-form-row">
@@ -226,14 +253,14 @@ export function ViewEditorDialog({
           {kind === "iframe" ? (
             <label>
               <span>{t("页面地址（本地插件 Web 端口或 /api/plugins/...）")}</span>
-              <input type="text" class="nx-in" required value={iframeUrl} placeholder="http://127.0.0.1:4521" onInput={(e) => setIframeUrl((e.currentTarget as HTMLInputElement).value)} />
+              <input type="text" class="nx-plg-input mono" required value={iframeUrl} placeholder="http://127.0.0.1:4521" onInput={(e) => setIframeUrl((e.currentTarget as HTMLInputElement).value)} />
             </label>
           ) : (
             <>
               <div class="nx-plg-form-grid">
                 <label>
                   <span>{t("数据源类型")}</span>
-                  <select class="nx-in" value={dsType} onChange={(e) => setDsType((e.currentTarget as HTMLSelectElement).value as "http" | "mcp")}>
+                  <select class="nx-plg-input" value={dsType} onChange={(e) => setDsType((e.currentTarget as HTMLSelectElement).value as "http" | "mcp")}>
                     <option value="http">{t("站内只读 API (/api/...)")}</option>
                     <option value="mcp">{t("MCP 只读工具 (连接器或本地插件)")}</option>
                   </select>
@@ -241,28 +268,28 @@ export function ViewEditorDialog({
                 {dsType === "http" ? (
                   <label>
                     <span>{t("API 路径")}</span>
-                    <input type="text" class="nx-in" required value={httpPath} placeholder="/api/portfolio" onInput={(e) => setHttpPath((e.currentTarget as HTMLInputElement).value)} />
+                    <input type="text" class="nx-plg-input mono" required value={httpPath} placeholder="/api/portfolio" onInput={(e) => setHttpPath((e.currentTarget as HTMLInputElement).value)} />
                   </label>
                 ) : (
                   <>
                     <label>
                       <span>{t("连接器 ID（本地插件填 local）")}</span>
-                      <input type="text" class="nx-in" required value={mcpAppId} placeholder="local / ibkr / longbridge" onInput={(e) => setMcpAppId((e.currentTarget as HTMLInputElement).value)} />
+                      <input type="text" class="nx-plg-input mono" required value={mcpAppId} placeholder="local / ibkr / longbridge" onInput={(e) => setMcpAppId((e.currentTarget as HTMLInputElement).value)} />
                     </label>
                     <label>
                       <span>{t("只读工具名")}</span>
-                      <input type="text" class="nx-in" required value={mcpToolName} placeholder="ownup_signals" onInput={(e) => setMcpToolName((e.currentTarget as HTMLInputElement).value)} />
+                      <input type="text" class="nx-plg-input mono" required value={mcpToolName} placeholder="ownup_signals" onInput={(e) => setMcpToolName((e.currentTarget as HTMLInputElement).value)} />
                     </label>
                   </>
                 )}
                 <label>
                   <span>{t("关联 OAuth 连接器（可选，逗号分隔）")}</span>
-                  <input type="text" class="nx-in" value={connectorsText} placeholder="ibkr, longbridge" onInput={(e) => setConnectorsText((e.currentTarget as HTMLInputElement).value)} />
+                  <input type="text" class="nx-plg-input mono" value={connectorsText} placeholder="ibkr, longbridge" onInput={(e) => setConnectorsText((e.currentTarget as HTMLInputElement).value)} />
                 </label>
               </div>
               <label>
                 <span>{t("看板指标与区块定义（JSON）")}</span>
-                <textarea class="nx-in nx-plg-code" rows={10} value={layoutJson} onInput={(e) => setLayoutJson((e.currentTarget as HTMLTextAreaElement).value)} />
+                <textarea class="nx-plg-input nx-plg-code" rows={9} value={layoutJson} onInput={(e) => setLayoutJson((e.currentTarget as HTMLTextAreaElement).value)} />
               </label>
             </>
           )}

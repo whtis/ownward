@@ -1,0 +1,11 @@
+{
+  "ok": true,
+  "versionName": "4.4.0",
+  "build": 202612022,
+  "arch": "arm64",
+  "minMacOS": "14.0",
+  "notes": "Ownward 4.4.0",
+  "downloadUrl": "https://github.com/whtis/ownward/releases/download/v4.4.0/Ownward-macOS-arm64.dmg",
+  "releaseUrl": "https://github.com/whtis/ownward/releases/tag/v4.4.0",
+  "sha256": "7e353ac0b90a14523b9c0faf4cb5783de12571c0d313fadc71656b3dedfd68e0"
+}

@@ -8,10 +8,10 @@ import { assistantName } from "../state/assistant-name.ts";
 
 /* ---------------- 行动项 ---------------- */
 
-/** 任务类：会话里的工具审批 / 提问（perm:<taskId>:<requestId>，现在由 Decision 承载）和流水线的待上线 / 停下（pipeline:<taskId>）。
+/** 任务类：会话里的工具审批 / 提问（perm:<taskId>:<requestId>，现在由 Decision 承载）。
  *  它们在工作页「等你」列有完整上下文和答复入口，今日页再摆一份只会让人在两处处理同一件事。 */
 export function isTaskClass(a: Pick<ActionView, "id">): boolean {
-  return a.id.startsWith("perm:") || a.id.startsWith("pipeline:");
+  return a.id.startsWith("perm:");
 }
 
 /** 今日页「需要你处理」的行动项：open / snoozed，去掉任务类；审批类（演进等上线批准）排前面，其余保持服务端顺序 */
@@ -82,7 +82,6 @@ const sessionOf = (it: Pick<WorkItem, "id" | "links">) => it.links?.sessionId ||
 
 export type NeedCard =
   | { kind: "decision"; key: string; d: DecisionView; item: WorkItemX | null }
-  | { kind: "release"; key: string; item: WorkItemX }
   | { kind: "pr"; key: string; item: WorkItemX }
   | { kind: "item"; key: string; item: WorkItemX }
   | { kind: "action"; key: string; a: ActionView };
@@ -100,7 +99,6 @@ export function needsYou(items: readonly WorkItemX[] | null | undefined, decisio
     if (w.decision) { out.push({ kind: "decision", key: `d:${w.decision.id}`, d: w.decision, item: w.item }); continue; }
     const it = w.item!;
     if (it.kind === "pr") out.push({ kind: "pr", key: `w:${it.id}`, item: it });
-    else if (it.acts.includes("released")) out.push({ kind: "release", key: `w:${it.id}`, item: it });
     else out.push({ kind: "item", key: `w:${it.id}`, item: it });
   }
   // 同一张决策卡已经桥成拍板 Decision（kernel/approval/signoff.ts）：画 Decision 那张（同样的键、进坞），行动卡不再重复摆
@@ -189,7 +187,6 @@ export type Glyph = "lock" | "diamond" | "fork" | "check" | "half" | "cross" | "
 export function cardGlyph(c: NeedCard): Glyph {
   if (c.kind === "decision") return c.d.kind === "question" ? "half" : c.d.kind === "signoff" ? "diamond" : "lock";
   if (c.kind === "pr") return "fork";
-  if (c.kind === "release") return "check";
   if (c.kind === "action") return c.a.kind === "review" ? "fork" : c.a.kind === "reply" || c.a.kind === "follow_up" ? "half" : "diamond";
   const it = c.item;
   if (it.pending) return "half";

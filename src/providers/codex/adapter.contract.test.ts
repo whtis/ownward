@@ -9,6 +9,7 @@ import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
 import { CodexRunnerProvider } from "./adapter.ts";
 import { buildCodexArgs, CODEX_EFFORTS, CODEX_MODEL_EFFORTS, CODEX_PROVIDER_CAPABILITIES, DEFAULT_CODEX_MODEL, parseCodexOptions } from "./protocol.ts";
+import { codexAgentToolArgs } from "../../agent-tools.ts";
 import { forkRolloutText } from "./fork.ts";
 import { readAgentImage } from "../../runner/agent-images.ts";
 import { RUNNER_MAX_FRAME_BYTES } from "../../runner/protocol.ts";
@@ -123,7 +124,9 @@ describe("Codex Runner Provider contract", () => {
       const reply = JSON.stringify(payloads(data, await terminal(client, "guarded")));
       expect(reply).toContain("--sandbox|read-only");
       expect(reply).toContain("features.shell_tool=false");
+      expect(reply).toContain('approval_policy=\\"never\\"');
       expect(reply).toContain("mcp_servers.ownward.url=");
+      expect(reply).toContain('mcp_servers.ownward.default_tools_approval_mode=\\"approve\\"');
       expect(reply).not.toContain("--dangerously-bypass");
       expect(reply).not.toContain("--add-dir");
     } finally { client.close(); server.stop(); }
@@ -245,6 +248,20 @@ describe("Codex Runner Provider contract", () => {
   // 移植自 oss-sync 6fd5596：没装 CLI 时明确标成 skipped，仍保留桩 Provider 的契约覆盖。
   const realCodex = Bun.which("codex");
   (realCodex ? test : test.skip)("本机 Codex 真实 clap 离线解析生成的 resume 父 options", async () => { const generated = buildCodexArgs([realCodex!], { ...opts, model: undefined, extraDirs: ["/tmp"] }, "probe", [], NATIVE), resume = generated.indexOf("resume"), argv = [realCodex!, ...generated.slice(1, resume), "resume", "--help"]; const p = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe", env: { ...process.env, CODEX_HOME: "/tmp/ownward-codex-offline-help" } }); expect(await p.exited).toBe(0); });
+  (realCodex ? test : test.skip)("本机 Codex 严格校验 noShell + Ownward MCP 预批配置键", async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "ownward-codex-strict-"));
+    roots.push(codexHome);
+    const mcpArgs = codexAgentToolArgs("http://127.0.0.1:4517/mcp/agent", { toolTimeoutMs: 120_000 });
+    const generated = buildCodexArgs([realCodex!], { ...opts, access: "full-access", model: undefined, extraDirs: ["/tmp"] }, "probe", [], undefined, mcpArgs, true);
+    const configFlags: string[] = [];
+    for (let i = 0; i < generated.length - 1; i++) {
+      if (generated[i] === "--config") configFlags.push("-c", generated[i + 1]!);
+    }
+    const p = Bun.spawn([realCodex!, "app-server", "--strict-config", "--print-startup-config", ...configFlags], {
+      stdout: "pipe", stderr: "pipe", env: { ...process.env, CODEX_HOME: codexHome },
+    });
+    expect(await p.exited).toBe(0);
+  });
   // 锁冲突 ≠ 会话找不到：前者要释放持有者，后者要新开会话。两者混淆会把用户引向完全错误的动作。
   test("thread 锁冲突落 lock_conflict，不再被裸 resume 正则误判成 resume_not_found", async () => {
     const { data, server, client } = await fixture();

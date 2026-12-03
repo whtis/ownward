@@ -83,11 +83,8 @@ export function extractAllLiterals(code: string): string[] {
  *  提示词 / markdown 模板（# 或 "- " 开头、含换行、长于 80 字）。正确性优先，宁多留几十 KB。 */
 export async function scanServerStrings(repo: string): Promise<Set<string>> {
   const acc = new Set<string>();
-  // 两处来源：src 下的 .ts，以及流水线脚本 prompts/pipelines/*.js（阶段名「实现」「修改」这类 label 由脚本给出、服务端原样投影给界面——
-  // 只扫 src 会把它们裁掉，W8 预发布英文截图里就露过）
   const files = [
     ...[...new Bun.Glob("**/*.ts").scanSync({ cwd: `${repo}/src` })].filter((f) => !/\.test\.ts$|\.d\.ts$/.test(f)).map((f) => `${repo}/src/${f}`),
-    ...[...new Bun.Glob("**/*.js").scanSync({ cwd: `${repo}/prompts/pipelines` })].map((f) => `${repo}/prompts/pipelines/${f}`),
   ];
   for (const file of files) {
     for (const s of extractAllLiterals(await Bun.file(file).text())) {

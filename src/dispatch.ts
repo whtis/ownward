@@ -74,8 +74,6 @@ export interface WorkTask {
   roleSkillScope?: Record<string, unknown>; // 历史兼容字段
   roleSkillVersionId?: string; // 首轮提交时选中的不可变版本
   roleNote?: string;      // 自动匹配没成功的原因（任务照常派，但要让人看见）
-  // ---- 角色主会话（role-main.ts） ----
-  pipeline?: import("./pipeline.ts").PipelineState;
   subscriptions?: string[];   // Thread 订阅（pr-watch-runner.ts）：github:<owner>/<repo>#<n>，PR 上的动静直接进这个任务
   subscribedAt?: Record<string, string>;
   threadSeen?: Record<string, import("./pr-watch.ts").PrSeen>;
@@ -83,7 +81,7 @@ export interface WorkTask {
   watchdog?: import("./watchdog.ts").WdRecord;
   verticalId?: string;   // 外接扩展开的任务：只有它自己能查结论（verticals.ts verticalTaskOwner）   // 看门狗：上次推一把 / 找人的时刻
   lastCompactAt?: string;  // session-compact.ts：上次自动压缩的时刻和当时的上下文大小（防止反复压）
-  lastCompactCtx?: number;   // 编码流水线（pipeline.ts / pipeline-runner.ts）：有它就由流水线推进，结论看整条线
+  lastCompactCtx?: number;
   modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
   automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
   mainRequestId?: string; // 由主会话开的任务：台账里的请求 id，崩溃后靠它查回来
@@ -190,8 +188,6 @@ export interface WorkOptions {
   mainRequestId?: string;
   /** 主会话派的任务，指令是不是模型写的（原文照转 = 人的原话，不打 modelInput）；缺省 true */
   modelInput?: boolean;
-  /** 编码流水线：coding = 显式走；none = 显式不走；缺省按 pipeline.coding.roles 判（pipeline-runner.ts initialPipeline） */
-  pipeline?: "coding" | "none";
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
@@ -285,13 +281,10 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     }
   } catch { /* 非 git 仓库/空仓库：无基线，飞行记录按 git 状态标注 */ }
 
-  const PR = await import("./pipeline-runner.ts"), P = await import("./pipeline.ts");
-  const pl = PR.initialPipeline(P.pipelineConfig(cfg.pipeline?.coding), { requested: opts.pipeline, roleId: bound.role?.id, bg: opts.bg, provider, worktree: useWorktree, kind: opts.kind }, id);
-  const sessionModel = pl?.model ?? model;
   const prKeys = (await import("./pr-watch.ts")).prKeysInText(task);
   const t: WorkTask = {
     id, project, projectDir: dir, cwd, branch, task, mode, kind: opts.kind,
-    model: sessionModel, effort, startHead, gitIdentity, ...(pl ? { pipeline: pl.state } : {}),
+    model, effort, startHead, gitIdentity,
     // 原文里带 PR 链接：派发就订阅上，PR 上的动静直接回到这个任务
     ...(prKeys.length ? { subscriptions: prKeys, subscribedAt: Object.fromEntries(prKeys.map((k) => [k, new Date().toISOString()])) } : {}),
     extraDirs: extraDirs.length ? extraDirs : undefined,
@@ -326,16 +319,15 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     const access = opts.permission === "bypass" || (opts.permission === undefined && cfg.architecture?.allowFullAccess === true) ? "full-access" : "workspace";
     const sessions = createNewSessionService(roots);
     try {
-      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model: sessionModel, effort }, { roots, access });
+      const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model, effort }, { roots, access });
       if (t.automation) { t.automation = { ...t.automation, sessionId: session.id }; updateTask(id, { automation: t.automation }); }
-      if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.pipeline && !t.verticalId) {
+      if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.verticalId) {
         const { loadAgentTools } = await import("./agent-tool-registry.ts"), { grantAgentTools } = await import("./agent-mcp.ts");
         await loadAgentTools();
         grantAgentTools(session.id, DATA, false, { kind: "task" });
       }
-      const firstText = pl ? P.stagePrompt("triage", { task, branch, base: startHead }) : task;
       const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时产物留在隔离工作区，读取原资料使用准确路径。\n\n` : "";
-      const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + firstText, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
+      const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
       if (t.automation) {

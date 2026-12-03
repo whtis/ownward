@@ -42,10 +42,10 @@ export function groupFields(fields: Field[]): [string, Field[]][] {
 
 const GROUP_NAMES: Record<string, string> = {
   lark: "飞书", github: "GitHub", gmail: "邮件（Gmail）", stock: "股票", owner: "身份", vault: "知识库", quietHours: "静默时段", providers: "Provider",
-  dispatch: "任务派发", defaults: "派发默认值", architecture: "架构权限", heartbeat: "心跳", digest: "日报", triage: "事件分流", timezone: "时区",
+  dispatch: "任务派发", defaults: "派发默认值", architecture: "架构权限", heartbeat: "心跳", triage: "事件分流", timezone: "时区",
   notify: "通知", dashboard: "Dashboard", strategy: "策略", chat: "对话", llm: "后台 AI", engine: "会话引擎", verticals: "扩展",
   approval: "审批策略", precheck: "Codex 预审", assistant: "主助手",
-  coding: "编码流水线", pipeline: "流水线", staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
+  staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", release: "上线", prerelease: "预发布", connectors: "连接器", targets: "仓位目标", rules: "风控规则", layers: "分层", monitor: "盘中监控",
   "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", activeEngine: "当前活跃引擎",
 };
@@ -70,13 +70,10 @@ const POINTER_LABELS: Record<string, string> = {
   "/quietHours/end": "静默结束",
   "/heartbeat/enabled": "启用心跳",
   "/heartbeat/intervalMin": "心跳间隔（分钟）",
-  "/digest/enabled": "启用日报",
-  "/digest/time": "日报生成时间",
   "/triage/intervalMin": "分流间隔（分钟）",
   "/triage/maxBatch": "每次分流上限",
   "/staging/enabled": "启用预制回复草稿",
   "/support/enabled": "启用排查助手",
-  "/pipeline/coding/enabled": "启用编码流水线",
   "/proactive/enabled": "启用主动建议",
   "/watchdog/enabled": "启用卡住巡检",
   "/dispatch/autoApprove/enabled": "启用自动放行",
@@ -159,22 +156,6 @@ const POINTER_LABELS: Record<string, string> = {
   "/llm/codexModel": "后台 Codex 模型",
   "/llm/codebuddyBin": "CodeBuddy 命令路径",
   "/llm/codebuddyModel": "后台 CodeBuddy 模型",
-  "/pipeline/coding/roles": "走流水线的角色",
-  "/pipeline/coding/integrationBranch": "集成分支",
-  "/pipeline/coding/mergeMethod": "合并方式",
-  "/pipeline/coding/maxTestRounds": "自测最多轮数",
-  "/pipeline/coding/maxReviewRounds": "评审最多轮数",
-  "/pipeline/coding/planReviewMinFiles": "改几个文件起先评审方案（0 = 都审）",
-  "/pipeline/coding/skip": "跳过的段",
-  "/pipeline/coding/projects": "各项目的 verify / 预发布命令（{\"项目名\": {\"verify\": \"命令\", \"stage\": \"命令\"}}；都在任务 worktree 即任务分支上跑，要部署 integration 请在命令里用 {integration}，可用 {branch} / {integration}，占位符不要再加引号；命令里起的后台进程请重定向输出）",
-  "/pipeline/coding/stages/triage/model": "分流阶段模型",
-  "/pipeline/coding/stages/plan/model": "计划阶段模型",
-  "/pipeline/coding/stages/planReview/model": "方案评审阶段模型",
-  "/pipeline/coding/stages/implement/model": "实现阶段模型",
-  "/pipeline/coding/stages/test/model": "测试阶段模型",
-  "/pipeline/coding/stages/review/model": "评审阶段模型",
-  "/pipeline/coding/stages/review/provider": "评审阶段引擎",
-  "/pipeline/coding/stages/fix/model": "修复阶段模型",
   "/proactive/dailyJudgeBudget": "每日判断上限",
   "/proactive/dailyAutoLimit": "每日自动派发上限",
   "/proactive/model": "主动建议判断模型",
@@ -321,9 +302,7 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
 };
 /** 只能从固定几项里多选的数组字段：一项一个勾选框（按完整 pointer） */
-export const MULTI_OPTIONS: Record<string, [string, string][]> = {
-  "/pipeline/coding/skip": [["plan", "跳过方案"], ["planReview", "跳过方案评审"], ["review", "跳过评审"]],
-};
+export const MULTI_OPTIONS: Record<string, [string, string][]> = {};
 /** 勾一项 / 取消一项：保持选项表里的顺序，不认识的值原样留着（交给服务端校验，不替人静默丢） */
 export function toggleMulti(pointer: string, list: readonly unknown[], value: string, on: boolean): unknown[] {
   const order = (MULTI_OPTIONS[pointer] || []).map(([v]) => v);

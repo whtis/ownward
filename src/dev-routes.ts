@@ -29,7 +29,6 @@ export interface ScopedTaskInput {
   images?: { media_type: string; data: string }[];
   uploadScope?: string;
   role?: string;
-  pipeline?: "coding" | "none";
   mainRequestId?: string;
   modelInput?: boolean;
 }
@@ -105,7 +104,7 @@ export function scopedTasks(
           [key]: typeof input[key] === "string" && input[key]!.trim() === "" ? undefined : typeof input[key] === "string" ? input[key]!.trim() : input[key],
         }), {}),
       };
-      const keys = ["dir", "task", "bg", "codex", "provider", "worktree", "model", "effort", "permission", "extraDirs", "images", "uploadScope", "role", "pipeline", "mainRequestId", "modelInput"];
+      const keys = ["dir", "task", "bg", "codex", "provider", "worktree", "model", "effort", "permission", "extraDirs", "images", "uploadScope", "role", "mainRequestId", "modelInput"];
       const imageOk = (image: unknown) => !!image && typeof image === "object" && !Array.isArray(image) && Object.keys(image).every((key) => ["media_type", "data"].includes(key)) && typeof (image as any).media_type === "string" && typeof (image as any).data === "string";
       if (!input || typeof input !== "object" || Object.keys(input).some((k) => !keys.includes(k)) || typeof input.dir !== "string" || typeof input.task !== "string" || !input.task.trim() || input.task.length > 100_000 || ["bg", "codex", "worktree"].some((key) => (input as any)[key] !== undefined && typeof (input as any)[key] !== "boolean") || ["model", "effort"].some((key) => (input as any)[key] !== undefined && typeof (input as any)[key] !== "string") || (input.images !== undefined && (!Array.isArray(input.images) || !input.images.every(imageOk)))) {
         throw new Error("VERTICAL_TASK_INPUT_INVALID");
@@ -119,7 +118,6 @@ export function scopedTasks(
       if (input.uploadScope !== undefined && (typeof input.uploadScope !== "string" || !input.uploadScope)) throw new Error("VERTICAL_TASK_INPUT_INVALID");
       if (input.mainRequestId !== undefined && (typeof input.mainRequestId !== "string" || !/^mreq-[0-9a-f-]{12}$/.test(input.mainRequestId))) throw new Error("VERTICAL_TASK_INPUT_INVALID: mainRequestId 形状不对");
       if (input.modelInput !== undefined && typeof input.modelInput !== "boolean") throw new Error("VERTICAL_TASK_INPUT_INVALID: modelInput 只能是布尔");
-      if (input.pipeline !== undefined && input.pipeline !== "coding" && input.pipeline !== "none") throw new Error("VERTICAL_TASK_INPUT_INVALID: pipeline 只能是 coding / none");
       if (input.role !== undefined && (typeof input.role !== "string" || !/^(?:auto|none|[a-z0-9][a-z0-9-]{1,39})$/.test(input.role))) throw new Error("VERTICAL_TASK_INPUT_INVALID: role 只能是 auto / none / 角色 id");
       const dir = grant(input.dir);
       let extraDirs = canonicalTaskExtraDirs(input.extraDirs, dir, grant), task = input.task;
@@ -147,7 +145,6 @@ export function scopedTasks(
         permission,
         extraDirs,
         images: input.images,
-        ...(input.pipeline ? { pipeline: input.pipeline } : {}),
         role: input.role ?? "auto",
         roleText: input.task,
         ...(input.mainRequestId ? { mainRequestId: input.mainRequestId } : {}),

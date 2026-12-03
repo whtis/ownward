@@ -307,11 +307,9 @@ async function main() {
     void import("./shift/service.ts").then((m) => m.shiftService().start()).catch((e) => log(`shift service start failed: ${e}`));
   }
   if (sessionMode !== "off") setInterval(() => { import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`)); }, 10_000);
-  if (sessionMode !== "off") setInterval(() => { import("./pipeline-runner.ts").then((m) => m.sweepPipelines()).catch((e) => log(`pipeline sweep: ${e}`)); }, 10_000);
   if (sessionMode !== "off") setInterval(() => { import("./pr-watch-runner.ts").then((m) => m.sweepPrWatch()).catch((e) => log(`pr watch sweep: ${e}`)); }, 180_000);
   if (sessionMode !== "off") setInterval(() => { import("./watchdog.ts").then((m) => m.sweepWatchdog()).catch((e) => log(`watchdog sweep: ${e}`)); }, 60_000);
   if (sessionMode !== "off") setInterval(() => { import("./session-compact.ts").then((m) => m.sweepCompaction()).catch((e) => log(`compact sweep: ${e}`)); }, 120_000);
-  if (sessionMode !== "off") setInterval(() => { import("./pipeline-runner.ts").then((m) => m.sweepReleases()).catch((e) => log(`pipeline release sweep: ${e}`)); }, 300_000);
 
   if (sessionMode !== "off") {
     const archive = () => void import("./runner/journals.ts").then((m) => {
@@ -366,7 +364,7 @@ async function main() {
           actions: [{ text: "打开任务", url: taskLink(t.id), primary: true }],
         }), updateTask, { log });
 
-      if (applyTaskOutcome(t, undefined, t.pipeline ? { options: optionsOf(TASK_FAIL) } : {}) === "interrupted" && !t.pipeline) {
+      if (applyTaskOutcome(t) === "interrupted") {
         await notify(taskInterruptLabel(t), { source: "dispatch", level: "fyi", key: `task-end:${t.id}` }).catch((e) => log(`task-end [${t.id}] 中断播报失败：${e}`));
       }
       if (staging) return;
@@ -402,7 +400,6 @@ async function main() {
   const hbMs = (cfg.heartbeat.intervalMin || 45) * 60_000;
   if (!staging) {
     setInterval(() => { import("./calendar.ts").then((m) => m.sweepMeetingReminders()).catch((e) => log(`meeting reminders: ${e}`)); }, 60_000);
-    setInterval(() => { import("./daily-digest.ts").then((m) => m.sweepDigest()).catch((e) => log(`daily digest: ${e}`)); }, 60_000);
     setTimeout(() => {
       runHeartbeat().catch((e) => log(`heartbeat: ${e}`));
       setInterval(() => { runHeartbeat().catch((e) => log(`heartbeat: ${e}`)); }, hbMs);

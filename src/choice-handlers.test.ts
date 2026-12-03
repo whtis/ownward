@@ -1,17 +1,15 @@
-// 内置选项处理器（choice-handlers.ts）：注入假的 markReleased / retryPipeline / applyEvolve / interrupt，不真跑
+// 内置选项处理器（choice-handlers.ts）：注入假的 applyEvolve / interrupt 等依赖，不真跑
 import { describe, expect, test } from "bun:test";
 import type { Action } from "./actions.ts";
 import type { ChoiceCtx } from "./action-choice.ts";
 import { builtinChoiceHandlers, HUMAN_VIA, type ChoiceDeps } from "./choice-handlers.ts";
-import { BREAKER_PAUSED, EVOLVE_READY, PIPELINE_DONE, PIPELINE_HALT, TASK_FAIL, TASK_STUCK, WAKE_HEALTH, WAKE_STUCK, optionsOf } from "./choice-options.ts";
+import { BREAKER_PAUSED, EVOLVE_READY, TASK_FAIL, TASK_STUCK, WAKE_HEALTH, WAKE_STUCK, optionsOf } from "./choice-options.ts";
 
-type Task = { id: string; kind?: string; status?: string; pipeline?: { status?: string } | null; applied?: boolean };
+type Task = { id: string; kind?: string; status?: string; applied?: boolean };
 function rig(tasks: Task[], over: Partial<ChoiceDeps> = {}) {
   const calls: string[] = [], logs: string[] = [], notices: unknown[] = [];
   const deps: ChoiceDeps = {
     task: (id) => tasks.find((t) => t.id === id),
-    markReleased: (id, by, source) => { calls.push(`released:${id}:${by}:${source}`); return { ok: true, msg: "已标记上线" }; },
-    retryPipeline: (id, o) => { calls.push(`retry:${id}:${o.source}`); return { ok: true, msg: "从「实现」重来" }; },
     applyEvolve: async (id) => { calls.push(`apply:${id}`); return "已合并并进入发布事务"; },
     interrupt: async (id) => { calls.push(`interrupt:${id}`); },
     markSeen: async (id) => { calls.push(`seen:${id}`); return { marked: [id] }; },
@@ -38,7 +36,7 @@ const act = (id: string, source: string, options: string[]): Action => ({ id, ki
 
 describe("选项文案", () => {
   test("每组 2–4 个、≤ 20 字、不重复（与扩展开卡同一条限制）", () => {
-    for (const g of [PIPELINE_DONE, PIPELINE_HALT, EVOLVE_READY, TASK_FAIL, TASK_STUCK, WAKE_STUCK, BREAKER_PAUSED]) {
+    for (const g of [EVOLVE_READY, TASK_STUCK, WAKE_STUCK, BREAKER_PAUSED]) {
       const o = optionsOf(g);
       expect(o.length).toBeGreaterThanOrEqual(2); expect(o.length).toBeLessThanOrEqual(4);
       expect(new Set(o).size).toBe(o.length);
@@ -47,37 +45,8 @@ describe("选项文案", () => {
   });
   test("只认 Kernel 自己的来源：同前缀的扩展卡不认", () => {
     const r = rig([]);
-    expect(r.hs.some((h) => h.match(act("pipeline:t1", "some-vertical", ["a", "b"])))).toBe(false);
     expect(r.hs.some((h) => h.match(act("evolve:t1", "dispatch", ["a", "b"])))).toBe(false);
-  });
-});
-
-describe("流水线", () => {
-  const a = act("pipeline:t1", "dispatch", optionsOf(PIPELINE_DONE));
-  test("标记已上线 = markReleased(user, via)，先按人选的关卡；notice 由 markReleased 记", async () => {
-    const r = rig([{ id: "t1", pipeline: { status: "done" } }]);
-    expect(await r.run(a, PIPELINE_DONE.release, "lark")).toEqual({ ok: true, msg: "已标记上线" });
-    expect(r.calls).toEqual(["released:t1:user:lark"]);
-    expect(r.settled()).toBe(1);
-    expect(r.owns(a, PIPELINE_DONE.release)).toBe(true);
-    expect(r.owns(a, PIPELINE_DONE.later)).toBe(false);
-    expect(r.logs.join("\n")).toContain("标记已上线");
-  });
-  test("markReleased 没成：如实回 409，不关卡", async () => {
-    const r = rig([{ id: "t1" }], { markReleased: () => ({ ok: false, msg: "流水线还没走到待上线" }) });
-    expect(await r.run(a, PIPELINE_DONE.release)).toEqual({ ok: false, msg: "流水线还没走到待上线", status: 409 });
-    expect(r.settled()).toBe(0);
-  });
-  test("从这一段重来 = retryPipeline(source)；先放着什么都不做", async () => {
-    const r = rig([{ id: "t1", pipeline: { status: "stopped" } }]), h = act("pipeline:t1", "dispatch", optionsOf(PIPELINE_HALT));
-    expect(await r.run(h, PIPELINE_HALT.retry, "mobile")).toMatchObject({ ok: true });
-    expect(await r.run(h, PIPELINE_HALT.later)).toMatchObject({ ok: true });
-    expect(r.calls).toEqual(["retry:t1:mobile"]);
-  });
-  test("任务不在了：404，不动", async () => {
-    const r = rig([]);
-    expect(await r.run(a, PIPELINE_DONE.release)).toMatchObject({ ok: false, status: 404 });
-    expect(r.calls).toEqual([]);
+    expect(r.hs.some((h) => h.match(act("task-fail:t1", "some-vertical", ["a"])))).toBe(false);
   });
 });
 
@@ -119,12 +88,6 @@ describe("evolve 上线门（红线 4）", () => {
 });
 
 describe("任务失败 / 卡住", () => {
-  test("失败·重试：流水线任务走 retryPipeline；不是流水线的 400", async () => {
-    const r = rig([{ id: "f1", pipeline: { status: "stopped" } }, { id: "f2" }]);
-    expect(await r.run(act("task-fail:f1", "dispatch", optionsOf(TASK_FAIL)), TASK_FAIL.retry)).toMatchObject({ ok: true });
-    expect(await r.run(act("task-fail:f2", "dispatch", optionsOf(TASK_FAIL)), TASK_FAIL.retry)).toMatchObject({ ok: false, status: 400 });
-    expect(r.calls).toEqual(["retry:f1:web"]);
-  });
   test("失败·知道了：标看过；标不上也算知道了", async () => {
     const r = rig([{ id: "f1" }]);
     expect(await r.run(act("task-fail:f1", "dispatch", optionsOf(TASK_FAIL)), TASK_FAIL.ack)).toMatchObject({ ok: true });

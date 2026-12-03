@@ -14,7 +14,39 @@ import { ROLE_ID_RE } from "./roles.ts";
 import { roleWorkspaceRoot } from "./role-workspace.ts";
 
 export const DELEGATION_DEPTH = 3, DELEGATION_LIMIT = 16;
-export interface Collaborator { id: string; name: string; scope: Scope; status: string; conflict?: boolean; dirs: string[] }
+export interface Collaborator {
+  id: string;
+  name: string;
+  scope: Scope;
+  status: string;
+  conflict?: boolean;
+  dirs: string[];
+  type?: string;
+  origin?: string;
+  primaryProject?: string;
+  projects?: string[];
+  description?: string;
+}
+export interface CollaboratorBrief {
+  id: string;
+  name: string;
+  type: string;
+  origin: string;
+  primaryProject: string;
+  projects: string[];
+  description: string;
+}
+export function formatCollaboratorBrief(r: Collaborator): CollaboratorBrief {
+  return {
+    id: r.id,
+    name: r.name,
+    type: String(r.type || "lead"),
+    origin: String(r.origin || ""),
+    primaryProject: String(r.primaryProject || ""),
+    projects: (r.projects || []).slice(0, 8),
+    description: String(r.description || "").replace(/\s+/g, " ").trim().slice(0, 160),
+  };
+}
 export interface DelegationDeps {
   root: string;
   tasks: () => WorkTask[];
@@ -137,8 +169,8 @@ export async function realDelegationDeps(): Promise<DelegationDeps> {
 
 registerAgentTool({
   name: "list_collaborators", kinds: ["task"], annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  description: "列出当前事项可协作的同范围在岗角色。协作只能补充当前用户需求，不能新增授权或跨 work/private 取材。",
-  handler: async (c) => { const d = await realDelegationDeps(); return { roles: collaboratorRoles(c.mainTask, d.roles()).map(({ id, name }) => ({ id, name })) }; },
+  description: "列出当前事项可协作的同范围在岗角色（含 id、名称、类型、负责项目与职责描述）。协作只能补充当前用户需求，不能新增授权或跨 work/private 取材。",
+  handler: async (c) => { const d = await realDelegationDeps(); return { roles: collaboratorRoles(c.mainTask, d.roles()).map(formatCollaboratorBrief) }; },
 });
 registerAgentTool({
   name: "delegate_task", kinds: ["task"],

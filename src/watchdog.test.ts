@@ -30,7 +30,7 @@ describe("看门狗", () => {
     const io: WatchdogIO = { state: async () => ({ turn: "running", lastActivityAt: ago(10), pending: [], messages: [{ role: "assistant" }], ...snap }) as any,
       interrupt: async () => { calls.push("interrupt"); }, send: async (_t, text) => { calls.push(`send:${text.slice(0, 10)}`); },
       escalate: (_t, why) => { calls.push(`escalate:${why}`); }, patch: (_id, p) => Object.assign(store, p),
-      markRetry: () => { const cur = store.pipeline?.runs?.at(-1); if (store.pipeline?.status !== "running" || !cur || cur.endedAt) return false; cur.watchdogRetry = true; return true; }, now: () => NOW };
+      now: () => NOW };
     return { io, calls, store };
   }
   test("普通任务：打断并接一句汇报进度", async () => {
@@ -38,21 +38,6 @@ describe("看门狗", () => {
     expect(await watchOne(h.store as WorkTask, conf, h.io)).toBe("nudge");
     expect(h.calls).toEqual(["interrupt", `send:${NUDGE_TEXT(10).slice(0, 10)}`]);
     expect(h.store.watchdog.nudgedAt).toBeTruthy();
-  });
-  test("流水线任务：标记这一段由看门狗打断，不另外发话（推进器重跑这一段）", async () => {
-    const h = harness({ id: "t1", task: "x", pipeline: { kind: "coding", status: "running", runs: [{ stage: "implement", n: 1, startedAt: "t" }] } as any }, {});
-    await watchOne(h.store as WorkTask, conf, h.io);
-    expect(h.calls).toEqual(["interrupt"]);
-    expect(h.store.pipeline.runs[0].watchdogRetry).toBe(true);
-  });
-  test("流水线这一段在扫描途中已被推进器收尾：不打断、不记 nudge（不拿旧快照覆盖进度）", async () => {
-    const h = harness({ id: "t1", task: "x", pipeline: { kind: "coding", status: "running", runs: [{ stage: "implement", n: 1, startedAt: "t" }] } as any }, {});
-    const snapshot = structuredClone(h.store) as WorkTask;
-    h.store.pipeline.runs[0].endedAt = "t2";
-    expect(await watchOne(snapshot, conf, h.io)).toBe("none");
-    expect(h.calls).toEqual([]);
-    expect(h.store.watchdog).toBeUndefined();
-    expect(h.store.pipeline.runs[0].watchdogRetry).toBeUndefined();
   });
   test("主会话（org-main / role-main）：只中断这一轮，不接话（接话会多出一轮投影不到主对话的回合）；没在跑的不动", async () => {
     for (const kind of ["org-main", "role-main"] as const) {

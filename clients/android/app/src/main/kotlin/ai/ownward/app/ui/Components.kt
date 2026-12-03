@@ -359,10 +359,43 @@ data class AskOption(val label: String, val description: String)
 // ---- 任务会话消息 ----
 
 @Composable
-fun DevMessageRow(msg: DevMsg, client: OwnwardClient) {
+fun DevMessageRow(
+    msg: DevMsg,
+    client: OwnwardClient,
+    allMsgs: List<DevMsg> = emptyList(),
+    msgIndex: Int = -1,
+    readOnlyAsk: Boolean = true,
+    onSubmitAsk: (suspend (text: String) -> Boolean)? = null,
+) {
     // 图片行（agent 截图/读图）：不折叠进工具行，直接内联展示
     if (msg.role == "tool" && msg.name == "image") {
         MsgImages(msg.images, client)
+        return
+    }
+    if (isAskToolMsg(msg)) {
+        val card = msg.askUser
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            if (card != null && card.questions.isNotEmpty()) {
+                SessionAskCard(
+                    card = card,
+                    msgs = allMsgs,
+                    askIndex = msgIndex,
+                    readOnly = readOnlyAsk,
+                    onSubmit = onSubmitAsk,
+                )
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ownwardColors.Surface2,
+                    border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    modifier = Modifier.fillMaxWidth().then(copyOnLongPress { msg.text }),
+                ) {
+                    Box(Modifier.padding(12.dp)) {
+                        MarkdownText(msg.text)
+                    }
+                }
+            }
+        }
         return
     }
     if (msg.isRoleNotice()) {
@@ -392,7 +425,27 @@ fun DevMessageRow(msg: DevMsg, client: OwnwardClient) {
 
         "tool" -> ToolRow(name = msg.name ?: "tool", text = msg.text)
 
-        else -> Text( // system / thinking
+        "system" -> if (msg.name == "role-report") {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ownwardColors.Surface2,
+                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).then(copy),
+            ) {
+                Box(Modifier.padding(12.dp)) {
+                    MarkdownText(msg.text)
+                }
+            }
+        } else {
+            Text(
+                msg.text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxWidth().then(copy).padding(horizontal = 16.dp, vertical = 3.dp),
+            )
+        }
+
+        else -> Text( // thinking
             msg.text,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -462,9 +515,24 @@ private fun MsgImages(images: List<String>?, client: OwnwardClient, alignEnd: Bo
 
 /** 会话流一项的渲染入口。live = 这是流的末尾且本轮还在跑（调用方按倒序下标 i==0 判断）。 */
 @Composable
-fun FeedRow(item: FeedItem, live: Boolean, client: OwnwardClient) {
+fun FeedRow(
+    item: FeedItem,
+    live: Boolean,
+    client: OwnwardClient,
+    allMsgs: List<DevMsg> = emptyList(),
+    msgIndex: Int = -1,
+    readOnlyAsk: Boolean = true,
+    onSubmitAsk: (suspend (text: String) -> Boolean)? = null,
+) {
     when (item) {
-        is FeedItem.One -> DevMessageRow(item.msg, client)
+        is FeedItem.One -> DevMessageRow(
+            msg = item.msg,
+            client = client,
+            allMsgs = allMsgs,
+            msgIndex = msgIndex,
+            readOnlyAsk = readOnlyAsk,
+            onSubmitAsk = onSubmitAsk,
+        )
         is FeedItem.Tools -> ToolRunGroup(item.msgs, live)
     }
 }

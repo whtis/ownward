@@ -262,19 +262,16 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
 
 /* ---------------- 检查页 ---------------- */
 const CHECK_MARK = { ok: "✓", bad: "✗", none: "—", na: "·" } as const;
-function ChecksPane({ model, task, item, sessionId }: { model: ConvModel; task: WorkItemDetail | null; item: WorkItem; sessionId: string }) {
+function ChecksPane({ model, item, sessionId }: { model: ConvModel; item: WorkItem; sessionId: string }) {
   useEffect(() => { void loadRepo(sessionId); }, [sessionId]);
-  const repo = repoOf(sessionId)?.status || null, pl = task?.pipeline || null;
-  const vs = allVerifications(model), prUrl = pl?.prUrl || item.pipeline?.prUrl;
-  if (!checksApply({ pipeline: pl, verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl })) return <div class="nx-pane nx-checks"><div class="nx-dim">{t("不是编码任务，没有检查项")}</div></div>;
-  const rows = checkRows({ pipeline: pl, verifications: vs, pr: repo?.pr, prUrl }, t);
-  const sum = checksSummary(rows, pl);
+  const repo = repoOf(sessionId)?.status || null;
+  const vs = allVerifications(model), prUrl = item.links?.prUrl;
+  if (!checksApply({ verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl })) return <div class="nx-pane nx-checks"><div class="nx-dim">{t("不是编码任务，没有检查项")}</div></div>;
+  const rows = checkRows({ verifications: vs, pr: repo?.pr, prUrl }, t);
   return (
     <div class="nx-pane nx-checks">
-      <div class="nx-checks-top" data-ok={!sum.fromSession && sum.releasable ? "true" : undefined} data-src={sum.fromSession ? "session" : undefined}>
-        {sum.noCode ? t("这件事判成不改代码，没有可发布判据；下面是从会话记录里找到的")
-          : sum.fromSession ? t("这件事没走编码流水线，下面是从会话记录里找到的")
-          : sum.releasable ? <>{CHECK_MARK.ok} {t(pl?.status === "done" && !pl.released ? "可发布，等你" : "可发布")}</> : t("还差：{0}", sum.missing.join("、"))}
+      <div class="nx-checks-top" data-src="session">
+        {t("以下检查项来自会话验证记录与仓库状态")}
       </div>
       <dl class="nx-checks-list">
         {rows.map((r) => (
@@ -284,9 +281,7 @@ function ChecksPane({ model, task, item, sessionId }: { model: ConvModel; task: 
           </Fragment>
         ))}
       </dl>
-      <div class="nx-dim">{sum.fromSession
-        ? t("没走流水线时只能参考会话记录：verify / 预发布来自会话里的验证记录，PR 来自 gh；没有读数就写「—」")
-        : t("五项都读编码流水线的记录：verify / 预发布是 Ownward 在任务 worktree 里跑项目登记的命令看退出码，测试看自测段的退出码，评审看评审段的结论，PR CI 看 GitHub 上的检查。「·」是不适用（项目没登记命令、没配 CI、设置里跳过了），不计数；「—」是还没做到")}</div>
+      <div class="nx-dim">{t("verify / 测试 / 预发布来自会话里的验证记录，PR 来自 gh；没有读数就写「—」")}</div>
     </div>
   );
 }
@@ -303,10 +298,9 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
   const [scope, setScope] = useState<Scope>("task");
   const tv = scope === "turn" && model ? turnViewFor(model.msgs, model.segs, pickSegment(model, r.turn), sessionId) : null;
   const stat = tv?.mode === "exact" ? { add: tv.turn.add, del: tv.turn.del } : repo ? parseStatLine(repo.diffStat) : null;
-  const pl = task?.pipeline || null;
   const vs = model ? allVerifications(model) : [];
-  const sum = model && checksApply({ pipeline: pl, verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl: pl?.prUrl || item.pipeline?.prUrl })
-    ? checksSummary(checkRows({ pipeline: pl, verifications: vs, pr: repo?.pr, prUrl: pl?.prUrl }, t), pl) : null;
+  const sum = model && checksApply({ verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl: item.links?.prUrl })
+    ? checksSummary(checkRows({ verifications: vs, pr: repo?.pr, prUrl: item.links?.prUrl }, t)) : null;
   const foot = dev ? [sessionId ? t("任务号 {0}", sessionId) : "", dev.cwd || "", dev.approvalMode ? t("审批 {0}", t(modeLabel(dev.approvalMode))) : ""].filter(Boolean).join(" · ") : "";
   return (
     <aside class="nx-drawer nx-panel" data-overlay={forceOverlay || !wide.value ? "true" : undefined} aria-label={t("面板")}>
@@ -327,7 +321,7 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
           : cur === "process" ? <ProcessView model={model} dev={dev} k={pickSegment(model, r.turn)} onPick={(turn) => navigate({ turn })} compact foot={foot} />
           : cur === "changes" ? <ChangesPane model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
           : cur === "task" ? <TaskPane item={item} dev={dev} task={task} roleSkill={roleSkill} sessionId={sessionId} />
-          : <ChecksPane model={model} task={task} item={item} sessionId={sessionId} />}
+          : <ChecksPane model={model} item={item} sessionId={sessionId} />}
       </div>
     </aside>
   );

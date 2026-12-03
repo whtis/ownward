@@ -1,8 +1,10 @@
 package ai.ownward.app.ui
 
+import ai.ownward.app.data.AskUserAnswer
 import ai.ownward.app.data.AskUserPick
 import ai.ownward.app.data.AskUserQuestion
 import ai.ownward.app.data.AssistantAskUser
+import ai.ownward.app.data.DevMsg
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -78,4 +80,126 @@ object AskMutationIds {
     private val ids = HashMap<String, String>()
     @Synchronized fun take(askId: String): String = ids.getOrPut(askId) { "m-" + java.util.UUID.randomUUID() }
     @Synchronized fun done(askId: String) { ids.remove(askId) }
+}
+
+// ---- 会话内结构化提问卡（AskUserQuestion / ask_question，与 web split.ts + ask-model.ts 同口径） ----
+
+private val BG_DONE_RE = Regex("后台任务 \\S+ → (completed|success|succeeded|done)(?![\\w-])")
+private val LEGACY_FAIL_PREFIX_RE = Regex("^(⚠️|⛔|⌛)")
+private val LEGACY_FAIL_BODY_RE = Regex("本轮失败|进程退出 \\(code -?\\d+\\)")
+private val DEFAULT_NONE_ANSWERS = setOf("没选，按默认", "Not chosen, go with the default")
+private val MULTI_SEPS = listOf("、", ", ")
+
+fun isAskToolMsg(msg: DevMsg): Boolean =
+    msg.role == "tool" && (msg.name == "AskUserQuestion" || msg.name == "ask_question")
+
+private fun isFailureSystemMsg(m: DevMsg): Boolean {
+    if (m.role != "system" || BG_DONE_RE.containsMatchIn(m.text)) return false
+    if (m.name == "error") return true
+    if (m.name.isNullOrEmpty()) {
+        return LEGACY_FAIL_PREFIX_RE.containsMatchIn(m.text) || LEGACY_FAIL_BODY_RE.containsMatchIn(m.text)
+    }
+    return false
+}
+
+/** 某条 user 消息是否在产生任何进展前就被直接拒绝/报错（例如 agy pending question 拒收图片、撞锁、限流）：
+ *  这类失败的 user 轮次并未被 agent 消费，不应把前面的提问卡误标为「已回答」。 */
+private fun isRejectedUserTurn(msgs: List<DevMsg>, userIndex: Int): Boolean {
+    var hasProgress = false
+    var hasFailure = false
+    for (k in (userIndex + 1) until msgs.size) {
+        val next = msgs[k]
+        if (next.role == "user") break
+        if ((next.role == "assistant" && next.text.isNotBlank()) || next.role == "thinking" || next.role == "tool") {
+            hasProgress = true
+        } else if (isFailureSystemMsg(next)) {
+            hasFailure = true
+        }
+    }
+    return !hasProgress && hasFailure
+}
+
+data class SessionAskResolution(val kind: String, val msg: DevMsg) // kind = "user" | "progress"
+
+/** 找出会话流中 askIndex 之后真正答复了该提问卡的消息（有效 user 消息或同轮后续 assistant/tool 进展）；
+ *  会跳过未产生任何进展就报错的失败 user 轮次，避免提问卡被误锁为已答。 */
+fun findSessionAskResolution(msgs: List<DevMsg>, askIndex: Int): SessionAskResolution? {
+    if (askIndex !in msgs.indices) return null
+    for (j in (askIndex + 1) until msgs.size) {
+        val m = msgs[j]
+        if (m.role != "user") continue
+        if (isRejectedUserTurn(msgs, j)) continue
+        return SessionAskResolution("user", m)
+    }
+    for (j in (askIndex + 1) until msgs.size) {
+        val m = msgs[j]
+        if (m.role == "assistant" && m.text.isNotBlank()) return SessionAskResolution("progress", m)
+        if (m.role == "tool" && m.name != "AskUserQuestion" && m.name != "ask_question" && m.name != "image") {
+            return SessionAskResolution("progress", m)
+        }
+    }
+    return null
+}
+
+private fun matchMultiLabels(raw: String, labels: List<String>): List<String>? {
+    val memo = HashMap<Int, List<String>?>()
+    fun dfs(pos: Int, used: Set<String>): List<String>? {
+        if (pos == raw.length) return emptyList()
+        if (used.isEmpty() && pos in memo) return memo[pos]
+        for (label in labels) {
+            if (label in used || !raw.startsWith(label, pos)) continue
+            val next = pos + label.length
+            if (next == raw.length) return listOf(label)
+            for (sep in MULTI_SEPS) {
+                if (!raw.startsWith(sep, next)) continue
+                val rest = dfs(next + sep.length, used + label)
+                if (rest != null) return listOf(label) + rest
+            }
+        }
+        if (used.isEmpty()) memo[pos] = null
+        return null
+    }
+    val matched = dfs(0, emptySet())
+    if (matched.isNullOrEmpty()) return null
+    val on = matched.toSet()
+    return labels.filter { it in on }
+}
+
+/** 从下一条用户消息还原问题卡的点选结果（若用户在输入框自由打字作答则返回 null） */
+fun parseAskPicksFromText(card: AssistantAskUser, text: String): List<AskUserPick>? {
+    val lines = text.trim().split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.size < 2) return null
+    if (lines[0] != "我的选择：" && lines[0] != "My choices:") return null
+    val bodyLines = lines.drop(1)
+    if (bodyLines.size != card.questions.size) return null
+
+    val picks = mutableListOf<AskUserPick>()
+    card.questions.forEachIndexed { i, q ->
+        val prefix = "${i + 1}. ${q.question} → "
+        val line = bodyLines[i]
+        if (!line.startsWith(prefix)) return null
+        val rhs = line.removePrefix(prefix).trim()
+        if (rhs in DEFAULT_NONE_ANSWERS) return@forEachIndexed
+        val optionLabels = q.options.map { it.label }
+        if (!q.multiSelect) {
+            if (rhs !in optionLabels) return null
+            picks += AskUserPick(q.id, listOf(rhs))
+        } else {
+            val matched = matchMultiLabels(rhs, optionLabels) ?: return null
+            picks += AskUserPick(q.id, matched)
+        }
+    }
+    return picks
+}
+
+/** 推导会话流中某张问题卡是否已作答（web ask-model.ts resolveSessionAskAnswer 同口径） */
+fun resolveSessionAskAnswer(card: AssistantAskUser, msgs: List<DevMsg>, askIndex: Int): AskUserAnswer? {
+    if (card.answer != null) return card.answer
+    val res = findSessionAskResolution(msgs, askIndex) ?: return null
+    if (res.kind == "user") {
+        val parsed = parseAskPicksFromText(card, res.msg.text)
+        return if (parsed != null) AskUserAnswer(ts = res.msg.ts, picks = parsed)
+        else AskUserAnswer(ts = res.msg.ts, picks = emptyList(), freeform = true)
+    }
+    return AskUserAnswer(ts = res.msg.ts, picks = emptyList(), freeform = true)
 }

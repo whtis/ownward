@@ -14,16 +14,15 @@ const W = (p: Partial<WorkItemX>): WorkItemX => ({ id: "20261104-ab", kind: "tas
 const D = (p: Partial<DecisionView>): DecisionView => ({ id: "20261104-ab:r1", taskId: "20261104-ab", sessionId: "20261104-ab", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test workbench.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "低风险，不出 worktree" }, state: "pending", requestedAt: "2026-11-04T10:00:00Z", ...p });
 
 describe("行动项：审批类不进今日", () => {
-  test("perm:（会话审批 / 提问）与 pipeline:（待上线 / 流水线停下）是任务类，去工作页「等你」", () => {
+  test("perm:（会话审批 / 提问）是任务类，去工作页「等你」", () => {
     expect(isTaskClass({ id: "perm:20261104-ab:req1" })).toBe(true);
-    expect(isTaskClass({ id: "pipeline:20261104-ab" })).toBe(true);
     expect(isTaskClass({ id: "lark:oc_1" })).toBe(false);
     expect(isTaskClass({ id: "evolve:20261104-ab" })).toBe(false);
   });
   test("只留 open / snoozed、去掉任务类；approve 排前面，其余保持服务端顺序", () => {
     const list = [
       A({ id: "a1" }), A({ id: "perm:t:1", kind: "approve" }), A({ id: "a2", state: "resolved" }), A({ id: "a3", state: "snoozed" }),
-      A({ id: "evolve:t", kind: "approve" }), A({ id: "pipeline:t", kind: "review" }), A({ id: "a4", state: "dismissed" }), A({ id: "a5" }),
+      A({ id: "evolve:t", kind: "approve" }), A({ id: "a4", state: "dismissed" }), A({ id: "a5" }),
     ];
     expect(todayActions(list).map((a) => a.id)).toEqual(["evolve:t", "a1", "a3", "a5"]);
   });
@@ -72,8 +71,8 @@ describe("需要你：workItems × pendingDecisions × 行动项 合并去重", 
     const items = [
       W({}),                                                                                   // ab：有 Decision
       W({ id: "20261104-ab#2", kind: "thread", links: { sessionId: "20261104-ab", threadIndex: 2 } }),   // 同一会话的线程卡：去重
-      W({ id: "20261104-cd", reason: "待上线", pending: 0, acts: ["pr", "released"], links: { sessionId: "20261104-cd" }, family: { latest: true, n: 3 } }),
-      W({ id: "20261104-ce", reason: "待上线", pending: 0, acts: ["released"], links: { sessionId: "20261104-ce" }, family: { latest: false, n: 3 } }),
+      W({ id: "20261104-cd", reason: "失败", pending: 0, acts: ["open", "seen"], links: { sessionId: "20261104-cd" }, family: { latest: true, n: 3 } }),
+      W({ id: "20261104-ce", reason: "失败", pending: 0, acts: ["open", "seen"], links: { sessionId: "20261104-ce" }, family: { latest: false, n: 3 } }),
       W({ id: "pr:o/r#1", kind: "pr", reason: "请你 Review", pending: 0, links: { sessionId: "", url: "https://github.com/o/r/pull/1" }, acts: ["prLink"] }),
       W({ id: "20261104-run", column: "running", reason: "", pending: 0, links: { sessionId: "20261104-run" } }),
       W({ id: "20261104-un", unjudged: true, links: { sessionId: "20261104-un" } }),
@@ -87,7 +86,7 @@ describe("需要你：workItems × pendingDecisions × 行动项 合并去重", 
     const actions = [A({ id: "vet:v1", kind: "decide", source: "vet" }), A({ id: "routine:daily:2026-11-04", kind: "decide" }), A({ id: "memory:goals:2026-W45", kind: "decide" }), A({ id: "lark:oc1" }), A({ id: "perm:t:1", kind: "approve" })];
     const cards = needsYou(items, decisions, actions);
     expect(cards.map((c) => c.key)).toEqual(["d:20261104-gh:r1", "d:20261104-ab:r1", "w:20261104-cd", "w:pr:o/r#1", "a:vet:v1", "a:lark:oc1"]);
-    expect(cards.map((c) => c.kind)).toEqual(["decision", "decision", "release", "pr", "action", "action"]);
+    expect(cards.map((c) => c.kind)).toEqual(["decision", "decision", "item", "pr", "action", "action"]);
     expect((cards[0] as { item: unknown }).item).toBeNull();
     expect((cards[1] as { item: WorkItemX }).item.id).toBe("20261104-ab");
     expect(needsYou(null, [], [])).toEqual([]);
@@ -116,17 +115,16 @@ describe("需要你：workItems × pendingDecisions × 行动项 合并去重", 
     expect(decisionKeyState(D({})).session).toBe(false);   // 老 daemon 没给 rememberLimit：当 none
     expect(decisionKeyState(D({ kind: "question" })).allow).toBe(false);
   });
-  test("字形：Decision 锁 / 提问 半圆；PR 分叉；可发布 勾；行动项按类；工作项按 pending / 失败 / 主助手", () => {
+  test("字形：Decision 锁 / 提问 半圆；PR 分叉；行动项按类；工作项按 pending / 失败 / 主助手", () => {
     expect(cardGlyph({ kind: "decision", key: "", d: D({}), item: null })).toBe("lock");
     expect(cardGlyph({ kind: "decision", key: "", d: D({ kind: "question" }), item: null })).toBe("half");
     expect(cardGlyph({ kind: "pr", key: "", item: W({ kind: "pr" }) })).toBe("fork");
-    expect(cardGlyph({ kind: "release", key: "", item: W({}) })).toBe("check");
     expect(cardGlyph({ kind: "action", key: "", a: A({ kind: "review" }) })).toBe("fork");
     expect(cardGlyph({ kind: "action", key: "", a: A({ kind: "reply" }) })).toBe("half");
     expect(cardGlyph({ kind: "action", key: "", a: A({ kind: "decide", source: "vet" }) })).toBe("diamond");
     expect(cardGlyph({ kind: "item", key: "", item: W({ pending: 0, reason: "失败：cwd 不存在" }) })).toBe("cross");
     expect(cardGlyph({ kind: "item", key: "", item: W({ pending: 0, kind: "ask", reason: "等你处理" }) })).toBe("diamond");
-    expect(cardGlyph({ kind: "item", key: "", item: W({ pending: 0, reason: "流水线停下了" }) })).toBe("open");
+    expect(cardGlyph({ kind: "item", key: "", item: W({ pending: 0, reason: "等你确认" }) })).toBe("open");
   });
 });
 

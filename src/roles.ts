@@ -193,6 +193,16 @@ function readCap(file: string, cap: number): string {
   } catch { return ""; }
 }
 
+/** 角色自己的三份 markdown：先剥 frontmatter 再截断，避免 YAML 头白吃正文预算；只有标题和引导语的种子文件不算有内容 */
+function readRoleDoc(file: string, cap: number): { text: string; truncated: boolean } {
+  let raw = "";
+  try { raw = readFileSync(file, "utf8"); } catch { return { text: "", truncated: false }; }
+  const body = raw.replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
+  if (!body || !hasEntries(body)) return { text: "", truncated: false };
+  if (body.length > cap) return { text: body.slice(0, cap).trimEnd() + "\n…(截断)", truncated: true };
+  return { text: body, truncated: false };
+}
+
 // ---- manifest 读写 ----
 /** 时间戳归一成 ISO：列表排序按字符串比大小，手写的 "2026-01-01" 混进来会排错位 */
 function normTime(v: unknown): string | null {
@@ -770,8 +780,7 @@ export interface PackOptions {
 
 /** 角色自己的三份 markdown：去掉 frontmatter；只有标题和引导语的种子文件不算有内容 */
 function roleDoc(file: string, cap: number): string {
-  const t = readCap(file, cap).replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
-  return t && hasEntries(t) ? t : "";
+  return readRoleDoc(file, cap).text;
 }
 
 /** 角色记忆包：角色定义 + 三份 markdown + 「已关联且本次选择」的项目 README（同 scope）。
@@ -874,8 +883,9 @@ export function roleMemoryCore(id: string, query = ""): string {
   if (role.description) head.push(role.description.length > 300 ? `${role.description.slice(0, 300)}…` : role.description);
   if (role.instructions) head.push("", "**职责边界**", role.instructions.length > 600 ? `${role.instructions.slice(0, 600)}…` : role.instructions);
   const parts = [head.join("\n")], index: string[] = [];
-  const principles = roleDoc(join(dir, "principles.md"), 500);
-  if (principles) parts.push(`### 原则\n${principles}`);
+  const principles = readRoleDoc(join(dir, "principles.md"), 1500);
+  if (principles.text) parts.push(`### 原则\n${principles.text}`);
+  if (principles.truncated) index.push("principles.md（已截断，完整版见角色目录）");
   for (const [file, title] of [["decisions.md", "角色决策"], ["backlog.md", "待办"]] as const) {
     const text = roleDoc(join(dir, file), 20_000);
     if (!text) continue;
@@ -1001,6 +1011,17 @@ export function listRoleCandidates(id: string): Result<{ candidates: RoleCandida
     catch (e) { log(`roles: 候选读取失败 ${role.id}/${f}: ${e}`); }
   }
   return { ok: true, candidates: out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)) };
+}
+
+/** 待审角色候选数（角色列表徽标用；轻量扫描目录不读正文） */
+export function countRoleCandidates(id: string): number {
+  const r0 = resolveRole(id);
+  if (isFail(r0)) return 0;
+  const dir = candidatesDir(r0.role);
+  if (!existsSync(dir)) return 0;
+  try {
+    return readdirSync(dir).filter((f) => f.endsWith(".md") && CANDIDATE_ID_RE.test(f.slice(0, -3))).length;
+  } catch { return 0; }
 }
 
 /** 人工晋升：候选内容追加进正式 markdown，然后删掉候选文件。

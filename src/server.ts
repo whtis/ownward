@@ -118,6 +118,71 @@ export function webStaticCache(file: string): string {
 /** no-cache 资产的弱校验器：大小 + 修改时间（发版是整目录换新，内容变了这两样必有一个变；不用读文件算哈希） */
 export const webStaticEtag = (st: { size: number; mtimeMs: number }) => `W/"${st.size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
 
+export interface MacosReleaseMeta {
+  ok: true;
+  versionName: string;
+  build: number;
+  arch: string;
+  minMacOS: string;
+  notes: string;
+  downloadUrl: string;
+  releaseUrl: string;
+  sha256: string;
+  forceUpdate: boolean;
+}
+
+const DEFAULT_MACOS_FEED_URL = "https://whtis.github.io/ownward/macos.json";
+
+function sameOriginUrl(a: URL, b: URL): boolean {
+  const port = (u: URL) => u.port || (u.protocol === "https:" ? "443" : "80");
+  return a.protocol === b.protocol && a.hostname.toLowerCase() === b.hostname.toLowerCase() && port(a) === port(b);
+}
+
+/** 校验 macOS 桌面版更新源元数据：只接受官方 GitHub Release 下载链接（或显式自定义 feed 的同源地址）。 */
+export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED_URL): MacosReleaseMeta | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  if (o.ok === false) return null;
+  const versionName = typeof o.versionName === "string" ? o.versionName.trim() : "";
+  const downloadUrl = typeof o.downloadUrl === "string" ? o.downloadUrl.trim() : "";
+  if (!versionName || !downloadUrl) return null;
+  let dl: URL, feed: URL;
+  try {
+    dl = new URL(downloadUrl);
+    feed = new URL(feedUrl);
+  } catch {
+    return null;
+  }
+  const officialDownload = dl.protocol === "https:" && dl.hostname.toLowerCase() === "github.com" && dl.pathname.startsWith("/whtis/ownward/releases/download/");
+  const customSameOrigin = feedUrl !== DEFAULT_MACOS_FEED_URL && sameOriginUrl(dl, feed);
+  if (!officialDownload && !customSameOrigin) return null;
+
+  const rawBuild = typeof o.build === "number" ? o.build : typeof o.versionCode === "number" ? o.versionCode : Number(o.build ?? 0);
+  const build = Number.isFinite(rawBuild) && rawBuild > 0 ? Math.floor(rawBuild) : 0;
+  const rawRel = typeof o.releaseUrl === "string" ? o.releaseUrl.trim() : "";
+  let releaseUrl = "https://github.com/whtis/ownward/releases";
+  if (rawRel) {
+    try {
+      const r = new URL(rawRel);
+      const okRel = (r.protocol === "https:" && r.hostname.toLowerCase() === "github.com" && r.pathname.startsWith("/whtis/ownward"))
+        || (feedUrl !== DEFAULT_MACOS_FEED_URL && sameOriginUrl(r, feed));
+      if (okRel) releaseUrl = rawRel;
+    } catch { /* fallback to default releases page */ }
+  }
+  return {
+    ok: true,
+    versionName,
+    build,
+    arch: typeof o.arch === "string" && o.arch.trim() ? o.arch.trim() : "arm64",
+    minMacOS: typeof o.minMacOS === "string" && o.minMacOS.trim() ? o.minMacOS.trim() : "14.0",
+    notes: typeof o.notes === "string" ? o.notes.trim() : "",
+    downloadUrl,
+    releaseUrl,
+    sha256: typeof o.sha256 === "string" ? o.sha256.trim().toLowerCase() : "",
+    forceUpdate: Boolean(o.forceUpdate ?? o.force_update),
+  };
+}
+
 /** 设置页页脚用的版本与构建：version 是根 package.json 的 version；build 是当前 release 的构建指纹
  *  （OWNWARD_BUILD_IDENTITY，取前 12 位短 hash），源码直跑没有 release 时为 "dev"。 */
 export function releaseIdentity(env: Record<string, string | undefined> = process.env, root = ROOT): { version: string; build: string } {
@@ -509,6 +574,27 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         const f = join(DATA, "app", "ios.json");
         if (!existsSync(f)) return json({ ok: false, msg: "尚未发布 iOS 版本" }, 404);
         return new Response(readFileSync(f), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
+      }
+      // macOS 桌面版「检查更新」：未带 ?remote=1 且本地有 data/app/macos.json 时优先返回本地缓存，否则拉取公开更新源
+      if (p === "/api/app/macos") {
+        const forceRemote = url.searchParams.get("remote") === "1";
+        const f = join(DATA, "app", "macos.json");
+        const feedUrl = (process.env.OWNWARD_MACOS_UPDATE_URL || DEFAULT_MACOS_FEED_URL).trim() || DEFAULT_MACOS_FEED_URL;
+        if (!forceRemote && existsSync(f)) {
+          try {
+            const parsed = parseMacosReleaseMeta(JSON.parse(readFileSync(f, "utf8")), feedUrl);
+            if (parsed) return new Response(JSON.stringify(parsed), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
+          } catch { /* fall through to remote */ }
+        }
+        try {
+          const upstream = await fetch(feedUrl, { headers: { "Accept": "application/json" }, signal: AbortSignal.timeout(8_000) });
+          if (!upstream.ok) return json({ ok: false, msg: `更新源返回异常（HTTP ${upstream.status}）` }, 502);
+          const parsed = parseMacosReleaseMeta(await upstream.json(), feedUrl);
+          if (!parsed) return json({ ok: false, msg: "更新源元数据格式无效或下载地址未通过校验" }, 502);
+          return new Response(JSON.stringify(parsed), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
+        } catch (err) {
+          return json({ ok: false, msg: `无法连接更新源：${(err as Error)?.message || String(err)}` }, 502);
+        }
       }
       if ((req.method === "GET" || req.method === "HEAD") && p === "/app/ownward.apk") {
         const f = join(DATA, "app", "ownward.apk");

@@ -1,5 +1,6 @@
 // 插件中心与声明式自定义功能视图 DOM 冒烟测试：
-// 覆盖「已安装（飞书/GitHub/Gmail + IBKR/长桥 + 本地插件）」、切到声明式「资产总览」渲染净值与持仓、以及一键固定到左侧导航栏。
+// 覆盖左侧目录导航、「已安装（飞书/GitHub/Gmail/股票 + IBKR/长桥 + 本地插件）」、类型/搜索筛选、侧滑检查器抽屉、
+// 切到声明式「资产总览」渲染净值与持仓、以及一键固定到左侧导航栏。
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 
@@ -107,7 +108,24 @@ beforeAll(async () => {
         ok: true,
         pluginsRoot: "~/.ownward/plugins",
         plugins: [
-          { id: "ownup", name: "Ownup 量化与期权分析", version: "2.0.0", description: "只读量化分析插件", enabled: true, state: "ready", tools: ["ownup_signals"], larkPrefixes: [], roles: ["ownup"], allowedCommands: ["zt"], hasSkill: true, shiftsCount: 0, monitorsCount: 1 },
+          {
+            id: "ownup",
+            name: "Ownup 量化与期权分析",
+            version: "2.0.0",
+            description: "只读量化分析插件",
+            displayDir: "~/.ownward/plugins/ownup → ~/workspace/private/ownup",
+            isSymlink: true,
+            manifestFormat: "ownward",
+            enabled: true,
+            state: "ready",
+            tools: ["ownup_signals", "ownup_option_walls"],
+            larkPrefixes: [],
+            roles: ["ownup", "domain-invest-life"],
+            allowedCommands: ["uv", "zt"],
+            hasSkill: true,
+            shiftsCount: 0,
+            monitorsCount: 1,
+          },
         ],
       }), { status: 200 });
     }
@@ -142,9 +160,9 @@ async function until(pred: () => boolean, timeoutMs = 1500) {
   }
 }
 
-test("插件中心「已安装」展示飞书/GitHub/Gmail、IBKR/长桥与 Ownup，切到「资产总览」渲染声明式数据并支持固定到左侧栏", async () => {
+test("插件中心「已安装」展示渠道/连接器/本地插件与检查器抽屉，切到「资产总览」支持固定到左侧栏", async () => {
   const { daemonState } = await import("../state.ts");
-  daemonState.value = { now: "", pid: 1, queue: 0, sources: { lark: true, github: true, gmail: false } };
+  daemonState.value = { now: "", pid: 1, queue: 0, sources: { lark: true, github: true, gmail: false, stock: false } };
   const { pinnedViews } = await import("../state/pinned-views.ts");
   const { PluginsPage } = await import("./PluginsPage.tsx");
 
@@ -153,15 +171,34 @@ test("插件中心「已安装」展示飞书/GitHub/Gmail、IBKR/长桥与 Ownu
   await act(async () => { render(h(PluginsPage, {}), root); });
   await until(() => root.textContent?.includes("IBKR 盈透证券") === true && root.textContent?.includes("Ownup 量化与期权分析") === true);
 
-  // 已安装页同时汇聚事件源渠道、远程 MCP 连接器与本地插件
+  // 已安装页汇聚有效内置事件源（飞书/GitHub，已下线的 Gmail/股票不再展示）、远程 MCP 连接器与本地插件
   expect(root.querySelector('[data-channel="lark"]')).not.toBeNull();
   expect(root.querySelector('[data-channel="github"]')).not.toBeNull();
-  expect(root.querySelector('[data-channel="gmail"]')).not.toBeNull();
+  expect(root.querySelector('[data-channel="gmail"]')).toBeNull();
+  expect(root.querySelector('[data-channel="stock"]')).toBeNull();
+
   expect(root.querySelector('[data-app-id="ibkr"]')).not.toBeNull();
   expect(root.querySelector('[data-app-id="longbridge"]')).not.toBeNull();
-  expect(root.querySelector('[data-plugin-id="ownup"]')).not.toBeNull();
+  const ownupRow = root.querySelector('[data-plugin-id="ownup"]') as HTMLElement | null;
+  expect(ownupRow).not.toBeNull();
+  // 概览行只展示简洁能力计数，不堆砌原始软链路径
+  expect(ownupRow?.textContent).toContain("2 个 MCP 工具");
+  expect(ownupRow?.textContent).not.toContain("~/workspace/private/ownup");
 
-  // 点击顶部「资产总览」视图标签，切换至通用声明式看板渲染器
+  // 点击插件行打开侧滑检查器抽屉，完整展示 MCP 工具、角色与安装路径
+  await act(async () => { ownupRow!.click(); });
+  const insp = root.querySelector(".nx-plg-insp");
+  expect(insp).not.toBeNull();
+  expect(insp?.textContent).toContain("ownup_signals");
+  expect(insp?.textContent).toContain("ownup_option_walls");
+  expect(insp?.textContent).toContain("domain-invest-life");
+  expect(insp?.textContent).toContain("~/workspace/private/ownup");
+
+  // 按 Escape 关闭检查器抽屉
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  expect(root.querySelector(".nx-plg-insp")).toBeNull();
+
+  // 点击左侧目录「资产总览」视图标签，切换至通用声明式看板渲染器
   const portfolioTab = root.querySelector('[data-view-tab="portfolio"]') as HTMLElement | null;
   expect(portfolioTab).not.toBeNull();
   await act(async () => { portfolioTab!.click(); });

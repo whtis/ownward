@@ -8,6 +8,7 @@ import { t } from "../i18n.ts";
 import { rawGet, rawPost } from "../settings/net.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
+import { RefreshIcon } from "./icons.tsx";
 
 export interface ViewDataSource {
   type: "http" | "mcp";
@@ -78,6 +79,7 @@ export interface RemoteAppStatus {
   description: string;
   category: string;
   mcpUrl: string;
+  manageUrl?: string;
   builtin: boolean;
   readOnly: boolean;
   status: "connected" | "expired" | "disconnected" | "attention";
@@ -271,17 +273,25 @@ export function DeclarativeView({
     .filter((x): x is RemoteAppStatus => !!x);
 
   const updatedAt = typeof payload?.updatedAt === "string" ? payload.updatedAt : "";
+  const allConnectorsOffline =
+    boundConnectors.length > 0 &&
+    boundConnectors.every((a) => a.status !== "connected") &&
+    Number(payload?.totals?.connectedCount ?? 1) === 0;
+  const cleanDesc = (spec.description || t("声明式自定义数据视图")).replace(/[。.]\s*$/, "");
 
   return (
     <div class="nx-dv">
       <div class="nx-dv-bar">
         <div class="nx-dv-meta">
-          <span class="nx-dim">{spec.description || t("声明式自定义数据视图")}</span>
-          {updatedAt && <span class="nx-dim">· {t("更新于")} {ageText(updatedAt) || formatTime(updatedAt)}</span>}
+          <span>{cleanDesc}</span>
         </div>
-        <button type="button" class="nx-btn sm ghost" disabled={loading} onClick={() => void fetchViewData(true)}>
-          {loading ? t("刷新中…") : t("刷新数据")}
-        </button>
+        <div class="nx-dv-bar-r">
+          {updatedAt && <span class="nx-dim">{t("更新于")} {ageText(updatedAt, Date.now(), t) || formatTime(updatedAt)}</span>}
+          <button type="button" class="nx-btn sm ghost" disabled={loading} onClick={() => void fetchViewData(true)}>
+            <RefreshIcon spin={loading} />
+            <span>{loading ? t("刷新中…") : t("刷新数据")}</span>
+          </button>
+        </div>
       </div>
 
       {boundConnectors.length > 0 && (
@@ -290,12 +300,14 @@ export function DeclarativeView({
             const ok = app.status === "connected";
             return (
               <div key={app.id} class="nx-dv-conn-pill" data-status={app.status}>
-                <span class="nx-plg-dot" data-tone={ok ? "ok" : app.status === "expired" ? "warn" : "idle"} />
+                <span class="nx-plg-status" data-tone={ok ? "ok" : app.status === "expired" ? "warn" : "idle"}>
+                  <i />
+                </span>
                 <b>{app.name}</b>
                 <span class="nx-dim">{ok ? t("已连接") : app.status === "expired" ? t("授权过期") : t("未连接")}</span>
                 <button
                   type="button"
-                  class={`nx-btn sm ${ok ? "ghost" : "primary"}`}
+                  class={`nx-btn sm ${ok ? "ghost" : "nx-plg-connect"}`}
                   disabled={authBusy === app.id}
                   onClick={() => void startOAuth(app.id)}
                 >
@@ -309,11 +321,11 @@ export function DeclarativeView({
 
       {manualCallbackFor && (
         <div class="nx-plg-callback-box">
-          <span class="nx-dim">{t("若远程浏览器授权后未自动跳回本机，可将地址栏回调 URL 粘贴于此：")}</span>
+          <span class="nx-plg-callback-hint">{t("若远程浏览器授权后未自动跳回本机，可将地址栏回调 URL 粘贴于此：")}</span>
           <div class="nx-plg-callback-row">
             <input
               type="url"
-              class="nx-in"
+              class="nx-plg-input nx-plg-grow"
               placeholder="http://localhost:4517/api/plugins/oauth/callback?code=...&state=..."
               value={manualUrl}
               onInput={(e) => setManualUrl((e.currentTarget as HTMLInputElement).value)}
@@ -337,7 +349,9 @@ export function DeclarativeView({
             <section class="nx-dv-kpis">
               {spec.metrics.map((m) => {
                 const rawVal = getByPath(payload, m.path);
-                const formatted = formatCellValue(rawVal, m.format, payload);
+                const formatted = allConnectorsOffline && Number(rawVal || 0) === 0
+                  ? { text: "—" }
+                  : formatCellValue(rawVal, m.format, payload);
                 const sub = m.subPath ? getByPath(payload, m.subPath) : undefined;
                 return (
                   <div key={m.id} class="nx-dv-kpi">
@@ -367,8 +381,10 @@ export function DeclarativeView({
               return (
                 <section key={sec.id} class="nx-plg-card">
                   <header class="nx-plg-card-h"><h3>{t(sec.title)}</h3></header>
-                  {rows.length === 0 ? (
-                    <div class="nx-plg-empty">{t(sec.emptyText || "暂无账户数据")}</div>
+                  {rows.length === 0 || allConnectorsOffline ? (
+                    <div class="nx-plg-empty">
+                      {allConnectorsOffline ? t("尚未连接券商账户，请在上方点击「连接账户」完成只读 OAuth 授权") : t(sec.emptyText || "暂无账户数据")}
+                    </div>
                   ) : (
                     <div class="nx-dv-acc-grid">
                       {rows.map((acc, idx) => {
@@ -378,7 +394,7 @@ export function DeclarativeView({
                           <div key={String(acc.id || idx)} class="nx-dv-acc-card" data-status={accStatus}>
                             <div class="nx-dv-acc-top">
                               <div class="nx-dv-acc-title">
-                                <span class="nx-plg-dot" data-tone={accStatus === "connected" ? "ok" : accStatus === "expired" ? "warn" : "idle"} />
+                                <span class="nx-plg-status" data-tone={accStatus === "connected" ? "ok" : accStatus === "expired" ? "warn" : "idle"}><i /></span>
                                 <b>{String(acc.name || acc.id || "")}</b>
                                 {acc.fromSnapshot && <span class="nx-tag" data-tone="ask">{t("快照回退")}</span>}
                               </div>
@@ -403,13 +419,13 @@ export function DeclarativeView({
                             {cashList.length > 0 && (
                               <div class="nx-dv-cash-tags">
                                 {cashList.map((c: any) => (
-                                  <span key={String(c.currency)} class="nx-plg-chip">
+                                  <span key={String(c.currency)} class="nx-plg-chip mono">
                                     {String(c.currency)} {Number(c.amount || 0).toLocaleString("en-US", { maximumFractionDigits: 2 })}
                                   </span>
                                 ))}
                               </div>
                             )}
-                            {acc.error && <p class="nx-dv-acc-err">{String(acc.error)}</p>}
+                            {acc.error && <p class="nx-plg-row-err">{String(acc.error)}</p>}
                           </div>
                         );
                       })}
@@ -452,7 +468,9 @@ export function DeclarativeView({
                   )}
                 </header>
                 {filteredRows.length === 0 ? (
-                  <div class="nx-plg-empty">{t(sec.emptyText || "暂无记录")}</div>
+                  <div class="nx-plg-empty">
+                    {allConnectorsOffline ? t("连接上方券商账户后自动同步实时持仓明细") : t(sec.emptyText || "暂无记录")}
+                  </div>
                 ) : (
                   <div class="nx-dv-table-wrap">
                     <table class="nx-dv-table">
@@ -482,7 +500,7 @@ export function DeclarativeView({
                                     return (
                                       <td key={c.key} data-align={c.align || "left"}>
                                         <div class="nx-dv-badges">
-                                          {raw.map((b) => <span key={String(b)} class="nx-plg-chip">{String(b).toUpperCase()}</span>)}
+                                          {raw.map((b) => <span key={String(b)} class="nx-plg-chip mono">{String(b).toUpperCase()}</span>)}
                                         </div>
                                       </td>
                                     );

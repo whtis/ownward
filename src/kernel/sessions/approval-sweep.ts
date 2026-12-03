@@ -14,9 +14,9 @@ export const RUNNER_PERM_TIMEOUT_MS = 6 * 60 * 60_000;
 const TERMINAL = new Set(["completed", "failed", "interrupted", "unknown-outcome"]);
 
 export interface ApprovalEventLike { type: string; commandId: string; sessionId: string; runId: string; approvalRequestId?: string; at: string; }
-export interface ApprovalCommandLike { commandId: string; kind: string; sessionId: string; approvalRequestId?: string; }
+export interface ApprovalCommandLike { commandId: string; kind: string; sessionId: string; runId?: string; approvalRequestId?: string; }
 export interface PendingApproval { sessionId: string; runId: string; requestId: string; at: string; event: ApprovalEventLike; stale: boolean; }
-export interface ResolvedApproval { sessionId: string; requestId: string; resolution: "answered" | "turn-ended"; answeredBy?: string; }
+export interface ResolvedApproval { sessionId: string; runId?: string; requestId: string; resolution: "answered" | "turn-ended"; answeredBy?: string; }
 
 /** 纯判定：journal 记录 → pending（含 stale 标记）与 resolved 两组。无 IO，便于单测。 */
 export function classifyApprovals(
@@ -26,20 +26,25 @@ export function classifyApprovals(
   timeoutMs = RUNNER_PERM_TIMEOUT_MS,
 ): { pending: PendingApproval[]; resolved: ResolvedApproval[] } {
   const terminalCommands = new Set(events.filter((e) => TERMINAL.has(e.type)).map((e) => e.commandId));
-  const answered = new Map<string, string>(); // `${sessionId}:${requestId}` → 答复 commandId
+  // 按 (sessionId, runId, requestId) 精准配对，避免同一会话跨重启/跨轮复用 requestId（如 AGY 进程内自增 "1"）被历史答复吞掉；
+  // answeredLegacy 仅兼容未提供 runId 的旧测试夹具（真实 RunnerCommandRecord 必带 runId）。
+  const answeredByRun = new Map<string, string>();
+  const answeredLegacy = new Map<string, string>();
   for (const c of commands) {
     if (c.kind !== "approval-response" || !c.approvalRequestId) continue;
     // 答复只有落到 completed/failed 终态才算数——in-flight 的答复下一轮再看，避免误 resolve
-    if (events.some((e) => e.commandId === c.commandId && ["completed", "failed"].includes(e.type)))
-      answered.set(`${c.sessionId}:${c.approvalRequestId}`, c.commandId);
+    if (events.some((e) => e.commandId === c.commandId && ["completed", "failed"].includes(e.type))) {
+      if (c.runId) answeredByRun.set(`${c.sessionId}\0${c.runId}\0${c.approvalRequestId}`, c.commandId);
+      else answeredLegacy.set(`${c.sessionId}\0${c.approvalRequestId}`, c.commandId);
+    }
   }
   const pending: PendingApproval[] = [], resolved: ResolvedApproval[] = [];
   for (const e of events) {
     if (e.type !== "approval-requested" || !e.approvalRequestId) continue;
-    const key = `${e.sessionId}:${e.approvalRequestId}`;
-    const by = answered.get(key);
-    if (by) { resolved.push({ sessionId: e.sessionId, requestId: e.approvalRequestId, resolution: "answered", answeredBy: by }); continue; }
-    if (terminalCommands.has(e.commandId)) { resolved.push({ sessionId: e.sessionId, requestId: e.approvalRequestId, resolution: "turn-ended" }); continue; }
+    const by = answeredByRun.get(`${e.sessionId}\0${e.runId}\0${e.approvalRequestId}`)
+      ?? answeredLegacy.get(`${e.sessionId}\0${e.approvalRequestId}`);
+    if (by) { resolved.push({ sessionId: e.sessionId, runId: e.runId, requestId: e.approvalRequestId, resolution: "answered", answeredBy: by }); continue; }
+    if (terminalCommands.has(e.commandId)) { resolved.push({ sessionId: e.sessionId, runId: e.runId, requestId: e.approvalRequestId, resolution: "turn-ended" }); continue; }
     const at = Date.parse(e.at) || 0;
     pending.push({ sessionId: e.sessionId, runId: e.runId, requestId: e.approvalRequestId, at: e.at, event: e, stale: now - at > timeoutMs });
   }

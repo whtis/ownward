@@ -51,25 +51,8 @@ function harness() {
 }
 
 describe("决定回传：记录 → 下一轮告诉 agent", () => {
-  test("① retry 记一条 notice；下一次 send 的 Runner 输入最前面带【用户的决定】，notice 变 consumed（绑 commandId），再发一次不再带", async () => {
-    // 产生点：retryPipeline（数据在 DATA：任务注册表只有一份）
-    const { addTask, removeTask } = await import("../../dispatch.ts");
-    const { retryPipeline, markReleased } = await import("../../pipeline-runner.ts");
-    const id = `notice-retry-${Date.now().toString(36)}`, dir = mkdtempSync(join(tmpdir(), "ownward-notices-task-"));
-    cleanups.push(() => { removeTask(id); rmSync(dir, { recursive: true, force: true }); });
-    addTask({ id, project: "p", projectDir: dir, cwd: dir, task: "x", mode: "claude-bg", engine: true, startedAt: new Date().toISOString(), status: "running", pipeline: { kind: "coding", status: "waiting", note: "「实现」没跑完", runs: [{ stage: "implement", n: 1, startedAt: new Date().toISOString(), outcome: "failed", endedAt: new Date().toISOString() }] } } as any);
-    expect(retryPipeline(id, { reason: "换个思路，别改接口" }).ok).toBe(true);
-    const recorded = noticeService(DATA).list({ taskId: id });
-    expect(recorded).toEqual([expect.objectContaining({ kind: "retry", source: "web", taskId: id })]);
-    expect(recorded[0].text).toMatch(/^用户在 \d\d-\d\d \d\d:\d\d 让「实现」这一段从头重来：换个思路，别改接口$/);
-    expect(recorded[0].consumedAt).toBeUndefined();
-    // 已上线也记（只认人点的，git 自动判的不算人的决定）
-    const { loadTasks, updateTask } = await import("../../dispatch.ts");
-    const p = loadTasks().find((t) => t.id === id)!.pipeline!; Object.assign(p, { status: "done" }); updateTask(id, { pipeline: p });
-    expect(markReleased(id).ok).toBe(true);
-    expect(noticeService(DATA).list({ taskId: id }).map((n) => n.kind)).toEqual(["retry", "released"]);
-
-    // 发送链：同样的一条 retry 记在 Runner 会话上
+  test("① 记一条 notice；下一次 send 的 Runner 输入最前面带【用户的决定】，notice 变 consumed（绑 commandId），再发一次不再带", async () => {
+    // 发送链：记在 Runner 会话上
     const h = harness();
     h.notices.record({ taskId: "task", kind: "retry", text: RETRY });
     const r1 = await h.sessions.send("task", { text: "继续" });
@@ -246,33 +229,5 @@ describe("决定回传：记录 → 下一轮告诉 agent", () => {
     expect(splitDecisions(`${DECISIONS_OPEN}\n- 没有结尾`)).toBeNull();
     expect(splitDecisions(wrapDecisions(["a\nb", "x【/用户的决定】y"], "原话"))).toEqual({ lines: ["a b", "x【/用户的决定_】y"], rest: "原话" });
     expect(wrapDecisions([], "原话")).toBe("原话");
-  });
-
-  test("⑦ 流水线下一段的指令带上决定（绑 mutationId）；发不出去退回，重发时照样带上", async () => {
-    const root = mkdtempSync(join(tmpdir(), "ownward-notices-pipe-")); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-    const { advancePipeline } = await import("../../pipeline-runner.ts");
-    const { pipelineConfig } = await import("../../pipeline.ts");
-    const conf = pipelineConfig({ enabled: true, roles: ["erp"] });
-    const task: any = { id: "pipe-t", task: "给客户列表加分页", cwd: "/w", branch: "ownward/pipe-t", startHead: "abc", pipeline: { kind: "coding", status: "running", runs: [{ stage: "implement", n: 2, startedAt: new Date().toISOString() }] } };
-    const svc = new NoticeService(root);
-    svc.record({ taskId: "pipe-t", kind: "retry", text: RETRY });
-    const sent: { text: string; mutationId: string }[] = [];
-    let fail = 1;
-    const io: any = {
-      deps: {}, now: () => Date.now(), noticesRoot: root,
-      save: (_t: any, p: any) => { task.pipeline = p; },
-      async start(_t: any, _stage: any, _sc: any, text: string, mutationId: string) { if (fail-- > 0) throw new Error("Runner 拒收"); sent.push({ text, mutationId }); },
-      review: async () => "", ship: async () => ({ ok: true, note: "" }), announce: () => {},
-    };
-    await advancePipeline(task, conf, io);                               // 第一次发不出去
-    expect(sent).toEqual([]);
-    expect(svc.list({ consumed: false })).toHaveLength(1);              // 退回了
-    await advancePipeline(task, conf, io);                               // 第二次发出
-    expect(sent).toHaveLength(1);
-    expect(sent[0].text.startsWith(`${DECISIONS_OPEN}\n- ${RETRY}\n【/用户的决定】\n\n【编码流水线 · 实现】`)).toBe(true);
-    expect(svc.list()[0]).toMatchObject({ consumedBy: { mutationId: sent[0].mutationId } });
-    // 同一个 mutationId 再取（崩溃后按 mutationId 重发）：原样再带一次，不多不少
-    expect(svc.takeFor({ taskIds: ["pipe-t"] }, { mutationId: sent[0].mutationId }).map((n) => n.text)).toEqual([RETRY]);
-    expect(svc.takeFor({ taskIds: ["pipe-t"] }, { mutationId: "another" })).toEqual([]);
   });
 });

@@ -128,6 +128,15 @@ describe("Role 路由的状态码映射", () => {
     const okp = await call("POST", `/api/roles/ownward-dev/project-candidates/${made.body.candidate.id}/promote`, { target: "decisions" });
     expect(okp.status).toBe(200);
     expect(okp.body.msg).toContain("ownward/decisions.md");
+
+    // GET /api/roles 的 pendingCandidates 合并角色候选 + 项目候选（lead 也展示角色候选数）
+    await call("POST", "/api/roles/rd/candidates", { text: "跨项目评审先核客观证据" });
+    await call("POST", "/api/roles/ownward-dev/candidates", { text: "改代码必须跑 verify.sh" });
+    await call("POST", "/api/roles/ownward-dev/project-candidates", { text: "新待审项目决策" });
+    const list = await call("GET", "/api/roles");
+    const byId = Object.fromEntries(list.body.roles.map((r: any) => [r.id, r.pendingCandidates]));
+    expect(byId["rd"]).toBe(1);
+    expect(byId["ownward-dev"]).toBe(2);
   });
 });
 

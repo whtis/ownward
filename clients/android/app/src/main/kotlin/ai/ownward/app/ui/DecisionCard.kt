@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /**
@@ -116,8 +117,23 @@ private fun ToolBody(perm: PendingPerm, busy: Boolean, onSubmit: (String, String
     val body = (perm.input as? kotlinx.serialization.json.JsonObject)?.get("command")
         ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
         ?: perm.brief.substringAfter(": ", perm.brief)
+    val longBody = body.lines().size > 8 || body.length > 400
+    var bodyExpanded by rememberSaveable(perm.requestId) { mutableStateOf(false) }
     SelectionContainer {
-        Text(body, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), maxLines = 8)
+        Text(
+            body,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            maxLines = if (longBody && !bodyExpanded) 8 else Int.MAX_VALUE,
+            overflow = if (longBody && !bodyExpanded) TextOverflow.Ellipsis else TextOverflow.Clip,
+        )
+    }
+    if (longBody) {
+        TextButton(onClick = { bodyExpanded = !bodyExpanded }) {
+            Text(
+                if (bodyExpanded) tr("收起", "Collapse") else tr("展开完整命令", "Show full command"),
+                style = MaterialTheme.typography.labelSmall,
+            )
+        }
     }
     Spacer(Modifier.height(8.dp))
     var remember by rememberSaveable(perm.requestId) { mutableStateOf("") }

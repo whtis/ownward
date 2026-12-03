@@ -10,18 +10,18 @@ const tr = (k: string) => k;
 
 test("每个可编辑字段一条设置项，标签是人话、提示是「节 · 块」", () => {
   const items = settingItems(schema, tr);
-  expect(items.length).toBeGreaterThanOrEqual(80);
+  expect(items.length).toBeGreaterThanOrEqual(55);
   expect(new Set(items.map((x) => x.key)).size).toBe(items.length);
   expect(items.find((x) => x.key === "field:/dispatch/defaults/model")).toMatchObject({ group: "setting", label: "派发默认模型", hint: "模型 · 派发默认", target: { route: { tab: "settings", item: "models", field: "/dispatch/defaults/model" } } });
   expect(items.some((x) => x.key === "field:/release/observationSec")).toBe(false);   // internal 不出
   expect(settingItems(null, tr)).toEqual([]);
 });
 
-test("输「评审」直达「跳过的段」（选项名命中），英文译文也能搜", () => {
-  const all = localItems({ sections: [], work: [], settings: settingItems(schema, tr, { 跳过的段: "Skipped stages" }) });
-  const hit = filterLocal(all, "评审").find((x) => x.label === "跳过的段");
-  expect(hit?.target).toEqual({ route: { tab: "settings", item: "pipeline", field: "/pipeline/coding/skip" } });
-  expect(filterLocal(all, "skipped stages").map((x) => x.key)).toEqual(["field:/pipeline/coding/skip"]);
-  expect(filterLocal(all, "/pipeline/coding/skip").map((x) => x.key)).toEqual(["field:/pipeline/coding/skip"]);
-  expect(filterLocal(all, "pipeline").length).toBe(0);   // pointer 不以 / 开头时不参与匹配
+test("输「卡住」直达「启用卡住巡检」，英文译文也能搜", () => {
+  const all = localItems({ sections: [], work: [], settings: settingItems(schema, tr, { 启用卡住巡检: "Enable stuck monitor" }) });
+  const hit = filterLocal(all, "卡住").find((x) => x.label === "启用卡住巡检");
+  expect(hit?.target).toEqual({ route: { tab: "settings", item: "dispatch", field: "/watchdog/enabled" } });
+  expect(filterLocal(all, "enable stuck").map((x) => x.key)).toEqual(["field:/watchdog/enabled"]);
+  expect(filterLocal(all, "/watchdog/enabled").map((x) => x.key)).toEqual(["field:/watchdog/enabled"]);
+  expect(filterLocal(all, "watchdog").length).toBe(0);   // pointer 不以 / 开头时不参与匹配
 });

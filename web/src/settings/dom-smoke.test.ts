@@ -12,6 +12,15 @@ const calls: { url: string; body: any }[] = [];
 let h: any, render: any, act: any;
 const reply = (url: string): unknown => {
   if (url === "/api/skins") return [];
+  if (url === "/api/app/macos") return {
+    ok: true,
+    versionName: "9.9.0",
+    build: 202612991,
+    notes: "桌面版新特性",
+    downloadUrl: "https://github.com/whtis/ownward/releases/download/v9.9.0/Ownward-macOS-arm64.dmg",
+    releaseUrl: "https://github.com/whtis/ownward/releases/tag/v9.9.0",
+    sha256: "a".repeat(64),
+  };
   if (url === "/api/ui/lang") return { ok: true, lang: "en" };
   if (url === "/api/settings/schema") return { version: 2, nodes: {} };
   if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: {}, override: {}, provenance: {} };
@@ -132,4 +141,62 @@ test("Skills 分节：引导前往一级「插件」中心统一管理插件与�
   await act(async () => { jumpBtn.click(); await sleep(20); });
   expect(location.search).toBe("?tab=plugins");
   render(null, root);
+});
+
+test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新版本与外链；桌面壳模式走原生桥接", async () => {
+  const { SettingsPage } = await import("./SettingsPage.tsx");
+  const { navigate } = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  daemonState.value = { version: "4.4.0", build: "dev" } as any;
+  await act(async () => { navigate({ tab: "settings", item: "general", field: null }); await sleep(20); });
+  const root = await mount(h(SettingsPage, {}));
+  await until(() => root.querySelector("#nx-set-about"));
+  expect(root.querySelector('#nx-set-about a[href="https://github.com/whtis/ownward"]')).not.toBeNull();
+  expect(root.querySelector('#nx-set-about a[href="https://whtis.github.io/ownward/"]')).not.toBeNull();
+
+  const checkBtn = root.querySelector('[data-act="check-update"]') as HTMLButtonElement;
+  expect(checkBtn).not.toBeNull();
+  await act(async () => { checkBtn.click(); await sleep(30); });
+  await until(() => root.querySelector('[data-update-status="available"]'));
+  expect(root.querySelector('[data-update-status="available"]')?.textContent).toContain("v9.9.0");
+  expect(root.querySelector('[data-act="install-update"]')?.textContent).toBe("下载安装包");
+  render(null, root);
+
+  // 桌面壳模式：存在 __ownwardDesktop 时走原生桥接并响应 ownward:desktop-update 事件
+  const actions: string[] = [];
+  (window as any).__ownwardDesktop = { isDesktop: true, version: "4.4.0", build: 202612022, post: (a: string) => actions.push(a) };
+  try {
+    const deskRoot = await mount(h(SettingsPage, {}));
+    await until(() => deskRoot.querySelector("#nx-set-about"));
+    expect(actions).toContain("getState");
+    const deskCheck = deskRoot.querySelector('[data-act="check-update"]') as HTMLButtonElement;
+    await act(async () => { deskCheck.click(); await sleep(10); });
+    expect(actions).toContain("checkUpdate");
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("ownward:desktop-update", {
+        detail: {
+          isDesktop: true,
+          version: "4.4.0",
+          build: 202612022,
+          installKind: "bundled",
+          phase: "available",
+          available: {
+            versionName: "4.5.0",
+            build: 202612031,
+            notes: "桌面更新测试",
+            downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+            releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.5.0",
+          },
+        },
+      }));
+      await sleep(10);
+    });
+    const installBtn = deskRoot.querySelector('[data-act="install-update"]') as HTMLButtonElement;
+    expect(installBtn?.textContent).toBe("立即更新");
+    await act(async () => { installBtn.click(); await sleep(10); });
+    expect(actions).toContain("installUpdate");
+    render(null, deskRoot);
+  } finally {
+    delete (window as any).__ownwardDesktop;
+  }
 });

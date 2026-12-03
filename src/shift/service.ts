@@ -23,6 +23,7 @@ import type {
 } from "./types.ts";
 
 export const PERSISTENT_ROTATE_TOKENS = 150_000;
+export const SHIFT_ID_RE = /^[A-Za-z0-9_-]{3,40}$/;
 
 export interface ShiftFireMeta {
   manual?: boolean;
@@ -173,9 +174,18 @@ export class ShiftService {
     const deleteAfterRun = input.deleteAfterRun ?? (schedule.kind === "at");
     const nowMs = this.deps.now();
     const nowIso = new Date(nowMs).toISOString();
+    const jobs = this.list();
+    const customId = optStr(input.id);
+    if (customId && !SHIFT_ID_RE.test(customId)) {
+      throw new Error("Shift ID 格式不合法（需 3–40 位字母数字、下划线或连字符）");
+    }
+    const id = customId ?? newShiftId();
+    if (jobs.some((j) => j.id === id)) {
+      throw new Error(`Shift「${id}」已存在`);
+    }
 
     const job: ShiftJob = {
-      id: newShiftId(),
+      id,
       name,
       enabled,
       ...(deleteAfterRun ? { deleteAfterRun: true } : {}),
@@ -197,7 +207,6 @@ export class ShiftService {
       updatedAt: nowIso,
     };
 
-    const jobs = this.list();
     jobs.push(job);
     saveShifts(jobs, this.deps.root);
     if (this.started) this.armTimer();

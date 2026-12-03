@@ -32,7 +32,6 @@ const BODY: Record<SettingsSection, LazyComp<object>> = {
   models: plain("models"),
   assistant: plain("assistant"),
   dispatch: section(() => import("./DispatchSection.tsx").then((m) => m.DispatchSection)),
-  pipeline: plain("pipeline"),
   automation: section(() => import("./ShiftsSection.tsx").then((m) => m.ShiftsSection)),
   connectors: section(() => import("./ConnectorsSection.tsx").then((m) => m.ConnectorsSection)),
   vault: plain("vault"),

@@ -21,6 +21,7 @@ export class DecisionStore {
   /** 每会话一个修订号：会话投影的签名带上它，Decision 变了侧栏索引才会重写这一行 */
   private rev = new Map<string, number>();
   private byRequest = new Map<string, string>();   // `${sessionId}\0${requestId}` → id
+  private byRunRequest = new Map<string, string>(); // `${sessionId}\0${runId}\0${requestId}` → id
   bad = 0;
   constructor(readonly dataRoot: string) { this.file = join(dataRoot, "kernel", "decisions.jsonl"); }
 
@@ -51,11 +52,31 @@ export class DecisionStore {
       if (bad) { this.bad += bad; log(`decisions.jsonl: 跳过 ${bad} 行坏记录`); }
     } finally { closeSync(fd); }
   }
-  private reset(ino = -1): void { this.map.clear(); this.rev.clear(); this.byRequest.clear(); this.offset = 0; this.carry = Buffer.alloc(0); this.ino = ino; }
-  private touch(d: Decision): void { this.rev.set(d.sessionId, (this.rev.get(d.sessionId) ?? 0) + 1); this.byRequest.set(`${d.sessionId}\0${d.requestId}`, d.id); }
+  private reset(ino = -1): void { this.map.clear(); this.rev.clear(); this.byRequest.clear(); this.byRunRequest.clear(); this.offset = 0; this.carry = Buffer.alloc(0); this.ino = ino; }
+  private touch(d: Decision): void {
+    this.rev.set(d.sessionId, (this.rev.get(d.sessionId) ?? 0) + 1);
+    const reqKey = `${d.sessionId}\0${d.requestId}`;
+    const curId = this.byRequest.get(reqKey);
+    const cur = curId ? this.map.get(curId) : undefined;
+    if (!cur || cur.id === d.id || d.state === "pending" || (cur.state !== "pending" && d.requestedAt >= cur.requestedAt)) {
+      this.byRequest.set(reqKey, d.id);
+    }
+    if (d.runId) this.byRunRequest.set(`${d.sessionId}\0${d.runId}\0${d.requestId}`, d.id);
+  }
 
   get(id: string): Decision | null { this.refresh(); const d = this.map.get(id); return d ? structuredClone(d) : null; }
-  byRequestId(sessionId: string, requestId: string): Decision | null { this.refresh(); const id = this.byRequest.get(`${sessionId}\0${requestId}`); return id ? this.get(id) : null; }
+  byRequestId(sessionId: string, requestId: string, runId?: string): Decision | null {
+    this.refresh();
+    if (runId) {
+      const exact = this.byRunRequest.get(`${sessionId}\0${runId}\0${requestId}`);
+      if (exact) return this.get(exact);
+      const fallbackId = this.byRequest.get(`${sessionId}\0${requestId}`);
+      const fallback = fallbackId ? this.get(fallbackId) : null;
+      return fallback && (!fallback.runId || fallback.runId === runId) ? fallback : null;
+    }
+    const id = this.byRequest.get(`${sessionId}\0${requestId}`);
+    return id ? this.get(id) : null;
+  }
   list(): Decision[] { this.refresh(); return [...this.map.values()].map((d) => structuredClone(d)); }
   revision(sessionId: string): number { this.refresh(); return this.rev.get(sessionId) ?? 0; }
 

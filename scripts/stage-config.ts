@@ -50,7 +50,6 @@ export function stagingConfig(prod: Record<string, any>, opts: StagingOptions): 
   set("notify.macos", false);
   set("notify.lark", false);
   set("heartbeat.enabled", false);
-  set("digest.enabled", false);
   set("vault.root", opts.vaultCopy);
   set("vault.autoSync", false);
   for (const group of ["sources", "connectors"]) {               // 生产的事件源两处都有开关（sources + connectors）

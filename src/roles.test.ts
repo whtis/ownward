@@ -8,6 +8,7 @@ import { join } from "path";
 import type { Scope } from "./paths.ts";
 import {
   archiveRole,
+  countRoleCandidates,
   createRole,
   createRoleCandidate,
   dismissRoleCandidate,
@@ -17,6 +18,7 @@ import {
   listRoles,
   promoteRoleCandidate,
   resolveRole,
+  roleMemoryCore,
   roleMemoryPack,
   roleKindLabel,
   roleOrg,
@@ -1183,5 +1185,35 @@ describe("批 2 模型无关：role.json 中性字段／旧格式兼容／真实
         }
       }
     } finally { useVaultForTest(null); }
+  });
+
+  test("roleMemoryCore：先剥 frontmatter 再截断 principles.md，1500 字内完整保留，超限截断并在目录里提示", () => {
+    const root = freshVault();
+    ok(createRole({ ...NEW_ROLE }));
+    const fm = "---\ntype: role_principles\nrole: dev\nupdated_at: 2026-12-03\n---\n\n";
+    const mid = `# 原则\n\n- 原则一：${"稳".repeat(800)}\n- 尾条标记_KEEP_ME`;
+    writeFileSync(join(root, "roles", "dev", "principles.md"), fm + mid);
+    const core1 = roleMemoryCore("dev", "随便问一句");
+    expect(core1).toContain("尾条标记_KEEP_ME");
+    expect(core1).not.toContain("principles.md（已截断");
+
+    const huge = `# 原则\n\n- 首条标记_HEAD\n- ${"长".repeat(1650)}\n- 溢出标记_OVERFLOW`;
+    writeFileSync(join(root, "roles", "dev", "principles.md"), fm + huge);
+    const core2 = roleMemoryCore("dev", "随便问一句");
+    expect(core2).toContain("首条标记_HEAD");
+    expect(core2).toContain("…(截断)");
+    expect(core2).not.toContain("溢出标记_OVERFLOW");
+    expect(core2).toContain("principles.md（已截断，完整版见角色目录）");
+  });
+
+  test("countRoleCandidates：统计合法待审候选文件，忽略非法文件名", () => {
+    const root = freshVault();
+    ok(createRole({ ...NEW_ROLE }));
+    expect(countRoleCandidates("dev")).toBe(0);
+    ok(createRoleCandidate("dev", { text: "先写测试" }));
+    ok(createRoleCandidate("dev", { text: "评审看边界" }));
+    writeFileSync(join(root, "roles", "dev", "_candidates", "NOT_VALID!.md"), "x");
+    expect(countRoleCandidates("dev")).toBe(2);
+    expect(countRoleCandidates("ghost")).toBe(0);
   });
 });

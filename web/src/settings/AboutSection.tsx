@@ -1,0 +1,233 @@
+// 设置页「关于与更新」（docs/app-guidelines.md §2–§3）：
+// - 桌面壳（OwnwardDesktop）内通过 webkit.messageHandlers.ownwardDesktop 联动原生检查更新与 DMG 下载校验；
+// - 普通浏览器内通过 GET /api/app/macos?remote=1 拉取公开更新源并对比当前版本；
+// - 检查更新行副标题只写更新状态，不重复当前版本号（页脚已出现一次）；外链保留源码与项目主页。
+import { useEffect, useState } from "preact/hooks";
+import { safeUrl } from "../conversation/md.ts";
+import { t } from "../i18n.ts";
+import { daemonState } from "../state.ts";
+import { Panel } from "./bits.tsx";
+import { rawGet } from "./net.ts";
+
+export interface MacosReleaseInfo {
+  versionName: string;
+  build: number;
+  notes?: string;
+  downloadUrl: string;
+  releaseUrl?: string;
+  sha256?: string;
+  forceUpdate?: boolean;
+}
+
+export interface DesktopUpdateBridgeState {
+  isDesktop: boolean;
+  version?: string;
+  build?: number;
+  installKind?: "bundled" | "source";
+  phase?: "idle" | "checking" | "upToDate" | "available" | "downloading" | "ready" | "failed";
+  progress?: number;
+  error?: string;
+  downloadedPath?: string;
+  available?: MacosReleaseInfo | null;
+}
+
+interface DesktopBridgeGlobal {
+  isDesktop?: boolean;
+  version?: string;
+  build?: number;
+  post?: (action: "getState" | "checkUpdate" | "installUpdate") => void;
+}
+
+const RELEASES_URL = "https://github.com/whtis/ownward/releases";
+
+export function compareSemver(lhs: string, rhs: string): number {
+  const parts = (s: string) => (s.split("-")[0] || "").split(".").map((x) => parseInt(x, 10) || 0);
+  const a = parts(lhs), b = parts(rhs);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] ?? 0, bv = b[i] ?? 0;
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  const aPre = lhs.includes("-"), bPre = rhs.includes("-");
+  if (aPre !== bPre) return aPre ? -1 : 1;
+  return 0;
+}
+
+export function isValidMacosDownloadUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname === "github.com" && u.pathname.startsWith("/whtis/ownward/releases/download/");
+  } catch {
+    return false;
+  }
+}
+
+export function hasMacosUpdate(local: { version?: string; build?: number }, remote: MacosReleaseInfo): boolean {
+  const localBuild = Number(local.build || 0);
+  const remoteBuild = Number(remote.build || 0);
+  if (localBuild > 0 && remoteBuild > 0) return remoteBuild > localBuild;
+  if (local.version && local.version !== "unknown" && local.version !== "dev") {
+    return compareSemver(remote.versionName, local.version) > 0;
+  }
+  return false;
+}
+
+function desktopBridge(): DesktopBridgeGlobal | null {
+  const w = window as unknown as { __ownwardDesktop?: DesktopBridgeGlobal };
+  return w.__ownwardDesktop?.isDesktop ? w.__ownwardDesktop : null;
+}
+
+export function AboutSection() {
+  const bridge = desktopBridge();
+  const [nativeState, setNativeState] = useState<DesktopUpdateBridgeState | null>(
+    bridge ? { isDesktop: true, version: bridge.version, build: bridge.build, phase: "idle" } : null,
+  );
+  const [webPhase, setWebPhase] = useState<"idle" | "checking" | "upToDate" | "available" | "failed">("idle");
+  const [webRelease, setWebRelease] = useState<MacosReleaseInfo | null>(null);
+  const [webErr, setWebErr] = useState("");
+
+  useEffect(() => {
+    const b = desktopBridge();
+    if (!b) return;
+    const onState = (e: Event) => {
+      const detail = (e as CustomEvent<DesktopUpdateBridgeState>).detail;
+      if (detail && typeof detail === "object") setNativeState(detail);
+    };
+    window.addEventListener("ownward:desktop-update", onState);
+    b.post?.("getState");
+    return () => window.removeEventListener("ownward:desktop-update", onState);
+  }, []);
+
+  const st = daemonState.value as { version?: string; build?: string } | null;
+  const isDesktop = !!bridge;
+  const phase = isDesktop ? (nativeState?.phase || "idle") : webPhase;
+  const available = isDesktop ? (nativeState?.available || null) : webRelease;
+  const errorText = isDesktop ? (nativeState?.error || "") : webErr;
+  const isSource = isDesktop ? nativeState?.installKind === "source" : (st?.build === "dev" || !st?.build);
+
+  const checkUpdate = async () => {
+    if (isDesktop) {
+      setNativeState((prev) => ({ ...(prev || { isDesktop: true }), phase: "checking", error: "" }));
+      bridge?.post?.("checkUpdate");
+      return;
+    }
+    setWebPhase("checking");
+    setWebErr("");
+    const r = await rawGet<MacosReleaseInfo & { ok?: boolean; msg?: string }>("/api/app/macos?remote=1");
+    if (!r.ok || !r.body?.ok || !r.body.versionName) {
+      setWebPhase("failed");
+      setWebErr(r.body?.msg || r.message || t("检查更新失败"));
+      return;
+    }
+    const remote: MacosReleaseInfo = {
+      versionName: r.body.versionName,
+      build: Number(r.body.build || 0),
+      notes: r.body.notes,
+      downloadUrl: r.body.downloadUrl,
+      releaseUrl: r.body.releaseUrl,
+      sha256: r.body.sha256,
+      forceUpdate: r.body.forceUpdate,
+    };
+    if (hasMacosUpdate({ version: st?.version }, remote)) {
+      setWebRelease(remote);
+      setWebPhase("available");
+    } else {
+      setWebRelease(null);
+      setWebPhase("upToDate");
+    }
+  };
+
+  const installUpdate = () => {
+    if (isDesktop) {
+      bridge?.post?.("installUpdate");
+      return;
+    }
+    if (available && isValidMacosDownloadUrl(available.downloadUrl)) {
+      window.open(available.downloadUrl, "_blank", "noopener,noreferrer");
+    } else {
+      window.open(available?.releaseUrl || RELEASES_URL, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const subtitle = (() => {
+    if (phase === "checking") return t("检查中…");
+    if (phase === "downloading") {
+      const pct = typeof nativeState?.progress === "number" ? Math.round(nativeState.progress * 100) : null;
+      return pct !== null ? t("正在下载安装包（{0}%）…", pct) : t("正在下载安装包…");
+    }
+    if (phase === "ready") {
+      return t("安装包已通过校验并打开，请拖入「应用程序」替换后重启");
+    }
+    if (phase === "available" && available) {
+      return available.build > 0
+        ? t("可更新至 v{0}（构建 {1}）", available.versionName, available.build)
+        : t("可更新至 v{0}", available.versionName);
+    }
+    if (phase === "upToDate") return t("已是最新版本");
+    if (phase === "failed") return t("检查未完成");
+    return t("检查最新 macOS 桌面版本");
+  })();
+
+  const busy = phase === "checking" || phase === "downloading";
+
+  return (
+    <Panel title="关于与更新" id="nx-set-about">
+      <div class="nx-set-about-list">
+        <div class="nx-set-about-row" data-about-update="true">
+          <div class="nx-set-about-main">
+            <div class="nx-set-about-title">
+              <b>{t("检查更新")}</b>
+              {available && (phase === "available" || phase === "ready") && (
+                <span class="nx-tag" data-tone="ask">{t("有新版本")}</span>
+              )}
+            </div>
+            <span class="nx-dim" data-update-status={phase}>{subtitle}</span>
+          </div>
+          <div class="nx-set-about-acts">
+            {available && (phase === "available" || phase === "ready") && (
+              <button type="button" class="nx-btn sm primary" data-act="install-update" disabled={busy} onClick={installUpdate}>
+                {isDesktop ? t("立即更新") : t("下载安装包")}
+              </button>
+            )}
+            <button type="button" class="nx-btn sm" data-act="check-update" disabled={busy} onClick={() => void checkUpdate()}>
+              {busy ? t("检查中…") : t("检查更新")}
+            </button>
+          </div>
+        </div>
+
+        {errorText && <div class="nx-set-issue" role="alert">{errorText}</div>}
+
+        {available && (phase === "available" || phase === "downloading" || phase === "ready") && (
+          <div class="nx-set-about-notes">
+            {available.notes && <p>{available.notes}</p>}
+            {isSource && (
+              <p class="nx-dim">{t("当前为源码安装，建议使用 git pull 或 own stage 升级；也可下载桌面 DMG。")}</p>
+            )}
+            <div class="nx-set-acts">
+              <a class="nx-use-link" href={safeUrl(available.releaseUrl || RELEASES_URL) || RELEASES_URL} target="_blank" rel="noopener noreferrer">
+                {t("查看发行说明 ↗")}
+              </a>
+            </div>
+          </div>
+        )}
+
+        <a class="nx-set-about-link" href="https://github.com/whtis/ownward" target="_blank" rel="noopener noreferrer">
+          <span class="nx-set-about-main">
+            <b>{t("源代码")}</b>
+            <span class="nx-dim" translate={false}>github.com/whtis/ownward · Apache-2.0</span>
+          </span>
+          <span class="nx-dim" aria-hidden="true">↗</span>
+        </a>
+
+        <a class="nx-set-about-link" href="https://whtis.github.io/ownward/" target="_blank" rel="noopener noreferrer">
+          <span class="nx-set-about-main">
+            <b>{t("项目主页")}</b>
+            <span class="nx-dim" translate={false}>whtis.github.io/ownward</span>
+          </span>
+          <span class="nx-dim" aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </Panel>
+  );
+}

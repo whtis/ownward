@@ -1,0 +1,208 @@
+# macOS Desktop DMG build and release.
+# Both repositories build artifacts for verification. Only a formal vX.Y.Z tag in
+# whtis/ownward that points to public main can create or update a GitHub Release.
+name: macos-release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "macos-test*"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE: ${{ github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Read version and validate tag
+        id: ver
+        run: |
+          set -euo pipefail
+          NAME=$(/usr/bin/python3 -I -c 'import json; print(json.load(open("package.json"))["version"])')
+          BUILD=$(awk '/versionCode = [0-9]+/ {print $3; exit}' clients/android/app/build.gradle.kts)
+          [ -n "$NAME" ] && [[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing version or build number"; exit 1; }
+          if [ "$RELEASE" = "true" ]; then
+            EXPECT="v${NAME}"
+            [ "$GITHUB_REF_NAME" = "$EXPECT" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json version ($EXPECT)"; exit 1; }
+          fi
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
+          ARCH="$(uname -m)"
+          {
+            echo "name=$NAME"
+            echo "build=$BUILD"
+            echo "arch=$ARCH"
+            echo "prerelease=$PRE"
+            echo "dmg=Ownward-macOS-${ARCH}.dmg"
+          } >> "$GITHUB_OUTPUT"
+          echo "macOS desktop $NAME ($BUILD) arch=$ARCH ref=$GITHUB_REF_NAME release=$RELEASE"
+
+      - name: Configure optional Developer ID signing
+        id: sign
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PW: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PW" ] || [ -z "$SIGN_ID" ]; then
+            echo "::warning::No Developer ID signing secrets configured; building with ad-hoc signature"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/ownward-signing.keychain-db"
+          KC_PW=$(openssl rand -hex 16)
+          P12="$RUNNER_TEMP/cert.p12"
+          echo "$CERT_P12_B64" | base64 --decode > "$P12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$P12" -P "$CERT_PW" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PW" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$P12"
+          echo "OWNWARD_SIGN_IDENTITY=$SIGN_ID" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_APPLE_ID" ] && [ -n "$NOTARY_TEAM_ID" ] && [ -n "$NOTARY_PASSWORD" ]; then
+            xcrun notarytool store-credentials ownward-notary \
+              --apple-id "$NOTARY_APPLE_ID" \
+              --team-id "$NOTARY_TEAM_ID" \
+              --password "$NOTARY_PASSWORD" \
+              --keychain "$KC"
+            echo "OWNWARD_NOTARY_PROFILE=ownward-notary" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build macOS Desktop DMG
+        run: bash clients/macos/build.sh --dmg
+
+      - name: Package release metadata
+        env:
+          DMG_NAME: ${{ steps.ver.outputs.dmg }}
+          NAME: ${{ steps.ver.outputs.name }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          ARCH: ${{ steps.ver.outputs.arch }}
+        run: |
+          set -euo pipefail
+          SRC="clients/macos/build/$DMG_NAME"
+          [ -f "$SRC" ] || { echo "::error::Missing built DMG: $SRC"; exit 1; }
+          mkdir -p dist
+          cp "$SRC" "dist/$DMG_NAME"
+          cp "${SRC}.sha256" "dist/${DMG_NAME}.sha256"
+          DMG_SHA=$(awk '{print $1}' "dist/${DMG_NAME}.sha256")
+          NOTES=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | python3 -c 'import sys; print(sys.stdin.read().strip())')
+          fi
+          python3 - "$NAME" "$BUILD" "$ARCH" "$NOTES" "$DMG_SHA" > dist/macos.json <<'MACOS_META_PY'
+          import json, pathlib, re, sys
+          name, build, arch, notes, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4].strip(), sys.argv[5].strip()
+          generic = {f"release: Ownward {name}", f"Ownward {name}", f"Ownward {name} ({build})"}
+          if (not notes or notes in generic) and pathlib.Path("CHANGELOG.md").is_file():
+            txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+            m = re.search(rf"^##\s+\[{re.escape(name)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", txt, flags=re.M | re.S)
+            if m and m.group(1).strip():
+              notes = m.group(1).strip()
+          print(json.dumps({
+            "ok": True,
+            "versionName": name,
+            "build": build,
+            "arch": arch,
+            "minMacOS": "14.0",
+            "notes": notes,
+            "sha256": sha,
+          }, ensure_ascii=False))
+          MACOS_META_PY
+          {
+            echo "## Ownward $NAME ($BUILD)"
+            echo
+            if [ -n "$NOTES" ]; then echo "$NOTES"; echo; fi
+            echo "### macOS Desktop (Apple Silicon / macOS 14+)"
+            echo
+            echo '```'
+            cat "dist/${DMG_NAME}.sha256"
+            echo '```'
+            echo
+            echo "- 安装与升级：下载 \`$DMG_NAME\` 并将 \`Ownward.app\` 拖入「应用程序」覆盖原应用，重新打开后后台将自动平滑升级并保留原有数据。"
+            echo "- 若系统拦截未经公证的版本，核对上方 SHA-256 后前往「系统设置 → 隐私与安全性」点击「仍要打开」。"
+          } > dist/RELEASE_NOTES.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ownward-macos-release
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+            dist/macos.json
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag comes from main
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          TAG_COMMIT=$(git rev-list -n 1 "$GITHUB_REF")
+          git merge-base --is-ancestor "$TAG_COMMIT" origin/main || {
+            echo "::error::Formal desktop release tag must point to a commit reachable from main"; exit 1
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ownward-macos-release
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          DMG=$(find dist -maxdepth 1 -type f -name '*.dmg' -print -quit)
+          [ -n "$DMG" ] || { echo "::error::artifact missing DMG"; exit 1; }
+          SHA_FILE="${DMG}.sha256"
+          [ -f "$SHA_FILE" ] || { echo "::error::artifact missing DMG sha256"; exit 1; }
+          NAME=$(python3 -c 'import json; print(json.load(open("dist/macos.json"))["versionName"])')
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release already exists; updating assets"
+            gh release upload "$TAG" "$DMG" "$SHA_FILE" dist/macos.json --clobber
+            if [ "$PRE" = "false" ]; then gh release edit "$TAG" --latest; fi
+          else
+            ARGS=(--verify-tag --title "Ownward $NAME" --notes-file dist/RELEASE_NOTES.md)
+            if [ "$PRE" = "true" ]; then
+              ARGS+=(--prerelease --latest=false)
+            else
+              ARGS+=(--latest)
+            fi
+            gh release create "$TAG" "$DMG" "$SHA_FILE" dist/macos.json "${ARGS[@]}"
+          fi
+          gh release view "$TAG" --json url -q .url

@@ -160,26 +160,26 @@ test("定位只一次：清空搜索框不把焦点抢回上次定位的那一�
   render(null, root);
 });
 
-test("⌘K 搜「评审」：设置项索引懒加载后能选到「跳过的段」，Enter 去编码流水线并定位", async () => {
+test("⌘K 搜「卡住」：设置项索引懒加载后能选到「启用卡住巡检」，Enter 去派发节并定位", async () => {
   const { Palette } = await import("../palette/Palette.tsx");
   const { paletteOpen } = await import("../palette/hotkey.ts");
   paletteOpen.value = true;
   const root = await mount(h(Palette, {}));
   const input = root.querySelector(".nx-pal-input") as HTMLInputElement;
-  await act(async () => { input.value = "评审"; input.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
-  await until(() => [...root.querySelectorAll(".nx-pal-item")].some((x) => x.textContent?.includes("跳过的段")));
+  await act(async () => { input.value = "卡住"; input.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
+  await until(() => [...root.querySelectorAll(".nx-pal-item")].some((x) => x.textContent?.includes("启用卡住巡检")));
   const items = [...root.querySelectorAll(".nx-pal-item")];
-  const i = items.findIndex((x) => x.textContent?.includes("跳过的段"));
+  const i = items.findIndex((x) => x.textContent?.includes("启用卡住巡检"));
   expect(items[i]!.getAttribute("data-group")).toBe("setting");
-  expect(items[i]!.textContent).toContain("编码流水线 · 做哪些检查");
+  expect(items[i]!.textContent).toContain("派发 · 卡住巡检");
   for (let k = 0; k < i; k++) await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); await sleep(2); });
   await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); await sleep(10); });
-  expect(location.search).toBe("?tab=settings&item=pipeline&field=%2Fpipeline%2Fcoding%2Fskip");
+  expect(location.search).toBe("?tab=settings&item=dispatch&field=%2Fwatchdog%2Fenabled");
   expect(paletteOpen.value).toBe(false);
   render(null, root);
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const page = await mount(h(SettingsPage, {}));
-  await until(() => at(page, "/pipeline/coding/skip")?.getAttribute("data-flash") === "true");
+  await until(() => at(page, "/watchdog/enabled")?.getAttribute("data-flash") === "true");
   render(null, page);
 });
 

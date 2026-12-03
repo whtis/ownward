@@ -45,11 +45,11 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
     }
   });
 
-  test("④ daemon.ts 仍保留 dispatch_task 结论回流所需的 sweepAssistantReports / sweepAgentLedger（以及 pipelines）", () => {
+  test("④ daemon.ts 仍保留 dispatch_task 结论回流所需的 sweepAssistantReports / sweepAgentLedger", () => {
     const d = source("src/daemon.ts");
     expect(d).toContain("m.sweepAssistantReports()");
     expect(d).toContain("m.sweepAgentLedger()");
-    expect(d).toContain("m.sweepPipelines()");
+    expect(d).not.toContain("m.sweepPipelines()");
     expect(d).not.toContain("m.sweepTopicsNow()");
     expect(d).not.toContain("m.sweepConsultsNow()");
     expect(d).not.toContain('from "./topics-config.ts"');

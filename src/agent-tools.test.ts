@@ -58,13 +58,14 @@ describe("全引擎 /mcp/agent 工具注入契约（Claude / Agy ACP / Codex）"
         headers: [{ name: "Authorization", value: `Bearer ${secret}` }],
       }]);
 
-      // 3. Codex CLI：生成 --config mcp_servers.ownward.*，token 经 bearer_token_env_var 从 env 读取，不进 argv
+      // 3. Codex CLI：生成 --config mcp_servers.ownward.*，token 经 bearer_token_env_var 从 env 读取，不进 argv，且预批 ownward MCP 工具
       const codex = readCodexAgentTools(root, "sess-1")!;
       expect(codex).not.toBeNull();
       expect(codex.env[AGENT_TOKEN_ENV]).toBe(secret);
       expect(codex.args.join(" ")).not.toContain(secret);
       expect(codex.args).toContain('mcp_servers.ownward.url="http://127.0.0.1:4517/mcp/agent"');
       expect(codex.args).toContain(`mcp_servers.ownward.bearer_token_env_var="${AGENT_TOKEN_ENV}"`);
+      expect(codex.args).toContain('mcp_servers.ownward.default_tools_approval_mode="approve"');
       expect(codex.args).toContain("mcp_servers.ownward.tool_timeout_sec=120");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -111,7 +112,9 @@ describe("全引擎 /mcp/agent 工具注入契约（Claude / Agy ACP / Codex）"
       }, codexInput)) codexEvents.push(ev);
       const codexMsg = codexEvents.find((e) => e.type === "message-completed" && JSON.parse(e.payload).role === "assistant");
       expect(codexMsg).toBeDefined();
-      expect(JSON.parse(codexMsg.payload).text).toContain("mcp_servers.ownward.url=");
+      const codexText = JSON.parse(codexMsg.payload).text;
+      expect(codexText).toContain("mcp_servers.ownward.url=");
+      expect(codexText).toContain('mcp_servers.ownward.default_tools_approval_mode="approve"');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

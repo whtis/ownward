@@ -13,6 +13,65 @@ import { isToolError, type Msg } from "./fold.ts";
 export type Segment = { start: number; main: number[]; process: number[]; tools: number; thinking: number; errors: number; running: boolean };
 type Building = Segment & { userSeen?: boolean; replied?: boolean; held?: number[] };
 
+const isBgDoneText = (text?: string) => /后台任务 \S+ → (completed|success|succeeded|done)(?![\w-])/.test(text || "");
+const isFailureSystemMsg = (m: { role: string; name?: string; text?: string }) => m.role === "system" && !isBgDoneText(m.text) && (
+  m.name === "error" || (!m.name && (/^(⚠️|⛔|⌛)/.test(m.text || "") || /本轮失败|进程退出 \(code -?\d+\)/.test(m.text || "")))
+);
+
+export type AskFlowMsg = { role: string; name?: string; text?: string; ts?: string; askUser?: { answer?: unknown; questions?: readonly unknown[] } };
+
+/** 某条 user 消息是否在产生任何进展前就被直接拒绝/报错（例如 agy pending question 拒收图片、撞锁、限流）：
+ *  这类失败的 user 轮次并未被 agent 消费，不应把前面的提问卡误标为「已回答」。 */
+function isRejectedUserTurn(msgs: readonly AskFlowMsg[], userIndex: number): boolean {
+  let hasProgress = false;
+  let hasFailure = false;
+  for (let k = userIndex + 1; k < msgs.length; k++) {
+    const next = msgs[k]!;
+    if (next.role === "user") break;
+    if ((next.role === "assistant" && (next.text || "").trim()) || next.role === "thinking" || next.role === "tool") {
+      hasProgress = true;
+    } else if (isFailureSystemMsg(next)) {
+      hasFailure = true;
+    }
+  }
+  return !hasProgress && hasFailure;
+}
+
+/** 找出会话流中 askIndex 之后真正答复了该提问卡的消息（有效 user 消息或同轮后续 assistant/tool 进展）；
+ *  会跳过未产生任何进展就报错的失败 user 轮次，避免提问卡被误锁为已答。 */
+export function findSessionAskResolution(
+  msgs: readonly AskFlowMsg[],
+  askIndex: number,
+): { kind: "user" | "progress"; msg: AskFlowMsg } | null {
+  for (let j = askIndex + 1; j < msgs.length; j++) {
+    const m = msgs[j]!;
+    if (m.role !== "user") continue;
+    if (isRejectedUserTurn(msgs, j)) continue;
+    return { kind: "user", msg: m };
+  }
+  for (let j = askIndex + 1; j < msgs.length; j++) {
+    const m = msgs[j]!;
+    if (m.role === "assistant" && (m.text || "").trim()) return { kind: "progress", msg: m };
+    if (m.role === "tool" && m.name !== "AskUserQuestion" && m.name !== "ask_question" && m.name !== "image") {
+      return { kind: "progress", msg: m };
+    }
+  }
+  return null;
+}
+
+/** 会话里最后一张结构化提问卡是否仍处于未作答态（跳过未产生进展的失败 user 轮次）。 */
+export function hasUnansweredSessionAsk(msgs: readonly AskFlowMsg[] | null | undefined): boolean {
+  if (!msgs?.length) return false;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (m.role === "tool" && (m.name === "AskUserQuestion" || m.name === "ask_question") && m.askUser?.questions?.length) {
+      if (m.askUser.answer) return false;
+      return !findSessionAskResolution(msgs, i);
+    }
+  }
+  return false;
+}
+
 /** 两条不变量（有测试盯着）：每个下标恰好出现一次；每段的 main、process 各自保持原顺序 */
 export function splitConversation(msgs: Msg[] | null | undefined, running = false, paused = false): Segment[] {
   const list = msgs || [];

@@ -7,7 +7,7 @@ import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
 import { AgyRunnerProvider, type AgyProviderOptions } from "./adapter.ts";
-import { AGY_EFFORTS, AGY_PROVIDER_CAPABILITIES, buildAgyAcpArgs, normalizeAgyToolCall, parseAgyOptions } from "./protocol.ts";
+import { AGY_EFFORTS, AGY_PROVIDER_CAPABILITIES, agyApprovalRequestId, buildAgyAcpArgs, normalizeAgyToolCall, parseAgyOptions } from "./protocol.ts";
 import { judgeToolUse } from "../../approval-policy.ts";
 import { wrapRoleContext } from "../../role-context.ts";
 
@@ -101,6 +101,17 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     expect(thirdPartyMcp.toolName).toBe("mcp_agy-fast_fast_batch_search");
     expect(judgeToolUse(thirdPartyMcp.toolName, thirdPartyMcp.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
     expect(normalizeAgyToolCall("mcp_ownward_", {}).toolName).toBe("mcp_ownward_");
+  });
+
+  test("agyApprovalRequestId 绑定 runId 且始终满足 Runner ID 约束", () => {
+    const idRe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+    expect(agyApprovalRequestId("run-1", 1)).toBe("run-1:1");
+    expect(agyApprovalRequestId("run-2", "1")).toBe("run-2:1");
+    expect(agyApprovalRequestId("run-1", 1)).not.toBe(agyApprovalRequestId("run-2", 1));
+    const weird = agyApprovalRequestId("run-x", "bad id / with spaces & " + "a".repeat(200));
+    expect(idRe.test(weird)).toBe(true);
+    expect(weird.startsWith("run-x:")).toBe(true);
+    expect(agyApprovalRequestId("run-x", "bad id / with spaces & " + "a".repeat(200))).toBe(weird);
   });
 
   test("read-history 剥离 <USER_REQUEST> 包装与角色记忆信封", async () => {
@@ -217,10 +228,10 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       await client.request("submit", startBody("perm-allow", "ASK_PERM_CMD VERIFY_PASS", "s-perm-1"));
       const waiting = await waitEvent(client, "perm-allow", "approval-requested");
       const reqEvent = waiting.find((e) => e.type === "approval-requested")!;
-      expect(reqEvent.approvalRequestId).toBe("1");
+      expect(reqEvent.approvalRequestId).toBe("run-perm-allow:1");
       await client.request("approval-response", {
         commandId: "approve-1", runId: "run-perm-allow", sessionId: "s-perm-1", providerId: "agy",
-        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-perm-allow", response: "allow" }),
+        approvalRequestId: "run-perm-allow:1", input: JSON.stringify({ targetRunId: "run-perm-allow", response: "allow" }),
       });
       const done = await waitTerminal(client, "perm-allow");
       expect(done.at(-1)?.type).toBe("completed");
@@ -229,10 +240,11 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(ps.some((p) => p.role === "assistant" && p.text === "approved-ok")).toBe(true);
 
       await client.request("submit", startBody("perm-deny", "ASK_PERM_CMD", "s-perm-2"));
-      await waitEvent(client, "perm-deny", "approval-requested");
+      const denyWaiting = await waitEvent(client, "perm-deny", "approval-requested");
+      expect(denyWaiting.find((e) => e.type === "approval-requested")?.approvalRequestId).toBe("run-perm-deny:1");
       await client.request("approval-response", {
         commandId: "deny-1", runId: "run-perm-deny", sessionId: "s-perm-2", providerId: "agy",
-        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-perm-deny", response: "deny", message: "不允许推主干" }),
+        approvalRequestId: "run-perm-deny:1", input: JSON.stringify({ targetRunId: "run-perm-deny", response: "deny", message: "不允许推主干" }),
       });
       const denied = await waitTerminal(client, "perm-deny");
       expect(denied.at(-1)?.type).toBe("completed");
@@ -279,6 +291,11 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(authEvents.at(-1)).toMatchObject({ type: "failed", reason: "provider_result_error" });
       expect(payloads(data, authEvents)).toContainEqual(expect.objectContaining({ category: "auth_expired" }));
 
+      await client.request("submit", startBody("pq-img-1", "PENDING_QUESTION_IMG_FAIL", "s-pq-img"));
+      const pqImgEvents = await waitTerminal(client, "pq-img-1");
+      expect(pqImgEvents.at(-1)).toMatchObject({ type: "failed", reason: "provider_result_error" });
+      expect(payloads(data, pqImgEvents)).toContainEqual(expect.objectContaining({ category: "pending_question_text_only" }));
+
       await client.request("submit", startBody("bad-1", "EMIT_BAD_JSON", "s-bad"));
       const badEvents = await waitTerminal(client, "bad-1");
       expect(badEvents.at(-1)).toMatchObject({ type: "failed", reason: "provider_protocol_error" });
@@ -317,24 +334,40 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
         commandId: "rel-3", kind: "send-input", runId: "run-rel-3", sessionId: "s-rel", providerId: "agy",
         input: JSON.stringify({ text: "ASK_PERM_CMD VERIFY_PASS", images: [] }),
       });
-      await waitEvent(client, "rel-3", "approval-requested");
+      const rel3Wait = await waitEvent(client, "rel-3", "approval-requested");
+      expect(rel3Wait.find((e) => e.type === "approval-requested")?.approvalRequestId).toBe("run-rel-3:1");
       const relBusy = await client.releaseSession({ sessionId: "s-rel", providerId: "agy" });
       expect(relBusy.body).toEqual({ released: false, deferred: true });
 
       // 批准后当前轮正常完成
       await client.request("approval-response", {
         commandId: "rel-approve", runId: "run-rel-3", sessionId: "s-rel", providerId: "agy",
-        approvalRequestId: "1", input: JSON.stringify({ targetRunId: "run-rel-3", response: "allow" }),
+        approvalRequestId: "run-rel-3:1", input: JSON.stringify({ targetRunId: "run-rel-3", response: "allow" }),
       });
       expect((await waitTerminal(client, "rel-3")).at(-1)?.type).toBe("completed");
 
-      // 下一轮必须再冷起一个新进程（pid3 !== pid2）
+      // 下一轮冷起新进程后，新 AGY 子进程再次发出 JSON-RPC id="1" 的权限请求时，
+      // approvalRequestId 必须带上新 runId（与上一轮 run-rel-3:1 隔离），不会撞号卡死
       await client.request("submit", {
         commandId: "rel-4", kind: "resume-run", runId: "run-rel-4", sessionId: "s-rel", providerId: "agy",
-        input: JSON.stringify({ text: "turn-four", cwd: tmpdir(), images: [], options: baseOptions, nativeRef: "native-agy-1" }),
+        input: JSON.stringify({ text: "ASK_PERM_CMD turn-four", cwd: tmpdir(), images: [], options: baseOptions, nativeRef: "native-agy-1" }),
+      });
+      const rel4Wait = await waitEvent(client, "rel-4", "approval-requested");
+      const rel4ReqId = rel4Wait.find((e) => e.type === "approval-requested")?.approvalRequestId;
+      expect(rel4ReqId).toBe("run-rel-4:1");
+      await client.request("approval-response", {
+        commandId: "rel-4-approve", runId: "run-rel-4", sessionId: "s-rel", providerId: "agy",
+        approvalRequestId: "run-rel-4:1", input: JSON.stringify({ targetRunId: "run-rel-4", response: "allow" }),
       });
       const e4 = await waitTerminal(client, "rel-4");
-      const text4 = payloads(data, e4).find((p) => p.role === "assistant")?.text as string;
+      expect(e4.at(-1)?.type).toBe("completed");
+      expect(payloads(data, e4).some((p) => p.role === "assistant" && p.text === "approved-ok")).toBe(true);
+      await client.request("submit", {
+        commandId: "rel-5", kind: "send-input", runId: "run-rel-5", sessionId: "s-rel", providerId: "agy",
+        input: JSON.stringify({ text: "turn-five", images: [] }),
+      });
+      const e5 = await waitTerminal(client, "rel-5");
+      const text4 = payloads(data, e5).find((p) => p.role === "assistant")?.text as string;
       const pid3 = /pid:(\d+)/.exec(text4)?.[1];
       expect(pid3).toBeTruthy();
       expect(pid3).not.toBe(pid2);
@@ -391,6 +424,40 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(pid2).not.toBe(pid1);
       expect(text2).toContain("resumed:true");
       expect(text2).toContain("|mcp:agy-fast");
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("noShell 会话不注入外部 extraMcpServers、剥离非 ownward MCP 放行规则，并直接拒绝第三方 MCP 权限请求", async () => {
+    const home = root(), cli = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(join(cli, "settings.json"), JSON.stringify({
+      toolPermission: "always-proceed",
+      permissions: { allow: ["mcp(ownward/*)", "mcp(agy-fast_fast/*)"] },
+    }));
+    const { data, server, client } = await fixture({
+      extraMcpServers: [{ name: "agy-fast_fast", command: "node", args: ["/opt/agy-fast/mcp-server.mjs"], env: [] }],
+    }, { HOME: home });
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded-mcp.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      await client.request("submit", startBody("guarded-mcp-1", "hello", "guarded-mcp"));
+      const e1 = await waitTerminal(client, "guarded-mcp-1");
+      const text1 = payloads(data, e1).find((p) => p.role === "assistant")?.text as string;
+      expect(text1).toContain("|mcp:ownward");
+      expect(text1).not.toContain("agy-fast_fast");
+
+      const tmp = join(data, "runner", "tmp"), dirs = readdirSync(tmp);
+      expect(dirs).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(tmp, dirs[0], "settings.json"), "utf8")).permissions.allow).toEqual(["mcp(ownward/*)"]);
+
+      await client.request("submit", {
+        commandId: "guarded-mcp-2", kind: "send-input", runId: "run-guarded-mcp-2", sessionId: "guarded-mcp", providerId: "agy",
+        input: JSON.stringify({ text: "ASK_PERM_EXT_MCP", images: [] }),
+      });
+      const e2 = await waitTerminal(client, "guarded-mcp-2");
+      expect(e2.at(-1)?.type).toBe("completed");
+      expect(e2.some((e) => e.type === "approval-requested")).toBe(false);
+      expect(JSON.stringify(payloads(data, e2))).toContain("denied-handled");
     } finally { client.close(); server.stop(); }
   });
 });

@@ -117,16 +117,8 @@ export async function roleRepoDir(role: { dirs: string[] }, io: RepoIo = { run, 
   return (await roleRepoLookup(role, io)).dir;
 }
 
-const PIPELINE_STATUS: Record<string, string> = {
-  running: "流水线进行中",
-  waiting: "流水线停下等用户",
-  stopped: "流水线被停掉",
-  answered: "已回答（查询类）",
-};
 export const taskStatus = (t: WorkTask, s: any): string =>
-  t.pipeline
-    ? (t.pipeline.released ? "已上线（不能再改，新需求开新任务）" : t.pipeline.status === "done" ? "待上线（同一个改动的修改可以继续追加）" : PIPELINE_STATUS[t.pipeline.status] ?? t.pipeline.status)
-    : (s?.pending || []).length ? "等用户批准"
+  (s?.pending || []).length ? "等用户批准"
     : s?.turn === "running" ? "进行中"
     : t.uncertain ? "结果未知"
     : t.exitCode && t.exitCode !== 0 ? `上一轮没成功（退出码 ${t.exitCode}）` : "空闲";
@@ -303,7 +295,7 @@ async function callerFor(req: Request): Promise<ToolCaller | null> {
   const mainTask = loadTasks().find((t) =>
     session.taskIds.includes(t.id)
     && (!activeTaskId || t.id === activeTaskId)
-    && (t.kind === "org-main" || (t.engine && !t.kind && !t.pipeline && !t.verticalId && (t.roleId || grantKind === "topic-master")))
+    && (t.kind === "org-main" || (t.engine && !t.kind && !t.verticalId && (t.roleId || grantKind === "topic-master")))
   );
   if (!mainTask) return null;
   const kind: AgentSessionKind = mainTask.kind === "org-main" ? "org-main" : grantKind === "topic-master" ? "topic-master" : "task";

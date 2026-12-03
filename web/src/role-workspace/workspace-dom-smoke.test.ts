@@ -57,7 +57,7 @@ async function response(path: string, init?: RequestInit) {
   const profile = [...metadata, ...(createdRole ? [createdRole] : [])].find((role) => url.pathname === `/api/roles/${role.id}`);
   if (profile) data = { ok: true, role: { ...profile, type: "project", scope: "", projects: [] } };
   if (url.pathname === "/api/work/items") data = { items: idle ? cards.map((it) => ({ ...it, column: "done" })) : cards, columns: { "needs-you": 0, running: idle ? 0 : 5, done: idle ? 5 : 0 }, generatedAt: "" };
-  if (url.pathname.startsWith("/api/work/items/")) { const id = decodeURIComponent(url.pathname.slice("/api/work/items/".length)); data = { ok: true, card: cards.find((it) => it.id === id) || card(id, historicalMain?.id === id ? historicalMain.roleId : id === "main-b" ? "b" : "a"), item: historicalMain?.id === id ? { ...card(id, historicalMain.roleId), task: "长期背景", roleId: historicalMain.roleId, roleName: "周报助手", kind: "role-main", startedAt: "2026-11-14T00:00:00Z", endedAt: "", pipeline: null } : null }; }
+  if (url.pathname.startsWith("/api/work/items/")) { const id = decodeURIComponent(url.pathname.slice("/api/work/items/".length)); data = { ok: true, card: cards.find((it) => it.id === id) || card(id, historicalMain?.id === id ? historicalMain.roleId : id === "main-b" ? "b" : "a"), item: historicalMain?.id === id ? { ...card(id, historicalMain.roleId), task: "长期背景", roleId: historicalMain.roleId, roleName: "周报助手", kind: "role-main", startedAt: "2026-11-14T00:00:00Z", endedAt: "" } : null }; }
   if (url.pathname === "/api/work/role-sessions") {
     const role = url.searchParams.get("role");
     const cursor = url.searchParams.get("cursor");

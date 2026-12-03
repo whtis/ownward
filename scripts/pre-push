@@ -1,0 +1,32 @@
+#!/bin/bash
+# Standalone Git pre-push hook; stage also calls it before advancing master.
+set -eu
+
+check_commit() {
+  local tip hit shallow
+  tip=$(git --no-replace-objects rev-parse --verify "$1^{commit}") || return 1
+  shallow=$(git rev-parse --is-shallow-repository) || return 1
+  if [ "$shallow" != false ]; then
+    printf '%s\n' 'Cannot check cutover backups in incomplete history; use a full clone.' >&2
+    return 1
+  fi
+  # Git sends ancestor objects too, including side branches merged after a backup was deleted.
+  hit=$(git --no-replace-objects rev-list --full-history -1 "$tip" -- \
+    ':(top,glob,icase)**/config.json.cutover-*.before' \
+    ':(top,glob,icase)**/config.json.cutover-*.before/**') || return 1
+  if [ -n "$hit" ]; then
+    printf 'Push blocked: config.json.cutover-*.before in history (%s). Remove it from outgoing commits, not just the latest tree.\n' "$hit" >&2
+    return 1
+  fi
+}
+
+if [ "${1:-}" = --check-commit ]; then
+  check_commit "$2"
+  exit $?
+fi
+
+# Hook stdin: local-ref local-oid remote-ref remote-oid (one update per line).
+while read -r _local_ref oid _remote_ref _remote_oid; do
+  [[ "$oid" =~ ^0+$ ]] && continue  # ref deletion sends no objects
+  check_commit "$oid" || exit 1
+done

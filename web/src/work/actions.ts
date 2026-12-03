@@ -12,21 +12,18 @@ import { assistantName } from "../state/assistant-name.ts";
 
 export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string };
 
-/** 发到会话。忙时服务端入队（queued=true），不是失败；流水线任务的话进流水线（pipeline 字段）。
+/** 发到会话。忙时服务端入队（queued=true），不是失败。
  *  cmid：调用方（Composer）把它和那份原文绑在一起，失败后原样重发时复用——服务端按它去重，不会入队两条（规则 11 / 评审 M2） */
-export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId(), opts: { reopen?: boolean } = {}): Promise<SendOutcome> {
-  const r = await postResult<{ queued?: boolean; msg?: string; pipeline?: string }>("/api/dev/send", {
+export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId()): Promise<SendOutcome> {
+  const r = await postResult<{ queued?: boolean; msg?: string }>("/api/dev/send", {
     id, text, ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}), clientMutationId: cmid,
-    // 答完的流水线任务：默认接着会话聊；reopen = 人点了「按流水线改」，从「判断」重新走
-    ...(opts.reopen ? { reopen: true } : {}),
   });
   refreshSession();
   if (!r.ok) {
-    toast(r.code === "PIPELINE_RELEASED" ? t("这件事已经上线了，不再接新需求：点「作为新需求开任务」") : t(r.msg || "没发出去"), "bad");
+    toast(t(r.msg || "没发出去"), "bad");
     return { ok: false, msg: r.msg };
   }
   if (r.queued) toast(t("agent 忙，已入队（本轮结束自动发出）"));
-  else if (r.pipeline) toast(t(r.msg || "已记下"));
   void refreshWork();
   return { ok: true, queued: !!r.queued };
 }
@@ -71,7 +68,7 @@ export async function control(id: string, action: "take" | "release") {
   refreshSession();
 }
 
-/** 流水线任务「作为新需求开任务」：有角色就派给那个角色，没有就按项目目录开（同旧 web pipelineNewTask） */
+/** 「作为新需求开任务」：有角色就派给那个角色，没有就按项目目录开 */
 export async function newTaskFrom(opts: { roleId?: string; projectDir?: string }, text: string): Promise<string | null> {
   const r = opts.roleId
     ? await postResult<{ taskId?: string; task?: { id: string }; msg?: string }>("/api/assistant/dispatch-role", { roleId: opts.roleId, text })
@@ -94,15 +91,4 @@ export async function repoDiff(id: string): Promise<string | null> {
     if (!r.ok) { toast(t(r.msg || "diff 获取失败"), "bad"); return null; }
     return r.text || t("(无改动)");
   } catch (e) { toast(t("diff 获取失败：{0}", (e as ApiError).message), "bad"); return null; }
-}
-
-export async function retryPipeline(id: string) {
-  const r = await postResult<{ msg?: string }>("/api/pipeline/retry", { id });
-  toast(t(r.msg || (r.ok ? "已重来" : "没能重来")), r.ok ? "info" : "bad");
-  void refreshWork();
-}
-export async function markReleased(id: string) {
-  const r = await postResult<{ msg?: string }>("/api/pipeline/released", { id });
-  toast(t(r.msg || (r.ok ? "已标记上线" : "没标上")), r.ok ? "info" : "bad");
-  void refreshWork();
 }

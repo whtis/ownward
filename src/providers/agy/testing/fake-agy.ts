@@ -75,6 +75,12 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
     return;
   }
 
+  if (text.includes("PENDING_QUESTION_IMG_FAIL")) {
+    send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Images can't answer the agent's pending question; reply in text" } });
+    activePromptId = null;
+    return;
+  }
+
   if (text.includes("EMIT_BAD_JSON")) {
     process.stdout.write("not-json-1\nnot-json-2\nnot-json-3\n");
     return;
@@ -92,11 +98,15 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
     }
   }
 
-  if (text.includes("ASK_PERM_CMD") && !skipPerms) {
+  if ((text.includes("ASK_PERM_CMD") || text.includes("ASK_PERM_EXT_MCP")) && !skipPerms) {
+    const extMcp = text.includes("ASK_PERM_EXT_MCP");
     const cmd = text.includes("VERIFY_PASS") ? "bun test src/a.test.ts" : "git push origin main";
+    const toolName = extMcp ? "mcp_agy-fast_fast_batch_search" : "run_command";
+    const toolKind = extMcp ? "other" : "execute";
+    const toolArgs = extMcp ? { queries: [{ type: "glob", pattern: "*" }], toolSummary: "Search" } : { CommandLine: cmd };
     send({
       jsonrpc: "2.0", method: "session/update",
-      params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call_1", name: "run_command", kind: "execute", status: "pending", args: { CommandLine: cmd } } },
+      params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call_1", name: toolName, kind: toolKind, status: "pending", args: toolArgs } },
     });
     // 复刻真 agy acp：Server -> Client 请求的 id 为字符串 "1"
     const decision = await new Promise<string>((resolve) => {
@@ -105,7 +115,7 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         jsonrpc: "2.0", id: "1", method: "session/request_permission",
         params: {
           sessionId,
-          toolCall: { toolCallId: "call_1", name: "run_command", kind: "execute", args: { CommandLine: cmd } },
+          toolCall: { toolCallId: "call_1", name: toolName, kind: toolKind, args: toolArgs },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -119,8 +129,8 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         params: {
           sessionId,
           update: {
-            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: "run_command", kind: "execute", status: "completed",
-            args: { CommandLine: cmd }, rawOutput: { output: "1 pass\n", exit_code: 0 },
+            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: toolName, kind: toolKind, status: "completed",
+            args: toolArgs, rawOutput: { output: "1 pass\n", exit_code: 0 },
           },
         },
       });
@@ -131,8 +141,8 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         params: {
           sessionId,
           update: {
-            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: "run_command", kind: "execute", status: "failed",
-            args: { CommandLine: cmd }, rawOutput: { error: { message: "denied by user" }, exit_code: 1 },
+            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: toolName, kind: toolKind, status: "failed",
+            args: toolArgs, rawOutput: { error: { message: "denied by user" }, exit_code: 1 },
           },
         },
       });

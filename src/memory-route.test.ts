@@ -20,6 +20,27 @@ describe("routeCandidates", () => {
     expect(toProject.map((x) => [x.slug, x.c.text])).toEqual([["acme-app", "白名单开关存 DB"], ["biz-ops", "周报模板唯一化"]]);
     expect(rest.map((c) => c?.text ?? null)).toEqual(["跨项目的约定", "没有角色的项目", "周五前给评审意见", "新认识的对接人", null]);
   });
+
+  test("角色判断原则与跨项目角色决策分流进 toRole，不在岗的角色留在 rest", () => {
+    const owned = new Set(["acme-app"]);
+    const roleIds = new Set(["dev", "domain-biz-ops"]);
+    const cands = [
+      { type: "role_principle", text: "跨项目评审必须附验证命令与结果", role: "DEV" },
+      { type: "principle", text: "日报只写第一人称实证", role: "domain-biz-ops" },
+      { type: "decision", text: "多仓联调接口版本统一放 header", project: "", role: "dev" },
+      { type: "decision", text: "白名单存 DB", project: "acme-app", role: "dev" },
+      { type: "role_principle", text: "孤儿角色的原则", role: "ghost" },
+      { type: "role_principle", text: "没指定角色的原则", role: "" },
+    ];
+    const { toProject, toRole, rest } = routeCandidates(cands, owned, roleIds);
+    expect(toProject.map((x) => [x.slug, x.c.text])).toEqual([["acme-app", "白名单存 DB"]]);
+    expect(toRole.map((x) => [x.roleId, x.c.text])).toEqual([
+      ["dev", "跨项目评审必须附验证命令与结果"],
+      ["domain-biz-ops", "日报只写第一人称实证"],
+      ["dev", "多仓联调接口版本统一放 header"],
+    ]);
+    expect(rest.map((c) => c.text)).toEqual(["孤儿角色的原则", "没指定角色的原则"]);
+  });
 });
 
 // 2026-10-25：自己开发记录里的决策自动记入，不再让人审自己的决定。「是不是我做的」由证据原文能否在

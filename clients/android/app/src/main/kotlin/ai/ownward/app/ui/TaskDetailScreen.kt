@@ -595,12 +595,34 @@ fun TaskDetailScreen(
             // 连续工具调用折成一组（foldToolRuns）：一轮几十次 Edit/Bash 一条一行能把整屏铺满，
             // 而这段时间要看的只有「还在跑、第几步、有没有出错」。key 仍是正序下标——组的 key 是它的起点，
             // 尾部那组会一直长大但起点不动，追加时旧项不换位。
+            val allMsgs = state?.messages.orEmpty()
+            val omitted = state?.omitted ?: 0
+            val dockHandlingQuestion = state?.turn == "running" && state?.pending?.any { it.kind == "question" || it.toolName == "AskUserQuestion" } == true
+            val readOnlyAsk = state?.control != "ownward" || state?.operability == "read-only" || dockHandlingQuestion
             items(feed.size, key = { feed[feed.size - 1 - it].index }) { i ->
+                val item = feed[feed.size - 1 - i]
                 // i==0 就是流的末尾（reverseLayout 下的第一项）：本轮还在跑时，这组显示「正在执行」
-                FeedRow(feed[feed.size - 1 - i], live = i == 0 && state?.turn == "running", client = client)
+                FeedRow(
+                    item = item,
+                    live = i == 0 && state?.turn == "running",
+                    client = client,
+                    allMsgs = allMsgs,
+                    msgIndex = item.index - omitted,
+                    readOnlyAsk = readOnlyAsk,
+                    onSubmitAsk = if (readOnlyAsk) null else { text ->
+                        try {
+                            client.devSend(taskId, text, emptyList())
+                            refresh()
+                            true
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            error = e.message
+                            false
+                        }
+                    },
+                )
             }
             // reverseLayout 下最后写的在最上面：服务端还省着更早的，就给一个「加载更早」
-            val omitted = state?.omitted ?: 0
             if (omitted > 0) {
                 item(key = "earlier") {
                     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {

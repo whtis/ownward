@@ -35,9 +35,9 @@ describe("长会话按绝对 token 压缩", () => {
     const now = Date.parse("2026-11-03T10:00:00Z"), t = (o: object) => ({ id: "x", engine: true, mode: "claude-bg", status: "exited", startedAt: "2026-11-03T08:00:00Z", ...o }) as any;
     const ids = compactCandidates([
       t({ id: "recent" }), t({ id: "agy-recent", mode: "agy-bg", endedAt: "2026-11-03T09:30:00Z" }), t({ id: "old", startedAt: "2026-10-01T00:00:00Z" }), t({ id: "main", kind: "role-main", startedAt: "2026-09-01T00:00:00Z" }),
-      t({ id: "codex", mode: "codex-bg" }), t({ id: "pipe", pipeline: { status: "running" } }), t({ id: "pipe-done", pipeline: { status: "done" } }),
+      t({ id: "codex", mode: "codex-bg" }),
     ], now).map((x) => x.id);
-    expect(ids).toEqual(["main", "agy-recent", "recent", "pipe-done"]);
+    expect(ids).toEqual(["main", "agy-recent", "recent"]);
     expect(MAX_COMPACT_PER_SWEEP).toBeLessThanOrEqual(2);
   });
 });

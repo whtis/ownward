@@ -199,8 +199,8 @@ test("日报候选：决策分给有角色的项目；一天只提一次（全�
     const open4 = A.listActions(false).filter((a) => a.id.startsWith("memory:project-candidates:") && a.state === "open").map((a) => a.id);
     console.log(JSON.stringify({ first, second, extracts, n: cands.ok ? cands.candidates.length : -1, open1, open2, open3, open4, ref1 }));
   `, (out) => {
-    expect(out.first).toEqual({ file: null, routed: 1, recorded: 0 });   // 证据「原话」不在开发记录里：仍进候选
-    expect(out.second).toEqual({ file: null, routed: 0, recorded: 0 });
+    expect(out.first).toEqual({ file: null, routed: 1, recorded: 0, roleRouted: 0 });   // 证据「原话」不在开发记录里：仍进候选
+    expect(out.second).toEqual({ file: null, routed: 0, recorded: 0, roleRouted: 0 });
     expect(out.extracts).toBe(1);
     expect(out.n).toBe(1);
     expect(out.open1).toHaveLength(1);
@@ -227,8 +227,76 @@ test("日报候选：证据出自我自己的开发记录的项目决策直接�
     const auto = PM.listAutoDecisions("domain-biz-ops", "work");
     console.log(JSON.stringify({ res, cands: cands.ok ? cands.candidates.map((c) => c.text) : null, auto: auto.ok ? auto.decisions.map((d) => d.text) : null }));
   `, (out) => {
-    expect(out.res).toEqual({ file: null, routed: 1, recorded: 1 });
+    expect(out.res).toEqual({ file: null, routed: 1, recorded: 1, roleRouted: 0 });
     expect(out.auto).toEqual(["周报模板统一用一个开关"]);
     expect(out.cands).toEqual(["灰度表废弃"]);     // 别人说的话仍要人确认
+  });
+});
+
+test("日报候选：角色原则与跨项目角色决策只进角色候选（不自动改正式文件），且巡检按高水位开出提醒直达角色页", async () => {
+  await run(`
+    const fs = await import("fs");
+    const path = await import("path");
+    const M = await import(${JSON.stringify(join(src, "memory.ts"))});
+    const A = await import(${JSON.stringify(join(src, "actions.ts"))});
+    const R = await import(${JSON.stringify(join(src, "roles.ts"))});
+    R.createRole({ id: "lead-arch", name: "架构负责人", scope: "work", type: "lead", description: "跨项目把关" });
+    const principlesPath = path.join(R.activeVault().root, "work", "roles", "lead-arch", "principles.md");
+    const beforePrinciples = fs.readFileSync(principlesPath, "utf8");
+    mock.module(${JSON.stringify(join(src, "llm.ts"))}, () => ({ llmJson: async (p) => p.includes("从下面的当日工作记录中提取")
+      ? { candidates: [
+          { type: "role_principle", text: "跨项目方案评审先给风险清单再给结论", evidence: "结论：跨项目方案评审先给风险清单再给结论", role: "lead-arch" },
+        ] }
+      : null }));
+    const res = await M.extractCandidates("当日记录", "## 11:00 评审\\n结论：跨项目方案评审先给风险清单再给结论");
+    const afterPrinciples = fs.readFileSync(principlesPath, "utf8");
+    const cands = R.listRoleCandidates("lead-arch");
+    await M.sweepMemoryChores();
+    const open1 = A.listActions(false).filter((a) => a.id.startsWith("memory:role-candidates:") && a.state === "open");
+    for (const c of (cands.ok ? cands.candidates : [])) R.dismissRoleCandidate("lead-arch", c.id);
+    await M.sweepMemoryChores();
+    const open2 = A.listActions(false).filter((a) => a.id.startsWith("memory:role-candidates:") && a.state === "open");
+    console.log(JSON.stringify({
+      res,
+      unchanged: beforePrinciples === afterPrinciples,
+      cands: cands.ok ? cands.candidates.map((c) => c.text) : null,
+      open1: open1.map((a) => ({ id: a.id, title: a.title, ref: a.ref })),
+      open2Count: open2.length,
+    }));
+  `, (out) => {
+    expect(out.res).toEqual({ file: null, routed: 0, recorded: 0, roleRouted: 1 });
+    expect(out.unchanged).toBe(true);
+    expect(out.cands).toEqual(["跨项目方案评审先给风险清单再给结论"]);
+    expect(out.open1).toHaveLength(1);
+    expect(out.open1[0].ref?.role_id).toBe("lead-arch");
+    expect(out.open2Count).toBe(0);
+  });
+});
+
+test("sweepMemoryChores：work 与 private 两侧 memory/_candidates 各自独立浮出今日行动卡，删完即消", async () => {
+  await run(`
+    const { mkdirSync, rmSync, writeFileSync } = await import("fs");
+    const M = await import(${JSON.stringify(join(src, "memory.ts"))});
+    const A = await import(${JSON.stringify(join(src, "actions.ts"))});
+    const P = await import(${JSON.stringify(join(src, "paths.ts"))});
+    const workCand = P.memoryDir("work") + "/_candidates/2026-12-02.md";
+    const privCand = P.memoryDir("private") + "/_candidates/2026-12-02.md";
+    mkdirSync(P.memoryDir("work") + "/_candidates", { recursive: true });
+    mkdirSync(P.memoryDir("private") + "/_candidates", { recursive: true });
+    writeFileSync(workCand, "---\\ndate: 2026-12-02\\nstatus: pending_review\\n---\\n# 候选\\n");
+    writeFileSync(privCand, "---\\ndate: 2026-12-02\\nstatus: pending_review\\n---\\n# 个人候选\\n");
+    await M.sweepMemoryChores();
+    const openBoth = A.listActions(false).filter((a) => a.id.startsWith("memory:candidates") && a.state === "open")
+      .map((a) => ({ id: a.id, title: a.title, note: a.ref?.note }));
+    rmSync(privCand);
+    await M.sweepMemoryChores();
+    const afterDelPriv = A.listActions(false).filter((a) => a.id.startsWith("memory:candidates") && a.state === "open").map((a) => a.id);
+    console.log(JSON.stringify({ openBoth, afterDelPriv }));
+  `, (out) => {
+    expect(out.openBoth.map((x: any) => x.id).sort()).toEqual(["memory:candidates", "memory:candidates:private"]);
+    const priv = out.openBoth.find((x: any) => x.id === "memory:candidates:private");
+    expect(priv.title).toBe("个人记忆候选待确认（1 份）");
+    expect(priv.note).toEndWith("/private/memory/_candidates/2026-12-02.md");
+    expect(out.afterDelPriv).toEqual(["memory:candidates"]);
   });
 });

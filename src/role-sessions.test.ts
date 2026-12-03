@@ -74,15 +74,14 @@ describe("role workspace sessions", () => {
       row("archived", { runnerState: running }), row("retired", { kind: "role-main", runnerState: running }),
       row("uncertain", { runnerState: running, uncertain: true }), row("other-role", { roleId: "other", runnerState: running }),
       ...Array.from({ length: 6 }, (_, i) => row(`history-${i}`, { lastAt: AT - i * 1000 })),
-      row("blocked", { lastAt: AT - 6000 }), row("pipeline", { lastAt: AT - 7000 }),
+      row("blocked", { lastAt: AT - 6000 }),
       row("older-running-main", { kind: "role-main", lastAt: AT - 8000, runnerState: running })];
-    const tasks = rows.map((r) => task(r, r.id === "retired" ? { mainNoRepo: true } : r.id === "pipeline"
-      ? { pipeline: { kind: "coding", status: "running", runs: [] } } : {}));
+    const tasks = rows.map((r) => task(r, r.id === "retired" ? { mainNoRepo: true } : {}));
     const options = { tasks, archived: (id: string) => id === "archived" };
     const page = query(rows, "role=reporter&includeArchived=1&limit=5", { ...options, decisions: [decision("blocked")] });
     expect(page.items.map((r) => r.id)).not.toContain("blocked");
     expect(page.roles.find((r) => r.roleId === "reporter")?.activeTaskId).toBe("blocked");
-    expect(query(rows, "role=reporter&q=idle-main", { ...options, decisions: [decision("idle-main", "signoff")] }).roles[0].activeTaskId).toBe("pipeline");
+    expect(query(rows, "role=reporter&q=idle-main", { ...options, decisions: [decision("idle-main", "signoff")] }).roles[0].activeTaskId).toBe("older-running-main");
     expect(query(rows.filter((r) => r.id === "idle-main"), "role=reporter").roles[0].activeTaskId).toBeUndefined();
   });
 
@@ -111,19 +110,16 @@ describe("role workspace sessions", () => {
     expect(allHandled.roles[0].pending).toBe(0); // Cached Runner pending must not resurrect a decided request.
   });
 
-  test("attention includes all human request kinds and pipeline gates, excludes unread results/running/failure FYIs", () => {
-    const ids = ["tool", "bash", "question", "signoff", "waiting", "stopped", "release", "unread", "running", "failed"];
+  test("attention includes all human request kinds, excludes unread results/running/failure FYIs", () => {
+    const ids = ["tool", "bash", "question", "signoff", "unread", "running", "failed"];
     const rows = ids.map((id) => row(id, id === "signoff" ? { kind: "role-main", msgs: 0, lastAt: AT - 10 * 86_400_000 } :
       id === "running" ? { runnerState: { pending: [], turn: "running" } } : id === "failed" ? { exitCode: 1 } : {}));
-    const tasks = rows.map((r) => task(r, ["waiting", "stopped", "release"].includes(r.id) ? {
-      pipeline: { kind: "coding", status: r.id === "release" ? "done" : r.id as "waiting" | "stopped", runs: [] },
-    } : {}));
+    const tasks = rows.map((r) => task(r));
     const decisions = (["tool", "bash", "question", "signoff"] as const).map((kind, i) => decision(kind, kind, AT - (i + 1) * 1000));
     const result = query(rows, "", { tasks, decisions });
-    expect(result.roles[0].attention?.count).toBe(7);
+    expect(result.roles[0].attention?.count).toBe(4);
     expect(result.roles[0].attention?.taskId).toBe("signoff");
-    const releasedTasks = tasks.map((t) => t.pipeline ? { ...t, pipeline: { ...t.pipeline, status: "done" as const, released: true } } : t);
-    expect(query(rows, "", { tasks: releasedTasks, decisions: [] }).roles[0].attention).toBeUndefined();
+    expect(query(rows, "", { tasks, decisions: [] }).roles[0].attention).toBeUndefined();
   });
 
   test("archived/stale prior-run requests do not count; a genuinely new request restores attention", () => {

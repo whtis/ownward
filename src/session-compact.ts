@@ -1,7 +1,7 @@
 // 长会话按绝对 token 压缩（P3，2026-11-03）。Runner 会话以前没有自动压缩（只有旧引擎有，还按窗口 85%：1M 窗口要到 85 万才压，
 // 生产上 voice-bot 两个会话一天跑到 90 万上下文、9600 万累计输入 token）。现在：空闲的 Claude 会话上下文超过 engine.compactAtTokens
 // （缺省 20 万）就发一次 /compact——CLI 自己压，压完同一会话接着用，结论和代码都还在。
-// 只压 Ownward 持有输入权、空闲（没在跑、没排队、没审批）的；跑着的流水线不碰（每段本来就 /new）。
+// 只压 Ownward 持有输入权、空闲（没在跑、没排队、没审批）的。
 import { cfg, log } from "./util.ts";
 import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
 
@@ -27,12 +27,12 @@ export function shouldCompact(s: CompactState, t: Pick<WorkTask, "lastCompactAt"
   if (t.lastCompactCtx !== undefined && ctx >= t.lastCompactCtx && ctx <= t.lastCompactCtx * 1.05) return false;
   return !t.lastCompactAt || now - (Date.parse(t.lastCompactAt) || 0) > AGAIN_AFTER_MS;
 }
-/** 候选：Claude / Antigravity 后台会话、最近一天动过（主会话长期存在，一直算），跑着的流水线和 Codex 除外。
+/** 候选：Claude / Antigravity 后台会话、最近一天动过（主会话长期存在，一直算），Codex 除外。
  *  顺序：主会话在前，其余按最近活动倒序——每轮巡检只发前几个（MAX_PER_SWEEP），最可能被接着用的先压 */
 export function compactCandidates(tasks: readonly WorkTask[], now = Date.now()): WorkTask[] {
   const isMain = (t: WorkTask) => t.kind === "role-main" || t.kind === "org-main";
   const lastAt = (t: WorkTask) => Date.parse(t.endedAt || t.startedAt) || 0;
-  return tasks.filter((t) => t.engine && (t.mode === "claude-bg" || t.mode === "agy-bg") && !(t.pipeline?.status === "running")
+  return tasks.filter((t) => t.engine && (t.mode === "claude-bg" || t.mode === "agy-bg")
     && (isMain(t) || t.status === "running" || now - lastAt(t) < 86_400_000))
     .sort((a, b) => Number(isMain(b)) - Number(isMain(a)) || lastAt(b) - lastAt(a));
 }

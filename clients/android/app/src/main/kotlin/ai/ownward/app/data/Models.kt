@@ -228,6 +228,7 @@ data class DevMsg(
     val name: String? = null, // name="image" 的 tool 消息 = 图片行，内联渲染
     val ts: String = "",
     val images: List<String>? = null, // 服务端落盘出的图片路径（/api/agent-image/...）
+    val askUser: AssistantAskUser? = null, // 会话内 AskUserQuestion / ask_question 结构化提问卡
 )
 
 /**
@@ -539,7 +540,12 @@ data class AskUserQuestion(
 data class AskUserPick(val id: String = "", val labels: List<String> = emptyList())
 
 @Serializable
-data class AskUserAnswer(val msgId: String = "", val ts: String = "", val picks: List<AskUserPick> = emptyList())
+data class AskUserAnswer(
+    val msgId: String = "",
+    val ts: String = "",
+    val picks: List<AskUserPick> = emptyList(),
+    val freeform: Boolean = false,
+)
 
 @Serializable
 data class AskUserAnswers(val askId: String = "", val picks: List<AskUserPick> = emptyList())

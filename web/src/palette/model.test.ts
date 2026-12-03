@@ -32,18 +32,18 @@ test("混排：本地在前；远端只在对应当前查询时拼上，去重�
   expect(noteItems([{ path: "/v/README.md", name: "README", dir: "" }])[0]).toMatchObject({ group: "note", label: "README", target: { route: { tab: "notes", path: "README.md", item: null } } });
 });
 
-test("设置项：空查询不列；输「评审」从标签、提示或 terms（选项名「跳过评审」）命中，排在设置分节后面、一件事前面", () => {
+test("设置项：空查询不列；输「巡检」从标签、提示或 terms 命中，排在设置分节后面、一件事前面", () => {
   const settings = [
-    { key: "field:/pipeline/coding/skip", group: "setting" as const, label: "跳过的段", hint: "编码流水线 · 做哪些检查", terms: "跳过方案 跳过方案评审 跳过评审", ptr: "/pipeline/coding/skip", target: { route: { tab: "settings" as const, item: "pipeline", field: "/pipeline/coding/skip" } } },
+    { key: "field:/watchdog/enabled", group: "setting" as const, label: "启用卡住巡检", hint: "派发 · 卡住巡检", terms: "卡住巡检 超时检查", ptr: "/watchdog/enabled", target: { route: { tab: "settings" as const, item: "dispatch", field: "/watchdog/enabled" } } },
     { key: "field:/heartbeat/enabled", group: "setting" as const, label: "启用心跳", hint: "自动化", terms: "", ptr: "/heartbeat/enabled", target: { route: { tab: "settings" as const, item: "automation", field: "/heartbeat/enabled" } } },
   ];
-  const all = localItems({ sections: [{ id: "pipeline", label: "编码流水线", desc: "评审、verify" }], work: [W("t3", "评审一下登录")], verticals: [], settings });
+  const all = localItems({ sections: [{ id: "dispatch", label: "派发", desc: "卡住巡检、Worktree" }], work: [W("t3", "巡检一下登录")], verticals: [], settings });
   expect(filterLocal(all, "").some((x) => x.group === "setting")).toBe(false);
-  expect(filterLocal(all, "评审").map((x) => x.key)).toEqual(["set:pipeline", "item:t3", "field:/pipeline/coding/skip"]);
+  expect(filterLocal(all, "巡检").map((x) => x.key)).toEqual(["set:dispatch", "item:t3", "field:/watchdog/enabled"]);
   // pointer 只在输入以 / 开头时参与匹配；不到 2 个字不列设置项
-  expect(filterLocal(all, "skip").some((x) => x.group === "setting")).toBe(false);
-  expect(filterLocal(all, "/pipeline/coding/sk")[0]?.target).toEqual({ route: { tab: "settings", item: "pipeline", field: "/pipeline/coding/skip" } });
-  expect(filterLocal(all, "跳").some((x) => x.group === "setting")).toBe(false);
+  expect(filterLocal(all, "watchdog").some((x) => x.group === "setting")).toBe(false);
+  expect(filterLocal(all, "/watchdog/en")[0]?.target).toEqual({ route: { tab: "settings", item: "dispatch", field: "/watchdog/enabled" } });
+  expect(filterLocal(all, "巡").some((x) => x.group === "setting")).toBe(false);
 });
 
 test("设置项不挤掉一件事（评审 M1）：30 件带「派发」的事 + 一大片「派发」设置项，事全在前，设置项最多 5 条排最后", () => {

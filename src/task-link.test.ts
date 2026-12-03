@@ -19,7 +19,7 @@ describe("taskLink", () => {
     expect(appLinkForWorkbenchUrl(u.toString(), `${u.origin}/`)).toBe("ownward://item/20261102-ab12?view=chat");
   });
   test("服务端不再手拼旧形状的工作台链接", () => {
-    for (const f of ["src/daemon.ts", "src/util.ts", "src/heartbeat.ts", "src/watchdog.ts", "src/pipeline-runner.ts", "src/lark-cards.ts", "src/notify.ts"]) {
+    for (const f of ["src/daemon.ts", "src/util.ts", "src/heartbeat.ts", "src/watchdog.ts", "src/lark-cards.ts", "src/notify.ts"]) {
       const src = readFileSync(join(root, f), "utf8");
       expect(src).not.toMatch(/tab=tasks|tab=chat|tab=roles|tab=system|tab=pr\b|tab=lark|tab=mail|tab=feed/);
     }

@@ -11,7 +11,7 @@ import { killTree } from "../claude-code/adapter.ts";
 import { readAgyTranscript } from "./transcript.ts";
 import { readAgyAgentTools, type AgyMcpServer, type AgyMcpServerStdio } from "../../agent-tools.ts";
 import {
-  AGY_PROVIDER_CAPABILITIES, AGY_PROVIDER_ID, agyPermissionReply, agyPromptBlocks, agyTurnUsage, buildAgyAcpArgs,
+  AGY_PROVIDER_CAPABILITIES, AGY_PROVIDER_ID, agyApprovalRequestId, agyPermissionReply, agyPromptBlocks, agyTurnUsage, buildAgyAcpArgs,
   normalizeAgyToolCall, parseAgyAccess, parseAgyAddDir, parseAgyApprovalInput, parseAgyNewSession, parseAgySendInput,
   parseAgySetOptions, parseAgyStartInput, withAgyOptions, type AgyImage, type AgyMaterializedImage, type AgySessionOptions,
 } from "./protocol.ts";
@@ -25,7 +25,7 @@ function noShellCliSettings(dataRoot: string, cliRoot: string): string {
   const guarded = ["command(*)", "write_file(*)"];
   const settings = { ...base, toolPermission: "strict", permissions: {
     ...permissions,
-    allow: (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule)),
+    allow: (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule) && (!rule.startsWith("mcp(") || rule.startsWith("mcp(ownward/"))),
     ask: [...(permissions.ask ?? []), ...guarded],
   } };
   const parent = join(dataRoot, "runner", "tmp");
@@ -174,7 +174,7 @@ function extractToolOutputText(update: Record<string, unknown>): string {
   return "";
 }
 
-function classifyRpcError(err: unknown): { category: "auth_expired" | "rate_limited" | "api_error" | "resume_not_found"; message: string } {
+function classifyRpcError(err: unknown): { category: "auth_expired" | "rate_limited" | "api_error" | "resume_not_found" | "pending_question_text_only"; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   let code = 0, msg = raw;
   try {
@@ -188,6 +188,7 @@ function classifyRpcError(err: unknown): { category: "auth_expired" | "rate_limi
   if (code === -32000 || /auth|login|credential|unauthenticated|sign in/i.test(msg)) return { category: "auth_expired", message: msg };
   if (/rate.?limit|quota|429|resource_exhausted/i.test(msg)) return { category: "rate_limited", message: msg };
   if (/conversation.*not found|session.*not found|not_found/i.test(msg)) return { category: "resume_not_found", message: msg };
+  if (/images\s+can['’]t\s+answer\s+the\s+agent['’]s\s+pending\s+question/i.test(msg)) return { category: "pending_question_text_only", message: msg };
   return { category: "api_error", message: msg };
 }
 
@@ -546,7 +547,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     const seenMcp = new Set(ownwardMcp.map((s) => s.name));
     const mcpServers: AgyMcpServer[] = [
       ...ownwardMcp,
-      ...this.options.extraMcpServers.filter((s) => !seenMcp.has(s.name)),
+      ...(session.noShell ? [] : this.options.extraMcpServers.filter((s) => !seenMcp.has(s.name))),
     ];
     if (!session.nativeRef) {
       const created = await this.rpc(session, "session/new", {
@@ -930,12 +931,12 @@ export class AgyRunnerProvider implements RunnerProvider {
       this.writeJson(session, deny);
       return;
     }
-    const requestId = String(rpcId);
+    const requestId = agyApprovalRequestId(turn.command.runId, rpcId);
     const tc = plain(params.toolCall) ? params.toolCall : {};
     const normalized = normalizeAgyToolCall(tc.name, tc.args ?? tc.rawInput, tc.kind);
-    // 受限主会话只把读工具、用户提问和 MCP 交给正常审批。未知的原生工具也不能成为旁路。
-    if (session.noShell && !String(tc.name).startsWith("mcp_") &&
-        !["Read", "Grep", "Glob", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
+    // 受限主会话只把读工具、用户提问和 Ownward MCP 交给正常审批。未知原生工具与外部 MCP 不能成为旁路。
+    if (session.noShell && !normalized.toolName.startsWith("mcp__ownward__") &&
+        !["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
       const deny = Array.isArray(params.options) && params.options.some((o) => o?.kind === "reject_once")
         ? agyPermissionReply(rpcId, false, params.options)
         : { jsonrpc: "2.0", id: rpcId, result: { outcome: { outcome: "cancelled" } } };
@@ -1122,7 +1123,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     }));
   }
 
-  private notice(turn: Turn, category: "rate_limited" | "auth_expired" | "api_error" | "resume_not_found" | "stderr" | "compact_ok", detail: Record<string, unknown>): void {
+  private notice(turn: Turn, category: "rate_limited" | "auth_expired" | "api_error" | "resume_not_found" | "pending_question_text_only" | "stderr" | "compact_ok", detail: Record<string, unknown>): void {
     this.metrics.notices++;
     turn.queue.push(this.event(turn.command, "provider-notice", { payload: JSON.stringify({ category, ...detail }) }, "best-effort"));
   }

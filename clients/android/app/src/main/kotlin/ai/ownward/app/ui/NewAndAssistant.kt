@@ -991,8 +991,31 @@ private fun AsCardShell(
                 if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
                 val u = turn.user
                 if (u != null) {
-                    Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
-                        Text(u.text, style = MaterialTheme.typography.bodyMedium, maxLines = 6, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                    val longUser = u.text.length > 300 || u.text.count { it == '\n' } >= 6
+                    var userOpen by rememberSaveable(u.id) { mutableStateOf(false) }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
+                            SelectionContainer {
+                                Text(
+                                    u.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = if (longUser && !userOpen) 6 else Int.MAX_VALUE,
+                                    overflow = if (longUser && !userOpen) TextOverflow.Ellipsis else TextOverflow.Clip,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                        if (longUser) {
+                            TextButton(
+                                onClick = { userOpen = !userOpen },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    if (userOpen) tr("收起", "Collapse") else tr("展开问题", "Show full question"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
                     }
                     if (u.id in st.orphans) Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("这句没处理完（daemon 重启了）", "This one wasn't finished (the daemon restarted)"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger, modifier = Modifier.weight(1f))
@@ -1110,9 +1133,15 @@ private fun AsReport(m: AssistantMsg, onOpenTask: (String) -> Unit) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text((r.roleName?.ifEmpty { null } ?: r.project?.ifEmpty { null } ?: tr("角色", "Role")) + tr(" 的结论", "'s result") + tail, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
             SelectionContainer { MarkdownText(if (f.folded && !open) f.short else m.text) }
+            if (r.truncated) {
+                Text(
+                    tr("内容较长，这里只有前面一部分", "This is long; only the beginning is shown here"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (f.folded || open) TextButton(onClick = { open = !open }) { Text(if (open) tr("收起", "Collapse") else tr("展开全文", "Show all"), style = MaterialTheme.typography.labelSmall) }
-                if (r.truncated) Text(tr("内容较长，这里只有前面一部分", "This is long; only the beginning is shown here"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = { onOpenTask(r.taskId) }) { Text(tr("打开完整会话 ›", "Open full session ›"), style = MaterialTheme.typography.labelSmall) }
             }

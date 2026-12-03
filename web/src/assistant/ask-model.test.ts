@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import type { AssistantAskUser } from "../types.ts";
 import { askAnswerText, askComplete, askInitialPicks, askPickList, askToggle, parseAskPicksFromText, resolveSessionAskAnswer } from "./ask-model.ts";
+import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 
 const o = (label: string, recommended = false) => ({ label, description: `${label} 的说明`, ...(recommended ? { recommended: true as const } : {}) });
 const CARD: AssistantAskUser = { id: "ask-1", modelInput: true, questions: [
@@ -61,4 +62,61 @@ test("会话问题卡作答还原：精确解析点选（含带顿号的选项�
     picks: [],
     freeform: true,
   });
+});
+
+test("会话问题卡在后续 user 轮次即刻报错失败（无进展）时不被误判为已回答，重新有效回复后才转已答", () => {
+  const card: AssistantAskUser = {
+    id: "call_1442",
+    questions: [
+      { id: "q1", question: "请确认执行范围：", options: [{ label: "方案 A", description: "", recommended: true }, { label: "方案 B", description: "" }] },
+    ],
+  };
+  const base = [
+    { role: "user", text: "旧的直接删了，然后上线", ts: "2026-12-03T01:47:00Z" },
+    { role: "tool", name: "AskUserQuestion", text: "请确认执行范围：", askUser: card, ts: "2026-12-03T01:51:00Z" },
+  ];
+
+  // 1) 用户发带图消息被 agy 拒收（紧跟着 system/error，没有任何 assistant/tool/thinking 进展）→ 仍未回答
+  const rejected = [
+    ...base,
+    { role: "user", text: "📎×1 怎么移动端这个会话内容没有完全显示", ts: "2026-12-03T02:11:03Z" },
+    { role: "system", name: "error", text: "⚠️ 当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片", ts: "2026-12-03T02:11:03Z" },
+  ];
+  expect(resolveSessionAskAnswer(card, rejected, 1)).toBeUndefined();
+  expect(hasUnansweredSessionAsk(rejected)).toBe(true);
+
+  // 2) 连续两次被拒 → 仍未回答
+  const rejectedTwice = [
+    ...rejected,
+    { role: "user", text: "📎×1 再试一次", ts: "2026-12-03T02:12:00Z" },
+    { role: "system", text: "⚠️ 本轮失败", ts: "2026-12-03T02:12:01Z" },
+  ];
+  expect(resolveSessionAskAnswer(card, rejectedTwice, 1)).toBeUndefined();
+  expect(hasUnansweredSessionAsk(rejectedTwice)).toBe(true);
+
+  // 3) 之后用户在卡片点选提交（有效纯文本回复）→ 跳过前面失败轮次，还原此次选择并标已答
+  const formatted = askAnswerText(card, [{ id: "q1", labels: ["方案 B"] }]);
+  const recovered = [
+    ...rejectedTwice,
+    { role: "user", text: formatted, ts: "2026-12-03T02:13:00Z" },
+  ];
+  expect(resolveSessionAskAnswer(card, recovered, 1)).toEqual({
+    ts: "2026-12-03T02:13:00Z",
+    picks: [{ id: "q1", labels: ["方案 B"] }],
+  });
+  expect(hasUnansweredSessionAsk(recovered)).toBe(false);
+
+  // 4) 若 user 回复后 agent 已产生进展（如 thinking 或 tool），中途才出错 → 说明已消费该回复，仍算已回答
+  const midTurnFail = [
+    ...base,
+    { role: "user", text: "选方案 A", ts: "2026-12-03T02:14:00Z" },
+    { role: "thinking", text: "开始执行方案 A", ts: "2026-12-03T02:14:02Z" },
+    { role: "system", name: "error", text: "⚠️ 这一轮中途退出", ts: "2026-12-03T02:14:30Z" },
+  ];
+  expect(resolveSessionAskAnswer(card, midTurnFail, 1)).toEqual({
+    ts: "2026-12-03T02:14:00Z",
+    picks: [],
+    freeform: true,
+  });
+  expect(hasUnansweredSessionAsk(midTurnFail)).toBe(false);
 });

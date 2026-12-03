@@ -833,14 +833,6 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
     const mutationId = `assistant:${replyTo}`, followed: AssistantDispatch = { taskId: plan.task.id, roleId: plan.task.roleId, roleName: plan.task.roleName, project: plan.task.project, mode: "follow", mutationId };
     // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
     if (modelWritten) updateTask(plan.task.id, { modelInput: true });
-    // 流水线任务：追加从「修改」重新走（不直接发进当前那一段）；已上线拒绝，让人开新任务
-    if (loadTasks().some((x) => x.id === plan.task.id && x.pipeline)) {
-      const PR = await import("./pipeline-runner.ts");
-      // 流水线追加只收文字（从「修改」重新走一段）：附了图就在回话里说清楚没带过去，不悄悄丢（评审 M1）
-      const imgNote = user?.images?.length ? `\n（附的 ${user.images.length} 张图没转过去：流水线任务追加只收文字。要带图就开新任务，或进那个会话直接贴。）` : "";
-      try { const r = PR.pipelineFollowUp(plan.task.id, plan.instruction); if (r) { say({ ...base, text: (plan.reply || PR.followUpMessage(r)) + imgNote, dispatch: followed }); return; } }
-      catch (e) { say({ ...base, error: true, text: `没追加进去：${errText(e)}` }); return; }
-    }
     try {
       const { createSessionService } = await import("./session-service.ts");
       const roots = cfg.architecture?.allowedRoots ?? [];

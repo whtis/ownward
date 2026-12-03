@@ -5,28 +5,22 @@
 // 2026-11-03 预发布 p2-sandbox 四个 multiply 任务出了 11 条同文、间隔一分钟。
 // 现在任务记录上落 endNotice（播过的那一次结果），daemon 重启也不重发；接力后继轮次结束不算新结束。
 // 口径（协调方定）：
-//   · 走流水线的任务：流水线没到终态（answered / done / stopped）不算结束，一段收尾不播；到终态算一次，结果只看终态
-//     （answered / done = 成功，stopped = 没成）——阶段内重试、daemon 重启打断 idle 会话报的退出码 1 都不算翻转。
-//     done / stopped 由 pipeline-runner 自己播「待上线 / 流水线停下」，这里只落标记；answered 没人播，这里播一次。
-//   · 不走流水线的：结果 = 退出码是不是 0；130 / 143（人按的停，task-outcome.ts）不算结束——不播、不翻转，daemon 另发一条 fyi。
+//   · 结果 = 退出码是不是 0；130 / 143（人按的停，task-outcome.ts）不算结束——不播、不翻转，daemon 另发一条 fyi。
 //   · 只有结果翻了（成功过后又失败 / 失败过后成功了）才是新消息、再播一次：吞掉成功之后的失败就是假成功（SELF.md 规则 9）。
 // 落标记和发送各自兜错：写 tasks.json 可能抛 TASKS_WRITE_BUSY，发送可能失败——都只记日志，不让调用方（reap 循环）中断。
 import type { WorkTask } from "./dispatch.ts";
 import { isInterruptExit } from "./task-outcome.ts";
 
 export type EndNotice = NonNullable<WorkTask["endNotice"]>;
-const TERMINAL = new Set(["answered", "done", "stopped"]);
 
-/** 这件事「结束了」的结果：true 成功 / false 没成 / null 还没结束（流水线没到终态） */
-export function endOutcome(t: Pick<WorkTask, "exitCode" | "pipeline">): boolean | null {
-  const s = t.pipeline?.status;
-  if (t.pipeline) return s && TERMINAL.has(s) ? s !== "stopped" : null;
+/** 这件事「结束了」的结果：true 成功 / false 没成 / null 还没结束（被人为中断） */
+export function endOutcome(t: Pick<WorkTask, "exitCode">): boolean | null {
   if (isInterruptExit(t.exitCode)) return null;
   return t.exitCode === 0;
 }
 
 /** 这一次要不要播：结束了，且没播过或结果和上次播的不一样 */
-export function endNoticeDue(t: Pick<WorkTask, "exitCode" | "pipeline" | "endNotice">): boolean {
+export function endNoticeDue(t: Pick<WorkTask, "exitCode" | "endNotice">): boolean {
   const ok = endOutcome(t);
   return ok !== null && (!t.endNotice || t.endNotice.ok !== ok);
 }

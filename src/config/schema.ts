@@ -32,7 +32,6 @@ const TIERS: Record<string, SettingTier> = {
   notify: "public",
   vault: "public",
   heartbeat: "public",
-  digest: "public",
   activeEngine: "public",
   chat: "public",
   connectors: "public",
@@ -43,7 +42,6 @@ const TIERS: Record<string, SettingTier> = {
   llm: "advanced",
   dispatch: "advanced",
   roles: "advanced",
-  pipeline: "advanced",
   watchdog: "advanced",
   engine: "advanced",
   architecture: "internal",
@@ -61,12 +59,12 @@ function valueType(value: unknown): SettingValueType {
 }
 
 const INTERNAL_PATH = /^(?:\/architecture\/(?:sessionRunnerMode|sessionRunnerTaskIds)|\/connectors\/externalPaths$|\/connectors\/lark\/eventKeys$|\/providers\/[^/]+\/version$)/;
-const ADVANCED_PATH = /^(?:\/dashboard\/|\/triage\/|\/llm\/|\/dispatch\/|\/roles\/|\/pipeline\/|\/watchdog\/|\/engine\/|\/providers\/|\/architecture\/)/;
-const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/pipeline\/coding\/(?:projects|skip)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$)/;
+const ADVANCED_PATH = /^(?:\/dashboard\/|\/triage\/|\/llm\/|\/dispatch\/|\/roles\/|\/watchdog\/|\/engine\/|\/providers\/|\/architecture\/)/;
+const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$)/;
 const RESTART_REQUIRED_PATH = /^\/dashboard\/(?:port|listen)$/;
 const SENSITIVE_PATH = /(?:password|secret|token|api[-_]?key|credential)/i;
 
-export const OBJECT_LEAF_PATHS: ReadonlySet<string> = new Set(["/pipeline/coding/projects"]);
+export const OBJECT_LEAF_PATHS: ReadonlySet<string> = new Set();
 
 function leafTier(path: string, inherited: SettingTier): SettingTier {
   if (INTERNAL_PATH.test(path)) return "internal";

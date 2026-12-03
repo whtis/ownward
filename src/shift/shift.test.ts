@@ -319,4 +319,34 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       useShiftServiceForTest(null);
     }
   });
+
+  test("支持显式语义规则 ID（如 work-daily-curator）创建并校验格式与重名", async () => {
+    const root = makeTmp();
+    const clock = Date.parse("2026-12-02T19:30:00.000Z"); // 北京时间 2026-12-03 03:30:00
+    const svc = new ShiftService({ root, now: () => clock });
+    const job = svc.create({
+      id: "work-daily-curator",
+      name: "工作整理员｜每日归档与日会草稿",
+      prompt: "整理前一日 work 素材并生成日会周表草稿（严禁写飞书）",
+      schedule: { kind: "cron", expr: "0 2 * * *", tz: "Asia/Shanghai" },
+      roleId: "memory-curator-work",
+      dir: root,
+      delivery: "announce",
+    });
+    expect(job.id).toBe("work-daily-curator");
+    // 下一次触发应为北京时间次日（2026-12-04）02:00:00 -> 2026-12-03T18:00:00.000Z
+    expect(job.state.nextRunAtMs).toBe(Date.parse("2026-12-03T18:00:00.000Z"));
+    expect(() => svc.create({
+      id: "work-daily-curator",
+      name: "重复规则",
+      prompt: "x",
+      schedule: { kind: "cron", expr: "0 2 * * *", tz: "Asia/Shanghai" },
+    })).toThrow("已存在");
+    expect(() => svc.create({
+      id: "bad/id",
+      name: "非法规则",
+      prompt: "x",
+      schedule: { kind: "cron", expr: "0 2 * * *", tz: "Asia/Shanghai" },
+    })).toThrow("格式不合法");
+  });
 });

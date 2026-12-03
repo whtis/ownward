@@ -369,13 +369,14 @@ promote_locked() {
   dev_clean || fail "$DEV 有未提交的源码改动"
   [ "$(git -C "$PROD" branch --show-current)" = "master" ] || fail "生产目录不在 master 分支上：$PROD"
   git -C "$PROD" diff --quiet && git -C "$PROD" diff --cached --quiet || fail "生产目录已跟踪文件有未提交改动，先处理（不会替你覆盖）"
-  git -C "$PROD" merge-base --is-ancestor master dev || fail "生产 master 在预发布期间有了新提交：请重跑 own stage --ship 合并验证后再发布"
+  git -C "$PROD" merge-base --is-ancestor master "$head" || fail "生产 master 在预发布期间有了新提交：请重跑 own stage --ship 合并验证后再发布"
+  (cd "$PROD" && bash "$SELF_ROOT/scripts/pre-push" --check-commit "$head") || fail "配置备份历史检查未通过，未合入或推送"
 
   say "1/3 合入生产 master 并 push"
-  git -C "$PROD" merge --ff-only dev >/dev/null || fail "master 快进合入 dev 失败"
+  git -C "$PROD" merge --ff-only "$head" >/dev/null || fail "master 快进合入 dev 失败"
   ok "master @ $(git -C "$PROD" log --oneline -1)"
   if git -C "$PROD" remote get-url origin >/dev/null 2>&1; then
-    git -C "$PROD" push origin master >/dev/null 2>&1 || git -C "$PROD" push origin master >/dev/null 2>&1 \
+    git -C "$PROD" push origin "$head:refs/heads/master" >/dev/null 2>&1 || git -C "$PROD" push origin "$head:refs/heads/master" >/dev/null 2>&1 \
       || fail "push origin/master 失败（代码已合入本地 master，可重试：git -C $PROD push origin master）"
     ok "已推送 origin/master"
   else

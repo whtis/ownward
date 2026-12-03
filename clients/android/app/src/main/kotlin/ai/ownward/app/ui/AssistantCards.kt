@@ -3,6 +3,7 @@ package ai.ownward.app.ui
 import ai.ownward.app.data.AskUserPick
 import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantAskUser
+import ai.ownward.app.data.DevMsg
 import ai.ownward.app.ui.theme.ownwardColors
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -82,7 +83,13 @@ private fun SmallTag(text: String, color: androidx.compose.ui.graphics.Color, bg
 /* ---------------- ask_user 卡 ---------------- */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: List<AskUserPick>) -> Boolean) {
+fun AskUserCard(
+    card: AssistantAskUser,
+    title: String? = null,
+    readOnly: Boolean = false,
+    hintText: String? = null,
+    onSubmit: (suspend (text: String, picks: List<AskUserPick>) -> Boolean)? = null,
+) {
     var picks by remember(card.id) { mutableStateOf(AskDrafts.picks(card.id) ?: askInitialPicks(card)) }
     var sending by remember(card.id) { mutableStateOf(false) }
     var sent by remember(card.id) { mutableStateOf(AskDrafts.isSent(card.id)) }
@@ -90,9 +97,11 @@ fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: 
     val done = card.answer
     // 提交过：显示当时选的（服务端投影的 answer）；刚提交、还没轮询到的那一两秒按本地选的画、键都锁住
     val shown = askShownPicks(card, picks)
-    val locked = done != null || sent || sending
+    val locked = readOnly || onSubmit == null || done != null || sent || sending
     val complete = askComplete(card, picks)
     val accent = MaterialTheme.colorScheme.primary
+    val pendingTitle = title ?: tr("开工前需要你定", "Decide before work starts")
+    val freeHint = hintText ?: tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely")
     Surface(
         shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface2,
         border = BorderStroke(1.dp, if (done == null && !sent) ownwardColors.Warn.copy(alpha = 0.5f) else ownwardColors.OutlineFaint),
@@ -100,8 +109,10 @@ fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: 
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                if (done != null) tr("已回答", "Answered") + (timeAgoIso(done.ts).takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
-                else tr("开工前需要你定", "Decide before work starts"),
+                if (done != null) {
+                    (if (done.freeform) tr("已通过消息回答", "Answered via message") else tr("已回答", "Answered")) +
+                        (timeAgoIso(done.ts).takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
+                } else pendingTitle,
                 style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold,
                 color = if (done != null) MaterialTheme.colorScheme.onSurfaceVariant else ownwardColors.Warn,
                 modifier = Modifier.semantics { heading() },
@@ -149,10 +160,10 @@ fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: 
                             }
                         }
                     }
-                    if (done != null && cur.isEmpty()) Text(tr("没选，按默认", "Not chosen, go with the default"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (done != null && !done.freeform && cur.isEmpty()) Text(tr("没选，按默认", "Not chosen, go with the default"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (done == null) FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (done == null && !readOnly && onSubmit != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Button(
                     enabled = !locked && complete,
                     onClick = {
@@ -169,11 +180,31 @@ fun AskUserCard(card: AssistantAskUser, onSubmit: suspend (text: String, picks: 
                         if (!complete && !locked) stateDescription = tr("每题都选了才能提交", "Pick an option for every question first")
                     },
                 ) { Text(if (sending) tr("正在提交…", "Submitting…") else if (sent) tr("已提交", "Submitted") else tr("提交", "Submit")) }
-                Text(tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely"), style = MaterialTheme.typography.bodySmall,
+                Text(freeHint, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.CenterVertically))
             }
         }
     }
+}
+
+/** 会话内结构化提问卡（对齐 web AskUserCard.tsx 的 SessionAskCard） */
+@Composable
+fun SessionAskCard(
+    card: AssistantAskUser,
+    msgs: List<DevMsg>,
+    askIndex: Int,
+    readOnly: Boolean,
+    onSubmit: (suspend (text: String) -> Boolean)? = null,
+) {
+    val answer = remember(card, msgs, askIndex) { resolveSessionAskAnswer(card, msgs, askIndex) }
+    val resolved = if (answer != null) card.copy(answer = answer) else card
+    AskUserCard(
+        card = resolved,
+        title = tr("需要你确认", "Needs your confirmation"),
+        readOnly = readOnly,
+        hintText = tr("也可以直接在下方输入框回复", "Or reply directly in the input box below"),
+        onSubmit = if (readOnly || onSubmit == null) null else { text, _ -> onSubmit(text) },
+    )
 }
 
 /* ---------------- 了解情况 ---------------- */

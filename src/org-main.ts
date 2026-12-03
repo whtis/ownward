@@ -72,8 +72,6 @@ export interface OrgMainDeps {
   userMsg: (id: string) => Promise<AssistantMsg | undefined>;
   images: (m: AssistantMsg | undefined) => Promise<{ media_type: string; data: string }[]>;
   dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
-  /** 流水线任务的追加：不是流水线返回 null；已上线抛错 */
-  pipelineFollowUp: (taskId: string, text: string) => Promise<string | null>;
   send: (taskId: string, input: SessionInput) => Promise<SessionMutationResult>;
   archived: (t: WorkTask) => boolean;
   snapshot: (t: WorkTask) => Promise<any>;
@@ -100,7 +98,6 @@ const realDeps: OrgMainDeps = {
   userMsg: async (id) => (await import("./assistant.ts")).assistantUserMsg(id),
   images: async (m) => (await import("./assistant.ts")).loadAssistantImages(m),
   dispatch: async (input) => (await import("./dispatch.ts")).dispatchTask({ ...input, ordinary: true }),
-  pipelineFollowUp: async (taskId, text) => { const PR = await import("./pipeline-runner.ts"); const r = PR.pipelineFollowUp(taskId, text); return r ? PR.followUpMessage(r) : null; },
   send: async (taskId, input) => { const { createSessionService } = await import("./session-service.ts"); return createSessionService(taskId, cfg.architecture?.allowedRoots ?? []).send(taskId, input); },
   archived: (t) => isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0),
   snapshot: async (t) => (await import("./command-report.ts")).taskSnapshot(t),
@@ -199,7 +196,7 @@ export const isActivity = (t: WorkTask) => !!t.engine && isWorkTask(t) && t.kind
 const recent = (t: WorkTask, now: number) => t.status === "running" || now - (Date.parse(t.endedAt || t.startedAt) || 0) <= RECENT_MS;
 async function statusOf(t: WorkTask): Promise<string> {
   let s: any = null;
-  if (t.status === "running" && !t.pipeline) { try { s = await deps.snapshot(t); } catch { /* 读不到就只报任务表里的 */ } }
+  if (t.status === "running") { try { s = await deps.snapshot(t); } catch { /* 读不到就只报任务表里的 */ } }
   const st = taskStatus(t, s);
   return st === "空闲" && t.status === "running" && !s ? "进行中" : st;
 }
@@ -343,7 +340,6 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
   // 评审 L8：和 list_tasks 同口径（活、7 天内或在跑、未归档），不许往陈年任务 / 接管的会话里追加并打上不可撤销的 modelInput
   const t = deps.tasks().find((x) => x.id === taskId && isActivity(x) && recent(x, Date.now()));
   if (!t || deps.archived(t)) throw new MainError(`任务「${taskId.slice(0, 64)}」不存在、已归档、太久没动或不能追加。先调 list_tasks，task_id 原样照抄。`);
-  if (t.pipeline?.released) throw new MainError(`任务 ${t.id} 已经上线，不能再改。新需求用 dispatch_task 开新任务。`);
   const { text, user } = await textFor(c, args.message, args.verbatim, "message");
   return serialRoute(user, () => serial(t.roleId || ORG_KEY, async () => {
     await guard(c);
@@ -361,12 +357,6 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
     const fail = (msg: string) => { appendLedger({ ev: "reported", id, outcome: "failed", report: msg, title: t.title, at: new Date().toISOString() }, root); appendLedger({ ev: "read", ids: [id], at: new Date().toISOString() }, root); return new MainError(msg); };
     // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
     if (isModelWritten(text, user)) deps.updateTask(t.id, { modelInput: true });
-    if (t.pipeline) {
-      try {
-        const note = await deps.pipelineFollowUp(t.id, text);
-        if (note) return { task_id: t.id, note: `${note}${user?.images?.length ? "（流水线追加只收文字，用户附的图没转过去，要告诉用户）" : ""}。走完会直接显示给用户，不要轮询。` };
-      } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
-    }
     let images: { media_type: string; data: string }[] = [];
     try { images = await deps.images(user); } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
     try {
@@ -500,7 +490,7 @@ export async function orgMainOutgoing(t: WorkTask, text: string, state: { native
 // ---- 登记（模块加载时；/mcp/agent 的 tools/list、tools/call 读注册表） ----
 const RO = { readOnlyHint: true };
 registerAgentTool({ name: "list_roles", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述、consultable（true = 有代码仓库，能 consult_role），以及每个角色在办和最近 7 天的任务（id、标题、状态）。派活、追加、问角色之前先调它，role 只能用这里的 id。",
+  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述，以及每个角色在办和最近 7 天的任务（id、标题、状态）。派活、追加之前先调它，role 只能用这里的 id。",
   handler: (c) => listRolesTool(c) });
 registerAgentTool({ name: "list_tasks", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: { role: { type: "string", description: "只看这个角色的（list_roles 里的 id）；不填看全部" } }, additionalProperties: false },
   description: "列出最近的任务（在办和最近 7 天，新的在前）：task_id、标题、角色、项目、分支、状态（进行中 / 等用户批准 / 空闲 / 流水线状态…）。用户说「刚才那个」「那个任务」时先调它找 task_id。",

@@ -25,7 +25,7 @@ codesign --verify --deep --strict "$tmp/Ownward.app"
 port="$(bun -e 'const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:()=>new Response()}); console.log(server.port); server.stop()')"
 url="http://127.0.0.1:$port"
 cat > "$tmp/config.json" <<EOF
-{"dashboard":{"port":$port,"listen":"loopback"},"heartbeat":{"enabled":false},"digest":{"enabled":false}}
+{"dashboard":{"port":$port,"listen":"loopback"},"heartbeat":{"enabled":false}}
 EOF
 app="$tmp/Ownward.app/Contents/MacOS/Ownward"
 run_window() {

@@ -29,8 +29,8 @@ const ACTIONS = [
 const item = (p: Record<string, unknown>) => ({ kind: "task", who: { roleName: "ownward Owner", project: "ownward" }, column: "needs-you", reason: "待批准", pending: 0, nodes: [], conclusion: "", lastAt: nowMs, seen: false, fresh: false, acts: ["open"], ...p });
 const ITEMS = [
   item({ id: "20261104-ab", title: "修派发弹窗最近目录排序，按最近打开时间排", pending: 1, nodes: [{ label: "实现", state: "waiting", n: 2 }], links: { sessionId: "20261104-ab" } }),
-  item({ id: "20261104-cd", title: "sum.ts 加 multiply 并补测试", reason: "待上线", acts: ["pr", "released"], links: { sessionId: "20261104-cd", prUrl: "https://github.com/o/r/pull/9" }, family: { latest: true, n: 3 } }),
-  item({ id: "20261104-ce", title: "sum.ts 加 multiply 并补测试", reason: "待上线", acts: ["released"], links: { sessionId: "20261104-ce" }, family: { latest: false, n: 3 } }),
+  item({ id: "20261104-cd", title: "sum.ts 加 multiply 并补测试", reason: "失败", acts: ["open", "seen"], links: { sessionId: "20261104-cd" }, family: { latest: true, n: 3 } }),
+  item({ id: "20261104-ce", title: "sum.ts 加 multiply 并补测试", reason: "失败", acts: ["open", "seen"], links: { sessionId: "20261104-ce" }, family: { latest: false, n: 3 } }),
   item({ id: "20261104-zz", title: "导出按钮挪到右上角", who: { roleName: "ERP Owner", project: "erp" }, column: "running", reason: "", links: { sessionId: "20261104-zz" }, acts: [] }),
   item({ id: "20261104-dd", kind: "thread", title: "本机号池监听端口与 LaunchAgent", who: { roleName: "本机 Owner", project: "本机" }, column: "done", reason: "", links: { sessionId: "20261104-dd" }, acts: ["seen"] }),
 ];
@@ -105,20 +105,18 @@ test("今日总览与工作/定时排期去重：主栏只画个人行动项，�
   expect(root.querySelector("#nx-td-projects")).toBeNull();
   render(null, root);
 
-  // NeedsYou 完整汇总（供管家今日复用）：仍画 Decision + 可发布 + 个人行动项，「允许一次」只打 POST /api/decisions/:id
+  // NeedsYou 完整汇总（供管家今日复用）：仍画 Decision + 事项 + 个人行动项，「允许一次」只打 POST /api/decisions/:id
   const full = needsSummary(ITEMS as any, DECISIONS as any, ACTIONS as any, Date.now());
   const fullRoot = await mount(h(NeedsYou, { summary: full, loading: false, error: false, boardError: "" }));
   const cards = [...fullRoot.querySelectorAll("#nx-td-needs .nx-td-card")];
-  expect(cards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["decision", "release", "vet", "action", "action"]);
+  expect(cards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["decision", "item", "vet", "action", "action"]);
   expect(fullRoot.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("5");
   expect(cards[0].querySelector(".nx-td-ti")?.textContent).toBe("ownward Owner 想运行 bun test workbench.test.ts");
   expect(cards[0].querySelector(".nx-td-why")?.textContent).toMatch(/^修派发弹窗最近目录排序，按最近打开时间排 · 第 2 轮 · 低风险，不出 worktree · 等了 /);
   expect(acts(cards[0])).toEqual(["允许一次", "本任务都允许", "拒绝", "打开这件事 →"]);
   expect(cards[0].querySelector(".nx-td-g")?.getAttribute("data-glyph")).toBe("lock");
-  expect(cards[1].querySelector(".nx-td-ti")?.textContent).toBe("sum.ts 加 multiply 并补测试：可发布，等你放行×3");
-  expect(cards[1].querySelector(".nx-td-why")?.textContent).toBe("待上线 · ownward · 同一件事派了 3 次，这里只留最新一次");
-  expect(acts(cards[1])).toEqual(["看改动", "开 PR", "标记已上线", "打开这件事 →"]);
-  expect(cards[1].querySelector("a.nx-btn")?.getAttribute("href")).toBe("https://github.com/o/r/pull/9");
+  expect(cards[1].querySelector(".nx-td-ti")?.textContent).toBe("sum.ts 加 multiply 并补测试×3");
+  expect(acts(cards[1])).toEqual(["打开这件事 →", "标记已读"]);
   calls.length = 0;
   await act(async () => { btn(cards[0], "允许一次")!.click(); await sleep(40); });
   const dec = calls.find((c) => c.url.startsWith("/api/decisions/"));

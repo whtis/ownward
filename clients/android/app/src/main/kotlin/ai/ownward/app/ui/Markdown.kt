@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -104,7 +105,7 @@ private fun parseBlocks(src: String): List<MdBlock> {
                 blocks.add(MdBlock.Table(header, rows)); continue
             }
 
-            line.matches(Regex("^#{1,4}\\s+.*")) -> {
+            line.matches(Regex("^#{1,6}\\s+.*")) -> {
                 flushPara()
                 val level = line.takeWhile { it == '#' }.length
                 blocks.add(MdBlock.Heading(level, line.dropWhile { it == '#' }.trim()))
@@ -220,7 +221,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
 
                 is MdBlock.Code -> CodeBlock(block.lang, block.text)
 
-                is MdBlock.Quote -> Row(Modifier.padding(vertical = 2.dp)) {
+                is MdBlock.Quote -> Row(Modifier.height(IntrinsicSize.Min).padding(vertical = 2.dp)) {
                     Box(
                         Modifier
                             .width(3.dp)
@@ -325,47 +326,55 @@ private fun CodeBlock(lang: String, code: String) {
     }
 }
 
-/** 表格：等分列宽 + hairline 分隔；agent 输出里表格是高频内容 */
+/** 表格：≤3 列等分铺满；≥4 列支持横向滚动并给足最小列宽，避免手机窄屏挤成单字竖条 */
 @Composable
 private fun MdTable(
     table: MdBlock.Table,
     codeBg: androidx.compose.ui.graphics.Color,
     linkColor: androidx.compose.ui.graphics.Color,
 ) {
-    val cols = table.header.size
+    val cols = maxOf(table.header.size, table.rows.maxOfOrNull { it.size } ?: 0)
+    if (cols == 0) return
+    val wide = cols >= 4
+    val colWidth = 120.dp
     val shape = RoundedCornerShape(10.dp)
-    Column(
+    val content: @Composable () -> Unit = {
+        Column(if (wide) Modifier else Modifier.fillMaxWidth()) {
+            Row(
+                (if (wide) Modifier else Modifier.fillMaxWidth())
+                    .background(ownwardColors.Surface2)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                (0 until cols).forEach { c ->
+                    Text(
+                        inline(table.header.getOrElse(c) { "" }, codeBg, linkColor),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        modifier = (if (wide) Modifier.width(colWidth) else Modifier.weight(1f)).padding(end = 6.dp),
+                    )
+                }
+            }
+            table.rows.forEach { r ->
+                Box((if (wide) Modifier.width(colWidth * cols + 20.dp) else Modifier.fillMaxWidth()).height(1.dp).background(ownwardColors.OutlineFaint))
+                Row((if (wide) Modifier else Modifier.fillMaxWidth()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    (0 until cols).forEach { c ->
+                        Text(
+                            inline(r.getOrElse(c) { "" }, codeBg, linkColor),
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = (if (wide) Modifier.width(colWidth) else Modifier.weight(1f)).padding(end = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    Box(
         Modifier
             .fillMaxWidth()
             .clip(shape)
             .border(1.dp, ownwardColors.OutlineFaint, shape)
+            .then(if (wide) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(ownwardColors.Surface2)
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-        ) {
-            table.header.forEach { h ->
-                Text(
-                    inline(h, codeBg, linkColor),
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f).padding(end = 6.dp),
-                )
-            }
-        }
-        table.rows.forEach { r ->
-            Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
-            Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
-                (0 until cols).forEach { c ->
-                    Text(
-                        inline(r.getOrElse(c) { "" }, codeBg, linkColor),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f).padding(end = 6.dp),
-                    )
-                }
-            }
-        }
+        content()
     }
 }

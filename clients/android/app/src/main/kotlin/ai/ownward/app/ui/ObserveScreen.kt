@@ -240,7 +240,8 @@ fun ObserveScreen(
             // 工具流只会更长。这里没有 turn 状态可判，一律按「已执行」收起。
             val feed = foldToolRuns(msgs)
             items(feed.size, key = { feed[feed.size - 1 - it].index }) { i ->
-                FeedRow(feed[feed.size - 1 - i], live = false, client = client)
+                val item = feed[feed.size - 1 - i]
+                FeedRow(item, live = false, client = client, allMsgs = msgs, msgIndex = item.index, readOnlyAsk = true)
             }
             if (truncated) {
                 item(key = "truncated") {

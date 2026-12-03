@@ -12,7 +12,7 @@ async function scenario(body: string, allowFullAccess = true) {
       expect(result.exitCode, result.stderr.toString()).toBe(0);
     }
     writeFileSync(join(root, "config.json"), JSON.stringify({ vault: { root: vault }, dispatch: { worktreeRoot: join(root, "worktrees"), autoRole: false, defaults: { provider: "codex", model: "", effort: "" } },
-      architecture: { allowedRoots: [root], allowFullAccess }, notify: { macos: false, lark: false }, pipeline: { coding: { enabled: false } } }));
+      architecture: { allowedRoots: [root], allowFullAccess }, notify: { macos: false, lark: false } }));
     const script = `
       import {mock} from "bun:test";
       const {cfg,DATA} = await import("./util.ts"), D = await import("./dispatch.ts"), R = await import("./roles.ts"), {SessionRepository} = await import("./sessions/repository.ts");
@@ -39,9 +39,9 @@ async function scenario(body: string, allowFullAccess = true) {
 test("Codex defaults reach direct role dispatch and new org-main; explicit Claude role wins", async () => {
   const out = await scenario(`
     makeRole("owner-default");makeRole("owner-claude",{engine:"claude",model:"sonnet",effort:"high"});
-    const task=await D.startWork(repo,"默认任务",{bg:true,worktree:false,role:"owner-default",pipeline:"none"});
+    const task=await D.startWork(repo,"默认任务",{bg:true,worktree:false,role:"owner-default"});
     const org=await OM.ensureOrgMain();
-    const claude=await D.startWork(repo,"指定任务",{bg:true,worktree:false,role:"owner-claude",pipeline:"none"});
+    const claude=await D.startWork(repo,"指定任务",{bg:true,worktree:false,role:"owner-claude"});
     console.log(JSON.stringify({task,org,claude,created}));
   `);
   expect(out.task.mode).toBe("codex-bg");
@@ -58,7 +58,7 @@ test("Codex defaults reach direct role dispatch and new org-main; explicit Claud
 for (const allowFullAccess of [false, true]) test(`ordinary tasks default to full-access when granted (${allowFullAccess}); explicit safe stays workspace`, async () => {
   const out = await scenario(`
     makeRole("owner-default");
-    const base={bg:true,worktree:false,pipeline:"none",role:"owner-default"};
+    const base={bg:true,worktree:false,role:"owner-default"};
     const role=await D.startWork(repo,"角色默认",base);
     const safe=await D.startWork(repo,"显式安全",{...base,permission:"safe"});
     const none=await D.startWork(repo,"不用角色",{...base,role:"none"});
@@ -76,7 +76,7 @@ test("scoped dispatch preserves role defaults only for authorized callers, inclu
   const out = await scenario(`
     makeRole("owner-default");
     const {scopedTasks}=await import("./dev-routes.ts");
-    const base={dir:repo,task:"角色任务",bg:true,worktree:false,pipeline:"none",role:"owner-default"};
+    const base={dir:repo,task:"角色任务",bg:true,worktree:false,role:"owner-default"};
     const trusted=scopedTasks([repo],D.DISPATCH_TASK_CAPABILITIES), extension=scopedTasks([repo],["tasks"]);
     const role=await trusted.startWork(base);
     const safe=await trusted.startWork({...base,permission:"safe"});

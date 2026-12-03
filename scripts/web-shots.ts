@@ -23,7 +23,7 @@ export interface ShotPage {
 const key = (k: string, code: string, kc: number, mods = 0) => `(()=>{for(const t of ["keydown","keyup"]) document.activeElement.dispatchEvent(new KeyboardEvent(t,{key:${JSON.stringify(k)},code:${JSON.stringify(code)},keyCode:${kc},which:${kc},bubbles:true,cancelable:true,metaKey:${!!(mods & 1)},shiftKey:${!!(mods & 2)}}));return 1})()`;
 const srcTab = (tab: string) => `(()=>{try{localStorage.setItem("ownward-next-sources-tab",${JSON.stringify(tab)})}catch{};return 1})()`;
 // 设置页分节（2026-11-09 重排后的 17 节，顺序同 web/src/settings/sections.ts SETTINGS_SECTIONS）
-export const SETTINGS = ["general", "notify", "approvals", "models", "assistant", "dispatch", "pipeline", "automation", "connectors", "vault", "skills", "system", "status", "usage"];
+export const SETTINGS = ["general", "notify", "approvals", "models", "assistant", "dispatch", "automation", "connectors", "vault", "skills", "system", "status", "usage"];
 
 type Item = { id: string; kind: string; column?: string };
 async function getJSON<T>(url: string): Promise<T | null> { try { const r = await fetch(url); return r.ok ? await r.json() as T : null; } catch { return null; } }

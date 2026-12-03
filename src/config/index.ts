@@ -192,14 +192,6 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
   if (path === "/approval/precheck/engine" && value !== "codex") issues.push({ path, code: "VALUE", message: "预审引擎目前只能是 codex" });
   if (path === "/approval/precheck/timeoutSec" && (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 600)) issues.push({ path, code: "VALUE", message: "预审超时必须是 1–600 的整数秒" });
   if (path === "/lang" && value !== "zh" && value !== "en" && value !== "auto") issues.push({ path, code: "VALUE", message: "界面语言只能是 zh、en 或 auto" });
-  if (path === "/pipeline/coding/skip" && Array.isArray(value) && value.some((x) => !["plan", "planReview", "review"].includes(x as string))) issues.push({ path, code: "VALUE", message: "只能跳过 plan、planReview、review" });
-  if (path === "/pipeline/coding/projects") {
-    for (const [name, gates] of Object.entries(value as Record<string, unknown>)) {
-      const bad = !name.trim() || !gates || typeof gates !== "object" || Array.isArray(gates)
-        || Object.entries(gates as Record<string, unknown>).some(([k, v]) => !["verify", "stage"].includes(k) || typeof v !== "string");
-      if (bad) issues.push({ path: `${path}/${escapePointer(name)}`, code: "VALUE", message: "每个项目写成 { \"verify\": \"命令\", \"stage\": \"命令\" }，两项都可省" });
-    }
-  }
   if (spec.type === "object" && !spec.metadata) {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
       const childPath = `${path}/${escapePointer(key)}`, childSpec = spec.children?.[key];
@@ -336,7 +328,7 @@ export function validateSettingsPatches(
   const level: SettingRisk = redactedDiff.some((entry) => entry.risk === "critical") ? "critical" : redactedDiff.some((entry) => entry.risk === "high") ? "high" : "low";
   const confirmations = [
     ...(redactedDiff.some((entry) => /^\/dashboard\/(?:port|listen)$/.test(entry.path)) ? ["dashboard-origin-change"] : []),
-    ...(redactedDiff.some((entry) => /(?:Bin$|\/command$|^\/pipeline\/coding\/projects$)/.test(entry.path)) ? ["command-execution"] : []),
+    ...(redactedDiff.some((entry) => /(?:Bin$|\/command$)/.test(entry.path)) ? ["command-execution"] : []),
     ...(redactedDiff.some((entry) => entry.path === "/architecture/allowFullAccess") ? ["full-access"] : []),
   ];
   const restartRequired = redactedDiff.some((entry) => /^\/dashboard\/(?:port|listen)$/.test(entry.path));

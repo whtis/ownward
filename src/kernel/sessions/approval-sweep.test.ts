@@ -34,7 +34,7 @@ describe("classifyApprovals", () => {
     const events = [ev({}), ev({ type: "completed", commandId: "resp-1", approvalRequestId: undefined })];
     const { pending, resolved } = classifyApprovals(events, [cmd({})], NOW);
     expect(pending).toEqual([]);
-    expect(resolved).toEqual([{ sessionId: "s1", requestId: "req-1", resolution: "answered", answeredBy: "resp-1" }]);
+    expect(resolved).toEqual([{ sessionId: "s1", runId: "r1", requestId: "req-1", resolution: "answered", answeredBy: "resp-1" }]);
   });
 
   test("答复命令还没终态 → 仍算 pending（in-flight 答复不许提前 resolve）", () => {
@@ -47,7 +47,7 @@ describe("classifyApprovals", () => {
     const events = [ev({}), ev({ type: "interrupted", approvalRequestId: undefined })]; // 同 commandId cmd-1
     const { pending, resolved } = classifyApprovals(events, [], NOW);
     expect(pending).toEqual([]);
-    expect(resolved).toEqual([{ sessionId: "s1", requestId: "req-1", resolution: "turn-ended" }]);
+    expect(resolved).toEqual([{ sessionId: "s1", runId: "r1", requestId: "req-1", resolution: "turn-ended" }]);
   });
 
   test("多会话互不串扰：另一个会话的答复不消掉本会话的 pending", () => {
@@ -62,6 +62,20 @@ describe("classifyApprovals", () => {
     const events = [ev({}), ev({ type: "completed", commandId: "resp-1", approvalRequestId: undefined })];
     const { pending } = classifyApprovals(events, [cmd({ kind: "send-input" })], NOW);
     expect(pending).toHaveLength(1);
+  });
+
+  test("同一会话跨 run 复用相同 approvalRequestId（如进程重启后再次从 1 计数）：旧 run 的答复绝不吞掉新 run 的 pending", () => {
+    const events = [
+      ev({ commandId: "cmd-1", runId: "r1", approvalRequestId: "1" }),
+      ev({ type: "completed", commandId: "resp-1", runId: "r1", approvalRequestId: undefined }),
+      ev({ type: "completed", commandId: "cmd-1", runId: "r1", approvalRequestId: undefined }),
+      ev({ commandId: "cmd-2", runId: "r2", approvalRequestId: "1" }),
+    ];
+    const commands = [cmd({ commandId: "resp-1", runId: "r1", approvalRequestId: "1" })];
+    const { pending, resolved } = classifyApprovals(events, commands, NOW);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ sessionId: "s1", runId: "r2", requestId: "1" });
+    expect(resolved).toEqual([{ sessionId: "s1", runId: "r1", requestId: "1", resolution: "answered", answeredBy: "resp-1" }]);
   });
 });
 

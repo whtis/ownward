@@ -6,7 +6,7 @@ on:
   release:
     types: [published]
   workflow_run:
-    workflows: ["android-release"]
+    workflows: ["android-release", "macos-release"]
     types: [completed]
   workflow_dispatch:
 permissions:
@@ -84,6 +84,111 @@ jobs:
             )
           print(f'Generated site/android.json -> {name} ({code})')
           PY
+      - name: Generate macOS metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'MACOS_PY'
+          import json, re, subprocess, sys
+
+          raw = subprocess.check_output(['gh', 'api', 'repos/whtis/ownward/releases?per_page=50'], text=True)
+          releases = json.loads(raw)
+
+          # Map android-v<versionName>+<code> -> code so legacy desktop releases without macos.json still carry build numbers.
+          android_builds = {}
+          for r in releases:
+            if r.get('draft'):
+              continue
+            tag = r.get('tag_name', '')
+            if tag.startswith('android-v') and '+' in tag:
+              aname, acode = tag.removeprefix('android-v').rsplit('+', 1)
+              if acode.isdigit():
+                android_builds[aname] = max(android_builds.get(aname, 0), int(acode))
+
+          candidates = []
+          for r in releases:
+            if r.get('draft') or r.get('prerelease'):
+              continue
+            tag = r.get('tag_name', '')
+            if not re.match(r'^v\d+\.\d+\.\d+', tag):
+              continue
+            dmg = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.dmg') and 'arm64' in x.get('name', '')), None)
+            if not dmg:
+              dmg = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.dmg')), None)
+            if not dmg:
+              continue
+
+            name = tag.removeprefix('v')
+            build = 0
+            arch = 'arm64' if 'arm64' in dmg.get('name', '') else 'universal'
+            min_macos = '14.0'
+            notes = ''
+            sha = ''
+
+            meta_asset = next((x for x in r.get('assets', []) if x.get('name') == 'macos.json'), None)
+            if meta_asset:
+              try:
+                meta = json.loads(subprocess.check_output(['gh', 'api', meta_asset['url'], '-H', 'Accept: application/octet-stream'], text=True))
+                if isinstance(meta.get('versionName'), str) and meta['versionName'].strip():
+                  name = meta['versionName'].strip()
+                if isinstance(meta.get('build'), int) and meta['build'] > 0:
+                  build = meta['build']
+                if isinstance(meta.get('arch'), str) and meta['arch'].strip():
+                  arch = meta['arch'].strip()
+                if isinstance(meta.get('minMacOS'), str) and meta['minMacOS'].strip():
+                  min_macos = meta['minMacOS'].strip()
+                if isinstance(meta.get('notes'), str):
+                  notes = meta['notes'].strip()
+                if isinstance(meta.get('sha256'), str):
+                  sha = meta['sha256'].strip()
+              except Exception:
+                pass
+
+            if build <= 0:
+              build = android_builds.get(name, 0)
+
+            if not sha:
+              sha_asset = next((x for x in r.get('assets', []) if x.get('name') == f"{dmg['name']}.sha256" or x.get('name') == 'SHA256SUMS'), None)
+              if sha_asset:
+                try:
+                  txt = subprocess.check_output(['gh', 'api', sha_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
+                  sha = next((line.split()[0] for line in txt.splitlines() if dmg['name'] in line), '')
+                  if not sha and txt.strip():
+                    sha = txt.strip().split()[0]
+                except Exception:
+                  sha = ''
+
+            if not notes:
+              notes = (r.get('body') or '').strip()
+
+            published = r.get('published_at') or ''
+            candidates.append((build, published, name, arch, min_macos, notes, sha, r, dmg))
+
+          if not candidates:
+            print('::warning::No published v* release with DMG asset found; keeping checked-in site/macos.json', file=sys.stderr)
+            sys.exit(0)
+
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          build, _, name, arch, min_macos, notes, sha, r, dmg = candidates[0]
+
+          with open('site/macos.json', 'w', encoding='utf-8') as f:
+            json.dump(
+              {
+                'ok': True,
+                'versionName': name,
+                'build': build,
+                'arch': arch,
+                'minMacOS': min_macos,
+                'notes': notes,
+                'downloadUrl': dmg['browser_download_url'],
+                'releaseUrl': r.get('html_url') or f"https://github.com/whtis/ownward/releases/tag/{r.get('tag_name', '')}",
+                'sha256': sha,
+              },
+              f,
+              ensure_ascii=False,
+            )
+          print(f'Generated site/macos.json -> {name} ({build})')
+          MACOS_PY
       - uses: actions/configure-pages@v5
         with:
           enablement: true

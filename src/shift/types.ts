@@ -60,6 +60,7 @@ export interface ShiftStoreFile {
 }
 
 export interface ShiftCreateInput {
+  id?: string;
   name: string;
   schedule: ShiftSchedule;
   prompt: string;

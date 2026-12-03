@@ -581,3 +581,37 @@ test("新卡和专注卡内选模型只随本轮发送，下一份草稿跟随�
     expect(posts.some(p => p.url === "/api/engine/active")).toBe(false);
   } finally { render(null, root); root.remove(); daemonState.value = previous; }
 });
+
+test("主助手 waiting=true 但暂未拿到 pending Decision 时显示降级提示和刷新按钮，补拉到审批后切回请求坞", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { refreshAssistant } = await import("./store.ts");
+  const root = document.createElement("div"); document.body.appendChild(root);
+  try {
+    DECISIONS = [];
+    CUR = { ...ST, control: { queued: [], active: { commandId: "wait-no-dec", sessionId: "org-miss", waiting: true } } };
+    await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+    await act(async () => { await refreshAssistant(); });
+    await act(async () => { await sleep(30); });
+
+    const notice = root.querySelector('[data-kind="active-turn"]');
+    expect(notice).not.toBeNull();
+    expect(notice!.getAttribute("data-missing-decision")).toBe("true");
+    expect(notice!.textContent).toContain("审批卡尚未就绪");
+    expect(root.querySelector(".nx-dock")).toBeNull();
+
+    // 后端补出 pending Decision 后，点击「刷新审批」立即切出真实请求坞并收起降级提示
+    DECISIONS = [{
+      id: "org-miss:run-2:1", taskId: "org-miss", sessionId: "org-miss", requestId: "run-2:1", runId: "run-2",
+      kind: "tool", subject: { toolName: "Read", brief: "Read: /vault/README.md" },
+      policy: { verdict: "ask", why: "需要确认" },
+      state: "pending", requestedAt: new Date().toISOString(), rememberLimit: "none",
+    }];
+    const refreshBtn = [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === "刷新审批") as HTMLButtonElement | undefined;
+    expect(refreshBtn).toBeTruthy();
+    await act(async () => { refreshBtn!.click(); await sleep(30); });
+
+    expect(root.querySelector(".nx-dock")).not.toBeNull();
+    expect(root.querySelector(".nx-dock")!.textContent).toContain("/vault/README.md");
+    expect(root.querySelector('[data-kind="active-turn"]')?.getAttribute("data-missing-decision")).toBeNull();
+  } finally { render(null, root); root.remove(); DECISIONS = []; CUR = ST; }
+});

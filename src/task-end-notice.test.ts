@@ -51,32 +51,7 @@ describe("announceTaskEnd", () => {
     expect(logs.map((l) => l.replace(/：.*/, ""))).toEqual(["task-end [20261103-s49e] 播报失败", "task-end [20261103-s49e] 结束标记没落盘（可能重复播一次）"]);
     // daemon 的 reap 循环：播报（无论成败）之后才开 task-fail 行动卡，announceTaskEnd 不抛就不会把它挡掉
     const daemon = readFileSync(join(import.meta.dir, "daemon.ts"), "utf8");
-    expect(daemon.indexOf("announceTaskEnd(t,")).toBeLessThan(daemon.indexOf("applyTaskOutcome(t,"));
+    expect(daemon.indexOf("announceTaskEnd(t,")).toBeLessThan(daemon.indexOf("applyTaskOutcome(t)"));
     expect(daemon).toContain("try { await reapOne(t); } catch");
-  });
-});
-
-describe("流水线任务：没到终态不算结束（M2）", () => {
-  const pl = (status: string) => ({ status, runs: [], route: "code" } as any);
-  test("一段收尾（running / waiting）不播；到终态播一次；终态后再 reap（重启打断报退出码 1）不算翻转", async () => {
-    const s = store(), feed: boolean[] = [];
-    const send = async (ok: boolean) => { feed.push(ok); };
-    for (const [status, code] of [["running", 0], ["running", 0], ["waiting", 0], ["done", 0], ["done", 1]] as const) {
-      s.mark("20261103-s49e", { pipeline: pl(status) } as any);
-      await announceTaskEnd(s.reap(code, `r-${status}-${code}`), send, s.mark);
-    }
-    expect(feed).toEqual([true]);
-    expect(endOutcome({ pipeline: pl("stopped"), exitCode: 0 } as any)).toBe(false);
-    expect(endOutcome({ pipeline: pl("answered"), exitCode: 1 } as any)).toBe(true);
-    expect(endOutcome({ pipeline: pl("running"), exitCode: 0 } as any)).toBeNull();
-    expect(endOutcome({ exitCode: 1 } as any)).toBe(false);
-  });
-  test("停下（stopped）后从这一段重来、最后做完：终态结果翻了，再播一次", async () => {
-    const s = store(), feed: boolean[] = [];
-    for (const status of ["stopped", "running", "done"]) {
-      s.mark("20261103-s49e", { pipeline: pl(status) } as any);
-      await announceTaskEnd(s.reap(0, `r-${status}`), async (ok) => { feed.push(ok); }, s.mark);
-    }
-    expect(feed).toEqual([false, true]);
   });
 });

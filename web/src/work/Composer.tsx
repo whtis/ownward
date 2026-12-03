@@ -13,18 +13,18 @@ import type { BreakerIncident } from "../types.ts";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { mutationId } from "../api.ts";
 import { t } from "../i18n.ts";
-import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
+import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
 import { caps } from "../new/catalog.ts";
-import { control, interrupt, newTaskFrom, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
+import { control, interrupt, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
 import { modeLabel } from "./decision-model.ts";
 import { dockBusy } from "./Dock.tsx";
 import { ApprovalModeSwitch } from "./gaps.tsx";
-import { clearDraft, getDraft, historyList, historyPush, setDraft, slashMatches } from "./drafts.ts";
+import { getDraft, historyList, historyPush, setDraft, slashMatches } from "./drafts.ts";
 import { imageFits, prepareImage, type ComposerImage, type Said } from "./images.ts";
 import type { ComposeTarget } from "./list-model.ts";
 import { ctxInfo } from "./meters.tsx";
@@ -110,6 +110,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   const running = dev?.turn === "running";
   const canInput = target.kind === "assistant" || (target.kind === "session" && (dev?.control ?? "ownward") === "ownward");
   const commands = target.kind === "session" ? (dev?.backend === "claude" ? dev?.commands || [] : []) : null;
+  const agyPendingAsk = target.kind === "session" && !onSend && (dev?.backend || dev?.providerId) === "agy" && !running && !(dev?.pending || []).length && hasUnansweredSessionAsk(dev?.messages);
 
   const grow = () => { const el = ref.current; if (el) { el.style.height = "auto"; el.style.height = `${Math.min(el.scrollHeight, 220)}px`; } };
   const fileRef = useRef<HTMLInputElement>(null);
@@ -175,11 +176,15 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
     }
   };
 
-  const send = async (opts: { reopen?: boolean } = {}) => {
+  const send = async () => {
     const el = ref.current; if (!el || sending || busy || breaker) return;
     const snapshot = el.value, text = snapshot.trim();
-    if (!text && !images.length) { if (opts.reopen) { toast(t("先在输入框写下要改什么")); el.focus(); } return; }
+    if (!text && !images.length) return;
     if (!canInput) { toast(t("输入权不在 Ownward，先点「接管输入」"), "bad"); return; }
+    if (agyPendingAsk && images.length) {
+      toast(t("当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片"), "bad");
+      return;
+    }
     const pics = images, key = draftKey, sig = sendSig(text, pics) + (engine ? JSON.stringify(engine) : "");
     const prev = retryIds.get(key), cmid = prev && prev.sig === sig ? prev.cmid : mutationId();
     // 发送途中就登记：回包前人又原样发一遍（切走再切回来）也带同一个 id
@@ -196,7 +201,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
         if (local && !pics.length) {
           if (!local[2]) { toast(t(local[1] === "model" ? "当前模型：{0}" : "当前思考深度：{0}", (local[1] === "model" ? dev?.model : dev?.effort) || t("Provider 默认"))); el.value = snapshot; setDraft(key, snapshot); grow(); return; }
           ok = await reconfigure(target.sessionId, { [local[1]]: local[2] });
-        } else ok = (await sendToSession(target.sessionId, text, pics, cmid, opts)).ok;
+        } else ok = (await sendToSession(target.sessionId, text, pics, cmid)).ok;
       }
     } finally { setSending(false); }
     if (ok) { if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
@@ -234,14 +239,15 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   };
 
   const queued = dev?.queued || [];
-  const pl = dev?.pipeline;
   const blocked = configBlocked(dev);
   // 坞里有东西：先处理请求，再追问（输入框降级，草稿照存）
   const docked = target.kind === "session" && !onSend && dockBusy(sessionId);
   const usable = canInput && !docked;
   const placeholder = docked ? t("先处理上面的请求，再追问…") : ph ? ph : target.kind === "assistant" ? t("跟 {0} 补一句（它会派给合适的角色）", assistantName())
     : !canInput ? t("只旁观（输入权在其他端，点「接管输入」）")
-    : running ? t("agent 正在工作…输入会排队，本轮结束自动发出") : t("追问，或输入 / 看命令（Enter 发送，Shift+Enter 换行，↑ 翻历史）");
+    : running ? t("agent 正在工作…输入会排队，本轮结束自动发出")
+    : agyPendingAsk ? t("打字回答上方问题（Antigravity 待答问题暂不支持附图，Enter 发送）")
+    : t("追问，或输入 / 看命令（Enter 发送，Shift+Enter 换行，↑ 翻历史）");
   useEffect(() => {
     if (pop !== "approval") return;
     const onDown = (e: MouseEvent) => { if (!approvalPopRef.current?.contains(e.target as Node)) setPop(""); };
@@ -275,21 +281,6 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
           {dev.resume?.cmd ? <><span>{t("已释放输入权。在其他终端继续：")}</span><code class="mono">{dev.resume.cmd}</code>
             <button type="button" class="nx-btn sm ghost" onClick={() => { void navigator.clipboard?.writeText(dev.resume!.cmd).then(() => toast(t("恢复命令已复制")), () => toast(t("复制失败，请手动选择上面的命令"), "bad")); }}>{t("复制命令")}</button></>
             : <span>{t("已释放输入权；会话 ID 尚未就绪，稍后再试。")}</span>}
-        </div>
-      )}
-      {pl && (
-        <div class="nx-pl-hint">
-          <span>{t(pl.release?.released ? "已上线：这个任务不再接新需求" : pl.status === "running" ? "流水线正在跑：这里说的话会记下，后面每一段都带上" : pl.status === "answered" ? "接着问会接着这个会话聊，上下文都在；要改代码点「按流水线改」" : "这里说的话会作为对这个改动的修改，重新走流水线")}</span>
-          {pl.status === "answered" && !pl.release?.released && (
-            <button type="button" class="nx-btn sm ghost" title={t("把输入框里的话当成要改的东西，从「判断」重新走流水线")} disabled={!usable || sending || !!breaker} onClick={() => void send({ reopen: true })}>{t("按流水线改")}</button>
-          )}
-          <button type="button" class="nx-btn sm ghost" onClick={async () => {
-            const el = ref.current, text = (el?.value || "").trim();
-            if (!text) { toast(t("先在输入框写下新需求")); el?.focus(); return; }
-            if (el) { el.value = ""; grow(); }
-            const id = await newTaskFrom({ roleId: pl.roleId || task?.roleId || undefined, projectDir: pl.projectDir || task?.projectDir }, text);
-            if (id) { clearDraft(draftKey); navigate({ item: id }); } else if (el && !el.value) { el.value = text; grow(); }
-          }}>{t("作为新需求开任务")}</button>
         </div>
       )}
       <div class="nx-composer-box" data-disabled={usable ? undefined : "true"} data-drag={drag ? "true" : undefined}

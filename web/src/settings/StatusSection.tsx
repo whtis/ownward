@@ -71,7 +71,6 @@ function QuickActions() {
       <B k="heartbeat" label="立即心跳" run={action("heartbeat")} />
       <B k="triage" label="立即分流" run={action("triage")} />
       <B k="test-notify" label="发测试通知" run={action("test-notify")} />
-      <B k="digest" label="生成今日日报" run={() => { toast(t("日报生成中（要跑一次 AI）…")); return postResult("/api/digest/run", {}); }} />
       <B k="open-vault" label="在 Obsidian 打开今日" run={action("open-vault")} />
       <B k="breaker-reset" label="恢复后台 AI" run={action("breaker-reset")} />
       <button type="button" class="nx-btn sm danger" disabled={!!busy} onClick={() => void restart(setBusy)}>{busy === "restart" ? t("重启中…") : t("重启 daemon")}</button>

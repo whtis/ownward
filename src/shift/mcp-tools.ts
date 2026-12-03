@@ -64,6 +64,7 @@ registerAgentTool({
   inputSchema: {
     type: "object",
     properties: {
+      id: { type: "string", description: "可选：自定义稳定规则 ID（3–40 位字母数字、下划线或连字符，不传自动生成）" },
       name: { type: "string", description: "定时任务简短名称" },
       prompt: { type: "string", description: "到点后执行的完整提示词/指令" },
       schedule_kind: { type: "string", enum: ["at", "every", "cron", "dates"], description: "at=一次性绝对时间；every=固定毫秒间隔；cron=Cron表达式；dates=精确日期时间列表" },
@@ -88,6 +89,7 @@ registerAgentTool({
   handler: async (c, a) => {
     assertNotInsideShiftFire(c);
     const job = shiftService().create({
+      ...(typeof a.id === "string" && a.id.trim() ? { id: a.id.trim() } : {}),
       name: String(a.name || ""),
       prompt: String(a.prompt || ""),
       schedule: parseToolSchedule(a),

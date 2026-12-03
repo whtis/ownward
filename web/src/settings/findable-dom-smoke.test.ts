@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { buildSettingsSchema } from "../../../src/config/schema.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=pipeline" });
+const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=dispatch" });
 const g = globalThis as any;
 const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
   "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Image"];
@@ -37,31 +37,27 @@ afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(
 const until = async (pred: () => unknown) => { for (let i = 0; i < 150 && !pred(); i++) await act(async () => { await sleep(20); }); expect(!!pred()).toBe(true); };
 const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const field = (root: Element, ptr: string) => [...root.querySelectorAll(".nx-set-field")].find((x) => x.querySelector(".nx-set-ptr")?.textContent === ptr) as HTMLElement | undefined;
-const box = (root: Element, label: string) => [...root.querySelectorAll(".nx-set-multi label")].find((l) => l.textContent === label)?.querySelector("input") as HTMLInputElement | undefined;
 const search = async (root: Element, v: string) => {
   const i = root.querySelector(".nx-set-search-in") as HTMLInputElement;
   await act(async () => { i.value = v; i.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
   return i;
 };
 
-test("「编码流水线」分节：跳过评审等三个勾选框在第一块，项目命令在第二块，其余收进「高级」", async () => {
+test("「派发」分节：默认项在第一块，Worktree 在第二块，卡住巡检收进「高级」", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const root = await mount(h(SettingsPage, {}));
-  await until(() => box(root, "跳过评审"));
-  expect(root.querySelector("#nx-set-title")?.textContent).toBe("编码流水线");
-  const [checks, projects] = [...root.querySelectorAll(".nx-set-panel")] as HTMLElement[];
-  expect(checks!.querySelector("h3")?.textContent).toBe("做哪些检查");
-  expect([...checks!.querySelectorAll(".nx-set-multi label")].map((l) => l.textContent)).toEqual(["跳过方案", "跳过方案评审", "跳过评审"]);
-  expect(checks!.textContent).toContain("代码不经评审就交付");
-  expect(projects!.querySelector(".nx-set-ptr")?.textContent).toBe("/pipeline/coding/projects");
+  await until(() => field(root, "/dispatch/defaults/dir"));
+  expect(root.querySelector("#nx-set-title")?.textContent).toBe("派发");
+  const [defaults] = [...root.querySelectorAll(".nx-set-panel")] as HTMLElement[];
+  expect(defaults!.querySelector("h3")?.textContent).toBe("派发默认值");
   const adv = root.querySelector(".nx-set-details") as HTMLElement;
   expect(adv.querySelector("summary")?.textContent).toContain("高级");
-  expect(field(adv, "/pipeline/coding/integrationBranch")).toBeTruthy();
-  expect(field(adv, "/pipeline/coding/skip")).toBeUndefined();
+  expect(field(adv, "/watchdog/stuckMinutes")).toBeTruthy();
+  expect(field(adv, "/dispatch/defaults/dir")).toBeUndefined();
   render(null, root);
 });
 
-test("搜「评审」：跨分节找出 /pipeline/coding/skip，按分节分组，就地勾选进草稿；组头点了跳到那一节", async () => {
+test("搜「卡住」：跨分节找出 /watchdog/enabled，按分节分组，就地勾选进草稿；组头点了跳到那一节并展开高级", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const { draft, discardDraft } = await import("./control-store.ts");
   const { navigate } = await import("../router.ts");
@@ -69,21 +65,22 @@ test("搜「评审」：跨分节找出 /pipeline/coding/skip，按分节分组�
   navigate({ tab: "settings", item: "general" });
   const root = await mount(h(SettingsPage, {}));
   await until(() => root.querySelector(".nx-set-search-in"));
-  await search(root, "评审");
-  await until(() => root.querySelector('.nx-set-hit[data-section="pipeline"] .nx-set-field'));
+  await search(root, "卡住");
+  await until(() => root.querySelector('.nx-set-hit[data-section="dispatch"] .nx-set-field'));
   expect(root.querySelector("#nx-set-title")?.textContent).toBe("搜索结果");
-  const grp = root.querySelector('.nx-set-hit[data-section="pipeline"]') as HTMLElement;
-  expect(grp.querySelector(".nx-set-hit-go")?.textContent).toContain("编码流水线");
-  expect(field(grp, "/pipeline/coding/skip")).toBeTruthy();
-  const cb = box(grp, "跳过评审")!;
-  await act(async () => { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });
-  expect(draft.value.get("/pipeline/coding/skip")).toEqual({ op: "set", path: "/pipeline/coding/skip", value: ["review"] });
+  const grp = root.querySelector('.nx-set-hit[data-section="dispatch"]') as HTMLElement;
+  expect(grp.querySelector(".nx-set-hit-go")?.textContent).toContain("派发");
+  const wdField = grp.querySelector('[data-field="/watchdog/enabled"]') as HTMLElement | null;
+  expect(wdField).toBeTruthy();
+  expect(field(grp, "/watchdog/stuckMinutes")).toBeTruthy();
+  const cb = wdField!.querySelector('input[type="checkbox"]') as HTMLInputElement;
+  await act(async () => { cb.checked = false; cb.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });
+  expect(draft.value.get("/watchdog/enabled")).toEqual({ op: "set", path: "/watchdog/enabled", value: false });
   await act(async () => { (grp.querySelector(".nx-set-hit-go") as HTMLElement).click(); await sleep(20); });
-  expect(root.querySelector("#nx-set-title")?.textContent).toBe("编码流水线");
-  // 带 field 跳过去定位第一个命中（在「高级」里：定位时展开它）；定位完 field 从地址里摘掉
-  await until(() => root.querySelector('[data-field="/pipeline/coding/maxReviewRounds"][data-flash="true"]'));
+  expect(root.querySelector("#nx-set-title")?.textContent).toBe("派发");
+  await until(() => root.querySelector('[data-field="/watchdog/enabled"][data-flash="true"]'));
   expect((root.querySelector(".nx-set-details") as HTMLDetailsElement).open).toBe(true);
-  expect(location.search).toBe("?tab=settings&item=pipeline");
+  expect(location.search).toBe("?tab=settings&item=dispatch");
   expect((root.querySelector(".nx-set-search-in") as HTMLInputElement).value).toBe("");
   discardDraft();
   render(null, root);

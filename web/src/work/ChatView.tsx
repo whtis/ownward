@@ -15,7 +15,7 @@ import { openTurn } from "../state/drawer.ts";
 import { segLimit, showEarlier } from "../state/session.ts";
 import { durationText, formatTime } from "../time.ts";
 import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
-import { newTaskFrom, retryPipeline, sendToSession } from "./actions.ts";
+import { newTaskFrom, sendToSession } from "./actions.ts";
 import { Md, MsgImages, Sq, UserText } from "./bits.tsx";
 import { nowDoing } from "./card-model.ts";
 import { roleColor } from "./list-model.ts";
@@ -170,7 +170,6 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   const segs = model.segs, from = Math.max(0, segs.length - segLimit.value);
   const lastKey = segs.length ? segs[segs.length - 1].start + model.base : model.base;
   const color = item?.who?.color && /^#[0-9a-f]{6}$/i.test(item.who.color) ? item.who.color : roleColor(item?.who?.roleName, item?.who?.project);
-  const pl = task?.pipeline;
   const readOnlyAsk = !model.live || !sessionId || dev.operability === "read-only" || (dev.control ?? "ownward") !== "ownward";
   const dockHandlingQuestion = model.live && dev.turn === "running" && (dev.pending || []).some((p) => p.kind === "question" || p.toolName === "AskUserQuestion");
   const submitAsk = async (askId: string, text: string): Promise<boolean> => {
@@ -185,11 +184,11 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
     }
     return r.ok;
   };
-  /** 失败行的两个键：重试 = 流水线停在这一段就从这一段重来，否则把这一段的原话再发一遍；开为新任务 = 原话另起一件 */
+  /** 失败行的两个键：重试 = 把这一段的原话再发一遍；开为新任务 = 原话另起一件 */
   const failOf = (s: Segment): Fail => {
     const ask = s.main.map((i) => model.msgs[i]).find((m) => m.role === "user")?.text?.trim() || "";
-    const retry = pl && (pl.status === "waiting" || pl.status === "stopped") && task ? () => void retryPipeline(task.id) : ask && sessionId ? () => void sendToSession(sessionId, ask, []) : undefined;
-    const newTask = ask ? async () => { const id = await newTaskFrom({ roleId: dev.pipeline?.roleId || task?.roleId || undefined, projectDir: dev.pipeline?.projectDir || task?.projectDir }, ask); if (id) navigate({ item: id }); } : undefined;
+    const retry = ask && sessionId ? () => void sendToSession(sessionId, ask, []) : undefined;
+    const newTask = ask ? async () => { const id = await newTaskFrom({ roleId: task?.roleId || undefined, projectDir: task?.projectDir }, ask); if (id) navigate({ item: id }); } : undefined;
     return { ...(retry ? { retry } : {}), ...(newTask ? { newTask: () => void newTask() } : {}) };
   };
   return (

@@ -4,7 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkTask } from "./dispatch.ts";
 import type { ToolCaller } from "./agent-tool-registry.ts";
-import { delegateTask, delegationOutgoing, collaboratorRoles, type DelegationDeps } from "./delegation.ts";
+import { delegateTask, delegationOutgoing, collaboratorRoles, formatCollaboratorBrief, type DelegationDeps } from "./delegation.ts";
 import { appendLedger, readLedger, sweepRequests } from "./agent-mcp.ts";
 
 const roots: string[] = [];
@@ -112,4 +112,38 @@ test("冻结的是完整上下文，重试身份按原始输入校验；新到PR
   first.commit();
   const retry = delegationOutgoing(f.parent, "PR新评论\n继续", f.root, "retry-pr", "原始输入", ["new-pr"]);
   expect(retry.text).toBe(first.text); expect(retry.inboxKeys).toEqual(["old-pr"]);
+});
+
+test("formatCollaboratorBrief：给 list_collaborators 提供类型、主项目、关联项目与职责摘要", () => {
+  const brief = formatCollaboratorBrief({
+    id: "owner-b",
+    name: "后端 Owner",
+    scope: "work",
+    status: "active",
+    dirs: ["/tmp/b"],
+    type: "project",
+    origin: "auto",
+    primaryProject: "svc-b",
+    projects: ["svc-b", "shared-proto"],
+    description: "负责后端核心 API 与\n数据迁移",
+  });
+  expect(brief).toEqual({
+    id: "owner-b",
+    name: "后端 Owner",
+    type: "project",
+    origin: "auto",
+    primaryProject: "svc-b",
+    projects: ["svc-b", "shared-proto"],
+    description: "负责后端核心 API 与 数据迁移",
+  });
+});
+
+test("已退役的 consult_role 不再出现在 list_roles 与 ask_user 的工具说明里", async () => {
+  const { loadAgentTools, agentToolsFor } = await import("./agent-tool-registry.ts");
+  await loadAgentTools();
+  const orgTools = agentToolsFor("org-main");
+  const listRoles = orgTools.find((t) => t.name === "list_roles");
+  const askUser = orgTools.find((t) => t.name === "ask_user");
+  expect(listRoles?.description).not.toContain("consult_role");
+  expect(askUser?.description).not.toContain("consult_role");
 });

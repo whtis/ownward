@@ -62,24 +62,14 @@ describe("PR 动静怎么进任务", () => {
     let i = 0;
     const x: WatchIO = {
       fetch: async () => snaps[Math.min(i++, snaps.length - 1)], self: async () => self,
-      followUp: (id, text) => { calls.push(`followUp:${text.split("\n")[0]}`); }, send: async (_t, text) => { calls.push(`send:${text.split("\n")[0]}`); },
-      merge: async () => { calls.push("merge"); return { code: 0, stdout: "", stderr: "" } as any; }, now: () => Date.parse("2026-11-03T10:00:00Z"),
+      send: async (_t, text) => { calls.push(`send:${text.split("\n")[0]}`); },
+      now: () => Date.parse("2026-11-03T10:00:00Z"),
       task: (id) => store.get(id), patch: (id, p) => { store.set(id, { ...store.get(id)!, ...p }); },
     };
     return { x, calls, get: () => store.get(task.id)! };
   }
   const base = { id: "t1", task: "x", cwd: "/w", startedAt: "2026-11-03T09:00:00Z", subscriptions: [KEY] } as unknown as WorkTask;
   const withComment = (who: string, id = "c1") => snap({ comments: [{ id, author: { login: who }, body: "这里要判空" }] });
-  test("流水线任务：新评论送进流水线（重新入线）", async () => {
-    const h = io([snap(), withComment("alice")], { ...base, pipeline: { kind: "coding", status: "done", runs: [] } } as any);
-    await watchOne(h.get(), KEY, h.x); await watchOne(h.get(), KEY, h.x);
-    expect(h.calls).toEqual(["followUp:PR o/r#7 上的新反馈："]);
-  });
-  test("已上线的流水线任务：不管", async () => {
-    const h = io([snap(), withComment("alice")], { ...base, pipeline: { kind: "coding", status: "done", runs: [], released: true } } as any);
-    await watchOne(h.get(), KEY, h.x); await watchOne(h.get(), KEY, h.x);
-    expect(h.calls).toEqual([]);
-  });
   test("普通任务：本人的评论当追加发进去；别人的只攒起来，下次说话带上", async () => {
     const mine = io([snap(), withComment("whtis")], base);
     await watchOne(mine.get(), KEY, mine.x); await watchOne(mine.get(), KEY, mine.x);
@@ -88,14 +78,6 @@ describe("PR 动静怎么进任务", () => {
     await watchOne(theirs.get(), KEY, theirs.x); await watchOne(theirs.get(), KEY, theirs.x);
     expect(theirs.calls).toEqual([]);
     expect(theirs.get().threadInbox?.[0]?.text).toContain("@alice：这里要判空");
-  });
-  test("CI 绿了、合 integration 还没成：补合；已经合了不再合", async () => {
-    const green = snap({ headRefOid: "h9", checks: [{ name: "test", status: "COMPLETED", conclusion: "SUCCESS" }] });
-    const p = { kind: "coding", status: "done", runs: [], integrated: false, prUrl: "https://github.com/o/r/pull/7", base: "integration" };
-    const h = io([snap(), green], { ...base, pipeline: p } as any);
-    await watchOne(h.get(), KEY, h.x); await watchOne(h.get(), KEY, h.x);
-    expect(h.calls).toEqual(["merge"]);
-    expect(h.get().pipeline).toMatchObject({ integrated: true });
   });
   test("PR 关了（没合）：退订", async () => {
     const h = io([snap({ state: "CLOSED" })], base);

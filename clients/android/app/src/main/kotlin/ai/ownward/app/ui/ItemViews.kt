@@ -117,7 +117,7 @@ fun ConclusionPane(detail: WorkItemDetailLite?, error: String?, contentPadding: 
                 }
             }
             !isCodePipeline(it!!.pipeline) -> item {
-                val text = detail.report.ifEmpty { it.final }
+                val text = conclusionText(detail.report, it.final)
                 if (text.isNotEmpty()) FinalBlock(text) else PaneState(if (it.turn == "running") tr("还在办，办完结论会出现在这里", "Still working; the result will show up here when it's done") else tr("还没有结论", "No result yet"))
             }
             else -> {
@@ -310,11 +310,13 @@ fun ProcessPane(state: AgentState?, client: OwnwardClient, contentPadding: Paddi
         }
         val feed = turnFeed(t, state?.omitted ?: 0)
         if (feed.isEmpty()) item(key = "turn-empty") { PaneState(if (live) tr("agent 正在想…", "The agent is thinking…") else tr("这一轮没有过程，直接回答了", "No process this turn; it answered directly")) }
+        val allMsgs = state?.messages.orEmpty()
+        val omitted = state?.omitted ?: 0
         items(feed.size, key = { "p-" + feed[it].index }) { i ->
             val f = feed[i]
             when (f) {
                 is FeedItem.Tools -> ToolRunGroup(f.msgs, live = live && i == feed.lastIndex, initiallyOpen = feedErrors(f) > 0)
-                is FeedItem.One -> DevMessageRow(f.msg, client)
+                is FeedItem.One -> DevMessageRow(f.msg, client, allMsgs = allMsgs, msgIndex = f.index - omitted, readOnlyAsk = true)
             }
         }
     }
