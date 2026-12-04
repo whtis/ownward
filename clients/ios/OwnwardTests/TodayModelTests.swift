@@ -36,10 +36,12 @@ struct TodayModelTests {
 
     @Test func 只留open与snoozed_去掉任务类_approve排前() {
         let list = [
-            A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "a2", state: "resolved"), A(id: "a3", state: "snoozed"),
+            A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "routine:standup:2026-11-10", kind: "decide"), A(id: "a2", state: "resolved"), A(id: "a3", state: "snoozed"),
             A(id: "evolve:t", kind: "approve"), A(id: "pipeline:t", kind: "review"), A(id: "a4", state: "dismissed"), A(id: "a5"),
         ]
         #expect(todayActions(list).map(\.id) == ["evolve:t", "a1", "a3", "a5"])
+        #expect(isLegacyRoutine("routine:standup:2026-11-10"))
+        #expect(!isLegacyRoutine("lark:oc_1"))
     }
 
     // MARK: 预制草稿
@@ -134,12 +136,13 @@ struct TodayModelTests {
         ([A(id: "a1", state: "snoozed")], [], 1),
         ([], [T("stuck"), T("done", id: "u")], 2),
         ([A(id: "a1")], [T("stuck")], 2),
-        ([A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "a2", state: "resolved")], [T("stuck", id: "t1")], 2),
+        ([A(id: "a1"), A(id: "perm:t:1", kind: "approve"), A(id: "routine:standup:2026-11-10", kind: "decide"), A(id: "a2", state: "resolved")], [T("stuck", id: "t1")], 2),
     ]
     @Test func N件待办的口径() {
         for (i, r) in Self.countTable.enumerated() {
             #expect(todayPendingCount(actions: r.actions, attention: r.attention) == r.n, "row \(i)")
         }
+        #expect(todayPendingCount(actions: [], attention: [], pendingDrafts: 1) == 1)
     }
 
     @Test func 页头一句_加载失败不说都处理完了() {

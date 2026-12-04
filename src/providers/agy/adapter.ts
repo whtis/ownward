@@ -36,6 +36,23 @@ function noShellCliSettings(dataRoot: string, cliRoot: string): string {
   return dir;
 }
 
+const MAX_NOSHELL_RECOVERY = 2;
+
+function noShellRecoveryPrompt(tools: readonly string[]): string {
+  const list = tools.length ? tools.join("、") : "受限工具";
+  return `【系统提示】刚才调用的工具（${list}）在当前只读主会话（noShell）中被禁止，Antigravity 因此中止了上一步。不要再调用任何 shell 命令、写文件工具或非 Ownward 的第三方 MCP 工具（如 agy-fast）；请仅使用只读文件工具（Read/Grep/Glob）或 Ownward 内置工具（如 list_roles / list_tasks / dispatch_task / dispatch_line / ask_user），直接给用户回复或把任务派给对应角色完成。`;
+}
+
+function mergePromptUsage(prev: unknown, next: unknown): unknown {
+  if (!plain(prev)) return next;
+  if (!plain(next)) return prev;
+  return {
+    ...next,
+    outputTokens: safeToken(prev.outputTokens) + safeToken(next.outputTokens),
+    thoughtTokens: safeToken(prev.thoughtTokens) + safeToken(next.thoughtTokens),
+  };
+}
+
 type EventInput = ProviderEventInput;
 type RpcWaiter = { method: string; resolve: (value: any) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type PendingApproval = { requestId: string; rpcId: string | number; runId: string; options: unknown[]; reserved: boolean };
@@ -59,6 +76,9 @@ type Turn = {
   completedTools: Set<string>;
   toolNames: Map<string, string>;
   verifyCmds: Map<string, string>;
+  /** noShell 模式下被 adapter 主动 reject_once 拦截的工具名；真实 agy acp 收到拒绝会直接结束本轮，用于触发有界纠偏或透出真实原因 */
+  noShellDeniedTools: string[];
+  recoveredAfterNoShellDeny: boolean;
   completion: Promise<void>;
   complete: () => void;
 };
@@ -423,7 +443,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     const turn: Turn = {
       command, queue, interruptRequested: false, terminal: false, started: false, sessionUpdateEmitted: false,
       killOnSettle: false, textBuf: "", deltaBuf: "", deltaBytes: 0, thinkingBuf: "", seenTools: new Set(), completedTools: new Set(),
-      toolNames: new Map(), verifyCmds: new Map(), completion, complete,
+      toolNames: new Map(), verifyCmds: new Map(), noShellDeniedTools: [], recoveredAfterNoShellDeny: false, completion, complete,
     };
     await session.mutex.run(() => {
       if (session.turn || session.operation) throw providerError("PROVIDER_SESSION_BUSY", "Antigravity session 正在执行或变更配置");
@@ -467,18 +487,47 @@ export class AgyRunnerProvider implements RunnerProvider {
       }
       this.emitSessionUpdate(session, turn);
 
-      const res = await this.rpc(session, "session/prompt", {
+      let res = await this.rpc(session, "session/prompt", {
         sessionId: session.nativeRef!,
         prompt: agyPromptBlocks(promptText, images),
       });
+      let mergedUsage: unknown = res?.usage;
+      const allNoShellDenied: string[] = [];
+      let recoveryAttempts = 0;
+      while (
+        !turn.terminal &&
+        session.noShell &&
+        res?.stopReason !== "cancelled" &&
+        !turn.interruptRequested &&
+        turn.noShellDeniedTools.length > 0 &&
+        !turn.recoveredAfterNoShellDeny &&
+        recoveryAttempts < MAX_NOSHELL_RECOVERY
+      ) {
+        for (const tool of turn.noShellDeniedTools) if (!allNoShellDenied.includes(tool)) allNoShellDenied.push(tool);
+        turn.noShellDeniedTools = [];
+        turn.recoveredAfterNoShellDeny = false;
+        recoveryAttempts++;
+        this.flushAssistantSegment(session, turn, []);
+        res = await this.rpc(session, "session/prompt", {
+          sessionId: session.nativeRef!,
+          prompt: agyPromptBlocks(noShellRecoveryPrompt(allNoShellDenied), []),
+        });
+        mergedUsage = mergePromptUsage(mergedUsage, res?.usage);
+      }
       if (turn.terminal) return;
 
       this.flushAssistantSegment(session, turn, []);
+      const cancelled = res?.stopReason === "cancelled" || turn.interruptRequested;
+      if (session.noShell && !cancelled && turn.noShellDeniedTools.length > 0 && !turn.recoveredAfterNoShellDeny) {
+        for (const tool of turn.noShellDeniedTools) if (!allNoShellDenied.includes(tool)) allNoShellDenied.push(tool);
+        this.notice(turn, "api_error", {
+          message: `主会话（只读 noShell）拦截了不允许的工具（${allNoShellDenied.join("、")}），Antigravity 因此提前中止了本轮。请把涉及代码仓或命令的活直接派给对应角色执行。`,
+        });
+      }
       turn.queue.push(this.event(command, "usage", {
-        payload: JSON.stringify(agyTurnUsage(res?.usage, session.activeModel, session.ctxWindow)),
+        payload: JSON.stringify(agyTurnUsage(mergedUsage, session.activeModel, session.ctxWindow)),
       }, "best-effort"));
 
-      const cancelled = res?.stopReason === "cancelled" || turn.interruptRequested;
       // 2026-12-01 实测：agy 的 /compact 那一轮只报一次压缩前的占用（比压之前还略大），之后不再报新值；
       // 不清零的话 lastCompactCtx 对不上，每 15 分钟就把同一批空闲会话再压一遍
       if (turn.compact && !cancelled) this.notice(turn, "compact_ok", {});
@@ -937,6 +986,8 @@ export class AgyRunnerProvider implements RunnerProvider {
     // 受限主会话只把读工具、用户提问和 Ownward MCP 交给正常审批。未知原生工具与外部 MCP 不能成为旁路。
     if (session.noShell && !normalized.toolName.startsWith("mcp__ownward__") &&
         !["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
+      turn.noShellDeniedTools.push(normalized.toolName);
+      turn.recoveredAfterNoShellDeny = false;
       const deny = Array.isArray(params.options) && params.options.some((o) => o?.kind === "reject_once")
         ? agyPermissionReply(rpcId, false, params.options)
         : { jsonrpc: "2.0", id: rpcId, result: { outcome: { outcome: "cancelled" } } };
@@ -999,6 +1050,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     if (kind === "agent_message_chunk" && plain(update.content) && update.content.type === "text" && typeof update.content.text === "string") {
       const chunk = update.content.text;
       if (!chunk) return;
+      if (chunk.trim()) turn.recoveredAfterNoShellDeny = true;
       turn.textBuf += chunk;
       this.appendDelta(turn, chunk);
       return;
@@ -1042,10 +1094,14 @@ export class AgyRunnerProvider implements RunnerProvider {
           turn.queue.push(this.event(turn.command, "message-completed", {
             payload: JSON.stringify({ role: "tool", error: true, content: [outText || `exit ${exitCode ?? 1}`] }),
           }));
-        } else if (outText) {
-          turn.queue.push(this.event(turn.command, "message-completed", {
-            payload: JSON.stringify({ role: "tool-result", results: [{ name: turn.toolNames.get(toolCallId) ?? normalized.toolName, content: outText.slice(0, 2000) }] }),
-          }));
+        } else {
+          const resolvedToolName = turn.toolNames.get(toolCallId) ?? normalized.toolName;
+          if (resolvedToolName.startsWith("mcp__ownward__")) turn.recoveredAfterNoShellDeny = true;
+          if (outText) {
+            turn.queue.push(this.event(turn.command, "message-completed", {
+              payload: JSON.stringify({ role: "tool-result", results: [{ name: resolvedToolName, content: outText.slice(0, 2000) }] }),
+            }));
+          }
         }
 
         const verifyCmd = turn.verifyCmds.get(toolCallId);

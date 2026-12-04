@@ -48,7 +48,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
@@ -58,6 +60,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -95,12 +99,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import ai.ownward.app.data.AssistantUpload
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.DevMsg
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.data.PlanStep
 import ai.ownward.app.data.QueuedView
+import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
@@ -595,13 +601,13 @@ fun ToolRunGroup(msgs: List<DevMsg>, live: Boolean, initiallyOpen: Boolean = fal
             }
         }
     }
-    // 明细走原来的 ToolRow：每条仍可单独展开看完整输出，展开态的样子和没折叠时一模一样
-    if (open) msgs.forEach { ToolRow(name = it.toolLabel(), text = it.text) }
+    // 明细走原来的 ToolRow：每条仍可单独展开看完整输出，出错条默认展开标红
+    if (open) msgs.forEach { ToolRow(name = it.toolLabel(), text = it.text, initiallyOpen = it.isToolError(), isError = it.isToolError()) }
 }
 
 @Composable
-fun ToolRow(name: String, text: String) {
-    var open by rememberSaveable { mutableStateOf(false) }
+fun ToolRow(name: String, text: String, initiallyOpen: Boolean = false, isError: Boolean = false) {
+    var open by rememberSaveable { mutableStateOf(initiallyOpen) }
     val firstLine = text.lineSequence().firstOrNull()?.take(80) ?: ""
     // 点开/收起照旧；长按复制整段工具输出（折叠状态下也能复制，不用先展开）
     val copy = copyOnLongPress(onClick = { open = !open }, indicate = true) { text }
@@ -609,21 +615,23 @@ fun ToolRow(name: String, text: String) {
         Modifier
             .fillMaxWidth()
             .then(copy)
-            .padding(horizontal = 16.dp, vertical = 2.dp),
+            .let { mod -> if (isError) mod.background(ownwardColors.Danger.copy(alpha = 0.08f)) else mod }
+            .padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "⚙ $name",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (isError) ownwardColors.Danger else MaterialTheme.colorScheme.onSurfaceVariant,
                 fontFamily = FontFamily.Monospace,
             )
             Spacer(Modifier.width(6.dp))
             Text(
                 firstLine,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                color = if (isError) ownwardColors.Danger.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (open) {
@@ -632,10 +640,11 @@ fun ToolRow(name: String, text: String) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
+                color = if (isError) ownwardColors.Danger else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
+                    .background(if (isError) ownwardColors.Danger.copy(alpha = 0.10f) else MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
                     .horizontalScroll(rememberScrollState())
                     .padding(8.dp),
             )
@@ -749,7 +758,7 @@ fun OwnwardComposer(
     onInput: (String) -> Unit,
     pendingImages: List<Pair<Uri, OutImage>>,
     onRemoveImage: (Uri) -> Unit,
-    onPickImages: (() -> Unit)?, // null = 这个输入框不收图（主助手只认文字）
+    onPickImages: (() -> Unit)?, // null = 这个输入框不收图
     canSend: Boolean,
     busy: Boolean,
     running: Boolean = false,
@@ -761,6 +770,10 @@ fun OwnwardComposer(
     placeholder: String = tr("发消息…", "Message…"),
     onSend: () -> Unit,
     onInterrupt: (() -> Unit)? = null,
+    pendingUploads: List<AssistantUpload> = emptyList(),
+    uploadingCount: Int = 0,
+    onRemoveUpload: ((String) -> Unit)? = null,
+    onPickFiles: (() -> Unit)? = null,
 ) {
     Column(
         Modifier
@@ -790,6 +803,58 @@ fun OwnwardComposer(
         // 斜杠命令补全：只在「整条输入就是一个 / 开头的词」时弹（规则见 Slash.kt）
         val slashItems = if (canSend) Slash.matches(input, commands) else emptyList()
         SlashMenu(slashItems) { onInput(Slash.accept(it)) }
+        if (pendingUploads.isNotEmpty() || uploadingCount > 0) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(start = 4.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                pendingUploads.forEach { file ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ownwardColors.Surface2,
+                        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    ) {
+                        Row(
+                            Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.AttachFile, null, tint = ownwardColors.TextDim, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "${file.name} · ${UploadLimits.formatBytes(file.bytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ownwardColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (onRemoveUpload != null) {
+                                IconButton(
+                                    onClick = { onRemoveUpload(file.name) },
+                                    modifier = Modifier.size(24.dp),
+                                ) { Icon(Icons.Filled.Close, tr("移除附件", "Remove file"), tint = ownwardColors.TextDim, modifier = Modifier.size(14.dp)) }
+                            }
+                        }
+                    }
+                }
+                if (uploadingCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ownwardColors.Surface2,
+                        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                            Text(tr("上传中…", "Uploading…"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.TextDim)
+                        }
+                    }
+                }
+            }
+        }
         if (pendingImages.isNotEmpty()) {
             var viewing by remember { mutableStateOf<Int?>(null) }
             viewing?.let { start -> ImageViewer(pendingImages.map { it.first }, start, null) { viewing = null } }
@@ -824,16 +889,37 @@ fun OwnwardComposer(
             val actionSize = 48.dp
             // Use visual lines so a soft wrap moves the controls to the bottom too.
             var multiline by remember { mutableStateOf(false) }
+            var attachMenu by remember { mutableStateOf(false) }
             Row(
                 Modifier.padding(6.dp),
                 verticalAlignment = if (multiline) Alignment.Bottom else Alignment.CenterVertically,
             ) {
-                if (onPickImages != null) IconButton(
-                    onClick = onPickImages,
-                    enabled = canSend,
-                    modifier = Modifier.size(actionSize),
-                ) { Icon(Icons.Filled.Add, tr("附件", "Attach"), tint = ownwardColors.TextDim) }
-                else Spacer(Modifier.width(8.dp))
+                if (onPickImages != null || onPickFiles != null) {
+                    Box {
+                        IconButton(
+                            onClick = {
+                                if (onPickImages != null && onPickFiles != null) attachMenu = true
+                                else (onPickImages ?: onPickFiles)?.invoke()
+                            },
+                            enabled = canSend,
+                            modifier = Modifier.size(actionSize),
+                        ) { Icon(Icons.Filled.Add, tr("附件", "Attach"), tint = ownwardColors.TextDim) }
+                        if (onPickImages != null && onPickFiles != null) {
+                            DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(tr("选择图片", "Choose photos")) },
+                                    leadingIcon = { Icon(Icons.Filled.Image, null, modifier = Modifier.size(18.dp)) },
+                                    onClick = { attachMenu = false; onPickImages() },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(tr("选择文件", "Choose files")) },
+                                    leadingIcon = { Icon(Icons.Filled.AttachFile, null, modifier = Modifier.size(18.dp)) },
+                                    onClick = { attachMenu = false; onPickFiles() },
+                                )
+                            }
+                        }
+                    }
+                } else Spacer(Modifier.width(8.dp))
                 Box(
                     Modifier.weight(1f).heightIn(min = actionSize).padding(horizontal = 6.dp, vertical = 9.dp),
                     contentAlignment = Alignment.CenterStart,
@@ -854,7 +940,7 @@ fun OwnwardComposer(
                         color = ownwardColors.TextDim,
                     )
                 }
-                val sendEnabled = canSend && (input.isNotBlank() || pendingImages.isNotEmpty())
+                val sendEnabled = canSend && uploadingCount == 0 && (input.isNotBlank() || pendingImages.isNotEmpty() || pendingUploads.isNotEmpty())
                 val mode = when {
                     busy -> "busy"
                     running && onInterrupt != null && !sendEnabled -> "stop"

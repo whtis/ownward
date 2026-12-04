@@ -85,6 +85,12 @@ enum UploadLimits {
     }
 }
 
+/// /api/dev/messages 条件轮询结果：命中 304 跳过解码与状态对比
+enum DevMessagesResult: Sendable {
+    case notModified
+    case updated(AgentState, String?)
+}
+
 final class OwnwardClient: Sendable {
     let base: String          // 无尾斜杠
     let token: String
@@ -236,6 +242,23 @@ final class OwnwardClient: Sendable {
         let data = try await exec(makeRequest("/api/dev/messages?id=" + Self.enc(id) + (tail.map { "&tail=\($0)" } ?? "")))
         return try await Self.decodeOffMain(data)
     }
+
+    /// 条件轮询：带 If-None-Match，命中 304 免传输与解码
+    func devMessagesIfChanged(id: String, tail: Int? = nil, etag: String? = nil) async throws -> DevMessagesResult {
+        var req = makeRequest("/api/dev/messages?id=" + Self.enc(id) + (tail.map { "&tail=\($0)" } ?? ""))
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag, !etag.isEmpty { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw ApiError(code: -1, message: tr("无效响应", "Invalid response")) }
+        if http.statusCode == 304 { return .notModified }
+        guard (200..<300).contains(http.statusCode) else {
+            let errorCode = (try? JSONDecoder().decode(ErrorCodeBody.self, from: data))?.errorCode
+            throw ApiError(code: http.statusCode, message: failMessage(code: http.statusCode, body: data), errorCode: errorCode, body: data)
+        }
+        let state: AgentState = try await Self.decodeOffMain(data)
+        return .updated(state, http.value(forHTTPHeaderField: "ETag"))
+    }
+
     /// 长会话的响应有好几 MB：调用方是 @MainActor 的 store，普通 nonisolated async 会在主线程上解码（approachable concurrency），
     /// @concurrent 显式切到后台
     @concurrent private static func decodeOffMain<T: Decodable & Sendable>(_ data: Data) async throws -> T {
@@ -244,10 +267,20 @@ final class OwnwardClient: Sendable {
     }
     /// 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null）
     func usage() async throws -> ProvidersUsage { try await get("/api/usage") }
-    func devSend(id: String, text: String, images: [OutImage] = []) async throws -> OkMsg {
+    func devSend(id: String, text: String, images: [OutImage] = [], uploadScope: String? = nil, clientMutationId: String? = nil) async throws -> OkMsg {
         var body: [String: JSONValue] = ["id": .string(id), "text": .string(text)]
         if !images.isEmpty { body["images"] = Self.imagesJSON(images) }
+        if let uploadScope, !uploadScope.isEmpty { body["uploadScope"] = .string(uploadScope) }
+        if let clientMutationId, !clientMutationId.isEmpty { body["clientMutationId"] = .string(clientMutationId) }
         return try await post("/api/dev/send", body)
+    }
+
+    // MARK: - 仓库改动（改动抽屉页）
+    func repoStatus(id: String) async throws -> RepoStatus { try await get("/api/dev/repo?id=" + Self.enc(id)) }
+    func repoDiff(id: String) async throws -> RepoDiffResponse { try await get("/api/dev/repo/diff?id=" + Self.enc(id)) }
+    func repoTurns(id: String) async throws -> RepoTurnsResponse { try await get("/api/dev/repo/turns?id=" + Self.enc(id)) }
+    func repoTurnDiff(id: String, turn: String) async throws -> RepoDiffResponse {
+        try await get("/api/dev/repo/diff?id=" + Self.enc(id) + "&turn=" + Self.enc(turn))
     }
     func devInterrupt(id: String) async throws -> OkMsg { try await post("/api/dev/interrupt", ["id": .string(id)]) }
 

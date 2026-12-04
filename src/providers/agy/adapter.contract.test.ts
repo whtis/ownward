@@ -460,4 +460,46 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(JSON.stringify(payloads(data, e2))).toContain("denied-handled");
     } finally { client.close(); server.stop(); }
   });
+
+  test("noShell 会话被拒权后 agy 无正文立刻结束时，自动补发有界纠偏续跑并产出结论；持续撞限则透出 api_error", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded-abort.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      writeFileSync(join(data, "agent-tools", "guarded-loop.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+
+      // 1) Bash 被拒后 agy 立刻 end_turn 无正文 → adapter 补发纠偏 prompt，模型正常回话
+      await client.request("submit", startBody("abort-cmd", "ASK_PERM_ABORT_CMD", "guarded-abort"));
+      const e1 = await waitTerminal(client, "abort-cmd");
+      expect(e1.at(-1)?.type).toBe("completed");
+      expect(e1.some((e) => e.type === "approval-requested")).toBe(false);
+      expect(e1.some((e) => e.type === "provider-notice")).toBe(false);
+      const p1 = payloads(data, e1);
+      expect(p1.some((p) => p.role === "tool" && p.error === true)).toBe(true);
+      const recovered1 = p1.findLast((p) => p.role === "assistant" && typeof p.text === "string" && p.text.trim());
+      expect(recovered1?.text).toContain("【系统提示】");
+      expect(recovered1?.text).toContain("Bash");
+
+      // 2) 第三方 MCP（agy-fast）被拒后 agy 立刻 end_turn 无正文 → 同样自动纠偏
+      await client.request("submit", {
+        commandId: "abort-mcp", kind: "send-input", runId: "run-abort-mcp", sessionId: "guarded-abort", providerId: "agy",
+        input: JSON.stringify({ text: "ASK_PERM_ABORT_EXT_MCP", images: [] }),
+      });
+      const e2 = await waitTerminal(client, "abort-mcp");
+      expect(e2.at(-1)?.type).toBe("completed");
+      expect(e2.some((e) => e.type === "provider-notice")).toBe(false);
+      const recovered2 = payloads(data, e2).findLast((p) => p.role === "assistant" && typeof p.text === "string" && p.text.trim());
+      expect(recovered2?.text).toContain("mcp_agy-fast_fast_batch_search");
+
+      // 3) 纠偏达上限仍持续撞禁区且无正文 → 透出 api_error 指明被拦工具，避免吞成无结论
+      await client.request("submit", startBody("abort-loop", "ASK_PERM_ABORT_LOOP", "guarded-loop"));
+      const e3 = await waitTerminal(client, "abort-loop");
+      expect(e3.at(-1)?.type).toBe("completed");
+      const notices3 = payloads(data, e3.filter((e) => e.type === "provider-notice"));
+      expect(notices3).toHaveLength(1);
+      expect(notices3[0]).toMatchObject({ category: "api_error" });
+      expect(String(notices3[0].message)).toContain("Bash");
+      expect(String(notices3[0].message)).toContain("noShell");
+    } finally { client.close(); server.stop(); }
+  });
 });

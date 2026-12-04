@@ -299,6 +299,24 @@ export function RoutineReports() {
             sched,
             r.summary || (r.nextLabel ? t("下次 {0}", r.nextLabel) : ""),
           ].filter(Boolean).join(dot);
+          if (r.latestDraft) {
+            const ld = r.latestDraft;
+            return (
+              <div class="nx-td-ev nx-td-ev-shift" data-shift-status={r.status} key={r.id}>
+                <button type="button" class="nx-td-ev-shift-main" onClick={() => openRow(r)}>
+                  <span class="nx-td-ev-t">{r.status === "running" ? t("运行中") : r.whenLabel === "待跑" ? t("待跑") : r.whenLabel}</span>
+                  <div class="nx-td-ev-body">
+                    <div class="nx-td-ev-ti">
+                      <span>{r.name}</span>
+                      <span class="nx-td-shift-st" data-status={r.status}>{t(r.statusLabel)}</span>
+                    </div>
+                    <div class="nx-td-ev-me" data-err={r.status === "error" ? "true" : undefined}>{meta}</div>
+                  </div>
+                </button>
+                <button type="button" class="nx-btn sm ghost nx-td-ev-draft" onClick={() => void openReportDraft(ld.jobId, ld.date)}>{t("看草稿")}</button>
+              </div>
+            );
+          }
           return (
             <button type="button" class="nx-td-ev nx-td-ev-btn" data-shift-status={r.status} key={r.id} onClick={() => openRow(r)}>
               <span class="nx-td-ev-t">{r.status === "running" ? t("运行中") : r.whenLabel === "待跑" ? t("待跑") : r.whenLabel}</span>

@@ -295,10 +295,10 @@ struct ToolRunGroup: View {
             .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))
             .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(OW.outlineFaint, lineWidth: 1))
             .padding(.horizontal, 16).padding(.vertical, 4)
-            // 明细走原来的 ToolRow：每条仍可单独展开看完整输出，展开态的样子和没折叠时一模一样
+            // 明细走原来的 ToolRow：每条仍可单独展开看完整输出，出错条默认展开标红
             if open {
                 ForEach(Array(msgs.enumerated()), id: \.offset) { _, m in
-                    ToolRow(name: m.toolLabel, text: m.text)
+                    ToolRow(name: m.toolLabel, text: m.text, initiallyOpen: m.isToolError, isError: m.isToolError)
                 }
             }
         }
@@ -386,11 +386,12 @@ struct AuthedImage: View {
 struct ToolRow: View {
     let name: String
     let text: String
+    let isError: Bool
     @State private var open: Bool
 
     /// initiallyOpen：过程页里出错的单条默认展开（web ToolFrame 同口径）；其余默认收起
-    init(name: String, text: String, initiallyOpen: Bool = false) {
-        self.name = name; self.text = text
+    init(name: String, text: String, initiallyOpen: Bool = false, isError: Bool = false) {
+        self.name = name; self.text = text; self.isError = isError
         _open = State(initialValue: initiallyOpen)
     }
 
@@ -401,8 +402,8 @@ struct ToolRow: View {
                 withOWAnimation(.snappy(duration: 0.2)) { open.toggle() }
             } label: {
                 HStack(spacing: 6) {
-                    Text("⚙ \(name)").font(.owMono).foregroundStyle(OW.textDim)
-                    Text(firstLine).font(.owBodyS).foregroundStyle(OW.textDim.opacity(0.7)).lineLimit(1)
+                    Text("⚙ \(name)").font(.owMono).foregroundStyle(isError ? OW.danger : OW.textDim)
+                    Text(firstLine).font(.owBodyS).foregroundStyle(isError ? OW.danger.opacity(0.85) : OW.textDim.opacity(0.7)).lineLimit(1)
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
@@ -413,12 +414,13 @@ struct ToolRow: View {
             .copyOnLongPress(self.text)
             if open {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Text(text).font(.owMonoS).lineSpacing(4).padding(8).textSelection(.enabled)
+                    Text(text).font(.owMonoS).foregroundStyle(isError ? OW.danger : OW.text).lineSpacing(4).padding(8).textSelection(.enabled)
                 }
-                .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.xs))
+                .background(isError ? OW.danger.opacity(0.10) : OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.xs))
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 2)
+        .padding(.horizontal, 16).padding(.vertical, 3)
+        .background(isError ? OW.danger.opacity(0.06) : Color.clear)
     }
 }
 

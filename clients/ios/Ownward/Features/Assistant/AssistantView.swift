@@ -18,12 +18,12 @@ private struct AssistantDraftAttachments {
     var totalUploadBytes: Int64 { uploads.reduce(0) { $0 + $1.bytes } }
 }
 
-private enum FileReadOutcome: Sendable {
+enum FileReadOutcome: Sendable {
     case ok(name: String, data: Data)
     case fail(String)
 }
 
-private func readFileForUpload(url: URL, existingTotalBytes: Int64) async -> FileReadOutcome {
+func readFileForUpload(url: URL, existingTotalBytes: Int64) async -> FileReadOutcome {
     await Task.detached(priority: .userInitiated) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }

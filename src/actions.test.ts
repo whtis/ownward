@@ -175,6 +175,24 @@ test("sweepActions：清掉过期终态记录时一并删除其 stage 产物，�
   } finally { cleanup(); }
 });
 
+test("sweepActions：V4 自动收敛历史遗留的 open/snoozed routine:* 行动项，其余 open 保持不动", async () => {
+  const old = new Date(Date.now() - 8 * 86_400_000).toISOString();
+  const row = (id: string, state: string) =>
+    ({ id, kind: "decide", source: "dispatch", title: "晨会——草稿已备好", reason: "r", state, createdAt: old, updatedAt: old, ref: { url: "https://example.invalid/doc" } });
+  const { r, cleanup } = await runIsolated("ownward-actions-sweep-routine-", (mod) =>
+    `import{sweepActions,listActions}from ${mod};sweepActions();console.log(JSON.stringify({open:listActions(false),all:listActions(true)}))`,
+    (root) => writeFileSync(join(root, "actions.json"), JSON.stringify([
+      row("routine:standup:2026-11-10", "open"),
+      row("routine:owner:2026-11-16", "snoozed"),
+      row("lark:oc_keep", "open"),
+    ])));
+  try {
+    expect(r.open.map((a: any) => a.id)).toEqual(["lark:oc_keep"]);
+    expect(r.all.find((a: any) => a.id === "routine:standup:2026-11-10")).toMatchObject({ state: "resolved", resolution: "retired_v3_routine" });
+    expect(r.all.find((a: any) => a.id === "routine:owner:2026-11-16")).toMatchObject({ state: "resolved", resolution: "retired_v3_routine" });
+  } finally { cleanup(); }
+});
+
 test("/api/actions/state 批量端点：ids 优先、空/超量/坏 state 被挡、部分失效如实回报", async () => {
   const root = mkdtempSync(join(tmpdir(), "ownward-actions-api-"));
   try {

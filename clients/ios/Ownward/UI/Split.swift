@@ -109,3 +109,149 @@ func segmentStatus(_ seg: Segment) -> String {
     let parts = [seg.thinking > 0 ? tr("思考 \(seg.thinking) 次", "\(seg.thinking) thoughts") : "", seg.tools > 0 ? tr("\(seg.tools) 步", "\(seg.tools) steps") : ""].filter { !$0.isEmpty }
     return parts.isEmpty ? tr("没有过程", "No process") : parts.joined(separator: " · ")
 }
+
+struct SegmentSummary: Equatable, Sendable {
+    var thinking: Int
+    var tools: Int
+    var edits: Int
+    var durationMs: Int64
+    var errors: Int
+    var processCount: Int
+}
+
+func isFailureSystemMsgSplit(_ m: DevMsg) -> Bool {
+    guard m.role == "system" else { return false }
+    if m.name == "error" { return true }
+    guard m.name?.isEmpty ?? true else { return false }
+    return matches(m.text, #"^(⚠️|⛔|⌛)"#) || matches(m.text, #"本轮失败|进程退出 \(code -?\d+\)"#)
+}
+
+func bgWaiting(_ msgs: [DevMsg], turn: String?) -> Bool {
+    guard turn == "running", let last = msgs.last, last.role == "system" else { return false }
+    return last.text.hasPrefix("⏳") && last.text.contains(#"后台"#)
+}
+
+func segmentEdits(_ msgs: [DevMsg], seg: Segment) -> [String] {
+    var out: [String] = []
+    var seen: Set<String> = []
+    func add(_ raw: String) {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty, !s.hasPrefix("{"), seen.insert(s).inserted { out.append(s) }
+    }
+    for i in seg.process where i >= 0 && i < msgs.count {
+        let m = msgs[i]
+        guard m.role == "tool", !m.isToolError else { continue }
+        let name = m.name ?? ""
+        if matches(name, #"^(Edit|Write|MultiEdit|NotebookEdit)$"#) {
+            let first = m.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            add(first)
+        } else if name == #"✎ 文件"# {
+            for raw in m.text.split(separator: "\n", omittingEmptySubsequences: true) {
+                let cleaned = String(raw).replacingOccurrences(
+                    of: #"^\s*(add|added|create|created|update|updated|modify|modified|delete|deleted|remove|removed|rename|renamed)\s+"#,
+                    with: "",
+                    options: [.regularExpression, .caseInsensitive]
+                )
+                add(cleaned)
+            }
+        }
+    }
+    return out
+}
+
+func segmentDurationMs(_ seg: Segment, msgs: [DevMsg]) -> Int64 {
+    let all = seg.main + seg.process
+    guard let maxIdx = all.max(), seg.start >= 0, seg.start < msgs.count, maxIdx < msgs.count else { return 0 }
+    guard let a = TimeFormat.parse(msgs[seg.start].ts), let b = TimeFormat.parse(msgs[maxIdx].ts) else { return 0 }
+    let ms = Int64((b.timeIntervalSince(a) * 1000).rounded())
+    return ms >= 1000 ? ms : 0
+}
+
+func segmentSummary(_ seg: Segment, msgs: [DevMsg]) -> SegmentSummary {
+    SegmentSummary(
+        thinking: seg.thinking,
+        tools: seg.tools,
+        edits: segmentEdits(msgs, seg: seg).count,
+        durationMs: segmentDurationMs(seg, msgs: msgs),
+        errors: seg.errors,
+        processCount: seg.process.count
+    )
+}
+
+func latestErrors(_ segs: [Segment]) -> Int { segs.last?.errors ?? 0 }
+
+func liveNowDoing(plan: [PlanStep], lastProcessMsg: DevMsg?) -> String {
+    if let step = plan.first(where: { $0.status == "in_progress" })?.text.trimmingCharacters(in: .whitespacesAndNewlines), !step.isEmpty {
+        return String(step.prefix(48))
+    }
+    guard let m = lastProcessMsg else { return "" }
+    switch m.role {
+    case "tool":
+        let first = String((m.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first ?? "").trimmingCharacters(in: .whitespaces).prefix(36))
+        return [m.toolLabel, first].filter { !$0.isEmpty }.joined(separator: " ")
+    case "thinking":
+        return tr("思考中…", "Thinking…")
+    default:
+        return ""
+    }
+}
+
+// MARK: - 乐观发送 & 进程内会话快照缓存
+
+struct OptimisticSend: Identifiable, Equatable, Sendable {
+    let id: String
+    let text: String
+    var imageCount: Int = 0
+    var fileNames: [String] = []
+    var baseUserCount: Int = 0
+    var failedError: String? = nil
+}
+
+func reconcileOptimistic(_ pending: [OptimisticSend], serverMsgs: [DevMsg], queued: [QueuedView], omitted: Int = 0) -> [OptimisticSend] {
+    guard !pending.isEmpty else { return pending }
+    let totalUserCount = omitted + serverMsgs.filter { $0.role == "user" }.count
+    let recentUsers = serverMsgs.filter { $0.role == "user" }.suffix(6).map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let queuedTexts = queued.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return pending.filter { opt in
+        if opt.failedError != nil { return true }
+        let needle = opt.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !needle.isEmpty {
+            if recentUsers.contains(where: { $0 == needle || $0.hasPrefix(needle) }) { return false }
+            if queuedTexts.contains(where: { $0 == needle || $0.hasPrefix(needle) }) { return false }
+            return true
+        }
+        return totalUserCount <= opt.baseUserCount
+    }
+}
+
+struct CachedSessionSnapshot: Sendable {
+    var state: AgentState?
+    var detail: WorkItemDetailResponse?
+    var etag: String?
+    var tail: Int
+}
+
+@MainActor
+final class SessionSnapshotCache {
+    static let shared = SessionSnapshotCache()
+    private var order: [String] = []
+    private var map: [String: CachedSessionSnapshot] = [:]
+    private let maxEntries = 16
+
+    func get(_ taskId: String) -> CachedSessionSnapshot? {
+        guard let hit = map[taskId] else { return nil }
+        order.removeAll { $0 == taskId }
+        order.append(taskId)
+        return hit
+    }
+
+    func put(_ taskId: String, state: AgentState?, detail: WorkItemDetailResponse?, etag: String?, tail: Int) {
+        map[taskId] = CachedSessionSnapshot(state: state, detail: detail, etag: etag, tail: tail)
+        order.removeAll { $0 == taskId }
+        order.append(taskId)
+        while order.count > maxEntries {
+            let eldest = order.removeFirst()
+            map.removeValue(forKey: eldest)
+        }
+    }
+}

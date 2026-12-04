@@ -48,3 +48,73 @@ func askAnswerText(_ card: AssistantAskUser, _ picks: [AskPick], sep: String? = 
 
 /// 「提交」的回包是不是「这张卡已经答过了」（服务端 src/assistant.ts assistantSend 的 dup 分支，ok:true）：也算成功
 func askAlreadyAnswered(_ msg: String) -> Bool { msg.contains(#"已经答过了"#) }
+
+// MARK: - 会话内结构化提问卡（AskUserQuestion / ask_question）
+
+func isAskToolMsg(_ msg: DevMsg) -> Bool {
+    msg.role == "tool" && (msg.name == "AskUserQuestion" || msg.name == "ask_question")
+}
+
+private func isRejectedUserTurn(_ msgs: [DevMsg], userIndex: Int) -> Bool {
+    var hasProgress = false
+    var hasFailure = false
+    for k in (userIndex + 1)..<msgs.count {
+        let next = msgs[k]
+        if next.role == "user" { break }
+        if (next.role == "assistant" && !next.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || next.role == "thinking" || next.role == "tool" {
+            hasProgress = true
+        } else if isFailureSystemMsgSplit(next), next.text.range(of: #"后台任务 \S+ → (completed|success|succeeded|done)(?![A-Za-z0-9_-])"#, options: .regularExpression) == nil {
+            hasFailure = true
+        }
+    }
+    return !hasProgress && hasFailure
+}
+
+func resolveSessionAskAnswer(_ card: AssistantAskUser, msgs: [DevMsg], askIndex: Int) -> AskAnswer? {
+    if let ans = card.answer { return ans }
+    guard askIndex >= 0 && askIndex < msgs.count else { return nil }
+    for j in (askIndex + 1)..<msgs.count {
+        let m = msgs[j]
+        if m.role == "user", !isRejectedUserTurn(msgs, userIndex: j) {
+            return AskAnswer(msgId: "", ts: m.ts, picks: parseAskPicksFromText(card, text: m.text) ?? [])
+        }
+    }
+    for j in (askIndex + 1)..<msgs.count {
+        let m = msgs[j]
+        if m.role == "assistant", !m.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return AskAnswer(msgId: "", ts: m.ts, picks: [])
+        }
+        if m.role == "tool", m.name != "AskUserQuestion", m.name != "ask_question", m.name != "image" {
+            return AskAnswer(msgId: "", ts: m.ts, picks: [])
+        }
+    }
+    return nil
+}
+
+private func parseAskPicksFromText(_ card: AssistantAskUser, text: String) -> [AskPick]? {
+    let lines = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+    guard lines.count >= 2, lines[0] == #"我的选择："# || lines[0] == "My choices:" else { return nil }
+    let body = Array(lines.dropFirst())
+    guard body.count == card.questions.count else { return nil }
+    var picks: [AskPick] = []
+    for (i, q) in card.questions.enumerated() {
+        let prefix = "\(i + 1). \(q.question) → "
+        guard body[i].hasPrefix(prefix) else { return nil }
+        let rhs = String(body[i].dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        if rhs == #"没选，按默认"# || rhs == "No choice, use the default" || rhs == "Not chosen, go with the default" { continue }
+        let labels = q.options.map(\.label)
+        if q.multiSelect != true {
+            guard labels.contains(rhs) else { return nil }
+            picks.append(AskPick(id: q.id, labels: [rhs]))
+        } else {
+            let parts = rhs.components(separatedBy: #"、"#).flatMap { $0.components(separatedBy: ", ") }.map { $0.trimmingCharacters(in: .whitespaces) }
+            let matched = labels.filter { parts.contains($0) }
+            guard !matched.isEmpty else { return nil }
+            picks.append(AskPick(id: q.id, labels: matched))
+        }
+    }
+    return picks
+}

@@ -34,7 +34,7 @@ final class TodayStore {
 
     var visibleActions: [ActionItem] { todayActions(actions) }
     var activeShifts: [ShiftJobItem] { shifts.filter { $0.enabled } }
-    var pendingCount: Int { todayPendingCount(actions: actions, attention: attention) }
+    var pendingCount: Int { todayPendingCount(actions: actions, attention: attention, pendingDrafts: reportDrafts.filter { $0.status == "pending" }.count) }
     var failed: Bool { errors["actions"] != nil || errors["attention"] != nil }
     var isEmpty: Bool {
         loadedOnce && !failed && visibleActions.isEmpty && attention.isEmpty && reportDrafts.isEmpty && activeShifts.isEmpty
@@ -155,6 +155,7 @@ struct TodayView: View {
     @State private var shiftsExpanded = false
     @State private var activeDraft: ReportDraftDetail?
     @Environment(AppSettings.self) private var settings
+    @Environment(\.openURL) private var openURL
 
     init(
         client: OwnwardClient,
@@ -211,28 +212,74 @@ struct TodayView: View {
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(store.reportDrafts) { d in
-                            Button {
-                                Haptics.tap()
-                                openDraft(jobId: d.jobId, date: d.date)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 8) {
-                                        StatusDot(color: d.status == "writing" ? OW.accent : OW.warn)
-                                        Text(d.title).font(.owBodyS.weight(.semibold)).foregroundStyle(OW.text).lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        Text(d.status == "writing" ? tr("写入中…", "Writing…") : tr("待审", "Pending"))
-                                            .font(.owLabelS).foregroundStyle(d.status == "writing" ? OW.accent : OW.warn)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Button {
+                                    Haptics.tap()
+                                    openDraft(jobId: d.jobId, date: d.date)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 8) {
+                                            StatusDot(color: d.status == "writing" ? OW.accent : OW.warn)
+                                            Text(d.title).font(.owBodyS.weight(.semibold)).foregroundStyle(OW.text).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            Text(d.status == "writing" ? tr("写入中…", "Writing…") : tr("待审", "Pending"))
+                                                .font(.owLabelS).foregroundStyle(d.status == "writing" ? OW.accent : OW.warn)
+                                        }
+                                        if !d.diffSummary.isEmpty {
+                                            Text(d.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim).padding(.leading, 14)
+                                        }
+                                        if !d.preview.isEmpty {
+                                            Text(d.preview).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(3).padding(.leading, 14)
+                                        }
                                     }
-                                    if !d.diffSummary.isEmpty {
-                                        Text(d.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim).padding(.leading, 14)
-                                    }
-                                    if !d.preview.isEmpty {
-                                        Text(d.preview).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(3).padding(.leading, 14)
-                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .buttonStyle(.plain)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 14) {
+                                        Button(tr("看草稿", "View draft")) {
+                                            Haptics.tap()
+                                            openDraft(jobId: d.jobId, date: d.date)
+                                        }
+                                        .font(.owLabel.weight(.semibold))
+                                        .foregroundStyle(OW.accent)
+                                        .tapTarget()
+
+                                        if let s = d.docUrl, s.hasPrefix("http"), let u = URL(string: s) {
+                                            Button(tr("打开原文档", "Open doc")) {
+                                                Haptics.tap()
+                                                openURL(u)
+                                            }
+                                            .font(.owLabel)
+                                            .foregroundStyle(OW.textDim)
+                                            .tapTarget()
+                                        }
+
+                                        if d.status == "writing", let wid = d.writeTaskId, !wid.isEmpty {
+                                            Button(tr("查看写入任务", "View write task")) {
+                                                Haptics.tap()
+                                                openTask(wid)
+                                            }
+                                            .font(.owLabel)
+                                            .foregroundStyle(OW.textDim)
+                                            .tapTarget()
+                                        } else if let sid = d.sourceTaskId, !sid.isEmpty {
+                                            Button(tr("生成记录", "Source run")) {
+                                                Haptics.tap()
+                                                openTask(sid)
+                                            }
+                                            .font(.owLabel)
+                                            .foregroundStyle(OW.textDim)
+                                            .tapTarget()
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.leading, 14)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
                         }
                     }
                     .padding(.vertical, 4)
@@ -260,6 +307,9 @@ struct TodayView: View {
                                 targetTaskId: latestTaskId,
                                 onOpenTask: {
                                     if let tid = latestTaskId, !tid.isEmpty { openTask(tid) }
+                                },
+                                onOpenDraft: { jobId, date in
+                                    openDraft(jobId: jobId, date: date)
                                 },
                                 onRunNow: {
                                     Task {
@@ -503,6 +553,7 @@ private struct ShiftControlRow: View {
     let timezone: String?
     let targetTaskId: String?
     let onOpenTask: () -> Void
+    let onOpenDraft: (String, String) -> Void
     let onRunNow: () -> Void
 
     var body: some View {
@@ -562,6 +613,15 @@ private struct ShiftControlRow: View {
                 Text(meta)
                     .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                 Spacer(minLength: 4)
+                if let ld = shift.latestDraft, !ld.jobId.isEmpty, !ld.date.isEmpty {
+                    Button(tr("看草稿", "View draft")) {
+                        Haptics.tap()
+                        onOpenDraft(ld.jobId, ld.date)
+                    }
+                    .font(.owLabelS.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
                 Button(tr("立即运行", "Run now"), action: onRunNow)
                     .font(.owLabelS)
                     .buttonStyle(.bordered)
@@ -594,6 +654,7 @@ private struct ReportDraftSheet: View {
     @State private var confirmWrite = false
     @State private var feedback: String?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
     init(draft: ReportDraftDetail, client: OwnwardClient, openTask: @escaping (String) -> Void, onChanged: @escaping (String?) -> Void) {
         self.draft = draft; self.client = client; self.openTask = openTask; self.onChanged = onChanged
@@ -611,8 +672,26 @@ private struct ReportDraftSheet: View {
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
 
-                if !draft.diffSummary.isEmpty {
-                    Text(draft.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim).padding(.horizontal)
+                if !draft.diffSummary.isEmpty || (draft.docUrl?.hasPrefix("http") == true) || !(draft.sourceTaskId ?? "").isEmpty {
+                    HStack(spacing: 12) {
+                        if !draft.diffSummary.isEmpty {
+                            Text(draft.diffSummary).font(.owLabelS).foregroundStyle(OW.textDim)
+                        }
+                        Spacer(minLength: 4)
+                        if let s = draft.docUrl, s.hasPrefix("http"), let u = URL(string: s) {
+                            Button(tr("原文档", "Doc")) { openURL(u) }
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.accent)
+                                .buttonStyle(.plain)
+                        }
+                        if let sid = draft.sourceTaskId, !sid.isEmpty {
+                            Button(tr("生成记录", "Source run")) { openTask(sid) }
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.textDim)
+                                .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal)
                 }
                 if let feedback {
                     Text(feedback).font(.owLabelS).foregroundStyle(OW.warn).padding(.horizontal)
@@ -624,9 +703,7 @@ private struct ReportDraftSheet: View {
                         .padding(.horizontal, 12)
                 } else {
                     ScrollView {
-                        Text(text)
-                            .font(.owBodyS)
-                            .foregroundStyle(OW.text)
+                        MarkdownText(text: text)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                             .padding(.horizontal)

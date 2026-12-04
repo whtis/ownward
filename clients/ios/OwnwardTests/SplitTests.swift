@@ -191,4 +191,30 @@ struct SplitTests {
         #expect(segmentStatus(segs[0]) == "1 步")
         #expect(segmentStatus(splitConversation(msgs, running: true)[1]) == "进行中")
     }
+
+    @Test func 段摘要_改文件统计与乐观消息收敛() {
+        let msgs = [
+            DevMsg(role: "user", text: "一", ts: "2026-12-05T01:00:00.000Z"),
+            DevMsg(role: "tool", text: "src/a.ts", name: "Edit", ts: "2026-12-05T01:00:10.000Z"),
+            DevMsg(role: "assistant", text: "好", ts: "2026-12-05T01:00:45.000Z"),
+            DevMsg(role: "user", text: "二", ts: "2026-12-05T01:01:00.000Z"),
+            DevMsg(role: "tool", text: "update src/b.ts\nadd src/c.ts", name: "✎ 文件"),
+            DevMsg(role: "assistant", text: "改好", ts: "2026-12-05T01:01:12.000Z"),
+        ]
+        let segs = splitConversation(msgs)
+        let sum0 = segmentSummary(segs[0], msgs: msgs)
+        #expect(sum0.tools == 1)
+        #expect(sum0.edits == 1)
+        #expect(sum0.durationMs == 45_000)
+        #expect(segmentEdits(msgs, seg: segs[1]) == ["src/b.ts", "src/c.ts"])
+        #expect(latestErrors(segs) == 0)
+
+        let opts = [
+            OptimisticSend(id: "1", text: "二", baseUserCount: 1),
+            OptimisticSend(id: "2", text: "还在路上", baseUserCount: 2),
+            OptimisticSend(id: "3", text: "失败保留", baseUserCount: 2, failedError: "timeout"),
+        ]
+        let left = reconcileOptimistic(opts, serverMsgs: msgs, queued: [])
+        #expect(left.map(\.id) == ["2", "3"])
+    }
 }

@@ -396,6 +396,7 @@ async function main() {
   setInterval(() => { import("./dispatch.ts").then((m) => m.sweepTaskTitles().catch(() => {})); }, 300_000);
   setTimeout(() => { import("./dispatch.ts").then((m) => m.sweepTaskTitles().catch(() => {})); }, 15_000);
 
+  sweepActions();
   setInterval(sweepActions, 60_000);
   const hbMs = (cfg.heartbeat.intervalMin || 45) * 60_000;
   if (!staging) {

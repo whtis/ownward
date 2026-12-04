@@ -29,12 +29,14 @@ class TodayModelTest {
         assertFalse(isTaskClass("evolve:20261104-ab"))
     }
 
-    @Test fun `只留 open snoozed、去掉任务类；approve 排前面，其余保持服务端顺序`() {
+    @Test fun `只留 open snoozed、去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序`() {
         val list = listOf(
-            A("a1"), A("perm:t:1", kind = "approve"), A("a2", state = "resolved"), A("a3", state = "snoozed"),
+            A("a1"), A("perm:t:1", kind = "approve"), A("routine:standup:2026-11-10", kind = "decide"), A("a2", state = "resolved"), A("a3", state = "snoozed"),
             A("evolve:t", kind = "approve"), A("pipeline:t", kind = "review"), A("a4", state = "dismissed"), A("a5"),
         )
         assertEquals(listOf("evolve:t", "a1", "a3", "a5"), todayActions(list).map { it.id })
+        assertTrue(isLegacyRoutine("routine:standup:2026-11-10"))
+        assertFalse(isLegacyRoutine("lark:oc_1"))
     }
 
     @Test fun `行动项状态的请求体：ids 数组 + state + 暂缓 120 分钟；单卡用 id`() {
@@ -99,9 +101,10 @@ class TodayModelTest {
     // ---- 页头（移动端的一列：问候 + 「N 件待办」，口径 = web TodayPage 主栏计数 open + attention） ----
     @Test fun `页头问候按钟点、N 件待办 = 行动项 + 运行关注`() {
         assertEquals(listOf("夜深了", "早上好", "中午好", "下午好", "晚上好"), listOf(4, 5, 11, 14, 18).map(::hello))
-        val actions = listOf(A("a1"), A("perm:t:1", kind = "approve"), A("a2", state = "resolved"))
+        val actions = listOf(A("a1"), A("perm:t:1", kind = "approve"), A("routine:standup:2026-11-10", kind = "decide"), A("a2", state = "resolved"))
         val attention = listOf(AttentionItem(taskId = "t1", kind = "stuck"))
         assertEquals(2, todayPendingCount(actions, attention))
+        assertEquals(3, todayPendingCount(actions, attention, pendingDrafts = 1))
         assertEquals(0, todayPendingCount(emptyList(), emptyList()))
         // 时区按 daemon 的：09:00Z 在上海是 17 点
         assertEquals(17, hourIn(java.time.Instant.parse("2026-11-04T09:00:00Z").toEpochMilli(), "Asia/Shanghai"))

@@ -2,8 +2,10 @@ package ai.ownward.app.ui
 
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.background
@@ -104,7 +106,7 @@ private class TodayState {
  * V4「今日」：页头问候 + 「N 件待办」（口径 = web TodayPage 主栏计数，todayPendingCount），
  * 区块：会议条 → agent 状态 → 待你审的草稿 → 定时任务（仅生效 Shift，带完成状态且可点进最近一次运行）→ 行动卡 → 本周目标 → 项目健康。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TodayScreen(
     client: OwnwardClient,
@@ -223,6 +225,7 @@ fun TodayScreen(
                             TodayCapsule(
                                 actions = st.actions,
                                 attention = st.attention,
+                                pendingDrafts = st.reportDrafts.count { it.status == "pending" },
                                 errors = st.errors,
                                 loadedOnce = st.loadedOnce,
                                 offline = st.offline,
@@ -260,8 +263,32 @@ fun TodayScreen(
                 bottom = LocalBottomBarPadding.current + 16.dp,
             ),
         ) {
-            item { TodayGreeting(st.actions, st.attention, st.loadedOnce, st.timezone) }
+            item { TodayGreeting(st.actions, st.attention, st.reportDrafts.count { it.status == "pending" }, st.loadedOnce, st.timezone) }
             item { ErrorBanner(st.error) }
+            if (st.activeDraft == null && !st.draftFeedback.isNullOrBlank()) {
+                item(key = "draft-feedback") {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ownwardColors.Warn.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                st.draftFeedback.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ownwardColors.Warn,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { st.draftFeedback = null }) {
+                                Text(tr("知道了", "Dismiss"), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
 
             if (st.meetings.isNotEmpty()) item { MeetingStrip(st.meetings) }
 
@@ -318,9 +345,14 @@ fun TodayScreen(
                                     modifier = Modifier.padding(start = 16.dp),
                                 )
                             }
-                            Row(Modifier.padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FlowRow(Modifier.padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(onClick = { openDraft(d.jobId, d.date) }) {
-                                    Text(tr("预览 / 编辑", "Preview / Edit"), style = MaterialTheme.typography.labelSmall)
+                                    Text(tr("看草稿", "View draft"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                }
+                                d.docUrl?.takeIf { it.startsWith("http") }?.let { url ->
+                                    TextButton(onClick = { runCatching { uriHandler.openUri(url) } }) {
+                                        Text(tr("打开原文档", "Open doc"), style = MaterialTheme.typography.labelSmall)
+                                    }
                                 }
                                 if (d.status == "writing" && !d.writeTaskId.isNullOrBlank()) {
                                     TextButton(onClick = { onOpenTask(d.writeTaskId) }) {
@@ -435,6 +467,14 @@ fun TodayScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
+                                sh.latestDraft?.takeIf { it.jobId.isNotBlank() && it.date.isNotBlank() }?.let { ld ->
+                                    TextButton(
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        onClick = { openDraft(ld.jobId, ld.date) },
+                                    ) {
+                                        Text(tr("看草稿", "View draft"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                                 TextButton(
                                     enabled = !busy && !isRunning,
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
@@ -577,11 +617,12 @@ fun TodayScreen(
                             minLines = 8,
                         )
                     } else {
-                        Text(
-                            st.draftEditText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                        SelectionContainer {
+                            MarkdownText(
+                                st.draftEditText,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                     st.draftFeedback?.let { fb ->
                         Text(fb, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
@@ -727,6 +768,7 @@ private fun formatShiftSchedule(sh: ShiftJobItem): String = when (sh.schedule.ki
 private fun TodayCapsule(
     actions: List<Action>,
     attention: List<AttentionItem>,
+    pendingDrafts: Int,
     errors: Map<String, String>,
     loadedOnce: Boolean,
     offline: Boolean,
@@ -741,7 +783,7 @@ private fun TodayCapsule(
         text = tr("加载中", "Loading")
         color = MaterialTheme.colorScheme.onSurfaceVariant
     } else {
-        val n = todayPendingCount(actions, attention)
+        val n = todayPendingCount(actions, attention, pendingDrafts)
         text = if (n > 0) tr("$n 件待办", "$n to do") else if (errors.isNotEmpty()) tr("部分未加载", "Partly not loaded") else tr("都处理完了", "All caught up")
         color = when {
             attention.any { it.kind == "stuck" } -> ownwardColors.Danger
@@ -780,11 +822,11 @@ private fun TodayCapsule(
 
 /** 问候 + 日期，按 daemon 时区（/api/state.timezone），不按手机本地 */
 @Composable
-private fun TodayGreeting(actions: List<Action>, attention: List<AttentionItem>, loadedOnce: Boolean, timezone: String?) {
+private fun TodayGreeting(actions: List<Action>, attention: List<AttentionItem>, pendingDrafts: Int, loadedOnce: Boolean, timezone: String?) {
     val now = System.currentTimeMillis()
     val zone = runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull() ?: java.time.ZoneId.systemDefault()
     val date = java.time.format.DateTimeFormatter.ofPattern(tr("M月d日 EEE", "EEE, MMM d"), UiLang.locale).format(java.time.Instant.ofEpochMilli(now).atZone(zone))
-    val n = if (loadedOnce) todayPendingCount(actions, attention) else null
+    val n = if (loadedOnce) todayPendingCount(actions, attention, pendingDrafts) else null
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
         Text(hello(hourIn(now, timezone)) + tr("，", ", ") + date, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         if (n != null) Text(

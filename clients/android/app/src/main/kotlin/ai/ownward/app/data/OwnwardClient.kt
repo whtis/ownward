@@ -28,6 +28,12 @@ import okhttp3.sse.EventSources
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/** /api/dev/messages 条件轮询结果：304 免传输与 JSON 解码 */
+sealed class DevMessagesResult {
+    data object NotModified : DevMessagesResult()
+    data class Updated(val state: AgentState, val etag: String?) : DevMessagesResult()
+}
+
 /** body：失败体原文（409 DECISION_ALREADY_SETTLED 带当时那条 decision，调用方按需再解） */
 class ApiException(val code: Int, message: String, val errorCode: String? = null, val body: String = "") : IOException(message)
 
@@ -178,7 +184,34 @@ class OwnwardClient(
     suspend fun devMessages(id: String, tail: Int? = null): AgentState =
         get("/api/dev/messages?id=" + id.urlEnc() + (if (tail != null) "&tail=$tail" else ""))
 
-    suspend fun devSend(id: String, text: String, images: List<OutImage> = emptyList()): OkMsg =
+    /** 条件轮询：带 If-None-Match，命中 304 跳过解码；旧 daemon 不带 ETag 时正常回 Updated(state, null) */
+    suspend fun devMessagesIfChanged(id: String, tail: Int? = null, etag: String? = null): DevMessagesResult {
+        val path = "/api/dev/messages?id=" + id.urlEnc() + (if (tail != null) "&tail=$tail" else "")
+        val rb = req(path).apply { if (!etag.isNullOrBlank()) header("If-None-Match", etag) }
+        val pair = withContext(Dispatchers.IO) {
+            http.newCall(rb.build()).execute().use { resp ->
+                if (resp.code == 304) return@withContext null
+                val body = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    val errorCode = runCatching {
+                        AppJson.parseToJsonElement(body).jsonObject["errorCode"]?.jsonPrimitive?.content
+                    }.getOrNull()
+                    throw ApiException(resp.code, failMsg(resp.code, body), errorCode, body)
+                }
+                body to resp.header("ETag")
+            }
+        } ?: return DevMessagesResult.NotModified
+        val state = withContext(Dispatchers.Default) { AppJson.decodeFromString<AgentState>(pair.first) }
+        return DevMessagesResult.Updated(state, pair.second)
+    }
+
+    suspend fun devSend(
+        id: String,
+        text: String,
+        images: List<OutImage> = emptyList(),
+        uploadScope: String? = null,
+        clientMutationId: String? = null,
+    ): OkMsg =
         post("/api/dev/send", buildJsonObject {
             put("id", id); put("text", text)
             if (images.isNotEmpty()) put("images", buildJsonArray {
@@ -186,7 +219,16 @@ class OwnwardClient(
                     add(buildJsonObject { put("media_type", img.media_type); put("data", img.data) })
                 }
             })
+            if (!uploadScope.isNullOrBlank()) put("uploadScope", uploadScope)
+            if (!clientMutationId.isNullOrBlank()) put("clientMutationId", clientMutationId)
         })
+
+    // ---- 仓库改动（改动抽屉页） ----
+    suspend fun repoStatus(id: String): RepoStatus = get("/api/dev/repo?id=" + id.urlEnc())
+    suspend fun repoDiff(id: String): RepoDiffResponse = get("/api/dev/repo/diff?id=" + id.urlEnc())
+    suspend fun repoTurns(id: String): RepoTurnsResponse = get("/api/dev/repo/turns?id=" + id.urlEnc())
+    suspend fun repoTurnDiff(id: String, turn: String): RepoDiffResponse =
+        get("/api/dev/repo/diff?id=" + id.urlEnc() + "&turn=" + turn.urlEnc())
 
     suspend fun devInterrupt(id: String): OkMsg =
         post("/api/dev/interrupt", buildJsonObject { put("id", id) })

@@ -370,12 +370,30 @@ struct RecentSession: Decodable, Sendable, Equatable, Identifiable {
     var automated: Bool? = nil
 }
 
+struct ToolVerify: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var label: String
+    @Defaulted var scope: String
+    var ok: Bool?
+}
+
 struct DevMsg: Decodable, Sendable, Equatable, Hashable {
     var role: String                 // user | assistant | tool | system | thinking
     @Defaulted var text: String
     var name: String?                // name="image" 的 tool 消息 = 图片行
     @Defaulted var ts: String
     var images: [String]?            // /api/agent-image/... 绝对路径
+    var askUser: AssistantAskUser?   // 会话内 AskUserQuestion / ask_question 结构化提问卡
+    var verify: ToolVerify?
+
+    init(role: String, text: String = "", name: String? = nil, ts: String = "", images: [String]? = nil, askUser: AssistantAskUser? = nil, verify: ToolVerify? = nil) {
+        self.role = role
+        self._text = Defaulted(wrappedValue: text)
+        self.name = name
+        self._ts = Defaulted(wrappedValue: ts)
+        self.images = images
+        self.askUser = askUser
+        self.verify = verify
+    }
 }
 
 /// 会话 DTO 的 pending[] 元素（src/contract/decisions.ts SessionPendingApproval）：Runner 投影的旧形状 + Decision 的身份与策略判断。
@@ -936,6 +954,7 @@ struct AgentState: Decodable, Sendable, Equatable {
     // 会话审批档位（kernel/approval）：ask | never | all-access；老 daemon 不下发 = nil（不显示档位）
     var approvalMode: String?
     @Defaulted var fullAccess: Bool
+    @Defaulted var cwd: String
 
     var isRunning: Bool { turn == "running" }
     var canInput: Bool { control == "ownward" && operability != "read-only" }
@@ -1374,6 +1393,14 @@ struct ShiftRunLogSpec: Decodable, Sendable, Equatable {
     var error: String?
 }
 
+struct ShiftLatestDraft: Decodable, Sendable, Equatable {
+    @Defaulted var jobId: String
+    @Defaulted var date: String
+    @Defaulted var title: String
+    @Defaulted var status: String
+    var docUrl: String?
+}
+
 struct ShiftJobItem: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var id: String
     @Defaulted var name: String
@@ -1386,6 +1413,7 @@ struct ShiftJobItem: Decodable, Sendable, Equatable, Identifiable {
     var model: String?
     @Defaulted var state: ShiftRuntimeStateSpec
     @Defaulted var recentRuns: [ShiftRunLogSpec]
+    var latestDraft: ShiftLatestDraft?
 }
 
 struct ShiftsListResponse: Decodable, Sendable, Equatable {
@@ -1450,4 +1478,59 @@ struct ReportDraftActionResponse: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var msg: String
     var taskId: String?
+}
+
+struct RepoPr: Decodable, Sendable, Equatable {
+    @Defaulted var number: Int
+    @Defaulted var state: String
+    @Defaulted var url: String
+    @Defaulted var isDraft: Bool
+    @Defaulted var title: String
+}
+
+struct RepoStatus: Decodable, Sendable, Equatable {
+    @Defaulted var branch: String
+    @Defaulted var dirty: Int
+    @Defaulted var ahead: Int
+    @Defaulted var behind: Int
+    @Defaulted var statusShort: String
+    @Defaulted var diffStat: String
+    @Defaulted var recentLog: String
+    @Defaulted var isWorktree: Bool
+    var gitOk: Bool?
+    var upstream: Bool?
+    var pr: RepoPr?
+}
+
+struct RepoDiffResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var text: String
+    @Defaulted var msg: String
+    @Defaulted var truncated: Bool
+}
+
+struct TurnFile: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var path: String
+    @Defaulted var add: Int
+    @Defaulted var del: Int
+    @Defaulted var status: String
+}
+
+struct TurnSummary: Decodable, Sendable, Equatable, Identifiable {
+    @Defaulted var n: Int
+    @Defaulted var commandId: String
+    @Defaulted var startedAt: String
+    var endedAt: String?
+    @Defaulted var files: [TurnFile]
+    @Defaulted var add: Int
+    @Defaulted var del: Int
+    @Defaulted var complete: Bool
+    var unavailable: String?
+    var id: String { commandId.isEmpty ? "turn-\(n)" : commandId }
+}
+
+struct RepoTurnsResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var turns: [TurnSummary]
+    @Defaulted var msg: String
 }

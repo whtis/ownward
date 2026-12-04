@@ -78,6 +78,50 @@ struct AskUserCard: View {
     private var hint: some View { Text(tr("也可以点「接着这件事说」补充回答", "Or tap “Follow up” below to reply freely")).caption() }
 }
 
+/// 会话内结构化提问卡（AskUserQuestion / ask_question，与 Android SessionAskCard / Web AskUserCard 同口径）
+struct SessionAskCard: View {
+    let card: AssistantAskUser
+    let msgs: [DevMsg]
+    let askIndex: Int
+    let readOnly: Bool
+    var onSubmit: ((String) async -> Bool)? = nil
+    @State private var picks: [String: [String]]
+    @State private var sending = false
+    @State private var sent = false
+
+    init(card: AssistantAskUser, msgs: [DevMsg], askIndex: Int, readOnly: Bool, onSubmit: ((String) async -> Bool)? = nil) {
+        self.card = card; self.msgs = msgs; self.askIndex = askIndex; self.readOnly = readOnly; self.onSubmit = onSubmit
+        _picks = State(initialValue: askInitialPicks(card))
+    }
+
+    var body: some View {
+        let resolvedAnswer = resolveSessionAskAnswer(card, msgs: msgs, askIndex: askIndex)
+        var resolvedCard = card
+        if let resolvedAnswer { resolvedCard.answer = resolvedAnswer }
+        return AskUserCard(
+            card: resolvedCard,
+            picks: picks,
+            sending: sending,
+            sent: sent || readOnly,
+            toggle: { q, label in
+                guard !readOnly else { return }
+                picks[q.id] = askToggle(q, picks[q.id] ?? [], label)
+            },
+            submit: {
+                guard !readOnly, !sending, !sent, let onSubmit else { return }
+                let list = askPickList(card, picks)
+                let text = askAnswerText(card, list)
+                sending = true
+                Task {
+                    let ok = await onSubmit(text)
+                    sending = false
+                    if ok { sent = true }
+                }
+            }
+        )
+    }
+}
+
 private struct AskOptionButton: View {
     let o: AskUserOption
     let multi: Bool

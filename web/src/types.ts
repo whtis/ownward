@@ -295,6 +295,13 @@ export interface TodayShiftRunView {
   summary?: string;
   error?: string;
 }
+export interface ShiftLatestDraftView {
+  jobId: string;
+  date: string;
+  title: string;
+  status: ReportDraftSummaryView["status"];
+  docUrl?: string;
+}
 export interface TodayShiftView {
   id: string;
   name: string;
@@ -319,6 +326,7 @@ export interface TodayShiftView {
     consecutiveErrors: number;
   };
   recentRuns?: TodayShiftRunView[];
+  latestDraft?: ShiftLatestDraftView;
 }
 /** GET /api/report-drafts 的待审报告草稿摘要与详情 */
 export interface ReportDraftSummaryView {

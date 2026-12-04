@@ -19,9 +19,9 @@ describe("行动项：审批类不进今日", () => {
     expect(isTaskClass({ id: "lark:oc_1" })).toBe(false);
     expect(isTaskClass({ id: "evolve:20261104-ab" })).toBe(false);
   });
-  test("只留 open / snoozed、去掉任务类；approve 排前面，其余保持服务端顺序", () => {
+  test("只留 open / snoozed、去掉任务类与旧 routine 行动项；approve 排前面，其余保持服务端顺序", () => {
     const list = [
-      A({ id: "a1" }), A({ id: "perm:t:1", kind: "approve" }), A({ id: "a2", state: "resolved" }), A({ id: "a3", state: "snoozed" }),
+      A({ id: "a1" }), A({ id: "perm:t:1", kind: "approve" }), A({ id: "routine:standup:2026-11-10", kind: "decide" }), A({ id: "a2", state: "resolved" }), A({ id: "a3", state: "snoozed" }),
       A({ id: "evolve:t", kind: "approve" }), A({ id: "a4", state: "dismissed" }), A({ id: "a5" }),
     ];
     expect(todayActions(list).map((a) => a.id)).toEqual(["evolve:t", "a1", "a3", "a5"]);
@@ -332,6 +332,7 @@ describe("今日 · 生效定时任务（activeShiftRows）", () => {
         schedule: { kind: "cron", expr: "0 2 * * *" }, prompt: "", sessionTarget: "isolated", delivery: "announce",
         state: { nextRunAtMs: now + 3600_000, lastRunAtMs: Date.parse("2026-12-04T02:05:00Z"), lastStatus: "ok", consecutiveErrors: 0 },
         recentRuns: [{ runAt: "2026-12-04T02:00:00Z", scheduledFor: "2026-12-04T02:00:00Z", endedAt: "2026-12-04T02:05:00Z", taskId: "t-today", status: "ok", summary: "### 完成今日归档" }],
+        latestDraft: { jobId: "done-today", date: "2026-12-03", title: "日会周表草稿 · 2026-12-03", status: "skipped" },
       },
       {
         id: "running-1", name: "前沿跟踪", enabled: true, roleName: "教员",
@@ -355,5 +356,6 @@ describe("今日 · 生效定时任务（activeShiftRows）", () => {
     expect(rows[2]?.summary).toBe("完成今日归档");
     expect(rows[2]?.scheduleLabel).toBe("每天 {0}");
     expect(rows[2]?.scheduleArgs).toEqual(["02:00"]);
+    expect(rows[2]?.latestDraft?.date).toBe("2026-12-03");
   });
 });

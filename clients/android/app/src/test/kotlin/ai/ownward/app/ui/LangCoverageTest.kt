@@ -32,6 +32,15 @@ class LangCoverageTest {
                 "、",                                             // parseAskPicksFromText：解析多选分隔符
                 "我的选择：",                                     // parseAskPicksFromText：解析客户端已发出的中文回答前缀
             ),
+            "Split.kt" to setOf(
+                """后台任务 \\S+ → (completed|success|succeeded|done)(?![A-Za-z0-9_-])""", // splitConversation：排除后台完成通知
+                """本轮失败|进程退出 \\(code -?\\d+\\)""",                                // splitConversation：legacy 失败系统消息
+                "✎ 文件",                                                                  // segmentEdits：Codex 文件编辑工具名
+                "后台",                                                                    // bgWaiting：匹配 runner 后台等待系统消息
+            ),
+            "DiffModel.kt" to setOf(
+                "=== 未跟踪的新文件 ===",                                                   // parseUnifiedDiff：匹配服务端 repoDiff 分段头
+            ),
         )
 
         /** V3 之前的旧页面，还没收进词典：文件名 → 最多允许的未翻字面量条数（只许往下调） */

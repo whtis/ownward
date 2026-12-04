@@ -1,10 +1,10 @@
-// 一件事页：头部（原话标题、谁 · 任务号 · 开始时间、一句状态、审批档位）+ 分段 结论 / 对话 / 过程。
-// - 对话：消息流（连续工具调用折成一组）+ 计划条/stale 提示 + 审批卡 + composer（Stop/中断、排队消息可撤回、斜杠命令补全、图片）+ 接管租约；
-// - 结论：GET /api/work/items/:id（ConclusionView）；过程：一次一轮的工具流（ProcessView）；
-// - (i) 信息面板：会话配置 / 接力 / 谱系 + 「审批」一节（档位、本任务记住的规则、最近 10 条已决定）。
-// 不流式（服务端按轮询给 partial），partial 走打字机平滑吐字。深链 ownward://decision/… 进来滚到那张审批卡。
+// 统一单流会话页（对齐 Web W18 与 Android TaskDetailScreen）：
+// - 移除「结论 / 对话 / 过程」三段切换，主对话流只展示每段输入与输出 + 轻量「过程 ›」入口；
+// - 单行精简顶栏（点击副标题切引擎三元组）+ 统一底部抽屉（过程 / 改动 / 任务）；
+// - 待处理审批常驻底部请求坞（不再混进滚动流）；支持图片与文件附件上传、乐观发送、进程内快照缓存与 ETag 304 轮询。
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 
 @MainActor @Observable
 final class TaskSessionStore {
@@ -12,47 +12,85 @@ final class TaskSessionStore {
     let taskId: String
     var state: AgentState?
     var error: String?
-    /// 一次性提示（撤回失败等）。不能挂在 error 上：轮询 2.5s 一轮、refresh 成功就把 error 清空，
-    /// 挂上去的提示活不过一次轮询，根本来不及读
+    /// 一次性提示（撤回失败等），不随轮询清空
     var notice: String?
-    /// 每张审批卡的状态（按 requestId）：nextPhase 推进，409 已收敛 = 「已在别处处理」
+    /// 每张审批卡的状态（按 requestId）
     var phases: [String: CardPhase] = [:]
     var allowFullAccess = false
-    /// 线程卡进来：这一问在会话全量消息里的下标（GET /api/work/items/:id 的 thread.fromOrd）；定位完置 nil
+    /// 线程卡进来：这一问在会话全量消息里的下标
     var focusOrd: Int?
     var focusId: Int?
     var sending = false
-    /// 每次向服务端要最后多少条；长会话（几千条、好几 MB）整份轮询会拖垮解码与比对。「加载更早」每次多要一页
     static let msgPage = 400
     var msgTail = TaskSessionStore.msgPage
-    /// 折叠好的会话流：只在 state 变了时算一次。放在 body 里算的话，打字机 16ms 一跳就整份重折一遍
-    private(set) var feed: [FeedItem] = []
+    /// 预计算的分段与摘要：只在 state 变了时算一次，绝不放在 body 里每次重绘重算
+    private(set) var segs: [Segment] = []
+    private(set) var summaries: [Int: SegmentSummary] = [:]
+    private(set) var recentErrors: Int = 0
     let partial = TypewriterBuffer()
-    /// 各家订阅额度：独立于会话状态，60s 才问一次（服务端也缓存 60s），拿不到就保留上一份
+    /// 乐观发送中的本地消息
+    var optimisticSends: [OptimisticSend] = []
+    /// 主动滚到底计数（乐观发送时递增）
+    var scrollToBottomTrigger = 0
+    /// 各家订阅额度（60s 刷新一次）
     var usage: ProvidersUsage?
     private var usageAt: Date?
-    /// 一件事的投影（头部 + 结论）：GET /api/work/items/:id，线程卡用 `任务号#n`
+    /// 一件事的投影（头部标题 / 标已读 / 线程定位）
     var detail: WorkItemDetailResponse?
     var detailError: String?
     var markingSeen = false
     var timezone: String?
     let detailId: String
-    /// 深链要滚到的那张审批卡（requestId）；找到或确认不在了就置 nil
+    /// 深链要优先展示的那张审批卡（requestId）
     var focusRequestId: String?
-    /// 信息面板「审批」一节：本任务记住的规则、最近 10 条已决定
+    /// 任务抽屉「审批」一节
     var rules: [ApprovalRuleView] = []
     var decided: [Decision] = []
     var approvalInfoError: String?
+    /// ETag 条件轮询（304 跳过传输与解码）
+    private var etag: String?
 
     init(client: OwnwardClient, taskId: String, threadIndex: Int? = nil, focusRequestId: String? = nil) {
-        self.client = client; self.taskId = taskId
+        self.client = client
+        self.taskId = taskId
         self.detailId = threadIndex.map { "\(taskId)#\($0)" } ?? taskId
         self.focusRequestId = focusRequestId
+        if let hit = SessionSnapshotCache.shared.get(taskId) {
+            self.state = hit.state
+            self.detail = hit.detail
+            self.etag = hit.etag
+            self.msgTail = hit.tail
+            recomputeDerived()
+        }
+    }
+
+    private func recomputeDerived() {
+        guard let s = state else {
+            segs = []; summaries = [:]; recentErrors = 0; return
+        }
+        let running = s.isRunning
+        let paused = running && (!s.pending.isEmpty || bgWaiting(s.messages, turn: s.turn))
+        let nextSegs = splitConversation(s.messages, running: running, paused: paused)
+        var nextSums: [Int: SegmentSummary] = [:]
+        for seg in nextSegs where !seg.process.isEmpty {
+            nextSums[seg.start] = segmentSummary(seg, msgs: s.messages)
+        }
+        segs = nextSegs
+        summaries = nextSums
+        recentErrors = latestErrors(nextSegs)
     }
 
     func refreshDetail() async {
-        do { detail = try await client.workItemDetail(id: detailId); detailError = nil }
-        catch { detailError = error.userMessage }
+        do {
+            let next = try await client.workItemDetail(id: detailId)
+            if next != detail {
+                detail = next
+                SessionSnapshotCache.shared.put(taskId, state: state, detail: next, etag: etag, tail: msgTail)
+            }
+            detailError = nil
+        } catch {
+            detailError = error.userMessage
+        }
     }
 
     func markSeen() async {
@@ -72,7 +110,6 @@ final class TaskSessionStore {
         await refreshDetail()
     }
 
-    /// 审批一节：规则按 sessionId 过滤（任务号 + 已决定里出现过的会话 id），已决定只要最近 10 条
     func loadApprovalInfo() async {
         do {
             decided = try await client.decisions(state: "decided", taskId: taskId, limit: 10)
@@ -82,32 +119,31 @@ final class TaskSessionStore {
         } catch { approvalInfoError = error.userMessage }
     }
 
-    /// 深链滚到审批卡：在 pending 里就把 focusId 设成那张卡（卡的 id 是 -(下标+1)，不和消息下标撞）；不在了说一句
-    private func settleDecisionFocus() {
-        guard let rid = focusRequestId, let s = state else { return }
-        focusRequestId = nil
-        if let i = s.pending.firstIndex(where: { $0.requestId == rid }) { focusId = -(i + 1) }
-        else { notice = tr("这条审批已经不在等你了（可能已在别处处理）", "This approval is no longer waiting on you (it may have been handled elsewhere).") }
-    }
-
-    func refresh() async {
+    func refresh(force: Bool = false) async {
         do {
-            let next = try await client.devMessages(id: taskId, tail: msgTail)
-            let prev = state
-            if next != prev {
-                state = next
-                if next.messages != prev?.messages || next.omitted != prev?.omitted {
-                    feed = foldToolRuns(next.messages).map { $0.shifted(by: next.omitted) }
+            let res = try await client.devMessagesIfChanged(id: taskId, tail: msgTail, etag: force ? nil : etag)
+            switch res {
+            case .notModified:
+                error = nil
+            case .updated(let next, let nextEtag):
+                let prev = state
+                etag = nextEtag
+                if next != prev {
+                    state = next
+                    if next.messages != prev?.messages || next.omitted != prev?.omitted || next.turn != prev?.turn || next.pending.count != prev?.pending.count {
+                        recomputeDerived()
+                    }
+                    optimisticSends = reconcileOptimistic(optimisticSends, serverMsgs: next.messages, queued: next.queued, omitted: next.omitted)
+                    partial.set(next.partial)
+                    if !next.isRunning { partial.flush() }
+                    if let prev {
+                        if prev.isRunning, !next.isRunning { Haptics.success() }
+                        if next.pending.count > prev.pending.count { Haptics.warning() }
+                    }
                 }
-                partial.set(next.partial)
-                if !next.isRunning { partial.flush() }
-                if let prev {
-                    if prev.isRunning, !next.isRunning { Haptics.success() }          // 一轮干完
-                    if next.pending.count > prev.pending.count { Haptics.warning() }  // 新的待决
-                }
+                SessionSnapshotCache.shared.put(taskId, state: next, detail: detail, etag: nextEtag, tail: msgTail)
+                error = nil
             }
-            error = nil
-            settleDecisionFocus()
         } catch {
             self.error = error.userMessage
         }
@@ -117,40 +153,108 @@ final class TaskSessionStore {
         }
     }
 
-    func loadEarlier() async { msgTail += Self.msgPage; await refresh() }
+    func loadEarlier() async {
+        msgTail += Self.msgPage
+        etag = nil
+        await refresh(force: true)
+    }
 
     var pollInterval: Duration { state?.isRunning == true ? .milliseconds(2500) : .seconds(8) }
 
-    func send(text: String, images: [OutImage]) async -> Bool {
+    func send(text: String, images: [OutImage], uploadScope: String? = nil, fileNames: [String] = [], retryOptId: String? = nil) async -> Bool {
+        let cmid = retryOptId ?? "m-\(UUID().uuidString.lowercased())"
+        let baseUsers = (state?.omitted ?? 0) + (state?.messages.filter { $0.role == "user" }.count ?? 0)
+        let opt = OptimisticSend(id: cmid, text: text, imageCount: images.count, fileNames: fileNames, baseUserCount: baseUsers)
+        optimisticSends.removeAll { $0.id == cmid }
+        optimisticSends.append(opt)
+        scrollToBottomTrigger += 1
         sending = true
         defer { sending = false }
         do {
-            _ = try await client.devSend(id: taskId, text: text, images: images)
-            await refresh()
+            _ = try await client.devSend(id: taskId, text: text, images: images, uploadScope: uploadScope, clientMutationId: cmid)
+            etag = nil
+            await refresh(force: true)
             return true
         } catch {
-            self.error = error.userMessage; Haptics.error()
+            let msg = error.userMessage
+            if let idx = optimisticSends.firstIndex(where: { $0.id == cmid }) {
+                optimisticSends[idx].failedError = msg
+            }
+            notice = msg
+            Haptics.error()
+            return false
+        }
+    }
+
+    func sendAskAnswer(_ text: String) async -> Bool {
+        do {
+            _ = try await client.devSend(id: taskId, text: text, images: [])
+            etag = nil
+            await refresh(force: true)
+            return true
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+            return false
+        }
+    }
+
+    func uploadFile(scope: String, url: URL, existingCount: Int, existingTotalBytes: Int64) async -> AssistantUpload? {
+        if existingCount >= UploadLimits.maxFiles {
+            notice = tr("一次最多附带 \(String(UploadLimits.maxFiles)) 个文件", "Up to \(String(UploadLimits.maxFiles)) files per message")
+            Haptics.error()
+            return nil
+        }
+        switch await readFileForUpload(url: url, existingTotalBytes: existingTotalBytes) {
+        case .fail(let msg):
+            notice = msg
+            Haptics.error()
+            return nil
+        case .ok(let name, let data):
+            do {
+                let res = try await client.uploadFile(scope: scope, name: name, data: data)
+                return AssistantUpload(name: res.name, bytes: res.bytes)
+            } catch {
+                notice = error.userMessage
+                Haptics.error()
+                return nil
+            }
+        }
+    }
+
+    func removeUpload(scope: String, name: String) async -> Bool {
+        do {
+            let r = try await client.removeUpload(scope: scope, name: name)
+            if !r.ok {
+                notice = r.msg.isEmpty ? tr("移除失败", "Failed to remove") : r.msg
+                Haptics.error()
+                return false
+            }
+            return true
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
             return false
         }
     }
 
     func interrupt() async {
-        do { _ = try await client.devInterrupt(id: taskId) } catch { self.error = error.userMessage }
-        await refresh()
+        do { _ = try await client.devInterrupt(id: taskId) } catch { notice = error.userMessage }
+        etag = nil
+        await refresh(force: true)
     }
 
-    /// 撤不到（本轮刚结束、这条已经合并发出了）服务端回 409，原因必须让用户看见
     func cancelQueued(_ q: QueuedView) async {
         var failure: String?
         do { _ = try await client.devQueueRemove(id: taskId, queueId: q.id) }
         catch { failure = error.userMessage; Haptics.error() }
-        await refresh()
+        etag = nil
+        await refresh(force: true)
         if let failure { notice = failure }
     }
 
     enum HandoffOutcome: Equatable { case ok, needsConfirm, failed(String) }
 
-    /// 跨引擎接力（android TaskDetailScreen 同款流程）：策略性「结果未知」错误转确认弹窗，其余如实报错
     func handoff(to providerId: String, model: String, effort: String,
                  reason: String, confirmUnknownOutcome: Bool) async -> HandoffOutcome {
         do {
@@ -158,32 +262,33 @@ final class TaskSessionStore {
                 id: taskId, providerId: providerId, confirmUnknownOutcome: confirmUnknownOutcome,
                 model: model, effort: effort, reason: reason)
             Haptics.success()
-            await refresh()
+            etag = nil
+            await refresh(force: true)
             return .ok
         } catch {
             if needsUnknownHandoffConfirmation(error) { return .needsConfirm }
             Haptics.error()
-            await refresh()
+            etag = nil
+            await refresh(force: true)
             return .failed(error.userMessage)
         }
     }
 
-    /// 接管租约：take 取回输入权 / release 交还只旁观（web「接管输入 / 释放输入权」同款）
     func setControl(_ action: String) async {
         do {
             let r = try await client.devControl(id: taskId, action: action)
-            if !r.ok { error = r.msg } else { Haptics.success() }
-        } catch { self.error = error.userMessage; Haptics.error() }
-        await refresh()
+            if !r.ok { notice = r.msg } else { Haptics.success() }
+        } catch { notice = error.userMessage; Haptics.error() }
+        etag = nil
+        await refresh(force: true)
     }
 
-    /// 作答：统一走 POST /api/decisions/:id（规则 13 唯一入口）
     func decide(_ perm: PendingPerm, choice: String, answer: String, remember: String) async {
         guard let id = perm.decisionId, !id.isEmpty else { return }
         let key = perm.requestId
         let cur = phases[key] ?? .idle
         let started = nextPhase(cur, .submit(choice))
-        if started == cur { return }    // 提交中 / 已答过：不重复提交
+        if started == cur { return }
         phases[key] = started
         let now = ISO8601DateFormatter().string(from: Date())
         let ev: CardEvent
@@ -197,17 +302,18 @@ final class TaskSessionStore {
         let next = nextPhase(phases[key] ?? started, ev)
         phases[key] = next
         if case .error = next { Haptics.error() } else { Haptics.success() }
-        await refresh()
+        etag = nil
+        await refresh(force: true)
     }
 
-    /// 切会话审批档位（POST /api/dev/approval-mode {id, mode}）；结果用一次性提示说
     func setMode(_ mode: String) async {
         do {
             let r = try await client.setApprovalMode(id: taskId, mode: mode)
             notice = r.msg.isEmpty ? tr("已切到「\(modeLabel(mode))」", "Switched to “\(modeLabel(mode))”") : r.msg
             Haptics.success()
         } catch { notice = error.userMessage; Haptics.error() }
-        await refresh()
+        etag = nil
+        await refresh(force: true)
     }
 
     func loadAux(threadIndex: Int?) async {
@@ -215,30 +321,31 @@ final class TaskSessionStore {
         if detail == nil { await refreshDetail() }
         guard threadIndex != nil else { return }
         focusOrd = detail?.thread?.fromOrd
-        // 轮询的首帧可能还没回来：等到有 state 再定位（最多 10s）
         for _ in 0..<50 where state == nil && !Task.isCancelled { try? await Task.sleep(nanoseconds: 200_000_000) }
         await settleFocus()
     }
 
-    /// 线程定位：这一问在省掉的前文里就先多要一些，再把 focusId 设成那一行（ConversationScroll 滚过去）
     func settleFocus() async {
         guard let ord = focusOrd, let s = state else { return }
         if ord < s.omitted {
             msgTail = s.omitted + s.messages.count - ord + 20
-            await refresh()
+            etag = nil
+            await refresh(force: true)
             guard let s2 = state, ord >= s2.omitted else { focusOrd = nil; return }
         }
-        if let i = threadFeedIndex(feed, ord: ord) { focusId = feed[i].index }
+        if let targetSeg = segs.first(where: { seg in seg.main.contains { $0 + s.omitted >= ord } }),
+           let firstIdx = targetSeg.main.first {
+            focusId = firstIdx + s.omitted
+        }
         focusOrd = nil
     }
 
-    /// SSE `decision`：这个会话的审批有变化（新的要问人 / 别处答掉 / 超时）就立刻刷新，不等下一轮轮询
     func listenDecisions() async {
         while !Task.isCancelled {
             do {
                 for try await ev in client.events() {
                     if Task.isCancelled { break }
-                    if ev.event == "decision", decisionConcerns(ev.data, taskId: taskId) { await refresh() }
+                    if ev.event == "decision", decisionConcerns(ev.data, taskId: taskId) { await refresh(force: true) }
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -254,565 +361,693 @@ struct TaskDetailView: View {
     @State private var input = ""
     @State private var pendingImages: [PendingImage] = []
     @State private var pickerItems: [PhotosPickerItem] = []
-    @State private var providers: [String: [String]] = [:]
-    @State private var showInfo = false
+    @State private var pendingUploads: [AssistantUpload] = []
+    @State private var uploadScope: String?
+    @State private var uploadingCount = 0
+    @State private var fileImporterPresented = false
+
+    @State private var sheetTab: SessionSheetTab?
+    @State private var sheetTurnStart: Int?
     @State private var showEngineSheet = false
-    @State private var view: ItemView
-    @State private var turnStart: Int?
+    @State private var activePendingId: String?
     @FocusState private var focused: Bool
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     init(client: OwnwardClient, taskId: String, threadIndex: Int? = nil, initialView: ItemView = .chat, focusRequestId: String? = nil) {
-        self.client = client; self.taskId = taskId; self.threadIndex = threadIndex
+        self.client = client
+        self.taskId = taskId
+        self.threadIndex = threadIndex
         _store = State(initialValue: TaskSessionStore(client: client, taskId: taskId, threadIndex: threadIndex, focusRequestId: focusRequestId))
-        _view = State(initialValue: initialView)
+        _sheetTab = State(initialValue: initialView == .process ? .process : nil)
+        _activePendingId = State(initialValue: focusRequestId)
     }
 
     private var state: AgentState? { store.state }
     private var running: Bool { state?.isRunning ?? false }
+    private var pendingList: [PendingPerm] { state?.pending ?? [] }
+    private var dockPerm: PendingPerm? {
+        guard !pendingList.isEmpty else { return nil }
+        if let activePendingId, let hit = pendingList.first(where: { $0.requestId == activePendingId }) { return hit }
+        return pendingList.first
+    }
 
     var body: some View {
-        Group {
-            switch view {
-            case .chat: chatBody
-            case .conclusion: ConclusionView(detail: store.detail, error: store.detailError, isThread: threadIndex != nil)
-            case .process:
-                if let s = state { ProcessView(state: s, client: client, turnStart: $turnStart) }
-                else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).background(OW.bg) }
-            }
-        }
-        .safeAreaBar(edge: .top) { topStrips }
-        .safeAreaBar(edge: .bottom) {
-            if view == .chat {
-                ComposerBar(
-                    text: $input, pendingImages: $pendingImages, pickerItems: $pickerItems,
-                    canSend: !store.sending && (state?.canInput ?? false),
-                    busy: store.sending, running: running,
-                    queued: state?.queued ?? [],
-                    onCancelQueued: { q in Task { await store.cancelQueued(q) } },
-                    controlHint: controlHint,
-                    controlAction: controlAction,
-                    // 只有 claude 引擎会回报 slash_commands；codex 没有命令表就不开菜单（web/tasks.js 同款判断）
-                    commands: state?.backend == "claude" ? (state?.commands ?? []) : nil,
-                    onSend: { Task { await send() } },
-                    onInterrupt: { Task { await store.interrupt() } },
-                    focused: $focused
-                )
-            }
-        }
-        .toast($store.notice)
-        .toolbar(.hidden, for: .tabBar)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 8) {
-                    StatusDot(color: state == nil ? OW.textDim : (running ? OW.success : (state!.alive ? OW.accent : OW.textDim)))
-                    Text(titleText).font(.owTitleS)
+        chatBody
+            .safeAreaBar(edge: .top) { alertStrips }
+            .safeAreaBar(edge: .bottom) { bottomDockOrComposer }
+            .toast($store.notice)
+            .toolbar(.hidden, for: .tabBar)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Button {
+                        guard state != nil else { return }
+                        Haptics.tap()
+                        showEngineSheet = true
+                    } label: {
+                        HStack(spacing: 7) {
+                            StatusDot(color: statusDotColor)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(headerTitle).font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(1)
+                                Text(state != nil ? "\(headerSubtitle) ▾" : headerSubtitle)
+                                    .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: 220, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
                 }
-            }
-            if let card = store.detail?.card, canQuickMarkSeen(card) {
+                if let card = store.detail?.card, canQuickMarkSeen(card) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Haptics.tap()
+                            Task { await store.markSeen() }
+                        } label: {
+                            Image(systemName: "checkmark.circle").foregroundStyle(OW.success)
+                        }
+                        .disabled(store.markingSeen)
+                        .accessibilityLabel(tr("标为已读", "Mark as read"))
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.tap()
-                        Task { await store.markSeen() }
+                        sheetTurnStart = nil
+                        sheetTab = .process
                     } label: {
-                        Image(systemName: "checkmark.circle")
-                            .foregroundStyle(OW.success)
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "square.stack.3d.up")
+                            if store.recentErrors > 0 {
+                                Circle().fill(OW.danger).frame(width: 7, height: 7).offset(x: 3, y: -2)
+                            }
+                        }
                     }
-                    .disabled(store.markingSeen)
-                    .accessibilityLabel(tr("标为已读", "Mark as read"))
+                    .disabled(state == nil)
+                    .accessibilityLabel(tr("过程与改动", "Process & Changes"))
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.tap()
+                        sheetTab = .task
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .disabled(state == nil)
+                    .accessibilityLabel(tr("任务详情", "Task details"))
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { Haptics.tap(); showInfo = true } label: { Image(systemName: "info.circle") }
-                    .disabled(state == nil)
-                    .accessibilityLabel(tr("详情", "Details"))
+            .sheet(item: Binding(
+                get: { sheetTab.map { SheetToken(tab: $0) } },
+                set: { sheetTab = $0?.tab }
+            )) { token in
+                SessionDrawerSheet(
+                    client: client,
+                    taskId: taskId,
+                    store: store,
+                    tab: token.tab,
+                    turnStart: sheetTurnStart,
+                    onDismiss: { sheetTab = nil },
+                    onOpenEngineSheet: { showEngineSheet = true },
+                    onQuoteIntoComposer: { quote in
+                        input = input.isEmpty || input.hasSuffix("\n") ? input + quote : "\(input)\n\(quote)"
+                    }
+                )
             }
-        }
-        .sheet(isPresented: $showInfo) {
-            if let s = state {
-                InfoSheet(state: s, store: store, providers: providers, setControl: { action in
-                    showInfo = false
-                    Task { await store.setControl(action) }
-                }, dismissInfo: { showInfo = false })
-                .presentationDetents([.medium, .large])
+            .sheet(isPresented: $showEngineSheet) {
+                if let s = state {
+                    EngineTupleSheet(client: client, mode: .session(state: s, store: store))
+                        .presentationDetents([.medium, .large])
+                }
             }
-        }
-        .sheet(isPresented: $showEngineSheet) {
-            if let s = state {
-                EngineTupleSheet(client: client, mode: .session(state: s, store: store))
-                    .presentationDetents([.medium, .large])
+            .fileImporter(
+                isPresented: $fileImporterPresented,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls): handlePickedFiles(urls)
+                case .failure(let err):
+                    store.notice = err.userMessage
+                    Haptics.error()
+                }
             }
-        }
-        // 运行中 2.5s，空闲 8s；仅前台可见时轮询
-        .poll(id: "task-\(taskId)") { await store.refresh(); return store.pollInterval }
-        // 头部 + 结论：看结论时 10s 一轮，其余 30s（服务端会读一次会话状态，别拉太勤）
-        .poll(id: "detail-\(store.detailId)-\(view.rawValue)") { await store.refreshDetail(); return view == .conclusion ? .seconds(10) : .seconds(30) }
-        .task { await store.loadAux(threadIndex: threadIndex) }
-        .task { await store.listenDecisions() }
-        .task {
-            if let available = try? await client.providerCatalogModels() { providers = available }
-            #if DEBUG
-            // 调试：-ownward.debugInput "/" 预填输入框，用来给斜杠补全菜单截图
-            //（模拟器没法脚本化打字；截图/自动化用，Release 不编译）
-            if let s = UserDefaults.standard.string(forKey: "ownward.debugInput"), !s.isEmpty { input = s }
-            #endif
-        }
-        .onChange(of: pickerItems) { _, items in
-            guard !items.isEmpty else { return }
-            Task {
-                let (imgs, failed) = await PendingImage.load(items)
-                pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
-                if failed > 0 { store.error = "部分图片读取失败或超过 5MB" }
-                pickerItems = []
+            .poll(id: "task-\(taskId)") { await store.refresh(); return store.pollInterval }
+            .poll(id: "detail-\(store.detailId)") { await store.refreshDetail(); return running ? .seconds(10) : .seconds(30) }
+            .task { await store.loadAux(threadIndex: threadIndex) }
+            .task { await store.listenDecisions() }
+            .task {
+                #if DEBUG
+                if let s = UserDefaults.standard.string(forKey: "ownward.debugInput"), !s.isEmpty { input = s }
+                #endif
             }
-        }
-        .onDisappear { store.partial.flush() }
+            .onChange(of: pickerItems) { _, items in
+                guard !items.isEmpty else { return }
+                Task {
+                    let (imgs, failed) = await PendingImage.load(items)
+                    pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
+                    if failed > 0 { store.notice = tr("部分图片读取失败或超过 5MB", "Some images could not be read or exceed 5 MB") }
+                    pickerItems = []
+                }
+            }
+            .onDisappear { store.partial.flush() }
     }
 
-    /// 对话视图：现在的会话主体（消息流 + 审批卡）
-    private var chatBody: some View {
-        let total = (state?.omitted ?? 0) + (state?.messages.count ?? 0)
-        let omitted = state?.omitted ?? 0
-        let partial = store.partial.displayed
-        let pending = state?.pending ?? []
-        // 连续工具调用折成一组：一轮几十次 Edit/Bash 一条一行能把整屏铺满，
-        // 而这段时间要看的只有「还在跑、第几步、有没有出错」。id 是组的起点下标——
-        // 尾部那组会一直长大但起点不动，追加时旧项不换位
-        let feed = store.feed
-        // 消息只拿尾部时 count 封顶不变，跟随要按全量条数算
-        return ConversationScroll(followKey: total * 1000 + pending.count * 7 + partial.utf16.count / 40, focusId: store.focusId) {
-            if omitted > 0 {
-                Button { Task { await store.loadEarlier() } } label: { Text("加载更早的 \(String(omitted)) 条").caption() }
-                    .buttonStyle(.borderless).frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            ForEach(feed) { item in
-                // 最后一项就是流的末尾：本轮还在跑时，这组显示「正在执行」
-                FeedRow(item: item, live: item.index == feed.last?.index && running, client: client)
-            }
-            if !partial.isEmpty {
-                // agent 还在输出的这条同样长按可复制——复制已经吐出来的部分，不必等它写完
-                StreamingMarkdown(text: partial, showCursor: running)
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-                    .copyOnLongPress(store.partial.displayed)
-            } else if running {
-                HStack(spacing: 10) { ThinkingDots(); Text("agent 正在工作").caption() }
-                    .padding(.horizontal, 16).padding(.vertical, 8)
-            }
-            // 审批卡的 id 用负数（-(下标+1)）：不和消息下标撞，深链 ownward://decision/… 滚到这里
-            ForEach(Array(pending.enumerated()), id: \.element.id) { i, perm in
-                DecisionCardView(perm: perm, phase: store.phases[perm.requestId] ?? .idle) { choice, answer, remember in
-                    Task { await store.decide(perm, choice: choice, answer: answer, remember: remember) }
+    private struct SheetToken: Identifiable {
+        let tab: SessionSheetTab
+        var id: String { tab.rawValue }
+    }
+
+    private var statusDotColor: Color {
+        guard let state else { return OW.textDim }
+        if !pendingList.isEmpty { return OW.warn }
+        if running { return OW.success }
+        return state.alive ? OW.accent : OW.textDim
+    }
+
+    private var headerTitle: String {
+        let card = store.detail?.card
+        let item = store.detail?.item
+        if let t = [card?.title, item?.title, store.detail?.thread?.ask].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+            return t
+        }
+        if running { return tr("运行中", "Running") }
+        if let s = state, s.control != "ownward" { return tr("只旁观", "Observing only") }
+        return tr("会话", "Session")
+    }
+
+    private var headerSubtitle: String {
+        let who = store.detail?.card.map(whoName) ?? store.detail?.item.map { !$0.roleName.isEmpty ? $0.roleName : $0.project } ?? ""
+        let eng = state.map { s in
+            [agentProvider(s), s.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        } ?? ""
+        let joined = [who, eng].filter { !$0.isEmpty }.joined(separator: " · ")
+        return joined.isEmpty ? taskId : joined
+    }
+
+    /// 仅在存在真正需要用户注意的状态时渲染顶部告警/计划条；平时 0 占用
+    @ViewBuilder
+    private var alertStrips: some View {
+        let showDangerMode = state?.approvalMode == "all-access"
+        let showPlan = running && !(state?.plan.isEmpty ?? true)
+        let showStale = state?.stale == true
+        let showErr = store.error != nil
+        if showDangerMode || showPlan || showStale || showErr {
+            VStack(alignment: .leading, spacing: 2) {
+                if showDangerMode {
+                    Button {
+                        Haptics.tap()
+                        sheetTab = .task
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(OW.danger)
+                            Text(tr("当前为「全部放行」模式 · 点击调整", "Mode: Allow everything · Tap to change"))
+                                .font(.owLabelS).foregroundStyle(OW.danger)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 5)
+                        .background(OW.danger.opacity(0.12))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .id(-(i + 1))
+                if showPlan, let plan = state?.plan {
+                    PlanStrip(plan: plan)
+                }
+                if showStale {
+                    StaleBanner(errorCode: state?.errorCode)
+                }
+                if let err = store.error {
+                    ErrorBanner(message: err)
+                }
             }
-            Spacer(minLength: 8)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+            .padding(.horizontal, 8).padding(.top, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var bottomDockOrComposer: some View {
+        if let perm = dockPerm {
+            VStack(alignment: .leading, spacing: 4) {
+                if pendingList.count > 1 {
+                    let curIdx = pendingList.firstIndex(where: { $0.requestId == perm.requestId }) ?? 0
+                    HStack {
+                        Text(tr("待处理请求 \(String(curIdx + 1)) / \(String(pendingList.count))", "Pending request \(String(curIdx + 1)) / \(String(pendingList.count))"))
+                            .font(.owLabelS.weight(.semibold)).foregroundStyle(OW.warn)
+                        Spacer()
+                        Button(tr("下一条 ›", "Next ›")) {
+                            Haptics.selection()
+                            let nextIdx = (curIdx + 1) % pendingList.count
+                            activePendingId = pendingList[nextIdx].requestId
+                        }
+                        .font(.owLabelS).buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 16).padding(.top, 6)
+                }
+                ScrollView {
+                    DecisionCardView(perm: perm, phase: store.phases[perm.requestId] ?? .idle) { choice, answer, remember in
+                        Task { await store.decide(perm, choice: choice, answer: answer, remember: remember) }
+                    }
+                }
+                .frame(maxHeight: 340)
+            }
+            .padding(.bottom, 4)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+            .padding(.horizontal, 8).padding(.bottom, 4)
+        } else {
+            ComposerBar(
+                text: $input,
+                pendingImages: $pendingImages,
+                pickerItems: $pickerItems,
+                canSend: !store.sending && (state?.canInput ?? false),
+                busy: store.sending,
+                running: running,
+                queued: state?.queued ?? [],
+                onCancelQueued: { q in Task { await store.cancelQueued(q) } },
+                controlHint: controlHint,
+                controlAction: controlAction,
+                commands: state?.backend == "claude" ? (state?.commands ?? []) : nil,
+                onSend: { Task { await send() } },
+                onInterrupt: { Task { await store.interrupt() } },
+                pendingUploads: pendingUploads,
+                uploadingCount: uploadingCount,
+                onRemoveUpload: { name in removeUpload(name) },
+                onPickFiles: { fileImporterPresented = true },
+                focused: $focused
+            )
+        }
+    }
+
+    /// 干净的单流对话主体：仅渲染每段的 main（输入/输出/提问卡/真错误）+ 轻量过程入口 + 实时状态 + 乐观气泡
+    private var chatBody: some View {
+        let msgs = state?.messages ?? []
+        let omitted = state?.omitted ?? 0
+        let total = omitted + msgs.count + store.optimisticSends.count
+        let partial = store.partial.displayed
+        let segs = store.segs
+        let dockHandlingQuestion = running && pendingList.contains { $0.kind == "question" || $0.toolName == "AskUserQuestion" }
+        let readOnlyAsk = !(state?.canInput ?? false) || dockHandlingQuestion
+
+        return ConversationScroll(
+            followKey: total * 1000 + pendingList.count * 7 + partial.utf16.count / 40 + (running ? 1 : 0),
+            focusId: store.focusId,
+            scrollToBottomTrigger: store.scrollToBottomTrigger
+        ) {
+            if omitted > 0 {
+                Button { Task { await store.loadEarlier() } } label: {
+                    Text(tr("加载更早的 \(String(omitted)) 条", "Load \(String(omitted)) earlier")).caption()
+                }
+                .buttonStyle(.borderless).frame(maxWidth: .infinity).padding(.vertical, 8)
+            } else if state == nil {
+                ProgressView().frame(maxWidth: .infinity).padding(40)
+            } else if segs.isEmpty && store.optimisticSends.isEmpty && !running {
+                EmptyHint(text: tr("这件事还没有对话", "No messages yet"))
+            }
+
+            ForEach(Array(segs.enumerated()), id: \.element.start) { segIdx, seg in
+                let turnStart = seg.start + omitted
+                let visibleMain: [Int] = {
+                    if dockHandlingQuestion && segIdx == segs.count - 1 {
+                        return seg.main.enumerated().compactMap { idx, msgIdx in
+                            if idx == seg.main.count - 1, msgIdx < msgs.count, isAskToolMsg(msgs[msgIdx]) { return nil }
+                            return msgIdx
+                        }
+                    }
+                    return seg.main
+                }()
+
+                ForEach(visibleMain, id: \.self) { msgIdx in
+                    if msgIdx < msgs.count {
+                        let m = msgs[msgIdx]
+                        mainMsgRow(m, localIdx: msgIdx, msgs: msgs, seg: seg, readOnlyAsk: readOnlyAsk)
+                            .id(msgIdx + omitted)
+                    }
+                }
+
+                if !seg.running, !seg.process.isEmpty {
+                    let sum = store.summaries[seg.start] ?? segmentSummary(seg, msgs: msgs)
+                    ProcEntryRow(summary: sum) {
+                        Haptics.selection()
+                        sheetTurnStart = turnStart
+                        sheetTab = .process
+                    }
+                }
+            }
+
+            if running {
+                let lastSeg = segs.last
+                let lastProc = lastSeg?.process.last.flatMap { $0 < msgs.count ? msgs[$0] : nil }
+                let nowText = liveNowDoing(plan: state?.plan ?? [], lastProcessMsg: lastProc)
+                LiveEntryCard(
+                    tools: lastSeg?.tools ?? 0,
+                    errors: lastSeg?.errors ?? 0,
+                    waiting: !pendingList.isEmpty,
+                    bgWaiting: bgWaiting(msgs, turn: state?.turn),
+                    nowDoing: nowText,
+                    partial: partial,
+                    running: running
+                ) {
+                    Haptics.selection()
+                    sheetTurnStart = nil
+                    sheetTab = .process
+                }
+            }
+
+            ForEach(store.optimisticSends) { opt in
+                OptimisticUserRow(
+                    opt: opt,
+                    onRetry: {
+                        Task { _ = await store.send(text: opt.text, images: [], fileNames: opt.fileNames, retryOptId: opt.id) }
+                    },
+                    onDiscard: {
+                        withOWAnimation(.snappy) { store.optimisticSends.removeAll { $0.id == opt.id } }
+                    }
+                )
+            }
+            Spacer(minLength: 10)
         }
         .background(OW.bg)
     }
 
-    private var titleText: String {
-        if running { return "运行中" }
-        if let s = state, s.control != "ownward" { return "只旁观" }
-        return "会话"
+    private func segmentUserAsk(_ seg: Segment, msgs: [DevMsg]) -> String {
+        seg.main.compactMap { $0 < msgs.count ? msgs[$0] : nil }
+            .first(where: { $0.role == "user" })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func mainMsgRow(_ m: DevMsg, localIdx: Int, msgs: [DevMsg], seg: Segment, readOnlyAsk: Bool) -> some View {
+        MainMsgRowView(
+            msg: m,
+            localIdx: localIdx,
+            msgs: msgs,
+            client: client,
+            readOnlyAsk: readOnlyAsk,
+            onSubmitAsk: submitAskAction(readOnly: readOnlyAsk),
+            onRetryFailure: retryAction(for: seg, msgs: msgs)
+        )
+    }
+
+    private func submitAskAction(readOnly: Bool) -> ((String) async -> Bool)? {
+        guard !readOnly else { return nil }
+        let s = store
+        return { text in await s.sendAskAnswer(text) }
+    }
+
+    private func retryAction(for seg: Segment, msgs: [DevMsg]) -> (() -> Void)? {
+        let userAsk = segmentUserAsk(seg, msgs: msgs)
+        guard !userAsk.isEmpty, state?.canInput ?? false else { return nil }
+        return { Task { _ = await store.send(text: userAsk, images: []) } }
     }
 
     private var controlHint: String? {
         guard let s = state else { return nil }
-        if s.operability == "read-only" { return "会话已归档（只读）" }
-        if s.control == "observing" { return "只旁观：输入权已释放" }
-        if s.control == "external" { return "输入权在桌面终端（由其他端驱动）" }
+        if s.operability == "read-only" { return tr("会话已归档（只读）", "Session archived (read-only)") }
+        if s.control == "observing" { return tr("只旁观：输入权已释放", "Observing only: input released") }
+        if s.control == "external" { return tr("输入权在桌面终端（由其他端驱动）", "Input is held by the desktop terminal (driven elsewhere)") }
         return nil
     }
 
-    /// 释放过的会话可以在手机上直接接管回来（external 是别的端在驱动，和 web 一样不提供抢夺）
     private var controlAction: (label: String, action: () -> Void)? {
         guard let s = state, s.control == "observing", s.operability != "read-only" else { return nil }
-        return ("接管输入", { Task { await store.setControl("take") } })
+        return (tr("接管输入", "Take over input"), { Task { await store.setControl("take") } })
     }
 
-    @ViewBuilder
-    private var topStrips: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            itemHeader
-            // 引擎 · 模型 · 深度 + 额度 常驻顶部：接力或就地换模型后一眼能看出现在是谁在干活、还剩多少额度，
-            // 不用点进详情。窄屏放不下时横向滑，两枚胶囊都不截断
-            if let s = state {
-                let usage = store.usage?.usage(for: agentProvider(s))
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button {
-                            Haptics.tap()
-                            showEngineSheet = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(sessionIdentityLabel(s)).font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
-                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(OW.textDim)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 4)
-                            .glassEffect(.regular, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        // 审批档位：只有「全部放行」画红色；点开切档（POST /api/dev/approval-mode）
-                        if let mode = s.approvalMode { modeMenu(s, mode: mode) }
-                        if let label = usageLabel(usage) {
-                            Text(label).font(.owLabelS).foregroundStyle(usageColor(usageSeverity(usage))).lineLimit(1)
-                                .padding(.horizontal, 12).padding(.vertical, 4)
-                                .glassEffect(.regular, in: Capsule())
-                                .accessibilityLabel(tr("额度 ", "Quota ") + label)
-                        }
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let sc = uploadScope ?? UploadLimits.newDraftScope()
+        uploadScope = sc
+        uploadingCount += urls.count
+        Task {
+            for url in urls {
+                let existingBytes = pendingUploads.reduce(Int64(0)) { $0 + $1.bytes }
+                let uploaded = await store.uploadFile(scope: sc, url: url, existingCount: pendingUploads.count, existingTotalBytes: existingBytes)
+                withOWAnimation(.snappy) {
+                    if let uploaded {
+                        pendingUploads.removeAll { $0.name == uploaded.name }
+                        pendingUploads.append(uploaded)
                     }
-                    .padding(.horizontal, 8)
+                    uploadingCount = max(0, uploadingCount - 1)
                 }
-            }
-            Picker(tr("视图", "View"), selection: $view) {
-                ForEach(ItemView.allCases, id: \.self) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 8)
-            .onChange(of: view) { _, _ in Haptics.selection() }
-            if view == .chat, let s = state, !s.plan.isEmpty || s.stale || store.error != nil {
-                VStack(alignment: .leading, spacing: 0) {
-                    PlanStrip(plan: s.plan)
-                    if s.stale { StaleBanner(errorCode: s.errorCode) }
-                    ErrorBanner(message: store.error)
-                }
-                .padding(.vertical, 4)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
-                .padding(.horizontal, 8)
-            } else if let err = store.error {
-                ErrorBanner(message: err)
             }
         }
     }
 
-    /// 头部：人的原话标题、谁 · 任务号 · 开始时间、一句状态（等你的暖色底，同「工作」列表）
-    private var itemHeader: some View {
-        let card = store.detail?.card
-        let item = store.detail?.item
-        let title = [card?.title, item?.title, store.detail?.thread?.ask].compactMap { $0 }.first { !$0.isEmpty } ?? tr("会话", "Session")
-        let who = card.map(whoName) ?? item.map { !$0.roleName.isEmpty ? $0.roleName : $0.project } ?? ""
-        let started = card?.startedAt ?? item?.startedAt ?? store.detail?.thread?.startedAt ?? ""
-        let startedMs = TimeFormat.parse(started).map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
-        let when = workTimeLabel(ms: startedMs, now: Int64(Date().timeIntervalSince1970 * 1000), timezone: store.timezone)
-        return VStack(alignment: .leading, spacing: 3) {
-            // 辅助功能字号下多给几行：头部宁可高一点也不裁掉人的原话
-            Text(title).font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
-                .accessibilityAddTraits(.isHeader)
-            Text([who, store.detailId, when.isEmpty ? "" : tr("开始于 ", "Started ") + when].filter { !$0.isEmpty }.joined(separator: " · "))
-                .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
-            if let card { WorkStatusLine(st: itemStatus(card)) }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16).padding(.top, 2)
-        .accessibilityElement(children: .combine)
-    }
-
-    @ViewBuilder
-    private func modeMenu(_ s: AgentState, mode: String) -> some View {
-        let avail = modeAvailability(providerId: s.providerId ?? s.backend, operability: s.operability, fullAccess: s.fullAccess, allowFullAccess: store.allowFullAccess)
-        Menu {
-            if !avail.can { Text(avail.why) }
-            ForEach(approvalModes, id: \.mode) { m in
-                Button {
-                    Task { await store.setMode(m.mode) }
-                } label: {
-                    if m.mode == mode { Label(m.label, systemImage: "checkmark") } else { Text(m.label) }
-                    Text(m.mode == "all-access" && avail.can && !avail.allAccess ? avail.allWhy : m.explain)
-                }
-                .disabled(!avail.can || m.mode == mode || (m.mode == "all-access" && !avail.allAccess))
+    private func removeUpload(_ name: String) {
+        guard let sc = uploadScope else { return }
+        Task {
+            if await store.removeUpload(scope: sc, name: name) {
+                withOWAnimation(.snappy) { pendingUploads.removeAll { $0.name == name } }
             }
-        } label: {
-            Text(tr("审批：", "Approvals: ") + modeLabel(mode)).font(.owLabelS)
-                .foregroundStyle(modeIsDanger(mode) ? OW.danger : OW.textDim).lineLimit(1)
-                .padding(.horizontal, 12).padding(.vertical, 4)
-                .glassEffect(.regular, in: Capsule())
         }
-        .accessibilityLabel(tr("审批档位 ", "Approval mode ") + modeLabel(mode))
     }
 
     private func send() async {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let images = pendingImages
-        guard !text.isEmpty || !images.isEmpty else { return }
-        if await store.send(text: text, images: images.map(\.payload)) {
-            input = ""; pendingImages = []
-        }
+        let files = pendingUploads.map(\.name)
+        let sc = files.isEmpty ? nil : uploadScope
+        guard !text.isEmpty || !images.isEmpty || !files.isEmpty else { return }
+        // 乐观清空输入框，立刻响应手感
+        input = ""
+        pendingImages = []
+        pendingUploads = []
+        uploadScope = nil
+        _ = await store.send(text: text, images: images.map(\.payload), uploadScope: sc, fileNames: files)
     }
 }
 
-private struct InfoSheet: View {
-    let state: AgentState
-    let store: TaskSessionStore
-    let providers: [String: [String]]
-    let setControl: (String) -> Void
-    let dismissInfo: () -> Void
+// MARK: - 主流专用组件
 
-    @State private var handoffTarget: String?
-    @State private var provider: String
-    @State private var model: String
-    @State private var effort: String
-    @State private var confirmUnknown = false
-    @State private var switching = false
-    @State private var alertShown = false
-    @State private var handoffError: String?
+private struct MainMsgRowView: View {
+    let msg: DevMsg
+    let localIdx: Int
+    let msgs: [DevMsg]
+    let client: OwnwardClient
+    let readOnlyAsk: Bool
+    let onSubmitAsk: ((String) async -> Bool)?
+    let onRetryFailure: (() -> Void)?
 
-    init(state: AgentState, store: TaskSessionStore, providers: [String: [String]],
-         setControl: @escaping (String) -> Void, dismissInfo: @escaping () -> Void) {
-        self.state = state
-        self.store = store
-        self.providers = providers
-        self.setControl = setControl
-        self.dismissInfo = dismissInfo
-        let currentProvider = agentProvider(state)
-        _provider = State(initialValue: currentProvider)
-        _model = State(initialValue: state.model ?? "")
-        _effort = State(initialValue: state.effort ?? "")
+    private var dividerText: String {
+        if !msg.text.isEmpty { return msg.text }
+        if msg.name == "fork" { return tr("已从原会话分叉", "Forked from previous session") }
+        return tr("已切换引擎，旧会话历史保留", "Engine switched, history preserved")
     }
 
     var body: some View {
-        let s = state
-        let currentProvider = agentProvider(s)
-        let sameProvider = provider == currentProvider
-        let modelOptions = uniqueSessionOptions((sameProvider && (s.model?.isEmpty != false) ? [""] : [])
-            + workProviderModels(provider, providers: providers)
-            + (model.isEmpty ? [] : [model]))
-        let allowedEfforts = workProviderEfforts(provider, model: model)
-        let effortOptions = uniqueSessionOptions((sameProvider && (s.effort?.isEmpty != false) ? [""] : [])
-            + (!effort.isEmpty && !allowedEfforts.contains(effort) ? [effort] : [])
-            + allowedEfforts)
-        let noop = sessionConfigIsNoop(
-            currentProvider: currentProvider, currentModel: s.model ?? "", currentEffort: s.effort ?? "",
-            provider: provider, model: model, effort: effort)
-        let valid = !provider.isEmpty && workProviderSelectionIsValid(
-            provider, model: model, effort: effort, allowOmitted: sameProvider)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                InfoRow(label: "Provider", value: currentProvider)
-            InfoRow(label: "模型", value: s.model?.isEmpty == false ? s.model! : "Provider 默认")
-            InfoRow(label: "思考深度", value: s.effort?.isEmpty == false ? s.effort! : "Provider 默认")
-            InfoRow(label: "控制权", value: s.control == "ownward" ? "ownward（可输入）" : (s.control == "external" ? "桌面终端" : "旁观（已释放输入权）"))
-            if let t = s.tokens {
-                let total = t.total ?? ((t.input ?? 0) + (t.output ?? 0))
-                InfoRow(label: "token", value: String(format: "%.1fk", Double(total) / 1000))
-            }
-            if let c = s.ctxTokens { InfoRow(label: "上下文", value: String(format: "%.1fk", Double(c) / 1000)) }
-            InfoRow(label: "最近活动", value: TimeFormat.ago(epochMs: s.lastActivityAt))
-            approvalSection(s)
-            Text("会话配置").font(.owLabel).foregroundStyle(OW.textDim).padding(.top, 16)
-            let block = handoffBlockReason(s)
-            Picker("Provider", selection: $provider) {
-                ForEach(workEngines, id: \.key) { Text($0.label).tag($0.key) }
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: provider) { _, next in
-                if next == currentProvider {
-                    model = s.model ?? ""
-                    effort = s.effort ?? ""
-                } else {
-                    model = workProviderHandoffModel(next)
-                    effort = workProviderDefaultEffort(next, model: model)
-                }
-                handoffError = nil
-            }
-            .disabled(block != nil || switching)
-            .padding(.top, 8)
-            Picker("模型", selection: Binding(
-                get: { model },
-                set: { next in
-                    model = next
-                    let allowed = workProviderEfforts(provider, model: next)
-                    if !(sameProvider && effort.isEmpty), !allowed.contains(effort) {
-                        effort = workProviderDefaultEffort(provider, model: next)
-                    }
-                    handoffError = nil
-                }
-            )) {
-                ForEach(modelOptions, id: \.self) { Text($0.isEmpty ? "Provider 默认" : $0).tag($0) }
-            }
-            .disabled(block != nil || switching)
-            Picker("思考深度", selection: $effort) {
-                ForEach(effortOptions, id: \.self) { Text($0.isEmpty ? "Provider 默认" : $0).tag($0) }
-            }
-            .disabled(block != nil || switching)
-            Button(sameProvider ? "应用配置" : "切换引擎并应用") {
-                Haptics.tap()
-                confirmUnknown = false; handoffError = nil
-                handoffTarget = provider; alertShown = true
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(block != nil || switching || !valid || noop)
-            .padding(.top, 8)
-            if let block {
-                Text(block).font(.owBodyS).foregroundStyle(OW.textDim).padding(.top, 4)
-            } else if noop {
-                Text("请选择不同的模型、思考深度或 Provider")
-                    .font(.owBodyS).foregroundStyle(OW.textDim).padding(.top, 4)
-            }
-            if let handoffError {
-                Text(handoffError).font(.owBodyS).foregroundStyle(OW.danger).padding(.top, 4)
-            }
-            // 接管租约切换（web detailHead 同款）：ownward → 可释放给桌面终端；observing → 接管回手机
-            if s.operability != "read-only" {
-                HStack(spacing: 8) {
-                    if s.control == "ownward" {
-                        Button("释放输入权") { Haptics.tap(); setControl("release") }.buttonStyle(.bordered)
-                    } else if s.control == "observing" {
-                        Button("接管输入") { Haptics.action(); setControl("take") }.buttonStyle(.borderedProminent)
-                    }
-                }
-                .font(.owLabel)
-                .padding(.top, 8)
-            }
-            // 会话谱系：接力链上每个引擎的原生会话 ID + 恢复命令（服务端拼好，这里只展示/复制）；没有 ref 的如实说
-            if !s.lineage.isEmpty {
-                Text("会话谱系与恢复命令").font(.owLabel).foregroundStyle(OW.textDim).padding(.top, 16)
-                ForEach(s.lineage) { entry in
-                    ForEach(Array(lineageRows(entry).enumerated()), id: \.offset) { _, row in
-                        Text("\(entry.providerId) · \(row.label) · 模型 \(entry.model?.isEmpty == false ? entry.model! : "默认") · 深度 \(entry.effort?.isEmpty == false ? entry.effort! : "默认")")
-                            .font(.owLabelS).foregroundStyle(OW.textDim).padding(.top, 8).padding(.bottom, 4)
-                        if let cmd = row.cmd, !cmd.isEmpty {
-                            HStack(spacing: 8) {
-                                Text(cmd).font(.owMonoS).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                                Button("复制") { UIPasteboard.general.string = cmd; Haptics.selection() }.font(.owLabel)
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s))
-                        } else {
-                            Text("尚无原生会话 ID").font(.owLabelS).foregroundStyle(OW.textDim)
-                        }
-                    }
-                }
-            }
-            // 释放后在别的终端续聊的命令（服务端按 nativeRef 拼好），复制到剪贴板方便发给 Mac
-            if let cmd = s.resume?.cmd, !cmd.isEmpty, s.control == "observing" {
-                Text("在其他终端继续：").font(.owLabelS).foregroundStyle(OW.textDim)
-                    .padding(.top, 12).padding(.bottom, 4)
-                HStack(spacing: 8) {
-                    Text(cmd).font(.owMonoS).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    Button("复制") { UIPasteboard.general.string = cmd; Haptics.selection() }.font(.owLabel)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s))
-            }
-                Spacer()
-            }
-            .padding(.horizontal, 24).padding(.top, 28)
-        }
-        .presentationBackground(OW.bg)
-        .task { await store.loadApprovalInfo() }
-        .alert(confirmUnknown ? "确认未知副作用后切换？" : (sameProvider ? "应用会话配置？" : "切换到 \(handoffTarget ?? "")？"), isPresented: $alertShown) {
-            Button("取消", role: .cancel) { handoffTarget = nil; confirmUnknown = false }
-            Button(confirmUnknown ? "理解风险，继续" : "确认切换") { Task { await confirmHandoff() } }
-        } message: {
-            Text(confirmUnknown
-                ? "旧 Run 的执行结果未知，可能已经产生文件或命令副作用。继续接力不会重放旧命令，请先核对工作区状态。"
-                : (sameProvider
-                    ? "当前会话的有界历史会保留，新的模型和思考深度从下一轮生效。"
-                    : "当前会话的有界历史会保留，新引擎将接力继续这个任务。"))
-        }
-    }
-
-    /// 「审批」一节：三态档位（同会话头的胶囊，modeAvailability 判能不能切）+ 本任务记住的规则 + 最近 10 条已决定（谁答的、何时）
-    @ViewBuilder
-    private func approvalSection(_ s: AgentState) -> some View {
-        Text(tr("审批", "Approvals")).font(.owLabel).foregroundStyle(OW.textDim).padding(.top, 16)
-        if let mode = s.approvalMode {
-            let avail = modeAvailability(providerId: s.providerId ?? s.backend, operability: s.operability, fullAccess: s.fullAccess, allowFullAccess: store.allowFullAccess)
-            Picker(tr("审批档位", "Approval mode"), selection: Binding(get: { mode }, set: { m in Task { await store.setMode(m) } })) {
-                ForEach(approvalModes, id: \.mode) { m in Text(m.label).tag(m.mode) }
-            }
-            .pickerStyle(.segmented)
-            .disabled(!avail.can)
-            .padding(.top, 6)
-            let info = approvalModes.first { $0.mode == mode }
-            Text(!avail.can ? avail.why : (info?.explain ?? "")).caption().padding(.top, 4)
-            if avail.can, !avail.allAccess, mode != "all-access" { Text(avail.allWhy).caption() }
+        if msg.role == "tool", isAskToolMsg(msg) {
+            askRow
+        } else if msg.role == "system", isFailureSystemMsgSplit(msg) {
+            FailureMessageCard(text: msg.text, onRetry: onRetryFailure)
+        } else if msg.role == "system", msg.name == "handoff" || msg.name == "fork" {
+            RoleNoticeDivider(text: dividerText)
+        } else if msg.role == "system", msg.name == "warning" || msg.name == "role-dirty" {
+            warningRow
+        } else if msg.role == "system", msg.name == "role-report" {
+            reportRow
         } else {
-            Text(tr("这个会话没有审批档位（老 daemon 或非 Runner 会话）", "This session has no approval mode (older daemon or not a Runner session).")).caption().padding(.top, 4)
-        }
-        if let err = store.approvalInfoError { Text(err).font(.owBodyS).foregroundStyle(OW.danger).padding(.top, 4) }
-        Text(tr("本任务记住的规则", "Rules remembered for this task")).font(.owLabelS).foregroundStyle(OW.textDim).padding(.top, 10)
-        if store.rules.isEmpty { Text(tr("没有", "None")).caption() }
-        ForEach(store.rules) { r in
-            HStack(spacing: 6) {
-                Text(r.kind == "bash" ? tr("命令", "Command") : tr("工具", "Tool")).font(.owLabelS).foregroundStyle(OW.textDim)
-                Text(r.pattern).font(.owMonoS).lineLimit(1)
-                Spacer(minLength: 4)
-                Text(r.expiresAt.map { tr("到 ", "until ") + dateTimeLabel($0, timezone: store.timezone) } ?? tr("本任务内", "Within this task")).font(.owLabelS).foregroundStyle(OW.textDim)
-                if r.hits > 0 { Text(tr("用过 \(r.hits) 次", "Used \(r.hits) times")).font(.owLabelS).foregroundStyle(OW.textDim) }
-            }
-            .padding(.vertical, 2)
-        }
-        Text(tr("最近已决定", "Recently decided")).font(.owLabelS).foregroundStyle(OW.textDim).padding(.top, 10)
-        if store.decided.isEmpty { Text(tr("没有", "None")).caption() }
-        ForEach(Array(store.decided.enumerated()), id: \.offset) { _, d in
-            let o = outcomeText(d)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(pendingSentence(d).replacingOccurrences(of: tr("需要你批准 ", "Approve "), with: "")).font(.owBodyS).lineLimit(1)
-                Text([o.by, o.what, TimeFormat.ago(iso: d.outcome?.at ?? d.requestedAt)].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
-            }
-            .padding(.vertical, 2)
+            DevMessageRow(msg: msg, client: client)
         }
     }
 
-    private func confirmHandoff() async {
-        guard let target = handoffTarget, !switching else { return }
-        let currentProvider = agentProvider(state)
-        guard !sessionConfigIsNoop(
-            currentProvider: currentProvider, currentModel: state.model ?? "", currentEffort: state.effort ?? "",
-            provider: target, model: model, effort: effort) else {
-            handoffTarget = nil; confirmUnknown = false; handoffError = "配置没有变化"
-            return
+    @ViewBuilder
+    private var askRow: some View {
+        if let card = msg.askUser, !card.questions.isEmpty {
+            SessionAskCard(
+                card: card,
+                msgs: msgs,
+                askIndex: localIdx,
+                readOnly: readOnlyAsk,
+                onSubmit: onSubmitAsk
+            )
+            .padding(.horizontal, 16).padding(.vertical, 6)
+        } else {
+            MarkdownText(text: msg.text)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .copyOnLongPress(msg.text)
         }
-        guard workProviderSelectionIsValid(
-            target, model: model, effort: effort, allowOmitted: target == currentProvider
-        ) else {
-            handoffTarget = nil; confirmUnknown = false; handoffError = "所选模型不支持这个思考深度"
-            return
-        }
-        switching = true
-        let outcome = await store.handoff(
-            to: target, model: model, effort: effort,
-            reason: target == currentProvider ? "manual-reconfigure" : "manual-handoff",
-            confirmUnknownOutcome: confirmUnknown)
-        switching = false
-        switch outcome {
-        case .ok:
-            handoffTarget = nil; confirmUnknown = false
-            dismissInfo()
-        case .needsConfirm:
-            // 换成确认文案重新弹（服务端 SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED）
-            confirmUnknown = true; alertShown = true
-        case .failed(let msg):
-            handoffTarget = nil; confirmUnknown = false
-            handoffError = msg
-        }
+    }
+
+    private var warningRow: some View {
+        Text(msg.text)
+            .font(.owBodyS).foregroundStyle(OW.warn)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(OW.warn.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.s))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.s).strokeBorder(OW.warn.opacity(0.35), lineWidth: 1))
+            .padding(.horizontal, 16).padding(.vertical, 4)
+            .copyOnLongPress(msg.text)
+    }
+
+    private var reportRow: some View {
+        MarkdownText(text: msg.text)
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(OW.outlineFaint, lineWidth: 1))
+            .padding(.horizontal, 16).padding(.vertical, 6)
+            .copyOnLongPress(msg.text)
     }
 }
+
+private struct ProcEntryRow: View {
+    let summary: SegmentSummary
+    let onTap: () -> Void
+
+    var body: some View {
+        let parts: [String] = [
+            summary.tools > 0 ? tr("\(String(summary.tools)) 步", "\(String(summary.tools)) steps")
+                : (summary.thinking > 0 ? tr("思考 \(String(summary.thinking)) 次", "\(String(summary.thinking)) thoughts") : ""),
+            summary.edits > 0 ? tr("改 \(String(summary.edits)) 个文件", "\(String(summary.edits)) files") : "",
+            durationText(ms: summary.durationMs),
+        ].filter { !$0.isEmpty }
+        let label = parts.isEmpty ? tr("过程 \(String(summary.processCount)) 条", "\(String(summary.processCount)) events") : parts.joined(separator: " · ")
+
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Text(label).font(.owMonoS).foregroundStyle(OW.textDim).lineLimit(1)
+                Spacer(minLength: 4)
+                if summary.errors > 0 {
+                    Text(tr("⚠ \(String(summary.errors)) 出错", "⚠ \(String(summary.errors)) errors"))
+                        .font(.owLabelS.weight(.semibold)).foregroundStyle(OW.danger)
+                }
+                Text(tr("过程 ›", "Process ›")).font(.owLabelS.weight(.medium)).foregroundStyle(OW.accent)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(OW.surface2.opacity(0.75), in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(summary.errors > 0 ? OW.danger.opacity(0.35) : OW.outlineFaint, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16).padding(.vertical, 4)
+    }
+}
+
+private struct LiveEntryCard: View {
+    let tools: Int
+    let errors: Int
+    let waiting: Bool
+    let bgWaiting: Bool
+    let nowDoing: String
+    let partial: String
+    let running: Bool
+    let onOpenProcess: () -> Void
+
+    var body: some View {
+        let head = [
+            tools > 0 ? tr("第 \(String(tools)) 步", "Step \(String(tools))") : "",
+            waiting ? tr("已暂停，等你处理", "Paused, waiting for you")
+                : (bgWaiting ? tr("等后台任务汇报", "Waiting for background task") : tr("进行中", "Working")),
+            nowDoing,
+        ].filter { !$0.isEmpty }.joined(separator: " · ")
+
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: onOpenProcess) {
+                HStack(spacing: 8) {
+                    if waiting { StatusDot(color: OW.warn) } else { ThinkingDots() }
+                    Text(head).font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if errors > 0 {
+                        Text("⚠ \(String(errors))").font(.owLabelS.weight(.semibold)).foregroundStyle(OW.danger)
+                    }
+                    Text(tr("过程 ›", "Process ›")).font(.owLabelS).foregroundStyle(OW.accent)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(waiting ? OW.warn.opacity(0.12) : OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(waiting ? OW.warn.opacity(0.35) : OW.outlineFaint, lineWidth: 1))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !partial.isEmpty {
+                StreamingMarkdown(text: partial, showCursor: running)
+                    .copyOnLongPress(partial)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 6)
+    }
+}
+
+private struct OptimisticUserRow: View {
+    let opt: OptimisticSend
+    let onRetry: () -> Void
+    let onDiscard: () -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack {
+                Spacer(minLength: 56)
+                VStack(alignment: .leading, spacing: 4) {
+                    if !opt.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(opt.text).messageBody()
+                    }
+                    let extras: [String] = [
+                        opt.imageCount > 0 ? tr("\(String(opt.imageCount)) 张图片", "\(String(opt.imageCount)) photo(s)") : "",
+                        opt.fileNames.isEmpty ? "" : opt.fileNames.joined(separator: ", "),
+                    ].filter { !$0.isEmpty }
+                    if !extras.isEmpty {
+                        Text(extras.joined(separator: " · ")).font(.owLabelS).foregroundStyle(OW.textDim)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(OW.userBubble.opacity(opt.failedError != nil ? 0.9 : 0.72), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(opt.failedError != nil ? OW.danger : Color.clear, lineWidth: 1))
+            }
+            if let err = opt.failedError {
+                HStack(spacing: 10) {
+                    Text(err).font(.owLabelS).foregroundStyle(OW.danger).lineLimit(1)
+                    Button(tr("重试", "Retry"), action: onRetry).font(.owLabelS).buttonStyle(.borderless)
+                    Button(tr("取消", "Dismiss"), action: onDiscard).font(.owLabelS).foregroundStyle(OW.textDim).buttonStyle(.borderless)
+                }
+            } else {
+                Text(tr("发送中…", "Sending…")).font(.owLabelS).foregroundStyle(OW.textDim).padding(.trailing, 4)
+            }
+        }
+        .padding(.trailing, 16).padding(.vertical, 6)
+    }
+}
+
+private struct FailureMessageCard: View {
+    let text: String
+    let onRetry: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(text).font(.owBodyS).foregroundStyle(OW.danger)
+            if let onRetry {
+                Button(tr("重试这一轮", "Retry this turn"), action: onRetry)
+                    .font(.owLabelS).buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(OW.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.m))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(OW.danger.opacity(0.4), lineWidth: 1))
+        .padding(.horizontal, 16).padding(.vertical, 6)
+        .copyOnLongPress(text)
+    }
+}
+
+// MARK: - 纯逻辑辅助（保留供 HandoffTests / EngineTupleSheet 复用）
 
 func agentProvider(_ state: AgentState) -> String {
     if let providerId = state.providerId, !providerId.isEmpty { return providerId }
     return state.backend.isEmpty ? "claude" : state.backend
 }
 
-/// 标题栏副标题：引擎 · 模型 · 深度（空值写「默认」，别把三段里的某一段悄悄省掉）
 func sessionIdentityLabel(_ state: AgentState) -> String {
-    "\(agentProvider(state)) · \(state.model?.isEmpty == false ? state.model! : "默认模型") · \(state.effort?.isEmpty == false ? state.effort! : "默认深度")"
+    let m = state.model?.isEmpty == false ? state.model! : tr("默认模型", "default model")
+    let e = state.effort?.isEmpty == false ? state.effort! : tr("默认深度", "default depth")
+    return "\(agentProvider(state)) · \(m) · \(e)"
 }
 
-/// 额度胶囊：按会话引擎取对应家的窗口，写法对齐 web 头部 / statusline 的「5h 46%(3h10m)」——
-/// 括号里是距重置时间。拿不到返回 nil（不画），空着比错数字好
 func usageLabel(_ usage: ProviderUsage?, now: Date = Date()) -> String? {
     guard let windows = usage?.windows, !windows.isEmpty else { return nil }
-    return "额度 " + windows.map { w in
+    return tr("额度 ", "Quota ") + windows.map { w in
         let eta = usageEta(w.resetsAt, now: now)
         return "\(w.label) \(Int(w.percent.rounded()))%" + (eta.isEmpty ? "" : "(\(eta))")
     }.joined(separator: " · ")
 }
 
-/// 距重置：2d2h / 3h10m / 45m；已过期或解析不了给空串
 func usageEta(_ iso: String?, now: Date = Date()) -> String {
     guard let iso, let at = parseISODate(iso) else { return "" }
     let mins = Int((at.timeIntervalSince(now) / 60).rounded())
@@ -823,7 +1058,6 @@ func usageEta(_ iso: String?, now: Date = Date()) -> String {
     return "\(m)m"
 }
 
-/// 最满的那个窗口过 70%/90% 变色（web/tasks.js 同阈值）：0 正常 / 1 警告 / 2 危险
 func usageSeverity(_ usage: ProviderUsage?) -> Int {
     let worst = usage?.windows.map(\.percent).max() ?? 0
     return worst >= 90 ? 2 : worst >= 70 ? 1 : 0
@@ -831,7 +1065,6 @@ func usageSeverity(_ usage: ProviderUsage?) -> Int {
 
 func usageColor(_ severity: Int) -> Color { severity >= 2 ? OW.danger : severity == 1 ? OW.warn : OW.textDim }
 
-/// 服务端出口已统一成标准 ISO（有无毫秒都可能）；formatter 不做全局单例，避开 Sendable 检查
 func parseISODate(_ s: String) -> Date? {
     let withFraction = ISO8601DateFormatter(); withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if let d = withFraction.date(from: s) { return d }
@@ -839,10 +1072,9 @@ func parseISODate(_ s: String) -> Date? {
     return plain.date(from: s)
 }
 
-/// 谱系一条 Session 展开成若干行：被 /new 换掉的旧 ref 在前，当前 ref 在后
 func lineageRows(_ entry: SessionLineageEntry) -> [(label: String, cmd: String?)] {
-    entry.previousRefs.map { ("已被 /new 换掉", $0.resume?.cmd) }
-        + [(entry.current ? "当前" : "已接力" + (entry.reason.map { "：\($0)" } ?? ""), entry.resume?.cmd)]
+    entry.previousRefs.map { (tr("已被 /new 换掉", "Replaced by /new"), $0.resume?.cmd) }
+        + [(entry.current ? tr("当前", "Current") : tr("已接力", "Handed off") + (entry.reason.map { ": \($0)" } ?? ""), entry.resume?.cmd)]
 }
 
 func sessionConfigIsNoop(currentProvider: String, currentModel: String, currentEffort: String,
@@ -850,23 +1082,15 @@ func sessionConfigIsNoop(currentProvider: String, currentModel: String, currentE
     currentProvider == provider && currentModel == model && currentEffort == effort
 }
 
-private func uniqueSessionOptions(_ values: [String]) -> [String] {
-    values.reduce(into: []) { result, value in
-        if !result.contains(value) { result.append(value) }
-    }
-}
-
-/// 只有「旧 Run 结果未知」这一个策略错误值得二次确认；其他错误如实展示（android 同款）
 func needsUnknownHandoffConfirmation(_ error: Error) -> Bool {
     (error as? ApiError)?.errorCode == "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED"
 }
 
-/// 会话当前不能接力的原因；nil = 可以切（android TaskDetailScreen.handoffBlockReason 同款口径）
 func handoffBlockReason(_ s: AgentState) -> String? {
-    if s.control != "ownward" { return "仅 ownward 持有输入权时可切换" }
-    if s.turn == "running" { return "当前轮次运行中，请等待结束或先中断" }
-    if !s.pending.isEmpty { return "有待处理的审批，请先确认" }
-    if !s.queued.isEmpty { return "有排队消息，请先等待发送或撤回" }
-    if s.operability == "read-only" { return "会话已归档，不能切换" }
+    if s.control != "ownward" { return tr("仅 ownward 持有输入权时可切换", "Only possible while ownward holds input") }
+    if s.turn == "running" { return tr("当前轮次运行中，请等待结束或先中断", "A turn is running; wait for it or interrupt first") }
+    if !s.pending.isEmpty { return tr("有待处理的审批，请先确认", "There are pending approvals; answer them first") }
+    if !s.queued.isEmpty { return tr("有排队消息，请先等待发送或撤回", "There are queued messages; wait for them to send or withdraw them") }
+    if s.operability == "read-only" { return tr("会话已归档，不能切换", "The session is archived and can't switch") }
     return nil
 }

@@ -30,15 +30,20 @@ struct ComposerBar: View {
     var placeholder = "发消息…"
     var onSend: () -> Void
     var onInterrupt: (() -> Void)? = nil
+    var pendingUploads: [AssistantUpload] = []
+    var uploadingCount: Int = 0
+    var onRemoveUpload: ((String) -> Void)? = nil
+    var onPickFiles: (() -> Void)? = nil
     @FocusState.Binding var focused: Bool
     @State private var viewer: ImageViewerRequest?   // 点还没发出去的附件全屏看
+    @State private var showPhotosPicker = false
 
     private enum Mode { case busy, stop, send }
 
     private var hasDraft: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty || !pendingUploads.isEmpty
     }
-    private var sendEnabled: Bool { canSend && hasDraft }
+    private var sendEnabled: Bool { canSend && uploadingCount == 0 && hasDraft }
     private var mode: Mode {
         if busy { return .busy }
         if running, onInterrupt != nil, !sendEnabled { return .stop }
@@ -65,17 +70,44 @@ struct ComposerBar: View {
             }
             QueuedStrip(queued: queued, onCancel: onCancelQueued)
             if !slashItems.isEmpty { slashMenu(slashItems) }
+            if !pendingUploads.isEmpty || uploadingCount > 0 { uploadChips }
             if !pendingImages.isEmpty { thumbs }
             HStack(alignment: .bottom, spacing: 4) {
-                PhotosPicker(selection: $pickerItems, maxSelectionCount: ImageEncoder.maxImages, matching: .images) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(canSend ? OW.textDim : OW.outline)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Circle())
+                if let onPickFiles {
+                    Menu {
+                        Button {
+                            Haptics.tap()
+                            showPhotosPicker = true
+                        } label: {
+                            Label(tr("选择图片", "Choose photos"), systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            Haptics.tap()
+                            onPickFiles()
+                        } label: {
+                            Label(tr("选择文件", "Choose files"), systemImage: "doc")
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(canSend ? OW.textDim : OW.outline)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .disabled(!canSend)
+                    .accessibilityLabel(tr("添加附件", "Add attachment"))
+                    .photosPicker(isPresented: $showPhotosPicker, selection: $pickerItems, maxSelectionCount: ImageEncoder.maxImages, matching: .images)
+                } else {
+                    PhotosPicker(selection: $pickerItems, maxSelectionCount: ImageEncoder.maxImages, matching: .images) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(canSend ? OW.textDim : OW.outline)
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .disabled(!canSend)
+                    .accessibilityLabel(tr("添加图片", "Add image"))
                 }
-                .disabled(!canSend)
-                .accessibilityLabel(tr("添加图片", "Add image"))
 
                 TextField(canSend ? placeholder : "无法输入", text: $text, axis: .vertical)
                     .lineLimit(1...6)
@@ -126,6 +158,43 @@ struct ComposerBar: View {
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
         .transition(.opacity.combined(with: .move(edge: .bottom)))
         .owAnimation(.snappy(duration: 0.18), value: items)
+    }
+
+    private var uploadChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(pendingUploads) { file in
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(OW.textDim)
+                        Text("\(file.name) · \(UploadLimits.formatBytes(file.bytes))")
+                            .font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
+                        if let onRemoveUpload {
+                            Button {
+                                Haptics.selection()
+                                onRemoveUpload(file.name)
+                            } label: {
+                                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(OW.textDim)
+                                    .frame(width: 22, height: 22).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(tr("移除附件", "Remove file"))
+                        }
+                    }
+                    .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 4)
+                    .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+                }
+                if uploadingCount > 0 {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(tr("上传中…", "Uploading…")).font(.owLabelS).foregroundStyle(OW.textDim)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                }
+            }
+            .padding(.leading, 8)
+        }
     }
 
     private var thumbs: some View {

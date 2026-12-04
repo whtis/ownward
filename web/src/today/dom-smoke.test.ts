@@ -69,6 +69,7 @@ const reply = (url: string): [number, unknown] => {
         delivery: "announce",
         state: { nextRunAtMs: nowMs + 14 * 3_600_000, lastRunAtMs: nowMs - 2 * 3_600_000, lastStatus: "ok", consecutiveErrors: 0 },
         recentRuns: [{ runAt: new Date(nowMs - 2 * 3_600_000).toISOString(), scheduledFor: new Date(nowMs - 2 * 3_600_000).toISOString(), endedAt: new Date(nowMs - 2 * 3_600_000 + 60_000).toISOString(), taskId: "20261204-vgmq", status: "ok", summary: "已完成昨日日报归档并落盘周表草稿" }],
+        latestDraft: { jobId: "work-daily-curator", date: "2026-12-03", title: "日会周表草稿 · 2026-12-03", status: "pending" },
       },
       {
         id: "disabled-shift",
@@ -234,6 +235,11 @@ test("待你审的周目标卡；右栏 日程（已结束整行 tertiary）/ �
   expect(shiftRows[0].textContent).not.toContain("已停用的尾盘扫描");
   // 点「预览 / 编辑」弹出草稿预览框，支持切编辑
   await act(async () => { btn(drafts[0], "预览 / 编辑")!.click(); await sleep(30); });
+  expect(root.querySelector(".nx-td-draft-preview")?.textContent).toContain("完成示例模块接口改造");
+  await act(async () => { btn(root, "关闭", ".nx-td-draft")!.click(); await sleep(10); });
+  // 定时任务行附带「看草稿」按钮也可直达草稿预览
+  expect(btn(shiftRows[0], "看草稿")).toBeTruthy();
+  await act(async () => { btn(shiftRows[0], "看草稿")!.click(); await sleep(30); });
   expect(root.querySelector(".nx-td-draft-preview")?.textContent).toContain("完成示例模块接口改造");
   await act(async () => { btn(root, "关闭", ".nx-td-draft")!.click(); await sleep(10); });
   // 日程：站会已结束（整行 tertiary，不给入会）；周会给入会且标为 data-next

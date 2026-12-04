@@ -4089,6 +4089,7 @@ window.I18N_EN = {
 "执行异常":"Execution error",
 "写入中…":"Writing…",
 "预览 / 编辑":"Preview / Edit",
+"看草稿":"View draft",
 "定时任务":"Scheduled tasks",
 "管理 ›":"Manage ›",
 "今日已完成":"Done today",

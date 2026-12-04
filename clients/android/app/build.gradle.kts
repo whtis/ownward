@@ -22,7 +22,7 @@ android {
         applicationId = "ai.ownward.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612041
+        versionCode = 202612051
         versionName = "4.6.0"
     }
 

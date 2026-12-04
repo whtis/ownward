@@ -14,7 +14,8 @@ import {
   saveReportDraft,
   skipReportDraft,
 } from "./report-drafts.ts";
-import { ShiftService } from "./shift/service.ts";
+import { ShiftService, useShiftServiceForTest } from "./shift/service.ts";
+import { routeShifts } from "./shift/routes.ts";
 import { saveShifts } from "./shift/store.ts";
 
 const SAMPLE_DRAFT = `# 2026-12-03 日会周表待确认草稿
@@ -183,5 +184,29 @@ describe("report-drafts", () => {
     expect(cards.length).toBe(1);
     expect(cards[0].id).toBe("work-daily-curator:2026-12-03");
     expect(mainPosts.some((m) => m.includes("日会周表草稿 · 2026-12-03") && m.includes("tab=today&draft="))).toBe(true);
+  });
+
+  test("GET /api/shifts 为有近期草稿的 Shift 附带 latestDraft（含已跳过状态）供三端直达看草稿", async () => {
+    const svc = new ShiftService({ root: dataRoot, runsRoot });
+    useShiftServiceForTest(svc);
+    try {
+      const res1 = await routeShifts(new Request("http://127.0.0.1:4517/api/shifts"), new URL("http://127.0.0.1:4517/api/shifts"));
+      expect(res1?.status).toBe(200);
+      const body1 = await res1!.json() as { ok: boolean; shifts: Array<{ id: string; latestDraft?: { jobId: string; date: string; status: string; title: string } }> };
+      expect(body1.ok).toBe(true);
+      expect(body1.shifts[0]?.latestDraft).toMatchObject({
+        jobId: "work-daily-curator",
+        date: "2026-12-03",
+        status: "pending",
+        title: "日会周表草稿 · 2026-12-03",
+      });
+
+      skipReportDraft("work-daily-curator", "2026-12-03", { runsRoot, dataRoot });
+      const res2 = await routeShifts(new Request("http://127.0.0.1:4517/api/shifts"), new URL("http://127.0.0.1:4517/api/shifts"));
+      const body2 = await res2!.json() as { ok: boolean; shifts: Array<{ id: string; latestDraft?: { status: string } }> };
+      expect(body2.shifts[0]?.latestDraft?.status).toBe("skipped");
+    } finally {
+      useShiftServiceForTest(null);
+    }
   });
 });

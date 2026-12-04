@@ -223,13 +223,24 @@ export function setActionStates(ids: readonly string[], state: "snoozed" | "dism
   return hit.length;
 }
 
-/** 到期的 snoozed 回到 open；带 expiresAt 的到点收掉；清理 7 天前的终态记录 */
+/** V4 已移除旧 routines 引擎（由 Shift + /api/report-drafts 替代）；历史遗留的 routine:* 行动卡不再有对应草稿面板 */
+export function isLegacyRoutineActionId(id: string): boolean {
+  return id.startsWith("routine:");
+}
+
+/** 到期的 snoozed 回到 open；带 expiresAt 的到点收掉；旧 V3 routine:* 行动项自动收敛；清理 7 天前的终态记录 */
 export function sweepActions() {
   const list = load();
   const now = Date.now();
   let dirty = false;
   const changed: [Action, ActionChange][] = [];
   for (const a of list) {
+    if ((a.state === "open" || a.state === "snoozed") && isLegacyRoutineActionId(a.id)) {
+      a.state = "resolved"; a.resolution = "retired_v3_routine"; a.updatedAt = new Date().toISOString(); dirty = true;
+      log(`action resolved (retired_v3_routine): ${a.id}`);
+      changed.push([a, "settle"]);
+      continue;
+    }
     if ((a.state === "open" || a.state === "snoozed") && a.expiresAt && Date.parse(a.expiresAt) <= now) {
       a.state = "resolved"; a.resolution = "expired"; a.updatedAt = new Date().toISOString(); dirty = true;
       log(`action resolved (expired): ${a.id}`);

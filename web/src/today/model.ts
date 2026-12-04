@@ -14,9 +14,14 @@ export function isTaskClass(a: Pick<ActionView, "id">): boolean {
   return a.id.startsWith("perm:");
 }
 
-/** 今日页「需要你处理」的行动项：open / snoozed，去掉任务类；审批类（演进等上线批准）排前面，其余保持服务端顺序 */
+/** V4 已移除旧 routines 引擎：遗留的 routine:* 行动项不再进入行动卡列表（草稿由 /api/report-drafts 承载） */
+export function isLegacyRoutine(a: Pick<ActionView, "id">): boolean {
+  return a.id.startsWith("routine:");
+}
+
+/** 今日页「需要你处理」的行动项：open / snoozed，去掉任务类与旧 routine 行动项；审批类（演进等上线批准）排前面，其余保持服务端顺序 */
 export function todayActions(list: readonly ActionView[]): ActionView[] {
-  const open = list.filter((a) => (a.state === "open" || a.state === "snoozed") && !isTaskClass(a));
+  const open = list.filter((a) => (a.state === "open" || a.state === "snoozed") && !isTaskClass(a) && !isLegacyRoutine(a));
   return open.map((a, i) => ({ a, i })).sort((x, y) => (x.a.kind === "approve" ? 0 : 1) - (y.a.kind === "approve" ? 0 : 1) || x.i - y.i).map((x) => x.a);
 }
 
@@ -442,6 +447,7 @@ export type ActiveShiftRow = {
   taskId: string;
   lastAt: number;
   nextRunAtMs: number | null;
+  latestDraft?: TodayShiftView["latestDraft"];
 };
 
 function cleanOneLine(raw: string | undefined, max = 56): string {
@@ -541,6 +547,7 @@ export function activeShiftRows(
       taskId,
       lastAt,
       nextRunAtMs: nextMs,
+      ...(s.latestDraft ? { latestDraft: s.latestDraft } : {}),
     });
   }
   return out.sort(

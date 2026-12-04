@@ -14,6 +14,8 @@ if (args[0] !== "acp") {
 
 const skipPerms = args.includes("--dangerously-skip-permissions");
 let sessionCounter = 0;
+let permCounter = 0;
+let abortLoopSession: string | null = null;
 let currentModel = "gemini-4-carbon";
 let currentEffort = "medium";
 let currentMode = "default";
@@ -98,24 +100,34 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
     }
   }
 
-  if ((text.includes("ASK_PERM_CMD") || text.includes("ASK_PERM_EXT_MCP")) && !skipPerms) {
-    const extMcp = text.includes("ASK_PERM_EXT_MCP");
+  const askAbortLoop = text.includes("ASK_PERM_ABORT_LOOP") || (abortLoopSession === sessionId && text.includes("【系统提示】"));
+  const askAbortCmd = text.includes("ASK_PERM_ABORT_CMD");
+  const askAbortExtMcp = text.includes("ASK_PERM_ABORT_EXT_MCP");
+  const askPerm = text.includes("ASK_PERM_CMD") || text.includes("ASK_PERM_EXT_MCP") || askAbortCmd || askAbortExtMcp || askAbortLoop;
+  if (text.includes("ASK_PERM_ABORT_LOOP")) abortLoopSession = sessionId;
+
+  if (askPerm && !skipPerms) {
+    const extMcp = text.includes("ASK_PERM_EXT_MCP") || askAbortExtMcp;
+    const abortOnDeny = askAbortCmd || askAbortExtMcp || askAbortLoop;
     const cmd = text.includes("VERIFY_PASS") ? "bun test src/a.test.ts" : "git push origin main";
     const toolName = extMcp ? "mcp_agy-fast_fast_batch_search" : "run_command";
     const toolKind = extMcp ? "other" : "execute";
     const toolArgs = extMcp ? { queries: [{ type: "glob", pattern: "*" }], toolSummary: "Search" } : { CommandLine: cmd };
+    const seq = ++permCounter;
+    const rpcId = String(seq);
+    const callId = `call_${seq}`;
     send({
       jsonrpc: "2.0", method: "session/update",
-      params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "call_1", name: toolName, kind: toolKind, status: "pending", args: toolArgs } },
+      params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: callId, name: toolName, kind: toolKind, status: "pending", args: toolArgs } },
     });
-    // 复刻真 agy acp：Server -> Client 请求的 id 为字符串 "1"
+    // 复刻真 agy acp：Server -> Client 请求的 id 为字符串 "1"、"2"...
     const decision = await new Promise<string>((resolve) => {
-      permissionWaiters.set("1", resolve);
+      permissionWaiters.set(rpcId, resolve);
       send({
-        jsonrpc: "2.0", id: "1", method: "session/request_permission",
+        jsonrpc: "2.0", id: rpcId, method: "session/request_permission",
         params: {
           sessionId,
-          toolCall: { toolCallId: "call_1", name: toolName, kind: toolKind, args: toolArgs },
+          toolCall: { toolCallId: callId, name: toolName, kind: toolKind, args: toolArgs },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -129,7 +141,7 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         params: {
           sessionId,
           update: {
-            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: toolName, kind: toolKind, status: "completed",
+            sessionUpdate: "tool_call_update", toolCallId: callId, name: toolName, kind: toolKind, status: "completed",
             args: toolArgs, rawOutput: { output: "1 pass\n", exit_code: 0 },
           },
         },
@@ -141,12 +153,14 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         params: {
           sessionId,
           update: {
-            sessionUpdate: "tool_call_update", toolCallId: "call_1", name: toolName, kind: toolKind, status: "failed",
+            sessionUpdate: "tool_call_update", toolCallId: callId, name: toolName, kind: toolKind, status: "failed",
             args: toolArgs, rawOutput: { error: { message: "denied by user" }, exit_code: 1 },
           },
         },
       });
-      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "denied-handled" } } } });
+      if (!abortOnDeny) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "denied-handled" } } } });
+      }
     }
   } else {
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking-step" } } } });

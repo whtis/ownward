@@ -241,6 +241,15 @@ export function resolveThreadRoot(all: readonly AssistantMsg[], targetId: string
   return root;
 }
 
+/** 续聊同一张卡片且用户未显式换引擎时，沿用该卡最近一次专属引擎绑定（不覆盖 default:<日期> 共享会话） */
+export function threadInheritedEngine(all: readonly AssistantMsg[], threadId: string): Pick<AssistantMsg, "engine" | "engineScope"> | null {
+  const { rootOf } = threadParents(all);
+  const targetRoot = rootOf(threadId);
+  const prev = all.findLast((m) => !m.divider && m.role === "user" && rootOf(m.id) === targetRoot);
+  if (!prev?.engine || prev.engineScope?.startsWith("default:")) return null;
+  return { engine: prev.engine, engineScope: prev.engineScope || prev.threadId || prev.id };
+}
+
 /** 当前这段对话（最后一条分隔线之后，加上分隔线后有新结论带进来的旧事项）里的消息子集 */
 export function currentConversationSlice(all: readonly AssistantMsg[]): AssistantMsg[] {
   let at = -1;
@@ -738,7 +747,9 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   let engineScope = sourceTurn?.engine && (sourceTurn.engineScope || sourceTurn.threadId || sourceTurn.id);
   if (sourceTurn) engine = sourceTurn.engine;
   else if (!engine && !origin) {
-    if (sessionModeConfigured()) ({ engine, engineScope } = orgDraftDefault());
+    const inherited = threadId ? threadInheritedEngine(all, threadId) : null;
+    if (inherited) ({ engine, engineScope } = inherited);
+    else if (sessionModeConfigured()) ({ engine, engineScope } = orgDraftDefault());
     else if (cfg.activeEngine?.provider) engine = assistantEngine(cfg.activeEngine);
   }
   const id = newId(), saved = saveAssistantImages(id, images);

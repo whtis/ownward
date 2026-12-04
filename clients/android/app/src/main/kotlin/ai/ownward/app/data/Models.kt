@@ -222,6 +222,13 @@ data class RecentSession(
 )
 
 @Serializable
+data class ToolVerify(
+    val label: String = "",
+    val scope: String = "",
+    val ok: Boolean? = null,
+)
+
+@Serializable
 data class DevMsg(
     val role: String, // user | assistant | tool | system | thinking
     val text: String = "",
@@ -229,6 +236,7 @@ data class DevMsg(
     val ts: String = "",
     val images: List<String>? = null, // 服务端落盘出的图片路径（/api/agent-image/...）
     val askUser: AssistantAskUser? = null, // 会话内 AskUserQuestion / ask_question 结构化提问卡
+    val verify: ToolVerify? = null, // 服务端投影的验证结果（✓/✗）
 )
 
 /**
@@ -694,6 +702,7 @@ data class AgentState(
     // 会话审批档位（kernel/approval）：ask | never | all-access；老 daemon 不下发 = null（不显示档位）
     val approvalMode: String? = null,
     val fullAccess: Boolean = false,
+    val cwd: String = "",
 )
 
 @Serializable
@@ -1226,6 +1235,15 @@ data class ShiftRunLogSpec(
 )
 
 @Serializable
+data class ShiftLatestDraft(
+    val jobId: String = "",
+    val date: String = "",
+    val title: String = "",
+    val status: String = "pending",
+    val docUrl: String? = null,
+)
+
+@Serializable
 data class ShiftJobItem(
     val id: String = "",
     val name: String = "",
@@ -1238,6 +1256,7 @@ data class ShiftJobItem(
     val model: String? = null,
     val state: ShiftRuntimeStateSpec = ShiftRuntimeStateSpec(),
     val recentRuns: List<ShiftRunLogSpec> = emptyList(),
+    val latestDraft: ShiftLatestDraft? = null,
 )
 
 @Serializable
@@ -1309,4 +1328,64 @@ data class ReportDraftActionResponse(
     val ok: Boolean = false,
     val msg: String = "",
     val taskId: String? = null,
+)
+
+@Serializable
+data class RepoPr(
+    val number: Int = 0,
+    val state: String = "",
+    val url: String = "",
+    val isDraft: Boolean = false,
+    val title: String = "",
+)
+
+@Serializable
+data class RepoStatus(
+    val branch: String = "",
+    val dirty: Int = 0,
+    val ahead: Int = 0,
+    val behind: Int = 0,
+    val statusShort: String = "",
+    val diffStat: String = "",
+    val recentLog: String = "",
+    val isWorktree: Boolean = false,
+    val gitOk: Boolean = true,
+    val upstream: Boolean = true,
+    val pr: RepoPr? = null,
+)
+
+@Serializable
+data class RepoDiffResponse(
+    val ok: Boolean = false,
+    val text: String = "",
+    val msg: String = "",
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class TurnFile(
+    val path: String = "",
+    val add: Int = 0,
+    val del: Int = 0,
+    val status: String = "",
+)
+
+@Serializable
+data class TurnSummary(
+    val n: Int = 0,
+    val commandId: String = "",
+    val startedAt: String = "",
+    val endedAt: String? = null,
+    val files: List<TurnFile> = emptyList(),
+    val add: Int = 0,
+    val del: Int = 0,
+    val complete: Boolean = false,
+    val unavailable: String? = null,
+)
+
+@Serializable
+data class RepoTurnsResponse(
+    val ok: Boolean = false,
+    val turns: List<TurnSummary> = emptyList(),
+    val msg: String = "",
 )

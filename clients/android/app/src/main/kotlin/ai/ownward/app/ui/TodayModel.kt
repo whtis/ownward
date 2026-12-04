@@ -17,9 +17,12 @@ import kotlinx.serialization.json.put
 /** 任务类：perm:<taskId>:<requestId>（Decision 承载）与 pipeline:<taskId>（待上线 / 流水线停下） */
 fun isTaskClass(id: String): Boolean = id.startsWith("perm:") || id.startsWith("pipeline:")
 
-/** 「需要你处理」的行动项：open / snoozed、去掉任务类；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
+/** V4 已移除旧 routines 引擎：遗留的 routine:* 行动项不再进入行动卡（草稿由 /api/report-drafts 承载） */
+fun isLegacyRoutine(id: String): Boolean = id.startsWith("routine:")
+
+/** 「需要你处理」的行动项：open / snoozed、去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
 fun todayActions(list: List<Action>): List<Action> =
-    list.filter { (it.state == "open" || it.state == "snoozed") && !isTaskClass(it.id) }
+    list.filter { (it.state == "open" || it.state == "snoozed") && !isTaskClass(it.id) && !isLegacyRoutine(it.id) }
         .sortedBy { if (it.kind == "approve") 0 else 1 }
 
 val KIND_LABEL = mapOf("reply" to tr("回复", "Reply"), "review" to "Review", "approve" to tr("审批", "Approvals"), "follow_up" to tr("跟进", "Follow up"), "decide" to tr("决定", "Decide"))
@@ -102,9 +105,9 @@ fun hello(hour: Int): String = when {
     else -> tr("晚上好", "Good evening")
 }
 
-/** 页头「N 件待办」：与 web TodayPage「需要你处理」旁的计数同一口径 = 行动项 + 运行关注 */
-fun todayPendingCount(actions: List<Action>, attention: List<AttentionItem>): Int =
-    todayActions(actions).size + attention.size
+/** 页头「N 件待办」：与 web TodayPage「需要你处理」旁的计数同一口径 = 行动项 + 运行关注 + 待审草稿 */
+fun todayPendingCount(actions: List<Action>, attention: List<AttentionItem>, pendingDrafts: Int = 0): Int =
+    todayActions(actions).size + attention.size + maxOf(0, pendingDrafts)
 
 fun hourIn(nowMs: Long, timezone: String?): Int {
     val zone = runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull() ?: java.time.ZoneId.systemDefault()

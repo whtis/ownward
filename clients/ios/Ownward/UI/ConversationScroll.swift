@@ -7,6 +7,8 @@ struct ConversationScroll<Content: View>: View {
     let followKey: Int
     /// 线程卡进来时要定位的那一项（ForEach 的 id）；设上一次就滚过去一次，nil 不动
     var focusId: Int? = nil
+    /// 主动滚到底触发器（例如用户刚点发送时强制滚底，即使此前曾上翻）
+    var scrollToBottomTrigger: Int = 0
     @ViewBuilder let content: () -> Content
     @State private var nearBottom = true
     @State private var viewportHeight: CGFloat = 0   // 容器高度扣掉 safe area bar 后的可见高度
@@ -48,6 +50,9 @@ struct ConversationScroll<Content: View>: View {
             }
             .onChange(of: focusId) { _, id in
                 if let id { proxy.scrollTo(id, anchor: .top) }
+            }
+            .onChange(of: scrollToBottomTrigger) { _, v in
+                if v > 0 { withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !nearBottom {

@@ -169,6 +169,14 @@ export class ShiftService {
     this.deps = { ...base, ...deps, root: deps.root ?? base.root };
   }
 
+  get dataRoot(): string {
+    return this.deps.root;
+  }
+
+  get draftRunsRoot(): string | undefined {
+    return this.deps.runsRoot;
+  }
+
   list(): ShiftJob[] {
     return loadShifts(this.deps.root);
   }

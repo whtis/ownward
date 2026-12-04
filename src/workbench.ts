@@ -38,6 +38,35 @@ function jsonMaybeGzip(req: Request, data: unknown): Response {
   if (body.byteLength < 8_192 || !acceptsGzip(req.headers.get("accept-encoding"))) return new Response(body, { headers: { "Content-Type": "application/json" } });
   return new Response(Bun.gzipSync(body), { headers: { "Content-Type": "application/json", "Content-Encoding": "gzip", Vary: "Accept-Encoding" } });
 }
+const stripWeakEtag = (t: string) => t.trim().replace(/^W\//i, "");
+/** If-None-Match 弱比较（RFC 9110 §13.1.2）。导出给测试 */
+export function etagMatches(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const target = stripWeakEtag(etag);
+  return header.split(",").some((part) => {
+    const trimmed = part.trim();
+    return trimmed === "*" || (trimmed.length > 0 && stripWeakEtag(trimmed) === target);
+  });
+}
+/** 轮询热路径（/api/dev/messages）：带弱 ETag；命中 If-None-Match 回 304 免传输与端侧解码；≥8KB 按需 gzip */
+export function jsonWithEtag(req: Request, data: unknown): Response {
+  const body = Buffer.from(JSON.stringify(data));
+  const etag = `W/"${Bun.hash(body).toString(36)}-${body.byteLength}"`;
+  const baseHeaders: Record<string, string> = {
+    ETag: etag,
+    "Cache-Control": "no-cache",
+    Vary: "Accept-Encoding",
+  };
+  if (etagMatches(req.headers.get("if-none-match"), etag)) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+  if (body.byteLength >= 8_192 && acceptsGzip(req.headers.get("accept-encoding"))) {
+    return new Response(Bun.gzipSync(body), {
+      headers: { ...baseHeaders, "Content-Type": "application/json", "Content-Encoding": "gzip" },
+    });
+  }
+  return new Response(body, { headers: { ...baseHeaders, "Content-Type": "application/json" } });
+}
 
 const DOWNLOADS_ROOT = resolve(expandHome("~/Downloads"));
 export function isDownloadsPath(dir: string): boolean {
@@ -958,7 +987,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       const breaker = state.control === "ownward" && state.operability !== "read-only"
         ? (await import("./heartbeat-breaker.ts")).getBreakerIncident()
         : null;
-      return json(tailMessages({ ...shown, cwd, extraDirs, ...(breaker && { breaker }) }, tail));
+      return jsonWithEtag(req, tailMessages({ ...shown, cwd, extraDirs, ...(breaker && { breaker }) }, tail));
     } catch (e) { return sessionError(e); }
   }
   // ---- 工作看板：一件事的详情（结论 / 各段产物 / 时间线），只读 ----

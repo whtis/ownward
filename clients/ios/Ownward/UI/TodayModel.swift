@@ -8,9 +8,12 @@ import Foundation
 /// 任务类：perm:<taskId>:<requestId>（会话审批 / 提问，现在由 Decision 承载）与 pipeline:<taskId>（待上线 / 流水线停下）
 func isTaskClass(_ id: String) -> Bool { id.hasPrefix("perm:") || id.hasPrefix("pipeline:") }
 
-/// 今日页「需要你处理」的行动项：open / snoozed，去掉任务类；approve 排前面，其余保持服务端顺序
+/// V4 已移除旧 routines 引擎：遗留的 routine:* 行动项不再进入行动卡（草稿由 /api/report-drafts 承载）
+func isLegacyRoutine(_ id: String) -> Bool { id.hasPrefix("routine:") }
+
+/// 今日页「需要你处理」的行动项：open / snoozed，去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序
 func todayActions(_ list: [ActionItem]) -> [ActionItem] {
-    let open = list.filter { ($0.state == "open" || $0.state == "snoozed") && !isTaskClass($0.id) }
+    let open = list.filter { ($0.state == "open" || $0.state == "snoozed") && !isTaskClass($0.id) && !isLegacyRoutine($0.id) }
     // 稳定排序：Swift 的 sort 不保证稳定，带上原下标
     return open.enumerated().sorted { x, y in
         let ax = x.element.kind == "approve" ? 0 : 1, ay = y.element.kind == "approve" ? 0 : 1
@@ -161,9 +164,9 @@ func hello(_ hour: Int) -> String {
     hour < 5 ? tr("夜深了", "It's late") : hour < 11 ? tr("早上好", "Good morning") : hour < 14 ? tr("中午好", "Good afternoon") : hour < 18 ? tr("下午好", "Good afternoon") : tr("晚上好", "Good evening")
 }
 
-/// 「N 件待办」= 今日行动项（todayActions）+ 运行关注（attention 全部）。不含审批（在胶囊条 / 事项页）。
-func todayPendingCount(actions: [ActionItem], attention: [AttentionItem]) -> Int {
-    todayActions(actions).count + attention.count
+/// 「N 件待办」= 今日行动项（todayActions）+ 运行关注（attention 全部）+ 待审草稿。不含审批（在胶囊条 / 事项页）。
+func todayPendingCount(actions: [ActionItem], attention: [AttentionItem], pendingDrafts: Int = 0) -> Int {
+    todayActions(actions).count + attention.count + max(0, pendingDrafts)
 }
 
 /// 页头一句：没拿到数据不等于没有事——任一来源失败都不说「都处理完了」（同 web zen 的口径）

@@ -7,7 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { appendLedger } from "./agent-mcp.ts";
 import { NO_CONCLUSION } from "./command-report.ts";
-import { assistantEngine, assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns } from "./assistant.ts";
+import { assistantEngine, assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns, threadInheritedEngine } from "./assistant.ts";
 import { assistantRecoverOrphans, clipPayload, isModelWritten, LONG_TEXT, MAX_TEXT, parseThread, PAYLOAD_TEXT, planFromDecision, plannerView, verbatimForLong, sweepAssistantReports, textForSend, threadState, useAssistantOutboundForTest, type AssistantMsg, type AssistantOrigin, type RoleBrief, type TaskBrief } from "./assistant.ts";
 import type { CommandDeps } from "./command-report.ts";
 
@@ -582,5 +582,30 @@ describe("一件事一张卡：线程根归一与续接协议", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("threadInheritedEngine：带 threadId 续聊未显式换引擎时，沿用该卡专属引擎与会话键，不覆盖默认日切卡", () => {
+    const all: AssistantMsg[] = [
+      { id: "u-custom", role: "user", text: "巡检改版", ts: "2026-12-04T16:32:52Z", engine: { provider: "agy", model: "gemini-4-neon", effort: "xhigh" } },
+      { id: "a-custom", role: "assistant", text: "出错了", ts: "2026-12-04T16:34:55Z", replyTo: "u-custom", error: true },
+      { id: "u-default", role: "user", text: "日常问答", ts: "2026-12-04T10:00:00Z", engine: { provider: "agy", model: "gemini-4-neon" }, engineScope: "default:2026-12-04" },
+      { id: "u-plain", role: "user", text: "无显式引擎", ts: "2026-12-04T11:00:00Z" },
+    ];
+    expect(threadInheritedEngine(all, "u-custom")).toEqual({
+      engine: { provider: "agy", model: "gemini-4-neon", effort: "xhigh" },
+      engineScope: "u-custom",
+    });
+    expect(threadInheritedEngine(all, "u-default")).toBeNull();
+    expect(threadInheritedEngine(all, "u-plain")).toBeNull();
+
+    // 后续轮次若显式切了卡内引擎，再下一轮沿用最新切换的引擎
+    const switched: AssistantMsg[] = [
+      ...all,
+      { id: "u-custom-2", role: "user", text: "换 claude 接着聊", ts: "2026-12-04T16:36:00Z", threadId: "u-custom", engine: { provider: "claude", model: "opus" } },
+    ];
+    expect(threadInheritedEngine(switched, "u-custom")).toEqual({
+      engine: { provider: "claude", model: "opus" },
+      engineScope: "u-custom",
+    });
   });
 });

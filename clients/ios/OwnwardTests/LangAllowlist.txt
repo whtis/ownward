@@ -84,58 +84,6 @@ Features/Agent/ObserveView.swift	无法签发接管凭证
 Features/Agent/ObserveView.swift	正在接管…
 Features/Agent/ObserveView.swift	正在载入会话…
 Features/Agent/ObserveView.swift	（长会话已截断前文）
-Features/Agent/TaskDetailView.swift	Provider 默认
-Features/Agent/TaskDetailView.swift	\(entry.providerId) · \(row.label) · 模型 \(entry.model?.isEmpty == false ? entry.model! : "默认") · 深度 \(entry.effort?.isEmpty == false ? entry.effort! : "默认")
-Features/Agent/TaskDetailView.swift	agent 正在工作
-Features/Agent/TaskDetailView.swift	ownward（可输入）
-Features/Agent/TaskDetailView.swift	上下文
-Features/Agent/TaskDetailView.swift	仅 ownward 持有输入权时可切换
-Features/Agent/TaskDetailView.swift	会话
-Features/Agent/TaskDetailView.swift	会话已归档（只读）
-Features/Agent/TaskDetailView.swift	会话已归档，不能切换
-Features/Agent/TaskDetailView.swift	会话谱系与恢复命令
-Features/Agent/TaskDetailView.swift	会话配置
-Features/Agent/TaskDetailView.swift	切换到 \(handoffTarget ?? "")？
-Features/Agent/TaskDetailView.swift	切换引擎并应用
-Features/Agent/TaskDetailView.swift	加载更早的 \(String(omitted)) 条
-Features/Agent/TaskDetailView.swift	取消
-Features/Agent/TaskDetailView.swift	只旁观
-Features/Agent/TaskDetailView.swift	只旁观：输入权已释放
-Features/Agent/TaskDetailView.swift	在其他终端继续：
-Features/Agent/TaskDetailView.swift	复制
-Features/Agent/TaskDetailView.swift	尚无原生会话 ID
-Features/Agent/TaskDetailView.swift	已接力
-Features/Agent/TaskDetailView.swift	已被 /new 换掉
-Features/Agent/TaskDetailView.swift	应用会话配置？
-Features/Agent/TaskDetailView.swift	应用配置
-Features/Agent/TaskDetailView.swift	当前
-Features/Agent/TaskDetailView.swift	当前会话的有界历史会保留，新引擎将接力继续这个任务。
-Features/Agent/TaskDetailView.swift	当前会话的有界历史会保留，新的模型和思考深度从下一轮生效。
-Features/Agent/TaskDetailView.swift	当前轮次运行中，请等待结束或先中断
-Features/Agent/TaskDetailView.swift	思考深度
-Features/Agent/TaskDetailView.swift	所选模型不支持这个思考深度
-Features/Agent/TaskDetailView.swift	接管输入
-Features/Agent/TaskDetailView.swift	控制权
-Features/Agent/TaskDetailView.swift	旁观（已释放输入权）
-Features/Agent/TaskDetailView.swift	旧 Run 的执行结果未知，可能已经产生文件或命令副作用。继续接力不会重放旧命令，请先核对工作区状态。
-Features/Agent/TaskDetailView.swift	最近活动
-Features/Agent/TaskDetailView.swift	有待处理的审批，请先确认
-Features/Agent/TaskDetailView.swift	有排队消息，请先等待发送或撤回
-Features/Agent/TaskDetailView.swift	桌面终端
-Features/Agent/TaskDetailView.swift	模型
-Features/Agent/TaskDetailView.swift	理解风险，继续
-Features/Agent/TaskDetailView.swift	确认切换
-Features/Agent/TaskDetailView.swift	确认未知副作用后切换？
-Features/Agent/TaskDetailView.swift	请选择不同的模型、思考深度或 Provider
-Features/Agent/TaskDetailView.swift	输入权在桌面终端（由其他端驱动）
-Features/Agent/TaskDetailView.swift	运行中
-Features/Agent/TaskDetailView.swift	部分图片读取失败或超过 5MB
-Features/Agent/TaskDetailView.swift	配置没有变化
-Features/Agent/TaskDetailView.swift	释放输入权
-Features/Agent/TaskDetailView.swift	额度 
-Features/Agent/TaskDetailView.swift	默认
-Features/Agent/TaskDetailView.swift	默认模型
-Features/Agent/TaskDetailView.swift	默认深度
 Features/Roles/RolesView.swift	人建的角色
 Features/Roles/RolesView.swift	发现跨项目的工作
 Features/Roles/RolesView.swift	建「\(s.name)」

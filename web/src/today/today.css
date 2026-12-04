@@ -195,6 +195,15 @@ div.nx-td-caveat { padding-left: 0; }
 .nx-td-ev[data-shift-status="running"] .nx-td-ev-t { color: var(--accent); }
 .nx-td-ev[data-shift-status="error"] .nx-td-ev-t { color: var(--danger); }
 .nx-td-ev-me[data-err="true"] { color: var(--danger); }
+.nx-td-ev-shift { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+.nx-td-ev-shift-main {
+  flex: 1; min-width: 0; display: grid; grid-template-columns: 44px minmax(0, 1fr); column-gap: 10px; align-items: center;
+  padding: 6px 8px; margin-left: -8px; border: 0; border-radius: var(--radius-control); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.nx-td-ev-shift-main:hover { background: var(--surface-hover); }
+.nx-td-ev-shift-main:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.nx-td-ev-draft { flex: none; }
 
 @media (max-width: 1099px) {
   .nx-td-layout { grid-template-columns: minmax(0, 1fr); }
