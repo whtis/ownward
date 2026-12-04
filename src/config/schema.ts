@@ -31,6 +31,8 @@ const TIERS: Record<string, SettingTier> = {
   quietHours: "public",
   notify: "public",
   vault: "public",
+  share: "advanced",
+  gitHygiene: "public",
   heartbeat: "public",
   activeEngine: "public",
   chat: "public",
@@ -60,7 +62,7 @@ function valueType(value: unknown): SettingValueType {
 
 const INTERNAL_PATH = /^(?:\/architecture\/(?:sessionRunnerMode|sessionRunnerTaskIds)|\/connectors\/externalPaths$|\/connectors\/lark\/eventKeys$|\/providers\/[^/]+\/version$)/;
 const ADVANCED_PATH = /^(?:\/dashboard\/|\/triage\/|\/llm\/|\/dispatch\/|\/roles\/|\/watchdog\/|\/engine\/|\/providers\/|\/architecture\/)/;
-const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$)/;
+const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$|\/share\/root$)/;
 const RESTART_REQUIRED_PATH = /^\/dashboard\/(?:port|listen)$/;
 const SENSITIVE_PATH = /(?:password|secret|token|api[-_]?key|credential)/i;
 

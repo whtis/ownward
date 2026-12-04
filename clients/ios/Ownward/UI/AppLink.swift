@@ -33,6 +33,7 @@ enum Route: Hashable, Sendable {
     case item(id: String, view: ItemView)           // 深链 / 指定视图打开一件事（id 可带 #n）
     case decision(taskId: String, requestId: String) // 深链：那个任务的对话视图，滚到这张审批卡
     case today                                      // 深链：今日（不入栈，切 tab）
+    case todayDraft(jobId: String, date: String)    // 深链：今日并自动打开指定报告草稿审阅面板
     case sources                                    // 更多 → 来源：通知流 + 飞书会话 + 外部会话
     case larkChat(id: String, name: String)         // 来源 → 一个飞书会话（只读）
     case assistant(focus: String?)                  // 主助手页；focus = 定位到哪一问（ask 卡 as:<id> 的 id）
@@ -168,7 +169,15 @@ private func parseOwnwardURL(_ s: String) -> Route? {
     }
     switch host {
     case "today":
-        return raw.isEmpty ? .today : nil
+        guard raw.isEmpty else { return nil }
+        if let rawDraft = param("draft")?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDraft.isEmpty,
+           let colon = rawDraft.lastIndex(of: ":") {
+            let jobId = String(rawDraft[..<colon]), date = String(rawDraft[rawDraft.index(after: colon)...])
+            let okJob = !jobId.isEmpty && jobId.count <= 64 && jobId.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+            let okDate = date.count == 10 && date.split(separator: "-").map(\.count) == [4, 2, 2]
+            if okJob && okDate { return .todayDraft(jobId: jobId, date: date) }
+        }
+        return .today
     case "item":
         guard let id = strictPercentDecode(raw), !id.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
         return itemRoute(id, view: param("view").flatMap(ItemView.init(rawValue:)) ?? .chat)
@@ -186,7 +195,7 @@ private func parseOwnwardURL(_ s: String) -> Route? {
 /// 深链落在哪：主对话 → 主对话 tab；今日 → 今日 tab 的根；角色/笔记/来源/设置挂「更多」栈；其余事项与任务进「事项」。
 func linkPlacement(_ route: Route) -> (tab: AppTab, stack: [Route]) {
     switch route {
-    case .today: return (.today, [])
+    case .today, .todayDraft: return (.today, [])
     case .assistant(let focus): return (.assistant, (focus == nil || focus?.isEmpty == true) ? [] : [route])
     case .roles, .roleHub, .notes, .noteDetail, .sources, .larkChat, .settings:
         return (.more, [route])

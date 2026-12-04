@@ -25,6 +25,7 @@ import { SessionRepository } from "./sessions/repository.ts";
 import { probeInstalledClis } from "./config/cli-probe.ts";
 import { resolveEngineSpec, type DetectedClisInput } from "./engine-router.ts";
 import { registerRoleProposal, roleProposal, serialRoleProposal } from "./role-proposals.ts";
+import { uploadTrailer, type StagedUpload } from "./session-uploads.ts";
 
 /** 串行键：和角色 id 不会撞（角色 id 不含 NUL） */
 const ORG_KEY = "\0org-main";
@@ -71,7 +72,9 @@ export interface OrgMainDeps {
   commands: (sessionId: string) => BridgeCommand[];
   userMsg: (id: string) => Promise<AssistantMsg | undefined>;
   images: (m: AssistantMsg | undefined) => Promise<{ media_type: string; data: string }[]>;
-  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
+  uploads?: (m: AssistantMsg | undefined) => Promise<{ scope: string; dir: string; files: StagedUpload[] } | null>;
+  addDirectory?: (taskId: string, dir: string) => Promise<void>;
+  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
   send: (taskId: string, input: SessionInput) => Promise<SessionMutationResult>;
   archived: (t: WorkTask) => boolean;
   snapshot: (t: WorkTask) => Promise<any>;
@@ -97,6 +100,13 @@ const realDeps: OrgMainDeps = {
   commands: (sessionId) => new SessionRunnerBridgeStore(DATA).list(sessionId),
   userMsg: async (id) => (await import("./assistant.ts")).assistantUserMsg(id),
   images: async (m) => (await import("./assistant.ts")).loadAssistantImages(m),
+  uploads: async (m) => (await import("./assistant.ts")).loadAssistantUploads(m),
+  addDirectory: async (taskId, dir) => {
+    const granted = new Set(new SessionRepository(DATA).getByTaskId(taskId)?.extraDirs ?? []);
+    if (granted.has(dir)) return;
+    const { createSessionService } = await import("./session-service.ts");
+    await createSessionService(taskId, [...(cfg.architecture?.allowedRoots ?? []), dir]).addDirectory(taskId, dir);
+  },
   dispatch: async (input) => (await import("./dispatch.ts")).dispatchTask({ ...input, ordinary: true }),
   send: async (taskId, input) => { const { createSessionService } = await import("./session-service.ts"); return createSessionService(taskId, cfg.architecture?.allowedRoots ?? []).send(taskId, input); },
   archived: (t) => isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0),
@@ -233,7 +243,9 @@ export async function textFor(c: ToolCaller, raw: unknown, verbatim: unknown, fi
   const user = await turnUser(c);
   if (verbatim === true) {
     if (!user) throw new MainError("verbatim 只能原文照转用户这一轮说的话；这一轮不是用户的一句话引起的，请自己写 " + field + "。");
-    return { text: user.text, user };
+    const fallback = user.text.trim() ? user.text : (user.uploads?.length && user.images?.length ? "请查看附图与附件" : user.uploads?.length ? "请查看附件" : user.images?.length ? "请查看附图" : "");
+    if (!fallback) throw new MainError(`${field} 不能为空`);
+    return { text: fallback, user };
   }
   const text = typeof raw === "string" ? raw.trim() : "";
   if (!text) throw new MainError(`${field} 不能为空`);
@@ -314,12 +326,13 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
     let task: WorkTask;
     try {
       const images = await deps.images(user);
+      const uploads = deps.uploads ? await deps.uploads(user) : null;
       // 评审 M3：request id 和 modelInput 在建任务时一次写好（透传到 startWork），不是开出来再补——中间崩了 sweep 查不回、红线 4 也漏
       const engine = dispatchEngine(user?.engine) ?? {
         provider: optStr(args.engine) as "claude" | "codex" | "agy" | undefined,
         model: optStr(args.model), effort: optStr(args.effort),
       };
-      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...engine, ...(images.length ? { images } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
+      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...engine, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
     } catch (e) {
       const msg = `没派出去（${role.name}）：${String((e as Error)?.message || e).slice(0, 300)}`;
       // 工具报错它当场就知道了：台账同时记成已读，不在下一句话里再说一遍
@@ -358,9 +371,15 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
     // 先打标记再发：哪怕发送结果未知，这个任务也已经收到过模型的话（标记不可撤销）
     if (isModelWritten(text, user)) deps.updateTask(t.id, { modelInput: true });
     let images: { media_type: string; data: string }[] = [];
-    try { images = await deps.images(user); } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
+    let uploads: { scope: string; dir: string; files: StagedUpload[] } | null = null;
     try {
-      const r = await deps.send(t.id, { text, images, clientMutationId: mutationId, solo: true });
+      images = await deps.images(user);
+      uploads = deps.uploads ? await deps.uploads(user) : null;
+    } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
+    try {
+      if (uploads?.files.length) await deps.addDirectory?.(t.id, uploads.dir);
+      const outText = uploads?.files.length && !text.includes(uploads.dir) ? text + uploadTrailer(uploads.files) : text;
+      const r = await deps.send(t.id, { text: outText, images, clientMutationId: mutationId, solo: true });
       return { task_id: t.id, queued: !!r?.queued, note: r?.queued ? "对方在忙，已排队，这一轮结束就发出。结论会直接显示给用户，不要轮询。" : "已发送。结论会直接显示给用户，不要轮询。" };
     } catch (e: any) {
       if (e?.outcomeUnknown === true) return { task_id: t.id, note: "发送结果未知，不要重发。结论会照常显示。" };

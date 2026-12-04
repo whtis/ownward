@@ -16,9 +16,8 @@ export const SETTINGS_SECTIONS = [
   { id: "notify", group: "common", label: "通知", desc: "macOS / 飞书通知与静默时段" },
   { id: "approvals", group: "common", label: "审批", desc: "默认档位、记住的规则与审计" },
   { id: "models", group: "common", label: "模型", desc: "当前活跃引擎、各处默认模型与思考深度" },
-  { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色协作与角色记忆" },
+  { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色记忆、心跳与事件分流" },
   { id: "dispatch", group: "work", label: "派发", desc: "派发默认值、Worktree、卡住巡检与上下文压缩" },
-  { id: "automation", group: "work", label: "自动化", desc: "定时排班、心跳与事件分流" },
   { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 的开关与凭据" },
   { id: "vault", group: "outside", label: "知识库", desc: "知识库目录、工作仓库识别与同步" },
   { id: "skills", group: "outside", label: "Skills", desc: "跨引擎符号链接同步与纳管" },
@@ -31,7 +30,7 @@ export const DEFAULT_SECTION: SettingsSection = "general";
 
 /** 重排前的节 id → 新节（书签、飞书卡片、cli 打印过的 ?tab=settings&item=run 这类地址不能落空）；其余旧 id 与新 id 同名 */
 // run 落到 status 不落 general（评审 L3）：旧「运行」节是原来的默认落点，书签多半冲着日志 / 事件源去的
-export const OLD_SECTION_IDS: Readonly<Record<string, SettingsSection>> = { run: "status", engines: "models", routines: "automation", ui: "general", worktrees: "dispatch" };
+export const OLD_SECTION_IDS: Readonly<Record<string, SettingsSection>> = { run: "status", engines: "models", ui: "general", worktrees: "dispatch" };
 
 /** 地址里的 item → 分节：新 id 原样、旧 id 转新、认不得回默认节 */
 export function sectionOf(item: string | null | undefined): SettingsSection {

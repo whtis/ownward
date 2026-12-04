@@ -48,6 +48,7 @@ const GROUP_NAMES: Record<string, string> = {
   staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", release: "上线", prerelease: "预发布", connectors: "连接器", targets: "仓位目标", rules: "风控规则", layers: "分层", monitor: "盘中监控",
   "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", activeEngine: "当前活跃引擎",
+  share: "外部分享", gitHygiene: "Git 清理提醒",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同（chat/providers 是对话可选的模型，不是 Provider 开关） */
 const GROUP_KEY_NAMES: Record<string, string> = { "chat/providers": "对话可选模型", "assistant/lark": "飞书私聊转给主助手" };
@@ -129,6 +130,20 @@ const POINTER_LABELS: Record<string, string> = {
   "/vault/workRemoteExclude": "不算工作的仓库",
   "/vault/autoSync": "自动 git 同步",
   "/vault/projectRoutes": "项目口径（哪类工作归哪个项目）",
+  "/share/root": "外部分享 HTML 目录",
+  "/share/defaultVisibility": "分享链接默认访问方式（link 免登 / auth 需登录）",
+  "/share/defaultExpireDays": "分享链接默认有效天数（0 永久）",
+  "/gitHygiene/enabled": "启用 Git 清理提醒",
+  "/gitHygiene/schedule": "Git 清理提醒时间（HH:MM）",
+  "/gitHygiene/weekdaysOnly": "Git 清理提醒仅工作日触发",
+  "/gitHygiene/includeRoots": "Git 清理额外扫描根目录",
+  "/gitHygiene/excludePatterns": "Git 清理排除路径关键词",
+  "/gitHygiene/ignoreRepos": "Git 清理忽略仓库清单",
+  "/gitHygiene/activeGraceMinutes": "正在开发仓库宽限时间（分钟）",
+  "/gitHygiene/staleBranchDays": "陈旧未合分支阈值（天）",
+  "/gitHygiene/staleStashDays": "陈旧 Stash 阈值（天）",
+  "/gitHygiene/cooldownDays": "同类 Git 提醒冷却期（天）",
+  "/gitHygiene/postToAssistant": "Git 清理提醒同步发到主对话",
   "/staging/kinds": "备稿的事件类型",
   "/staging/settleMin": "静置多久再备稿（分钟）",
   "/staging/dailyBudget": "每日备稿上限",

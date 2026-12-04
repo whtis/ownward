@@ -693,12 +693,20 @@ export async function pickRoleForDispatch(choice: string | undefined, dir: strin
   return { role: owner.role, created: owner.created, note: repoNote, project: own ? owner.role.primaryProject : primary.slug, scope: primary.scope };
 }
 
+/** 全局产出物存放与格式规范：拼入角色记忆信封末尾，覆盖所有角色与任务。 */
+export const OUTPUT_DELIVERABLE_POLICY = [
+  "=== 产出物存放与格式规范 ===",
+  "- 与具体代码仓库/项目直接相关的设计、方案、调研或文档：仍按原方式写入对应项目目录（或项目知识库）内的 `.md` 文件。",
+  "- 非项目类产出（通用调研报告、数据对比、复盘简报、专题分析、可视化展示等）：不要丢进 `/tmp` 或仅输出裸 Markdown 文件；默认产出为**自包含的精美 HTML**（内联 CSS/JS、适配手机与桌面端），并调用 Ownward 工具 `publish_share` 落盘到 share 目录获取外部可访问链接，在最终回复中直接附上该分享链接。",
+].join("\n");
+
 /** 任务首条消息前面的那段角色记忆（信封格式见 role-context.ts） */
 /** query = 这件事的原话：核心记忆按它挑相关的那几条（roles.ts taskMemory） */
 export function roleTaskContext(role: Role, query = ""): string {
   const body = [
     `你在以「${role.name}」的身份接这个任务（${roleKindLabel(role)}）。下面是这个角色的长期记忆：vault 里的只读副本，可能过时——与代码、命令输出冲突时以事实为准，不必逐条复述。`,
     taskMemory(role.id, query).trim(),
+    OUTPUT_DELIVERABLE_POLICY,
   ].join("\n\n");
   const projects = role.type === "project" && role.primaryProject
     ? [role.primaryProject, ...role.projects.filter((p) => p !== role.primaryProject)]

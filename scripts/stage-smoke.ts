@@ -215,11 +215,9 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       await Bun.sleep(50);
     }
   };
-  /** 真实路径：点头部「…」→ 等菜单出来 → 点「过程与改动」（不再有常驻分栏按钮）。 */
+  /** 真实路径：点单行顶栏右侧「过程与改动」按钮。 */
   const openProcessFromMenu = async () => {
-    if (!await clickVisible(".nx-rw-center .nx-head-tools .nx-more-btn")) return false;
-    if (!await waitFor(".nx-rw-center .nx-head-tools .nx-more-menu .nx-more-item[data-key='process']")) return false;
-    return await clickVisible(".nx-rw-center .nx-head-tools .nx-more-menu .nx-more-item[data-key='process']");
+    return await clickVisible(".nx-rw-center .nx-head-tools [data-act='toggle-drawer']");
   };
   try {
     for (const w of LAYOUT_WIDTHS) {

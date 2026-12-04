@@ -1,6 +1,42 @@
 import type { RoleView, WorkItem } from "../types.ts";
-import { recentAsItem } from "../work/list-model.ts";
+import { recentAsItem, roleColor } from "../work/list-model.ts";
 import type { RoleSession, RoleSummary, WorkspaceRole, WorkspaceSession } from "./types.ts";
+
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+/** 角色头像主色：优先用 role.json 自配合法色值，缺省按名字哈希稳定配色 */
+export function roleAvatarColor(role: Pick<WorkspaceRole, "name" | "role">): string {
+  const c = role.role?.color;
+  return typeof c === "string" && HEX_COLOR.test(c) ? c : roleColor(role.name, role.role?.primaryProject);
+}
+
+/** 列表摘要纯文本清洗：去掉 Markdown 标题/粗体/反引号/链接源码及截断残留，防止 ### / ** / ` 外泄到目录与时间线 */
+export function cleanPreviewText(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/```[a-zA-Z0-9_-]*/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)?/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)?/g, "$1")
+    .replace(/(^|\s)#{1,6}\s+/g, "$1")
+    .replace(/(^|\s)>\s+/g, "$1")
+    .replace(/\*\*|__|~~|`/g, "")
+    .replace(/(^|\s)[-*]\s+(?=\S)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 会话副标题规范化：清洗 Markdown、滤掉空占位「—」、消除状态前缀与结论正文复读 */
+export function sessionPreview(statusText: string, rawSummary: string | undefined): { status: string; summary: string } {
+  const cleanStatus = cleanPreviewText(statusText);
+  const status = cleanStatus === "—" || cleanStatus === "-" ? "" : cleanStatus;
+  const summary = cleanPreviewText(rawSummary);
+  if (!status || !summary) return { status, summary };
+  const core = status.replace(/[…\.]+$/u, "").trim();
+  if (core.length >= 4 && summary.startsWith(core)) return { status: "", summary };
+  const sumCore = summary.replace(/[…\.]+$/u, "").trim();
+  if (sumCore.length >= 4 && status.startsWith(sumCore)) return { status, summary: "" };
+  return { status, summary };
+}
 
 export const ASSISTANT = "builtin:assistant";
 export const UNASSIGNED = "builtin:unassigned";

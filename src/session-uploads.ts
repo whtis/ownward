@@ -25,12 +25,12 @@ export class UploadError extends Error {
   constructor(code: string, message: string) { super(message); this.name = "UploadError"; this.code = code; }
 }
 
-export function uploadsRoot(): string { return join(DATA, "uploads"); }
+export function uploadsRoot(root = DATA): string { return join(root, "uploads"); }
 
 /** scope → 绝对目录。校验失败即抛，绝不返回一个「大概对」的路径。 */
-export function uploadScopeDir(scope: string): string {
+export function uploadScopeDir(scope: string, dataRoot = DATA): string {
   if (typeof scope !== "string" || !SCOPE_RE.test(scope) || scope.includes("..")) throw new UploadError("UPLOAD_SCOPE_INVALID", "上传 scope 非法");
-  const root = uploadsRoot(), dir = resolve(root, scope);
+  const root = uploadsRoot(dataRoot), dir = resolve(root, scope);
   // 正则之外再做一次物理包含校验：scope 里允许 . 和 :，别让某天放宽正则时静默逃出 uploads/
   if (dir !== root && !dir.startsWith(root + sep)) throw new UploadError("UPLOAD_SCOPE_INVALID", "上传 scope 越界");
   return dir;
@@ -58,14 +58,14 @@ function uniqueName(dir: string, name: string): string {
 
 export type StagedUpload = { name: string; path: string; bytes: number };
 
-export function stageUpload(scope: string, rawName: string, data: Buffer): StagedUpload {
+export function stageUpload(scope: string, rawName: string, data: Buffer, dataRoot = DATA): StagedUpload {
   if (!Buffer.isBuffer(data) || !data.length) throw new UploadError("UPLOAD_EMPTY", "文件是空的");
   if (data.length > UPLOAD_MAX_BYTES) throw new UploadError("UPLOAD_TOO_LARGE", `单个文件不能超过 ${(UPLOAD_MAX_BYTES / 1048576).toFixed(0)}MB`);
-  const dir = uploadScopeDir(scope), existing = listUploads(scope);
+  const dir = uploadScopeDir(scope, dataRoot), existing = listUploads(scope, dataRoot);
   if (existing.length >= UPLOAD_MAX_FILES) throw new UploadError("UPLOAD_TOO_MANY", `一个会话最多带 ${UPLOAD_MAX_FILES} 个文件`);
   const total = existing.reduce((sum, f) => sum + f.bytes, 0);
   if (total + data.length > UPLOAD_MAX_TOTAL_BYTES) throw new UploadError("UPLOAD_TOTAL_TOO_LARGE", `附件合计不能超过 ${(UPLOAD_MAX_TOTAL_BYTES / 1048576).toFixed(0)}MB`);
-  ensureDir(uploadsRoot()); mkdirSync(dir, { recursive: true, mode: 0o700 });
+  ensureDir(uploadsRoot(dataRoot)); mkdirSync(dir, { recursive: true, mode: 0o700 });
   const name = uniqueName(dir, sanitizeUploadName(rawName)), file = join(dir, name);
   const tmp = join(dir, `.${process.pid}.${crypto.randomUUID()}.part`);
   try { writeFileSync(tmp, data, { mode: 0o600 }); renameSync(tmp, file); }
@@ -73,8 +73,8 @@ export function stageUpload(scope: string, rawName: string, data: Buffer): Stage
   return { name, path: file, bytes: data.length };
 }
 
-export function listUploads(scope: string): StagedUpload[] {
-  const dir = uploadScopeDir(scope);
+export function listUploads(scope: string, dataRoot = DATA): StagedUpload[] {
+  const dir = uploadScopeDir(scope, dataRoot);
   let names: string[]; try { names = readdirSync(dir); } catch { return []; }
   return names
     .filter((n) => !n.startsWith("."))   // .part 临时文件与隐藏项都以 . 开头，一条就够
@@ -83,8 +83,8 @@ export function listUploads(scope: string): StagedUpload[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function removeUpload(scope: string, rawName: string): boolean {
-  const dir = uploadScopeDir(scope), name = sanitizeUploadName(rawName), file = resolve(dir, name);
+export function removeUpload(scope: string, rawName: string, dataRoot = DATA): boolean {
+  const dir = uploadScopeDir(scope, dataRoot), name = sanitizeUploadName(rawName), file = resolve(dir, name);
   if (!file.startsWith(dir + sep)) throw new UploadError("UPLOAD_NAME_INVALID", "文件名非法");
   try { if (!statSync(file).isFile()) return false; unlinkSync(file); return true; } catch { return false; }
 }
@@ -102,13 +102,13 @@ export function uploadTrailer(files: readonly StagedUpload[]): string {
  * 落定前就把路径写进正文会留下一串失效路径——所以顺序永远是「先落定，再拼正文」。 */
 
 /** 派发用：draft-<uuid> → sent-<uuid>。派发时任务还没 id，只能就地改名换个不被 sweep 收的前缀。 */
-export function sealUploadScope(draftScope: string): { scope: string; files: StagedUpload[] } {
-  const from = uploadScopeDir(draftScope);
-  if (!existsSync(from) || !draftScope.startsWith("draft-")) return { scope: draftScope, files: listUploads(draftScope) };
-  const sealed = `sent-${draftScope.slice("draft-".length)}`, to = uploadScopeDir(sealed);
-  if (existsSync(to)) return { scope: draftScope, files: listUploads(draftScope) };
-  try { renameSync(from, to); return { scope: sealed, files: listUploads(sealed) }; }
-  catch { return { scope: draftScope, files: listUploads(draftScope) }; }   // 改不动就用原目录，它也已在 extraDirs 里
+export function sealUploadScope(draftScope: string, dataRoot = DATA): { scope: string; files: StagedUpload[] } {
+  const from = uploadScopeDir(draftScope, dataRoot);
+  if (!existsSync(from) || !draftScope.startsWith("draft-")) return { scope: draftScope, files: listUploads(draftScope, dataRoot) };
+  const sealed = `sent-${draftScope.slice("draft-".length)}`, to = uploadScopeDir(sealed, dataRoot);
+  if (existsSync(to)) return { scope: draftScope, files: listUploads(draftScope, dataRoot) };
+  try { renameSync(from, to); return { scope: sealed, files: listUploads(sealed, dataRoot) }; }
+  catch { return { scope: draftScope, files: listUploads(draftScope, dataRoot) }; }   // 改不动就用原目录，它也已在 extraDirs 里
 }
 
 /** 会话追问用：把草稿目录里的文件搬进 uploads/<taskId>/（任务 id 此时已知），草稿目录随即删掉。

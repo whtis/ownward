@@ -1,9 +1,9 @@
 // 地址形状的纯逻辑（不碰 DOM，route.test.ts 直接测）。
-// 只认一种形状：?tab=<name>&item=<id>&drawer=<process|changes|task|checks|off>&turn=<n>，别的 query 一律丢掉。
+// 只认一种形状：?tab=<name>&item=<id>&drawer=<process|changes|task|off>&turn=<n>，别的 query 一律丢掉。
 // drawer / turn 也进地址（W1a）：「点一件事 → 对话 → 过程 → 面板 → 后退」每一步都要能后退、刷新能回到原处。
 // W6（DESIGN.md §7）：主区永远是「卡 + 对话」，旧的 view=conclusion|chat|process 三页签取消——
 //   view 只保留解析做向后兼容：view=process 等价于打开面板过程页（drawer=process），其余 view 一律忽略；地址里不再写 view。
-//   面板四页 process | changes | task | checks；旧 drawer=repo 当 changes 的别名，旧 drawer=approval 不再是面板页（请求坞取代），解析到就丢掉。
+//   面板三页 process | changes | task；旧 drawer=repo 当 changes 的别名，旧 drawer=approval / checks 不再是面板页，解析到就丢掉。
 //   drawer 没给 = 按默认规则（≥ 1440 且选中一件事时开过程页，否则关，见 resolveDrawer）；人手动关要写 drawer=off，刷新才不会又弹开。
 // W4 加两个字段：path = 笔记 tab 打开的 vault 相对路径（深链 ?tab=notes&path=，只对 notes 有意义）；
 // vet = 工作 tab 上开着的方案论证抽屉（?tab=work&vet=<id>，取代旧 web 的 #vet=），和 item 无关、换一件事不关。
@@ -17,13 +17,15 @@ export type Tab = (typeof TABS)[number];
 /** 旧三页签的名字：只为向后兼容保留类型（navigate({ view }) 还能编译），parseRoute 永远不会把它放进地址 */
 export const VIEWS = ["conclusion", "chat", "process"] as const;
 export type View = (typeof VIEWS)[number];
-export const DRAWERS = ["process", "changes", "task", "checks"] as const;
+export const DRAWERS = ["process", "changes", "task"] as const;
 export type DrawerTab = (typeof DRAWERS)[number];
 /** 面板状态：某一页 / "off"（人关了，刷新也别弹）/ null（没说，按默认规则） */
 export type DrawerState = DrawerTab | "off" | null;
 export type Route = { tab: Tab; item: string | null; /** @deprecated 永远是 null；只在 navigate 的入参里认 view=process → drawer=process */ view: View | null; drawer: DrawerState; turn: number | null; path: string | null; vet: string | null;
   /** 设置页要定位的那一项（JSON Pointer）；可省 = null，免得每个手写的 Route 字面量都要补 */
-  field?: string | null; todayView?: "calendar" | null; date?: string | null; calendarView?: "week" | "month" | null };
+  field?: string | null; todayView?: "calendar" | null; date?: string | null; calendarView?: "week" | "month" | "list" | null;
+  /** 今日页自动弹出的报告草稿标识（`<jobId>:<YYYY-MM-DD>`） */
+  draft?: string | null };
 
 export const TODAY_CALENDAR = { tab: "today", todayView: "calendar" } as const;
 
@@ -71,6 +73,8 @@ export function parseRoute(search: string): Route {
   // field 是 JSON Pointer：/ 开头、不带空白 / 引号 / 尖括号（它会进 CSS 属性选择器）
   const fieldRaw = (q.get("field") || "").trim();
   const field = tabV === "settings" && /^(\/[^\s"'`<>\\]{1,80}){1,8}$/.test(fieldRaw) ? fieldRaw : null;
+  const draftRaw = (q.get("draft") || "").trim();
+  const draft = tabV === "today" && !calendar && /^[A-Za-z0-9_-]{1,64}:\d{4}-\d{2}-\d{2}$/.test(draftRaw) ? draftRaw : null;
   // drawer / turn 只对某一件事有意义：没有 item 时丢掉，免得地址里挂着一个无主的面板
   const d = tabV === "work" && item ? drawerOf(q.get("drawer"), q.get("view")) : null;
   return {
@@ -83,8 +87,9 @@ export function parseRoute(search: string): Route {
     path,
     vet,
     field,
+    ...(draft ? { draft } : {}),
     ...(calendar ? { todayView: "calendar" as const, date: /^\d{4}-\d{2}-\d{2}$/.test(q.get("date") || "") && !Number.isNaN(Date.parse(q.get("date")!)) && new Date(q.get("date")!).toISOString().slice(0, 10) === q.get("date") ? q.get("date") : null,
-    calendarView: q.get("calendarView") === "month" ? "month" as const : null } : {}),
+    calendarView: q.get("calendarView") === "month" ? "month" as const : q.get("calendarView") === "list" ? "list" as const : null } : {}),
   };
 }
 
@@ -102,6 +107,7 @@ export function routeToSearch(r: Route): string {
   if (r.todayView) q.set("todayView", r.todayView);
   if (r.date) q.set("date", r.date);
   if (r.calendarView) q.set("calendarView", r.calendarView);
+  if (r.draft) q.set("draft", r.draft);
   return `?${q.toString()}`;
 }
 
@@ -120,7 +126,7 @@ export function adjacentTabs(tab: Tab): Tab[] {
 }
 
 export function sameRoute(a: Route, b: Route): boolean {
-  return a.tab === b.tab && a.item === b.item && a.drawer === b.drawer && a.turn === b.turn && a.path === b.path && a.vet === b.vet && (a.field ?? null) === (b.field ?? null) && (a.todayView ?? null) === (b.todayView ?? null) && (a.date ?? null) === (b.date ?? null) && (a.calendarView ?? null) === (b.calendarView ?? null);
+  return a.tab === b.tab && a.item === b.item && a.drawer === b.drawer && a.turn === b.turn && a.path === b.path && a.vet === b.vet && (a.field ?? null) === (b.field ?? null) && (a.todayView ?? null) === (b.todayView ?? null) && (a.date ?? null) === (b.date ?? null) && (a.calendarView ?? null) === (b.calendarView ?? null) && (a.draft ?? null) === (b.draft ?? null);
 }
 
 /** 合并一次跳转：未给的字段沿用当前值；换 tab 时清掉 item 及其附属；换了一件事时 turn 归零（面板开合 / 哪一页跟人走，保留）。
@@ -131,7 +137,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
   const reset = tabChanged || todayViewChanged;
   const item = next.item !== undefined ? next.item : reset ? null : cur.item;
   const itemChanged = item !== cur.item;
-  const keep = <K extends "turn" | "path" | "vet" | "field" | "todayView" | "date" | "calendarView">(k: K, reset: boolean): Route[K] => (next[k] !== undefined ? next[k]! : reset ? null : cur[k] ?? null) as Route[K];
+  const keep = <K extends "turn" | "path" | "vet" | "field" | "todayView" | "date" | "calendarView" | "draft">(k: K, reset: boolean): Route[K] => (next[k] !== undefined ? next[k]! : reset ? null : cur[k] ?? null) as Route[K];
   const drawer: DrawerState = next.drawer !== undefined ? next.drawer : next.view === "process" ? "process" : tabChanged ? null : cur.drawer;
   const merged: Route = {
     tab: next.tab ?? cur.tab,
@@ -146,6 +152,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
     todayView: keep("todayView", tabChanged),
     date: keep("date", reset),
     calendarView: keep("calendarView", reset),
+    draft: keep("draft", reset),
   };
   // 过一遍 parse，保证 signal 里永远是规范化后的值（drawer 无 item 会被丢掉）
   return parseRoute(routeToSearch(merged));

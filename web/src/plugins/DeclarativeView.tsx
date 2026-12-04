@@ -154,8 +154,7 @@ function formatCellValue(val: unknown, format?: string, row?: Record<string, unk
   if (format === "percent") {
     const n = Number(val);
     if (!Number.isFinite(n)) return { text: String(val) };
-    const pct = Math.abs(n) <= 1.5 && n !== 0 && !Number.isInteger(n) && Math.abs(n) < 1 ? n * 100 : n;
-    return { text: `${pct.toFixed(1)}%` };
+    return { text: `${n.toFixed(1)}%` };
   }
   if (format === "number") {
     const n = Number(val);
@@ -525,7 +524,7 @@ export function DeclarativeView({
                                     <div class="nx-dv-leg">
                                       <span class="nx-plg-chip">{String(leg.brokerName || leg.brokerId || "")}</span>
                                       <b>{String(leg.displaySymbol || leg.symbol || "")}</b>
-                                      <span class="nx-dim">{leg.assetClass === "option" ? t("期权") : t("正股")} · {t("数量")} {Number(leg.quantity || 0)}</span>
+                                      <span class="nx-dim">{leg.assetClass === "option" ? t("期权") : leg.assetClass === "fund" ? t("基金") : t("正股")} · {t("数量")} {Number(leg.quantity || 0)}</span>
                                       <span class="nx-dim">{t("成本")} {fmtMoney(Number(leg.avgCost || 0), String(leg.currency || "USD"))}</span>
                                       <span class="nx-dim">{t("现价")} {fmtMoney(Number(leg.marketPrice || 0), String(leg.currency || "USD"))}</span>
                                       <span>{t("市值")} {fmtMoney(Number(leg.marketValueUsd || 0), "USD")}</span>

@@ -10,21 +10,84 @@ const occurrence = { id: "auto-o1", rule, scheduledFor: "2026-11-18T06:00:00.000
 const entry = { id: "scheduled:weekly-report:2026-11-18T06:00:00.000Z", ruleId: rule.id, name: rule.name, roleId: "biz", scope: "work", scheduledFor: occurrence.scheduledFor, kind: "scheduled", status: "recorded", occurrence };
 const issue = { id: "weekly-report:partial:auto-o1", ruleId: rule.id, roleId: "biz", scope: "work", name: rule.name, reason: "partial", occurrence };
 const response = { from: "2026-11-16", days: 7, timezone: "Asia/Shanghai", checkedAt: "2026-11-18T07:00:00.000Z", entries: [entry, { ...entry, id: "manual:trial", kind: "manual", occurrence: { ...occurrence, manual: true } }, { ...entry, id: "future", occurrence: undefined, scheduledFor: "2026-11-20T06:00:00.000Z", status: "planned" }], issues: [issue], rules: [rule], roles: [{ id: "biz", name: "Business Ops", scope: "work" }, { id: "lab", name: "AI Lab", scope: "private" }], summaries: [{ ruleId: rule.id, latestScheduled: occurrence, active: [] }] };
+const mockShifts: any[] = [
+  {
+    id: "weekly-report",
+    name: "Weekly report",
+    enabled: true,
+    schedule: { kind: "cron", expr: "0 14 * * 5", tz: "Asia/Shanghai" },
+    prompt: "Prepare a draft",
+    roleId: "biz",
+    dir: "/tmp/work-ops",
+    sessionTarget: "isolated",
+    delivery: "announce",
+    state: { nextRunAtMs: Date.parse("2026-11-20T06:00:00.000Z"), consecutiveErrors: 0 },
+    recentRuns: [],
+  },
+  {
+    id: "monthly-draft",
+    name: "业务运营 | 月度复盘本地待审稿",
+    enabled: false,
+    schedule: { kind: "dates", dates: ["2026-12-06T08:00:00.000Z", "2027-01-03T08:00:00.000Z"], tz: "Asia/Shanghai" },
+    prompt: "生成月报待审稿",
+    roleId: "biz",
+    dir: "/tmp/demo-reports",
+    sessionTarget: "isolated",
+    delivery: "silent",
+    state: { nextRunAtMs: null, consecutiveErrors: 0 },
+    recentRuns: [
+      { runAt: "2026-11-27T08:00:00.000Z", scheduledFor: "2026-11-27T08:00:00.000Z", status: "ok", taskId: "task-run-1", summary: "月报演练完成" },
+    ],
+  },
+];
 let fail = false;
 beforeAll(async () => {
   for (const k of keys) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
   saved.fetch = g.fetch;
   g.fetch = async (url: string, init?: RequestInit) => {
+    const method = init?.method || "GET";
     const body = typeof init?.body === "string" ? init.body : undefined;
-    calls.push({ url: String(url), method: init?.method || "GET", ...(body ? { body } : {}) });
+    calls.push({ url: String(url), method, ...(body ? { body } : {}) });
+    if (String(url) === "/api/shifts" && method === "GET") {
+      return new Response(JSON.stringify({ ok: true, shifts: mockShifts }), { status: 200 });
+    }
+    if (String(url) === "/api/shifts" && method === "POST") {
+      const created = { id: "shift-created-1", enabled: true, state: { nextRunAtMs: null, consecutiveErrors: 0 }, recentRuns: [], ...(body ? JSON.parse(body) : {}) };
+      mockShifts.push(created);
+      return new Response(JSON.stringify({ ok: true, shift: created }), { status: 200 });
+    }
+    if (String(url) === "/api/roles") {
+      return new Response(JSON.stringify([
+        { id: "biz", name: "Business Ops", scope: "work", status: "active", dirs: ["/tmp/work-ops"] },
+        { id: "lab", name: "AI Lab", scope: "private", status: "active", dirs: ["/tmp/lab"] },
+      ]), { status: 200 });
+    }
+    if (String(url) === "/api/providers/catalog") {
+      return new Response(JSON.stringify({ providers: {} }), { status: 200 });
+    }
     const shiftMatch = /^\/api\/shifts\/([^/]+)$/.exec(String(url));
-    if (shiftMatch && (init?.method === "POST" || init?.method === "PATCH")) {
+    if (shiftMatch) {
       const id = decodeURIComponent(shiftMatch[1]!);
-      const patch = body ? JSON.parse(body) : {};
-      const target = (response.rules as any[]).find((r) => r.id === id);
-      if (!target) return new Response(JSON.stringify({ ok: false, msg: "找不到该定时任务" }), { status: 404 });
-      if (typeof patch.enabled === "boolean") target.enabled = patch.enabled;
-      return new Response(JSON.stringify({ ok: true, shift: target }), { status: 200 });
+      if (method === "GET") {
+        const found = mockShifts.find((s) => s.id === id);
+        return found
+          ? new Response(JSON.stringify({ ok: true, shift: found }), { status: 200 })
+          : new Response(JSON.stringify({ ok: false, msg: "找不到该定时任务" }), { status: 404 });
+      }
+      if (method === "DELETE") {
+        const idx = mockShifts.findIndex((s) => s.id === id);
+        if (idx >= 0) mockShifts.splice(idx, 1);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (method === "POST" || method === "PATCH") {
+        const patch = body ? JSON.parse(body) : {};
+        const targetRule = (response.rules as any[]).find((r) => r.id === id);
+        const targetShift = mockShifts.find((s) => s.id === id);
+        if (!targetRule && !targetShift) return new Response(JSON.stringify({ ok: false, msg: "找不到该定时任务" }), { status: 404 });
+        if (targetRule && typeof patch.enabled === "boolean") targetRule.enabled = patch.enabled;
+        if (targetShift) Object.assign(targetShift, patch);
+        return new Response(JSON.stringify({ ok: true, shift: targetShift || targetRule }), { status: 200 });
+      }
     }
     const calendar = url.startsWith("/api/role-automations/calendar?");
     const data = calendar ? fail ? { msg: "offline" } : response : url === "/api/work/items" ? { items: [] } : [];
@@ -59,7 +122,9 @@ test("calendar renders plan and real result, drills into safe evidence and origi
   select.value = ""; await act(() => select.dispatchEvent(new win.Event("change", { bubbles: true }) as any));
   await click(root.querySelector(".nx-cal-issue")!);
   await click(button(root, "编辑定时规则"));
-  expect(router.route.value).toMatchObject({ tab: "settings", item: "automation", field: "/shifts/weekly-report" });
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+  expect(router.route.value).toMatchObject({ tab: "today", todayView: "calendar", item: "shift:edit:weekly-report" });
+  expect(root.querySelector("form.nx-shift-form")?.textContent).toContain("编辑 Shift · weekly-report");
   await act(() => render(null, root)); root.remove();
 });
 test("calendar failed refresh keeps data with visible error", async () => {
@@ -201,9 +266,72 @@ test("disabled schedules render structured card with count, human schedule, raw 
     const updatedRows = [...card.querySelectorAll(".nx-cal-disabled-row")];
     const editBtn = [...updatedRows[0]!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "编辑")!;
     await click(editBtn);
-    expect(router.route.value).toMatchObject({ tab: "settings", item: "automation", field: "/shifts/monthly-draft" });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(router.route.value).toMatchObject({ tab: "today", todayView: "calendar", item: "shift:edit:monthly-draft" });
+    expect(root.querySelector("form.nx-shift-form")?.textContent).toContain("编辑 Shift · monthly-draft");
   } finally {
     await act(() => render(null, root)); root.remove();
     (response.rules as any[]).splice(1);
+  }
+});
+
+test("list view renders all shifts, toggles run history drawer, edits dates schedule, creates with preset role, and requires confirm before delete", async () => {
+  const { CalendarPage } = await import("./CalendarPage.tsx");
+  router.navigate({ ...router.TODAY_CALENDAR, date: "2026-11-18", calendarView: "list", item: null });
+  const root = document.createElement("div"); document.body.append(root);
+  try {
+    await act(() => render(h(CalendarPage, {}), root));
+    await act(async () => { await new Promise((r) => setTimeout(r, 25)); });
+
+    expect(root.textContent).toContain("业务运营 | 月度复盘本地待审稿");
+    expect(root.textContent).toContain("精确时间表 · 2 个时间");
+
+    // 展开运行历史抽屉
+    await click(button(root, "记录 (1)"));
+    expect(root.textContent).toContain("月报演练完成");
+    expect(root.textContent).toContain("打开任务");
+
+    // 编辑精确时间表 Shift 并保存
+    const monthlyCard = root.querySelector('[data-shift-id="monthly-draft"]')!;
+    await click([...monthlyCard.querySelectorAll("button")].find((b) => b.textContent?.trim() === "编辑")!);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(root.textContent).toContain("编辑 Shift · monthly-draft");
+    await click(button(root, "保存修改"));
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    const editCall = calls.findLast((c) => c.url === "/api/shifts/monthly-draft" && c.method === "POST");
+    expect(editCall).toBeTruthy();
+    const editBody = JSON.parse(editCall!.body!);
+    expect(editBody.roleId).toBe("biz");
+    expect(editBody.schedule.kind).toBe("dates");
+
+    // 删除需要二次确认
+    const cardAfter = root.querySelector('[data-shift-id="monthly-draft"]')!;
+    const delCountBefore = calls.filter((c) => c.method === "DELETE").length;
+    await click([...cardAfter.querySelectorAll("button")].find((b) => b.textContent?.trim() === "删除")!);
+    expect(calls.filter((c) => c.method === "DELETE").length).toBe(delCountBefore);
+    await click([...cardAfter.querySelectorAll("button")].find((b) => b.textContent?.trim() === "确认删除")!);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(calls.some((c) => c.method === "DELETE" && c.url === "/api/shifts/monthly-draft")).toBe(true);
+
+    // 深链 shift:new:biz 自动预填角色并支持新建提交
+    await act(async () => { router.navigate({ ...router.TODAY_CALENDAR, calendarView: "list", item: "shift:new:biz" }); await new Promise((r) => setTimeout(r, 20)); });
+    const form = root.querySelector("form.nx-shift-form")!;
+    expect(form.textContent).toContain("新建 Shift 定时任务");
+    const roleSelect = form.querySelector("select") as HTMLSelectElement;
+    expect(roleSelect.value).toBe("biz");
+    const nameInput = form.querySelector('input[type="text"]') as HTMLInputElement;
+    nameInput.value = "早会前状态巡检";
+    await act(() => nameInput.dispatchEvent(new win.Event("input", { bubbles: true }) as any));
+    const promptTa = form.querySelector("textarea") as HTMLTextAreaElement;
+    promptTa.value = "检查昨日遗留阻塞";
+    await act(() => promptTa.dispatchEvent(new win.Event("input", { bubbles: true }) as any));
+    await click(button(form, "保存 Shift"));
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    const createCall = calls.findLast((c) => c.url === "/api/shifts" && c.method === "POST");
+    expect(createCall).toBeTruthy();
+    expect(JSON.parse(createCall!.body!)).toMatchObject({ name: "早会前状态巡检", roleId: "biz", prompt: "检查昨日遗留阻塞" });
+    expect(router.route.value.item).toBeNull();
+  } finally {
+    await act(() => render(null, root)); root.remove();
   }
 });

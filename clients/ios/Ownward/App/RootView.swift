@@ -27,6 +27,7 @@ struct MainShell: View {
     @State private var assistantPath: [Route] = []
     @State private var workPath: [Route] = []
     @State private var todayPath: [Route] = []
+    @State private var pendingDraftKey: String? = nil
     @State private var morePath: [Route] = []
     @State private var approvalCenter: ApprovalCenter
     @State private var workBadgeCount = 0
@@ -113,7 +114,9 @@ struct MainShell: View {
                     TodayView(
                         client: client,
                         openRoute: { open($0) },
-                        openSettings: { tab = .more; morePath = [.settings] }
+                        openSettings: { tab = .more; morePath = [.settings] },
+                        initialDraftKey: pendingDraftKey,
+                        onDraftConsumed: { pendingDraftKey = nil }
                     )
                     .navigationDestination(for: Route.self) { destination($0, path: $todayPath) }
                 }
@@ -193,6 +196,9 @@ struct MainShell: View {
 
     private func open(_ route: Route) {
         presentOW { showApprovalSheet = false; showNew = false }
+        if case .todayDraft(let jobId, let date) = route {
+            pendingDraftKey = "\(jobId):\(date)"
+        }
         let p = linkPlacement(route)
         tab = p.tab
         switch p.tab {
@@ -232,7 +238,7 @@ struct MainShell: View {
             else { TaskDetailView(client: client, taskId: id, initialView: view) }
         case .decision(let taskId, let requestId):
             TaskDetailView(client: client, taskId: taskId, initialView: .chat, focusRequestId: requestId)
-        case .today:
+        case .today, .todayDraft:
             EmptyHint(text: tr("今日", "Today"))
         case .sources:
             SourcesView(

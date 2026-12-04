@@ -102,7 +102,9 @@ html[data-wp] .nx-calendar .nx-cal-alerts,
 html[data-wp] .nx-calendar .nx-cal-grid,
 html[data-wp] .nx-calendar .nx-cal-day-list,
 html[data-wp] .nx-calendar .nx-cal-disabled,
-html[data-wp] .nx-calendar .nx-cal-detail{
+html[data-wp] .nx-calendar .nx-cal-detail,
+html[data-wp] .nx-calendar .nx-shift-form,
+html[data-wp] .nx-calendar .nx-shift-item{
   backdrop-filter:blur(16px) saturate(125%);
   -webkit-backdrop-filter:blur(16px) saturate(125%);
   border-color:color-mix(in srgb,var(--text-primary) 10%,transparent);

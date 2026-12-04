@@ -5,7 +5,7 @@ import { useEffect, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { OnboardingCard, type OnboardingPayload } from "../onboarding/OnboardingCard.tsx";
-import { navigate } from "../router.ts";
+import { navigate, TODAY_CALENDAR } from "../router.ts";
 
 export function WelcomeCard({ onSamplePrompt }: { onSamplePrompt: (text: string) => void }) {
   const [payload, setPayload] = useState<OnboardingPayload | null>(null);
@@ -66,7 +66,7 @@ export function WelcomeCard({ onSamplePrompt }: { onSamplePrompt: (text: string)
         <button type="button" class="nx-btn sm ghost" onClick={() => onSamplePrompt(t("帮我开启一个专题（Topic × Master），先做双脑方案论证再推进实现："))}>
           {t("发起 Topic × Master 专题")}
         </button>
-        <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ tab: "settings", item: "automation" })}>
+        <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ ...TODAY_CALENDAR, calendarView: "list" })}>
           {t("管理 Shift 定时任务")}
         </button>
       </div>

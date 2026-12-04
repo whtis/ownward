@@ -168,13 +168,33 @@ div.nx-td-caveat { padding-left: 0; }
 .nx-td-ev-note { padding: 8px 0; font-size: 12px; color: var(--text-tertiary); }
 .nx-td-more { align-self: flex-start; margin-top: 6px; padding: 4px 0 0; }
 
-/* Routine 草稿审阅弹窗（RoutineDraft.tsx） */
+/* 报告草稿审阅弹窗（ReportDraftDialog.tsx） */
 .nx-td-draft { width: min(860px, calc(100vw - 32px)); }
+.nx-td-draft-head-acts { display: flex; align-items: center; gap: 8px; }
 .nx-td-draft-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; }
+.nx-td-draft-meta { font-size: 12px; color: var(--text-secondary); }
+.nx-td-draft-preview {
+  max-height: 54vh; overflow: auto; padding: 12px 14px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-row); background: var(--bg-canvas);
+  font-size: 13.5px; line-height: 1.65; color: var(--text-primary);
+}
+.nx-td-draft-preview table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12.5px; }
+.nx-td-draft-preview th, .nx-td-draft-preview td { padding: 6px 8px; border: 1px solid var(--border-subtle); text-align: left; vertical-align: top; }
+.nx-td-draft-preview th { background: var(--surface-2); font-weight: 600; }
 .nx-td-draft-text { min-height: 46vh; font-family: var(--font-mono); font-size: 12.5px; }
 .nx-td-sources summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
 .nx-td-sources pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 var(--font-mono); color: var(--text-tertiary); }
 .nx-td-draft [data-bad="true"] { color: var(--danger); }
+
+/* 右栏「定时任务」完成状态与分区头操作 */
+.nx-td-h2-act { font-size: 11.5px; font-weight: 500; }
+.nx-td-shift-st { margin-left: 6px; font-size: 11px; font-weight: 500; color: var(--text-tertiary); white-space: nowrap; }
+.nx-td-shift-st[data-status="running"] { color: var(--accent); }
+.nx-td-shift-st[data-status="done-today"] { color: var(--success); }
+.nx-td-shift-st[data-status="error"] { color: var(--danger); }
+.nx-td-ev[data-shift-status="running"] .nx-td-ev-t { color: var(--accent); }
+.nx-td-ev[data-shift-status="error"] .nx-td-ev-t { color: var(--danger); }
+.nx-td-ev-me[data-err="true"] { color: var(--danger); }
 
 @media (max-width: 1099px) {
   .nx-td-layout { grid-template-columns: minmax(0, 1fr); }

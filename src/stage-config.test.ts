@@ -45,6 +45,8 @@ describe("staging config = production config + V4 safety overlay", () => {
     expect(c.assistant).toEqual({ lark: { enabled: false }, name: "Ownward" });
     expect(overrides).toContain("assistant.lark.enabled");
     expect(c.vault).toEqual({ root: `${DEV}/data/staging-vault`, autoSync: false, workRemoteMatch: "acme-org" });
+    expect(c.share).toEqual({ root: `${DEV}/data/staging-share` });
+    expect(c.gitHygiene).toEqual({ enabled: false });
     expect(Object.values(c.sources).map((s: any) => s.enabled)).toEqual([false, false, false, false]);
     expect(Object.values(c.connectors).map((s: any) => s.enabled)).toEqual([false, false, false]);
     expect(c.plugins.sample.enabled).toBe(false);

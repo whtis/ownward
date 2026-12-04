@@ -6,7 +6,7 @@ import { useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { takeRoleCreationPrefill } from "./store.ts";
 import { goBack, navigate, route } from "../router.ts";
-import { DraftHead } from "../new/Draft.tsx";
+import { BackButton } from "../work/BackButton.tsx";
 import { RoleList, NEW_ROLE_ITEM } from "./RoleList.tsx";
 import { RoleForm } from "./RoleForm.tsx";
 import { RolePage } from "./RolePage.tsx";
@@ -20,11 +20,24 @@ export function RolesPane({ itemId }: { itemId: string }) {
   if (itemId === NEW_ROLE_ITEM) {
     return (
       <section class="nx-item nx-roles" aria-labelledby="nx-item-title">
-        <DraftHead name={t("新建角色")} sub={t("建好后派任务、开对话都能带上它的记忆")} av={<RoleBadge icon="star" size={36} />} />
-        <div class="nx-scroll"><RoleForm role={null} initialName={prefill?.name} onCancel={() => route.value.tab === "roles" ? goBack() : navigate({ item: "roles" })} onDone={(id) => {
-          if (id) prefill?.onCreated(id);
-          navigate({ item: route.value.tab === "roles" ? (id ? `role-chat:${id}` : null) : (id ? `role:${id}` : "roles") }, { replace: true });
-        }} /></div>
+        <div class="nx-scroll nx-rl-scroll">
+          <div class="nx-rl-sheet nx-rl-sheet-narrow">
+            <header class="nx-rl-page-head">
+              <div class="nx-rl-head-main">
+                <div class="nx-rl-title-row">
+                  <BackButton />
+                  <RoleBadge icon="star" size={32} />
+                  <h1 id="nx-item-title" class="nx-item-title">{t("新建角色")}</h1>
+                </div>
+                <p class="nx-rl-summary">{t("建好后派任务、开对话都能带上它的记忆")}</p>
+              </div>
+            </header>
+            <RoleForm role={null} initialName={prefill?.name} onCancel={() => route.value.tab === "roles" ? goBack() : navigate({ item: "roles" })} onDone={(id) => {
+              if (id) prefill?.onCreated(id);
+              navigate({ item: route.value.tab === "roles" ? (id ? `role-chat:${id}` : null) : (id ? `role:${id}` : "roles") }, { replace: true });
+            }} />
+          </div>
+        </div>
       </section>
     );
   }

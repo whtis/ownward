@@ -393,7 +393,18 @@ export function normalizeInstrument(input: {
     };
   }
 
-  // 4) 美股正股 / ETF：`NVDA.US`、`NVDA` 或 IBKR 空格类别股 `BRK B` → `BRK.B`
+  // 4) 场外基金 / 货币基金（如长桥 `UT/FD/HK0000384492`）：不误判为美股、不写入 stock 扫描符号
+  if (assetHint === "FUND") {
+    const market = raw.endsWith(".US") ? "US" : raw.endsWith(".HK") ? "HK" : /\.(SH|SZ)$/.test(raw) ? "CN" : "OTHER";
+    return {
+      displaySymbol: raw,
+      underlying: raw,
+      market,
+      assetClass: "fund",
+    };
+  }
+
+  // 5) 美股正股 / ETF：`NVDA.US`、`NVDA` 或 IBKR 空格类别股 `BRK B` → `BRK.B`
   const usClean = normalizeUsEquitySymbol(raw);
   const isUs = raw.endsWith(".US") || ccy === "USD" || mktHint === "US" || /^[A-Z][A-Z0-9.-]{0,7}$/.test(usClean);
   return {
@@ -401,8 +412,68 @@ export function normalizeInstrument(input: {
     underlying: usClean,
     ...(isUs && /^[A-Z][A-Z0-9.-]{0,7}$/.test(usClean) ? { ownupSymbol: `${usClean}.US` } : {}),
     market: isUs ? "US" : "OTHER",
-    assetClass: assetHint === "FUND" ? "fund" : "equity",
+    assetClass: "equity",
   };
+}
+
+function firstNonEmpty(...vals: unknown[]): unknown {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && String(v).trim() !== "") return v;
+  }
+  return undefined;
+}
+
+/** 兼容长桥官方 MCP `list[].stock_info[]` / `fund_info[]`、美股账户 `us.option_list` 与 OpenAPI `channels[]` 嵌套结构。 */
+function extractLongbridgeRawPositions(positionsRaw: any, fundPositionsRaw?: any): any[] {
+  const out: any[] = [];
+  const pushItem = (item: any, defaultAssetClass?: string) => {
+    if (!item || typeof item !== "object") return;
+    const hasAssetClass = Boolean(item.asset_class || item.assetClass || item.instrument_type || item.instrumentType);
+    out.push(defaultAssetClass && !hasAssetClass ? { ...item, asset_class: defaultAssetClass } : item);
+  };
+  const pushContainer = (arr: unknown, defaultAssetClass?: string) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      let unwrapped = false;
+      if (Array.isArray(rec.stock_info)) {
+        for (const sub of rec.stock_info) pushItem(sub, defaultAssetClass);
+        unwrapped = true;
+      }
+      if (Array.isArray(rec.positions)) {
+        for (const sub of rec.positions) pushItem(sub, defaultAssetClass);
+        unwrapped = true;
+      }
+      if (Array.isArray(rec.fund_info)) {
+        for (const sub of rec.fund_info) pushItem(sub, "FUND");
+        unwrapped = true;
+      }
+      if (!unwrapped) {
+        pushItem(rec, defaultAssetClass);
+      }
+    }
+  };
+  const ingest = (raw: any, defaultAssetClass?: string) => {
+    if (!raw) return;
+    if (Array.isArray(raw)) {
+      pushContainer(raw, defaultAssetClass);
+      return;
+    }
+    if (typeof raw !== "object") return;
+    pushContainer(raw.channels, defaultAssetClass);
+    pushContainer(raw.list, defaultAssetClass);
+    pushContainer(raw.positions, defaultAssetClass);
+    pushContainer(raw.stock_info, defaultAssetClass);
+    pushContainer(raw.fund_info, "FUND");
+    if (raw.us && typeof raw.us === "object") {
+      pushContainer(raw.us.option_list, "OPT");
+      pushContainer(raw.us.crypto_list, defaultAssetClass);
+    }
+  };
+  ingest(positionsRaw);
+  ingest(fundPositionsRaw, "FUND");
+  return out;
 }
 
 /** 纯函数：根据长桥返回的余额、持仓与补充实时行情拼出归一化快照。 */
@@ -412,6 +483,7 @@ export function parseLongbridgeData(
   quotesMap: Record<string, { lastDone?: number; name?: string }> = {},
   fx: Record<string, number> = { ...DEFAULT_FX_TO_USD },
   nowIso = new Date().toISOString(),
+  fundPositionsRaw?: any,
 ): BrokerSnapshot {
   const balList = Array.isArray(balanceRaw)
     ? balanceRaw
@@ -457,41 +529,63 @@ export function parseLongbridgeData(
     }
   }
 
-  const rawPos: any[] = [];
-  if (Array.isArray(positionsRaw)) {
-    rawPos.push(...positionsRaw);
-  } else if (positionsRaw && typeof positionsRaw === "object") {
-    if (Array.isArray(positionsRaw.channels)) {
-      for (const ch of positionsRaw.channels) {
-        if (Array.isArray(ch?.positions)) rawPos.push(...ch.positions);
-        if (Array.isArray(ch?.stock_info)) rawPos.push(...ch.stock_info);
-      }
-    }
-    if (Array.isArray(positionsRaw.positions)) rawPos.push(...positionsRaw.positions);
-    if (Array.isArray(positionsRaw.list)) rawPos.push(...positionsRaw.list);
-  }
+  const rawPos = extractLongbridgeRawPositions(positionsRaw, fundPositionsRaw);
 
   const legs: NormalizedPositionLeg[] = [];
   for (const p of rawPos) {
     if (!p || typeof p !== "object") continue;
-    const qty = num(p.quantity ?? p.position ?? p.qty);
+    let qty = num(firstNonEmpty(p.quantity, p.position, p.qty, p.holding_units, p.holdingUnits));
+    if (qty > 0 && /^short$/i.test(String(p.position_side ?? p.positionSide ?? "").trim())) {
+      qty = -qty;
+    }
     if (!qty) continue;
-    const rawSym = String(p.symbol || p.ticker || "").trim();
+    const rawSym = String(firstNonEmpty(p.symbol, p.ticker, p.counter_id, p.counterId) ?? "").trim();
     if (!rawSym) continue;
-    const ccy = String(p.currency || "USD").toUpperCase();
+    const ccy = normalizeCurrencyCode(p.currency)
+      ?? (rawSym.toUpperCase().endsWith(".HK") ? "HKD" : /\.(SH|SZ)$/i.test(rawSym) ? "CNY" : "USD");
+    const explicitExpiry = firstNonEmpty(p.expiry, p.expiry_date, p.expiration_date);
+    const explicitRight = firstNonEmpty(p.put_or_call, p.putOrCall, p.right);
+    const explicitStrikeRaw = firstNonEmpty(p.strike, p.strike_price);
+    const explicitMult = num(p.multiplier);
     const norm = normalizeInstrument({
       rawSymbol: rawSym,
       currency: ccy,
       market: String(p.market || ""),
-      assetClass: String(p.asset_class || p.instrument_type || ""),
+      assetClass: String(p.asset_class || p.assetClass || p.instrument_type || p.instrumentType || ""),
+      ...(explicitExpiry !== undefined ? { expiry: String(explicitExpiry) } : {}),
+      ...(explicitRight !== undefined ? { right: String(explicitRight) } : {}),
+      ...(explicitStrikeRaw !== undefined ? { strike: num(explicitStrikeRaw) } : {}),
+      ...(explicitMult > 0 ? { multiplier: explicitMult } : {}),
     });
-    const avgCost = num(p.cost_price ?? p.avg_cost ?? p.average_cost ?? p.costPrice);
+    const avgCost = num(firstNonEmpty(
+      p.cost_price,
+      p.avg_cost,
+      p.average_cost,
+      p.costPrice,
+      p.cost_net_asset_value,
+      p.costNetAssetValue,
+    ));
     const quoteHit = quotesMap[rawSym.toUpperCase()] || (norm.ownupSymbol ? quotesMap[norm.ownupSymbol.toUpperCase()] : undefined);
-    const marketPrice = num(p.market_price ?? p.last_done ?? p.current_price ?? quoteHit?.lastDone) || avgCost;
-    const mult = norm.option?.multiplier ?? 1;
-    const marketValue = p.market_value !== undefined ? num(p.market_value) : qty * marketPrice * mult;
-    const unrealizedPnl = p.unrealized_pnl !== undefined
-      ? num(p.unrealized_pnl)
+    const directMktRaw = firstNonEmpty(
+      p.market_price,
+      p.marketPrice,
+      p.last_done,
+      p.lastDone,
+      p.current_price,
+      p.currentPrice,
+      p.current_net_asset_value,
+      p.currentNetAssetValue,
+    );
+    const directMktPrice = directMktRaw !== undefined ? num(directMktRaw) : 0;
+    const marketPrice = directMktPrice > 0
+      ? directMktPrice
+      : (quoteHit?.lastDone && quoteHit.lastDone > 0 ? quoteHit.lastDone : avgCost);
+    const mult = norm.option?.multiplier ?? (explicitMult > 0 ? explicitMult : 1);
+    const rawMktVal = firstNonEmpty(p.market_value, p.marketValue);
+    const marketValue = rawMktVal !== undefined ? num(rawMktVal) : qty * marketPrice * mult;
+    const rawUnrealized = firstNonEmpty(p.unrealized_pnl, p.unrealizedPnl, p.unrealized_pl, p.unrealizedPl);
+    const unrealizedPnl = rawUnrealized !== undefined
+      ? num(rawUnrealized)
       : avgCost > 0 ? (marketPrice - avgCost) * qty * mult : 0;
 
     legs.push({
@@ -1100,37 +1194,66 @@ async function fetchLongbridgeLiveSnapshot(
     ["stock_positions", "get_stock_positions", "account_positions", "positions"],
     /(stock_position|account_position|positions)/i,
   );
-  if (!balTool && !posTool) {
+  const fundPosTool = pickTool(tools, ["fund_positions", "get_fund_positions"], /^fund_positions?$/i);
+  if (!balTool && !posTool && !fundPosTool) {
     throw new Error(`长桥 MCP 未找到余额或持仓查询工具（共发现 ${tools.length} 个只读工具）`);
   }
 
-  const [balRaw, posRaw] = await Promise.all([
+  const [balRaw, posRaw, fundPosRaw] = await Promise.all([
     balTool ? callRemoteMcpTool("longbridge", balTool.name, {}, opts) : Promise.resolve({}),
     posTool ? callRemoteMcpTool("longbridge", posTool.name, {}, opts) : Promise.resolve({}),
+    fundPosTool
+      ? callRemoteMcpTool("longbridge", fundPosTool.name, {}, opts).catch((e) => {
+          log(`portfolio [longbridge] ${fundPosTool.name} degraded: ${e instanceof Error ? e.message : String(e)}`);
+          return undefined;
+        })
+      : Promise.resolve(undefined),
   ]);
 
-  // 长桥 stock_positions 默认只给成本价不给最新现价：若有报价工具，批量补齐一次实时现价
-  const initial = parseLongbridgeData(balRaw, posRaw, {}, fx);
+  // 长桥 stock_positions 默认只给成本价不给最新现价：按正股 / 期权分别批量补齐一次实时现价（基金已自带最新净值）
+  const initial = parseLongbridgeData(balRaw, posRaw, {}, fx, undefined, fundPosRaw);
   const quoteTool = pickTool(tools, ["quote", "realtime_quote", "security_quote", "get_quote", "quotes"], /(^quote$|realtime_quote|security_quote)/i);
-  if (quoteTool && initial.legs.length > 0) {
-    const symbols = [...new Set(initial.legs.map((l) => l.symbol))].slice(0, 50);
-    const props = (quoteTool.inputSchema?.properties ?? {}) as Record<string, any>;
-    const symKey = "symbols" in props ? "symbols" : "symbol" in props ? "symbol" : undefined;
-    if (symKey) {
+  const optionQuoteTool = pickTool(tools, ["option_quote", "get_option_quote"], /^option_quote$/i);
+  if (initial.legs.length > 0 && (quoteTool || optionQuoteTool)) {
+    const equitySymbols = [...new Set(
+      initial.legs
+        .filter((l) => l.assetClass === "equity")
+        .map((l) => (l.market === "HK" && l.ownupSymbol ? l.ownupSymbol : l.symbol)),
+    )].slice(0, 50);
+    const optionSymbols = [...new Set(
+      initial.legs
+        .filter((l) => l.assetClass === "option")
+        .map((l) => l.symbol),
+    )].slice(0, 50);
+
+    const qMap: Record<string, { lastDone?: number; name?: string }> = {};
+    const fetchQuoteBatch = async (tool: McpToolSchema | undefined, symbols: string[]) => {
+      if (!tool || !symbols.length) return;
+      const props = (tool.inputSchema?.properties ?? {}) as Record<string, any>;
+      const symKey = "symbols" in props ? "symbols" : "symbol" in props ? "symbol" : undefined;
+      if (!symKey) return;
       try {
         const argVal = props[symKey]?.type === "array" ? symbols : symbols.join(",");
-        const qRes: any = await callRemoteMcpTool("longbridge", quoteTool.name, { [symKey]: argVal }, opts);
+        const qRes: any = await callRemoteMcpTool("longbridge", tool.name, { [symKey]: argVal }, opts);
         const qList = Array.isArray(qRes) ? qRes : Array.isArray(qRes?.list) ? qRes.list : Array.isArray(qRes?.quotes) ? qRes.quotes : [];
-        const qMap: Record<string, { lastDone?: number; name?: string }> = {};
         for (const q of qList) {
           if (!q || typeof q !== "object" || !q.symbol) continue;
-          const ld = num(q.last_done ?? q.lastDone ?? q.price ?? q.close);
+          const ld = num(firstNonEmpty(q.last_done, q.lastDone, q.price))
+            || num(firstNonEmpty(q.prev_close, q.prevClose, q.close));
           if (ld > 0) qMap[String(q.symbol).toUpperCase()] = { lastDone: ld, name: typeof q.name === "string" ? q.name : undefined };
         }
-        if (Object.keys(qMap).length > 0) {
-          return parseLongbridgeData(balRaw, posRaw, qMap, fx);
-        }
-      } catch {}
+      } catch (e) {
+        log(`portfolio [longbridge] ${tool.name} degraded: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
+
+    await Promise.all([
+      fetchQuoteBatch(quoteTool, equitySymbols),
+      fetchQuoteBatch(optionQuoteTool ?? quoteTool, optionSymbols),
+    ]);
+
+    if (Object.keys(qMap).length > 0) {
+      return parseLongbridgeData(balRaw, posRaw, qMap, fx, undefined, fundPosRaw);
     }
   }
   return initial;

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
+import { nextRoleTab } from "../role-workspace/store.ts";
 import { daemonState } from "../state.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { DirPicker } from "../new/DirPicker.tsx";
@@ -28,13 +29,13 @@ export function taskEntries(id: string): MenuEntry[] {
 export const pinEntry = (p: { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string }): MenuEntry =>
   ({ key: "pin", label: isPinned(p.kind, p.ref) ? "取消置顶" : "置顶", run: () => togglePin(p) });
 
-/** 一件事的头部「…」：过程与改动（当前会话的面板过程页）+ 置顶 + terminal 收尾 / 接管 + 飞行记录 */
-export function ItemMenu({ item, sessionId, onOpenProcess }: { item: WorkItem; sessionId: string; onOpenProcess?: () => void }) {
+/** 一件事的头部「…」：置顶 + 角色记忆与配置 + terminal 收尾 / 接管 + 飞行记录 */
+export function ItemMenu({ item, sessionId, roleId }: { item: WorkItem; sessionId: string; roleId?: string }) {
   useEffect(() => { afterFirstScreen(() => void loadListAux()); }, [sessionId]);
   if (!sessionId) return null;
   const entries: MenuEntry[] = [
-    ...(onOpenProcess ? [{ key: "process", label: "过程与改动", run: onOpenProcess }] : []),
     pinEntry({ kind: "task", ref: sessionId, project: item.who?.project, title: item.title }),
+    ...(roleId ? [{ key: "role-profile", label: "角色记忆与配置", run: () => { nextRoleTab.value = "profile"; navigate({ tab: "roles", item: `role-chat:${roleId}` }); } }] : []),
     ...taskEntries(sessionId),
   ];
   return <MoreMenu entries={entries} />;

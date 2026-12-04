@@ -4,7 +4,7 @@
 // （daemon 的 lark 消费循环把这个 key 分流到 handleCardAction）。
 // 需在飞书开发者后台「事件与回调 → 回调配置」启用 card.action.trigger，否则收不到点击。
 import { DATA, cfg, log, run, workbenchUrl } from "./util.ts";
-import { appLink, appLinkForWorkbenchUrl } from "./app-links.ts";
+import { appLink, appLinkForWorkbenchUrl, reportDraftAppLink } from "./app-links.ts";
 
 /** 发卡结果：ok = 飞书真的收下了（lark-cli 退出码 0）；messageId 解析不出来也可能 ok。
  *  skipped = 没发（飞书关着 / 没配 larkUserId）——审批的「已通知手机」只认 ok（kernel/approval/service.ts） */
@@ -212,7 +212,42 @@ export function buildAssistantAskCard(askId: string, reply: string, instruction:
   return card("🧭 这件事交给谁？", "orange", body, picks.map((o) => button(o.name, { t: "assistant", op: "choose", askId, roleId: o.roleId })));
 }
 
-/** routine 草稿 写入/跳过卡 */
+/** V4 Shift 报告草稿预览卡（如日会周表草稿）：飞书内直接展示草稿正文预览 + 「在 App 打开」直达 Ownward 客户端审阅写入 */
+export interface ReportDraftCardInput {
+  jobId: string;
+  date: string;
+  title: string;
+  diffSummary?: string;
+  preview: string;
+  docUrl?: string;
+}
+
+export function buildReportDraftCard(input: ReportDraftCardInput) {
+  const parts: string[] = [];
+  if (input.diffSummary?.trim()) parts.push(`**差异提示**：${input.diffSummary.trim()}`);
+  const bodyText = input.preview.trim();
+  if (bodyText) parts.push(bodyText);
+  const body = parts.join("\n\n").slice(0, 1500) || "草稿已生成，点击下方按钮打开 Ownward 预览并确认写入。";
+  const draftParam = encodeURIComponent(`${input.jobId}:${input.date}`);
+  const wbUrl = workbenchUrl(`/?tab=today&draft=${draftParam}`);
+  const btns: object[] = [];
+  if (appLinksOn()) {
+    btns.push(urlButton("在 App 打开", reportDraftAppLink(input.jobId, input.date), "primary"));
+    btns.push(urlButton("打开工作台", wbUrl));
+  } else {
+    btns.push(urlButton("打开工作台", wbUrl, "primary"));
+  }
+  if (input.docUrl && /^https?:\/\//i.test(input.docUrl)) {
+    btns.push(urlButton("查看原文档", input.docUrl));
+  }
+  return card(`📋 ${input.title}`, "green", body, btns);
+}
+
+export function sendReportDraftCard(input: ReportDraftCardInput): Promise<CardSendResult> {
+  return sendCardResult(buildReportDraftCard(input));
+}
+
+/** routine 草稿 写入/跳过卡（保留导出兼容历史引用） */
 export function sendRoutineCard(id: string, date: string, name: string, time: string, draftPreview: string): Promise<string | null> {
   const body = `**${time} 截止**\n\n${draftPreview}`;
   return sendCard(card(`📋 ${name}`, "green", body, [

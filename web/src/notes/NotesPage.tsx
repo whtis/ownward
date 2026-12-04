@@ -1,5 +1,5 @@
-// 笔记 tab（左轨「笔记」）：旧 web/notes.js 的整页移植——左边目录（收藏 / 最近打开 / 最近更新 / 全部 + 名字过滤与全文搜索），
-// 右边一篇笔记（阅读 / 编辑，自动保存，冲突横幅，大纲，反向链接）。状态与动作在 store.ts，纯函数在 model.ts（共享预期表）。
+// 笔记 tab（左轨「笔记」）：左边目录（收藏 / 最近打开 / 最近更新 / 全部 + 名字过滤与全文搜索），
+// 右边一篇笔记（居中白底纸页阅读 / 编辑，自动保存，冲突横幅，大纲，反向链接）。状态与动作在 store.ts，纯函数在 model.ts。
 // 深链：?tab=notes&path=<vault 相对路径>（route.ts 的 path）。窄屏（<760px）目录与编辑器只显示一个。
 import type { JSX } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
@@ -7,14 +7,32 @@ import { t } from "../i18n.ts";
 import { ListSkeleton } from "../skeleton.tsx";
 import { route } from "../router.ts";
 import { daemonState } from "../state.ts";
-import { ageText } from "../time.ts";
+import { formatTime } from "../time.ts";
+import { relAge } from "../work/list-model.ts";
 import { toast } from "../state/toast.ts";
 import { buildTree, nameMatches, ntListEnter, ntListIndent, ntMark, ntOutline, ntRelOf, ntRender, ntToggleTask, whereOf, type TextEdit, type TreeNode, type VaultFile } from "./model.ts";
 import {
-  backlinks, conflict, createNote, dirty, files, keepDraft, listError, listLoaded, loadList, loadPrefs, mobileView, mode, noteFile, openFromRoute, openNote,
+  backlinks, conflict, createNote, dirty, files, keepDraft, lastSaved, listError, listLoaded, loadList, loadPrefs, mobileView, mode, noteFile, openFromRoute, openNote,
   opening, pendingReveal, positions, prefs, query, quickNote, saveError, saveNote, saving, search, sel, setMode, setQuery, setText, settle, text, togglePin,
 } from "./store.ts";
-// 样式由 app.tsx 静态带进 main.css（懒加载 chunk 里 import 的 CSS 浏览器不会加载，见 app.tsx 那段注释）
+
+/* ---------- 统一 1.5px 线性 SVG 图标（DESIGN §4，零 Unicode 符号代图标） ---------- */
+const Ic = ({ d, size = 15, fill, cls = "nt-ic" }: { d: JSX.Element; size?: number; fill?: boolean; cls?: string }) => (
+  <svg class={cls} data-fill={fill ? "true" : undefined} viewBox="0 0 20 20" width={size} height={size} aria-hidden="true">{d}</svg>
+);
+const IC_SEARCH = <><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></>;
+const IC_REFRESH = <><path d="M15.6 10a5.6 5.6 0 1 1-1.5-3.8" /><path d="M15.6 4.4v3h-3" /></>;
+const IC_STAR = <path d="M10 3.4l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 14.2l-4.2 2.2.8-4.7-3.4-3.3 4.7-.7z" />;
+const IC_OUTLINE = <path d="M4 5.5h12M4 10h9M4 14.5h11" />;
+const IC_CHEV = <path d="m7.5 5.5 5 4.5-5 4.5" />;
+const IC_FOLDER = <path d="M3.2 6.2a1.4 1.4 0 0 1 1.4-1.4h3.2l1.6 1.6h6a1.4 1.4 0 0 1 1.4 1.4v6.6a1.4 1.4 0 0 1-1.4 1.4H4.6a1.4 1.4 0 0 1-1.4-1.4z" />;
+const IC_FILE = <><path d="M5.5 3.2h6.2l3.3 3.3v10.3H5.5z" /><path d="M11.5 3.2v3.5H15" /></>;
+
+/** 与工作台一致的相对时间格式（DESIGN §10：一天内相对，再往后 MM-DD HH:mm） */
+function noteAge(v: string | number | undefined): string {
+  if (!v) return "";
+  return relAge(v, Date.now(), t) || formatTime(v, "short");
+}
 
 /* ---------- 文件夹 / 分组的展开态（localStorage，与旧 web 同一个键；分组 key 带 § 前缀，不会和目录名撞） ---------- */
 const OPEN_KEY = "ownward-notes-open";
@@ -35,28 +53,57 @@ function Section({ k, title, count, children }: { k: string; title: string; coun
   const [open, setOpen] = useOpen(`§${k}`, true);
   return (
     <details class="nt-sec" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
-      <summary>{title}{count !== undefined && <span class="nt-count">{count}</span>}</summary>
+      <summary>
+        <Ic d={IC_CHEV} size={12} cls="nt-chev" />
+        <span class="nt-sec-lbl">{title}</span>
+        {count !== undefined && <span class="nt-sec-cnt mono">{count}</span>}
+      </summary>
       {open && <div class="nt-sec-body">{children}</div>}
     </details>
   );
 }
 
-function Row({ f, hint, reveal }: { f: VaultFile; hint?: string; reveal?: string }) {
+function Row({ f, where, age, reveal, compact = false }: { f: VaultFile; where?: string; age?: string; reveal?: string; compact?: boolean }) {
   const on = sel.value === f.path;
+  const hasMeta = !compact && (!!where || !!age);
   return (
-    <button type="button" class="nt-row" data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} title={ntRelOf(f)}
-      onClick={() => void openNote(f.path, { reveal })}>
-      <span class="nt-name">{f.name}</span>{hint && <span class="nt-hint">{hint}</span>}
+    <button
+      type="button"
+      class="nt-row"
+      data-on={on ? "true" : undefined}
+      data-compact={compact ? "true" : undefined}
+      aria-current={on ? "true" : undefined}
+      title={ntRelOf(f)}
+      onClick={() => void openNote(f.path, { reveal })}
+    >
+      {compact ? (
+        <>
+          <Ic d={IC_FILE} size={13} cls="nt-file-ic" />
+          <span class="nt-name">{f.name}</span>
+        </>
+      ) : (
+        <span class="nt-row-body">
+          <span class="nt-row-l1">
+            <span class="nt-name">{f.name}</span>
+            {age && <span class="nt-age mono">{age}</span>}
+          </span>
+          {hasMeta && where && <span class="nt-where mono">{where}</span>}
+        </span>
+      )}
     </button>
   );
 }
 
 function Dir({ name, node, depth, base }: { name: string; node: TreeNode; depth: number; base: string }) {
   const full = base ? `${base}/${name}` : name;
-  const [open, setOpen] = useOpen(full, depth < 1);   // 用户动过的优先；默认顶层开
+  const [open, setOpen] = useOpen(full, depth < 1);
   return (
     <details class="nt-dir" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
-      <summary>{name}</summary>
+      <summary>
+        <Ic d={IC_CHEV} size={12} cls="nt-chev" />
+        <Ic d={IC_FOLDER} size={14} cls="nt-dir-ic" />
+        <span class="nt-dir-name">{name}</span>
+      </summary>
       {open && <TreeBody node={node} depth={depth + 1} base={full} />}
     </details>
   );
@@ -66,7 +113,7 @@ function TreeBody({ node, depth, base }: { node: TreeNode; depth: number; base: 
   return (
     <div class="nt-tree-lvl">
       {dirs.map((d) => <Dir key={d} name={d} node={node.dirs[d]} depth={depth} base={base} />)}
-      {node.files.slice(0, 200).map((f) => <Row key={f.path} f={f} />)}
+      {node.files.slice(0, 200).map((f) => <Row key={f.path} f={f} compact />)}
       {node.files.length > 200 && <div class="nt-more">{t("还有 {0} 篇没列出，用上面的搜索找", node.files.length - 200)}</div>}
     </div>
   );
@@ -91,7 +138,7 @@ function SearchResults() {
     full = [
       ...(hits.length ? hits.map((h) => (
         <div class="nt-hit" key={h.path}>
-          <Row f={h} hint={whereOf(h)} reveal={terms[0] || ""} />
+          <Row f={h} where={whereOf(h)} reveal={terms[0] || ""} />
           {h.matches.map((m) => <Snip key={m.line} path={h.path} reveal={terms[0] || ""} html={ntMark(m.text, terms)} />)}
         </div>
       )) : [<div class="nt-empty" key="none">{named.length ? t("正文里也没有别的命中") : t("正文里也没有命中")}</div>]),
@@ -101,7 +148,7 @@ function SearchResults() {
   }
   return <>
     <Section k="q-name" title={t("名称")} count={named.length}>
-      {named.length ? [...named.slice(0, 30).map((f) => <Row key={f.path} f={f} hint={whereOf(f)} />),
+      {named.length ? [...named.slice(0, 30).map((f) => <Row key={f.path} f={f} where={whereOf(f)} />),
         ...(named.length > 30 ? [<div class="nt-more" key="more">{t("还有 {0} 篇同名命中", named.length - 30)}</div>] : [])]
         : <div class="nt-empty">{t("没有名字匹配的笔记")}</div>}
     </Section>
@@ -110,24 +157,21 @@ function SearchResults() {
 }
 
 function Side() {
-  // hooks 先于所有提前 return（树只在列表变了才重建）
   const tree = useMemo(() => buildTree(files.value), [files.value]);
   if (query.value) return <SearchResults />;
   if (listError.value && !files.value.length) {
     return <div class="nx-state" data-state="error">{t("加载失败：{0}", listError.value)}<div><button type="button" class="nx-btn sm" onClick={() => void loadList()}>{t("重试")}</button></div></div>;
   }
-  // 首屏骨架与列表行同高（DESIGN §11.3），不写「正在载入」一行字
   if (!listLoaded.value) return <ListSkeleton rows={14} label={t("正在载入笔记…")} />;
   const pinned = prefs.value.pinned.map(noteFile);
   const recent = prefs.value.recent.slice(0, 8);
   const updated = files.value.slice(0, 8);
   const all = files.value.length >= 2000 ? t("最近 2000 篇") : files.value.length;
-  // 真空态（§11.2）：一行字放在列表区正中，不套「全部笔记 0」的分区壳
   if (!files.value.length && !pinned.length && !recent.length) return <div class="nx-state nt-side-empty">{t("vault 还是空的，daemon 落日志或收割后会出现文件")}</div>;
   return <>
-    {pinned.length > 0 && <Section k="pinned" title={t("收藏")} count={pinned.length}>{pinned.map((f) => <Row key={f.path} f={f} hint={whereOf(f)} />)}</Section>}
-    {recent.length > 0 && <Section k="recent" title={t("最近打开")}>{recent.map((r) => { const f = noteFile(r.path); return <Row key={r.path} f={f} hint={[ageText(r.at, Date.now(), t), whereOf(f)].filter(Boolean).join(" · ")} />; })}</Section>}
-    {updated.length > 0 && <Section k="updated" title={t("最近更新")}>{updated.map((f) => <Row key={f.path} f={f} hint={[ageText(f.mtime, Date.now(), t), whereOf(f)].filter(Boolean).join(" · ")} />)}</Section>}
+    {pinned.length > 0 && <Section k="pinned" title={t("收藏")} count={pinned.length}>{pinned.map((f) => <Row key={f.path} f={f} where={whereOf(f)} />)}</Section>}
+    {recent.length > 0 && <Section k="recent" title={t("最近打开")}>{recent.map((r) => { const f = noteFile(r.path); return <Row key={r.path} f={f} age={noteAge(r.at)} where={whereOf(f)} />; })}</Section>}
+    {updated.length > 0 && <Section k="updated" title={t("最近更新")}>{updated.map((f) => <Row key={f.path} f={f} age={noteAge(f.mtime)} where={whereOf(f)} />)}</Section>}
     <Section k="all" title={t("全部笔记")} count={all}>
       {files.value.length ? <TreeBody node={tree} depth={0} base="" /> : <div class="nt-empty">{t("vault 还是空的，daemon 落日志或收割后会出现文件")}</div>}
     </Section>
@@ -162,13 +206,31 @@ function SideForm({ kind, onDone }: { kind: "new" | "quick"; onDone: () => void 
 
 function StatusPill() {
   if (!sel.value) return null;
+  const stamp = lastSaved.value;
+  const savedAt = stamp ? formatTime(stamp.at, "time") : "";
+  const savedLabel = stamp && savedAt
+    ? t(stamp.auto ? "已自动保存 {0}" : "已保存 {0}", savedAt)
+    : t("已保存");
   const [txt, st] = conflict.value ? [t("有冲突，没保存"), "warning"]
-    : saving.value ? [t("保存中…"), ""]
-    : saveError.value ? [t("保存失败，点这里重试"), "error"]
-    : dirty() ? [t("编辑中…"), ""]
-    : [t("已保存"), "ok"];
-  return <button type="button" class="nt-status" data-state={st || undefined} title={saveError.value ? t("{0}（修改已留在本机草稿）", saveError.value) : ""}
-    onClick={() => { if (saveError.value) void saveNote(); }}>{txt}</button>;
+    : saving.value ? [t("保存中…"), "busy"]
+    : saveError.value ? [t("保存失败"), "error"]
+    : dirty() ? [t("未保存"), "dirty"]
+    : [savedLabel, "ok"];
+  const tip = saveError.value ? t("{0}（修改已留在本机草稿）", saveError.value)
+    : conflict.value ? ""
+    : t("停手 1 秒多会自动保存");
+  return (
+    <button
+      type="button"
+      class="nt-status"
+      data-state={st}
+      data-fresh={st === "ok" && stamp ? "true" : undefined}
+      title={tip}
+      onClick={() => { if (saveError.value) void saveNote(); }}
+    >
+      {txt}
+    </button>
+  );
 }
 
 /** 冲突横幅：自动保存已暂停，三条路由人选——「重载」丢掉本页修改，先在横幅里再确认一次（不用 confirm()） */
@@ -206,11 +268,22 @@ function Backlinks() {
   const name = noteFile(sel.value!).name;
   return (
     <section class="nt-backlinks" aria-label={t("链接到这里")}>
-      <div class="nt-bl-head">{t("链接到这里")}{b.ok && <span class="nt-count">{b.hits.length}</span>}</div>
+      <div class="nt-bl-head">
+        <span class="nt-bl-bar" aria-hidden="true" />
+        <span>{t("链接到这里")}</span>
+        {b.ok && <span class="nt-sec-cnt mono">{b.hits.length}</span>}
+      </div>
       {!b.ok ? <div class="nx-state" data-state="error">{t("反向链接加载失败：{0}", b.msg || t("未知错误"))}</div>
-        : b.hits.length ? b.hits.map((h) => (
-          <div class="nt-hit" key={h.path}><Row f={h} hint={whereOf(h)} />{h.matches.map((m) => <Snip key={m.line} path={h.path} html={ntMark(m.text, [name])} />)}</div>
-        )) : <div class="nt-empty">{t("还没有笔记用 [[{0}]] 链到这篇", name)}</div>}
+        : b.hits.length ? (
+          <div class="nt-bl-list">
+            {b.hits.map((h) => (
+              <div class="nt-hit" key={h.path}>
+                <Row f={h} where={whereOf(h)} />
+                {h.matches.map((m) => <Snip key={m.line} path={h.path} html={ntMark(m.text, [name])} />)}
+              </div>
+            ))}
+          </div>
+        ) : <div class="nt-empty">{t("还没有笔记用 [[{0}]] 链到这篇", name)}</div>}
       {b.ok && b.skipped > 0 && <div class="nt-more">{t("{0} 篇超过 4MB 没有扫", b.skipped)}</div>}
     </section>
   );
@@ -232,6 +305,11 @@ function Editor() {
   const html = useMemo(() => (reading ? ntRender(body, f, files.value) : ""), [reading, body, path, files.value]);
   const heads = useMemo(() => (outline ? ntOutline(body) : []), [outline, body]);
   const pinned = prefs.value.pinned.includes(path);
+  const canSave = dirty() && !conflict.value && !saving.value;
+  const rel = ntRelOf(f);
+  const slash = rel.lastIndexOf("/");
+  const relDir = slash >= 0 ? rel.slice(0, slash + 1) : "";
+  const relName = `${slash >= 0 ? rel.slice(slash + 1) : rel}.md`;
 
   // 位置记忆：打开 / 换模式时回到上次的滚动位置；滚动时 400ms 防抖记下
   useEffect(() => {
@@ -256,7 +334,6 @@ function Editor() {
   const onScroll = () => { clearTimeout(posTimer.current); posTimer.current = setTimeout(savePos, 400); };
   useEffect(() => () => { clearTimeout(posTimer.current); savePos(); }, [path, reading]);
 
-  // 打开后定位：从搜索点进来的滚到命中处，从 [[x#标题]] 点进来的滚到标题
   const goHeading = (i: number) => {
     const h = ntOutline(text.value)[i];
     if (!h) return;
@@ -291,7 +368,6 @@ function Editor() {
     });
   }, [pendingReveal.value, path]);
 
-  // 图片加载失败：error 不冒泡，在捕获阶段接（不写内联 onerror）。外链多半是过期的签名地址，只报域名
   useEffect(() => {
     const box = viewRef.current;
     if (!box) return;
@@ -333,7 +409,6 @@ function Editor() {
   };
   const applyEdit = (ta: HTMLTextAreaElement, edit: Exclude<TextEdit, { noop: true }>) => {
     ta.setSelectionRange(edit.from, edit.to);
-    // execCommand 走浏览器自己的编辑栈，⌘Z 撤销还能用；不支持时退回 setRangeText
     let done = false;
     try { done = edit.text ? document.execCommand("insertText", false, edit.text) : edit.from === edit.to || document.execCommand("delete"); } catch { done = false; }
     if (!done) ta.setRangeText(edit.text, edit.from, edit.to, "end");
@@ -358,13 +433,20 @@ function Editor() {
   return (
     <>
       <div class="nt-bar">
-        <button type="button" class="nx-btn sm ghost nt-back" onClick={() => { savePos(); if (dirty()) void saveNote(); mobileView.value = "list"; }}>‹ {t("笔记")}</button>
-        <span class="nt-path mono" title={path}>{ntRelOf(f)}.md</span>
+        <button type="button" class="nx-btn sm ghost nt-back" onClick={() => { savePos(); if (dirty()) void saveNote({ auto: true }); mobileView.value = "list"; }}>‹ {t("笔记")}</button>
+        <span class="nt-path mono" title={path}>
+          {relDir && <span class="nt-path-dir">{relDir}</span>}
+          <span class="nt-path-name">{relName}</span>
+        </span>
         <span class="nx-spacer" />
-        <StatusPill />
-        <button type="button" class="nx-btn sm ghost" data-on={pinned ? "true" : undefined} title={pinned ? t("取消收藏") : t("收藏")} aria-pressed={pinned} onClick={() => void togglePin()}>{pinned ? "★" : "☆"}</button>
+        <button type="button" class="nx-icon-btn nt-pin-btn" data-on={pinned ? "true" : undefined} title={pinned ? t("取消收藏") : t("收藏")} aria-label={pinned ? t("取消收藏") : t("收藏")} aria-pressed={pinned} onClick={() => void togglePin()}>
+          <Ic d={IC_STAR} size={15} fill={pinned} />
+        </button>
         <span class="nt-outline-wrap">
-          <button type="button" class="nx-btn sm ghost" aria-expanded={outline} aria-haspopup="true" onClick={(e) => { e.stopPropagation(); setOutline(!outline); }}>{t("大纲")}</button>
+          <button type="button" class="nx-btn sm ghost nt-outline-btn" data-on={outline ? "true" : undefined} aria-expanded={outline} aria-haspopup="true" onClick={(e) => { e.stopPropagation(); setOutline(!outline); }}>
+            <Ic d={IC_OUTLINE} size={14} />
+            <span>{t("大纲")}</span>
+          </button>
           {outline && (
             <div class="nt-outline" role="menu">
               {heads.length ? heads.map((h, i) => <button key={i} type="button" role="menuitem" class="nt-ol-item" style={`padding-left:${8 + (h.level - 1) * 12}px`} onClick={() => { setOutline(false); goHeading(i); }}>{h.text || t("（空标题）")}</button>)
@@ -372,11 +454,16 @@ function Editor() {
             </div>
           )}
         </span>
-        <div class="nx-segctl" role="group" aria-label={t("视图")}>
+        <div class="nx-segctl nt-mode-seg" role="group" aria-label={t("视图")}>
           <button type="button" data-on={reading ? "true" : undefined} aria-pressed={reading} title={t("阅读（⌘E 切换）")} onClick={() => { savePos(); setMode("view"); }}>{t("阅读")}</button>
           <button type="button" data-on={!reading ? "true" : undefined} aria-pressed={!reading} title={t("编辑（⌘E 切换）")} onClick={() => { savePos(); setMode("edit"); }}>{t("编辑")}</button>
         </div>
-        <button type="button" class="nx-btn sm primary" disabled={!dirty() || !!conflict.value || saving.value} title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("保存 ⌘S")}</button>
+        <span class="nt-save-slot">
+          <StatusPill />
+          {canSave && (
+            <button type="button" class="nx-btn sm nt-save-btn nt-save-ready" title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("立即保存 ⌘S")}</button>
+          )}
+        </span>
       </div>
       <ConflictBanner />
       {missing && (
@@ -384,9 +471,9 @@ function Editor() {
           <span class="nt-banner-msg">{t("还没有「{0}」这篇笔记，现在新建？", missing)}</span>
           <span class="nt-banner-actions">
             <button type="button" class="nx-btn sm primary" onClick={async () => {
-              const target = missing, slash = target.lastIndexOf("/");
+              const target = missing, slashIdx = target.lastIndexOf("/");
               setMissing(null);
-              await createNote(target.slice(slash + 1), slash < 0 ? f.dir || "notes" : target.slice(0, slash));
+              await createNote(target.slice(slashIdx + 1), slashIdx < 0 ? f.dir || "notes" : target.slice(0, slashIdx));
             }}>{t("新建")}</button>
             <button type="button" class="nx-btn sm ghost" onClick={() => setMissing(null)}>{t("取消")}</button>
           </span>
@@ -394,13 +481,17 @@ function Editor() {
       )}
       {reading ? (
         <div class="nt-view" ref={viewRef} onScroll={onScroll} onClick={onViewClick} onChange={onViewChange}>
-          {/* html 由 ntRender 产出：先 esc 全文再组装，链接只放行 http(s) 与 daemon 自己的笔记 / 图片地址 */}
-          <article class="nt-doc" dangerouslySetInnerHTML={{ __html: html }} />
-          <Backlinks />
+          <div class="nt-paper">
+            {/* html 由 ntRender 产出：先 esc 全文再组装，链接只放行 http(s) 与 daemon 自己的笔记 / 图片地址 */}
+            <article class="nt-doc" dangerouslySetInnerHTML={{ __html: html }} />
+            <Backlinks />
+          </div>
         </div>
       ) : (
-        <textarea ref={taRef} class="nt-text mono" value={body} spellcheck={false} aria-label={t("笔记内容")} placeholder={t("# 选一个文件，或新建")}
-          onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} onKeyDown={onKey} onScroll={onScroll} />
+        <div class="nt-edit-wrap">
+          <textarea ref={taRef} class="nt-text mono" value={body} spellcheck={false} aria-label={t("笔记内容")} placeholder={t("# 选一个文件，或新建")}
+            onInput={(e) => setText((e.target as HTMLTextAreaElement).value)} onKeyDown={onKey} onScroll={onScroll} />
+        </div>
       )}
       {img && (
         <div class="nx-overlay nt-lightbox" role="dialog" aria-modal="true" aria-label={t("查看图片")} onClick={() => setImg(null)}>
@@ -416,7 +507,6 @@ export function NotesPage() {
   const [q, setQ] = useState(query.value);
   const r = route.value, root = String(daemonState.value?.vaultRoot || "");
 
-  // 首屏：列表 + 收藏 / 最近；之后打开地址里的那篇，没有就回到上次那篇（静默：文件已不在不弹提示）
   const booted = useRef(false);
   useEffect(() => { void Promise.all([loadList(), loadPrefs()]); }, []);
   useEffect(() => {
@@ -426,7 +516,6 @@ export function NotesPage() {
     if (target) openFromRoute(target);
     else if (!sel.value && !opening.value && prefs.value.recent[0]) void openNote(prefs.value.recent[0].path, { quiet: true, replace: true });
   }, [root, listLoaded.value]);
-  // 后退 / 前进 / 别处深链：地址里的 path（或兼容旧 item）变了就跟着开
   useEffect(() => {
     if (!booted.current) return;
     const target = r.path || r.item;
@@ -436,18 +525,22 @@ export function NotesPage() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && k === "s") { e.preventDefault(); void saveNote(); }
+      if ((e.metaKey || e.ctrlKey) && k === "s") {
+        e.preventDefault();
+        if (!sel.value) return;
+        if (conflict.value) { toast(t("有冲突，请先在上方横幅处理"), "bad"); return; }
+        if (!dirty()) { if (!saving.value) toast(t("已是最新")); return; }
+        void saveNote();
+      }
       else if ((e.metaKey || e.ctrlKey) && k === "e" && sel.value) { e.preventDefault(); setMode(mode.value === "view" ? "edit" : "view"); }
     };
-    // 关页面 / 切到后台：草稿立刻落本机，能存的顺手存掉（存不上下次打开会从草稿接上）
-    const onHide = () => { keepDraft(); if (document.hidden && dirty()) void saveNote(); };
+    const onHide = () => { keepDraft(); if (document.hidden && dirty()) void saveNote({ auto: true }); };
     addEventListener("keydown", onKey);
     addEventListener("pagehide", onHide);
     document.addEventListener("visibilitychange", onHide);
     return () => {
       removeEventListener("keydown", onKey); removeEventListener("pagehide", onHide); document.removeEventListener("visibilitychange", onHide);
-      // 离开笔记 tab：没存的先存（同旧 web 的 hide）
-      keepDraft(); if (dirty()) void saveNote();
+      keepDraft(); if (dirty()) void saveNote({ auto: true });
     };
   }, []);
 
@@ -456,24 +549,33 @@ export function NotesPage() {
       <aside class="nt-side">
         <div class="nt-side-head">
           <h1>{t("笔记")}</h1>
-          <span class="nx-spacer" />
-          <button type="button" class="nx-btn sm ghost" title={t("记一条到今天的 Ownward 流水（不进日报）")} onClick={() => setForm(form === "quick" ? "" : "quick")}>{t("随手记")}</button>
-          <button type="button" class="nx-btn sm ghost" onClick={() => setForm(form === "new" ? "" : "new")}>{t("新建")}</button>
-          <button type="button" class="nx-icon-btn" title={t("刷新")} aria-label={t("刷新")} onClick={() => { void loadList(); void loadPrefs(); }}>↻</button>
+          <div class="nt-side-acts">
+            <button type="button" class="nx-btn sm ghost" data-on={form === "quick" ? "true" : undefined} title={t("记一条到今天的 Ownward 流水（不进日报）")} onClick={() => setForm(form === "quick" ? "" : "quick")}>{t("随手记")}</button>
+            <button type="button" class="nx-btn sm" data-on={form === "new" ? "true" : undefined} onClick={() => setForm(form === "new" ? "" : "new")}>{t("新建")}</button>
+            <button type="button" class="nx-icon-btn nt-refresh-btn" title={t("刷新")} aria-label={t("刷新")} onClick={() => { void loadList(); void loadPrefs(); }}>
+              <Ic d={IC_REFRESH} size={15} />
+            </button>
+          </div>
         </div>
         {form && <SideForm key={form} kind={form} onDone={() => setForm("")} />}
-        <input class="nx-search nt-q" type="search" value={q} placeholder={t("搜索笔记名或正文")} aria-label={t("搜索笔记")} spellcheck={false} autocomplete="off" enterkeyhint="search"
-          onInput={(e) => { const v = (e.target as HTMLInputElement).value; setQ(v); if (!(e as InputEvent).isComposing) setQuery(v); }}
-          onCompositionEnd={(e) => setQuery((e.target as HTMLInputElement).value)}
-          onKeyDown={(e) => {
-            if (e.isComposing) return;
-            if (e.key === "Escape" && q) { e.preventDefault(); setQ(""); setQuery(""); }
-            else if (e.key === "Enter") {
-              e.preventDefault();
-              const first = nameMatches(files.value, query.value)[0] || search.value?.hits[0];
-              if (first) void openNote(first.path, { reveal: query.value.split(/\s+/)[0] || "" });
-            }
-          }} />
+        <label class="nt-search-box">
+          <Ic d={IC_SEARCH} size={14} cls="nt-search-ic" />
+          <input class="nx-search nt-q" type="search" value={q} placeholder={t("搜索笔记名或正文")} aria-label={t("搜索笔记")} spellcheck={false} autocomplete="off" enterkeyhint="search"
+            onInput={(e) => { const v = (e.target as HTMLInputElement).value; setQ(v); if (!(e as InputEvent).isComposing) setQuery(v); }}
+            onCompositionEnd={(e) => setQuery((e.target as HTMLInputElement).value)}
+            onKeyDown={(e) => {
+              if (e.isComposing) return;
+              if (e.key === "Escape" && q) { e.preventDefault(); setQ(""); setQuery(""); }
+              else if (e.key === "Enter") {
+                e.preventDefault();
+                const first = nameMatches(files.value, query.value)[0] || search.value?.hits[0];
+                if (first) void openNote(first.path, { reveal: query.value.split(/\s+/)[0] || "" });
+              }
+            }} />
+          {q && (
+            <button type="button" class="nt-search-clear" aria-label={t("清空搜索")} onClick={() => { setQ(""); setQuery(""); }}>×</button>
+          )}
+        </label>
         <div class="nt-tree"><Side /></div>
       </aside>
       <section class="nt-main">

@@ -3,7 +3,8 @@ import { judgeCommand, realCommandDeps } from "../command-report.ts";
 import { dispatchTask, loadTasks, updateTask, type WorkTask } from "../dispatch.ts";
 import { notify } from "../notify.ts";
 import { getRole } from "../roles.ts";
-import { cfg, DATA, expandHome, log } from "../util.ts";
+import { findFreshDraftForShift, type ReportDraftDetail } from "../report-drafts.ts";
+import { cfg, DATA, expandHome, log, workbenchUrl } from "../util.ts";
 import {
   applyFailureBackoff,
   CATCH_UP_WINDOW_MS,
@@ -69,6 +70,7 @@ export interface ShiftExecutionHandle {
 
 export interface ShiftServiceDeps {
   root?: string;
+  runsRoot?: string;
   now?: () => number;
   tasks?: () => WorkTask[];
   contextTokensOf?: (taskId: string) => number;
@@ -77,13 +79,15 @@ export interface ShiftServiceDeps {
   inspectOutcome?: (taskId: string, mutationId: string, ageMs: number) => Promise<{ done: boolean; ok?: boolean; summary?: string; error?: string }>;
   postMain?: (text: string) => Promise<void>;
   announce?: (title: string, body: string, isError: boolean) => Promise<void>;
+  sendDraftCard?: (draft: ReportDraftDetail, job: ShiftJob) => Promise<void>;
 }
 
 const optStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 
-function defaultDeps(root = DATA): Required<ShiftServiceDeps> {
+function defaultDeps(root = DATA, runsRoot?: string): Required<Omit<ShiftServiceDeps, "runsRoot">> & { runsRoot?: string } {
   return {
     root,
+    ...(runsRoot ? { runsRoot } : {}),
     now: () => Date.now(),
     tasks: loadTasks,
     contextTokensOf: (taskId: string) => {
@@ -139,18 +143,29 @@ function defaultDeps(root = DATA): Required<ShiftServiceDeps> {
         key: `shift:${title}`,
       });
     },
+    sendDraftCard: async (draft) => {
+      const { sendReportDraftCard } = await import("../lark-cards.ts");
+      await sendReportDraftCard({
+        jobId: draft.jobId,
+        date: draft.date,
+        title: draft.title,
+        diffSummary: draft.diffSummary,
+        preview: draft.preview,
+        docUrl: draft.docUrl,
+      });
+    },
   };
 }
 
 export class ShiftService {
-  private readonly deps: Required<ShiftServiceDeps>;
+  private readonly deps: Required<Omit<ShiftServiceDeps, "runsRoot">> & { runsRoot?: string };
   private timer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   private tickPromise: Promise<number> | null = null;
   private readonly activeMutations = new Map<string, string>();
 
   constructor(deps: ShiftServiceDeps = {}) {
-    const base = defaultDeps(deps.root ?? DATA);
+    const base = defaultDeps(deps.root ?? DATA, deps.runsRoot);
     this.deps = { ...base, ...deps, root: deps.root ?? base.root };
   }
 
@@ -547,6 +562,24 @@ export class ShiftService {
       }
       if (job.delivery === "announce") {
         if (!isErr && isSilentAck(text)) return;
+        // 若本轮正常落盘了待审报告草稿（如 work-daily-curator 日会周表草稿），飞书直发带正文预览与「在 App 打开」的卡片
+        if (!isErr && !finished.manual) {
+          const runStartMs = Date.parse(finished.runAt) || this.deps.now();
+          const draft = findFreshDraftForShift(job.id, runStartMs, {
+            dataRoot: this.deps.root,
+            ...(this.deps.runsRoot ? { runsRoot: this.deps.runsRoot } : {}),
+          });
+          if (draft) {
+            await this.deps.sendDraftCard(draft, job);
+            const draftParam = encodeURIComponent(`${draft.jobId}:${draft.date}`);
+            const link = workbenchUrl(`/?tab=today&draft=${draftParam}`);
+            await this.deps.announce(draft.title, `${draft.diffSummary ? `${draft.diffSummary}\n` : ""}${draft.preview.slice(0, 400)}`, false);
+            await this.deps.postMain(
+              `### 📋 ${draft.title}\n${draft.diffSummary ? `> ${draft.diffSummary}\n\n` : ""}${draft.preview.slice(0, 800)}\n\n[在今日页预览并确认写入](${link})`,
+            );
+            return;
+          }
+        }
         await this.deps.announce(`Shift · ${job.name}`, text, isErr);
         await this.deps.postMain(`### ${isErr ? "⚠️ 定时异常" : "🔔 定时播报"} · ${job.name}\n${text}`);
         return;

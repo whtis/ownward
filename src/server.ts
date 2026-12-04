@@ -22,6 +22,7 @@ import { onboardingProgress, startOnboardingImports } from "./onboarding.ts";
 import { routeConfig } from "./config/routes.ts";
 import { routeSkills } from "./skills/routes.ts";
 import { routeShifts } from "./shift/routes.ts";
+import { routeReportDrafts } from "./report-drafts.ts";
 import { routePlugins } from "./plugins/loader.ts";
 import { routePortfolio } from "./portfolio/index.ts";
 import { highRiskMode, type HighRiskMode } from "./approval.ts";
@@ -388,6 +389,61 @@ export function humanWriteDenial(req: Request, opts: { tokenAuthed: boolean }): 
   return null;
 }
 
+const SHARE_ROUTE_RE = /^\/share\/([A-Za-z0-9_-]{20,64})(?:\/(.*))?$/;
+const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#333;text-align:center}h1{font-size:18px;margin-bottom:8px}p{color:#666;font-size:14px;line-height:1.6}</style><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台重新生成或联系分享者。</p>`;
+
+function requestPublicOrigin(req: Request, url: URL): string {
+  const host = (req.headers.get("host") || "").trim();
+  const xfProto = (req.headers.get("x-forwarded-proto") || "").split(",")[0]?.trim();
+  if (host && (xfProto === "https" || xfProto === "http")) return `${xfProto}://${host}`;
+  if (host) return `${url.protocol}//${host}`;
+  return url.origin;
+}
+
+async function tryServeShareRoute(
+  req: Request,
+  url: URL,
+  opts: { authed: boolean; isLocal: boolean; authKey?: string; onNotFound?: () => void },
+): Promise<Response | null> {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  const m = url.pathname.match(SHARE_ROUTE_RE);
+  if (!m) return null;
+  const token = m[1]!;
+  const subPath = m[2];
+  const { resolveShareRequest } = await import("./share.ts");
+  const resolved = resolveShareRequest(token, subPath, {
+    authed: opts.authed,
+    requestOrigin: requestPublicOrigin(req, url),
+  });
+  if (resolved.kind === "auth-required") return null;
+  if (resolved.kind === "expired") {
+    return new Response(req.method === "HEAD" ? null : SHARE_EXPIRED_HTML, {
+      status: 410,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+  if (resolved.kind === "not-found") {
+    opts.onNotFound?.();
+    return new Response("not found", {
+      status: 404,
+      headers: { "X-Robots-Tag": "noindex, nofollow" },
+    });
+  }
+  const headers: Record<string, string> = {
+    "Content-Type": resolved.mime,
+    "Cache-Control": "private, no-cache",
+    "X-Robots-Tag": "noindex, nofollow",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  };
+  if (resolved.csp) headers["Content-Security-Policy"] = resolved.csp;
+  return new Response(req.method === "HEAD" ? null : resolved.bin, { headers });
+}
+
 export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 4517 }: { webDist?: string; port?: number } = {}) {
   const listenAll = cfg.dashboard?.listen === "all";
   const apiToken = listenAll ? loadApiToken() : "";
@@ -447,6 +503,8 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             return new Response("csrf blocked", { status: 403 });
           }
         }
+        const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true });
+        if (shareResp) return shareResp;
       }
 
       let tokenAuthed = false;   // 远程模式下带对了 token：人工写接口认它（移动端走 Bearer）
@@ -459,6 +517,10 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         const isLocal = isTrustedLocalDirectRequest(req, ip, port);
         if (isLocal && req.method !== "GET" && req.method !== "HEAD" && !isAllowedLocalOrigin(req.headers.get("origin"), port)) {
           return new Response("csrf blocked", { status: 403 });
+        }
+        if (isLocal) {
+          const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true });
+          if (shareResp) return shareResp;
         }
         if (!isLocal) {
           const authKey = remoteRateLimitKey(ip, req.headers.get("x-forwarded-for"));
@@ -475,6 +537,16 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
           const cookieTok = (req.headers.get("cookie") || "").match(/(?:^|;\s*)ownward_token=([A-Za-z0-9]+)/)?.[1] || "";
           const bearer = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
           const authed = tokenEq(bearer, apiToken) || tokenEq(cookieTok, apiToken);
+          // /share/<token>：高熵随机链接（visibility=link）允许免登只读访问，auth 级回退走下方标准登录鉴权；404 记入限速防爆破
+          if (SHARE_ROUTE_RE.test(p) && (req.method === "GET" || req.method === "HEAD")) {
+            const shareResp = await tryServeShareRoute(req, url, {
+              authed,
+              isLocal: false,
+              authKey,
+              onNotFound: () => authFail(authKey),
+            });
+            if (shareResp) return shareResp;
+          }
           if (!authed) {
             // 浏览器引导:?token=xxx 验证通过 → 换 HttpOnly cookie → 跳回干净 URL(令牌不留在地址栏)
             const qt = url.searchParams.get("token") || "";
@@ -618,6 +690,28 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         humanWriteDenial: () => humanWriteDenial(req, { tokenAuthed }),
       });
       if (shiftsResponse) return shiftsResponse;
+      const reportDraftsResponse = await routeReportDrafts(req, url, {
+        humanWriteDenial: () => humanWriteDenial(req, { tokenAuthed }),
+        onChanged: () => broadcastInbox("report-drafts"),
+      });
+      if (reportDraftsResponse) return reportDraftsResponse;
+      if (req.method === "GET" && p === "/api/shares") {
+        const { listShares } = await import("./share.ts");
+        return json({ ok: true, shares: listShares({ includeExpired: url.searchParams.get("all") === "1" }) });
+      }
+      const shareDelM = req.method === "DELETE" ? p.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,64})$/) : null;
+      if (shareDelM) {
+        const why = humanWriteDenial(req, { tokenAuthed });
+        if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+        const { deleteShare } = await import("./share.ts");
+        const ok = deleteShare(shareDelM[1]!);
+        return json(ok ? { ok: true, msg: "分享已撤销" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
+      }
+      if (req.method === "GET" && p === "/api/git-hygiene") {
+        const { scanGitHygiene } = await import("./git-hygiene.ts");
+        const report = await scanGitHygiene();
+        return json({ ok: true, report });
+      }
       const pluginsResponse = await routePlugins(req, url);
       if (pluginsResponse) return pluginsResponse;
       const portfolioResponse = await routePortfolio(req, url);
@@ -662,6 +756,10 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         const { action, incidentId } = await req.json() as { action: string; incidentId?: unknown };
         if (action === "triage") { runTriage().then(() => { broadcast("state", stateSnapshot()); broadcastInbox("triage"); }).catch((e) => log(`triage action: ${e}`)); return json({ ok: true, msg: "triage 已触发" }); }
         if (action === "heartbeat") { runHeartbeat().then(() => { broadcast("state", stateSnapshot()); broadcastInbox("heartbeat"); }).catch((e) => log(`heartbeat action: ${e}`)); return json({ ok: true, msg: "heartbeat 已触发" }); }
+        if (action === "git-hygiene") {
+          import("./git-hygiene.ts").then((m) => m.runGitHygieneCheck({ force: true })).then(() => { broadcast("state", stateSnapshot()); broadcastInbox("git-hygiene"); }).catch((e) => log(`git-hygiene action: ${e}`));
+          return json({ ok: true, msg: "Git 清理巡检已触发" });
+        }
         if (action === "breaker-reset") {
           // 恢复熔断必须只走人工入口：/api/action 不在 isHumanOnlyRoute 白名单里，
           // 不单独校验的话 agent 能 curl 自己把闸打开（/api/actions/choose 已有这道门）。

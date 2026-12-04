@@ -2,7 +2,7 @@
 // W6（DESIGN.md §7「今日页」）：今日页是「当天的切面」——左栏 需要你（与工作页同一份数据：workItems 的 needs-you 代表条 + pending Decision）
 // → 待你审的草稿（同一 routine 只留最新一张）→ 助理观察；右栏 日程 → 项目（只列有动静的）→ 今天已收口（当天 done 的工作项）。
 // 行动项 / 预制草稿 / 货架 / Routine 这几段是 旧 web/today.js 的原样移植（移动端 TodayModel.kt / .swift 同一张表，别随手改口径）。
-import type { ActionView, DecisionView, MeetingView, ProactiveRuleView, RoutineCard, ShelfItemView, StewardView, WorkItem } from "../types.ts";
+import type { ActionView, DecisionView, MeetingView, ProactiveRuleView, RoutineCard, ShelfItemView, StewardView, TodayShiftView, WorkItem } from "../types.ts";
 import { clipTitle, needsYouWork } from "../work/list-model.ts";
 import { assistantName } from "../state/assistant-name.ts";
 
@@ -423,4 +423,131 @@ export function tzCity(tz: string | undefined, zh: boolean): string {
   const seg = String(tz || "").split("/").pop() || "";
   if (!seg) return "";
   return (zh && TZ_CITY_ZH[seg]) || seg.replace(/_/g, " ");
+}
+
+/* ---------------- 今日 · 生效定时任务 ---------------- */
+
+export type ShiftStatusKey = "running" | "error" | "done-today" | "ok" | "idle";
+export type ActiveShiftRow = {
+  id: string;
+  name: string;
+  roleName: string;
+  status: ShiftStatusKey;
+  statusLabel: string;
+  whenLabel: string;
+  scheduleLabel: string;
+  scheduleArgs: (string | number)[];
+  summary: string;
+  nextLabel: string;
+  taskId: string;
+  lastAt: number;
+  nextRunAtMs: number | null;
+};
+
+function cleanOneLine(raw: string | undefined, max = 56): string {
+  if (!raw) return "";
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line
+      .replace(/^\s*(?:#{1,6}\s+|[-*•]\s+|\d+\.\s+|>\s*)+/, "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (t) return clip(t, max);
+  }
+  return "";
+}
+
+function shiftScheduleParts(s: TodayShiftView["schedule"]): { label: string; args: (string | number)[] } {
+  if (s.kind === "every") {
+    const ms = Number(s.everyMs) || 0;
+    if (ms >= 3_600_000) return { label: "每 {0} 小时", args: [Math.max(1, Math.round(ms / 3_600_000))] };
+    return { label: "每 {0} 分钟", args: [Math.max(1, Math.round(ms / 60_000))] };
+  }
+  if (s.kind === "at") return { label: "单次定时", args: [] };
+  if (s.kind === "dates") return { label: "指定日期", args: [] };
+  const parts = String(s.expr || "").trim().split(/\s+/);
+  if (parts.length === 5 && /^\d{1,2}$/.test(parts[0]!) && /^\d{1,2}$/.test(parts[1]!) && parts[2] === "*" && parts[3] === "*") {
+    const hhmm = `${parts[1]!.padStart(2, "0")}:${parts[0]!.padStart(2, "0")}`;
+    const dow = parts[4]!;
+    if (dow === "*") return { label: "每天 {0}", args: [hhmm] };
+    if (dow === "1-5") return { label: "工作日 {0}", args: [hhmm] };
+    if (dow === "0,6" || dow === "6,0") return { label: "周末 {0}", args: [hhmm] };
+  }
+  return { label: s.expr || "cron", args: [] };
+}
+
+const SHIFT_PRIORITY: Record<ShiftStatusKey, number> = {
+  running: 0,
+  error: 1,
+  "done-today": 2,
+  ok: 3,
+  idle: 4,
+};
+
+/** 仅保留当前生效（enabled=true）的 Shift 定时任务，并附带完成状态、摘要与可直达的最近任务 ID */
+export function activeShiftRows(
+  shifts: readonly TodayShiftView[] | null | undefined,
+  now: number,
+  dateOf: (ms: number) => string,
+  timeOf: (ms: number) => string,
+): ActiveShiftRow[] {
+  const todayStr = dateOf(now);
+  const out: ActiveShiftRow[] = [];
+  for (const s of shifts || []) {
+    if (!s.enabled) continue;
+    const runs = Array.isArray(s.recentRuns) ? s.recentRuns : [];
+    const latestRun = runs.length ? runs[runs.length - 1] : undefined;
+    const latestTaskRun = [...runs].reverse().find((r) => !!r.taskId);
+    const running = !!s.state?.runningAtMs || !!s.state?.runningTaskId || latestRun?.status === "running";
+    const taskId = s.state?.runningTaskId || latestTaskRun?.taskId || "";
+    const lastAt = Number(s.state?.lastRunAtMs) || (latestRun ? (Date.parse(latestRun.endedAt || latestRun.runAt) || 0) : 0);
+    const ranToday = lastAt > 0 && dateOf(lastAt) === todayStr;
+    const isErr = !running && (s.state?.lastStatus === "error" || latestRun?.status === "error");
+
+    let status: ShiftStatusKey = "idle";
+    let statusLabel = "待运行";
+    if (running) { status = "running"; statusLabel = "运行中"; }
+    else if (isErr) { status = "error"; statusLabel = "执行失败"; }
+    else if (ranToday) { status = "done-today"; statusLabel = "今日已完成"; }
+    else if (lastAt > 0) { status = "ok"; statusLabel = "上次成功"; }
+
+    const nextMs = typeof s.state?.nextRunAtMs === "number" && Number.isFinite(s.state.nextRunAtMs) ? s.state.nextRunAtMs : null;
+    const nextLabel = nextMs ? (dateOf(nextMs) === todayStr ? timeOf(nextMs) : `${dateOf(nextMs).slice(5)} ${timeOf(nextMs)}`) : "";
+    const whenLabel = running
+      ? "运行中"
+      : lastAt > 0
+        ? (ranToday ? timeOf(lastAt) : dateOf(lastAt).slice(5))
+        : nextMs
+          ? (dateOf(nextMs) === todayStr ? timeOf(nextMs) : dateOf(nextMs).slice(5))
+          : "待跑";
+
+    const sched = shiftScheduleParts(s.schedule);
+    const summary = isErr
+      ? cleanOneLine(s.state?.lastError || latestRun?.error || "执行异常", 56)
+      : cleanOneLine(latestRun?.summary, 56);
+
+    out.push({
+      id: s.id,
+      name: s.name || s.id,
+      roleName: s.roleName || (s.roleId && s.roleId !== "none" ? s.roleId : ""),
+      status,
+      statusLabel,
+      whenLabel,
+      scheduleLabel: sched.label,
+      scheduleArgs: sched.args,
+      summary,
+      nextLabel,
+      taskId,
+      lastAt,
+      nextRunAtMs: nextMs,
+    });
+  }
+  return out.sort(
+    (a, b) =>
+      SHIFT_PRIORITY[a.status] - SHIFT_PRIORITY[b.status]
+      || b.lastAt - a.lastAt
+      || (a.nextRunAtMs ?? Infinity) - (b.nextRunAtMs ?? Infinity)
+      || a.name.localeCompare(b.name),
+  );
 }

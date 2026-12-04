@@ -45,6 +45,7 @@ const VIEWS_FIXTURE = () => ({
           columns: [
             { key: "underlying", label: "标的", path: "underlying", subPath: "name", align: "left", format: "text" },
             { key: "mv", label: "合并市值 (USD)", path: "marketValueUsd", align: "right", format: "usd" },
+            { key: "weight", label: "仓位占比", path: "weightPct", align: "right", format: "percent" },
           ],
         },
       ],
@@ -80,6 +81,18 @@ const PORTFOLIO_FIXTURE = {
       equityQuantity: 1000,
       optionContracts: 2,
       brokers: ["ibkr", "longbridge"],
+      legs: [],
+    },
+    {
+      underlying: "DRAM",
+      name: "Roundhill Memory ETF",
+      market: "US",
+      marketValueUsd: 1500,
+      weightPct: 0.56,
+      unrealizedPnlUsd: -300,
+      equityQuantity: 13,
+      optionContracts: 0,
+      brokers: ["longbridge"],
       legs: [],
     },
   ],
@@ -206,6 +219,8 @@ test("插件中心「已安装」展示渠道/连接器/本地插件与检查器
 
   expect(root.textContent).toContain("NVDA.US");
   expect(root.textContent).toContain("$150,000.00");
+  expect(root.textContent).toContain("56.0%");
+  expect(root.textContent).toContain("0.6%");
 
   // 点击「固定到左侧栏」后，全局 pinnedViews 信号同步更新
   expect(pinnedViews.value).toEqual([]);

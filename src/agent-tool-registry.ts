@@ -125,6 +125,8 @@ export const AGENT_TOOL_MODULES: readonly string[] = [
   "./delegation.ts",
   "./orchestrator/tools.ts",
   "./shift/mcp-tools.ts",
+  "./share.ts",
+  "./git-hygiene.ts",
   "./plugins/mcp-gateway-tools.ts",
   "./portfolio/index.ts",
 ];

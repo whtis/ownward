@@ -3,6 +3,54 @@
 // 按钮触发首格内联开卡框；下方按「待拍板 > 异常 > 进行中 > 未读新结论」置顶与最近活跃倒序排列事卡，
 // 已收口委托折入可展开分组；点任意卡片展开看完整多轮记录，点「接着说」在卡内原地展开回复框。
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+
+private let pickTargetNew = "__new__"
+
+private struct AssistantDraftAttachments {
+    var images: [PendingImage] = []
+    var uploadScope: String? = nil
+    var uploads: [AssistantUpload] = []
+    var uploadingCount: Int = 0
+
+    var hasAny: Bool { !images.isEmpty || !uploads.isEmpty }
+    var totalUploadBytes: Int64 { uploads.reduce(0) { $0 + $1.bytes } }
+}
+
+private enum FileReadOutcome: Sendable {
+    case ok(name: String, data: Data)
+    case fail(String)
+}
+
+private func readFileForUpload(url: URL, existingTotalBytes: Int64) async -> FileReadOutcome {
+    await Task.detached(priority: .userInitiated) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "upload" : url.lastPathComponent
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            if Int64(size) > UploadLimits.maxBytes {
+                return .fail(tr("「\(name)」超过 25MB 上限", "\"\(name)\" exceeds the 25MB limit"))
+            }
+            if existingTotalBytes + Int64(size) > UploadLimits.maxTotalBytes {
+                return .fail(tr("附件合计不能超过 100MB", "Total attachments cannot exceed 100MB"))
+            }
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            return .fail(tr("无法读取「\(name)」", "Couldn't read \"\(name)\""))
+        }
+        if data.isEmpty {
+            return .fail(tr("「\(name)」是空文件", "\"\(name)\" is empty"))
+        }
+        if Int64(data.count) > UploadLimits.maxBytes {
+            return .fail(tr("「\(name)」超过 25MB 上限", "\"\(name)\" exceeds the 25MB limit"))
+        }
+        if existingTotalBytes + Int64(data.count) > UploadLimits.maxTotalBytes {
+            return .fail(tr("附件合计不能超过 100MB", "Total attachments cannot exceed 100MB"))
+        }
+        return .ok(name: name, data: data)
+    }.value
+}
 
 @MainActor @Observable
 final class AssistantStore {
@@ -71,16 +119,55 @@ final class AssistantStore {
         return busy ? .milliseconds(1500) : .seconds(10)
     }
 
-    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil) async -> Bool {
+    func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) async -> Bool {
         sending = true
         defer { sending = false }
         do {
-            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine)
+            let r = try await client.assistantSend(text: text, clientMutationId: cid, resendOf: resendOf, threadId: threadId, engine: engine, images: images, uploadScope: uploadScope)
             if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
             Haptics.success()
             await refresh()
             return true
         } catch { notice = error.userMessage; Haptics.error(); return false }
+    }
+
+    func uploadFile(scope: String, url: URL, existingCount: Int, existingTotalBytes: Int64) async -> AssistantUpload? {
+        if existingCount >= UploadLimits.maxFiles {
+            notice = tr("一次最多附带 \(String(UploadLimits.maxFiles)) 个文件", "Up to \(String(UploadLimits.maxFiles)) files per message")
+            Haptics.error()
+            return nil
+        }
+        switch await readFileForUpload(url: url, existingTotalBytes: existingTotalBytes) {
+        case .fail(let msg):
+            notice = msg
+            Haptics.error()
+            return nil
+        case .ok(let name, let data):
+            do {
+                let res = try await client.uploadFile(scope: scope, name: name, data: data)
+                return AssistantUpload(name: res.name, bytes: res.bytes)
+            } catch {
+                notice = error.userMessage
+                Haptics.error()
+                return nil
+            }
+        }
+    }
+
+    func removeUpload(scope: String, name: String) async -> Bool {
+        do {
+            let r = try await client.removeUpload(scope: scope, name: name)
+            if !r.ok {
+                notice = r.msg.isEmpty ? tr("移除失败", "Failed to remove") : r.msg
+                Haptics.error()
+                return false
+            }
+            return true
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+            return false
+        }
     }
 
     func choose(askId: String, roleId: String) async {
@@ -145,12 +232,103 @@ struct AssistantView: View {
     @State private var scrolledToFocus = false
     @State private var newEngine: ActiveEngineSpec?
     @State private var replyEngines: [String: ActiveEngineSpec] = [:]
+    @State private var newAttachments = AssistantDraftAttachments()
+    @State private var replyAttachments: [String: AssistantDraftAttachments] = [:]
+    @State private var fileImporterPresented = false
+    @State private var fileImporterTarget: String? = nil
     @FocusState private var newFocused: Bool
     @FocusState private var replyFocused: Bool
 
     init(client: OwnwardClient, focusKey: String = "", isRootTab: Bool = false, openItem: @escaping (String) -> Void, openDispatch: @escaping () -> Void = {}, openNew: (() -> Void)? = nil) {
         self.client = client; self.focusKey = focusKey; self.isRootTab = isRootTab; self.openItem = openItem; self.openDispatch = openDispatch; self.openNew = openNew
         _store = State(initialValue: AssistantStore(client: client))
+    }
+
+    private func draft(for target: String) -> AssistantDraftAttachments {
+        target == pickTargetNew ? newAttachments : (replyAttachments[target] ?? AssistantDraftAttachments())
+    }
+
+    private func updateDraft(_ target: String, _ mutate: (inout AssistantDraftAttachments) -> Void) {
+        if target == pickTargetNew {
+            mutate(&newAttachments)
+        } else {
+            var next = replyAttachments[target] ?? AssistantDraftAttachments()
+            mutate(&next)
+            if !next.hasAny && next.uploadingCount == 0 && next.uploadScope == nil {
+                replyAttachments.removeValue(forKey: target)
+            } else {
+                replyAttachments[target] = next
+            }
+        }
+    }
+
+    private func handlePickedImages(_ target: String, items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        Task {
+            let room = max(0, ImageEncoder.maxImages - draft(for: target).images.count)
+            guard room > 0 else {
+                store.notice = tr("一条消息最多 \(String(ImageEncoder.maxImages)) 张图", "Up to \(String(ImageEncoder.maxImages)) images per message")
+                Haptics.error()
+                return
+            }
+            let chosen = Array(items.prefix(room))
+            let (loaded, failed) = await PendingImage.load(chosen)
+            if !loaded.isEmpty {
+                withOWAnimation(.snappy) {
+                    updateDraft(target) { d in
+                        d.images = Array((d.images + loaded).prefix(ImageEncoder.maxImages))
+                    }
+                }
+            }
+            if items.count > room {
+                store.notice = tr("最多附带 \(String(ImageEncoder.maxImages)) 张图，已取前 \(String(room)) 张", "Up to \(String(ImageEncoder.maxImages)) images; kept the first \(String(room))")
+            } else if failed > 0 {
+                store.notice = tr("有 \(String(failed)) 张图片读取或压缩失败（单张上限 5MB）", "\(String(failed)) image(s) couldn't be encoded (5MB max each)")
+                Haptics.error()
+            }
+        }
+    }
+
+    private func handlePickedFiles(_ target: String, urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let scope = draft(for: target).uploadScope ?? UploadLimits.newDraftScope()
+        updateDraft(target) { d in
+            d.uploadScope = scope
+            d.uploadingCount += urls.count
+        }
+        Task {
+            for url in urls {
+                let cur = draft(for: target)
+                let uploaded = await store.uploadFile(scope: scope, url: url, existingCount: cur.uploads.count, existingTotalBytes: cur.totalUploadBytes)
+                withOWAnimation(.snappy) {
+                    updateDraft(target) { d in
+                        if let uploaded {
+                            d.uploadScope = scope
+                            d.uploads.removeAll { $0.name == uploaded.name }
+                            d.uploads.append(uploaded)
+                        }
+                        d.uploadingCount = max(0, d.uploadingCount - 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeDraftImage(_ target: String, id: UUID) {
+        withOWAnimation(.snappy) {
+            updateDraft(target) { d in d.images.removeAll { $0.id == id } }
+        }
+    }
+
+    private func removeDraftUpload(_ target: String, name: String) {
+        guard let scope = draft(for: target).uploadScope else { return }
+        Task {
+            if await store.removeUpload(scope: scope, name: name) {
+                withOWAnimation(.snappy) {
+                    updateDraft(target) { d in d.uploads.removeAll { $0.name == name } }
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -219,20 +397,36 @@ struct AssistantView: View {
                             assistantName: store.assistantName,
                             enginePicker: DraftEnginePicker(client: client, selection: $newEngine),
                             text: $newText,
+                            attachments: newAttachments,
                             busy: store.sending,
                             canCollapse: !threads.isEmpty,
                             focused: $newFocused,
+                            onAddImages: { items in handlePickedImages(pickTargetNew, items: items) },
+                            onPickFiles: {
+                                fileImporterTarget = pickTargetNew
+                                fileImporterPresented = true
+                            },
+                            onRemoveImage: { id in removeDraftImage(pickTargetNew, id: id) },
+                            onRemoveUpload: { name in removeDraftUpload(pickTargetNew, name: name) },
                             onClose: {
                                 withOWAnimation(.snappy) { showNewCard = false }
                                 newFocused = false
                             },
                             onSend: {
                                 let t = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !t.isEmpty else { return }
+                                let att = newAttachments
+                                guard !t.isEmpty, att.uploadingCount == 0 else { return }
                                 Task {
-                                    if await store.send(t, cid: newCid, engine: newEngine) {
+                                    if await store.send(
+                                        t,
+                                        cid: newCid,
+                                        engine: newEngine,
+                                        images: att.images.map(\.payload),
+                                        uploadScope: att.uploads.isEmpty ? nil : att.uploadScope
+                                    ) {
                                         newEngine = nil
                                         newText = ""
+                                        newAttachments = AssistantDraftAttachments()
                                         newCid = mutationId()
                                         withOWAnimation(.snappy) {
                                             showNewCard = false
@@ -294,6 +488,7 @@ struct AssistantView: View {
                             let ids = threadDispatchedIds[g.key] ?? []
                             let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
                             AssistantCardShell(
+                                client: client,
                                 g: g, st: st, state: asThreadState(g, st, task: lookup),
                                 work: store.work,
                                 expanded: isExpanded(g),
@@ -305,7 +500,15 @@ struct AssistantView: View {
                                 store: store,
                                 enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                 replyText: $replyText,
+                                replyAttachments: replyAttachments[g.key] ?? AssistantDraftAttachments(),
                                 replyFocused: $replyFocused,
+                                onAddReplyImages: { items in handlePickedImages(g.key, items: items) },
+                                onPickReplyFiles: {
+                                    fileImporterTarget = g.key
+                                    fileImporterPresented = true
+                                },
+                                onRemoveReplyImage: { id in removeDraftImage(g.key, id: id) },
+                                onRemoveReplyUpload: { name in removeDraftUpload(g.key, name: name) },
                                 onToggleExpand: { pinOpen in
                                     let cur = isExpanded(g)
                                     let next = pinOpen ? true : !cur
@@ -338,10 +541,19 @@ struct AssistantView: View {
                                 },
                                 onSendReply: {
                                     let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    guard !t.isEmpty else { return }
+                                    let att = replyAttachments[g.key] ?? AssistantDraftAttachments()
+                                    guard (!t.isEmpty || att.hasAny), att.uploadingCount == 0 else { return }
                                     Task {
-                                        if await store.send(t, cid: replyCid, threadId: g.key, engine: replyEngines[g.key]) {
+                                        if await store.send(
+                                            t,
+                                            cid: replyCid,
+                                            threadId: g.key,
+                                            engine: replyEngines[g.key],
+                                            images: att.images.map(\.payload),
+                                            uploadScope: att.uploads.isEmpty ? nil : att.uploadScope
+                                        ) {
                                             replyEngines[g.key] = nil
+                                            replyAttachments.removeValue(forKey: g.key)
                                             replyText = ""
                                             replyCid = mutationId()
                                             withOWAnimation(.snappy) {
@@ -406,6 +618,7 @@ struct AssistantView: View {
                                 let ids = threadDispatchedIds[g.key] ?? []
                                 let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
                                 AssistantCardShell(
+                                    client: client,
                                     g: g, st: st, state: asThreadState(g, st, task: lookup),
                                     work: store.work,
                                     expanded: isExpanded(g),
@@ -417,7 +630,15 @@ struct AssistantView: View {
                                     store: store,
                                     enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                     replyText: $replyText,
+                                    replyAttachments: replyAttachments[g.key] ?? AssistantDraftAttachments(),
                                     replyFocused: $replyFocused,
+                                    onAddReplyImages: { items in handlePickedImages(g.key, items: items) },
+                                    onPickReplyFiles: {
+                                        fileImporterTarget = g.key
+                                        fileImporterPresented = true
+                                    },
+                                    onRemoveReplyImage: { id in removeDraftImage(g.key, id: id) },
+                                    onRemoveReplyUpload: { name in removeDraftUpload(g.key, name: name) },
                                     onToggleExpand: { pinOpen in
                                         let cur = isExpanded(g)
                                         let next = pinOpen ? true : !cur
@@ -444,10 +665,19 @@ struct AssistantView: View {
                                     },
                                     onSendReply: {
                                         let t = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        guard !t.isEmpty else { return }
+                                        let att = replyAttachments[g.key] ?? AssistantDraftAttachments()
+                                        guard (!t.isEmpty || att.hasAny), att.uploadingCount == 0 else { return }
                                         Task {
-                                            if await store.send(t, cid: replyCid, threadId: g.key, engine: replyEngines[g.key]) {
+                                            if await store.send(
+                                                t,
+                                                cid: replyCid,
+                                                threadId: g.key,
+                                                engine: replyEngines[g.key],
+                                                images: att.images.map(\.payload),
+                                                uploadScope: att.uploads.isEmpty ? nil : att.uploadScope
+                                            ) {
                                                 replyEngines[g.key] = nil
+                                                replyAttachments.removeValue(forKey: g.key)
                                                 replyText = ""
                                                 replyCid = mutationId()
                                                 withOWAnimation(.snappy) {
@@ -497,6 +727,21 @@ struct AssistantView: View {
         }
         .background(OW.bg)
         .toast($store.notice)
+        .fileImporter(
+            isPresented: $fileImporterPresented,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            guard let target = fileImporterTarget else { return }
+            fileImporterTarget = nil
+            switch result {
+            case .success(let urls):
+                handlePickedFiles(target, urls: urls)
+            case .failure(let err):
+                store.notice = err.userMessage
+                Haptics.error()
+            }
+        }
         .toolbar(isRootTab ? .visible : .hidden, for: .tabBar)
         .navigationTitle(isRootTab ? store.assistantName : "Ownward").navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -619,19 +864,186 @@ private struct HeroStatPill: View {
     }
 }
 
+/// 待发送图片与文件附件预览条（主会话新卡与卡内追问共用）
+private struct AssistantDraftAttachmentsStrip: View {
+    let attachments: AssistantDraftAttachments
+    let onRemoveImage: (UUID) -> Void
+    let onRemoveUpload: (String) -> Void
+    @State private var viewer: ImageViewerRequest?
+
+    var body: some View {
+        if attachments.hasAny || attachments.uploadingCount > 0 {
+            VStack(alignment: .leading, spacing: 6) {
+                if !attachments.images.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(attachments.images.enumerated()), id: \.element.id) { i, img in
+                                Button {
+                                    presentOW { viewer = ImageViewerRequest(items: attachments.images.map(ImageViewerItem.pending), start: i) }
+                                } label: {
+                                    Image(uiImage: img.thumbnail)
+                                        .resizable().scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(imageThumbLabel(index: i, count: attachments.images.count))
+                                .overlay(alignment: .topTrailing) {
+                                    Button {
+                                        Haptics.selection()
+                                        onRemoveImage(img.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 16))
+                                            .symbolRenderingMode(.palette)
+                                            .foregroundStyle(.white, .black.opacity(0.65))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .offset(x: 4, y: -4)
+                                    .accessibilityLabel(tr("移除图片", "Remove image"))
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .imageViewer($viewer, client: nil)
+                }
+
+                if !attachments.uploads.isEmpty || attachments.uploadingCount > 0 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(attachments.uploads) { file in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "paperclip")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(OW.textDim)
+                                    Text(file.name)
+                                        .font(.owLabelS)
+                                        .foregroundStyle(OW.text)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 160, alignment: .leading)
+                                    Text(UploadLimits.formatBytes(file.bytes))
+                                        .font(.owLabelS)
+                                        .foregroundStyle(OW.textDim)
+                                    Button {
+                                        Haptics.selection()
+                                        onRemoveUpload(file.name)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(OW.textDim)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(tr("移除附件", "Remove attachment"))
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+                            }
+                            if attachments.uploadingCount > 0 {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(tr("正在上传（\(String(attachments.uploadingCount))）…", "Uploading (\(String(attachments.uploadingCount)))…"))
+                                        .font(.owLabelS)
+                                        .foregroundStyle(OW.textDim)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 已发送主助手消息里的附图条（带 Bearer 鉴权与全屏查看）
+private struct AssistantCardImagesStrip: View {
+    let msgId: String
+    let count: Int
+    let client: OwnwardClient
+    @State private var viewer: ImageViewerRequest?
+
+    var body: some View {
+        if count > 0 {
+            let paths = (0..<count).map { OwnwardClient.assistantImagePath(msgId: msgId, index: $0) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(paths.enumerated()), id: \.offset) { i, path in
+                        Button {
+                            presentOW { viewer = ImageViewerRequest(items: paths.map { .remote(client.absURL($0)) }, start: i) }
+                        } label: {
+                            AuthedImage(url: client.absURL(path), client: client)
+                                .frame(width: 84, height: 84)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(imageThumbLabel(index: i, count: paths.count))
+                    }
+                }
+                .padding(.top, 2)
+            }
+            .imageViewer($viewer, client: client)
+        }
+    }
+}
+
+/// 已发送主助手消息里的文件附件芯片条
+private struct AssistantCardUploadsStrip: View {
+    let uploads: [AssistantUpload]
+
+    var body: some View {
+        if !uploads.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(uploads) { file in
+                        HStack(spacing: 4) {
+                            Image(systemName: "paperclip")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(OW.textDim)
+                            Text(file.name)
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.text)
+                                .lineLimit(1)
+                                .frame(maxWidth: 180, alignment: .leading)
+                            Text(UploadLimits.formatBytes(file.bytes))
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.textDim)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+}
+
 /// 顶部按钮触发的新开事卡内联编辑卡（替代底部常驻输入框）
 private struct InlineNewCardComposer: View {
     let assistantName: String
     let enginePicker: DraftEnginePicker
     @Binding var text: String
+    let attachments: AssistantDraftAttachments
     let busy: Bool
     let canCollapse: Bool
     @FocusState.Binding var focused: Bool
+    let onAddImages: ([PhotosPickerItem]) -> Void
+    let onPickFiles: () -> Void
+    let onRemoveImage: (UUID) -> Void
+    let onRemoveUpload: (String) -> Void
     let onClose: () -> Void
     let onSend: () -> Void
+    @State private var pickerItems: [PhotosPickerItem] = []
 
     var body: some View {
-        let canSend = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !busy && attachments.uploadingCount == 0 && !trimmed.isEmpty
+        let remainingImages = max(1, ImageEncoder.maxImages - attachments.images.count)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(tr("新开一张事卡", "Start a new card")).font(.owLabel).foregroundStyle(OW.text)
@@ -642,21 +1054,61 @@ private struct InlineNewCardComposer: View {
                         .font(.owLabelS).buttonStyle(.borderless)
                 }
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(tr("跟 \(assistantName) 说要办的事…", "Tell \(assistantName) what needs doing…"), text: $text, axis: .vertical)
-                    .lineLimit(2...6)
-                    .font(.owBodyM)
-                    .focused($focused)
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+            AssistantDraftAttachmentsStrip(
+                attachments: attachments,
+                onRemoveImage: onRemoveImage,
+                onRemoveUpload: onRemoveUpload
+            )
+            TextField(tr("跟 \(assistantName) 说要办的事…", "Tell \(assistantName) what needs doing…"), text: $text, axis: .vertical)
+                .lineLimit(2...6)
+                .font(.owBodyM)
+                .focused($focused)
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+            if trimmed.isEmpty && attachments.hasAny {
+                Text(tr("说一句要办什么，图片和附件会一起发出", "Add a brief note — images and files will be sent along"))
+                    .font(.owLabelS).foregroundStyle(OW.textDim)
+            }
+            HStack(spacing: 4) {
+                PhotosPicker(selection: $pickerItems, maxSelectionCount: remainingImages, matching: .images) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(!busy && attachments.images.count < ImageEncoder.maxImages ? OW.textDim : OW.outline)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .disabled(busy || attachments.images.count >= ImageEncoder.maxImages)
+                .accessibilityLabel(tr("添加图片", "Add images"))
+                .onChange(of: pickerItems) { _, items in
+                    guard !items.isEmpty else { return }
+                    pickerItems = []
+                    onAddImages(items)
+                }
+
+                Button {
+                    Haptics.tap()
+                    onPickFiles()
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(!busy && attachments.uploads.count < UploadLimits.maxFiles ? OW.textDim : OW.outline)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(busy || attachments.uploads.count >= UploadLimits.maxFiles)
+                .accessibilityLabel(tr("添加附件", "Add files"))
+
+                Spacer()
+
                 Button { Haptics.action(); onSend() } label: {
                     Group {
                         if busy { ProgressView() }
                         else { Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold)) }
                     }
                     .foregroundStyle(OW.bg)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 34, height: 34)
                     .background(canSend ? OW.text : OW.outline, in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -673,6 +1125,7 @@ private struct InlineNewCardComposer: View {
 
 /// 一件事一张卡：默认紧凑瓷砖态（待拍板/异常/实时了解情况自动展开），点开看全部对话、在卡内原地追问
 private struct AssistantCardShell: View {
+    let client: OwnwardClient
     let g: AssistantThread
     let st: AssistantState
     let state: ThreadState
@@ -686,7 +1139,12 @@ private struct AssistantCardShell: View {
     let store: AssistantStore
     let enginePicker: DraftEnginePicker
     @Binding var replyText: String
+    let replyAttachments: AssistantDraftAttachments
     @FocusState.Binding var replyFocused: Bool
+    let onAddReplyImages: ([PhotosPickerItem]) -> Void
+    let onPickReplyFiles: () -> Void
+    let onRemoveReplyImage: (UUID) -> Void
+    let onRemoveReplyUpload: (String) -> Void
     let onToggleExpand: (_ pinOpen: Bool) -> Void
     let onStartContinue: () -> Void
     let onCancelContinue: () -> Void
@@ -696,6 +1154,7 @@ private struct AssistantCardShell: View {
     let openDispatch: () -> Void
     let choose: (_ askId: String, _ roleId: String) -> Void
     let resend: (AssistantMsg) -> Void
+    @State private var replyPickerItems: [PhotosPickerItem] = []
 
     var body: some View {
         let tone: Color = switch state.key { case .run: OW.success; case .ask: OW.warn; case .bad: OW.danger; case .done: OW.textDim }
@@ -795,7 +1254,15 @@ private struct AssistantCardShell: View {
                     if let u = turn.user {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
-                            Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
+                            if !u.text.isEmpty {
+                                Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
+                            }
+                            if !u.images.isEmpty {
+                                AssistantCardImagesStrip(msgId: u.id, count: u.images.count, client: client)
+                            }
+                            if !u.uploads.isEmpty {
+                                AssistantCardUploadsStrip(uploads: u.uploads)
+                            }
                             if st.orphans.contains(u.id) {
                                 HStack {
                                     Text(tr("这句没处理完（daemon 重启了）", "This wasn't finished (the daemon restarted)")).font(.owBodyS).foregroundStyle(OW.danger)
@@ -835,7 +1302,8 @@ private struct AssistantCardShell: View {
                 }
 
                 if continuing {
-                    let canReply = !store.sending && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let canReply = !store.sending && replyAttachments.uploadingCount == 0 && (!replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || replyAttachments.hasAny)
+                    let remainingReplyImages = max(1, ImageEncoder.maxImages - replyAttachments.images.count)
                     VStack(alignment: .leading, spacing: 6) {
                         Divider()
                         HStack(spacing: 6) {
@@ -845,14 +1313,50 @@ private struct AssistantCardShell: View {
                             Button(tr("取消", "Cancel")) { Haptics.tap(); onCancelContinue() }
                                 .font(.owLabelS).buttonStyle(.borderless)
                         }
-                        HStack(alignment: .bottom, spacing: 8) {
-                            TextField(tr("接着这件事说…", "Follow up on this card…"), text: $replyText, axis: .vertical)
-                                .lineLimit(1...5)
-                                .font(.owBodyM)
-                                .focused($replyFocused)
-                                .padding(.horizontal, 10).padding(.vertical, 8)
-                                .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+                        AssistantDraftAttachmentsStrip(
+                            attachments: replyAttachments,
+                            onRemoveImage: onRemoveReplyImage,
+                            onRemoveUpload: onRemoveReplyUpload
+                        )
+                        TextField(tr("接着这件事说…", "Follow up on this card…"), text: $replyText, axis: .vertical)
+                            .lineLimit(1...5)
+                            .font(.owBodyM)
+                            .focused($replyFocused)
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
+                        HStack(spacing: 4) {
+                            PhotosPicker(selection: $replyPickerItems, maxSelectionCount: remainingReplyImages, matching: .images) {
+                                Image(systemName: "photo.on.rectangle.angled")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(!store.sending && replyAttachments.images.count < ImageEncoder.maxImages ? OW.textDim : OW.outline)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Circle())
+                            }
+                            .disabled(store.sending || replyAttachments.images.count >= ImageEncoder.maxImages)
+                            .accessibilityLabel(tr("添加图片", "Add images"))
+                            .onChange(of: replyPickerItems) { _, items in
+                                guard !items.isEmpty else { return }
+                                replyPickerItems = []
+                                onAddReplyImages(items)
+                            }
+
+                            Button {
+                                Haptics.tap()
+                                onPickReplyFiles()
+                            } label: {
+                                Image(systemName: "paperclip")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(!store.sending && replyAttachments.uploads.count < UploadLimits.maxFiles ? OW.textDim : OW.outline)
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.sending || replyAttachments.uploads.count >= UploadLimits.maxFiles)
+                            .accessibilityLabel(tr("添加附件", "Add files"))
+
+                            Spacer()
+
                             Button { Haptics.action(); onSendReply() } label: {
                                 Group {
                                     if store.sending { ProgressView() }

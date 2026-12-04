@@ -444,7 +444,7 @@ export function escBack(): boolean {
   if (r.tab === "roles") return closeRoleHistory();
   if (r.tab !== "work") return false;
   const sheet = mattersOpen.value ? document.querySelector('.nx-role-layout[data-matters-mode="overlay"][data-matters-open="true"]') : null;
-  if (sheet) { setMattersOpen(false); document.querySelector<HTMLElement>(".nx-rw-matters-toggle")?.focus(); return true; }
+  if (sheet) { setMattersOpen(false); setTimeout(() => document.querySelector<HTMLElement>(".nx-rw-matters-toggle")?.focus(), 0); return true; }
   if (peekItem.value) { closePeek(); return true; }
   if (listOpen.value) { listOpen.value = false; return true; }
   if (r.item && panelOpen.value) { closeDrawer(); return true; }

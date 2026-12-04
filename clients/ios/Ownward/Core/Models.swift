@@ -690,6 +690,27 @@ struct AskUserAnswers: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var picks: [AskPick]
     init(askId: String, picks: [AskPick]) { _askId = Defaulted(wrappedValue: askId); _picks = Defaulted(wrappedValue: picks) }
 }
+struct AssistantImage: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var file: String
+    @Defaulted var mediaType: String
+    init(file: String = "", mediaType: String = "") {
+        _file = Defaulted(wrappedValue: file); _mediaType = Defaulted(wrappedValue: mediaType)
+    }
+}
+struct AssistantUpload: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    var id: String { name }
+    @Defaulted var name: String
+    @Defaulted var bytes: Int64
+    init(name: String = "", bytes: Int64 = 0) {
+        _name = Defaulted(wrappedValue: name); _bytes = Defaulted(wrappedValue: bytes)
+    }
+}
+struct UploadStageResult: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    @Defaulted var name: String
+    @Defaulted var bytes: Int64
+}
 struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var id: String
     @Defaulted var role: String          // user | assistant
@@ -705,6 +726,9 @@ struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var dispatch: AssistantDispatch?
     var ask: AssistantAsk?
     var report: AssistantReport?
+    @Defaulted var images: [AssistantImage]
+    var uploadScope: String?
+    @Defaulted var uploads: [AssistantUpload]
     /// 这条回话是降级路径（一次性分派）答的："simple"；长期会话答的不带
     var mode: String?
     /// 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补）
@@ -712,10 +736,11 @@ struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var answers: AskUserAnswers?
 
     init(id: String, role: String, text: String = "", ts: String = "", replyTo: String? = nil, threadId: String? = nil, delivery: String? = nil, divider: Bool? = nil, error: Bool? = nil, reportFor: String? = nil, resolves: String? = nil,
-         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil) {
+         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, images: [AssistantImage] = [], uploadScope: String? = nil, uploads: [AssistantUpload] = [], mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil) {
         _id = Defaulted(wrappedValue: id); _role = Defaulted(wrappedValue: role); _text = Defaulted(wrappedValue: text); _ts = Defaulted(wrappedValue: ts)
         self.replyTo = replyTo; self.threadId = threadId; self.delivery = delivery; self.divider = divider; self.error = error; self.reportFor = reportFor; self.resolves = resolves
-        self.dispatch = dispatch; self.ask = ask; self.report = report; self.mode = mode; self.askUser = askUser; self.answers = answers
+        self.dispatch = dispatch; self.ask = ask; self.report = report; _images = Defaulted(wrappedValue: images); self.uploadScope = uploadScope; _uploads = Defaulted(wrappedValue: uploads)
+        self.mode = mode; self.askUser = askUser; self.answers = answers
     }
 }
 
@@ -1338,6 +1363,17 @@ struct ShiftRuntimeStateSpec: Decodable, Sendable, Equatable {
 }
 extension ShiftRuntimeStateSpec: DefaultValue { static var defaultValue: ShiftRuntimeStateSpec { ShiftRuntimeStateSpec(consecutiveErrors: 0) } }
 
+struct ShiftRunLogSpec: Decodable, Sendable, Equatable {
+    @Defaulted var runAt: String
+    @Defaulted var scheduledFor: String
+    var endedAt: String?
+    @Defaulted var manual: Bool
+    var taskId: String?
+    @Defaulted var status: String
+    var summary: String?
+    var error: String?
+}
+
 struct ShiftJobItem: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var id: String
     @Defaulted var name: String
@@ -1345,9 +1381,11 @@ struct ShiftJobItem: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var schedule: ShiftScheduleSpec
     @Defaulted var prompt: String
     var roleId: String?
+    var roleName: String?
     var engine: String?
     var model: String?
     @Defaulted var state: ShiftRuntimeStateSpec
+    @Defaulted var recentRuns: [ShiftRunLogSpec]
 }
 
 struct ShiftsListResponse: Decodable, Sendable, Equatable {
@@ -1359,4 +1397,57 @@ struct ShiftMutationResponse: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var msg: String
     var shift: ShiftJobItem?
+}
+
+struct ReportDraftSummary: Decodable, Sendable, Equatable, Identifiable {
+    @Defaulted var id: String
+    @Defaulted var jobId: String
+    @Defaulted var date: String
+    @Defaulted var title: String
+    var roleId: String?
+    var roleName: String?
+    @Defaulted var status: String
+    @Defaulted var diffSummary: String
+    @Defaulted var preview: String
+    var docUrl: String?
+    var sourceTaskId: String?
+    var writeTaskId: String?
+    var lastError: String?
+    @Defaulted var updatedAt: String
+}
+
+struct ReportDraftDetail: Decodable, Sendable, Equatable, Identifiable {
+    @Defaulted var id: String
+    @Defaulted var jobId: String
+    @Defaulted var date: String
+    @Defaulted var title: String
+    var roleId: String?
+    var roleName: String?
+    @Defaulted var status: String
+    @Defaulted var diffSummary: String
+    @Defaulted var preview: String
+    var docUrl: String?
+    var sourceTaskId: String?
+    var writeTaskId: String?
+    var lastError: String?
+    @Defaulted var updatedAt: String
+    @Defaulted var content: String
+    @Defaulted var filePath: String
+}
+
+struct ReportDraftsListResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var drafts: [ReportDraftSummary]
+}
+
+struct ReportDraftDetailResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    var draft: ReportDraftDetail?
+}
+
+struct ReportDraftActionResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    var taskId: String?
 }

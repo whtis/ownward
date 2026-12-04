@@ -27,7 +27,7 @@ interface ShiftRunHistoryItem {
   error?: string;
 }
 
-export function CalendarDetail({ entry, issue, data, onClose, onReload }: { entry?: AutomationCalendarEntry; issue?: AutomationCalendarIssue; data: AutomationCalendarOverview; onClose: () => void; onReload?: () => void }) {
+export function CalendarDetail({ entry, issue, data, onClose, onReload, onEdit }: { entry?: AutomationCalendarEntry; issue?: AutomationCalendarIssue; data: AutomationCalendarOverview; onClose: () => void; onReload?: () => void; onEdit?: (id: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
   const [history, setHistory] = useState<ShiftRunHistoryItem[] | null>(null);
@@ -101,7 +101,7 @@ export function CalendarDetail({ entry, issue, data, onClose, onReload }: { entr
       <div class="nx-cal-shift-acts">
         <button class="nx-btn sm" disabled={busy} onClick={() => void runShiftNow(rule.id)}>{t("立即运行")}</button>
         <button class="nx-btn sm ghost" disabled={busy} onClick={() => void toggleShift(rule.id, !rule.enabled)}>{t(rule.enabled ? "暂停排班" : "恢复排班")}</button>
-        <button class="nx-btn sm ghost" onClick={() => navigate({ tab: "settings", item: "automation", field: `/shifts/${rule.id}` })}>{t("编辑定时规则")}</button>
+        <button class="nx-btn sm ghost" onClick={() => (onEdit ? onEdit(rule.id) : navigate({ tab: "today", todayView: "calendar", item: `shift:edit:${rule.id}` }))}>{t("编辑定时规则")}</button>
         {confirmDel ? (
           <>
             <button class="nx-btn sm danger" disabled={busy} onClick={() => void deleteShift(rule.id)}>{t("确认删除")}</button>
@@ -146,11 +146,13 @@ export function DisabledSchedules({
   data,
   timezone,
   onReload,
+  onEdit,
 }: {
   rules: AutomationRuleView[];
   data: AutomationCalendarOverview;
   timezone: string;
   onReload?: () => Promise<void> | void;
+  onEdit?: (id: string) => void;
 }) {
   const [enablingIds, setEnablingIds] = useState<Record<string, boolean>>({});
   if (!rules.length) return null;
@@ -207,7 +209,7 @@ export function DisabledSchedules({
                 <button
                   type="button"
                   class="nx-btn sm nx-cal-disabled-edit"
-                  onClick={() => navigate({ tab: "settings", item: "automation", field: `/shifts/${r.id}` })}
+                  onClick={() => (onEdit ? onEdit(r.id) : navigate({ tab: "today", todayView: "calendar", item: `shift:edit:${r.id}` }))}
                 >
                   {t("编辑")}
                 </button>

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ActionView, DecisionView, RoutineCard, StewardView } from "../types.ts";
 import {
-  actionStateBody, adoptMessage, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, draftCards, familyCount, investigable, isFamilyLatest, isTaskClass,
+  actionStateBody, activeShiftRows, adoptMessage, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, draftCards, familyCount, investigable, isFamilyLatest, isTaskClass,
   itemHeadline, mailRef, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, overdueCount, proactiveStats, projectParts, projectRows, prunePicked, routineAct, signoffActionIds, routineDue, routineRef,
   routineStatus, scheduleRows, shelfExpiry, snoozeUntilTomorrowMin, stageBadge, stageOutcome, stageSendPlan, todayActions, tzCity, vetRef, type WorkItemX,
 } from "./model.ts";
@@ -312,5 +312,48 @@ describe("Routine 与日程", () => {
     expect(tzCity("America/Los_Angeles", false)).toBe("Los Angeles");
     expect(tzCity("Europe/Kyiv", true)).toBe("Kyiv");
     expect(tzCity(undefined, true)).toBe("");
+  });
+});
+
+describe("今日 · 生效定时任务（activeShiftRows）", () => {
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const hm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  const now = Date.parse("2026-12-04T10:00:00Z");
+
+  test("只保留 enabled=true 的 Shift，过滤已停用项；给出完成状态与可点击 taskId", () => {
+    const rows = activeShiftRows([
+      {
+        id: "disabled-1", name: "停用任务", enabled: false, schedule: { kind: "cron", expr: "0 9 * * *" }, prompt: "",
+        sessionTarget: "isolated", delivery: "announce", state: { nextRunAtMs: null, lastRunAtMs: now - 3600_000, lastStatus: "ok", consecutiveErrors: 0 },
+        recentRuns: [{ runAt: "2026-12-04T09:00:00Z", scheduledFor: "2026-12-04T09:00:00Z", taskId: "t-disabled", status: "ok", summary: "不应出现" }],
+      },
+      {
+        id: "done-today", name: "工作整理员", enabled: true, roleId: "curator", roleName: "记忆整理员",
+        schedule: { kind: "cron", expr: "0 2 * * *" }, prompt: "", sessionTarget: "isolated", delivery: "announce",
+        state: { nextRunAtMs: now + 3600_000, lastRunAtMs: Date.parse("2026-12-04T02:05:00Z"), lastStatus: "ok", consecutiveErrors: 0 },
+        recentRuns: [{ runAt: "2026-12-04T02:00:00Z", scheduledFor: "2026-12-04T02:00:00Z", endedAt: "2026-12-04T02:05:00Z", taskId: "t-today", status: "ok", summary: "### 完成今日归档" }],
+      },
+      {
+        id: "running-1", name: "前沿跟踪", enabled: true, roleName: "教员",
+        schedule: { kind: "cron", expr: "0 9 * * 1-5" }, prompt: "", sessionTarget: "isolated", delivery: "silent",
+        state: { nextRunAtMs: null, runningAtMs: now - 60_000, runningTaskId: "t-run", consecutiveErrors: 0 },
+        recentRuns: [],
+      },
+      {
+        id: "err-1", name: "异常巡检", enabled: true,
+        schedule: { kind: "every", everyMs: 1_800_000 }, prompt: "", sessionTarget: "isolated", delivery: "announce",
+        state: { nextRunAtMs: now + 1800_000, lastRunAtMs: Date.parse("2026-12-03T18:00:00Z"), lastStatus: "error", lastError: "API 超时", consecutiveErrors: 1 },
+        recentRuns: [{ runAt: "2026-12-03T18:00:00Z", scheduledFor: "2026-12-03T18:00:00Z", taskId: "t-err", status: "error", error: "API 超时" }],
+      },
+    ], now, day, hm);
+
+    expect(rows.map((r) => [r.id, r.status, r.taskId])).toEqual([
+      ["running-1", "running", "t-run"],
+      ["err-1", "error", "t-err"],
+      ["done-today", "done-today", "t-today"],
+    ]);
+    expect(rows[2]?.summary).toBe("完成今日归档");
+    expect(rows[2]?.scheduleLabel).toBe("每天 {0}");
+    expect(rows[2]?.scheduleArgs).toEqual(["02:00"]);
   });
 });

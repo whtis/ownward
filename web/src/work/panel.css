@@ -1,5 +1,5 @@
 /* 面板（W6，DESIGN.md §6 / §7）：384（320 – 45vw，先于主区让步，主区 ≥ 480）；页签 30 高 12.5，选中 600 + 2px 墨色下划线；
- * 过程页工具行 mono 12（动词 34px 定宽 600、路径省略、结果右对齐，失败行整行 --danger-soft）；改动页按文件 diffstat + diff 块；检查页判据表。
+ * 过程页工具行 mono 12（动词 34px 定宽 600、路径省略、结果右对齐，失败行整行 --danger-soft）；改动页按文件 diffstat + diff 块；任务页读数与操作。
  * 类名沿用 nx-drawer（app.css / work.css 的浮层 / sheet 规则还认它），新东西都带 nx-panel / nx-p 前缀。像素照 Main.dc.html / Work-Approval.dc.html。 */
 
 @media (min-width: 1024px) {
@@ -94,21 +94,6 @@
 .nx-dl-t { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .nx-diff-foot { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--border-subtle); }
 .nx-diff-foot .nx-dim { font-size: 11px; }
-
-/* ============ 检查页 ============ */
-.nx-checks { gap: 12px; }
-.nx-checks-top { font-size: 13.5px; font-weight: 600; color: var(--attention-ink); }
-.nx-checks-top[data-ok="true"] { color: var(--success); }
-.nx-checks-top[data-src="session"] { color: var(--text-secondary); font-weight: 500; }
-.nx-checks-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; margin: 0; font-size: 13px; }
-.nx-checks-list dt { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); white-space: nowrap; }
-.nx-checks-list dd { margin: 0; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
-.nx-check-mark { display: inline-block; width: 14px; text-align: center; font-family: var(--font-mono); color: var(--text-disabled); }
-.nx-checks-list dt[data-st="ok"] .nx-check-mark { color: var(--success); }
-.nx-checks-list dt[data-st="bad"] .nx-check-mark { color: var(--danger); }
-.nx-checks-list dd[data-st="bad"] { color: var(--danger); }
-.nx-checks-list dd[data-st="none"] { color: var(--text-tertiary); }
-.nx-checks-list dt[data-st="na"], .nx-checks-list dd[data-st="na"] { color: var(--text-tertiary); }
 
 @media (max-width: 759px) {
   .nx-process, .nx-changes { padding: 10px 10px 16px; }

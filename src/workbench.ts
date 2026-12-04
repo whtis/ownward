@@ -1268,16 +1268,17 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const { assistantEngine } = await import("./assistant.ts");
     let engine;
     try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
-    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; answers?: unknown; threadId?: unknown };
-    const { assistantImagesOf, assistantNew, assistantSend, isNewConversationCommand, textForSend } = await import("./assistant.ts");
+    const body = got as { text?: unknown; clientMutationId?: unknown; resendOf?: unknown; images?: unknown; uploadScope?: unknown; answers?: unknown; threadId?: unknown };
+    const { assistantImagesOf, assistantNew, assistantSend, assistantUploadsOf, isNewConversationCommand, textForSend } = await import("./assistant.ts");
+    const uploadScope = typeof body.uploadScope === "string" && body.uploadScope.trim() ? body.uploadScope.trim() : undefined;
     // 主助手里打 /new、/clear：开新对话（不发给主会话当普通话——以前它被原样透传给 CLI，界面上看不出重开没有）
-    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length)) { const r = await assistantNew(); return json(r, r.ok ? 200 : 409); }
+    if (isNewConversationCommand(body.text) && !(Array.isArray(body.images) && body.images.length) && !uploadScope) { const r = await assistantNew(); return json(r, r.ok ? 200 : 409); }
     // 重发：正文以线程里那句的原文为准（界面拿到的是截到 PAYLOAD_TEXT 的那份，见 textForSend）
     const text = textForSend(typeof body.text === "string" ? body.text : "", typeof body.resendOf === "string" ? body.resendOf : undefined);
     const resendOf = typeof body.resendOf === "string" ? body.resendOf : undefined;
     const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
     // answers：ask_user 卡上点「提交」发的（{ askId, picks }）；同一张卡再交回原来那句，不再发给主会话
-    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine);
+    const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf));
     return json(r, r.ok ? 200 : 400);
   }
   if (req.method === "POST" && p === "/api/assistant/new") {

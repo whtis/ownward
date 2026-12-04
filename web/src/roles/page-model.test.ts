@@ -1,6 +1,6 @@
 // 角色页纯逻辑：分组、候选按来源日期筛 / 批量口径、来源解析、表单提交体、上级候选、最近会话。
 import { describe, expect, test } from "bun:test";
-import { batchIds, candidateSource, formFromRole, parentOptions, pcFiltered, pendingSummary, recentForRole, roleEngineIsDefault, roleEngineText, roleMeta, rolePayload, roleSections, roleTimelineProject, safeColor, safeIcon } from "./page-model.ts";
+import { batchIds, candidateSource, formFromRole, isAutoRoleDesc, parentOptions, pcFiltered, pendingSummary, recentForRole, roleEngineIsDefault, roleEngineText, roleMeta, rolePayload, roleSections, roleTimelineProject, safeColor, safeIcon } from "./page-model.ts";
 import type { RoleFull } from "./types.ts";
 
 const R = (id: string, x: Partial<RoleFull> = {}): RoleFull => ({ id, name: id, status: "active", ...x });
@@ -88,11 +88,15 @@ describe("表单", () => {
     expect([f1.engine, f1.model, f1.effort]).toEqual(["codex", " gpt-5.6-sol ", "high"]);
     const body1 = (rolePayload({ ...f1, name: "研发", id: "dev" }, true, false) as { body: Record<string, unknown> }).body;
     expect([body1.engine, body1.model, body1.effort]).toEqual(["codex", "gpt-5.6-sol", "high"]);
-    // 展示串：引擎 · 型号 · 档位，缺的跳过（旧值不会显示成 undefined）
+    // 展示串：引擎 · 型号 · 档位，缺的跳过（旧值不会显示成 undefined）；未写 engine 但 model 自带 provider 前缀时不硬拼 claude
     expect(roleEngineText({ engine: "codex", model: "gpt-5.6-sol", effort: "high" })).toBe("codex · gpt-5.6-sol · high");
     expect(roleEngineText({ engine: "codebuddy" })).toBe("codebuddy");
+    expect(roleEngineText({ model: "codex/gpt-6.1-sol" })).toBe("codex/gpt-6.1-sol");
+    expect(roleEngineText({ model: "codex/gpt-6.1-sol", effort: "high" })).toBe("codex/gpt-6.1-sol · high");
     expect(roleEngineIsDefault({ engine: "codex" })).toBe(false);
     expect(roleEngineIsDefault(null)).toBe(true);
+    expect(isAutoRoleDesc("ownward 的项目负责人：派到这个仓库的任务默认由它接")).toBe(true);
+    expect(isAutoRoleDesc("顾问通话与 AI 通话平台")).toBe(false);
   });
   test("颜色 / 图标白名单", () => {
     expect(safeColor("#AABBCC")).toBe("#AABBCC");

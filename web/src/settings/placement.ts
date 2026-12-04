@@ -30,11 +30,13 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/dispatch/defaults": ["dispatch", "defaults"], "/dispatch/autoRole": ["dispatch", "defaults"], "/dispatch/watchSec": ["dispatch", "defaults"],
   "/dispatch/worktreeRetentionDays": ["dispatch", "worktrees"],
   "/dispatch/autoApprove": ["dispatch", "autoApprove"], "/watchdog": ["dispatch", "watchdog"], "/engine": ["dispatch", "compact"],
-  "/heartbeat": ["automation", "rhythm"],
-  "/triage": ["automation", "triage"],
+  "/gitHygiene": ["dispatch", "gitHygiene"],
+  "/heartbeat": ["assistant", "rhythm"],
+  "/triage": ["assistant", "triage"],
   // 接到外面
   "/connectors": ["connectors", "main"],
   "/vault": ["vault", "main"],
+  "/share": ["vault", "share"],
   // 系统（少碰）：整节高风险
   "/providers": ["system", "providers"],
   "/llm/claudeBin": ["system", "bins"], "/llm/codexBin": ["system", "bins"],
@@ -76,6 +78,8 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
   assistant: {
     main: { title: "主助手", desc: "飞书私聊与工作台里的主助手工作方式", models: ["/assistant/model"] },
     roles: { title: "角色", desc: "角色记忆怎么存" },
+    rhythm: { title: "心跳", desc: "多久主动检查一次待跟进事项与承诺" },
+    triage: { title: "事件分流", desc: "新事件多久分一次、一次最多分几条", adv: true },
   },
   dispatch: {
     defaults: { title: "派发默认值", desc: "派发表单的默认目录与权限、自动匹配项目 Owner、多久巡检一次任务", models: ["/dispatch/defaults/provider", "/dispatch/defaults/model", "/dispatch/defaults/effort"], names: ["引擎", "模型", "深度"] },
@@ -83,17 +87,17 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
     watchdog: { title: "卡住巡检", desc: "会话多久没动静算卡住：先推一把，还卡再找你", adv: true },
     compact: { title: "上下文压缩", desc: "会话上下文快满时自动压缩", adv: true },
     autoApprove: { title: "自动放行", desc: "任务在自己工作区里的读改测、提交、开 PR 由策略自动放行；推 / 合进受保护分支仍要问你", adv: true },
+    gitHygiene: { title: "Git 清理提醒", desc: "每天定时扫描多项目仓库与 Worktree 的未提交改动、未推送提交与可清理分支", adv: true },
     more: { title: "Worktree 根目录与其它", adv: true },
-  },
-  automation: {
-    rhythm: { title: "心跳", desc: "多久主动检查一次待跟进事项与承诺" },
-    triage: { title: "事件分流", desc: "新事件多久分一次、一次最多分几条", adv: true },
   },
   connectors: {
     creds: { title: "凭据与状态", custom: true },
     main: { title: "连接器配置", desc: "开关与轮询参数；保存后实时生效" },
   },
-  vault: { main: { title: "知识库", desc: "Obsidian vault 在哪、哪些仓库算工作、要不要自动 git 同步" } },
+  vault: {
+    main: { title: "知识库", desc: "Obsidian vault 在哪、哪些仓库算工作、要不要自动 git 同步" },
+    share: { title: "外部分享（Share HTML）", desc: "非项目类产出的 HTML 分享目录、默认访问方式与链接有效期" },
+  },
   system: {
     providers: { title: "Provider", desc: "哪几家引擎能用（登录在各家 CLI 里完成）、启动命令" },
     bins: { title: "后台 AI 命令路径", desc: "后台 AI 调用的 CLI 在哪" },

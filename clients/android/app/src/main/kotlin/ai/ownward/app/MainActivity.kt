@@ -173,9 +173,13 @@ private fun MainShell(
         Tab("more", tr("更多", "More")) { Icon(Icons.Filled.Apps, null) },
     ).also { check(it.map(Tab::route) == TAB_ROUTES) }
 
+    var pendingDraftKey by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(link) {
         val l = link ?: return@LaunchedEffect
-        val route = parseAppLink(l)?.let(::appRouteNav)
+        val parsed = parseAppLink(l)
+        if (parsed is AppRoute.TodayDraft) pendingDraftKey = parsed.draftKey
+        val route = parsed?.let(::appRouteNav)
         if (route in TAB_ROUTES) nav.navigate(route!!) {
             popUpTo(graphRoot) { saveState = true }
             launchSingleTop = true
@@ -306,6 +310,8 @@ private fun MainShell(
                                     client = client,
                                     onOpenTask = { nav.navigate(taskRoute(it)) },
                                     onOpenSettings = { nav.navigate("settings") },
+                                    initialDraftKey = pendingDraftKey,
+                                    onDraftConsumed = { pendingDraftKey = null },
                                 )
                             }
                             composable("more") {

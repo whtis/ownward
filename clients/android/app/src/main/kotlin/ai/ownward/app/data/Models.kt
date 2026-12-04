@@ -499,6 +499,15 @@ data class AssistantReport(
 )
 
 @Serializable
+data class AssistantImage(val file: String = "", val mediaType: String = "")
+
+@Serializable
+data class AssistantUpload(val name: String = "", val bytes: Long = 0)
+
+@Serializable
+data class UploadStageResult(val ok: Boolean = false, val msg: String = "", val name: String = "", val bytes: Long = 0)
+
+@Serializable
 data class AssistantMsg(
     val id: String = "",
     val role: String = "",
@@ -514,6 +523,9 @@ data class AssistantMsg(
     val dispatch: AssistantDispatch? = null,
     val ask: AssistantAsk? = null,
     val report: AssistantReport? = null,
+    val images: List<AssistantImage> = emptyList(),
+    val uploadScope: String? = null,
+    val uploads: List<AssistantUpload> = emptyList(),
     /** "simple" = 这条回话是降级路径（一次性分派）答的；长期会话答的不带 */
     val mode: String? = null,
     /** 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补） */
@@ -1202,6 +1214,18 @@ data class ShiftRuntimeStateSpec(
 )
 
 @Serializable
+data class ShiftRunLogSpec(
+    val runAt: String = "",
+    val scheduledFor: String = "",
+    val endedAt: String? = null,
+    val manual: Boolean = false,
+    val taskId: String? = null,
+    val status: String = "ok",
+    val summary: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
 data class ShiftJobItem(
     val id: String = "",
     val name: String = "",
@@ -1209,9 +1233,11 @@ data class ShiftJobItem(
     val schedule: ShiftScheduleSpec = ShiftScheduleSpec(),
     val prompt: String = "",
     val roleId: String? = null,
+    val roleName: String? = null,
     val engine: String? = null,
     val model: String? = null,
     val state: ShiftRuntimeStateSpec = ShiftRuntimeStateSpec(),
+    val recentRuns: List<ShiftRunLogSpec> = emptyList(),
 )
 
 @Serializable
@@ -1225,4 +1251,62 @@ data class ShiftMutationResponse(
     val ok: Boolean = false,
     val msg: String = "",
     val shift: ShiftJobItem? = null,
+)
+
+@Serializable
+data class ReportDraftSummary(
+    val id: String = "",
+    val jobId: String = "",
+    val date: String = "",
+    val title: String = "",
+    val roleId: String? = null,
+    val roleName: String? = null,
+    val status: String = "pending",
+    val diffSummary: String = "",
+    val preview: String = "",
+    val docUrl: String? = null,
+    val sourceTaskId: String? = null,
+    val writeTaskId: String? = null,
+    val lastError: String? = null,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class ReportDraftDetail(
+    val id: String = "",
+    val jobId: String = "",
+    val date: String = "",
+    val title: String = "",
+    val roleId: String? = null,
+    val roleName: String? = null,
+    val status: String = "pending",
+    val diffSummary: String = "",
+    val preview: String = "",
+    val docUrl: String? = null,
+    val sourceTaskId: String? = null,
+    val writeTaskId: String? = null,
+    val lastError: String? = null,
+    val updatedAt: String = "",
+    val content: String = "",
+    val filePath: String = "",
+)
+
+@Serializable
+data class ReportDraftsListResponse(
+    val ok: Boolean = false,
+    val drafts: List<ReportDraftSummary> = emptyList(),
+)
+
+@Serializable
+data class ReportDraftDetailResponse(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val draft: ReportDraftDetail? = null,
+)
+
+@Serializable
+data class ReportDraftActionResponse(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val taskId: String? = null,
 )

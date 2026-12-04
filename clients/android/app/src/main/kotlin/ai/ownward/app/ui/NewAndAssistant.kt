@@ -9,9 +9,19 @@ import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantMsg
 import ai.ownward.app.data.AssistantResult
 import ai.ownward.app.data.AssistantState
+import ai.ownward.app.data.AssistantUpload
+import ai.ownward.app.data.ImageEncoder
+import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.ReadUploadResult
+import ai.ownward.app.data.UploadLimits
+import ai.ownward.app.data.UploadReader
 import ai.ownward.app.data.WorkItem
 import ai.ownward.app.ui.theme.ownwardColors
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +45,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -47,7 +58,10 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -81,6 +95,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -237,6 +252,18 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
     }
 }
 
+private data class AssistantDraftAttachments(
+    val images: List<Pair<Uri, OutImage>> = emptyList(),
+    val uploadScope: String? = null,
+    val uploads: List<AssistantUpload> = emptyList(),
+    val uploadingCount: Int = 0,
+) {
+    val hasAny: Boolean get() = images.isNotEmpty() || uploads.isNotEmpty()
+    val totalUploadBytes: Long get() = uploads.sumOf { it.bytes }
+}
+
+private const val PICK_TARGET_NEW = "__new__"
+
 /* ---------------- 主助手页（方案 B 掌柜案头 · 移动端卡片流） ---------------- */
 /**
  * 方案 B（与 web/src/assistant/AssistantView.tsx、ios AssistantView.swift 同口径）：
@@ -267,11 +294,129 @@ fun AssistantScreen(
     var newInput by rememberSaveable { mutableStateOf("") }
     var continuingKey by rememberSaveable { mutableStateOf<String?>(null) }
     var replyInput by rememberSaveable { mutableStateOf("") }
+    var newAttachments by remember { mutableStateOf(AssistantDraftAttachments()) }
+    var replyAttachments by remember { mutableStateOf<Map<String, AssistantDraftAttachments>>(emptyMap()) }
+    var pickTarget by remember { mutableStateOf<String?>(null) }
     var expandedKeys by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var sending by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    fun draftOf(target: String): AssistantDraftAttachments =
+        if (target == PICK_TARGET_NEW) newAttachments else (replyAttachments[target] ?: AssistantDraftAttachments())
+
+    fun updateDraft(target: String, transform: (AssistantDraftAttachments) -> AssistantDraftAttachments) {
+        if (target == PICK_TARGET_NEW) {
+            newAttachments = transform(newAttachments)
+        } else {
+            val next = transform(replyAttachments[target] ?: AssistantDraftAttachments())
+            replyAttachments = if (!next.hasAny && next.uploadingCount == 0 && next.uploadScope == null) {
+                replyAttachments - target
+            } else {
+                replyAttachments + (target to next)
+            }
+        }
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(ImageEncoder.MAX_IMAGES),
+    ) { uris ->
+        val target = pickTarget ?: return@rememberLauncherForActivityResult
+        pickTarget = null
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val curCount = draftOf(target).images.size
+            val room = (ImageEncoder.MAX_IMAGES - curCount).coerceAtLeast(0)
+            if (room == 0) {
+                snackbar.showSnackbar(tr("一条消息最多 ${ImageEncoder.MAX_IMAGES} 张图", "Up to ${ImageEncoder.MAX_IMAGES} images per message"))
+                return@launch
+            }
+            val chosen = uris.take(room)
+            var failed = 0
+            val encoded = chosen.mapNotNull { uri ->
+                val img = ImageEncoder.fromUri(context, uri)
+                if (img == null) { failed++; null } else uri to img
+            }
+            if (encoded.isNotEmpty()) {
+                updateDraft(target) { it.copy(images = (it.images + encoded).take(ImageEncoder.MAX_IMAGES)) }
+            }
+            if (uris.size > room) {
+                snackbar.showSnackbar(tr("最多附带 ${ImageEncoder.MAX_IMAGES} 张图，已取前 $room 张", "Up to ${ImageEncoder.MAX_IMAGES} images; kept the first $room"))
+            } else if (failed > 0) {
+                snackbar.showSnackbar(tr("有 $failed 张图片读取或压缩失败（单张上限 5MB）", "$failed image(s) couldn't be encoded (5MB max each)"))
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        val target = pickTarget ?: return@rememberLauncherForActivityResult
+        pickTarget = null
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val existing = draftOf(target)
+            val uploadScope = existing.uploadScope ?: UploadLimits.newDraftScope()
+            updateDraft(target) { it.copy(uploadScope = uploadScope, uploadingCount = it.uploadingCount + uris.size) }
+            try {
+                for (uri in uris) {
+                    try {
+                        val cur = draftOf(target)
+                        when (val read = UploadReader.fromUri(context, uri, cur.uploads.size, cur.totalUploadBytes)) {
+                            is ReadUploadResult.Error -> snackbar.showSnackbar(read.message)
+                            is ReadUploadResult.Ok -> {
+                                val res = client.uploadFile(uploadScope, read.name, read.bytes)
+                                updateDraft(target) { stDraft ->
+                                    val filtered = stDraft.uploads.filterNot { it.name == res.name }
+                                    stDraft.copy(
+                                        uploadScope = uploadScope,
+                                        uploads = filtered + AssistantUpload(res.name, res.bytes),
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        snackbar.showSnackbar(e.message ?: tr("附件上传失败", "Attachment upload failed"))
+                    } finally {
+                        updateDraft(target) { it.copy(uploadingCount = (it.uploadingCount - 1).coerceAtLeast(0)) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                updateDraft(target) { it.copy(uploadingCount = 0) }
+                throw e
+            }
+        }
+    }
+
+    fun launchPhotoPicker(target: String) {
+        pickTarget = target
+        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+
+    fun launchFilePicker(target: String) {
+        pickTarget = target
+        filePicker.launch(arrayOf("*/*"))
+    }
+
+    fun removeDraftImage(target: String, uri: Uri) {
+        updateDraft(target) { it.copy(images = it.images.filterNot { p -> p.first == uri }) }
+    }
+
+    fun removeDraftUpload(target: String, fileName: String) {
+        val uploadScope = draftOf(target).uploadScope ?: return
+        scope.launch {
+            try {
+                client.removeUpload(uploadScope, fileName)
+                updateDraft(target) { it.copy(uploads = it.uploads.filterNot { f -> f.name == fileName }) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("移除失败", "Failed to remove"))
+            }
+        }
+    }
 
     suspend fun refresh() {
         try { st = client.assistant(); error = null } catch (e: Exception) { if (e is CancellationException) throw e; error = e.message }
@@ -399,14 +544,22 @@ fun AssistantScreen(
 
     fun sendNewCard() {
         val text = newInput.trim()
-        if (text.isEmpty() || sending) return
+        val att = newAttachments
+        if (text.isEmpty() || sending || att.uploadingCount > 0) return
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), engine = newEngine)
+                val r = client.assistantSend(
+                    text = text,
+                    clientMutationId = "m-" + java.util.UUID.randomUUID(),
+                    engine = newEngine,
+                    images = att.images.map { it.second },
+                    uploadScope = att.uploadScope?.takeIf { att.uploads.isNotEmpty() },
+                )
                 if (r.ok) {
                     newEngine = null
                     newInput = ""
+                    newAttachments = AssistantDraftAttachments()
                     showNewCard = false
                     filter = "all"
                 } else snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
@@ -427,13 +580,22 @@ fun AssistantScreen(
 
     fun sendReply(threadKey: String) {
         val text = replyInput.trim()
-        if (text.isEmpty() || sending) return
+        val att = replyAttachments[threadKey] ?: AssistantDraftAttachments()
+        if ((text.isEmpty() && !att.hasAny) || sending || att.uploadingCount > 0) return
         sending = true
         scope.launch {
             try {
-                val r = client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), threadId = threadKey, engine = replyEngines[threadKey])
+                val r = client.assistantSend(
+                    text = text,
+                    clientMutationId = "m-" + java.util.UUID.randomUUID(),
+                    threadId = threadKey,
+                    engine = replyEngines[threadKey],
+                    images = att.images.map { it.second },
+                    uploadScope = att.uploadScope?.takeIf { att.uploads.isNotEmpty() },
+                )
                 if (r.ok) {
                     replyEngines = replyEngines - threadKey
+                    replyAttachments = replyAttachments - threadKey
                     replyInput = ""
                     continuingKey = null
                     expandedKeys = expandedKeys + (threadKey to true)
@@ -499,6 +661,11 @@ fun AssistantScreen(
                         assistantName = assistantName,
                         input = newInput,
                         onInput = { newInput = it },
+                        attachments = newAttachments,
+                        onPickImages = { launchPhotoPicker(PICK_TARGET_NEW) },
+                        onPickFiles = { launchFilePicker(PICK_TARGET_NEW) },
+                        onRemoveImage = { removeDraftImage(PICK_TARGET_NEW, it) },
+                        onRemoveUpload = { removeDraftUpload(PICK_TARGET_NEW, it) },
                         busy = sending,
                         canCollapse = threads.isNotEmpty(),
                         onClose = { showNewCard = false },
@@ -555,6 +722,7 @@ fun AssistantScreen(
                     val ids = threadDispatchedIds[g.key].orEmpty()
                     val blockTopics = topics.filter { it.masterTaskId in ids }
                     AsCardShell(
+                        client = client,
                         g = g, st = s, lookup = lookup, work = work,
                         expanded = isCardExpanded(g),
                         focus = g.key == focusKey || g.key == continuingKey,
@@ -564,6 +732,11 @@ fun AssistantScreen(
                         topics = blockTopics,
                         replyInput = replyInput,
                         onReplyInput = { replyInput = it },
+                        replyAttachments = replyAttachments[g.key] ?: AssistantDraftAttachments(),
+                        onPickReplyImages = { launchPhotoPicker(g.key) },
+                        onPickReplyFiles = { launchFilePicker(g.key) },
+                        onRemoveReplyImage = { removeDraftImage(g.key, it) },
+                        onRemoveReplyUpload = { removeDraftUpload(g.key, it) },
                         sending = sending,
                         onToggleExpand = { pinOpen ->
                             val next = if (pinOpen) true else !isCardExpanded(g)
@@ -636,6 +809,7 @@ fun AssistantScreen(
                         val ids = threadDispatchedIds[g.key].orEmpty()
                         val blockTopics = topics.filter { it.masterTaskId in ids }
                         AsCardShell(
+                            client = client,
                             g = g, st = s, lookup = lookup, work = work,
                             expanded = isCardExpanded(g),
                             focus = g.key == focusKey || g.key == continuingKey,
@@ -645,6 +819,11 @@ fun AssistantScreen(
                             topics = blockTopics,
                             replyInput = replyInput,
                             onReplyInput = { replyInput = it },
+                            replyAttachments = replyAttachments[g.key] ?: AssistantDraftAttachments(),
+                            onPickReplyImages = { launchPhotoPicker(g.key) },
+                            onPickReplyFiles = { launchFilePicker(g.key) },
+                            onRemoveReplyImage = { removeDraftImage(g.key, it) },
+                            onRemoveReplyUpload = { removeDraftUpload(g.key, it) },
                             sending = sending,
                             onToggleExpand = { pinOpen ->
                                 val next = if (pinOpen) true else !isCardExpanded(g)
@@ -794,18 +973,218 @@ private fun ShopkeeperHeroCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DraftAttachmentsStrip(
+    attachments: AssistantDraftAttachments,
+    onRemoveImage: (Uri) -> Unit,
+    onRemoveUpload: (String) -> Unit,
+) {
+    if (!attachments.hasAny && attachments.uploadingCount == 0) return
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (attachments.images.isNotEmpty()) {
+            var viewing by remember { mutableStateOf<Int?>(null) }
+            viewing?.let { start -> ImageViewer(attachments.images.map { it.first }, start, null) { viewing = null } }
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                attachments.images.forEachIndexed { i, (uri, _) ->
+                    Box {
+                        coil.compose.AsyncImage(
+                            model = uri,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ownwardColors.Surface2)
+                                .viewerThumb(i, attachments.images.size) { viewing = i },
+                        )
+                        IconButton(
+                            onClick = { onRemoveImage(uri) },
+                            modifier = Modifier
+                                .size(20.dp)
+                                .align(Alignment.TopEnd)
+                                .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                        ) {
+                            Icon(Icons.Filled.Close, tr("移除图片", "Remove image"), tint = Color.White, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                }
+            }
+        }
+        if (attachments.uploads.isNotEmpty() || attachments.uploadingCount > 0) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                attachments.uploads.forEach { file ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ownwardColors.Surface2,
+                        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    ) {
+                        Row(
+                            Modifier.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                            Text(
+                                file.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 180.dp).padding(end = 2.dp),
+                            )
+                            Text(
+                                UploadLimits.formatBytes(file.bytes),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            IconButton(onClick = { onRemoveUpload(file.name) }, modifier = Modifier.size(20.dp)) {
+                                Icon(Icons.Filled.Close, tr("移除附件", "Remove attachment"), modifier = Modifier.size(12.dp))
+                            }
+                        }
+                    }
+                }
+                if (attachments.uploadingCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = ownwardColors.Surface2,
+                        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                            Text(
+                                tr("正在上传（${attachments.uploadingCount}）…", "Uploading (${attachments.uploadingCount})…"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentActionButtons(
+    enabled: Boolean,
+    imageCount: Int,
+    uploadCount: Int,
+    onPickImages: () -> Unit,
+    onPickFiles: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        IconButton(
+            enabled = enabled && imageCount < ImageEncoder.MAX_IMAGES,
+            onClick = onPickImages,
+            modifier = Modifier.size(34.dp),
+        ) {
+            Icon(
+                Icons.Outlined.Image,
+                contentDescription = tr("添加图片", "Add images"),
+                tint = if (enabled && imageCount < ImageEncoder.MAX_IMAGES) MaterialTheme.colorScheme.onSurfaceVariant else ownwardColors.Outline,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        IconButton(
+            enabled = enabled && uploadCount < UploadLimits.MAX_FILES,
+            onClick = onPickFiles,
+            modifier = Modifier.size(34.dp),
+        ) {
+            Icon(
+                Icons.Outlined.AttachFile,
+                contentDescription = tr("添加附件", "Add files"),
+                tint = if (enabled && uploadCount < UploadLimits.MAX_FILES) MaterialTheme.colorScheme.onSurfaceVariant else ownwardColors.Outline,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssistantMessageImages(msgId: String, count: Int, client: OwnwardClient) {
+    if (count <= 0) return
+    val context = LocalContext.current
+    val auth = client.authHeader()
+    val urls = remember(msgId, count, client) {
+        (0 until count).map { i -> client.absUrl(client.assistantImagePath(msgId, i)) }
+    }
+    var viewing by remember { mutableStateOf<Int?>(null) }
+    viewing?.let { ImageViewer(urls, it, auth) { viewing = null } }
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        urls.forEachIndexed { i, url ->
+            coil.compose.AsyncImage(
+                model = ownwardImageRequest(context, url, auth).build(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(84.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ownwardColors.Surface2)
+                    .viewerThumb(i, urls.size) { viewing = i },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AssistantMessageUploads(uploads: List<AssistantUpload>) {
+    if (uploads.isEmpty()) return
+    FlowRow(
+        Modifier.padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        uploads.forEach { file ->
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = ownwardColors.Surface2,
+                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                    Text(file.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp))
+                    Text(UploadLimits.formatBytes(file.bytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun InlineNewCardComposer(
     assistantName: String,
     input: String,
     onInput: (String) -> Unit,
+    attachments: AssistantDraftAttachments,
+    onPickImages: () -> Unit,
+    onPickFiles: () -> Unit,
+    onRemoveImage: (Uri) -> Unit,
+    onRemoveUpload: (String) -> Unit,
     busy: Boolean,
     canCollapse: Boolean,
     onClose: () -> Unit,
     enginePicker: @Composable () -> Unit,
     onSend: () -> Unit,
 ) {
-    val canSend = !busy && input.trim().isNotEmpty()
+    val canSend = !busy && attachments.uploadingCount == 0 && input.trim().isNotEmpty()
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = ownwardColors.Surface1,
@@ -821,20 +1200,36 @@ private fun InlineNewCardComposer(
                     TextButton(onClick = onClose) { Text(tr("收起", "Close"), style = MaterialTheme.typography.labelSmall) }
                 }
             }
-            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = onInput,
-                    placeholder = { Text(tr("跟 $assistantName 说要办的事…", "Tell $assistantName what needs doing…"), style = MaterialTheme.typography.bodySmall) },
-                    minLines = 2,
-                    maxLines = 6,
-                    modifier = Modifier.weight(1f),
+            DraftAttachmentsStrip(attachments, onRemoveImage, onRemoveUpload)
+            OutlinedTextField(
+                value = input,
+                onValueChange = onInput,
+                placeholder = { Text(tr("跟 $assistantName 说要办的事…", "Tell $assistantName what needs doing…"), style = MaterialTheme.typography.bodySmall) },
+                minLines = 2,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (input.trim().isEmpty() && attachments.hasAny) {
+                Text(
+                    tr("说一句要办什么，图片和附件会一起发出", "Add a brief note — images and files will be sent along"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AttachmentActionButtons(
+                    enabled = !busy,
+                    imageCount = attachments.images.size,
+                    uploadCount = attachments.uploads.size,
+                    onPickImages = onPickImages,
+                    onPickFiles = onPickFiles,
+                )
+                Spacer(Modifier.weight(1f))
                 IconButton(
                     enabled = canSend,
                     onClick = onSend,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .background(if (canSend) MaterialTheme.colorScheme.onBackground else ownwardColors.Outline, CircleShape),
                 ) {
                     if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.background)
@@ -859,6 +1254,7 @@ private fun Hint(text: String) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AsCardShell(
+    client: OwnwardClient,
     g: AsThread,
     st: AssistantState,
     lookup: TaskLookup,
@@ -871,6 +1267,11 @@ private fun AsCardShell(
     topics: List<ai.ownward.app.data.TopicView>,
     replyInput: String,
     onReplyInput: (String) -> Unit,
+    replyAttachments: AssistantDraftAttachments,
+    onPickReplyImages: () -> Unit,
+    onPickReplyFiles: () -> Unit,
+    onRemoveReplyImage: (Uri) -> Unit,
+    onRemoveReplyUpload: (String) -> Unit,
     sending: Boolean,
     onToggleExpand: (pinOpen: Boolean) -> Unit,
     onStartContinue: () -> Unit,
@@ -993,29 +1394,33 @@ private fun AsCardShell(
                 if (u != null) {
                     val longUser = u.text.length > 300 || u.text.count { it == '\n' } >= 6
                     var userOpen by rememberSaveable(u.id) { mutableStateOf(false) }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
-                            SelectionContainer {
-                                Text(
-                                    u.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = if (longUser && !userOpen) 6 else Int.MAX_VALUE,
-                                    overflow = if (longUser && !userOpen) TextOverflow.Ellipsis else TextOverflow.Clip,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (u.text.isNotBlank()) {
+                            Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
+                                SelectionContainer {
+                                    Text(
+                                        u.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = if (longUser && !userOpen) 6 else Int.MAX_VALUE,
+                                        overflow = if (longUser && !userOpen) TextOverflow.Ellipsis else TextOverflow.Clip,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                            if (longUser) {
+                                TextButton(
+                                    onClick = { userOpen = !userOpen },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                ) {
+                                    Text(
+                                        if (userOpen) tr("收起", "Collapse") else tr("展开问题", "Show full question"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
                             }
                         }
-                        if (longUser) {
-                            TextButton(
-                                onClick = { userOpen = !userOpen },
-                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                            ) {
-                                Text(
-                                    if (userOpen) tr("收起", "Collapse") else tr("展开问题", "Show full question"),
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            }
-                        }
+                        if (u.images.isNotEmpty()) AssistantMessageImages(u.id, u.images.size, client)
+                        if (u.uploads.isNotEmpty()) AssistantMessageUploads(u.uploads)
                     }
                     if (u.id in st.orphans) Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(tr("这句没处理完（daemon 重启了）", "This one wasn't finished (the daemon restarted)"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger, modifier = Modifier.weight(1f))
@@ -1052,7 +1457,7 @@ private fun AsCardShell(
             }
 
             if (continuing) {
-                val canReply = !sending && replyInput.trim().isNotEmpty()
+                val canReply = !sending && replyAttachments.uploadingCount == 0 && (replyInput.trim().isNotEmpty() || replyAttachments.hasAny)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1061,20 +1466,29 @@ private fun AsCardShell(
                         enginePicker()
                         TextButton(onClick = onCancelContinue) { Text(tr("取消", "Cancel"), style = MaterialTheme.typography.labelSmall) }
                     }
-                    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = replyInput,
-                            onValueChange = onReplyInput,
-                            placeholder = { Text(tr("接着这件事说…", "Follow up on this card…"), style = MaterialTheme.typography.bodySmall) },
-                            minLines = 1,
-                            maxLines = 5,
-                            modifier = Modifier.weight(1f),
+                    DraftAttachmentsStrip(replyAttachments, onRemoveReplyImage, onRemoveReplyUpload)
+                    OutlinedTextField(
+                        value = replyInput,
+                        onValueChange = onReplyInput,
+                        placeholder = { Text(tr("接着这件事说…", "Follow up on this card…"), style = MaterialTheme.typography.bodySmall) },
+                        minLines = 1,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        AttachmentActionButtons(
+                            enabled = !sending,
+                            imageCount = replyAttachments.images.size,
+                            uploadCount = replyAttachments.uploads.size,
+                            onPickImages = onPickReplyImages,
+                            onPickFiles = onPickReplyFiles,
                         )
+                        Spacer(Modifier.weight(1f))
                         IconButton(
                             enabled = canReply,
                             onClick = onSendReply,
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(36.dp)
                                 .background(if (canReply) MaterialTheme.colorScheme.onBackground else ownwardColors.Outline, CircleShape),
                         ) {
                             if (sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.background)

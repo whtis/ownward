@@ -8,15 +8,16 @@ import { toast } from "../state/toast.ts";
 import { t } from "../i18n.ts";
 import { refreshPending } from "../state/decisions.ts";
 import { refreshWork } from "../state/work.ts";
-import type { ActionView, MeetingView, ProactiveOverview, RoutineCard, ShelfItemView, StewardView } from "../types.ts";
+import type { ActionView, MeetingView, ProactiveOverview, ReportDraftSummaryView, RoutineCard, ShelfItemView, StewardView, TodayShiftView } from "../types.ts";
 import { actionStateBody, type BatchState } from "./model.ts";
 
 export type TodayData = {
   loading: boolean;
   actions: ActionView[]; shelf: ShelfItemView[]; routines: RoutineCard[]; stewards: StewardView[];
+  shifts: TodayShiftView[]; reportDrafts: ReportDraftSummaryView[];
   errors: { actions?: boolean; routines?: boolean };
 };
-export const today = signal<TodayData>({ loading: true, actions: [], shelf: [], routines: [], stewards: [], errors: {} });
+export const today = signal<TodayData>({ loading: true, actions: [], shelf: [], routines: [], stewards: [], shifts: [], reportDrafts: [], errors: {} });
 export const meetings = signal<{ loading: boolean; items: MeetingView[]; error: string }>({ loading: true, items: [], error: "" });
 export const proactive = signal<ProactiveOverview | null>(null);
 
@@ -32,9 +33,11 @@ export async function loadToday(opts: { quiet?: boolean } = {}) {
   );
   void refreshWork();
   void refreshPending();
-  const [actions, stewards] = await Promise.all([
+  const [actions, stewards, shiftsRes, draftsRes] = await Promise.all([
     orNull(getJSON<ActionView[]>("/api/actions")),
     orNull(getJSON<{ stewards?: StewardView[] }>("/api/roles/stewards")),
+    orNull(getJSON<{ shifts?: TodayShiftView[] }>("/api/shifts")),
+    orNull(getJSON<{ drafts?: ReportDraftSummaryView[] }>("/api/report-drafts")),
   ]);
   if (my !== seq) return;
   today.value = {
@@ -43,6 +46,8 @@ export async function loadToday(opts: { quiet?: boolean } = {}) {
     shelf: [],
     routines: [],
     stewards: Array.isArray(stewards?.stewards) ? stewards!.stewards! : [],
+    shifts: Array.isArray(shiftsRes?.shifts) ? shiftsRes!.shifts! : [],
+    reportDrafts: Array.isArray(draftsRes?.drafts) ? draftsRes!.drafts! : [],
     errors: { actions: !Array.isArray(actions) },
   };
 }

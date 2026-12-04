@@ -4,7 +4,9 @@ import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantMsg
 import ai.ownward.app.data.AssistantState
+import ai.ownward.app.data.OutImage
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 
 // 主助手对话的纯逻辑（不碰 Compose，AssistantModelTest 直接测）：一件事一块（asThreads）、每块的状态、「新结论」、状态条计数与筛选。
@@ -158,7 +160,15 @@ fun workTaskLookup(items: List<ai.ownward.app.data.WorkItem>): TaskLookup = { id
 
 /** 主助手 POST 的 body（与 web Draft / AssistantView 同形；单测逐字断言）。
  *  resendOf：「重发」那句的 id——下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底） */
-fun assistantSendBody(text: String, clientMutationId: String? = null, resendOf: String? = null, threadId: String? = null, engine: ActiveEngineSpec? = null): kotlinx.serialization.json.JsonObject =
+fun assistantSendBody(
+    text: String,
+    clientMutationId: String? = null,
+    resendOf: String? = null,
+    threadId: String? = null,
+    engine: ActiveEngineSpec? = null,
+    images: List<OutImage> = emptyList(),
+    uploadScope: String? = null,
+): kotlinx.serialization.json.JsonObject =
     buildJsonObject {
         put("text", JsonPrimitive(text))
         if (!clientMutationId.isNullOrEmpty()) put("clientMutationId", JsonPrimitive(clientMutationId))
@@ -169,6 +179,15 @@ fun assistantSendBody(text: String, clientMutationId: String? = null, resendOf: 
             put("model", JsonPrimitive(engine.model))
             put("effort", JsonPrimitive(engine.effort))
         })
+        if (images.isNotEmpty()) put("images", buildJsonArray {
+            images.forEach { im ->
+                add(buildJsonObject {
+                    put("media_type", JsonPrimitive(im.media_type))
+                    put("data", JsonPrimitive(im.data))
+                })
+            }
+        })
+        if (!uploadScope.isNullOrEmpty()) put("uploadScope", JsonPrimitive(uploadScope))
     }
 
 fun assistantDispatchRoleBody(roleId: String, text: String): kotlinx.serialization.json.JsonObject =

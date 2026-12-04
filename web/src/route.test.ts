@@ -9,7 +9,7 @@ describe("drawer / turn", () => {
     expect(parseRoute("?tab=work&item=a&drawer=process&turn=3")).toMatchObject({ drawer: "process", turn: 3 });
     expect(parseRoute("?tab=work&item=a&drawer=nope&turn=-1")).toMatchObject({ drawer: null, turn: null });
     expect(parseRoute("?tab=work&item=a&drawer=changes")).toMatchObject({ drawer: "changes" });
-    expect(parseRoute("?tab=work&item=a&drawer=checks")).toMatchObject({ drawer: "checks" });
+    expect(parseRoute("?tab=work&item=a&drawer=checks")).toMatchObject({ drawer: null });
   });
   test("序列化往返稳定；地址里不再写 view", () => {
     const r = parseRoute("?turn=4&drawer=process&view=chat&item=t%231&tab=work");
@@ -44,7 +44,8 @@ describe("W6：旧 view 三页签 → 面板", () => {
     expect(resolveDrawer(parseRoute("?tab=work&item=a"), true)).toBe("process");
     expect(resolveDrawer(parseRoute("?tab=work&item=a"), false)).toBeNull();
     expect(resolveDrawer(parseRoute("?tab=work&item=a&drawer=off"), true)).toBeNull();
-    expect(resolveDrawer(parseRoute("?tab=work&item=a&drawer=checks"), false)).toBe("checks");
+    expect(resolveDrawer(parseRoute("?tab=work&item=a&drawer=task"), false)).toBe("task");
+    expect(resolveDrawer(parseRoute("?tab=work&item=a&drawer=checks"), false)).toBeNull();
     expect(resolveDrawer(parseRoute("?tab=work"), true)).toBeNull();
   });
 });
@@ -177,10 +178,21 @@ test("calendar date, month view and selected occurrence round-trip", () => {
   expect(resolveDrawer(parseRoute("?tab=roles&item=role-chat:a&drawer=process&turn=3"), true)).toBeNull();
   for (const date of ["2026-02-30", "2026-13-01", "oops"]) expect(parseRoute(`?tab=calendar&date=${date}`).date).toBeNull();
   expect(placeOf(r)).toBe("日历");
+  const listR = parseRoute("?tab=today&todayView=calendar&calendarView=list&item=shift:edit:weekly-report");
+  expect(listR).toMatchObject({ tab: "today", todayView: "calendar", calendarView: "list", item: "shift:edit:weekly-report" });
+  expect(parseRoute(routeToSearch(listR))).toEqual(listR);
 });
 
 test("old assistant today bookmarks migrate to the standalone Today page", () => {
   const r = parseRoute("?tab=work&item=assistant-today&drawer=process&turn=3");
   expect(r).toMatchObject({ tab: "today", item: null, drawer: null, turn: null });
   expect(routeToSearch(r)).toBe("?tab=today");
+});
+
+test("today report draft deep link round-trips and drops invalid keys", () => {
+  const r = parseRoute("?tab=today&draft=work-daily-curator%3A2026-12-03");
+  expect(r).toMatchObject({ tab: "today", draft: "work-daily-curator:2026-12-03" });
+  expect(parseRoute(routeToSearch(r))).toEqual(r);
+  expect(parseRoute("?tab=today&draft=../evil:2026-12-03").draft).toBeUndefined();
+  expect(mergeRoute(r, { draft: null }).draft).toBeUndefined();
 });

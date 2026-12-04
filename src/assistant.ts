@@ -31,6 +31,7 @@ import { askAnswerText, askFallbackText, asksFile, readAsks, validatePicks, type
 import type { WorkTask } from "./dispatch.ts";
 import { notifyWorkChanged } from "./work-items.ts";
 import { IMAGE_TYPES, validateImageInputs } from "./image-input.ts";
+import { listUploads, sealUploadScope, uploadScopeDir, uploadTrailer, type StagedUpload } from "./session-uploads.ts";
 import { assistantName } from "./assistant-name.ts";
 import { defaultCodexModel } from "./session-options.ts";
 import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
@@ -83,6 +84,9 @@ export interface AssistantMsg {
   report?: AssistantReport;
   /** user 那句附的图：字节落 data/assistant/images/<file>，这里只记文件名。派发 / 追加 / 选角色后派发时原样转给角色 */
   images?: AssistantImage[];
+  /** user 那句附的文件：落盘在 data/uploads/<uploadScope>/，这里只记 scope 与文件清单。派发 / 追加 / 重发时一并授权并附路径 */
+  uploadScope?: string;
+  uploads?: AssistantUpload[];
   /** 这条回话走的是老路径（llmJson 分派），因为 Ownward 主会话这次用不了。主会话正常回的不带 */
   mode?: "simple";
   /** 主会话 ask_user 的卡（ask-ledger.ts）：text 是纯文本兜底（移动端不认识这个字段，照旧画正文）。answer 只在 /api/assistant 投影时补上 */
@@ -96,6 +100,7 @@ export interface AssistantMsg {
 }
 export interface AssistantAskUser { id: string; questions: AskQuestion[]; modelInput: true; answer?: { msgId: string; ts: string; picks: AskPick[] } }
 export interface AssistantImage { file: string; mediaType: string }
+export interface AssistantUpload { name: string; bytes: number }
 export interface AssistantReport { taskId: string; roleName?: string; project?: string; outcome: CommandOutcome; truncated?: boolean }
 
 /** 模型的决定（未校验）。只认这四种动作 */
@@ -545,6 +550,25 @@ export function assistantImagesOf(id: string | undefined, root = DATA): Assistan
   if (!id) return [];
   return (readThread(root).find((m) => m.id === id && m.role === "user")?.images ?? []).filter((im) => IMAGE_FILE.test(im.file) && !!IMAGE_TYPES[im.mediaType]);
 }
+/** 「重发」那句原来附的文件 scope 与清单 */
+export function assistantUploadsOf(id: string | undefined, root = DATA): { uploadScope?: string; uploads: AssistantUpload[] } {
+  if (!id) return { uploads: [] };
+  const m = readThread(root).find((x) => x.id === id && x.role === "user");
+  if (!m?.uploadScope) return { uploads: [] };
+  try {
+    const files = listUploads(m.uploadScope, root);
+    if (!files.length) return { uploads: [] };
+    return { uploadScope: m.uploadScope, uploads: files.map(({ name, bytes }) => ({ name, bytes })) };
+  } catch { return { uploads: [] }; }
+}
+/** 读回一句话的文件附件目录与清单（给主会话 / 派发 / 追加用） */
+export function loadAssistantUploads(m: Pick<AssistantMsg, "uploadScope" | "uploads"> | undefined, root = DATA): { scope: string; dir: string; files: StagedUpload[] } | null {
+  if (!m?.uploadScope) return null;
+  const dir = uploadScopeDir(m.uploadScope, root);
+  const files = listUploads(m.uploadScope, root);
+  if (!files.length) return null;
+  return { scope: m.uploadScope, dir, files };
+}
 
 /** 纯函数：提交的 answers（{ askId, picks }）对上线程里哪张 ask_user 卡。dup = 这张卡已经答过了（回原来那句，不再发）；
  *  卡不存在、题 / 选项对不上回一句原因 */
@@ -664,11 +688,21 @@ export async function mutateAssistantTurn(request: AssistantControlRequest) {
   return { ok: true as const, msg: response };
 }
 
-export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine): { ok: boolean; id?: string; msg: string; errorCode?: string } {
+export function assistantSend(text: string, cid?: string, origin?: AssistantOrigin, images?: unknown, reuse: AssistantImage[] = [], answers?: unknown, resendOf?: string, rawThreadId?: string, engine?: AssistantEngine, rawUploadScope?: string, reuseUploads?: { uploadScope?: string; uploads?: AssistantUpload[] }): { ok: boolean; id?: string; msg: string; errorCode?: string } {
   let t = String(text || "").trim();
-  if (!t && !answers) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发（图会一起转给接手的角色）" : "内容为空" };
-  if (t.length > MAX_TEXT) return { ok: false, msg: `太长了（${t.length} 字）：一句话最多 ${MAX_TEXT} 字，拆开发` };
   const explicitThread = typeof rawThreadId === "string" ? rawThreadId.trim() : "";
+  const uploadScopeIn = typeof rawUploadScope === "string" ? rawUploadScope.trim() : "";
+  const hasRawImages = (Array.isArray(images) && images.length > 0) || reuse.length > 0;
+  const hasRawUploads = Boolean(uploadScopeIn) || Boolean(reuseUploads?.uploads?.length);
+  if (!t && !answers) {
+    if (!explicitThread && !resendOf) {
+      if (hasRawImages && !hasRawUploads) return { ok: false, msg: "光有图不知道要办什么：说一句话再发（图会一起转给接手的角色）" };
+      if (hasRawUploads) return { ok: false, msg: "光有附件不知道要办什么：说一句话再发（附件会一起转给接手的角色）" };
+      return { ok: false, msg: "内容为空" };
+    }
+    if (!hasRawImages && !hasRawUploads) return { ok: false, msg: "内容为空" };
+  }
+  if (t.length > MAX_TEXT) return { ok: false, msg: `太长了（${t.length} 字）：一句话最多 ${MAX_TEXT} 字，拆开发` };
   const all = cid || resendOf || answers || explicitThread ? readThread() : [];
   const dup = cid ? all.find((m) => m.role === "user" && m.cid === cid) : undefined;
   if (dup) return { ok: true, id: dup.id, msg: "已收到" };
@@ -710,7 +744,24 @@ export function assistantSend(text: string, cid?: string, origin?: AssistantOrig
   const id = newId(), saved = saveAssistantImages(id, images);
   if ("msg" in saved) return { ok: false, msg: saved.msg };
   const pics = [...reuse, ...saved.images];
-  const m = append({ id, role: "user", text: t, ts: now(), ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(threadId ? { threadId } : {}), ...(pics.length ? { images: pics } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
+  let finalUploadScope: string | undefined;
+  let finalUploads: AssistantUpload[] = [];
+  if (uploadScopeIn) {
+    try {
+      const sealed = sealUploadScope(uploadScopeIn);
+      if (sealed.files.length) {
+        finalUploadScope = sealed.scope;
+        finalUploads = sealed.files.map(({ name, bytes }) => ({ name, bytes }));
+      }
+    } catch (e) {
+      return { ok: false, msg: errText(e) };
+    }
+  } else if (reuseUploads?.uploadScope && reuseUploads.uploads?.length) {
+    finalUploadScope = reuseUploads.uploadScope;
+    finalUploads = reuseUploads.uploads;
+  }
+  if (!t && !answers && !pics.length && !finalUploads.length) return { ok: false, msg: "内容为空" };
+  const m = append({ id, role: "user", text: t, ts: now(), ...(engine && { engine }), ...(engineScope && engineScope !== threadId && { engineScope }), ...(cid ? { cid: String(cid).slice(0, 80) } : {}), ...(origin ? { origin } : {}), ...(threadId ? { threadId } : {}), ...(pics.length ? { images: pics } : {}), ...(finalUploadScope && finalUploads.length ? { uploadScope: finalUploadScope, uploads: finalUploads } : {}), ...(ans ? { answers: ans } : {}), ...(failedSource && { resendOf: failedSource.id }) });
   pending.add(m.id);
   chain = chain.then(() => handle(m)).catch((e) => {
     // 处理链自己炸了（角色清单读不出来这类）：也要给这句一个下文，不然工作台只见 orphan、手机上一片安静（规则 9）
@@ -748,15 +799,22 @@ async function handle(user: AssistantMsg): Promise<void> {
  *  命令身份固定 assistant:<这句 id> + solo：sweepOrgMainTurns 按它判这一轮的终态，consult_role / dispatch_task 按它认这一轮是哪句话 */
 async function sendToOrgMain(user: AssistantMsg): Promise<void> {
   const images = loadAssistantImages(user);
+  const uploads = loadAssistantUploads(user);
   const OM = await import("./org-main.ts");
   const org = await OM.ensureOrgMain(user);
   const { SessionRepository } = await import("./sessions/repository.ts");
   const session = new SessionRepository(DATA).getByTaskId(org.id);
   if (!session) throw new Error("主会话没有会话记录");
   const { createSessionService } = await import("./session-service.ts");
-  const svc = createSessionService(org.id, [org.cwd]);
+  const svc = createSessionService(org.id, uploads ? [org.cwd, uploads.dir] : [org.cwd]);
+  if (uploads && !(session.extraDirs ?? []).includes(uploads.dir)) {
+    await svc.addDirectory(org.id, uploads.dir);
+  }
   const st: any = await svc.state(org.id);
-  const out = await OM.orgMainOutgoing(org, user.text, { nativeRef: session.nativeRef ?? null, busy: st?.turn === "running" || !!st?.queued?.length }, DATA, undefined, user);
+  const baseText = user.text.trim()
+    ? user.text + (uploads ? uploadTrailer(uploads.files) : "")
+    : (uploads ? uploadTrailer(uploads.files).trimStart() : (images.length ? "（用户附了图片，请结合当前卡片上下文处理）" : ""));
+  const out = await OM.orgMainOutgoing(org, baseText, { nativeRef: session.nativeRef ?? null, busy: st?.turn === "running" || !!st?.queued?.length }, DATA, undefined, user);
   // 评审 L1：发出去（或结果未知）之后才记在途。先记的话，send 还在和 Runner 同步时巡检按 u.ts 算年龄、查不到命令就判成 cancelled 假失败；
   // 这段时间 pending 里还有这句，界面不会画成 orphan
   try {
@@ -798,7 +856,7 @@ ${cardsSummary || "（无）"}
 ${history || "（无）"}
 
 ## 用户这句话${user.threadId ? `（用户在续卡片 threadId=${user.threadId}）` : ""}
-${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.images.length} 张图：派新任务或追加时会原样转给接手的角色。你看不到图，别猜图里是什么；要用到图就派出去或追加，不要直接回答。）` : ""}`;
+${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.images.length} 张图：派新任务或追加时会原样转给接手的角色。你看不到图，别猜图里是什么；要用到图就派出去或追加，不要直接回答。）` : ""}${user.uploads?.length ? `\n\n（用户附了 ${user.uploads.length} 个文件：${user.uploads.map((f) => f.name).join("、")}。派新任务或追加时会把文件路径与目录授权一并转给接手的角色。）` : ""}`;
   let raw: RawDecision | null = null;
   try {
     const { llmJson, queryProviderJson } = await import("./llm.ts");
@@ -835,8 +893,16 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
     if (modelWritten) updateTask(plan.task.id, { modelInput: true });
     try {
       const { createSessionService } = await import("./session-service.ts");
+      const { SessionRepository } = await import("./sessions/repository.ts");
       const roots = cfg.architecture?.allowedRoots ?? [];
-      const r = await createSessionService(plan.task.id, roots).send(plan.task.id, { text: plan.instruction, images: loadAssistantImages(user), clientMutationId: mutationId, solo: true });
+      const uploads = loadAssistantUploads(user);
+      const svc = createSessionService(plan.task.id, uploads ? [...roots, uploads.dir] : roots);
+      if (uploads) {
+        const granted = new Set(new SessionRepository(DATA).getByTaskId(plan.task.id)?.extraDirs ?? []);
+        if (!granted.has(uploads.dir)) await svc.addDirectory(plan.task.id, uploads.dir);
+      }
+      const outText = uploads && !plan.instruction.includes(uploads.dir) ? plan.instruction + uploadTrailer(uploads.files) : plan.instruction;
+      const r = await svc.send(plan.task.id, { text: outText, images: loadAssistantImages(user), clientMutationId: mutationId, solo: true });
       say({ ...base, text: plan.reply || `追加到「${plan.task.title}」${r?.queued ? "（它正忙，排在队里，这一轮结束就发出）" : ""}`, dispatch: followed });
     } catch (e: any) {
       // 投递结果未知时不说「没追加进去」：它可能已经在跑了，结论照常带回，也不要让人重发
@@ -847,7 +913,9 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
   }
   try {
     const images = loadAssistantImages(user);
-    const task = await dispatchTask({ dir: plan.role.dir, prompt: plan.instruction, role: plan.role.id, ...dispatchEngine(user?.engine), ordinary: true, ...(images.length ? { images } : {}) });
+    const uploads = loadAssistantUploads(user);
+    const promptText = plan.instruction || (uploads ? "请查看附件" : images.length ? "请查看附图" : "");
+    const task = await dispatchTask({ dir: plan.role.dir, prompt: promptText, role: plan.role.id, ...dispatchEngine(user?.engine), ordinary: true, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}) });
     // t.task 存的是模型写的指令。派发入口过 vertical 的字段白名单，带不进去，只能派完立刻补；收割要等任务结束，赶得上
     if (modelWritten) updateTask(task.id, { modelInput: true });
     say({ ...base, text: plan.reply || `交给 ${plan.role.name} 了`,

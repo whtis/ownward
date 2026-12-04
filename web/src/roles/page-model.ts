@@ -51,13 +51,20 @@ export const scopeLabel = (s?: string) => (s === "work" ? "工作" : s === "priv
 export const roleTypeOf = (r: Pick<RoleFull, "type"> | null | undefined): "lead" | "project" => (r?.type === "project" ? "project" : "lead");
 
 /* ---- 运行时引擎（批 2 的 engine / model / effort）：三者都可选，缺省 = 不分引擎、不带参数 ---- */
-/** 一条角色实际会用的引擎串：有配就列出，没配就是默认 claude —— 只用于展示，不参与决策 */
+/** 一条角色实际会用的引擎串：有配就列出，没配就是默认 claude —— 只用于展示，不参与决策；
+ *  若未写 engine 但 model 已自带 provider 前缀（如 codex/gpt-6.1-sol），不再硬拼 claude 前缀 */
 export function roleEngineText(r: Pick<RoleFull, "engine" | "model" | "effort"> | null | undefined): string {
-  return [r?.engine || "claude", r?.model, r?.effort].filter(Boolean).join(" · ");
+  const model = r?.model?.trim() || "";
+  const engine = r?.engine?.trim() || (model.includes("/") ? "" : "claude");
+  return [engine, model, r?.effort?.trim() || ""].filter(Boolean).join(" · ");
 }
 /** 三个字段一个都没写 = 走默认；面板上标「默认引擎」，别让人以为已经配过 */
 export const roleEngineIsDefault = (r: Pick<RoleFull, "engine" | "model" | "effort"> | null | undefined): boolean =>
   !r?.engine && !r?.model && !r?.effort;
+
+/** 识别自动生成项目 Owner 的样板描述，用于在列表视觉降噪（不丢字，仅降一级对比度） */
+export const isAutoRoleDesc = (desc?: string): boolean =>
+  /的项目负责人：派到这个仓库的任务默认由它接/.test(String(desc || ""));
 
 /** vault 相对路径（笔记 tab 的 ?path= 收的就是这个）：<scope>/roles/<id>/<file>、<scope>/projects/<slug>/<file> */
 export const roleDocPath = (r: Pick<RoleFull, "id" | "scope">, file: string) => `${r.scope ? `${r.scope}/` : ""}roles/${r.id}/${file}`;

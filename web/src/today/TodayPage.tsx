@@ -16,14 +16,15 @@ import { pendingDecisions } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { setGroupMode, setSidebarGroupOpen, workError, workItems } from "../state/work.ts";
 import { ageText, currentTimeZone, durationText, formatTime } from "../time.ts";
-import type { ActionView } from "../types.ts";
+import type { ActionView, ReportDraftSummaryView } from "../types.ts";
 import { Card, SectionHead } from "./bits.tsx";
 import { ConfirmButton } from "./ConfirmButton.tsx";
 import {
-  doneToday, isGoalsAction, needsSummary, nextMeetingIn, type NeedsSummary, personalNeeds, PROJECTS_SHOW, projectParts, projectRows,
+  activeShiftRows, doneToday, isGoalsAction, needsSummary, nextMeetingIn, type NeedsSummary, personalNeeds, PROJECTS_SHOW, projectParts, projectRows,
   routineDue, scheduleRows, tzCity, type ProjectRow, type WorkItemX,
 } from "./model.ts";
 import { NeedsYou } from "./NeedsYou.tsx";
+import { openReportDraft, ReportDraftDialog } from "./ReportDraftDialog.tsx";
 import { loadToday, meetings, setActionState, today } from "./store.ts";
 
 const hm = (iso: string) => formatTime(iso, "time");
@@ -101,16 +102,107 @@ function DraftGoals({ a }: { a: ActionView }) {
   );
 }
 
+function DraftReport({ d }: { d: ReportDraftSummaryView }) {
+  const [busy, setBusy] = useState(false);
+  const docUrl = safeUrl(d.docUrl);
+  const statusText = d.status === "writing" ? t("写入中…") : t("草稿待审");
+  const why = [statusText, d.diffSummary, d.roleName, ageText(d.updatedAt, Date.now(), t)].filter(Boolean).join(dot);
+
+  const approve = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await postResult<{ taskId?: string; msg?: string }>(
+        `/api/report-drafts/${encodeURIComponent(d.jobId)}/${encodeURIComponent(d.date)}/approve`,
+        {},
+      );
+      toast(r.ok ? (r.msg || t("已派发写入任务")) : (r.msg || t("派发失败")), r.ok ? "info" : "bad");
+      if (r.ok) await loadToday({ quiet: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const skip = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = await postResult<{ msg?: string }>(
+        `/api/report-drafts/${encodeURIComponent(d.jobId)}/${encodeURIComponent(d.date)}/skip`,
+        {},
+      );
+      toast(r.ok ? (r.msg || t("已跳过本次草稿")) : (r.msg || t("操作失败")), r.ok ? "info" : "bad");
+      if (r.ok) await loadToday({ quiet: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      glyph="doc"
+      tone={d.status === "pending" ? "attention" : "quiet"}
+      dataKind="report-draft"
+      title={d.title}
+      why={why}
+      acts={
+        <>
+          <button type="button" class="nx-btn sm primary" disabled={busy} onClick={() => void openReportDraft(d.jobId, d.date)}>
+            {t("预览 / 编辑")}
+          </button>
+          {d.status === "writing" && d.writeTaskId ? (
+            <button type="button" class="nx-btn sm" onClick={() => navigate({ tab: "work", item: d.writeTaskId! })}>
+              {t("查看写入任务")}
+            </button>
+          ) : (
+            <ConfirmButton
+              cls="nx-btn sm"
+              disabled={busy}
+              label={t("确认写入飞书文档")}
+              ask={t("将派发任务把这份已审阅草稿局部写入飞书文档并回读核验，确定？")}
+              onConfirm={approve}
+            />
+          )}
+          {docUrl && <a class="nx-btn sm ghost" href={safeUrl(d.docUrl)} target="_blank" rel="noopener">{t("打开原文档")}</a>}
+          {d.sourceTaskId && (
+            <button type="button" class="nx-btn sm ghost" onClick={() => navigate({ tab: "work", item: d.sourceTaskId! })}>
+              {t("查看生成记录")}
+            </button>
+          )}
+          <span class="nx-spacer" />
+          <ConfirmButton cls="nx-btn sm ghost" disabled={busy} label={t("跳过")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
+        </>
+      }
+    >
+      {d.lastError && <div class="nx-td-err">{d.lastError}</div>}
+      {d.preview && <div class="nx-td-stage-preview">{d.preview}</div>}
+    </Card>
+  );
+}
+
 export function Drafts() {
   const d = today.value;
-  if (d.loading) return null;
+  const draftParam = route.value.draft;
+  useEffect(() => {
+    if (!draftParam) return;
+    const idx = draftParam.lastIndexOf(":");
+    if (idx <= 0) return;
+    void openReportDraft(draftParam.slice(0, idx), draftParam.slice(idx + 1));
+  }, [draftParam]);
+
+  if (d.loading) return <ReportDraftDialog />;
+  const reports = d.reportDrafts;
   const goals = d.actions.filter((a) => isGoalsAction(a) && (a.state === "open" || a.state === "snoozed"));
-  if (!goals.length) return null;
+  if (!reports.length && !goals.length) return <ReportDraftDialog />;
   return (
-    <section class="nx-td-sec" id="nx-td-drafts" aria-labelledby="nx-td-drafts-t">
-      <SectionHead id="nx-td-drafts-t" label={t("待你审的草稿")} count={goals.length} />
-      {goals.map((a) => <DraftGoals key={a.id} a={a} />)}
-    </section>
+    <>
+      <section class="nx-td-sec" id="nx-td-drafts" aria-labelledby="nx-td-drafts-t">
+        <SectionHead id="nx-td-drafts-t" label={t("待你审的草稿")} count={reports.length + goals.length} attention={reports.some((r) => r.status === "pending")} />
+        {reports.map((r) => <DraftReport key={r.id} d={r} />)}
+        {goals.map((a) => <DraftGoals key={a.id} a={a} />)}
+      </section>
+      <ReportDraftDialog />
+    </>
   );
 }
 
@@ -181,32 +273,46 @@ const ROUTINE_SHOW = 5;
 
 export function RoutineReports() {
   const [open, setOpen] = useState(false);
-  const autoItems = ((workItems.value?.items || []) as WorkItemX[])
-    .filter((it) => it.automated && it.column !== "needs-you")
-    .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-  if (!autoItems.length) return null;
-  const byTitle = new Map<string, { item: WorkItemX; count: number }>();
-  for (const it of autoItems) {
-    const key = `${it.who?.roleId || ""}::${it.headline || it.title}`;
-    const prev = byTitle.get(key);
-    if (prev) prev.count++;
-    else byTitle.set(key, { item: it, count: 1 });
-  }
-  const rows = [...byTitle.values()];
+  const rows = activeShiftRows(
+    today.value.shifts,
+    Date.now(),
+    (ms) => formatTime(ms, "date"),
+    (ms) => formatTime(ms, "time"),
+  );
+  if (!rows.length) return null;
   const shown = open ? rows : rows.slice(0, ROUTINE_SHOW), rest = rows.length - ROUTINE_SHOW;
+  const openRow = (r: ReturnType<typeof activeShiftRows>[number]) => {
+    if (r.taskId) navigate({ tab: "work", item: r.taskId });
+    else navigate({ ...TODAY_CALENDAR, calendarView: "list", item: `shift:edit:${r.id}` });
+  };
   return (
     <section class="nx-td-sec" id="nx-td-routines" aria-labelledby="nx-td-routines-t">
-      <SectionHead id="nx-td-routines-t" label={t("例行回报")} count={rows.length} />
+      <SectionHead id="nx-td-routines-t" label={t("定时任务")} count={rows.length}>
+        <span class="nx-spacer" />
+        <button type="button" class="nx-link nx-td-h2-act" onClick={() => navigate(TODAY_CALENDAR)}>{t("管理 ›")}</button>
+      </SectionHead>
       <div class="nx-td-evs">
-        {shown.map(({ item: it, count }) => (
-          <button type="button" class="nx-td-ev nx-td-ev-btn" key={it.id} onClick={() => navigate({ tab: "work", item: it.id })}>
-            <span class="nx-td-ev-t">{formatTime(it.lastAt, "time")}</span>
-            <div class="nx-td-ev-body">
-              <div class="nx-td-ev-ti">{it.headline || it.title}{count > 1 ? ` ×${count}` : ""}</div>
-              <div class="nx-td-ev-me">{[it.who?.roleName || it.who?.project, it.conclusion ? it.conclusion.slice(0, 48) : ""].filter(Boolean).join(dot)}</div>
-            </div>
-          </button>
-        ))}
+        {shown.map((r) => {
+          const sched = r.scheduleArgs.length ? t(r.scheduleLabel, ...r.scheduleArgs) : t(r.scheduleLabel);
+          const meta = [
+            r.roleName,
+            sched,
+            r.summary || (r.nextLabel ? t("下次 {0}", r.nextLabel) : ""),
+          ].filter(Boolean).join(dot);
+          return (
+            <button type="button" class="nx-td-ev nx-td-ev-btn" data-shift-status={r.status} key={r.id} onClick={() => openRow(r)}>
+              <span class="nx-td-ev-t">{r.status === "running" ? t("运行中") : r.whenLabel === "待跑" ? t("待跑") : r.whenLabel}</span>
+              <div class="nx-td-ev-body">
+                <div class="nx-td-ev-ti">
+                  <span>{r.name}</span>
+                  <span class="nx-td-shift-st" data-status={r.status}>{t(r.statusLabel)}</span>
+                </div>
+                <div class="nx-td-ev-me" data-err={r.status === "error" ? "true" : undefined}>{meta}</div>
+              </div>
+              <span class="nx-td-ev-r" aria-hidden="true">›</span>
+            </button>
+          );
+        })}
         {rest > 0 && <button type="button" class="nx-link nx-td-more" onClick={() => setOpen(!open)}>{open ? t("收起") : t("还有 {0} 个 ›", rest)}</button>}
       </div>
     </section>

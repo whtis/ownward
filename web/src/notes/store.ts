@@ -15,6 +15,7 @@ import type { NoteHits, VaultList, VaultBacklinks, VaultFileResponse, VaultNew, 
 export const AUTOSAVE_MS = 1200;
 export type Mode = "view" | "edit";
 export type Conflict = { kind: "disk" | "gone" | "draft"; mtime?: number } | null;
+export type SaveStamp = { at: number; auto: boolean } | null;
 
 const ls = (() => { try { return localStorage; } catch { return null; } })();
 const lsGet = (k: string) => { try { return ls?.getItem(k) ?? null; } catch { return null; } };
@@ -32,6 +33,7 @@ export const mode = signal<Mode>(lsGet("ownward-notes-mode") === "edit" ? "edit"
 export const saving = signal(false);
 export const conflict = signal<Conflict>(null);
 export const saveError = signal("");
+export const lastSaved = signal<SaveStamp>(null);
 export const backlinks = signal<(VaultBacklinks & { path: string }) | null>(null);
 export const query = signal("");
 export const search = signal<(VaultSearch & { q: string }) | null>(null);
@@ -131,7 +133,7 @@ export async function openNote(path: string, opts: OpenOpts = {}): Promise<boole
   let resumed = false;
   batch(() => {
     sel.value = path; mtime.value = r.mtime; saved.value = r.text; text.value = r.text;
-    conflict.value = null; saveError.value = ""; backlinks.value = null;
+    conflict.value = null; saveError.value = ""; lastSaved.value = null; backlinks.value = null;
     if (draft && typeof draft.text === "string" && draft.text !== r.text) {
       text.value = draft.text;
       if (draft.base === r.mtime) resumed = true;   // 磁盘没动过：直接接着存
@@ -193,14 +195,14 @@ export function setText(next: string) {
 export function scheduleSave(ms = AUTOSAVE_MS) {
   clearTimeout(saveTimer);
   // 冲突没解开之前不排自动保存：自动保存就是那个会静默覆盖的东西
-  if (!conflict.value) saveTimer = setTimeout(() => void saveNote(), ms);
+  if (!conflict.value) saveTimer = setTimeout(() => void saveNote({ auto: true }), ms);
 }
 export function cancelTimers() { clearTimeout(saveTimer); clearTimeout(draftTimer); clearTimeout(searchTimer); }
 
 let inflight: Promise<unknown> | null = null;
 /** 存盘。串行：上一次没回来就等它。成功（或本来就不用存）回 true。
  *  opts.force：冲突里选了「按我的重新创建」（磁盘上已经没有这篇），不带基线直接写——只有这一条路不带 baseMtime */
-export async function saveNote(opts: { force?: boolean; rebased?: boolean } = {}): Promise<boolean> {
+export async function saveNote(opts: { force?: boolean; rebased?: boolean; auto?: boolean } = {}): Promise<boolean> {
   clearTimeout(saveTimer);
   while (inflight) await inflight;
   const path = sel.value;
@@ -222,7 +224,13 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean } = {}
   saving.value = false;
   if (sel.value !== path) { if (res.ok) drafts.del(path); return res.ok; }
   if (res.ok) {
-    batch(() => { mtime.value = (res as { mtime: number }).mtime; saved.value = content; conflict.value = null; saveError.value = ""; });
+    batch(() => {
+      mtime.value = (res as { mtime: number }).mtime;
+      saved.value = content;
+      conflict.value = null;
+      saveError.value = "";
+      lastSaved.value = { at: Date.now(), auto: !!opts.auto };
+    });
     if (dirty()) { keepDraft(); scheduleSave(); } else drafts.del(path);
     return true;
   }
@@ -234,7 +242,7 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean } = {}
     const disk = await getJSON<VaultFileResponse>(`/api/vault/file?path=${encodeURIComponent(path)}`).catch(() => null);
     if (sel.value === path && disk?.ok && disk.text === saved.value) {
       mtime.value = disk.mtime;
-      return saveNote({ rebased: true });
+      return saveNote({ rebased: true, auto: opts.auto });
     }
   }
   if (code === "VAULT_CONFLICT" || code === "VAULT_GONE") {
@@ -242,7 +250,7 @@ export async function saveNote(opts: { force?: boolean; rebased?: boolean } = {}
   } else {
     // 断网 / daemon 重启中：修改在本机草稿里，过一会儿自己再试（不是冲突，再试不会覆盖别人的改动——带的还是原基线）
     saveError.value = res.msg || t("保存失败");
-    saveTimer = setTimeout(() => void saveNote(), 10_000);
+    saveTimer = setTimeout(() => void saveNote({ auto: true }), 10_000);
   }
   return false;
 }
@@ -274,7 +282,7 @@ export async function settle(choice: "mine" | "disk" | "copy"): Promise<void> {
   drafts.del(path);
   batch(() => { conflict.value = null; saveError.value = ""; text.value = saved.value; });
   if (c.kind !== "gone") { await openNote(path, { replace: true }); return; }
-  batch(() => { sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; backlinks.value = null; });
+  batch(() => { sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; lastSaved.value = null; backlinks.value = null; });
   if (route.value.tab === "notes") navigate({ path: null }, { replace: true });
   void loadList();
 }
@@ -300,7 +308,7 @@ export function resetNotes() {
   cancelTimers();
   batch(() => {
     files.value = []; listError.value = ""; listLoaded.value = false; prefs.value = { recent: [], pinned: [] };
-    sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; saving.value = false; conflict.value = null; saveError.value = "";
+    sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; saving.value = false; conflict.value = null; saveError.value = ""; lastSaved.value = null;
     backlinks.value = null; query.value = ""; search.value = null; opening.value = null; mobileView.value = "list"; pendingReveal.value = null;
   });
   byPath = new Map();

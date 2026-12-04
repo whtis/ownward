@@ -54,6 +54,75 @@ const reply = (url: string): [number, unknown] => {
   if (p === "/api/roles/stewards") return [200, { ok: true, stewards: [{ id: "ownward", name: "ownward", icon: "", type: "project", presence: "attention", summary: "", runningTaskCount: 0, openActionCount: 0, gitDirty: true, changes: 3 }, { id: "q", name: "quiet", icon: "", type: "project", presence: "normal", summary: "", runningTaskCount: 0, openActionCount: 0 }] }];
   if (p === "/api/shelf") return [200, [{ id: "s1", category: "risk", title: "生产上有任务结束后会话不结束、持续耗额度", detail: "11-03 两次；都发生在 /compact 之后。", createdAt: now, expiresAt: new Date(nowMs + 70 * 3_600_000).toISOString(), actionSuggestion: { kind: "task", label: "只读排查", prompt: "x" } }]];
   if (p === "/api/proactive") return [200, { enabled: false, rules: [] }];
+  if (p === "/api/shifts") return [200, {
+    ok: true,
+    shifts: [
+      {
+        id: "work-daily-curator",
+        name: "记忆整理员（工作）｜每日归档与日会周表草稿",
+        enabled: true,
+        schedule: { kind: "cron", expr: "0 2 * * *", tz: "Asia/Shanghai" },
+        prompt: "p",
+        roleId: "memory-curator-work",
+        roleName: "记忆整理员（工作）",
+        sessionTarget: "isolated",
+        delivery: "announce",
+        state: { nextRunAtMs: nowMs + 14 * 3_600_000, lastRunAtMs: nowMs - 2 * 3_600_000, lastStatus: "ok", consecutiveErrors: 0 },
+        recentRuns: [{ runAt: new Date(nowMs - 2 * 3_600_000).toISOString(), scheduledFor: new Date(nowMs - 2 * 3_600_000).toISOString(), endedAt: new Date(nowMs - 2 * 3_600_000 + 60_000).toISOString(), taskId: "20261204-vgmq", status: "ok", summary: "已完成昨日日报归档并落盘周表草稿" }],
+      },
+      {
+        id: "disabled-shift",
+        name: "已停用的尾盘扫描",
+        enabled: false,
+        schedule: { kind: "cron", expr: "45 14 * * 1-5", tz: "Asia/Shanghai" },
+        prompt: "p",
+        roleId: "market-watch",
+        roleName: "行情观察员",
+        sessionTarget: "isolated",
+        delivery: "announce",
+        state: { nextRunAtMs: null, lastRunAtMs: nowMs - 3_600_000, lastStatus: "ok", consecutiveErrors: 0 },
+        recentRuns: [{ runAt: now, scheduledFor: now, taskId: "20261204-fw43", status: "ok", summary: "停用任务不应显示" }],
+      },
+    ],
+  }];
+  if (p === "/api/report-drafts") return [200, {
+    ok: true,
+    drafts: [
+      {
+        id: "work-daily-curator:2026-12-03",
+        jobId: "work-daily-curator",
+        date: "2026-12-03",
+        title: "日会周表草稿 · 2026-12-03",
+        roleId: "memory-curator-work",
+        roleName: "记忆整理员（工作）",
+        status: "pending",
+        diffSummary: "2 处空栏待填",
+        preview: "### 2026-12-03 结果\n1. 完成示例模块接口改造。",
+        docUrl: "https://example.feishu.cn/wiki/DEMO1234567890",
+        sourceTaskId: "20261204-vgmq",
+        updatedAt: now,
+      },
+    ],
+  }];
+  if (p === "/api/report-drafts/work-daily-curator/2026-12-03") return [200, {
+    ok: true,
+    draft: {
+      id: "work-daily-curator:2026-12-03",
+      jobId: "work-daily-curator",
+      date: "2026-12-03",
+      title: "日会周表草稿 · 2026-12-03",
+      status: "pending",
+      diffSummary: "2 处空栏待填",
+      preview: "### 2026-12-03 结果\n1. 完成示例模块接口改造。",
+      content: "## 二、待确认草稿正文\n\n### 2026-12-03 结果\n1. 完成示例模块接口改造。",
+      filePath: "/tmp/draft.md",
+      docUrl: "https://example.feishu.cn/wiki/DEMO1234567890",
+      sourceTaskId: "20261204-vgmq",
+      updatedAt: now,
+    },
+  }];
+  if (p === "/api/report-drafts/work-daily-curator/2026-12-03/approve") return [200, { ok: true, taskId: "20261204-wr01", msg: "已派发写入任务" }];
+  if (p === "/api/report-drafts/work-daily-curator/2026-12-03/skip") return [200, { ok: true, msg: "已跳过本次草稿" }];
   if (p === "/api/search" || p === "/api/vault/search") return [200, { ok: true, hits: [] }];
   return [200, []];
 };
@@ -153,8 +222,20 @@ test("待你审的周目标卡；右栏 日程（已结束整行 tertiary）/ �
   const root = await mount(h(TodayPage, {}));
   await act(async () => { await sleep(80); });
   const drafts = [...root.querySelectorAll("#nx-td-drafts .nx-td-card")];
-  expect(drafts.map((c) => c.querySelector(".nx-td-ti")?.textContent)).toEqual(["新的一周：确认本周目标"]);
-  expect(acts(drafts[0])).toEqual(["打开笔记", "沿用上周目标", "本周不提醒"]);
+  expect(drafts.map((c) => c.querySelector(".nx-td-ti")?.textContent)).toEqual(["日会周表草稿 · 2026-12-03", "新的一周：确认本周目标"]);
+  expect(acts(drafts[1])).toEqual(["打开笔记", "沿用上周目标", "本周不提醒"]);
+  // 右栏「定时任务」：只显示生效的 Shift，已停用的不出现；展示完成状态且点击进入最近任务
+  const shiftTitle = root.querySelector("#nx-td-routines-t .nx-td-h2-name")?.textContent;
+  expect(shiftTitle).toBe("定时任务");
+  const shiftRows = [...root.querySelectorAll("#nx-td-routines .nx-td-ev")];
+  expect(shiftRows.length).toBe(1);
+  expect(shiftRows[0].textContent).toContain("记忆整理员（工作）｜每日归档与日会周表草稿");
+  expect(shiftRows[0].textContent).toContain("今日已完成");
+  expect(shiftRows[0].textContent).not.toContain("已停用的尾盘扫描");
+  // 点「预览 / 编辑」弹出草稿预览框，支持切编辑
+  await act(async () => { btn(drafts[0], "预览 / 编辑")!.click(); await sleep(30); });
+  expect(root.querySelector(".nx-td-draft-preview")?.textContent).toContain("完成示例模块接口改造");
+  await act(async () => { btn(root, "关闭", ".nx-td-draft")!.click(); await sleep(10); });
   // 日程：站会已结束（整行 tertiary，不给入会）；周会给入会且标为 data-next
   const evs = [...root.querySelectorAll("#nx-td-schedule .nx-td-ev")];
   expect(evs.map((e) => [e.querySelector(".nx-td-ev-ti")?.textContent, (e as HTMLElement).dataset.ended || ""])).toEqual([["每日站会", "true"], ["周会", ""]]);

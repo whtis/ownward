@@ -49,6 +49,25 @@ struct ClientWireTests {
         #expect(try wire(OwnwardClient.assistantChooseBody(askId: "mw23gnwb-ij1cm", roleId: "ownward")) == #"{"askId":"mw23gnwb-ij1cm","roleId":"ownward"}"#)
     }
 
+    @Test func 主助手带图片与附件的协议() throws {
+        let scope = "draft-11111111-2222-3333-4444-555555555555"
+        let body = OwnwardClient.assistantSendBody(
+            text: "看附图和报告",
+            clientMutationId: "m-ios-att",
+            threadId: "card-1",
+            images: [OutImage(media_type: "image/png", data: "AA==")],
+            uploadScope: scope
+        )
+        #expect(try wire(body) == #"{"clientMutationId":"m-ios-att","images":[{"data":"AA==","media_type":"image/png"}],"text":"看附图和报告","threadId":"card-1","uploadScope":"draft-11111111-2222-3333-4444-555555555555"}"#)
+        #expect(OwnwardClient.uploadPath(scope: scope, name: "报告 1.pdf") == "/api/uploads?scope=draft-11111111-2222-3333-4444-555555555555&name=%E6%8A%A5%E5%91%8A%201.pdf")
+        #expect(try wire(OwnwardClient.uploadRemoveBody(scope: scope, name: "spec.pdf")) == #"{"name":"spec.pdf","scope":"draft-11111111-2222-3333-4444-555555555555"}"#)
+        #expect(OwnwardClient.assistantImagePath(msgId: "u-1", index: 0) == "/api/assistant/image?msg=u-1&i=0")
+        let decoded = try JSONDecoder().decode(AssistantMsg.self, from: Data(#"{"id":"u-1","role":"user","text":"看图","ts":"2026-12-04T12:00:00Z","images":[{"file":"u-1-0.png","mediaType":"image/png"}],"uploadScope":"sent-11111111-2222-3333-4444-555555555555","uploads":[{"name":"spec.pdf","bytes":2048}]}"#.utf8))
+        #expect(decoded.images.count == 1 && decoded.images[0].file == "u-1-0.png")
+        #expect(decoded.uploadScope == "sent-11111111-2222-3333-4444-555555555555")
+        #expect(decoded.uploads == [AssistantUpload(name: "spec.pdf", bytes: 2048)])
+    }
+
     @Test func 今日页的接口() throws {
         // GET /api/actions/stage?id=lark%3Aoc_1 → StageArtifact{body,caveats,basis…}；没有产物 404 {ok:false,msg}
         #expect(OwnwardClient.actionStagePath("lark:oc_1") == "/api/actions/stage?id=lark:oc_1")

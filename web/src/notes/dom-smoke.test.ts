@@ -69,8 +69,9 @@ test("409「磁盘上被改过」：横幅给出覆盖 / 重载，不静默覆�
     await sleep(10);
   });
   expect(store.text.value).toBe("# A\n- [x] 第一件\n");
+  expect(root.querySelector(".nt-status")?.textContent).toBe("未保存");
   await act(async () => {
-    btn(root, "保存 ⌘S")!.click();
+    btn(root, "立即保存 ⌘S")!.click();
     await sleep(60);
   });
   expect(saves().length).toBe(1);
@@ -84,7 +85,7 @@ test("409「磁盘上被改过」：横幅给出覆盖 / 重载，不静默覆�
   // 冲突没解开：再改、再等过自动保存的时间，也绝不自己发覆盖保存
   await act(async () => { store.setText("# A\n- [x] 第一件\n再写一句\n"); await sleep(1500); });
   expect(saves().length).toBe(1);
-  expect((btn(root, "保存 ⌘S") as HTMLButtonElement).disabled).toBe(true);
+  expect(btn(root, "立即保存 ⌘S")).toBeUndefined();
 
   // 人点「用我的覆盖」：基线挪到磁盘现在的版本（200）再存，不是不带基线的盲写
   saveReplies = [{ status: 200, body: { ok: true, msg: "已保存", mtime: 300 } }];
@@ -92,7 +93,8 @@ test("409「磁盘上被改过」：横幅给出覆盖 / 重载，不静默覆�
   expect(saves().length).toBe(2);
   expect(saves()[1].body).toEqual({ path: "/v/notes/a.md", content: "# A\n- [x] 第一件\n再写一句\n", baseMtime: 200 });
   expect(root.querySelector(".nt-banner[role=alert]")).toBeNull();
-  expect(root.querySelector(".nt-status")?.textContent).toBe("已保存");
+  expect(root.querySelector(".nt-status")?.textContent).toMatch(/^已保存 \d{2}:\d{2}$/);
+  expect(btn(root, "立即保存 ⌘S")).toBeUndefined();
   render(null, root);
   store.resetNotes();
 });
@@ -143,6 +145,78 @@ test("兼容旧链接 ?tab=notes&item=<vault 绝对路径>：能打开该笔记�
   });
   expect(calls.some((c) => c.url.startsWith("/api/vault/file"))).toBe(false);
   expect(toastNow.value?.text).toContain("地址里的笔记路径不对");
+  render(null, root);
+  store.resetNotes();
+});
+
+test("自动保存心智：空闲无灰按钮、编辑中露出「立即保存 ⌘S」、自动保存后显时间戳、已最新按 ⌘S 轻提示", async () => {
+  const router = await import("../router.ts");
+  const { NotesPage } = await import("./NotesPage.tsx");
+  const store = await import("./store.ts");
+  const { toastNow } = await import("../state/toast.ts");
+  disk.text = "# 笔记\n初始内容\n"; disk.mtime = 700;
+  calls.length = 0;
+  history.replaceState(null, "", "/?tab=notes&path=notes%2Fa.md");
+  router.resetRouteForTests();
+  const root = await mount(h(NotesPage, {}));
+  await until(() => store.sel.value === "/v/notes/a.md");
+
+  // 刚打开：已保存，不摆常驻灰按钮；按 ⌘S 轻提示「已是最新」
+  expect(root.querySelector(".nt-status")?.textContent).toBe("已保存");
+  expect(btn(root, "立即保存 ⌘S")).toBeUndefined();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true }));
+    await sleep(10);
+  });
+  expect(saves().length).toBe(0);
+  expect(toastNow.value?.text).toBe("已是最新");
+
+  // 切到编辑态输入：状态变「未保存」并露出「立即保存 ⌘S」
+  await act(async () => { btn(root, "编辑")!.click(); await sleep(10); });
+  const ta = root.querySelector("textarea.nt-text") as HTMLTextAreaElement;
+  expect(ta).toBeTruthy();
+  saveReplies = [{ status: 200, body: { ok: true, msg: "已保存", mtime: 800 } }];
+  await act(async () => {
+    ta.value = "# 笔记\n自动保存的新内容\n";
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(10);
+  });
+  expect(root.querySelector(".nt-status")?.textContent).toBe("未保存");
+  expect(root.querySelector(".nt-status")?.getAttribute("data-state")).toBe("dirty");
+  expect(btn(root, "立即保存 ⌘S")).toBeTruthy();
+
+  // 停手 1.2s 后自动保存：按钮收起、状态显「已自动保存 HH:mm」
+  await act(async () => { await sleep(1350); });
+  expect(saves().length).toBe(1);
+  expect(btn(root, "立即保存 ⌘S")).toBeUndefined();
+  expect(root.querySelector(".nt-status")?.textContent).toMatch(/^已自动保存 \d{2}:\d{2}$/);
+  expect(root.querySelector(".nt-status")?.getAttribute("data-fresh")).toBe("true");
+
+  // 再次编辑并手动点「立即保存 ⌘S」：显「已保存 HH:mm」
+  saveReplies = [{ status: 200, body: { ok: true, msg: "已保存", mtime: 900 } }];
+  await act(async () => {
+    ta.value = "# 笔记\n手动保存的新内容\n";
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(10);
+  });
+  await act(async () => { btn(root, "立即保存 ⌘S")!.click(); await sleep(40); });
+  expect(saves().length).toBe(2);
+  expect(btn(root, "立即保存 ⌘S")).toBeUndefined();
+  expect(root.querySelector(".nt-status")?.textContent).toMatch(/^已保存 \d{2}:\d{2}$/);
+
+  // 保存失败：状态红字「保存失败」且保留「立即保存 ⌘S」供立刻重试
+  saveReplies = [{ status: 500, body: { ok: false, msg: "服务重启中" } }];
+  await act(async () => {
+    ta.value = "# 笔记\n失败重试内容\n";
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(10);
+  });
+  await act(async () => { btn(root, "立即保存 ⌘S")!.click(); await sleep(40); });
+  expect(root.querySelector(".nt-status")?.textContent).toBe("保存失败");
+  expect(root.querySelector(".nt-status")?.getAttribute("data-state")).toBe("error");
+  expect(btn(root, "立即保存 ⌘S")).toBeTruthy();
+
+  store.setMode("view");
   render(null, root);
   store.resetNotes();
 });

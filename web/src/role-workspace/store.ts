@@ -5,8 +5,9 @@ import type { RoleSession, RoleSessionsResponse, RoleSummary } from "./types.ts"
 
 export const nextRoleTab = signal<"sessions" | "profile" | null>(null);
 
-export async function loadRoleEntry(role: string, signal: AbortSignal): Promise<RoleSessionsResponse> {
-  const params = new URLSearchParams({ role, includeArchived: "1", limit: "5" });
+export async function loadRoleEntry(role: string, signal: AbortSignal, cursor?: string, limit = cursor ? 20 : 5): Promise<RoleSessionsResponse> {
+  const params = new URLSearchParams({ role, includeArchived: "1", limit: String(limit) });
+  if (cursor) params.set("cursor", cursor);
   const data = await getJSON<RoleSessionsResponse>(`/api/work/role-sessions?${params}`, { signal });
   if (!data?.ok || !Array.isArray(data.items) || !Array.isArray(data.roles)) throw new Error("会话列表形状不对");
   return data;

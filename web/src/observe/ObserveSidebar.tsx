@@ -22,8 +22,20 @@ export function ObserveSidebar({ selected, onOpen, visible, roleId }: { selected
 }
 
 export function RoleObservations({ roleId, onOpen }: { roleId: string; onOpen: (id: string) => void }) {
-  return <section class="nx-rl-block" aria-label={t("外部会话")} data-role-observe={roleId}>
-    <h2 class="nx-pane-sec">{t("外部会话")}</h2>
-    <ObserveSidebar roleId={roleId} selected={null} visible onOpen={onOpen} />
-  </section>;
+  const sessions = ccSessions.value;
+  const count = observeRows((sessions || []).filter((s) => s.roleId === roleId), tasks.value).length;
+  return (
+    <section class="nx-rl-block nx-rc-obs" aria-label={t("外部会话")} data-role-observe={roleId}>
+      <div class="nx-rl-sec-h">
+        <div class="nx-rl-sec-title">
+          <span class="nx-rl-sec-bar" aria-hidden="true" />
+          <h2>{t("外部会话")}</h2>
+          {count > 0 && <span class="nx-rl-sec-cnt mono">{count}</span>}
+        </div>
+      </div>
+      <div class="nx-rl-panel nx-rc-obs-panel">
+        <ObserveSidebar roleId={roleId} selected={null} visible onOpen={onOpen} />
+      </div>
+    </section>
+  );
 }

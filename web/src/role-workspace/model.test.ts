@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { RoleView, WorkItem } from "../types.ts";
-import { ASSISTANT, UNASSIGNED, archiveBlocked, attentionFor, defaultSession, identityConfirmed, mergePages, newWorkItem, ownerOf, rememberedItem, workspaceRoles, workspaceSessions } from "./model.ts";
+import { ASSISTANT, UNASSIGNED, archiveBlocked, attentionFor, cleanPreviewText, defaultSession, identityConfirmed, mergePages, newWorkItem, ownerOf, rememberedItem, roleAvatarColor, sessionPreview, workspaceRoles, workspaceSessions } from "./model.ts";
 import { quickEntries, recentOrder, seedIdsFor } from "./recent-model.ts";
 import type { RoleSession } from "./types.ts";
 const row = (id: string, roleId?: string, lastAt = 1): RoleSession => ({ id, roleId, roleName: "same name", project: "same directory", title: id, askTitle: "", providerId: "codex", status: "running", uncertain: false, runnerState: { pending: [], turn: "running" }, startedAt: "", lastAt, msgs: 0, last: "", archived: false });
@@ -107,4 +107,18 @@ test("identity is confirmed by a loaded role plus either a known main session or
   expect(identityConfirmed({ roleKnown: true, mainKnown: false, listKnown: false })).toBe(false);  // 冷启动：都还没到
   expect(identityConfirmed({ roleKnown: false, mainKnown: true, listKnown: true })).toBe(false);   // 角色身份本身没到
   expect(identityConfirmed({ roleKnown: false, mainKnown: false, listKnown: false, unassigned: true })).toBe(true);
+});
+
+test("cleanPreviewText strips leaked markdown syntax and truncated links; sessionPreview drops empty dashes and duplicates", () => {
+  expect(cleanPreviewText("### 一句话结论 **还没按这个口径做** (`foo`)")).toBe("一句话结论 还没按这个口径做 (foo)");
+  expect(cleanPreviewText("v2 候选版已在 [daily-sync-v2](/workspace/a.md) 与 [draft](/workspace/x...")).toBe("v2 候选版已在 daily-sync-v2 与 draft");
+  expect(cleanPreviewText("已完成 **2026-12-04** (北京时间 `...")).toBe("已完成 2026-12-04 (北京时间 ...");
+  expect(sessionPreview("—", "已完成本轮 **scheduled** 研究")).toEqual({ status: "", summary: "已完成本轮 scheduled 研究" });
+  expect(sessionPreview("已完成 2026-12-04...", "已完成 2026-12-04 (北京时间 09:00)")).toEqual({ status: "", summary: "已完成 2026-12-04 (北京时间 09:00)" });
+  expect(sessionPreview("失败：退出码 1", "")).toEqual({ status: "失败：退出码 1", summary: "" });
+});
+
+test("roleAvatarColor prefers valid hex role.color and falls back safely", () => {
+  expect(roleAvatarColor({ name: "AI", role: { id: "ai", name: "AI", color: "#4fb391" } })).toBe("#4fb391");
+  expect(roleAvatarColor({ name: "AI", role: { id: "ai", name: "AI", color: "javascript:bad" } })).toMatch(/^#[0-9a-fA-F]{6}$/);
 });

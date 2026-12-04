@@ -1,4 +1,4 @@
-// 主区头卡（汇报卡 / 进行中卡）、步骤一行、面板「检查」页的纯逻辑（不碰 DOM，card-model.test.ts 直接测）。
+// 主区头卡（汇报卡 / 进行中卡）、步骤一行的纯逻辑（不碰 DOM，card-model.test.ts 直接测）。
 // 只摆看得见的事实：结论只来自服务端投影（verify 字段、仓库状态），没有的读数就不画（DESIGN.md §10、SELF.md 规则 9）。
 import { clipSmart } from "./headline-clip.ts";
 import { segmentVerifications, type Verification } from "../conversation/split.ts";
@@ -18,7 +18,7 @@ export function headlineOf(it: Pick<WorkItem, "headline" | "title">): { title: s
   return c.clipped ? { title: `${c.text}…`, sub: raw } : { title: raw, sub: "" };
 }
 
-/** 全会话跑过的验证：每个 scope 只留最后一次（verify / 预发布这类卡头行、检查页都读它） */
+/** 全会话跑过的验证：每个 scope 只留最后一次（汇报卡指标行读它） */
 export function allVerifications(model: Pick<ConvModel, "segs" | "msgs"> | null): Verification[] {
   if (!model) return [];
   const by = new Map<string, Verification>();
@@ -57,54 +57,6 @@ export function prMetric(pr: RepoStatus["pr"] | undefined, prUrl?: string, tr: T
   if (!pr) return prUrl ? { key: "pr", label: "PR", value: tr("已开"), url: prUrl } : { key: "pr", label: "PR", value: tr("未开") };
   const state = tr(pr.isDraft ? "草稿" : pr.state === "MERGED" ? "已合并" : pr.state === "CLOSED" ? "已关闭" : "待合并");
   return { key: "pr", label: "PR", value: `#${pr.number} ${state}`, ...(pr.state === "MERGED" ? { tone: "ok" as const } : {}), ...(pr.url ? { url: pr.url } : {}) };
-}
-
-/* ---------------- 检查页：从会话验证记录与仓库状态汇总 ---------------- */
-export type CheckState = "ok" | "bad" | "none" | "na";
-export type CheckRow = { key: "verify" | "test" | "stage" | "pr"; label: string; state: CheckState; text: string; url?: string };
-export function checkRows(input: { verifications: Verification[]; pr: RepoStatus["pr"] | undefined; prUrl?: string }, tr: Tr = fill): CheckRow[] {
-  const vs = input.verifications;
-  const byRe = (re: RegExp) => vs.find((x) => re.test(`${x.label} ${x.scope}`));
-  const fromV = (key: CheckRow["key"], label: string, v: Verification | undefined): CheckRow =>
-    !v ? { key, label, state: "none", text: tr("没跑") } : v.ok === true ? { key, label, state: "ok", text: tr("{0} 通过", v.label) } : v.ok === false ? { key, label, state: "bad", text: tr("{0} 失败", v.label) } : { key, label, state: "none", text: tr("{0} 看不出结果", v.label) };
-  const test = testMetric(vs, tr);
-  const pr = prMetric(input.pr, input.prUrl, tr);
-  const prNone = !input.pr && !input.prUrl;
-  return [
-    fromV("verify", "verify", byRe(/verify/i)),
-    !test ? { key: "test", label: "测试", state: "none", text: tr("没跑") } : { key: "test", label: "测试", state: test.tone === "ok" ? "ok" : test.tone === "bad" ? "bad" : "none", text: test.value },
-    fromV("stage", "预发布", byRe(/预发布|stag(e|ing)/i)),
-    { key: "pr", label: "PR CI", state: pr.tone === "ok" ? "ok" : input.pr?.state === "CLOSED" ? "bad" : "none", text: prNone ? pr.value : tr("{0}（CI 结果没有读数）", pr.value), ...(pr.url ? { url: pr.url } : {}) },
-  ];
-}
-export function checksSummary(rows: CheckRow[]): { ok: number; total: number; releasable: boolean; missing: string[] } {
-  const counted = rows.filter((r) => r.state !== "na");
-  const ok = counted.filter((r) => r.state === "ok").length;
-  const missing = counted.filter((r) => r.state !== "ok").map((r) => r.label);
-  return { ok, total: counted.length, releasable: missing.length === 0, missing };
-}
-
-/** 会话里有没有改文件的工具调用（Edit / Write / MultiEdit / NotebookEdit、Codex 的 apply_patch）。会话被 tail 截了头就说不准 → null */
-const EDIT_TOOLS = /^(Edit|Write|MultiEdit|NotebookEdit|apply_patch)$/;
-export function editedFiles(model: Pick<ConvModel, "msgs" | "truncated"> | null | undefined): boolean | null {
-  if (!model) return null;
-  if (model.msgs.some((m) => m.role === "tool" && EDIT_TOOLS.test(String(m.name || "")))) return true;
-  return model.truncated ? null : false;
-}
-/**
- * 检查页适不适用（W8 A5，评审 M8 返修，DESIGN §11.2）。先看任务自身的事实，工作区 diff 只作兜底，**拿不准就照原样列缺项**：
- *   适用 ← 有验证记录、有 PR、会话里改过文件；
- *   不适用 ← 没有以上任何一样，且这件事在自己的 worktree 里、干净、相对派发时的基线没有改动；
- *   其余（会话截了头、仓库状态没读到、跑在主检出）→ 适用。
- */
-export function checksApply(input: {
-  verifications: Verification[]; edited: boolean | null;
-  diffstat?: { files?: number; add: number; del: number } | null; repo: Pick<RepoStatus, "dirty" | "diffStat" | "pr" | "isWorktree"> | null | undefined; prUrl?: string;
-}): boolean {
-  if (input.verifications.length || input.prUrl || input.repo?.pr || input.edited !== false) return true;
-  const d = input.diffstat, repo = input.repo;
-  if (!repo || !repo.isWorktree) return true;
-  return repo.dirty > 0 || !!String(repo.diffStat || "").trim() || !!(d && (d.add || d.del || d.files));
 }
 
 /** 「这一轮在做」：计划里进行中的那条 > 正在跑的工具 > 思考中 > 流式输出的尾巴 */

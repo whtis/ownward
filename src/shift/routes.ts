@@ -1,9 +1,15 @@
 // Shift HTTP 路由（/api/shifts CRUD + 立即运行，供 Web 设置与日历直接管理）：
+import { listRoles } from "../roles.ts";
 import { shiftService } from "./service.ts";
-import type { ShiftCreateInput, ShiftUpdateInput } from "./types.ts";
+import type { ShiftCreateInput, ShiftJob, ShiftUpdateInput } from "./types.ts";
 
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
+
+function enrichShift(job: ShiftJob, roleNames: Map<string, string>) {
+  const roleName = job.roleId && job.roleId !== "none" ? roleNames.get(job.roleId) : undefined;
+  return roleName ? { ...job, roleName } : job;
+}
 
 export interface ShiftRouteContext {
   humanWriteDenial?: () => string | null;
@@ -14,13 +20,16 @@ export async function routeShifts(req: Request, url: URL, ctx: ShiftRouteContext
   if (p !== "/api/shifts" && !p.startsWith("/api/shifts/")) return null;
 
   if (req.method === "GET" && p === "/api/shifts") {
-    return json({ ok: true, shifts: shiftService().list() });
+    const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
+    return json({ ok: true, shifts: shiftService().list().map((j) => enrichShift(j, roleNames)) });
   }
 
   const getItemMatch = /^\/api\/shifts\/([A-Za-z0-9_-]{3,40})$/.exec(p);
   if (req.method === "GET" && getItemMatch) {
     const job = shiftService().get(getItemMatch[1]!);
-    return job ? json({ ok: true, shift: job }) : json({ ok: false, msg: "找不到该定时任务" }, 404);
+    if (!job) return json({ ok: false, msg: "找不到该定时任务" }, 404);
+    const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
+    return json({ ok: true, shift: enrichShift(job, roleNames) });
   }
 
   const deny = ctx.humanWriteDenial?.() ?? null;

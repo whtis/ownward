@@ -77,10 +77,17 @@ async function response(path: string, init?: RequestInit) {
       // 服务端在 archive=1 / q 时只回筛出来的那半边摘要：左栏角标与 mainTaskId 不能被它覆盖
       roles: archived || q ? [] : [{ roleId: "a", roleName: "周报助手", total: 3, running: 3, pending: 0, lastAt: 10, last: "正在整理周报", ...(historicalMain ? { mainTaskId: historicalMain.id } : {}), ...(attention ? { attention } : {}) }, { roleId: "b", roleName: "项目 Owner", total: 1, running: 1, pending: 0, lastAt: 9, last: "查项目" }] };
     if (entry) {
-      const payload = data as { items: ReturnType<typeof recent>[]; roles: { roleId: string; activeTaskId?: string }[] };
-      payload.items = (entryHistory ?? payload.items).filter((row) => row.roleId === role).slice(0, Number(url.searchParams.get("limit")));
+      const payload = data as { items: ReturnType<typeof recent>[]; roles: { roleId: string; activeTaskId?: string }[]; nextCursor: string | null };
+      const all = (entryHistory ?? payload.items).filter((row) => row.roleId === role);
+      const limit = Number(url.searchParams.get("limit"));
+      payload.items = all.slice(0, limit);
+      if (all.length > limit) payload.nextCursor = "entry-page-2";
       payload.roles[0]!.activeTaskId = activeA === undefined ? historicalMain?.id || metadata[0]!.mainTaskId : activeA || undefined;
       payload.roles[1]!.activeTaskId = "main-b";
+    } else if (cursor === "entry-page-2" && entryHistory) {
+      const payload = data as { items: ReturnType<typeof recent>[]; nextCursor: string | null };
+      payload.items = entryHistory.filter((row) => row.roleId === role).slice(5);
+      payload.nextCursor = null;
     }
     if (independentSearchTotal !== null && q === "matching") data = { ...(data as object), items: Array.from({ length: 30 }, (_, index) => recent(card(`matching-${index}`))), total: independentSearchTotal, independentTotal: independentSearchTotal, nextCursor: "next-page" };
     if (pagedSessions && role === "a" && !q && !archived) data = { ...(data as object), items: [...listed.filter((it) => it.who.roleId === "a").map((it) => recent(it)), ...Array.from({ length: 27 }, (_, index) => recent(card(`page-${index}`)))], total: 65, independentTotal: 65, nextCursor: "next-page" };
@@ -199,11 +206,10 @@ async function closeMatters() {
   if (!panel()) return;
   await click(root.querySelector("#nx-role-matters .nx-rw-aside-close"));
 }
-/** 头部「…」→「过程与改动」（标题右上角那枚常驻分栏按钮已移进菜单） */
+/** 头部单行顶栏直接点「过程与改动」切换右侧面板 */
 async function openProcessFromMenu() {
-  await click(root.querySelector(".nx-head-tools .nx-more-btn"));
-  await until(() => root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
-  await click(root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
+  await until(() => root.querySelector(".nx-head-tools [data-act='toggle-drawer']"));
+  await click(root.querySelector(".nx-head-tools [data-act='toggle-drawer']"));
 }
 /** 真实视口变化（happy-dom 的 setViewport 不一定派发 resize；显式补一发，走生产里的 window 监听）。 */
 function resizeTo(width: number, height = 900) { win.happyDOM.setViewport({ width, height }); win.dispatchEvent(new Event("resize")); }
@@ -240,7 +246,7 @@ test("running first in the Work sidebar, and the right matters column has its ow
   try {
     state.sidebarCollapsed.value = false;
     await mount("a2");
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(root.querySelector(".nx-role-layout")?.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(mattersToggle()).not.toBeNull();
     await openMatters();
@@ -487,12 +493,12 @@ test("native approval Dock targets the exact task, and a process overlay leaves 
   expect(root.querySelector(".nx-dock-cmd")?.textContent).toContain("bun test");
   await click(root.querySelector(".nx-dock [data-act='allow']"));
   expect(calls.findLast((call) => call.path === "/api/decisions/a3%3Ar1")?.body).toMatchObject({ choice: "allow", via: "web" });
-  // 标题栏不再有常驻分栏按钮；没有过程消息也能从「…」→「过程与改动」打开面板，⌘J 照旧开合
+  // 顶栏「过程与改动」打开面板并与右侧会话栏互斥，⌘J 照旧开合
   expect(root.querySelector(".nx-drawer-toggle")).toBeNull();
   await openProcessFromMenu();
   await until(() => root.querySelector(".nx-drawer"));
   expect(root.querySelector(".nx-drawer")?.getAttribute("data-overlay")).toBe("true");
-  expect(panelRows()).toHaveLength(3);
+  expect(panel()).toBeNull();
   const router = await import("../router.ts");
   await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", metaKey: true, bubbles: true, cancelable: true })); await sleep(); });
   await until(() => root.querySelector(".nx-drawer") === null);
@@ -624,8 +630,8 @@ test("long conversation and independent matters are separate entry points with o
   await showRoles(); await click(roleButton("周报助手"));
   await until(() => root.querySelector('[data-act="continue-active"]'));
   await click(root.querySelector('[data-act="continue-active"]'));
-  await until(() => root.querySelector(".nx-rw-context[data-kind='long']"));
   await until(() => quickTrigger()?.textContent?.includes("角色聊天"));
+  expect(root.querySelector(".nx-rw-context")).toBeNull();
   expect((await import("../router.ts")).route.value.item).toBe("main-a");
   expect(root.querySelectorAll("textarea")).toHaveLength(1);
   expect(panelRows()).toHaveLength(3);
@@ -781,7 +787,7 @@ test("the right panel shows the full filtered total beyond page one and keeps th
     await act(async () => { query.value = "matching"; query.dispatchEvent(new Event("input", { bubbles: true })); await sleep(); });
     await until(() => root.querySelector("#nx-role-matters .nx-rw-count")?.textContent?.includes("65"));
     expect(panelRows()).toHaveLength(30);
-    expect(root.querySelector(".nx-rw-toolbar > span")?.textContent).toContain("周报助手");
+    expect(root.querySelector(".nx-head-bar .nx-rw-crumb-home")?.textContent).toContain("周报助手");
     expect(root.querySelector('#nx-role-matters .nx-rw-session[data-id="main-a"]')).toBeNull();
     expect(mattersToggle()?.textContent).toContain("65");
     render(null, root);
@@ -815,12 +821,12 @@ test("left Work sidebar and right matters open independently on desktop; switchi
     expect(state.mattersOpen.value).toBe(false);
     await openMatters();
     // 收起左栏：右栏仍开着
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(root.querySelector(".nx-role-layout")?.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(panel()).not.toBeNull();
     expect(state.mattersOpen.value).toBe(true);
     // 恢复左栏：右栏开合不受影响
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(root.querySelector(".nx-role-layout")?.hasAttribute("data-sidebar-collapsed")).toBe(false);
     expect(panel()).not.toBeNull();
     // 栏里关闭：左栏不动
@@ -848,14 +854,14 @@ test("narrow screens use one overlay at a time: the right sheet closes from its 
     expect(state.mattersOpen.value).toBe(false);
     // 打开右栏后再开左栏：只留左栏一个遮罩，右栏开合偏好不动
     await openMatters();
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(state.listOpen.value).toBe(true);
     expect(panel()).toBeNull();
     expect(root.querySelector(".nx-rw-matters-backdrop")).toBeNull();
     expect(root.querySelector(".nx-list-backdrop")).not.toBeNull();
     expect(state.mattersOpen.value).toBe(true);
     // 关掉左栏，右栏按原偏好回来
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(state.listOpen.value).toBe(false);
     await until(() => panel());
     render(null, root);
@@ -915,12 +921,12 @@ test("1200/1280 with a 400px role column picks sheet vs column by real space; re
     expect(root.querySelector("textarea") === textarea).toBe(true);
     expect(textarea.value).toBe("400px 左栏也要保住草稿");
     // 收起左栏：1200 又能占列
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     await until(() => root.querySelector(".nx-role-layout")?.getAttribute("data-matters-mode") === "column");
     expect(state.mattersOpen.value).toBe(true);
     expect(router.route.value.item).toBe("a2");
     // 恢复左栏：回到浮层，偏好仍是开
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     await until(() => root.querySelector(".nx-role-layout")?.getAttribute("data-matters-mode") === "overlay");
     expect(state.mattersOpen.value).toBe(true);
     expect(localStorage.getItem("ownward-role-matters-open")).toBe("true");
@@ -964,19 +970,14 @@ test("narrow sheet owns Escape and focus: closes only itself, restores the entry
     expect(state.mattersOpen.value).toBe(false);
     expect(textarea.value).toBe("sheet 不能丢的草稿");
     expect(decisions()).toBe(beforeDecisions);
-    // sheet 开着时过程浮层在背后打开：焦点不能被抢回过程层；Escape 先关 sheet，过程层留着
+    // sheet 开着时再点「过程与改动」：两个右侧抽屉互斥，sheet 自动收起，焦点进入过程面板，Escape 关过程面板不丢草稿不动审批
     await openMatters();
     await until(() => !!panel()?.contains(document.activeElement));
     await openProcessFromMenu();
     await until(() => root.querySelector(".nx-drawer"));
     expect(router.route.value.drawer).toBe("process");
-    await until(() => !!panel()?.contains(document.activeElement));
-    expect(panel()?.contains(document.activeElement)).toBe(true);
-    await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(); });
-    await until(() => panel() === null);
-    expect(router.route.value.drawer).toBe("process");
-    expect(root.querySelector(".nx-drawer")).not.toBeNull();
-    expect(decisions()).toBe(beforeDecisions);
+    expect(panel()).toBeNull();
+    await until(() => !!root.querySelector(".nx-drawer")?.contains(document.activeElement));
     await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(); });
     await until(() => root.querySelector(".nx-drawer") === null);
     expect(router.route.value.item).toBe("a2");
@@ -988,15 +989,17 @@ test("narrow sheet owns Escape and focus: closes only itself, restores the entry
     expect(router.route.value.tab).toBe("work");
     expect(router.route.value.item).toBe("a2");
     await until(() => document.activeElement === mattersToggle());
-    // 事项 sheet 开着时用 ⌘J 关掉背后的过程面板：焦点留在 sheet 里，不能被背后头部的「…」抢走
+    // 过程面板开着时再开事项 sheet：两者互斥，过程面板关闭且焦点进入 sheet；此时按 ⌘J 切回过程面板并自动收起 sheet
     await openProcessFromMenu();
     await until(() => root.querySelector(".nx-drawer"));
     await openMatters();
-    await until(() => !!panel()?.contains(document.activeElement));
-    await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", metaKey: true, bubbles: true, cancelable: true })); await sleep(); });
     await until(() => root.querySelector(".nx-drawer") === null);
+    await until(() => !!panel()?.contains(document.activeElement));
     expect(router.route.value.drawer).toBe("off");
-    expect(panel()?.contains(document.activeElement)).toBe(true);
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", metaKey: true, bubbles: true, cancelable: true })); await sleep(); });
+    await until(() => root.querySelector(".nx-drawer"));
+    expect(router.route.value.drawer).toBe("process");
+    expect(panel()).toBeNull();
   } finally { render(null, root); g.matchMedia = media; state.mattersOpen.value = false; localStorage.removeItem("ownward-role-matters-open"); }
 });
 
@@ -1077,7 +1080,7 @@ test("desktop sidebar toggle releases the whole role column without changing tas
   try {
     await mount("a2"); const router = await import("../router.ts"), original = router.route.value.item;
     const textarea = root.querySelector("textarea")!;
-    await click(root.querySelector(".nx-rw-toolbar .nx-rw-sidebar-toggle"));
+    await click(root.querySelector(".nx-rw-sidebar-toggle"));
     expect(root.querySelector(".nx-role-layout")?.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(localStorage.getItem("ownward-role-sidebar-collapsed")).toBe("true");
     expect(router.route.value.item).toBe(original); expect(root.querySelector("textarea") === textarea).toBe(true);
@@ -1547,4 +1550,79 @@ test("Work sidebar rows show last message time across running, needs-you, review
     expect(libRow.querySelector(".nx-row-me time.mono")?.textContent).toBe(ageOf(reviewAt));
     render(null, listBox);
   } finally { state.workItems.value = board; render(null, root); }
+});
+
+test("RoleChat inline profile '按时间线看 ›' switches back to sessions tab without jumping to assistant, and supports loading earlier sessions", async () => {
+  activeA = null;
+  entryHistory = Array.from({ length: 7 }, (_, index) => ({
+    ...recent(card(`tl-${index}`), false),
+    title: `时间线会话 ${index}`,
+    lastAt: 70 - index,
+  }));
+  try {
+    await mount("a1");
+    const router = await import("../router.ts");
+    await showRoles();
+    await click(roleButton("周报助手"));
+    const rows = () => [...root.querySelectorAll(".nx-rw-center .nx-rw-session")];
+    await until(() => rows().length === 5);
+    expect(router.route.value).toMatchObject({ tab: "roles", item: "role-chat:a" });
+
+    // 切到「记忆与配置」页签并点「按时间线看 ›」：应原地切回「角色对话」时间线，绝不跳主对话
+    const profileTab = [...root.querySelectorAll<HTMLButtonElement>(".nx-rc-tab")].find((b) => b.textContent === "记忆与配置");
+    await click(profileTab);
+    await until(() => [...root.querySelectorAll("button")].some((b) => b.textContent === "按时间线看 ›"));
+    const tlBtn = [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "按时间线看 ›");
+    await click(tlBtn);
+    await until(() => rows().length === 5);
+    expect(router.route.value).toMatchObject({ tab: "roles", item: "role-chat:a" });
+
+    // 点「更早的会话」加载并按从旧到新前置到时间线顶部
+    const moreBtn = root.querySelector<HTMLButtonElement>('[data-act="load-more-sessions"]');
+    expect(moreBtn).not.toBeNull();
+    await click(moreBtn);
+    await until(() => rows().length === 7);
+    expect(rows().map((r) => r.getAttribute("data-id"))).toEqual(["tl-6", "tl-5", "tl-4", "tl-3", "tl-2", "tl-1", "tl-0"]);
+    expect(root.querySelector('[data-act="load-more-sessions"]')).toBeNull();
+  } finally { activeA = undefined; entryHistory = undefined; render(null, root); }
+});
+
+test("opening role management clears stale role breadcrumb in the workspace toolbar", async () => {
+  await mount("a1");
+  expect(root.querySelector(".nx-head-bar .nx-rw-crumb-home")?.textContent).toContain("周报助手");
+  expect(root.querySelector(".nx-rw-toolbar")).toBeNull();
+  const router = await import("../router.ts");
+  await act(async () => {
+    router.navigate({ tab: "work", item: "roles", drawer: null, turn: null });
+    await sleep();
+  });
+  await until(() => root.querySelector(".nx-rw-toolbar")?.getAttribute("data-minimal") === "true");
+  expect(root.querySelector(".nx-rw-toolbar > span")?.textContent).toBe("角色");
+  expect(root.querySelector(".nx-rw-toolbar > span")?.textContent).not.toContain("周报助手");
+  render(null, root);
+});
+
+test("single-line session header unites process and matters toggles with mutual exclusion and clickable role breadcrumb", async () => {
+  await mount("a2");
+  await until(() => root.querySelector(".nx-head-bar"));
+  expect(root.querySelector(".nx-rw-toolbar")).toBeNull();
+  expect(root.querySelector(".nx-rw-context")).toBeNull();
+  const inspectBtn = root.querySelector(".nx-head-tools [data-act='toggle-drawer']");
+  expect(inspectBtn).not.toBeNull();
+  expect(mattersToggle()).not.toBeNull();
+  // 打开会话栏后再开过程面板：两者互斥，会话栏自动收起
+  await openMatters();
+  expect(panel()).not.toBeNull();
+  await openProcessFromMenu();
+  await until(() => root.querySelector(".nx-drawer"));
+  expect(panel()).toBeNull();
+  // 再打开会话栏：过程面板自动收起
+  await openMatters();
+  await until(() => !root.querySelector(".nx-drawer"));
+  expect(panel()).not.toBeNull();
+  await closeMatters();
+  // 点击面包屑中的角色名直接进入该角色会话主页
+  await click(root.querySelector(".nx-head-bar [data-act='crumb-role']"));
+  expect((await import("../router.ts")).route.value.item).toBe("role-chat:a");
+  render(null, root);
 });

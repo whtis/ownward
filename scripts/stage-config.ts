@@ -52,6 +52,8 @@ export function stagingConfig(prod: Record<string, any>, opts: StagingOptions): 
   set("heartbeat.enabled", false);
   set("vault.root", opts.vaultCopy);
   set("vault.autoSync", false);
+  set("share.root", join(opts.devRoot, "data", "staging-share"));
+  set("gitHygiene.enabled", false);
   for (const group of ["sources", "connectors"]) {               // 生产的事件源两处都有开关（sources + connectors）
     for (const [id, v] of Object.entries(plain(c[group]) ? c[group] : {})) {
       if (plain(v) && "enabled" in v) set(`${group}.${id}.enabled`, false);

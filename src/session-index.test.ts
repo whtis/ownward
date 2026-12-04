@@ -206,4 +206,44 @@ describe("session index sweep（子进程：DATA 来自 OWNWARD_DATA_ROOT）", (
       expect(readFileSync(join(data, "index", "sessions-v4.sqlite")).length).toBeGreaterThan(0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
+
+  test("缺失的 legacy Codex rollout 在同一小时内短路跳过，不重复扫描 ~/.codex/sessions；force 时可重扫发现", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-codex-miss-")), data = join(root, "data"), cwd = join(root, "project"), fakeHome = join(root, "home");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true }); mkdirSync(join(fakeHome, ".codex", "sessions"), { recursive: true });
+      const rolloutId = "00000000-0000-4000-8000-000000000099";
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "cdx-lost", project: "beta", cwd, task: "老 codex", mode: "codex-bg", engine: true, startedAt: "2026-09-12T08:00:00.000Z", status: "exited" },
+      ]));
+      writeFileSync(join(data, "tasks/cdx-lost.codex.json"), JSON.stringify({ rolloutId, home: "codex" }));
+      const script = `
+        import { mkdirSync, utimesSync, writeFileSync } from "fs";
+        import { join } from "path";
+        import { sweepSessionIndex, sessionIndex } from ${JSON.stringify(join(import.meta.dir, "session-index.ts"))};
+        const data = ${JSON.stringify(data)}, fakeHome = ${JSON.stringify(fakeHome)}, rolloutId = ${JSON.stringify(rolloutId)};
+        await sweepSessionIndex({ dataRoot: data, maxAgeMs: 0 });
+        const sig1 = sessionIndex(data).get("codex:cdx-lost")?.signature;
+        // 首次记录 codex:missing:<hour> 后补放 rollout 文件：常规轮询应在同一小时内短路，不扫磁盘
+        const dir = join(fakeHome, ".codex", "sessions", "2026", "12", "04");
+        mkdirSync(dir, { recursive: true });
+        const rolloutFile = join(dir, "rollout-2026-12-04T00-00-00-" + rolloutId + ".jsonl");
+        writeFileSync(rolloutFile, JSON.stringify({ timestamp: "2026-12-04T00:00:00.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "迟来的 rollout 正文" }] } }) + "\\n");
+        const past = new Date(Date.now() - 60_000);
+        utimesSync(rolloutFile, past, past);
+        const skipped = await sweepSessionIndex({ dataRoot: data, maxAgeMs: 0 });
+        const sig2 = sessionIndex(data).get("codex:cdx-lost")?.signature;
+        const forced = await sweepSessionIndex({ dataRoot: data, force: true, maxAgeMs: 0 });
+        const rowAfterForce = sessionIndex(data).get("codex:cdx-lost");
+        console.log(JSON.stringify({ sig1, sig2, skippedUpdated: skipped.updated, forcedCodex: forced.codex, lastText: rowAfterForce?.lastText }));`;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data, HOME: fakeHome }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const r = JSON.parse(out.trim().split("\n").at(-1)!);
+      expect(r.sig1).toMatch(/^codex:missing:\d+$/);
+      expect(r.sig2).toBe(r.sig1);
+      expect(r.skippedUpdated).toBe(0);
+      expect(r.forcedCodex).toBe(1);
+      expect(r.lastText).toBe("迟来的 rollout 正文");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
 });

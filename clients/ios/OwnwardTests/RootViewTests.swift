@@ -79,6 +79,8 @@ struct RootViewTests {
         // 今日
         ("ownward://today", .today),
         ("OWNWARD://Today", .today),
+        ("ownward://today?draft=work-daily-curator%3A2026-12-03", .todayDraft(jobId: "work-daily-curator", date: "2026-12-03")),
+        ("ownward://today?draft=bad", .today),
         // 认不出的：别的 scheme、未知 host、空 id、多一段
         ("https://item/20261104-abcd", nil),
         ("ownward://settings", nil),

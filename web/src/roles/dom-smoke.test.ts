@@ -96,12 +96,22 @@ test("按来源日期筛 + 批量丢弃：只丢当前筛选下勾着的，也�
   render(null, root);
 });
 
-test("列表页：三组；含归档开关重拉 ?archived=1", async () => {
+test("列表页：三组、不复读分组名标签、支持分组筛选、含归档开关重拉 ?archived=1", async () => {
   const { RolesPane } = await import("./RolesPane.tsx");
   const root = await mount(h(RolesPane, { itemId: "roles" }));
   await act(async () => { await sleep(30); });
   expect([...root.querySelectorAll(".nx-rl-sec")].map((x) => x.getAttribute("aria-label"))).toEqual(["项目 Owner", "领域角色", "跨项目角色"]);
   expect(root.textContent).toContain("项目候选待审 2 条");
+  // 项目 Owner 分组内行标题不再重复贴「项目 Owner」胶囊
+  const ownerRow = root.querySelector('.nx-rl-sec[aria-label="项目 Owner"] .nx-rl-row')!;
+  expect([...ownerRow.querySelectorAll(".nx-tag")].map((x) => x.textContent)).not.toContain("项目 Owner");
+  // 分组筛选切到「领域」只剩领域角色一组，切回「全部」恢复三组
+  const domainTab = [...root.querySelectorAll(".nx-rl-bar [role='tab']")].find((x) => x.textContent === "领域") as HTMLElement;
+  await act(async () => { domainTab.click(); await sleep(10); });
+  expect([...root.querySelectorAll(".nx-rl-sec")].map((x) => x.getAttribute("aria-label"))).toEqual(["领域角色"]);
+  const allTab = [...root.querySelectorAll(".nx-rl-bar [role='tab']")].find((x) => x.textContent === "全部") as HTMLElement;
+  await act(async () => { allTab.click(); await sleep(10); });
+  expect([...root.querySelectorAll(".nx-rl-sec")].map((x) => x.getAttribute("aria-label"))).toEqual(["项目 Owner", "领域角色", "跨项目角色"]);
   calls.length = 0;
   await act(async () => { ([...root.querySelectorAll(".nx-rl-bar .nx-chip")].find((x) => x.textContent === "含归档") as HTMLElement).click(); await sleep(30); });
   expect(calls.some((c) => c.url === "/api/roles?archived=1")).toBe(true);
@@ -139,42 +149,43 @@ test("编辑表单：引擎 / 模型 / 思考深度三个控件在；换引擎�
   render(null, root);
 });
 
-test("按时间线看 ›：有主项目/关联项目切到 project 视角并展开对应项目组；无关联项目回退 status 视角跳回工作台", async () => {
+test("按时间线看 ›：留在当前角色的时间线会话页（不跳主对话），内嵌模式直接触发 onTimeline 且角色内跳转带对 tab", async () => {
   const { RolesPane } = await import("./RolesPane.tsx");
-  const workState = await import("../state/work.ts");
+  const { RolePage } = await import("./RolePage.tsx");
+  const { nextRoleTab } = await import("../role-workspace/store.ts");
   const router = await import("../router.ts");
 
-  // 1. 有 primaryProject 的项目专家：切到 project 视角并展开 project:erp
-  workState.setGroupMode("status");
-  workState.sidebarGroupsOpen.value = {};
-  let root = await mount(h(RolesPane, { itemId: "role:erp" }));
-  await act(async () => { await sleep(30); });
-  const tlBtn = () => [...root.querySelectorAll("button")].find((b) => b.textContent === "按时间线看 ›") as HTMLElement;
-  await act(async () => { tlBtn().click(); await sleep(15); });
-  expect(workState.groupMode.value).toBe("project");
-  expect(workState.sidebarGroupsOpen.value["project:erp"]).toBe(true);
-  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
-  render(null, root);
+  // 1. 独立角色资料页（tab=work&item=role:<id>）：点「按时间线看 ›」跳到该角色的 role-chat 会话时间线，绝不跳 assistant
+  for (const roleId of ["erp", "arch", "solo"]) {
+    nextRoleTab.value = null;
+    router.navigate({ tab: "work", item: `role:${roleId}` });
+    const root = await mount(h(RolesPane, { itemId: `role:${roleId}` }));
+    await act(async () => { await sleep(30); });
+    const tlBtn = [...root.querySelectorAll("button")].find((b) => b.textContent === "按时间线看 ›") as HTMLElement;
+    await act(async () => { tlBtn.click(); await sleep(15); });
+    expect(nextRoleTab.value).toBe("sessions");
+    expect(router.route.value).toMatchObject({ tab: "roles", item: `role-chat:${roleId}` });
+    render(null, root);
+  }
 
-  // 2. 无 primaryProject 但有 projects[0] 的跨项目角色：同样切到 project 视角并展开 project:erp
-  workState.setGroupMode("status");
-  workState.sidebarGroupsOpen.value = {};
-  root = await mount(h(RolesPane, { itemId: "role:arch" }));
+  // 2. 内嵌在角色对话页「记忆与配置」里（tab=roles&item=role-chat:erp）：点「按时间线看 ›」原地回调切回「角色对话」，不跳走
+  let timelineClicks = 0;
+  router.navigate({ tab: "roles", item: "role-chat:erp" });
+  const inlineRoot = await mount(h(RolePage, { id: "erp", onTimeline: () => { timelineClicks += 1; } }));
   await act(async () => { await sleep(30); });
-  await act(async () => { tlBtn().click(); await sleep(15); });
-  expect(workState.groupMode.value).toBe("project");
-  expect(workState.sidebarGroupsOpen.value["project:erp"]).toBe(true);
-  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
-  render(null, root);
+  const inlineTlBtn = [...inlineRoot.querySelectorAll("button")].find((b) => b.textContent === "按时间线看 ›") as HTMLElement;
+  await act(async () => { inlineTlBtn.click(); await sleep(15); });
+  expect(timelineClicks).toBe(1);
+  expect(router.route.value).toMatchObject({ tab: "roles", item: "role-chat:erp" });
 
-  // 3. 无任何关联项目的角色：切回 status 视角跳回工作台，不产生死状态
-  workState.setGroupMode("project");
-  workState.sidebarGroupsOpen.value = {};
-  root = await mount(h(RolesPane, { itemId: "role:solo" }));
-  await act(async () => { await sleep(30); });
-  await act(async () => { tlBtn().click(); await sleep(15); });
-  expect(workState.groupMode.value).toBe("status");
-  expect(Object.keys(workState.sidebarGroupsOpen.value)).toEqual([]);
-  expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
-  render(null, root);
+  // 内嵌在 tab=roles 里点「派任务给它」与「全部角色」都跳到有效路由，不再留在无效的 tab=roles&item=new:role:...
+  const dispatchBtn = [...inlineRoot.querySelectorAll("button")].find((b) => b.textContent === "派任务给它") as HTMLElement;
+  await act(async () => { dispatchBtn.click(); await sleep(15); });
+  expect(router.route.value).toMatchObject({ tab: "work", item: "new:role:erp" });
+
+  router.navigate({ tab: "roles", item: "role-chat:erp" });
+  const allRolesBtn = [...inlineRoot.querySelectorAll("button")].find((b) => b.textContent === "全部角色") as HTMLElement;
+  await act(async () => { allRolesBtn.click(); await sleep(15); });
+  expect(router.route.value).toMatchObject({ tab: "roles", item: null });
+  render(null, inlineRoot);
 });

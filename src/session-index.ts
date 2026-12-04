@@ -381,14 +381,16 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
     const key = `codex:${t.id}`;
     seen.add(key);
     try {
-      const meta = JSON.parse(readFileSync(metaFile, "utf8")), existing = known.get(key);
+      const existing = known.get(key);
+      // rollout 已清理：签名按小时变，同一小时内直接跳过，避免每 5s 遍历一次 ~/.codex/sessions
+      const missingSig = `codex:missing:${Math.floor(Date.now() / 3_600_000)}`;
+      if (!force && existing === missingSig) continue;
+      const meta = JSON.parse(readFileSync(metaFile, "utf8"));
       const { findCodexRolloutPath, readCodexMessages } = await import("./codex-sessions.ts");
       let path = store.get(key)?.source || "";
       if (!path || !existsSync(path)) path = findCodexRolloutPath(String(meta.rolloutId || ""), meta.home || "codex") ?? "";
       if (!path) {
-        // rollout 已清理：记一行空壳（侧栏按 msgs>0 过滤掉），签名按小时变，免得每 5s 都把 ~/.codex/sessions 走一遍
-        const signature = `codex:missing:${Math.floor(Date.now() / 3_600_000)}`;
-        if (existing !== signature) store.upsert({ key, kind: "codex", sessionId: `cdx:${meta.rolloutId}`, taskId: t.id, providerId: "codex", signature, source: "", msgs: 0, userMsgs: 0, lastText: "", lastRole: "", lastAt: 0, turn: "", pending: [] }, []);
+        if (existing !== missingSig) store.upsert({ key, kind: "codex", sessionId: `cdx:${meta.rolloutId}`, taskId: t.id, providerId: "codex", signature: missingSig, source: "", msgs: 0, userMsgs: 0, lastText: "", lastRole: "", lastAt: 0, turn: "", pending: [] }, []);
         continue;
       }
       const st = statSync(path), signature = `codex:${st.size}:${st.mtimeMs}`;

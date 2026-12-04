@@ -284,3 +284,60 @@ export interface RoutineDraftView { ok?: boolean; draft?: string; stale?: boolea
 export interface VerticalNavItem { verticalId: string; id: string; label: string; href: string; state: "ready" | "degraded" }
 /** GET /api/search 的一条命中 */
 export interface SearchHit { taskId: string; snippet?: string; project: string; title: string; archived?: boolean }
+/** GET /api/shifts 的单次运行记录与 Shift 任务项（今日页与日历共用） */
+export interface TodayShiftRunView {
+  runAt: string;
+  scheduledFor: string;
+  endedAt?: string;
+  manual?: boolean;
+  taskId?: string;
+  status: "running" | "ok" | "error" | "skipped";
+  summary?: string;
+  error?: string;
+}
+export interface TodayShiftView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  schedule:
+    | { kind: "at"; at: string }
+    | { kind: "every"; everyMs: number; anchorMs?: number }
+    | { kind: "cron"; expr: string; tz?: string }
+    | { kind: "dates"; dates: string[]; tz?: string };
+  prompt: string;
+  roleId?: string;
+  roleName?: string;
+  sessionTarget: "isolated" | "persistent";
+  delivery: "silent" | "announce" | "main";
+  state: {
+    nextRunAtMs: number | null;
+    runningAtMs?: number | null;
+    runningTaskId?: string | null;
+    lastRunAtMs?: number | null;
+    lastStatus?: "ok" | "error" | "skipped";
+    lastError?: string;
+    consecutiveErrors: number;
+  };
+  recentRuns?: TodayShiftRunView[];
+}
+/** GET /api/report-drafts 的待审报告草稿摘要与详情 */
+export interface ReportDraftSummaryView {
+  id: string;
+  jobId: string;
+  date: string;
+  title: string;
+  roleId?: string;
+  roleName?: string;
+  status: "pending" | "writing" | "written" | "skipped";
+  diffSummary: string;
+  preview: string;
+  docUrl?: string;
+  sourceTaskId?: string;
+  writeTaskId?: string;
+  lastError?: string;
+  updatedAt: string;
+}
+export interface ReportDraftDetailView extends ReportDraftSummaryView {
+  content: string;
+  filePath: string;
+}

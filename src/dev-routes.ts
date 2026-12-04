@@ -125,9 +125,9 @@ export function scopedTasks(
         const U = await import("./session-uploads.ts");
         const { scope, files } = U.sealUploadScope(input.uploadScope);
         if (files.length) {
-          task += U.uploadTrailer(files);
+          const uploadDir = U.uploadScopeDir(scope);
+          if (!task.includes(uploadDir)) task += U.uploadTrailer(files);
           if (input.bg !== false) {
-            const uploadDir = U.uploadScopeDir(scope);
             try { extraDirs = canonicalTaskExtraDirs([...(extraDirs ?? []), uploadDir], dir, grant); }
             catch { throw new Error("VERTICAL_TASK_INPUT_INVALID: 附件目录不在 architecture.allowedRoots 内，agent 读不到——把 Ownward 的 data 目录纳入授权根再试"); }
           }

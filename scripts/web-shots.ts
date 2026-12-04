@@ -22,8 +22,8 @@ export interface ShotPage {
 
 const key = (k: string, code: string, kc: number, mods = 0) => `(()=>{for(const t of ["keydown","keyup"]) document.activeElement.dispatchEvent(new KeyboardEvent(t,{key:${JSON.stringify(k)},code:${JSON.stringify(code)},keyCode:${kc},which:${kc},bubbles:true,cancelable:true,metaKey:${!!(mods & 1)},shiftKey:${!!(mods & 2)}}));return 1})()`;
 const srcTab = (tab: string) => `(()=>{try{localStorage.setItem("ownward-next-sources-tab",${JSON.stringify(tab)})}catch{};return 1})()`;
-// 设置页分节（2026-11-09 重排后的 17 节，顺序同 web/src/settings/sections.ts SETTINGS_SECTIONS）
-export const SETTINGS = ["general", "notify", "approvals", "models", "assistant", "dispatch", "automation", "connectors", "vault", "skills", "system", "status", "usage"];
+// 设置页分节（顺序同 web/src/settings/sections.ts SETTINGS_SECTIONS）
+export const SETTINGS = ["general", "notify", "approvals", "models", "assistant", "dispatch", "connectors", "vault", "skills", "system", "status", "usage"];
 
 type Item = { id: string; kind: string; column?: string };
 async function getJSON<T>(url: string): Promise<T | null> { try { const r = await fetch(url); return r.ok ? await r.json() as T : null; } catch { return null; } }
@@ -50,7 +50,7 @@ export async function shotPages(base: string): Promise<ShotPage[]> {
     );
   } else {
     if (done) pages.push({ name: "11-work-done", path: it(done.id), wait: 8000 }, { name: "12-work-done-changes", path: `${it(done.id)}&drawer=changes` },
-      { name: "13-work-done-task", path: `${it(done.id)}&drawer=task` }, { name: "14-work-done-checks", path: `${it(done.id)}&drawer=checks` });
+      { name: "13-work-done-task", path: `${it(done.id)}&drawer=task` });
     if (failed) pages.push({ name: "15-work-failed", path: it(failed.id) });
     if (needs) pages.push({ name: "16-work-needs-you", path: it(needs.id) }, { name: "17-work-peek", path: `${it(needs.id)}&drawer=off`, after: key(" ", "Space", 32) },
       { name: "18-work-byproject", path: `${it(needs.id)}&drawer=off`, after: key("g", "KeyG", 71, 1) });

@@ -326,7 +326,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
         await loadAgentTools();
         grantAgentTools(session.id, DATA, false, { kind: "task" });
       }
-      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时产物留在隔离工作区，读取原资料使用准确路径。\n\n` : "";
+      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接，读取原资料使用准确路径。\n\n` : "";
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
@@ -557,16 +557,22 @@ export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["pro
   return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
 }
 
-export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean }): Promise<WorkTask> {
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
   if (!dir) throw Object.assign(new Error("没有可派发的目录：设置页填「派发默认值」目录，或在 config.json 配 architecture.allowedRoots"), { code: "DISPATCH_DIR_MISSING" });
   const explicitProvider = pick(input.provider);
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
+  const scopedRoots = [...roots];
+  if (input.uploadScope) {
+    const { uploadScopeDir } = await import("./session-uploads.ts");
+    const uploadDir = uploadScopeDir(input.uploadScope);
+    if (!scopedRoots.includes(uploadDir)) scopedRoots.push(uploadDir);
+  }
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(scopedRoots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(

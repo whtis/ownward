@@ -1,7 +1,7 @@
-# Ownward for Android 4.5.0
+# Ownward for Android 4.6.0
 
-Build 202612031.
+Build 202612041.
 
-Fixes truncated conclusions, adds collapsible inline ask cards inside conversations, and improves long-message wrapping and wide Markdown table scrolling alongside per-run approval isolation.
+Adds multi-image and file attachment uploads (with previews, upload progress, removal, and sent-message display) to both new cards and in-card follow-up replies in the main assistant, backed by end-to-end server attachment forwarding.
 
 Check for updates in Settings or install the signed APK from the release page.

@@ -17,6 +17,8 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
       "./delegation.ts",
       "./orchestrator/tools.ts",
       "./shift/mcp-tools.ts",
+      "./share.ts",
+      "./git-hygiene.ts",
       "./plugins/mcp-gateway-tools.ts",
       "./portfolio/index.ts",
     ]);

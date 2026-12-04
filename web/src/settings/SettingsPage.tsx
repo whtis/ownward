@@ -7,7 +7,7 @@
 // 搜索结果复用本块已有的 ControlFields，不再拉分节的 chunk。type="search" 让全局 `/` 快捷键直接聚焦它（shortcuts.ts SEARCH_BOX），⌘F 在本页也聚焦它。
 // 2026-11-09 按「我想改什么」重排：导航分五组（组头分隔，窄屏横条里不显示组头、顺序不变），最后一组「状态」（运行状态与日志、用量）；
 // 只有字段的节（通知、模型、主助手、流水线、排查助手、知识库）直接用本块的 Blocks 照 placement.ts 画，不再各拆一个 chunk；
-// 地址带 field=<pointer> 时滚到那一项并短暂高亮（useLocate）。旧节 id（run / engines / routines / ui / worktrees）就地换成新 id。
+// 地址带 field=<pointer> 时滚到那一项并短暂高亮（useLocate）。旧节 id（run / engines / ui / worktrees）就地换成新 id。
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
@@ -32,7 +32,6 @@ const BODY: Record<SettingsSection, LazyComp<object>> = {
   models: plain("models"),
   assistant: plain("assistant"),
   dispatch: section(() => import("./DispatchSection.tsx").then((m) => m.DispatchSection)),
-  automation: section(() => import("./ShiftsSection.tsx").then((m) => m.ShiftsSection)),
   connectors: section(() => import("./ConnectorsSection.tsx").then((m) => m.ConnectorsSection)),
   vault: plain("vault"),
   skills: section(() => import("./SkillsSection.tsx").then((m) => m.SkillsSection)),

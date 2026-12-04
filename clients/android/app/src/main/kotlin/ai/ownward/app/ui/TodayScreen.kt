@@ -30,6 +30,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,6 +63,9 @@ import ai.ownward.app.data.StewardInfo
 import ai.ownward.app.data.StageArtifact
 import ai.ownward.app.data.Meeting
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.ReportDraftDetail
+import ai.ownward.app.data.ReportDraftSummary
+import ai.ownward.app.data.ShiftJobItem
 import ai.ownward.app.ui.theme.LocalOwnwardColors
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.async
@@ -82,16 +88,21 @@ private class TodayState {
     var error by mutableStateOf<String?>(null)
     var loadedOnce by mutableStateOf(false)
     var workItems by mutableStateOf<List<ai.ownward.app.data.WorkItem>>(emptyList())
-    var reportsExpanded by mutableStateOf(false)
-    var shifts by mutableStateOf<List<ai.ownward.app.data.ShiftJobItem>>(emptyList())
+    var shifts by mutableStateOf<List<ShiftJobItem>>(emptyList())
+    var reportDrafts by mutableStateOf<List<ReportDraftSummary>>(emptyList())
     var busyShiftIds by mutableStateOf(setOf<String>())
     var shiftsExpanded by mutableStateOf(false)
+    var activeDraft by mutableStateOf<ReportDraftDetail?>(null)
+    var draftBusy by mutableStateOf(false)
+    var draftEditMode by mutableStateOf(false)
+    var draftEditText by mutableStateOf("")
+    var draftConfirmWrite by mutableStateOf(false)
+    var draftFeedback by mutableStateOf<String?>(null)
 }
 
 /**
  * V4「今日」：页头问候 + 「N 件待办」（口径 = web TodayPage 主栏计数，todayPendingCount），
- * 区块：会议条 → agent 状态 → 例行回报（×N 归并）→ 排班（Shift 启停 / 立即运行）→ 行动卡（预制草稿可展开）→ 本周目标 → 项目健康。
- * 审批只走全局胶囊条与事项页；数据直读 /api/actions + /api/attention + /api/shifts + /api/goals + /api/roles/stewards。
+ * 区块：会议条 → agent 状态 → 待你审的草稿 → 定时任务（仅生效 Shift，带完成状态且可点进最近一次运行）→ 行动卡 → 本周目标 → 项目健康。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -99,9 +110,41 @@ fun TodayScreen(
     client: OwnwardClient,
     onOpenTask: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    initialDraftKey: String? = null,
+    onDraftConsumed: () -> Unit = {},
 ) {
     val st = remember { TodayState() }
     val scope = rememberCoroutineScope()
+    val uriHandler = LocalUriHandler.current
+
+    fun openDraft(jobId: String, date: String) {
+        scope.launch {
+            st.draftBusy = true
+            try {
+                val r = runCatching { client.reportDraft(jobId, date) }.getOrNull()
+                if (r?.ok == true && r.draft != null) {
+                    st.activeDraft = r.draft
+                    st.draftEditMode = false
+                    st.draftEditText = r.draft.content
+                    st.draftConfirmWrite = false
+                    st.draftFeedback = null
+                } else {
+                    st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("找不到该草稿", "Draft not found")
+                }
+            } finally {
+                st.draftBusy = false
+            }
+        }
+    }
+
+    LaunchedEffect(initialDraftKey) {
+        val key = initialDraftKey?.trim() ?: return@LaunchedEffect
+        val idx = key.lastIndexOf(':')
+        if (idx > 0) {
+            openDraft(key.substring(0, idx), key.substring(idx + 1))
+        }
+        onDraftConsumed()
+    }
 
     // 锦上添花的两块：取不到就安静地不显示（同 web today/store）
     suspend fun refreshSide() = coroutineScope {
@@ -110,11 +153,13 @@ fun TodayScreen(
         val tz = async { runCatching { client.state().timezone }.getOrNull() }
         val wi = async { runCatching { client.workItems().items }.getOrNull() }
         val sh = async { runCatching { client.shifts() }.getOrNull() }
+        val dr = async { runCatching { client.reportDrafts() }.getOrNull() }
         st.goals = g.await()?.takeIf { it.goals.isNotEmpty() }
         st.stewards = s.await().orEmpty()
         tz.await()?.let { st.timezone = it }
         wi.await()?.let { st.workItems = it }
         sh.await()?.takeIf { it.ok }?.let { st.shifts = it.shifts }
+        dr.await()?.takeIf { it.ok }?.let { st.reportDrafts = it.drafts }
     }
 
     suspend fun refresh() = coroutineScope {
@@ -155,6 +200,7 @@ fun TodayScreen(
                     if (ev == "inbox" || ev == "feed") {
                         delay(250)
                         refresh()
+                        refreshSide()
                     }
                 }
             } catch (e: Exception) {
@@ -232,112 +278,123 @@ fun TodayScreen(
                 }
             }
 
-            // 2. 例行回报（V4 Shift / Cron 自动任务归并摘要，×N 折叠）
-            val reports = routineReports(st.workItems)
-            if (reports.isNotEmpty()) {
-                item(key = "hdr-routine-reports") {
-                    SectionHeader(tr("例行回报 · ${reports.size}", "Routine reports · ${reports.size}"))
+            // 2. 待你审的草稿（如日会周表草稿：预览、编辑、人工确认写入）
+            if (st.reportDrafts.isNotEmpty()) {
+                item(key = "hdr-report-drafts") {
+                    SectionHeader(tr("待你审的草稿 · ${st.reportDrafts.size}", "Drafts to review · ${st.reportDrafts.size}"))
                 }
-                val shownReports = if (st.reportsExpanded) reports else reports.take(5)
-                items(shownReports.size, key = { i -> "rr-" + shownReports[i].item.id }) { i ->
-                    val entry = shownReports[i]
-                    val it = entry.item
-                    val nowMs = System.currentTimeMillis()
-                    val dotColor = when {
-                        it.column == "running" -> MaterialTheme.colorScheme.primary
-                        failedUnseen(it) -> ownwardColors.Danger
-                        else -> ownwardColors.Success
-                    }
-                    val title = it.title.ifEmpty { it.id }
-                    val summary = it.conclusion.ifEmpty { itemStatus(it).text }
-                    val who = whoName(it)
+                items(st.reportDrafts.size, key = { i -> "rd-" + st.reportDrafts[i].id }) { i ->
+                    val d = st.reportDrafts[i]
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = ownwardColors.Surface1,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).clickable { onOpenTask(it.id) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 3.dp)
+                            .clickable { openDraft(d.jobId, d.date) },
                     ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+                                Box(Modifier.size(8.dp).background(if (d.status == "writing") MaterialTheme.colorScheme.primary else ownwardColors.Warn, CircleShape))
                                 Spacer(Modifier.width(8.dp))
-                                Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                if (entry.count > 1) {
-                                    Text(
-                                        "×${entry.count}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(start = 6.dp).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), RoundedCornerShape(999.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                                Spacer(Modifier.weight(1f))
-                                Text(workTimeLabel(it.lastAt, nowMs, st.timezone), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(d.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                Text(
+                                    if (d.status == "writing") tr("写入中…", "Writing…") else tr("待审", "Pending"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (d.status == "writing") MaterialTheme.colorScheme.primary else ownwardColors.Warn,
+                                )
                             }
-                            Text((if (who.isEmpty()) "" else "$who · ") + summary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 16.dp))
-                        }
-                    }
-                }
-                if (reports.size > 5) {
-                    item(key = "rr-toggle") {
-                        TextButton(
-                            onClick = { st.reportsExpanded = !st.reportsExpanded },
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        ) {
-                            Text(
-                                if (st.reportsExpanded) tr("收起", "Collapse")
-                                else tr("展开其余 ${reports.size - 5} 项", "Show ${reports.size - 5} more"),
-                                style = MaterialTheme.typography.labelMedium,
-                            )
+                            val sub = listOfNotNull(d.diffSummary.takeIf { it.isNotBlank() }, d.roleName?.takeIf { it.isNotBlank() }).joinToString(" · ")
+                            if (sub.isNotEmpty()) {
+                                Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 16.dp))
+                            }
+                            if (d.preview.isNotBlank()) {
+                                Text(
+                                    d.preview,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 16.dp),
+                                )
+                            }
+                            Row(Modifier.padding(start = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { openDraft(d.jobId, d.date) }) {
+                                    Text(tr("预览 / 编辑", "Preview / Edit"), style = MaterialTheme.typography.labelSmall)
+                                }
+                                if (d.status == "writing" && !d.writeTaskId.isNullOrBlank()) {
+                                    TextButton(onClick = { onOpenTask(d.writeTaskId) }) {
+                                        Text(tr("查看写入任务", "View write task"), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                } else if (!d.sourceTaskId.isNullOrBlank()) {
+                                    TextButton(onClick = { onOpenTask(d.sourceTaskId) }) {
+                                        Text(tr("生成记录", "Source run"), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // 4c. 排班（V4 Shift 快捷启停与立即运行）
-            if (st.shifts.isNotEmpty()) {
+            // 3. 定时任务（仅展示当前生效 enabled=true 的 Shift，明确完成情况并支持点击进入最近一次执行记录）
+            val activeShifts = st.shifts.filter { it.enabled }
+            if (activeShifts.isNotEmpty()) {
                 item(key = "hdr-shifts") {
-                    SectionHeader(tr("排班 · ${st.shifts.size}", "Shifts · ${st.shifts.size}"))
+                    SectionHeader(tr("定时任务 · ${activeShifts.size}", "Scheduled tasks · ${activeShifts.size}"))
                 }
-                val shownShifts = if (st.shiftsExpanded) st.shifts else st.shifts.take(5)
+                val shownShifts = if (st.shiftsExpanded) activeShifts else activeShifts.take(5)
                 items(shownShifts.size, key = { i -> "sh-" + shownShifts[i].id }) { i ->
                     val sh = shownShifts[i]
                     val busy = sh.id in st.busyShiftIds
-                    val isRunning = sh.state.runningAtMs != null
-                    val hasError = !sh.state.lastError.isNullOrBlank()
+                    val latestRun = sh.recentRuns.lastOrNull()
+                    val latestTaskId = sh.state.runningTaskId?.takeIf { it.isNotBlank() }
+                        ?: sh.recentRuns.lastOrNull { !it.taskId.isNullOrBlank() }?.taskId
+                    val isRunning = sh.state.runningAtMs != null || !sh.state.runningTaskId.isNullOrBlank() || latestRun?.status == "running"
+                    val hasError = !isRunning && (sh.state.lastStatus == "error" || latestRun?.status == "error" || !sh.state.lastError.isNullOrBlank())
+                    val nowMs = System.currentTimeMillis()
+                    val lastAt = sh.state.lastRunAtMs?.takeIf { it > 0 } ?: 0L
+                    val ranToday = lastAt > 0L && (nowMs - lastAt) < 86_400_000L && workTimeLabel(lastAt, nowMs, st.timezone).let { !it.contains("-") }
                     val dotColor = when {
                         isRunning -> MaterialTheme.colorScheme.primary
-                        !sh.enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                         hasError -> ownwardColors.Danger
-                        else -> ownwardColors.Success
+                        lastAt > 0L -> ownwardColors.Success
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                    }
+                    val statusText = when {
+                        isRunning -> tr("运行中", "Running")
+                        hasError -> tr("执行失败", "Failed")
+                        ranToday -> tr("今日已完成", "Done today")
+                        lastAt > 0L -> tr("上次成功", "Last succeeded")
+                        else -> tr("待运行", "Not run yet")
+                    }
+                    val statusColor = when {
+                        isRunning -> MaterialTheme.colorScheme.primary
+                        hasError -> ownwardColors.Danger
+                        ranToday -> ownwardColors.Success
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val name = sh.name.ifEmpty { sh.id }
-                    val sched = when (sh.schedule.kind) {
-                        "every" -> {
-                            val ms = sh.schedule.everyMs ?: 0L
-                            if (ms >= 3_600_000L) {
-                                val h = maxOf(1L, ms / 3_600_000L)
-                                tr("每 $h 小时", "Every ${h}h")
-                            } else {
-                                val m = maxOf(1L, ms / 60_000L)
-                                tr("每 $m 分钟", "Every ${m}m")
-                            }
-                        }
-                        "at" -> sh.schedule.at ?: tr("单次定时", "One-off")
-                        else -> sh.schedule.expr ?: "cron"
-                    }
-                    val nowMs = System.currentTimeMillis()
-                    val lastLbl = sh.state.lastRunAtMs?.takeIf { it > 0 }?.let {
+                    val sched = formatShiftSchedule(sh)
+                    val lastLbl = lastAt.takeIf { it > 0L }?.let {
                         tr("上次 ${workTimeLabel(it, nowMs, st.timezone)}", "Last ${workTimeLabel(it, nowMs, st.timezone)}")
                     }.orEmpty()
+                    val summaryLine = when {
+                        hasError -> (sh.state.lastError ?: latestRun?.error ?: tr("执行异常", "Execution error")).trim()
+                        !latestRun?.summary.isNullOrBlank() -> latestRun!!.summary!!.lineSequence()
+                            .map { it.replace(Regex("^\\s*(?:#{1,6}\\s+|[-*•]\\s+|\\d+\\.\\s+|>\\s*)+"), "").replace(Regex("[*_`~]"), "").trim() }
+                            .firstOrNull { it.isNotEmpty() }.orEmpty()
+                        else -> ""
+                    }
 
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = ownwardColors.Surface1,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).let { m ->
-                            val rtid = sh.state.runningTaskId
-                            if (!rtid.isNullOrBlank()) m.clickable { onOpenTask(rtid) } else m
+                            if (!latestTaskId.isNullOrBlank()) m.clickable { onOpenTask(latestTaskId) } else m
                         },
                     ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(8.dp).background(dotColor, CircleShape))
                                 Spacer(Modifier.width(8.dp))
@@ -345,28 +402,42 @@ fun TodayScreen(
                                     name,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
-                                    color = if (sh.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (isRunning) {
+                                Text(
+                                    statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = statusColor,
+                                    modifier = Modifier.padding(start = 6.dp),
+                                )
+                                if (!latestTaskId.isNullOrBlank()) {
                                     Text(
-                                        tr("运行中", "Running"),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 6.dp),
-                                    )
-                                } else if (!sh.enabled) {
-                                    Text(
-                                        tr("已暂停", "Paused"),
-                                        style = MaterialTheme.typography.labelSmall,
+                                        " ›",
+                                        style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 6.dp),
                                     )
                                 }
+                            }
+                            val metaLine = listOfNotNull(
+                                sh.roleName?.takeIf { it.isNotBlank() },
+                                sched.takeIf { it.isNotBlank() },
+                                lastLbl.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
+                                Text(
+                                    metaLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
                                 TextButton(
                                     enabled = !busy && !isRunning,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     onClick = {
                                         st.busyShiftIds = st.busyShiftIds + sh.id
                                         scope.launch {
@@ -384,40 +455,21 @@ fun TodayScreen(
                                 ) {
                                     Text(tr("立即运行", "Run now"), style = MaterialTheme.typography.labelSmall)
                                 }
-                                TextButton(
-                                    enabled = !busy,
-                                    onClick = {
-                                        val target = !sh.enabled
-                                        st.busyShiftIds = st.busyShiftIds + sh.id
-                                        scope.launch {
-                                            try {
-                                                val r = client.setShiftEnabled(sh.id, target)
-                                                if (r.ok && r.shift != null) {
-                                                    st.shifts = st.shifts.map { if (it.id == sh.id) r.shift else it }
-                                                }
-                                                refreshSide()
-                                            } finally {
-                                                st.busyShiftIds = st.busyShiftIds - sh.id
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Text(if (sh.enabled) tr("暂停", "Pause") else tr("恢复", "Resume"), style = MaterialTheme.typography.labelSmall)
-                                }
                             }
-                            Text(
-                                listOf(sched, lastLbl).filter { it.isNotEmpty() }.joinToString(" · "),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 16.dp),
-                            )
-                            sh.state.lastError?.takeIf { it.isNotBlank() }?.let { err ->
-                                Text(err, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Danger, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 16.dp))
+                            if (summaryLine.isNotEmpty()) {
+                                Text(
+                                    summaryLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasError) ownwardColors.Danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 16.dp),
+                                )
                             }
                         }
                     }
                 }
-                if (st.shifts.size > 5) {
+                if (activeShifts.size > 5) {
                     item(key = "sh-toggle") {
                         TextButton(
                             onClick = { st.shiftsExpanded = !st.shiftsExpanded },
@@ -425,7 +477,7 @@ fun TodayScreen(
                         ) {
                             Text(
                                 if (st.shiftsExpanded) tr("收起", "Collapse")
-                                else tr("展开其余 ${st.shifts.size - 5} 项", "Show ${st.shifts.size - 5} more"),
+                                else tr("展开其余 ${activeShifts.size - 5} 项", "Show ${activeShifts.size - 5} more"),
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
@@ -449,7 +501,7 @@ fun TodayScreen(
                 }
             }
 
-            if (st.loadedOnce && !st.offline && reports.isEmpty() && st.shifts.isEmpty() && st.attention.isEmpty() && actions.isEmpty() && st.errors.isEmpty()) {
+            if (st.loadedOnce && !st.offline && st.reportDrafts.isEmpty() && activeShifts.isEmpty() && st.attention.isEmpty() && actions.isEmpty() && st.errors.isEmpty()) {
                 item {
                     Text(
                         tr("都处理完了", "All caught up"),
@@ -480,6 +532,193 @@ fun TodayScreen(
             }
         }
         }
+    }
+
+    st.activeDraft?.let { draft ->
+        val dirty = st.draftEditText != draft.content
+        AlertDialog(
+            onDismissRequest = { if (!st.draftBusy) st.activeDraft = null },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(draft.title, style = MaterialTheme.typography.titleMedium)
+                    if (draft.diffSummary.isNotBlank()) {
+                        Text(draft.diffSummary, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { st.draftEditMode = false }) {
+                            Text(tr("预览", "Preview"), fontWeight = if (!st.draftEditMode) FontWeight.Bold else FontWeight.Normal)
+                        }
+                        TextButton(onClick = { st.draftEditMode = true }) {
+                            Text(tr("编辑", "Edit"), fontWeight = if (st.draftEditMode) FontWeight.Bold else FontWeight.Normal)
+                        }
+                        if (!draft.docUrl.isNullOrBlank()) {
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = { runCatching { uriHandler.openUri(draft.docUrl) } }) {
+                                Text(tr("原文档", "Doc"))
+                            }
+                        }
+                    }
+                    if (st.draftEditMode) {
+                        OutlinedTextField(
+                            value = st.draftEditText,
+                            onValueChange = { st.draftEditText = it },
+                            enabled = !st.draftBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 8,
+                        )
+                    } else {
+                        Text(
+                            st.draftEditText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    st.draftFeedback?.let { fb ->
+                        Text(fb, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (dirty) {
+                        TextButton(
+                            enabled = !st.draftBusy,
+                            onClick = {
+                                scope.launch {
+                                    st.draftBusy = true
+                                    try {
+                                        val r = runCatching { client.saveReportDraft(draft.jobId, draft.date, st.draftEditText) }.getOrNull()
+                                        if (r?.ok == true && r.draft != null) {
+                                            st.activeDraft = r.draft
+                                            st.draftEditText = r.draft.content
+                                            st.draftFeedback = tr("草稿已保存", "Draft saved")
+                                            refreshSide()
+                                        } else {
+                                            st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("保存失败", "Save failed")
+                                        }
+                                    } finally {
+                                        st.draftBusy = false
+                                    }
+                                }
+                            },
+                        ) { Text(tr("保存", "Save")) }
+                    }
+                    if (draft.status == "writing" && !draft.writeTaskId.isNullOrBlank()) {
+                        Button(onClick = { st.activeDraft = null; onOpenTask(draft.writeTaskId) }) {
+                            Text(tr("查看写入", "View write"))
+                        }
+                    } else {
+                        Button(
+                            enabled = !st.draftBusy,
+                            onClick = { st.draftConfirmWrite = true },
+                        ) { Text(tr("确认写入", "Approve write")) }
+                    }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        enabled = !st.draftBusy,
+                        onClick = {
+                            scope.launch {
+                                st.draftBusy = true
+                                try {
+                                    val r = runCatching { client.skipReportDraft(draft.jobId, draft.date) }.getOrNull()
+                                    if (r?.ok == true) {
+                                        st.activeDraft = null
+                                        refreshSide()
+                                    } else {
+                                        st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("操作失败", "Failed")
+                                    }
+                                } finally {
+                                    st.draftBusy = false
+                                }
+                            }
+                        },
+                    ) { Text(tr("跳过", "Skip")) }
+                    TextButton(enabled = !st.draftBusy, onClick = { st.activeDraft = null }) { Text(tr("关闭", "Close")) }
+                }
+            },
+        )
+
+        if (st.draftConfirmWrite) {
+            AlertDialog(
+                onDismissRequest = { st.draftConfirmWrite = false },
+                title = { Text(tr("确认写入飞书文档？", "Write to Feishu doc?")) },
+                text = { Text(tr("将派发任务把这份已审阅草稿局部写入对应单元格并回读核验。", "This will dispatch a task to write the reviewed draft into the target cells and verify.")) },
+                confirmButton = {
+                    Button(
+                        enabled = !st.draftBusy,
+                        onClick = {
+                            scope.launch {
+                                st.draftBusy = true
+                                try {
+                                    if (st.draftEditText != draft.content) {
+                                        val saved = runCatching { client.saveReportDraft(draft.jobId, draft.date, st.draftEditText) }.getOrNull()
+                                        if (saved?.ok != true) {
+                                            st.draftFeedback = saved?.msg?.ifBlank { null } ?: tr("保存失败，未派发写入", "Save failed")
+                                            st.draftConfirmWrite = false
+                                            return@launch
+                                        }
+                                    }
+                                    val r = runCatching { client.approveReportDraft(draft.jobId, draft.date) }.getOrNull()
+                                    st.draftConfirmWrite = false
+                                    if (r?.ok == true) {
+                                        st.activeDraft = null
+                                        refreshSide()
+                                        r.taskId?.takeIf { it.isNotBlank() }?.let { onOpenTask(it) }
+                                    } else {
+                                        st.draftFeedback = r?.msg?.ifBlank { null } ?: tr("派发失败", "Dispatch failed")
+                                    }
+                                } finally {
+                                    st.draftBusy = false
+                                }
+                            }
+                        },
+                    ) { Text(tr("确定写入", "Confirm")) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { st.draftConfirmWrite = false }) { Text(tr("取消", "Cancel")) }
+                },
+            )
+        }
+    }
+}
+
+private fun formatShiftSchedule(sh: ShiftJobItem): String = when (sh.schedule.kind) {
+    "every" -> {
+        val ms = sh.schedule.everyMs ?: 0L
+        if (ms >= 3_600_000L) {
+            val h = maxOf(1L, ms / 3_600_000L)
+            tr("每 $h 小时", "Every ${h}h")
+        } else {
+            val m = maxOf(1L, ms / 60_000L)
+            tr("每 $m 分钟", "Every ${m}m")
+        }
+    }
+    "at" -> sh.schedule.at ?: tr("单次定时", "One-off")
+    else -> {
+        val expr = sh.schedule.expr?.trim().orEmpty()
+        val parts = expr.split(Regex("\\s+"))
+        if (parts.size == 5 && parts[0].all(Char::isDigit) && parts[1].all(Char::isDigit) && parts[2] == "*" && parts[3] == "*") {
+            val hhmm = "${parts[1].padStart(2, '0')}:${parts[0].padStart(2, '0')}"
+            when (parts[4]) {
+                "*" -> tr("每天 $hhmm", "Daily $hhmm")
+                "1-5" -> tr("工作日 $hhmm", "Weekdays $hhmm")
+                "0,6", "6,0" -> tr("周末 $hhmm", "Weekends $hhmm")
+                else -> expr
+            }
+        } else expr.ifEmpty { "cron" }
     }
 }
 

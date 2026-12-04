@@ -73,6 +73,12 @@ class OwnwardClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    // 附件上传：单文件最大 25MB，写/读超时放宽到 90s
+    private val uploadHttp = http.newBuilder()
+        .writeTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .build()
+
     private fun req(path: String): Request.Builder =
         Request.Builder()
             .url(baseUrl.trimEnd('/') + path)
@@ -261,8 +267,50 @@ class OwnwardClient(
     // ---- 主助手（src/assistant.ts；body 与 web Draft / AssistantView 同形） ----
     suspend fun assistant(): AssistantState = get("/api/assistant")
 
-    suspend fun assistantSend(text: String, clientMutationId: String? = null, resendOf: String? = null, threadId: String? = null, engine: ActiveEngineSpec? = null): AssistantResult =
-        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId, engine))
+    suspend fun assistantSend(
+        text: String,
+        clientMutationId: String? = null,
+        resendOf: String? = null,
+        threadId: String? = null,
+        engine: ActiveEngineSpec? = null,
+        images: List<OutImage> = emptyList(),
+        uploadScope: String? = null,
+    ): AssistantResult =
+        post("/api/assistant/send", ai.ownward.app.ui.assistantSendBody(text, clientMutationId, resendOf, threadId, engine, images, uploadScope))
+
+    /** 主助手消息附图 URL 路径 */
+    fun assistantImagePath(msgId: String, index: Int): String =
+        "/api/assistant/image?msg=${pathSeg(msgId)}&i=$index"
+
+    /** 会话/主助手附件上传：裸字节 POST /api/uploads?scope=&name=（与 web uploads.ts 同契约） */
+    suspend fun uploadFile(scope: String, name: String, bytes: ByteArray): UploadStageResult {
+        val path = "/api/uploads?scope=${pathSeg(scope)}&name=${pathSeg(name)}"
+        val rb = req(path).post(bytes.toRequestBody("application/octet-stream".toMediaType()))
+        val body = withContext(Dispatchers.IO) {
+            uploadHttp.newCall(rb.build()).execute().use { resp ->
+                val text = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    val errorCode = runCatching {
+                        AppJson.parseToJsonElement(text).jsonObject["errorCode"]?.jsonPrimitive?.content
+                    }.getOrNull()
+                    throw ApiException(resp.code, failMsg(resp.code, text), errorCode, text)
+                }
+                text
+            }
+        }
+        val res = withContext(Dispatchers.Default) { AppJson.decodeFromString<UploadStageResult>(body) }
+        if (!res.ok) throw ApiException(200, res.msg.ifBlank { tr("上传失败", "Upload failed") })
+        return res
+    }
+
+    /** 移除已暂存的附件：POST /api/uploads/remove {scope, name} */
+    suspend fun removeUpload(scope: String, name: String): OkMsg =
+        post("/api/uploads/remove", buildJsonObject {
+            put("scope", nameOrEmpty(scope))
+            put("name", nameOrEmpty(name))
+        })
+
+    private fun nameOrEmpty(v: String) = kotlinx.serialization.json.JsonPrimitive(v)
 
     /** ask_user 卡上「提交」：text 是「我的选择：…」（服务端按 picks 重新生成正文），answers 带卡 id 与每题选了什么；
      *  同一张卡没回包重点复用同一个 clientMutationId。卡已经答过了服务端回 ok + msg「这张卡已经答过了」，也算成功 */
@@ -578,6 +626,20 @@ class OwnwardClient(
 
     suspend fun setShiftEnabled(id: String, enabled: Boolean): ShiftMutationResponse =
         post("/api/shifts/" + id.urlEnc(), buildJsonObject { put("enabled", enabled) })
+
+    suspend fun reportDrafts(): ReportDraftsListResponse = get("/api/report-drafts")
+
+    suspend fun reportDraft(jobId: String, date: String): ReportDraftDetailResponse =
+        get("/api/report-drafts/" + jobId.urlEnc() + "/" + date.urlEnc())
+
+    suspend fun saveReportDraft(jobId: String, date: String, content: String): ReportDraftDetailResponse =
+        post("/api/report-drafts/" + jobId.urlEnc() + "/" + date.urlEnc(), buildJsonObject { put("content", content) })
+
+    suspend fun approveReportDraft(jobId: String, date: String): ReportDraftActionResponse =
+        post("/api/report-drafts/" + jobId.urlEnc() + "/" + date.urlEnc() + "/approve", buildJsonObject {})
+
+    suspend fun skipReportDraft(jobId: String, date: String): ReportDraftActionResponse =
+        post("/api/report-drafts/" + jobId.urlEnc() + "/" + date.urlEnc() + "/skip", buildJsonObject {})
 }
 
 fun larkSendBody(chatId: String, text: String): JsonObject = buildJsonObject { put("chat_id", chatId); put("text", text) }

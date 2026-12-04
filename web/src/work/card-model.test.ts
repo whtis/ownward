@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { checkRows, checksApply, checksSummary, duplicateReplyIndex, editedFiles, headlineOf, leadOf, nowDoing, outcomeOf, prMetric, steps, testMetric } from "./card-model.ts";
+import { duplicateReplyIndex, headlineOf, leadOf, nowDoing, outcomeOf, prMetric, steps, testMetric } from "./card-model.ts";
 
 describe("headlineOf", () => {
   test("有 headline 用 headline，原话作副标题；相同就不重复", () => {
@@ -25,34 +25,7 @@ describe("steps / outcomeOf", () => {
   });
 });
 
-describe("检查页适不适用（W8 A5 / 评审 M8：先看任务自身事实，拿不准就照原样列缺项）", () => {
-  const repo = (o: object = {}) => ({ dirty: 0, diffStat: "", pr: null, isWorktree: true, ...o });
-  const base = { verifications: [] as any[], edited: false as boolean | null, diffstat: undefined as any, repo: repo() as any };
-  test("只读问答（自己的 worktree 干净、diffstat 0、会话里没改过文件、没验证记录、没 PR）→ 不是编码任务", () => {
-    expect(checksApply({ ...base, diffstat: { files: 0, add: 0, del: 0 } })).toBe(false);
-  });
-  test("主检出本来就脏：不能把只读问答判成编码任务，也不能拿它判「不是」——拿不准，照原样列缺项", () => {
-    expect(checksApply({ ...base, repo: repo({ isWorktree: false, dirty: 7, diffStat: " 7 files changed" }) })).toBe(true);
-    expect(checksApply({ ...base, repo: repo({ isWorktree: false }) })).toBe(true);
-  });
-  test("会话里改过文件 / 有验证记录 / 有 PR / worktree 里有改动：照旧列判据；会话截了头、仓库没读到也照旧列", () => {
-    expect(checksApply({ ...base, edited: true })).toBe(true);
-    expect(checksApply({ ...base, edited: null })).toBe(true);
-    expect(checksApply({ ...base, verifications: [{ label: "bun test", scope: "test", ok: true }] })).toBe(true);
-    expect(checksApply({ ...base, prUrl: "https://github.com/o/r/pull/1" })).toBe(true);
-    expect(checksApply({ ...base, repo: repo({ dirty: 2 }) })).toBe(true);
-    expect(checksApply({ ...base, diffstat: { files: 1, add: 3, del: 0 } })).toBe(true);
-    expect(checksApply({ ...base, repo: null })).toBe(true);
-  });
-  test("editedFiles：Edit / Write / apply_patch 算改过；没有且会话完整 → false；截了头 → null", () => {
-    expect(editedFiles({ msgs: [{ role: "tool", name: "Bash" }, { role: "tool", name: "Edit" }], truncated: false })).toBe(true);
-    expect(editedFiles({ msgs: [{ role: "tool", name: "apply_patch" }], truncated: true })).toBe(true);
-    expect(editedFiles({ msgs: [{ role: "tool", name: "Read" }], truncated: false })).toBe(false);
-    expect(editedFiles({ msgs: [], truncated: true })).toBeNull();
-  });
-});
-
-describe("指标与检查页", () => {
+describe("指标与状态", () => {
   test("测试：看 verify 字段，没有就不画", () => {
     expect(testMetric([{ label: "bun test", scope: "bun test", ok: true }])).toMatchObject({ value: "bun test 通过", tone: "ok" });
     expect(testMetric([])).toBeNull();
@@ -61,11 +34,6 @@ describe("指标与检查页", () => {
     expect(prMetric(null)).toMatchObject({ value: "未开" });
     expect(prMetric({ number: 7, state: "OPEN", url: "https://github.com/a/b/pull/7" })).toMatchObject({ value: "#7 待合并", url: "https://github.com/a/b/pull/7" });
     expect(prMetric({ number: 7, state: "MERGED" })).toMatchObject({ value: "#7 已合并", tone: "ok" });
-  });
-  test("从会话验证记录与仓库状态汇总检查项", () => {
-    const all = checkRows({ verifications: [{ label: "verify", scope: "verify", ok: true }, { label: "bun test", scope: "t", ok: true }, { label: "预发布", scope: "stage", ok: true }], pr: { number: 1, state: "MERGED" } });
-    expect(all.find((r) => r.key === "pr")).toMatchObject({ state: "ok", text: "#1 已合并（CI 结果没有读数）" });
-    expect(checksSummary(all)).toEqual({ ok: 4, total: 4, releasable: true, missing: [] });
   });
   test("这一轮在做：计划 > 工具 > 思考 > 流式尾巴", () => {
     expect(nowDoing({ plan: [{ text: "写测试", status: "in_progress" }], lastTool: { name: "Read", text: "a.ts" } })).toBe("写测试");

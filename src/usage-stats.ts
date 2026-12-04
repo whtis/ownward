@@ -14,6 +14,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "fs";
 import { dirname, join } from "path";
+import { resolveRunnerBlobPath, runnerBlobPath } from "./runner/journals.ts";
 import { DATA, fmt, log, TZ } from "./util.ts";
 
 export const USAGE_STATS_SCHEMA = 2;   // 2：加 seen 表 + meta.tz
@@ -150,7 +151,16 @@ function usageEvent(raw: unknown): { eventId: string; at: string; sessionId: str
   return { eventId, at, sessionId, commandId, providerId, payloadRef, payloadSha256 };
 }
 function readPayload(root: string, ref: string, sha256: string): unknown {
-  const content = readFileSync(join(root, "runner", ref), "utf8");
+  const m = PAYLOAD_REF.exec(ref);
+  if (!m || m[1] !== sha256) throw new Error("payload ref 非法");
+  const target = resolveRunnerBlobPath(root, "payloads", sha256);
+  let content: string;
+  try {
+    content = readFileSync(target, "utf8");
+  } catch (e: any) {
+    if (e?.code === "ENOENT") content = readFileSync(runnerBlobPath(root, "payloads", sha256), "utf8");
+    else throw e;
+  }
   if (new Bun.CryptoHasher("sha256").update(content).digest("hex") !== sha256) throw new Error("payload sha256 不符");
   return JSON.parse(content);
 }
@@ -195,7 +205,7 @@ export function usageStore(root = DATA): UsageStore {
 export function resetUsageStatsForTest(root = DATA): void { try { stores.get(root)?.close(); } catch { /* 已关 */ } stores.delete(root); sweeps.delete(root); }
 const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const BATCH = 500;
-/** seen 只需盖住热 journal 的保留期（RUNNER_EVENT_RETENTION_DAYS = 7）再留点余量；还在跑的老命令不归档，掉出去也只是重读一次 */
+/** seen 只需盖住热 journal 的保留期（RUNNER_EVENT_RETENTION_DAYS = 3）再留点余量；还在跑的老命令不归档，掉出去也只是重读一次 */
 const SEEN_KEEP_DAYS = 10;
 
 /** 扫一遍 journal 把新的 turn 级 usage 入库。maxAgeMs 内扫过就复用上次结果；并发调用合并成一次。

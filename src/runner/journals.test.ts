@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { archiveRunnerEvents, auditRunnerBlobs, quarantineRunnerOrphans, readArchivedSessionEvents, RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
+import { archiveRunnerEvents, auditRunnerBlobs, quarantineRunnerOrphans, readArchivedSessionEvents, resolveRunnerBlobPath, runnerBlobPath, RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
 import { reconcileRunnerStartup } from "./startup-reconcile.ts";
 
 const roots: string[] = [];
@@ -136,7 +136,7 @@ describe("Runner journals", () => {
     const events = new RunnerEventJournal(r, { afterBlobWritten: () => { try { quarantineRunnerOrphans(r, []); } catch (e: any) { blocked = e?.code === "RUNNER_JOURNAL_BUSY"; } } });
     events.append({ eventId: "locked-start", type: "started", at: "2026-01-01T00:00:00.000Z", commandId: "cmd-1", runId: "run-cmd-1", sessionId: "session-cmd-1", providerId: "fake" });
     const delta = events.append({ eventId: "locked-delta", type: "delta", at: "2026-01-01T00:00:00.001Z", commandId: "cmd-1", runId: "run-cmd-1", sessionId: "session-cmd-1", providerId: "fake", payload: "locked" }).record;
-    expect(blocked).toBe(true); expect(existsSync(join(r, "runner", delta.payloadRef!))).toBe(true);
+    expect(blocked).toBe(true); expect(existsSync(runnerBlobPath(r, "payloads", delta.payloadSha256!))).toBe(true);
   });
   test("合法 JSON 的未知 schema/字段严格拒绝", () => {
     const r = root(), file = join(r, "runner", "commands.jsonl");
@@ -287,6 +287,76 @@ describe("事件归档压缩", () => {
     const result = archiveRunnerEvents(r, { retentionDays: 3650, now });
     expect(result.archived).toBe(0);
     expect(statSync(join(r, "runner", "events.jsonl")).ino).toBe(before.ino);   // 没重写
+  });
+
+  test("归档裁剪已终结且含 message-completed 命令的冗余 delta，同时保留无 message-completed 命令的 delta", () => {
+    const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r);
+    const c1 = { ...command("with-mc"), sessionId: "sess-d" };
+    commands.accept(c1);
+    events.append({ eventId: "w-1", type: "started", at: old, commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: "fake" });
+    events.append({ eventId: "w-2", type: "delta", at: old, commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: "fake", payload: JSON.stringify({ text: "part1" }) });
+    events.append({ eventId: "w-3", type: "delta", at: old, commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: "fake", payload: JSON.stringify({ text: "part2" }) });
+    events.append({ eventId: "w-4", type: "message-completed", at: old, commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "part1part2" }) });
+    events.append({ eventId: "w-5", type: "completed", at: old, commandId: c1.commandId, runId: c1.runId, sessionId: c1.sessionId, providerId: "fake" });
+
+    const c2 = { ...command("delta-only"), sessionId: "sess-d" };
+    commands.accept(c2);
+    events.append({ eventId: "d-1", type: "started", at: old, commandId: c2.commandId, runId: c2.runId, sessionId: c2.sessionId, providerId: "fake" });
+    events.append({ eventId: "d-2", type: "delta", at: old, commandId: c2.commandId, runId: c2.runId, sessionId: c2.sessionId, providerId: "fake", payload: JSON.stringify({ text: "interrupted-stream" }) });
+    events.append({ eventId: "d-3", type: "interrupted", at: old, commandId: c2.commandId, runId: c2.runId, sessionId: c2.sessionId, providerId: "fake" });
+
+    const dry = archiveRunnerEvents(r, { retentionDays: 30, now, dryRun: true });
+    expect(dry).toMatchObject({ archived: 8, kept: 0, droppedDeltas: 2, sessions: ["sess-d"] });
+    expect(new RunnerEventJournal(r).readStrict()).toHaveLength(8);
+
+    const res = archiveRunnerEvents(r, { retentionDays: 30, now });
+    expect(res).toMatchObject({ archived: 8, kept: 0, droppedDeltas: 2, sessions: ["sess-d"] });
+    const archived = readArchivedSessionEvents(r, "sess-d");
+    expect(archived.map((e) => e.eventId)).toEqual(["w-1", "w-4", "w-5", "d-1", "d-2", "d-3"]);
+    expect(new RunnerEventJournal(r).readStrict()).toHaveLength(0);
+  });
+});
+
+describe("payload 2-hex 分片与旧平铺兼容", () => {
+  test("新 payload 落入 payloads/<ab>/<sha>.blob，旧平铺路径仍透明可读，audit 与 quarantine 兼容两种布局", () => {
+    const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r);
+    const c = command("cmd-shard"); commands.accept(c);
+    events.append({ eventId: "sh-1", type: "started", at: "2026-01-01T00:00:00.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake" });
+    const shardedRec = events.append({ eventId: "sh-2", type: "message-completed", at: "2026-01-01T00:00:01.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "sharded-body" }) }).record;
+    const legacyRec = events.append({ eventId: "sh-3", type: "message-completed", at: "2026-01-01T00:00:02.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "legacy-flat-body" }) }).record;
+
+    // 新写入在 2-hex 子目录下，但逻辑 payloadRef 仍是 payloads/<sha>.blob
+    expect(shardedRec.payloadRef).toBe(`payloads/${shardedRec.payloadSha256}.blob`);
+    const shardedPath = runnerBlobPath(r, "payloads", shardedRec.payloadSha256!);
+    expect(shardedPath).toContain(join("runner", "payloads", shardedRec.payloadSha256!.slice(0, 2)));
+    expect(existsSync(shardedPath)).toBe(true);
+    expect(existsSync(join(r, "runner", shardedRec.payloadRef!))).toBe(false);
+
+    // 把第二条人工搬回旧平铺路径，模拟升级前存量文件
+    const legacyFlat = join(r, "runner", legacyRec.payloadRef!);
+    renameSync(runnerBlobPath(r, "payloads", legacyRec.payloadSha256!), legacyFlat);
+    expect(resolveRunnerBlobPath(r, "payloads", legacyRec.payloadSha256!)).toBe(legacyFlat);
+    expect(JSON.parse(events.readPayload(shardedRec)!).text).toBe("sharded-body");
+    expect(JSON.parse(events.readPayload(legacyRec)!).text).toBe("legacy-flat-body");
+
+    // 放一个分片孤儿 + 一个平铺孤儿，确认 audit / quarantine 同时覆盖
+    const flatOrphanSha = "c".repeat(64), shardOrphanSha = "d".repeat(64);
+    writeFileSync(join(r, "runner", "payloads", `${flatOrphanSha}.blob`), "flat-orphan", { mode: 0o600 });
+    mkdirSync(join(r, "runner", "payloads", "dd"), { recursive: true, mode: 0o700 });
+    writeFileSync(runnerBlobPath(r, "payloads", shardOrphanSha), "shard-orphan", { mode: 0o600 });
+
+    const audit = auditRunnerBlobs(r);
+    expect(audit.referenced).toContain(shardedRec.payloadRef!);
+    expect(audit.referenced).toContain(legacyRec.payloadRef!);
+    expect(audit.orphans).toContain(`payloads/${flatOrphanSha}.blob`);
+    expect(audit.orphans).toContain(`payloads/${shardOrphanSha}.blob`);
+    expect(audit.orphans).not.toContain(shardedRec.payloadRef!);
+    expect(audit.orphans).not.toContain(legacyRec.payloadRef!);
+
+    const moved = quarantineRunnerOrphans(r, [`payloads/${flatOrphanSha}.blob`, `payloads/${shardOrphanSha}.blob`]);
+    expect(moved).toHaveLength(2);
+    expect(existsSync(join(r, "runner", "payloads", `${flatOrphanSha}.blob`))).toBe(false);
+    expect(existsSync(runnerBlobPath(r, "payloads", shardOrphanSha))).toBe(false);
   });
 });
 

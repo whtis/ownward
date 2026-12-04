@@ -68,6 +68,23 @@ extension Error {
     }
 }
 
+/// 服务端附件上传约束（src/session-uploads.ts）：单文件 ≤ 25MB、每条消息最多 20 个文件、合计 ≤ 100MB
+enum UploadLimits {
+    static let maxBytes: Int64 = 25 * 1024 * 1024
+    static let maxFiles: Int = 20
+    static let maxTotalBytes: Int64 = 100 * 1024 * 1024
+
+    static func newDraftScope() -> String { "draft-\(UUID().uuidString.lowercased())" }
+
+    static func formatBytes(_ bytes: Int64) -> String {
+        if bytes >= 1_048_576 {
+            return String(format: "%.1fMB", Double(bytes) / 1_048_576.0)
+        }
+        let kb = max(Int64(1), (bytes + 512) / 1024)
+        return "\(kb)KB"
+    }
+}
+
 final class OwnwardClient: Sendable {
     let base: String          // 无尾斜杠
     let token: String
@@ -316,7 +333,7 @@ final class OwnwardClient: Sendable {
     /// resendOf：「重发」那句的 id——GET /api/assistant 下发的正文超过 4000 字会被截短，服务端按 id 取线程里的原文重发（text 照带作兜底）
     /// answers：ask_user 卡上点「提交」——{askId, picks:[{id, labels}]}；服务端按 picks 重新生成正文（text 照带作兜底），
     /// 同一张卡答过了回 {ok:true, msg:"这张卡已经答过了"}（幂等，不再发给主会话）
-    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
+    static func assistantSendBody(text: String, clientMutationId: String?, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) -> [String: JSONValue] {
         var b: [String: JSONValue] = ["text": .string(text)]
         if let clientMutationId, !clientMutationId.isEmpty { b["clientMutationId"] = .string(clientMutationId) }
         if let resendOf, !resendOf.isEmpty { b["resendOf"] = .string(resendOf) }
@@ -324,14 +341,49 @@ final class OwnwardClient: Sendable {
         if let engine {
             b["engine"] = .object(["provider": .string(engine.provider), "model": .string(engine.model), "effort": .string(engine.effort)])
         }
+        if !images.isEmpty {
+            b["images"] = .array(images.map { .object(["media_type": .string($0.media_type), "data": .string($0.data)]) })
+        }
+        if let uploadScope, !uploadScope.isEmpty { b["uploadScope"] = .string(uploadScope) }
         if let answers {
             b["answers"] = .object(["askId": .string(answers.askId),
                                     "picks": .array(answers.picks.map { .object(["id": .string($0.id), "labels": .array($0.labels.map { .string($0) })]) })])
         }
         return b
     }
-    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
-        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, threadId: threadId, engine: engine, answers: answers))
+    func assistantSend(text: String, clientMutationId: String? = nil, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil, answers: (askId: String, picks: [AskPick])? = nil) async throws -> AssistantSendResult {
+        try await post("/api/assistant/send", Self.assistantSendBody(text: text, clientMutationId: clientMutationId, resendOf: resendOf, threadId: threadId, engine: engine, images: images, uploadScope: uploadScope, answers: answers))
+    }
+
+    static func assistantImagePath(msgId: String, index: Int) -> String {
+        "/api/assistant/image?msg=\(pathSegment(msgId))&i=\(index)"
+    }
+
+    static func uploadPath(scope: String, name: String) -> String {
+        "/api/uploads?scope=\(pathSegment(scope))&name=\(pathSegment(name))"
+    }
+
+    static func uploadRemoveBody(scope: String, name: String) -> [String: JSONValue] {
+        ["scope": .string(scope), "name": .string(name)]
+    }
+
+    /// 附件上传：裸字节 POST /api/uploads?scope=&name=（与 web uploads.ts 同契约）
+    func uploadFile(scope: String, name: String, data: Data) async throws -> UploadStageResult {
+        var req = URLRequest(url: url(Self.uploadPath(scope: scope, name: name)))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 90
+        if let (k, v) = authHeader { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.httpBody = data
+        let res: UploadStageResult = try decode(await exec(req))
+        if !res.ok { throw ApiError(code: 200, message: res.msg.isEmpty ? tr("上传失败", "Upload failed") : res.msg) }
+        return res
+    }
+
+    /// 移除已暂存的附件：POST /api/uploads/remove {scope, name}
+    func removeUpload(scope: String, name: String) async throws -> OkMsg {
+        try await post("/api/uploads/remove", Self.uploadRemoveBody(scope: scope, name: name))
     }
 
     /// POST /api/assistant/dispatch-role {roleId, text}：直接派给这个角色（失败 409 + msg）
@@ -597,5 +649,25 @@ final class OwnwardClient: Sendable {
 
     func setShiftEnabled(id: String, enabled: Bool) async throws -> ShiftMutationResponse {
         try await post("/api/shifts/" + Self.enc(id), ["enabled": .bool(enabled)])
+    }
+
+    func reportDrafts() async throws -> ReportDraftsListResponse {
+        try await get("/api/report-drafts")
+    }
+
+    func reportDraft(jobId: String, date: String) async throws -> ReportDraftDetailResponse {
+        try await get("/api/report-drafts/" + Self.enc(jobId) + "/" + Self.enc(date))
+    }
+
+    func saveReportDraft(jobId: String, date: String, content: String) async throws -> ReportDraftDetailResponse {
+        try await post("/api/report-drafts/" + Self.enc(jobId) + "/" + Self.enc(date), ["content": .string(content)])
+    }
+
+    func approveReportDraft(jobId: String, date: String) async throws -> ReportDraftActionResponse {
+        try await post("/api/report-drafts/" + Self.enc(jobId) + "/" + Self.enc(date) + "/approve", [:])
+    }
+
+    func skipReportDraft(jobId: String, date: String) async throws -> ReportDraftActionResponse {
+        try await post("/api/report-drafts/" + Self.enc(jobId) + "/" + Self.enc(date) + "/skip", [:])
     }
 }

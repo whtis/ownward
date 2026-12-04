@@ -13,9 +13,9 @@ const fields = flattenSchema(schema);
 const editable = fields.filter((f) => f.metadata?.editable);
 const ids = SETTINGS_SECTIONS.map((s) => s.id);
 
-test("导航：五组 13 节，id 不重复，每节都在某一组里，组的顺序就是导航顺序", () => {
+test("导航：五组 12 节，id 不重复，每节都在某一组里，组的顺序就是导航顺序", () => {
   expect(SETTINGS_GROUPS.map((g) => g.id)).toEqual(["common", "work", "outside", "system", "status"]);
-  expect(ids).toEqual(["general", "notify", "approvals", "models", "assistant", "dispatch", "automation", "connectors", "vault", "skills", "system", "status", "usage"]);
+  expect(ids).toEqual(["general", "notify", "approvals", "models", "assistant", "dispatch", "connectors", "vault", "skills", "system", "status", "usage"]);
   expect(new Set(ids).size).toBe(ids.length);
   // 同组的节在表里挨着：窄屏横条不显示组头，顺序靠表本身
   const order = SETTINGS_SECTIONS.map((s) => SETTINGS_GROUPS.findIndex((g) => g.id === s.group));
@@ -46,6 +46,8 @@ test("归节表不过期：每个前缀都还管着至少一个可编辑字段�
   expect(placeOf("/dispatch/worktreeRoot")).toEqual(["dispatch", "more"]);
   expect(placeOf("/approval/precheck/engine")).toEqual(["models", "precheck"]);
   expect(placeOf("/activeEngine/provider")).toEqual(["models", "active"]);
+  expect(placeOf("/heartbeat/enabled")).toEqual(["assistant", "rhythm"]);
+  expect(placeOf("/triage/intervalMin")).toEqual(["assistant", "triage"]);
   expect(placeOf("/assistantX/y")).toBeNull();
 });
 
@@ -76,7 +78,7 @@ test("常用组第一屏没有高风险项；每节第一屏最多三块", () =>
 });
 
 test("旧地址不失效：旧节 id 转新节（run 落到运行状态），其余同名不变，认不得回默认节「通用」", () => {
-  expect(OLD_SECTION_IDS).toEqual({ run: "status", engines: "models", routines: "automation", ui: "general", worktrees: "dispatch" });
+  expect(OLD_SECTION_IDS).toEqual({ run: "status", engines: "models", ui: "general", worktrees: "dispatch" });
   for (const [o, n] of Object.entries(OLD_SECTION_IDS)) expect(sectionOf(o)).toBe(n);
   for (const same of ["assistant", "dispatch", "approvals", "connectors", "skills", "usage"]) expect(sectionOf(same)).toBe(same as never);
   expect(sectionOf("nope")).toBe("general");

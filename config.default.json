@@ -33,6 +33,31 @@
     "projectRoutes": [],
     "autoSync": false
   },
+  "share": {
+    "root": "~/.ownward/share",
+    "defaultVisibility": "link",
+    "defaultExpireDays": 30
+  },
+  "gitHygiene": {
+    "enabled": true,
+    "schedule": "23:00",
+    "weekdaysOnly": false,
+    "includeRoots": [
+      "~/workspace/work",
+      "~/workspace/private"
+    ],
+    "excludePatterns": [
+      "ref",
+      "scratch",
+      "private/ownward/dev"
+    ],
+    "ignoreRepos": [],
+    "activeGraceMinutes": 120,
+    "staleBranchDays": 14,
+    "staleStashDays": 7,
+    "cooldownDays": 3,
+    "postToAssistant": true
+  },
   "heartbeat": {
     "enabled": true,
     "intervalMin": 30

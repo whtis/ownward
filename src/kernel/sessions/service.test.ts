@@ -966,4 +966,40 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     expect(s3.events).toHaveLength(2);
     clearStableRunnerSnapshotCache(root);
   });
+
+  test("readStableRunnerSnapshot 原地追加时增量写时复制分桶，未受影响会话复用旧数组；归档换 inode 后完整重建", () => {
+    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
+    const repo = new SessionRepository(root);
+    repo.reserve({ taskId: "cow-a", providerId: "claude", cwd });
+    repo.reserve({ taskId: "cow-b", providerId: "claude", cwd });
+    clearStableRunnerSnapshotCache(root);
+    const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
+    commands.accept({ commandId: "ca-1", kind: "start-run", runId: "ra-1", sessionId: "cow-a", providerId: "claude", input: JSON.stringify({ text: "a1" }) }, "2026-01-01T00:00:00.000Z");
+    commands.accept({ commandId: "cb-1", kind: "start-run", runId: "rb-1", sessionId: "cow-b", providerId: "claude", input: JSON.stringify({ text: "b1" }) }, "2026-06-01T00:00:00.000Z");
+    events.append({ eventId: "ea-1", type: "started", at: "2026-01-01T00:00:01.000Z", commandId: "ca-1", runId: "ra-1", sessionId: "cow-a", providerId: "claude" });
+    events.append({ eventId: "eb-1", type: "started", at: "2026-06-01T00:00:01.000Z", commandId: "cb-1", runId: "rb-1", sessionId: "cow-b", providerId: "claude" });
+
+    const s1 = readStableRunnerSnapshot(root);
+    const bucketA1 = s1.bySession.get("cow-a")!;
+    const bucketB1 = s1.bySession.get("cow-b")!;
+    expect(bucketA1.map((e) => e.eventId)).toEqual(["ea-1"]);
+    expect(bucketB1.map((e) => e.eventId)).toEqual(["eb-1"]);
+
+    // 仅给 cow-a 追加终态事件：cow-b 的分桶必须零拷贝复用旧数组引用，且 s1 的 cow-a 旧分桶不可被原地篡改
+    events.append({ eventId: "ea-2", type: "completed", at: "2026-01-01T00:00:02.000Z", commandId: "ca-1", runId: "ra-1", sessionId: "cow-a", providerId: "claude" });
+    const s2 = readStableRunnerSnapshot(root);
+    expect(s2.bySession.get("cow-b")).toBe(bucketB1);
+    expect(s2.bySession.get("cow-a")).not.toBe(bucketA1);
+    expect(s2.bySession.get("cow-a")!.map((e) => e.eventId)).toEqual(["ea-1", "ea-2"]);
+    expect(bucketA1.map((e) => e.eventId)).toEqual(["ea-1"]);
+    expect(s2.commands.get("ca-1")?.commandId).toBe("ca-1");
+
+    // 归档重写 events.jsonl（换 inode）：cow-a 被搬进 archive，快照必须全量重建并去掉 cow-a 的热分桶
+    expect(archiveRunnerEvents(root, { retentionDays: 3, now: new Date("2026-06-02T00:00:00.000Z") }).archived).toBe(2);
+    const s3 = readStableRunnerSnapshot(root);
+    expect(s3.events.map((e) => e.eventId)).toEqual(["eb-1"]);
+    expect(s3.bySession.get("cow-a")).toBeUndefined();
+    expect(s3.bySession.get("cow-b")?.map((e) => e.eventId)).toEqual(["eb-1"]);
+    clearStableRunnerSnapshotCache(root);
+  });
 });

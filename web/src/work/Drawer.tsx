@@ -1,10 +1,10 @@
-// 面板（⌘J；DESIGN.md §6 / §7）：过程 / 改动 / 任务 / 检查四页。≥1024px 常驻右侧 384（320 – 45vw，先于主区让步），窄屏是浮层（Esc 关）。
-// 开着哪页、看哪一轮都在地址里（drawer= / turn=；人关了写 drawer=off）；⌘⇧1/2/3/4 切页绑在 Item 上。
-// 页签尾随：过程 ⚠n（最近一轮出错数，规则 12：常驻、标红）、改动 diffstat（/api/dev/repo 的 diff --stat）、检查 n/n（可发布判据）。
+// 面板（⌘J；DESIGN.md §6 / §7）：过程 / 改动 / 任务三页。≥1024px 常驻右侧 384（320 – 45vw，先于主区让步），窄屏是浮层（Esc 关）。
+// 开着哪页、看哪一轮都在地址里（drawer= / turn=；人关了写 drawer=off）；⌘⇧1/2/3 切页绑在 Item 上。
+// 页签尾随：过程 ⚠n（最近一轮出错数，规则 12：常驻、标红）、改动 diffstat（/api/dev/repo 的 diff --stat）。
 // 改动页：范围分段 本轮（GET /api/dev/repo/turns 按时间窗对上的那一轮的精确改动，turns.ts；对不上 / 拿不到时退回「会话里认出的编辑 × 任务 diff」并写明是推测）/ 本任务（GET /api/dev/repo/diff）/ 对 main（GET /api/gh/pr/diff，要先有 PR）；
 //   按文件 diffstat，点开 diff 块，块底「评论这一行」把 `> 文件:行` 引进输入框。没有的记录照实说，不编。
-// 任务页：读数（状态 / 任务号 / 角色 / 项目 / 引擎 · 模型 · 深度 / 分支 / 目录 / ctx / 额度 / 审批档位）+ 操作（中断 / 输入权 / 分叉 / 接力 / 分享）。
-//   审批档位与记住的规则搬去了 设置 · 审批（旧「审批」页由请求坞取代）。检查页：verify / 测试 / 评审 / 预发布 / PR CI 各一行。
+// 任务页：读数（状态 / 任务号 / 角色 / 项目 / 引擎 · 模型 · 深度 / 分支 / 目录 / 开始 / 原话 / ctx / 额度 / 审批档位）+ 操作（中断 / 输入权 / 分叉 / 接力 / 分享）。
+//   审批档位与记住的规则搬去了 设置 · 审批（旧「审批」页由请求坞取代）。
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { getJSON, type ApiError } from "../api.ts";
@@ -16,12 +16,12 @@ import { t } from "../i18n.ts";
 import { toastImportError } from "../lazy.tsx";
 import { navigate, route, type DrawerTab } from "../router.ts";
 import { closeDrawer, openDrawer, panelTab, wide } from "../state/drawer.ts";
+import { formatTime } from "../time.ts";
 import { toast } from "../state/toast.ts";
 import type { DevMessages, WorkItem, WorkItemDetail, WorkItemDetailResponse } from "../types.ts";
 import { modeLabel } from "./decision-model.ts";
 import { control, interrupt, repoAct } from "./actions.ts";
-import { allVerifications, checkRows, checksApply, checksSummary, editedFiles } from "./card-model.ts";
-import type { WorkItemX } from "./list-model.ts";
+import { headlineOf } from "./card-model.ts";
 import { insertIntoComposer } from "./Composer.tsx";
 import { CtxPill, UsagePill } from "./meters.tsx";
 import { ProcessView } from "./ProcessView.tsx";
@@ -50,6 +50,8 @@ const DS = ({ add, del }: { add: number; del: number }) => <span class="nx-ds"><
 function TaskPane({ item, dev, task, roleSkill, sessionId }: { item: WorkItem; dev: DevMessages; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string }) {
   const running = dev.turn === "running", waiting = (dev.pending || []).length > 0;
   const st = running ? (waiting ? "等你处理" : "正在工作") : task?.status === "running" ? "空闲" : task?.status === "exited" ? (task.exitCode === 0 ? "完成" : "已结束") : "空闲";
+  const started = task?.startedAt || item.startedAt;
+  const head = headlineOf(item);
   const rows: [string, string, string?][] = [
     ["状态", t(st), waiting ? "ask" : running ? "run" : ""],
     ["任务", sessionId],
@@ -58,6 +60,8 @@ function TaskPane({ item, dev, task, roleSkill, sessionId }: { item: WorkItem; d
     ["引擎", [dev.backend || dev.providerId, dev.model, dev.effort].filter(Boolean).join(" · ")],
     ["分支", task?.branch || ""],
     ["目录", dev.cwd || ""],
+    ["开始", started ? formatTime(started, "short") : ""],
+    ["原话", head.sub],
   ];
   const ctl = dev.control ?? "ownward";
   const [relay, setRelay] = useState<"" | "fork" | "handoff">("");
@@ -260,34 +264,8 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
   );
 }
 
-/* ---------------- 检查页 ---------------- */
-const CHECK_MARK = { ok: "✓", bad: "✗", none: "—", na: "·" } as const;
-function ChecksPane({ model, item, sessionId }: { model: ConvModel; item: WorkItem; sessionId: string }) {
-  useEffect(() => { void loadRepo(sessionId); }, [sessionId]);
-  const repo = repoOf(sessionId)?.status || null;
-  const vs = allVerifications(model), prUrl = item.links?.prUrl;
-  if (!checksApply({ verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl })) return <div class="nx-pane nx-checks"><div class="nx-dim">{t("不是编码任务，没有检查项")}</div></div>;
-  const rows = checkRows({ verifications: vs, pr: repo?.pr, prUrl }, t);
-  return (
-    <div class="nx-pane nx-checks">
-      <div class="nx-checks-top" data-src="session">
-        {t("以下检查项来自会话验证记录与仓库状态")}
-      </div>
-      <dl class="nx-checks-list">
-        {rows.map((r) => (
-          <Fragment key={r.key}>
-            <dt data-st={r.state}><span class="nx-check-mark" aria-hidden="true">{CHECK_MARK[r.state]}</span>{t(r.label)}</dt>
-            <dd data-st={r.state}>{r.url && safeUrl(r.url) ? <a href={safeUrl(r.url)} target="_blank" rel="noopener">{r.text}</a> : r.text}</dd>
-          </Fragment>
-        ))}
-      </dl>
-      <div class="nx-dim">{t("verify / 测试 / 预发布来自会话里的验证记录，PR 来自 gh；没有读数就写「—」")}</div>
-    </div>
-  );
-}
-
 /* ---------------- 面板 ---------------- */
-const TABS: { key: DrawerTab; label: string }[] = [{ key: "process", label: "过程" }, { key: "changes", label: "改动" }, { key: "task", label: "任务" }, { key: "checks", label: "检查" }];
+const TABS: { key: DrawerTab; label: string }[] = [{ key: "process", label: "过程" }, { key: "changes", label: "改动" }, { key: "task", label: "任务" }];
 
 export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forceOverlay = false }: { forceOverlay?: boolean; item: WorkItem; model: ConvModel | null; dev: DevMessages | null; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string; tab?: DrawerTab }) {
   const r = route.value, cur: DrawerTab = tab || panelTab.value || "process";
@@ -298,9 +276,6 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
   const [scope, setScope] = useState<Scope>("task");
   const tv = scope === "turn" && model ? turnViewFor(model.msgs, model.segs, pickSegment(model, r.turn), sessionId) : null;
   const stat = tv?.mode === "exact" ? { add: tv.turn.add, del: tv.turn.del } : repo ? parseStatLine(repo.diffStat) : null;
-  const vs = model ? allVerifications(model) : [];
-  const sum = model && checksApply({ verifications: vs, edited: editedFiles(model), diffstat: (item as WorkItemX).diffstat, repo, prUrl: item.links?.prUrl })
-    ? checksSummary(checkRows({ verifications: vs, pr: repo?.pr, prUrl: item.links?.prUrl }, t)) : null;
   const foot = dev ? [sessionId ? t("任务号 {0}", sessionId) : "", dev.cwd || "", dev.approvalMode ? t("审批 {0}", t(modeLabel(dev.approvalMode))) : ""].filter(Boolean).join(" · ") : "";
   return (
     <aside class="nx-drawer nx-panel" data-overlay={forceOverlay || !wide.value ? "true" : undefined} aria-label={t("面板")}>
@@ -310,7 +285,6 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
             {t(x.label)}
             {x.key === "process" && errs > 0 && <span class="nx-ptab-trail nx-err-badge">⚠ {errs}</span>}
             {x.key === "changes" && stat && (stat.add || stat.del) ? <span class="nx-ptab-trail"><DS add={stat.add} del={stat.del} /></span> : null}
-            {x.key === "checks" && sum && <span class="nx-ptab-trail mono" data-ok={sum.releasable ? "true" : undefined}>{sum.ok}/{sum.total}</span>}
           </button>
         ))}
         <span class="nx-spacer" />
@@ -320,8 +294,7 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
         {!dev || !model ? <div class="nx-state">{t("正在载入…")}</div>
           : cur === "process" ? <ProcessView model={model} dev={dev} k={pickSegment(model, r.turn)} onPick={(turn) => navigate({ turn })} compact foot={foot} />
           : cur === "changes" ? <ChangesPane model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
-          : cur === "task" ? <TaskPane item={item} dev={dev} task={task} roleSkill={roleSkill} sessionId={sessionId} />
-          : <ChecksPane model={model} item={item} sessionId={sessionId} />}
+          : <TaskPane item={item} dev={dev} task={task} roleSkill={roleSkill} sessionId={sessionId} />}
       </div>
     </aside>
   );

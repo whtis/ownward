@@ -49,7 +49,8 @@ function parseCommand(raw: unknown): RunnerCommandRecord {
   if (r.inputRef !== undefined && (!/^inputs\/[a-f0-9]{64}\.blob$/.test(r.inputRef) || !/^[a-f0-9]{64}$/.test(r.inputSha256) || !Number.isSafeInteger(r.inputBytes) || r.inputBytes < 0)) throw new Error("input blob 元数据非法");
   if ((r.kind !== "interrupt") !== (r.inputRef !== undefined)) throw new Error(`${r.kind} 输入契约非法`);
   if ((r.kind === "approval-response") !== (r.approvalRequestId !== undefined)) throw new Error("approval request 绑定非法");
-  return structuredClone(r);
+  // 所有字段均为扁平原始值：浅拷贝隔离外部引用即可，避免热路径 6 万+ 行全量 structuredClone 带来的双倍内存与 CPU 抖动
+  return { ...r };
 }
 function parseEvent(raw: unknown): RunnerEventRecord {
   const r = strictObject(raw, eventKeys) as any;
@@ -65,23 +66,51 @@ function parseEvent(raw: unknown): RunnerEventRecord {
   if (["delta", "message-completed", "usage", "provider-notice", "session-updated"].includes(r.type) && r.payloadRef === undefined) throw new Error(`${r.type} 必须外置 payload`);
   if (["failed", "unknown-outcome"].includes(r.type) && r.payloadRef !== undefined) throw new Error(`${r.type} 不得携带 payload；详情应先发 provider-notice`);
   if (r.type === "approval-requested" && (!r.approvalRequestId || r.payloadRef === undefined)) throw new Error("approval-requested 缺 request id/payload");
-  return structuredClone(r);
+  return { ...r };
 }
 
 function without<T extends Record<string, unknown>>(record: T, keys: string[]): string { const copy = { ...record }; keys.forEach((k) => delete copy[k]); return stableJson(copy); }
 
+/** payloads 采用 2 位十六进制前缀分片（256 个子目录），避免单目录堆积十万级小文件导致目录元数据 fsync / readdir 卡顿；
+ *  inputs 与 attachments 体积小，保持平铺路径不变。逻辑 ref 契约仍统一为 `<family>/<sha256>.blob`。 */
+export function runnerBlobPath(root: string, family: "inputs" | "payloads" | "attachments", sha256: string): string {
+  if (family === "payloads") return join(root, "runner", "payloads", sha256.slice(0, 2), `${sha256}.blob`);
+  return join(root, "runner", family, `${sha256}.blob`);
+}
+
+/** 读/查重路径解析：payloads 优先查 2-hex 分片路径，不存在时无缝回退旧平铺路径，保持历史数据零迁移可用。 */
+export function resolveRunnerBlobPath(root: string, family: "inputs" | "payloads" | "attachments", sha256: string): string {
+  const preferred = runnerBlobPath(root, family, sha256);
+  if (family !== "payloads" || existsSync(preferred)) return preferred;
+  const legacyFlat = join(root, "runner", "payloads", `${sha256}.blob`);
+  return existsSync(legacyFlat) ? legacyFlat : preferred;
+}
+
+/** 返回某个 blob ref 在磁盘上实际存在的所有物理路径（含分片与旧平铺并存时的双路径），供隔离/清理使用。 */
+export function existingRunnerBlobPaths(root: string, ref: string): string[] {
+  const m = /^(inputs|payloads|attachments)\/([a-f0-9]{64})\.blob$/.exec(ref);
+  if (!m) return [];
+  const family = m[1] as "inputs" | "payloads" | "attachments", sha256 = m[2]!;
+  const candidates = family === "payloads"
+    ? [runnerBlobPath(root, "payloads", sha256), join(root, "runner", "payloads", `${sha256}.blob`)]
+    : [runnerBlobPath(root, family, sha256)];
+  return candidates.filter((p) => existsSync(p));
+}
+
 function durableBlob(root: string, family: "inputs" | "payloads", content: string): { ref: string; sha256: string; bytes: number } {
-  const sha256 = hash(content), bytes = Buffer.byteLength(content), runner = join(root, "runner"), dir = join(runner, family), file = join(dir, `${sha256}.blob`);
+  const sha256 = hash(content), bytes = Buffer.byteLength(content), runner = join(root, "runner"), familyDir = join(runner, family);
   mkdirSync(runner, { recursive: true, mode: 0o700 }); chmodSync(runner, 0o700);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  mkdirSync(familyDir, { recursive: true, mode: 0o700 }); chmodSync(familyDir, 0o700);
   if (bytes > RUNNER_MAX_BLOB_BYTES) throw new Error("Runner blob 超过大小上限");
-  if (existsSync(file)) {
-    const found = readFileSync(file, "utf8");
+  const existing = resolveRunnerBlobPath(root, family, sha256);
+  if (existsSync(existing)) {
+    const found = readFileSync(existing, "utf8");
     if (hash(found) !== sha256) throw new Error("Runner blob hash 冲突或文件损坏");
-    chmodSync(file, 0o600);
+    chmodSync(existing, 0o600);
     return { ref: `${family}/${sha256}.blob`, sha256, bytes };
   }
+  const file = runnerBlobPath(root, family, sha256), dir = dirname(file);
+  if (dir !== familyDir) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
   const tmp = join(dir, `.${basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`), data = Buffer.from(content);
   const fd = openSync(tmp, "wx", 0o600);
   try { let offset = 0; while (offset < data.length) { const n = writeSync(fd, data, offset, data.length - offset); if (n <= 0) throw new Error("Runner blob 短写入"); offset += n; } fsyncSync(fd); }
@@ -97,7 +126,15 @@ function durableBlob(root: string, family: "inputs" | "payloads", content: strin
 function readBlob(root: string, family: "inputs" | "payloads", ref: string, sha256: string, bytes: number): string {
   const match = new RegExp(`^${family}/([a-f0-9]{64})\\.blob$`).exec(ref);
   if (!match || match[1] !== sha256 || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error("Runner blob 引用非法");
-  const content = readFileSync(join(root, "runner", family, `${sha256}.blob`), "utf8");
+  const target = resolveRunnerBlobPath(root, family, sha256);
+  let content: string;
+  try {
+    content = readFileSync(target, "utf8");
+  } catch (e: any) {
+    // 兼容并发平铺→分片硬链接迁移刚好 unlink(flat) 的极小窗口：重查分片路径一次
+    if (family === "payloads" && e?.code === "ENOENT") content = readFileSync(runnerBlobPath(root, "payloads", sha256), "utf8");
+    else throw e;
+  }
   if (hash(content) !== sha256 || Buffer.byteLength(content) !== bytes) throw new Error("Runner blob hash/bytes 校验失败");
   return content;
 }
@@ -181,6 +218,7 @@ export class RunnerEventJournal {
     if (result.diagnostics.length) throw new Error(`events.jsonl 有 ${result.diagnostics.length} 条跨 journal 或 lifecycle 损坏记录（${describeDiagnostics(result.diagnostics)}）`);
     return result.records;
   }
+  cacheToken(): string { return this.journal.cacheToken(); }
   /** 按 commandId 增量查已校验的热事件（Runner query-command 50-500ms 高频热路径）：
    *  先走同口径 crossValidate 保证损坏/换 inode fail-closed，再 O(1) 定位该命令分桶；
    *  无新事件时直接 O(1) 返回空数组，不再对全量 6 万+ 热事件做 readStrict().filter(...)。 */
@@ -263,16 +301,31 @@ export function auditRunnerBlobs(dataRoot: string): RunnerBlobAudit {
   }
   const collectAttachments = (value: unknown): void => { if (Array.isArray(value)) return value.forEach(collectAttachments); if (!plain(value)) return; if (plain(value.blob) && typeof value.blob.ref === "string" && /^attachments\/[a-f0-9]{64}\.blob$/.test(value.blob.ref)) referenced.add(value.blob.ref); Object.values(value).forEach(collectAttachments); };
   for (const command of commands) { try { const input = commandRepo.readInput(command); if (input) collectAttachments(JSON.parse(input)); } catch { /* strict command journal remains authoritative; non-JSON inputs simply have no attachment refs */ } }
-  const runner = join(dataRoot, "runner"), files: string[] = [];
+  const runner = join(dataRoot, "runner"), blobSet = new Set<string>(), tempFiles: string[] = [];
   for (const family of ["inputs", "payloads", "attachments"] as const) {
     const dir = join(runner, family); if (!existsSync(dir)) continue;
     chmodSync(dir, 0o700);
-    for (const name of readdirSync(dir)) files.push(`${family}/${name}`);
+    for (const name of readdirSync(dir)) {
+      if (family === "payloads" && /^[a-f0-9]{2}$/.test(name)) {
+        const sub = join(dir, name);
+        let isDir = false;
+        try { isDir = statSync(sub).isDirectory(); } catch { continue; }
+        if (!isDir) continue;
+        chmodSync(sub, 0o700);
+        for (const child of readdirSync(sub)) {
+          if (child.includes(".tmp")) { tempFiles.push(`payloads/${name}/${child}`); continue; }
+          if (/^[a-f0-9]{64}\.blob$/.test(child) && child.startsWith(name)) blobSet.add(`payloads/${child}`);
+        }
+        continue;
+      }
+      if (name.includes(".tmp")) { tempFiles.push(`${family}/${name}`); continue; }
+      if (/^[a-f0-9]{64}\.blob$/.test(name)) blobSet.add(`${family}/${name}`);
+    }
   }
-  const blobs = files.filter((f) => /^(inputs|payloads|attachments)\/[a-f0-9]{64}\.blob$/.test(f));
+  const blobs = [...blobSet];
   const otherRunnerFiles = existsSync(runner) ? readdirSync(runner) : [];
   const materialized = join(runner, "tmp"), crashMaterialized = existsSync(materialized) ? (readdirSync(materialized, { recursive: true }) as string[]).map((f) => `tmp/${f}`) : [];
-  return { referenced: [...referenced].sort(), orphans: blobs.filter((f) => !referenced.has(f)).sort(), temporary: [...files.filter((f) => f.includes(".tmp")), ...otherRunnerFiles.filter((f) => f.includes(".tmp")), ...crashMaterialized].sort(), backups: otherRunnerFiles.filter((f) => f.includes(".backup.")).sort() };
+  return { referenced: [...referenced].sort(), orphans: blobs.filter((f) => !referenced.has(f)).sort(), temporary: [...tempFiles, ...otherRunnerFiles.filter((f) => f.includes(".tmp")), ...crashMaterialized].sort(), backups: otherRunnerFiles.filter((f) => f.includes(".backup.")).sort() };
 }
 
 const runnerBlobLockFile = (dataRoot: string) => join(dataRoot, "runner", ".blob-maintenance");
@@ -291,7 +344,14 @@ export function quarantineRunnerOrphans(dataRoot: string, refs: readonly string[
     const quarantine = join(runner, "quarantine", new Date().toISOString().replaceAll(":", "-")); mkdirSync(quarantine, { recursive: true, mode: 0o700 }); chmodSync(quarantine, 0o700);
     const sourceDirs = new Set<string>(), moved: string[] = [];
     try {
-      for (const ref of refs) { const sourceDir = join(runner, ref.split("/")[0]), source = join(runner, ref), target = join(quarantine, ref.replace("/", "--")); sourceDirs.add(sourceDir); renameSync(source, target); moved.push(target); }
+      for (const ref of refs) {
+        const sources = existingRunnerBlobPaths(dataRoot, ref);
+        sources.forEach((source, idx) => {
+          const sourceDir = dirname(source);
+          const target = join(quarantine, `${ref.replace("/", "--")}${idx > 0 ? `.dup${idx}` : ""}`);
+          sourceDirs.add(sourceDir); renameSync(source, target); moved.push(target);
+        });
+      }
     } finally {
       for (const dir of [...sourceDirs, quarantine]) { const fd = openSync(dir, "r"); try { fsyncSync(fd); } finally { closeSync(fd); } }
     }
@@ -338,7 +398,7 @@ function validateEventHistory(events: readonly RunnerEventRecord[], commands: re
  *  所以新增 command 不可能让已通过的前缀反过来失败。一旦出现诊断就退回全量，fail closed。 */
 type CrossMemo = { events: string; commands: string; byCommandToken: string; processed: number; states: Map<string, EventState>; diagnostics: JournalDiagnostic[]; byCommand: Map<string, RunnerCommandRecord>; eventsByCommand: Map<string, RunnerEventRecord[]> };
 const crossMemos = new Map<string, CrossMemo>();
-function grewInPlace(before: string, after: string): boolean {
+export function grewInPlace(before: string, after: string): boolean {
   if (!before || !after) return false;
   const a = before.split(":"), b = after.split(":");
   return a[0] === b[0] && a[1] === b[1] && BigInt(b[2]) >= BigInt(a[2]);
@@ -350,14 +410,38 @@ function grewInPlace(before: string, after: string): boolean {
  *  为什么必须整条命令一起搬：validateEventHistory 要求每个 (commandId, runId) 的 sequence
  *  从 1 连续，只搬走一半会让留下的部分立刻判为损坏。
  *  为什么只搬已终结的命令：还在跑的命令随时会追加新事件，搬走就等于把活跃会话搞坏。
- *  commands.jsonl 和 payload blob 都不动——归档事件的 payload 仍要能渲染。 */
-// 30 → 7（2026-11-06）：实际增速 ~50MB/月（估的是 12MB），30 天热 journal 48MB，daemon 启动与每轮快照全量解析都跟着涨。
-// 归档不删，旧会话照常回读；7 天外的已终结命令才搬。生产数据实测首轮归档 7.9 万条 / 105 个会话 0.5s，热 journal 48MB → 9.5MB
-export const RUNNER_EVENT_RETENTION_DAYS = 7;
-export type RunnerArchiveResult = { archived: number; kept: number; sessions: string[]; skipped: number };
+ *  为什么归档时可跳过冗余 delta：对已终结且已有 message-completed 的命令，delta 只是流式打字机分片，
+ *  完整回复已由 message-completed 承载，终结时 partial 也会清空；跳过它们可减少归档体积并释放大量 delta payload blob。
+ *  commands.jsonl 和被引用的 payload blob 都不动——归档事件的 payload 仍要能渲染。 */
+// 30 → 7（2026-11-06）→ 3（2026-12-04）：重度使用时 7 天热 journal 仍累积 6.4 万行 / 30MB / ~200MB 常驻内存，
+// 内存吃紧时易放大换页抖动；缩到 3 天将热 journal 压回 ~1.5 万行 / ~7MB，旧会话仍可按需从归档完整回读。
+export const RUNNER_EVENT_RETENTION_DAYS = 3;
+export type RunnerArchiveResult = { archived: number; kept: number; sessions: string[]; skipped: number; droppedDeltas: number };
 
-export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: number; now?: Date } = {}): RunnerArchiveResult {
+/** 归档过滤：已终结且含 message-completed 的命令中，delta 仅是临时流式分片，可安全裁剪。 */
+export function filterRedundantArchivedDeltas(events: readonly RunnerEventRecord[]): { kept: RunnerEventRecord[]; droppedDeltas: number } {
+  const commandFlags = new Map<string, { terminal: boolean; hasMessageCompleted: boolean }>();
+  for (const e of events) {
+    const f = commandFlags.get(e.commandId) ?? { terminal: false, hasMessageCompleted: false };
+    if (terminalEvent(e.type)) f.terminal = true;
+    if (e.type === "message-completed") f.hasMessageCompleted = true;
+    commandFlags.set(e.commandId, f);
+  }
+  const kept: RunnerEventRecord[] = [];
+  let droppedDeltas = 0;
+  for (const e of events) {
+    if (e.type === "delta") {
+      const f = commandFlags.get(e.commandId);
+      if (f?.terminal && f.hasMessageCompleted) { droppedDeltas++; continue; }
+    }
+    kept.push(e);
+  }
+  return { kept, droppedDeltas };
+}
+
+export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: number; now?: Date; pruneDeltas?: boolean; dryRun?: boolean } = {}): RunnerArchiveResult {
   const retention = opts.retentionDays ?? RUNNER_EVENT_RETENTION_DAYS, now = opts.now ?? new Date();
+  const pruneDeltas = opts.pruneDeltas !== false;
   const cutoff = now.getTime() - retention * 86_400_000;
   const journal = new RunnerEventJournal(dataRoot), events = journal.readStrict();
   const byCommand = new Map<string, RunnerEventRecord[]>();
@@ -371,13 +455,18 @@ export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: nu
     if (!newest || newest >= cutoff) continue;                    // 太新，留在热 journal
     archivable.add(commandId);
   }
-  if (!archivable.size) return { archived: 0, kept: events.length, sessions: [], skipped };
+  if (!archivable.size) return { archived: 0, kept: events.length, sessions: [], skipped, droppedDeltas: 0 };
 
   const moving = events.filter((e) => archivable.has(e.commandId)), keeping = events.filter((e) => !archivable.has(e.commandId));
+  const { kept: archiveRows, droppedDeltas } = pruneDeltas ? filterRedundantArchivedDeltas(moving) : { kept: moving, droppedDeltas: 0 };
+  if (opts.dryRun) {
+    const sessions = [...new Set(archiveRows.map((e) => e.sessionId))];
+    return { archived: moving.length, kept: keeping.length, sessions, skipped, droppedDeltas };
+  }
   const dir = join(dataRoot, "runner", "archive", "sessions");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const bySession = new Map<string, RunnerEventRecord[]>();
-  for (const event of moving) { const list = bySession.get(event.sessionId); list ? list.push(event) : bySession.set(event.sessionId, [event]); }
+  for (const event of archiveRows) { const list = bySession.get(event.sessionId); list ? list.push(event) : bySession.set(event.sessionId, [event]); }
 
   // 先把归档写durable，再重写热 journal：中途崩溃最坏是归档里多一份重复（回读按 eventId 去重），
   // 绝不会两边都没有。顺序反过来才会丢数据。
@@ -389,7 +478,7 @@ export function archiveRunnerEvents(dataRoot: string, opts: { retentionDays?: nu
   }
   // base = events：归档读完之后 Runner 追加的事件在锁内补到 keeping 后面（归档的都是已终结命令，不会再有新事件，过滤只是保险）
   journal.rewriteRetained(events, keeping, (e) => !archivable.has(e.commandId));
-  return { archived: moving.length, kept: keeping.length, sessions: [...bySession.keys()], skipped };
+  return { archived: moving.length, kept: keeping.length, sessions: [...bySession.keys()], skipped, droppedDeltas };
 }
 
 const archivedSessionEventsPath = (dataRoot: string, sessionId: string) => join(dataRoot, "runner", "archive", "sessions", `${sessionId.replaceAll("/", "_")}.jsonl`);

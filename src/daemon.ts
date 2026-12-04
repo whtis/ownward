@@ -314,7 +314,7 @@ async function main() {
   if (sessionMode !== "off") {
     const archive = () => void import("./runner/journals.ts").then((m) => {
       const r = m.archiveRunnerEvents(DATA);
-      if (r.archived) log(`event archive: 归档 ${r.archived} 条 / ${r.sessions.length} 个会话，热 journal 余 ${r.kept} 条`);
+      if (r.archived) log(`event archive: 归档 ${r.archived} 条${r.droppedDeltas ? `（裁冗余 delta ${r.droppedDeltas} 条）` : ""} / ${r.sessions.length} 个会话，热 journal 余 ${r.kept} 条`);
     }).catch((e) => log(`event archive: ${e instanceof Error ? e.message : "unknown"}`));
     setTimeout(archive, 30_000); setInterval(archive, 86_400_000);
 
@@ -400,6 +400,9 @@ async function main() {
   const hbMs = (cfg.heartbeat.intervalMin || 45) * 60_000;
   if (!staging) {
     setInterval(() => { import("./calendar.ts").then((m) => m.sweepMeetingReminders()).catch((e) => log(`meeting reminders: ${e}`)); }, 60_000);
+    setInterval(() => { import("./git-hygiene.ts").then((m) => m.sweepGitHygieneSchedule()).catch((e) => log(`git-hygiene: ${e}`)); }, 60_000);
+    setTimeout(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 90_000);
+    setInterval(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 86_400_000);
     setTimeout(() => {
       runHeartbeat().catch((e) => log(`heartbeat: ${e}`));
       setInterval(() => { runHeartbeat().catch((e) => log(`heartbeat: ${e}`)); }, hbMs);

@@ -85,6 +85,8 @@ class RootNavigationTest {
             "ownward://decision/t-1:req-9" to AppRoute.Decision("t-1", "req-9"),                      // 没编码的冒号也认
             "ownward://today" to AppRoute.Today,
             "OWNWARD://TODAY" to AppRoute.Today,                                                      // scheme / host 不分大小写
+            "ownward://today?draft=work-daily-curator%3A2026-12-03" to AppRoute.TodayDraft("work-daily-curator", "2026-12-03"),
+            "ownward://today?draft=bad" to AppRoute.Today,
             "ownward://decision/t-123" to null,                                                       // 没有 requestId
             "ownward://decision/%3Areq" to null,                                                      // 没有 taskId
             "ownward://item/" to null,                                                                // 空 id
@@ -103,6 +105,7 @@ class RootNavigationTest {
 
     @Test fun appLinkToNavRoute() {
         assertEquals("today", appRouteNav(AppRoute.Today))   // ownward://today → 今日 tab
+        assertEquals("today", appRouteNav(AppRoute.TodayDraft("work-daily-curator", "2026-12-03")))
         assertEquals("task/t-123", appRouteNav(AppRoute.Item("t-123", "chat")))
         assertEquals("task/t-123?view=conclusion", appRouteNav(AppRoute.Item("t-123", "conclusion")))
         assertEquals("task/t-1?thread=2&view=process", appRouteNav(AppRoute.Item("t-1#2", "process")))

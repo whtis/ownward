@@ -15,6 +15,10 @@ sealed class AppRoute {
         val decisionId: String get() = "$taskId:$requestId"
     }
     object Today : AppRoute()
+    /** 今日页并自动弹出对应报告草稿审阅面板（ownward://today?draft=<jobId>:<YYYY-MM-DD>） */
+    data class TodayDraft(val jobId: String, val date: String) : AppRoute() {
+        val draftKey: String get() = "$jobId:$date"
+    }
 }
 
 /** 一件事页的三个视图；深链里不认识的 view 退回对话（默认就是 chat，宁可打开也不丢） */
@@ -55,7 +59,15 @@ fun parseAppLink(uri: String?): AppRoute? {
         if (eq > 0 && kv.substring(0, eq) == name) percentDecode(kv.substring(eq + 1)) else null
     }
     return when (host) {
-        "today" -> if (path.isEmpty()) AppRoute.Today else null
+        "today" -> {
+            if (path.isNotEmpty()) return null
+            val rawDraft = param("draft")?.trim()
+            if (!rawDraft.isNullOrEmpty()) {
+                val m = Regex("^([A-Za-z0-9_-]{1,64}):(\\d{4}-\\d{2}-\\d{2})$").matchEntire(rawDraft)
+                if (m != null) return AppRoute.TodayDraft(m.groupValues[1], m.groupValues[2])
+            }
+            AppRoute.Today
+        }
         "item" -> {
             val id = percentDecode(path)?.takeIf { it.isNotBlank() } ?: return null
             val view = param("view")?.takeIf { it in ITEM_VIEWS } ?: "chat"
@@ -73,7 +85,7 @@ fun parseAppLink(uri: String?): AppRoute? {
 
 /** 深链 → 导航路由（NavHost 里的 route 字符串）。线程卡进同一会话带 thread；主助手的一问进主助手页并定位那一块；PR 卡没有 App 页 → 工作列表 */
 fun appRouteNav(r: AppRoute): String = when (r) {
-    AppRoute.Today -> "today"
+    AppRoute.Today, is AppRoute.TodayDraft -> "today"
     is AppRoute.Decision -> taskRoute(r.taskId, view = "chat", focus = r.requestId)
     is AppRoute.Item -> {
         val thread = Regex("^(.+)#(\\d+)$").matchEntire(r.id)

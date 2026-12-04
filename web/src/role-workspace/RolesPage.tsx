@@ -126,8 +126,14 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
         <button type="button" class="nx-btn sm ghost" data-act="open-onboarding" title={t("扫描本机 CLI 与导入历史项目记忆")} onClick={() => navigate({ tab: "roles", item: ONBOARDING_ITEM, drawer: null, turn: null })}>{t("导入历史")}</button>
       </header>
       <div class="nx-rw-role-tools">
-        <label class="nx-rw-search"><input type="search" value={query} placeholder={t("搜索角色")} aria-label={t("搜索角色")} onInput={(e) => { request.current?.abort(); setStatus(null); setQuery(e.currentTarget.value); }} /></label>
-        <button type="button" class="nx-btn ghost" data-role-manage onClick={() => openWork("roles", { kind: "manage" })}>{t("管理角色")}</button>
+        <label class="nx-rw-search">
+          <svg class="nx-rw-search-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></svg>
+          <input type="search" value={query} placeholder={t("搜索角色")} aria-label={t("搜索角色")} onInput={(e) => { request.current?.abort(); setStatus(null); setQuery(e.currentTarget.value); }} />
+          {query && (
+            <button type="button" class="nx-rw-search-clear" aria-label={t("清空搜索")} onClick={() => { request.current?.abort(); setStatus(null); setQuery(""); }}>×</button>
+          )}
+        </label>
+        <button type="button" class="nx-btn nx-rw-manage-btn" data-role-manage onClick={() => openWork("roles", { kind: "manage" })}>{t("管理角色")}</button>
       </div>
       <div class="nx-list-scroll nx-rw-roles" ref={list} data-nav-list>
         {status && (status.error ? <div class="nx-rw-notice" role="alert">{t("会话列表没拉到：{0}", status.error)} <button type="button" class="nx-link" onClick={() => void choose(status.key)}>{t("重试")}</button></div> : <div class="nx-rw-loading" role="status">{t("正在载入…")}</div>)}

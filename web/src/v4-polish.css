@@ -36,10 +36,11 @@
 .nx-src-obs-detail > .nx-item { flex: 1; min-height: 0; }
 .nx-src-obs-empty { flex: 1; display: grid; place-items: center; color: var(--text-tertiary); font-size: 13px; padding: 24px; }
 
-/* 查看主对话时顶条不重复画 TIS.ME 标题（下方 DraftHead 已有头像与标题），只保留侧栏开合钮 */
+/* 查看主对话或角色管理/新建角色时顶条不重复画脏标题，桌面端无按钮时直接收起不占空高 */
 .nx-rw-toolbar[data-minimal="true"] {
   height: 32px; min-height: 32px; padding: 4px 12px 0; border-bottom: 0; background: transparent;
 }
+.nx-rw-toolbar[data-minimal="true"]:not(:has(button)) { display: none; }
 .nx-rw-toolbar[data-minimal="true"] > span { display: none; }
 .nx-rw-toolbar[data-minimal="true"] + .nx-item > .nx-item-head { padding-top: 4px; }
 
@@ -55,18 +56,6 @@
 }
 button.nx-chip:disabled { opacity: 0.72; }
 .nx-relay-btn { font-size: 11.5px; padding: 0 7px; height: 22px; min-height: 22px; }
-
-/* 任务标题旁点击角色芯片弹出的就地摘要卡 */
-.nx-role-chip { cursor: pointer; }
-.nx-role-chip:hover { background: var(--surface-hover); color: var(--text-primary); }
-.nx-role-peek {
-  margin-top: 8px; padding: 9px 12px; border-radius: var(--radius-row);
-  border: 1px solid var(--border-default); background: var(--surface-2);
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-}
-.nx-role-peek-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 12px; color: var(--text-secondary); }
-.nx-role-peek-body strong { font-size: 12.5px; color: var(--text-primary); }
-.nx-role-peek-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 
 /* Lightweight Inline Engine Menu (Buttonless, Instant-Apply) */
 .nx-eng-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 260px; }
@@ -143,41 +132,127 @@ button.nx-chip:disabled { opacity: 0.72; }
 }
 .nx-rename-input:focus { outline: none; box-shadow: 0 0 0 2px var(--accent-soft); }
 
-/* RoleChat Inline Tabs, Active Banner & Continue/New Composer */
-.nx-rc-tabs { display: inline-flex; align-items: center; gap: 4px; margin: 4px 0 0; }
-.nx-rc-tab {
-  padding: 3px 9px; border-radius: 7px; font-size: 12px; cursor: pointer;
-  border: 1px solid transparent; background: transparent; color: var(--text-tertiary);
+/* RoleChat Inline Tabs, Centered Hairline Timeline Panel, Active Banner & Card Composer */
+.nx-rw-center .nx-head.nx-rc-head {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  min-height: 52px; padding: 8px 20px;
+  border-bottom: 1px solid var(--border-subtle); background: var(--bg-canvas);
 }
-.nx-rc-tab:hover { background: var(--surface-hover); color: var(--text-primary); }
+html[data-wp] .nx-rw-center .nx-head.nx-rc-head { background: transparent; }
+.nx-rc-head-av {
+  width: 26px; height: 26px; border-radius: 7px; font-size: 12px;
+}
+.nx-rc-head-main {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  flex: 1 1 auto; min-width: 0;
+}
+.nx-rc-head .nx-head-title {
+  margin: 0; font-size: 15.5px; font-weight: 600; line-height: 1.3;
+  color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.nx-rc-title-sub { font-weight: 400; font-size: 13px; color: var(--text-tertiary); }
+.nx-rc-tabs {
+  height: 28px; padding: 2px; border: 1px solid var(--border-subtle); align-items: center;
+}
+.nx-rc-tab {
+  height: 22px; padding: 0 10px; border: 0; border-radius: 4px;
+  background: transparent; color: var(--text-secondary);
+  font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.nx-rc-tab:hover { color: var(--text-primary); }
 .nx-rc-tab[data-on="true"] {
-  border-color: var(--border-default); background: var(--surface-active);
-  color: var(--text-primary); font-weight: 600;
+  background: var(--surface-2); color: var(--text-primary); font-weight: 550;
+  box-shadow: 0 0 0 1px var(--border-subtle);
 }
 .nx-rc-inline-profile { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+.nx-rc-sheet {
+  width: 100%; max-width: 864px; margin: 0 auto; padding: 20px 0 36px;
+  display: flex; flex-direction: column; gap: 14px;
+}
 .nx-rc-active {
-  margin: 10px 14px 4px; padding: 9px 12px; border-radius: var(--radius-row);
+  padding: 11px 14px; border-radius: var(--radius-panel);
   border: 1px solid var(--border-default); background: var(--surface-2);
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none;
 }
 .nx-rc-active-l { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; font-size: 12.5px; }
 .nx-rc-active-l strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
 .nx-rc-active-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+
+.nx-rc-more-wrap { display: flex; justify-content: center; }
+.nx-rc-more-wrap .nx-rw-load-more { margin: 0; height: 28px; padding: 0 12px; }
+
+.nx-rc-panel {
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  overflow: hidden;
+}
+html:not([data-theme="light"]) .nx-rc-panel,
+html:not([data-theme="light"]) .nx-rc-active {
+  border-color: var(--border-default);
+}
+html[data-wp] .nx-rc-panel,
+html[data-wp] .nx-rc-active,
+html[data-wp] .nx-rc-quick {
+  backdrop-filter: blur(12px) saturate(125%);
+  -webkit-backdrop-filter: blur(12px) saturate(125%);
+}
+.nx-rc-panel .nx-rw-session.nx-row {
+  min-height: 62px; padding: 13px 16px; border-radius: 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+html:not([data-theme="light"]) .nx-rc-panel .nx-rw-session.nx-row {
+  border-bottom-color: color-mix(in srgb, var(--border-default) 68%, transparent);
+}
+.nx-rc-panel .nx-rw-session.nx-row:last-child { border-bottom: 0; }
+.nx-rc-panel .nx-rw-session-chev { display: block; }
+.nx-rc-panel .nx-rw-session.nx-row:hover .nx-rw-session-chev {
+  color: var(--text-primary); opacity: 1; transform: translateX(2px);
+}
+
+.nx-rc-obs-panel .nx-rw-loading { padding: 12px 16px; color: var(--text-tertiary); font-size: 12.5px; }
+.nx-rc-obs-panel .nx-grp-body { padding: 4px; }
+
+.nx-rc-quick-wrap {
+  flex: none; padding: 10px 28px 16px;
+  border-top: 1px solid var(--border-subtle); background: var(--bg-canvas);
+}
+html[data-wp] .nx-rc-quick-wrap { background: transparent; }
 .nx-rc-quick {
-  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
-  border-top: 1px solid var(--border-subtle); background: var(--surface-1);
+  width: 100%; max-width: 864px; margin: 0 auto;
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border: 1px solid var(--border-default); border-radius: 12px; background: var(--surface-2);
+  transition: border-color 120ms ease;
+}
+.nx-rc-quick:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-default));
 }
 .nx-rc-mode { display: inline-flex; padding: 2px; border-radius: var(--radius-control); background: var(--surface-3); flex: none; }
 .nx-rc-mode-btn {
-  padding: 3px 8px; border: 0; border-radius: 5px; background: transparent;
-  color: var(--text-secondary); font: 500 11.5px/1.3 var(--font-ui); cursor: pointer;
+  height: 24px; padding: 0 9px; border: 0; border-radius: 4px; background: transparent;
+  color: var(--text-secondary); font: 500 12px/1 var(--font-ui); cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.nx-rc-mode-btn[data-on="true"] { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
-.nx-rc-quick-in {
-  flex: 1; min-width: 0; padding: 8px 11px; border-radius: var(--radius-row); font-size: 13px;
-  border: 1px solid var(--border-default); background: var(--surface-2); color: var(--text-primary);
+.nx-rc-mode-btn:hover { color: var(--text-primary); }
+.nx-rc-mode-btn[data-on="true"] {
+  background: var(--surface-2); color: var(--text-primary); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border-subtle);
 }
-.nx-rc-quick-in:focus { outline: none; border-color: var(--accent); }
+.nx-rc-quick input.nx-rc-quick-in {
+  flex: 1; min-width: 0; height: 30px; padding: 0 4px; border: 0; border-radius: 0; outline: none;
+  background: transparent; color: var(--text-primary); font: inherit; font-size: 13.5px; box-shadow: none;
+}
+.nx-rc-quick input.nx-rc-quick-in:focus-visible { outline: none; }
+.nx-rc-quick input.nx-rc-quick-in::placeholder { color: var(--text-tertiary); }
+.nx-rc-send-btn { height: 28px; padding: 0 12px; }
+@media (max-width: 760px) {
+  .nx-roles-page .nx-rw-center .nx-rw-session-scroll { padding: 0 14px; }
+  .nx-rc-sheet { padding: 14px 0 28px; }
+  .nx-rc-quick-wrap { padding: 8px 14px 12px; }
+  .nx-rc-head-av { display: none; }
+}
 
 /* V4 Topic & Dual-Brain Debate Progress Card */
 .nx-topic-card {

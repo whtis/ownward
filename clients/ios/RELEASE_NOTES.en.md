@@ -1,5 +1,5 @@
-# Ownward for iOS 4.5.0
+# Ownward for iOS 4.6.0
 
-Build 202612031.
+Build 202612041.
 
-Aligns with Ownward 4.5.0 server improvements including per-run approval isolation, safer ask-card recovery on failed turns, and role memory curation updates.
+Adds multi-image and file attachment uploads (with previews, upload progress, removal, and sent-message display) to both new cards and in-card follow-up replies in the main assistant, and fixes `todayDraft` navigation compilation.

@@ -568,4 +568,307 @@ describe("IBKR + 长桥双账户资产归一化与跨券商合并", () => {
     expect(snap.cashUsd).toBe(-1200.5);
     expect(snap.buyingPower).toBe(48000);
   });
+
+  test("parseLongbridgeData 适配长桥官方远程 MCP list[].stock_info[]、fund_info[]、美股账户变体与行情补价", () => {
+    const fx: Record<string, number> = { USD: 1, HKD: 1 / 7.8 };
+    const snap = parseLongbridgeData(
+      [
+        {
+          currency: "HKD",
+          total_cash: "1230.27",
+          net_assets: "56684.41",
+          buy_power: "12955.77",
+          cash_infos: [
+            { currency: "USD", available_cash: "36.66", frozen_cash: "0", settling_cash: "0" },
+            { currency: "HKD", available_cash: "943.06", frozen_cash: "0", settling_cash: "0" },
+          ],
+        },
+      ],
+      {
+        list: [
+          {
+            account_channel: null,
+            stock_info: [
+              { symbol: "SNXX.US", symbol_name: "SNDK 2X Long ETF", quantity: "26", available_quantity: "26", currency: "USD", cost_price: "35.63", market: "US" },
+              { symbol: "DRAM.US", symbol_name: "Roundhill Memory ETF", quantity: "13", available_quantity: "13", currency: "USD", cost_price: "68.86", market: "US" },
+              { symbol: "7709.HK", symbol_name: "XL2CSOPHYNIX", quantity: "2700", available_quantity: "2700", currency: "HKD", cost_price: "23.803", market: "HK" },
+              { symbol: "NVDA261218C150000.US", symbol_name: "NVDA Call", quantity: "2", currency: "USD", cost_price: "8.5", market: "US", position_side: "Short" },
+            ],
+          },
+        ],
+        us: {
+          option_list: [
+            { symbol: "AAPL261218P200000.US", symbol_name: "AAPL Put", quantity: "1", currency: "USD", cost_price: "5.0", last_done: "6.2" },
+          ],
+        },
+      },
+      {
+        "SNXX.US": { lastDone: 2.64 },
+        "DRAM.US": { lastDone: 44.57 },
+        "7709.HK": { lastDone: 18.82 },
+        "NVDA261218C150000.US": { lastDone: 6.0 },
+      },
+      fx,
+      "2026-12-04T02:54:00.000Z",
+      {
+        list: [
+          {
+            account_channel: null,
+            fund_info: [
+              {
+                counter_id: "UT/FD/HK0000384492",
+                symbol_name: "USD Money Market",
+                currency: "USD",
+                holding_units: "100",
+                current_net_asset_value: "10.5",
+                cost_net_asset_value: "10.0",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    expect(snap.currency).toBe("HKD");
+    expect(snap.netWorth).toBe(56684.41);
+    expect(snap.legs).toHaveLength(6);
+
+    const snxx = snap.legs.find((l) => l.symbol === "SNXX.US")!;
+    expect(snxx).toMatchObject({
+      underlying: "SNXX",
+      ownupSymbol: "SNXX.US",
+      market: "US",
+      assetClass: "equity",
+      quantity: 26,
+      avgCost: 35.63,
+      marketPrice: 2.64,
+      marketValue: 68.64,
+      unrealizedPnl: -857.74,
+    });
+
+    const hk = snap.legs.find((l) => l.symbol === "7709.HK")!;
+    expect(hk).toMatchObject({
+      displaySymbol: "07709.HK",
+      underlying: "07709.HK",
+      ownupSymbol: "7709.HK",
+      market: "HK",
+      currency: "HKD",
+      quantity: 2700,
+      marketPrice: 18.82,
+      marketValue: 50814,
+    });
+    expect(hk.marketValueUsd).toBeCloseTo(50814 / 7.8, 2);
+
+    const shortOpt = snap.legs.find((l) => l.symbol === "NVDA261218C150000.US")!;
+    expect(shortOpt).toMatchObject({
+      underlying: "NVDA",
+      assetClass: "option",
+      quantity: -2,
+      marketPrice: 6,
+      marketValue: -1200,
+      unrealizedPnl: 500,
+    });
+
+    const usOpt = snap.legs.find((l) => l.symbol === "AAPL261218P200000.US")!;
+    expect(usOpt).toMatchObject({
+      underlying: "AAPL",
+      assetClass: "option",
+      quantity: 1,
+      marketPrice: 6.2,
+      marketValue: 620,
+      unrealizedPnl: 120,
+    });
+
+    const fund = snap.legs.find((l) => l.symbol === "UT/FD/HK0000384492")!;
+    expect(fund).toMatchObject({
+      assetClass: "fund",
+      market: "OTHER",
+      quantity: 100,
+      avgCost: 10,
+      marketPrice: 10.5,
+      marketValue: 1050,
+      unrealizedPnl: 50,
+    });
+    expect(fund.ownupSymbol).toBeUndefined();
+
+    const overview = buildPortfolioOverview([
+      { id: "longbridge", name: "长桥证券 Longbridge", status: "connected", fromSnapshot: false, snapshot: snap },
+    ], fx);
+    expect(overview.heldSymbols).toEqual(["7709.HK", "AAPL.US", "DRAM.US", "NVDA.US", "SNXX.US"]);
+  });
+
+  test("getPortfolioOverview 端到端拉取长桥 list[].stock_info[] 并按正股/期权分流补齐行情且支持 fund_positions 降级", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "ownward-pf-lb-"));
+    try {
+      resetMcpOAuthRuntimeForTest();
+      resetPortfolioCacheForTest();
+      const nowMs = Date.now();
+      writeStoredMcpOAuth({
+        id: "longbridge",
+        mcpUrl: "https://mcp.longbridge.com",
+        accessToken: "tok-lb",
+        expiresAtMs: nowMs + 3600_000,
+        updatedAt: new Date(nowMs).toISOString(),
+      }, dataRoot);
+
+      const toolCalls: { name: string; args: Record<string, unknown> }[] = [];
+      let fundShouldFail = false;
+
+      const mockFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const rpc = JSON.parse(String(init?.body || "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26", capabilities: {} } });
+        }
+        if (rpc.method === "notifications/initialized") return new Response("", { status: 202 });
+        if (rpc.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                { name: "account_balance", description: "Read balance", inputSchema: { type: "object", properties: {} } },
+                { name: "stock_positions", description: "Read stock positions", inputSchema: { type: "object", properties: {} } },
+                { name: "fund_positions", description: "Read fund positions", inputSchema: { type: "object", properties: {} } },
+                { name: "quote", description: "Read stock quotes", inputSchema: { type: "object", properties: { symbols: { type: "array", items: { type: "string" } } } } },
+                { name: "option_quote", description: "Read option quotes", inputSchema: { type: "object", properties: { symbols: { type: "array", items: { type: "string" } } } } },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "tools/call") {
+          const name = String(rpc.params?.name || "");
+          const args = (rpc.params?.arguments || {}) as Record<string, unknown>;
+          toolCalls.push({ name, args });
+          if (name === "account_balance") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify([
+                    {
+                      currency: "HKD",
+                      total_cash: "1230.27",
+                      net_assets: "56684.41",
+                      buy_power: "12955.77",
+                      cash_infos: [
+                        { currency: "USD", available_cash: "36.66", frozen_cash: "0" },
+                        { currency: "HKD", available_cash: "943.06", frozen_cash: "0" },
+                      ],
+                    },
+                  ]),
+                }],
+              },
+            });
+          }
+          if (name === "stock_positions") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify({
+                    list: [
+                      {
+                        account_channel: null,
+                        stock_info: [
+                          { symbol: "SNXX.US", symbol_name: "SNDK 2X Long ETF", quantity: "26", currency: "USD", cost_price: "35.63", market: "US" },
+                          { symbol: "07709.HK", symbol_name: "XL2CSOPHYNIX", quantity: "2700", currency: "HKD", cost_price: "23.803", market: "HK" },
+                          { symbol: "NVDA261218C150000.US", symbol_name: "NVDA Call", quantity: "1", currency: "USD", cost_price: "8.0", market: "US" },
+                        ],
+                      },
+                    ],
+                  }),
+                }],
+              },
+            });
+          }
+          if (name === "fund_positions") {
+            if (fundShouldFail) return new Response("fund unavailable", { status: 503 });
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify({
+                    list: [
+                      {
+                        account_channel: null,
+                        fund_info: [
+                          { counter_id: "UT/FD/HK0000384492", symbol_name: "Cash Plus", currency: "USD", holding_units: "50", current_net_asset_value: "10.2", cost_net_asset_value: "10.0" },
+                        ],
+                      },
+                    ],
+                  }),
+                }],
+              },
+            });
+          }
+          if (name === "quote") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify([
+                    { symbol: "SNXX.US", last_done: "2.64", prev_close: "2.12" },
+                    { symbol: "7709.HK", last_done: "0", prev_close: "18.82" },
+                  ]),
+                }],
+              },
+            });
+          }
+          if (name === "option_quote") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{
+                  type: "text",
+                  text: JSON.stringify([
+                    { symbol: "NVDA261218C150000.US", last_done: "9.5" },
+                  ]),
+                }],
+              },
+            });
+          }
+        }
+        return new Response("err", { status: 500 });
+      }) as unknown as typeof fetch;
+
+      const overview = await getPortfolioOverview({ dataRoot, force: true, fetchImpl: mockFetch });
+      const lbAcc = overview.accounts.find((a) => a.id === "longbridge")!;
+      expect(lbAcc.status).toBe("connected");
+      expect(lbAcc.positionsCount).toBe(4);
+      expect(lbAcc.marketValueUsd).toBeGreaterThan(7000);
+
+      // 校验 quote 只查规范化后的正股（含去前导零的 7709.HK），option_quote 只查期权，基金不打行情接口
+      const quoteCall = toolCalls.find((c) => c.name === "quote");
+      const optQuoteCall = toolCalls.find((c) => c.name === "option_quote");
+      expect(quoteCall?.args.symbols).toEqual(["SNXX.US", "7709.HK"]);
+      expect(optQuoteCall?.args.symbols).toEqual(["NVDA261218C150000.US"]);
+
+      // 校验 7709.HK 在 last_done=0 时回退 prev_close=18.82
+      const hkGrp = overview.groups.find((g) => g.underlying === "07709.HK")!;
+      expect(hkGrp.legs[0]?.marketPrice).toBe(18.82);
+      const nvdaGrp = overview.groups.find((g) => g.underlying === "NVDA")!;
+      expect(nvdaGrp.legs[0]?.marketPrice).toBe(9.5);
+      expect(overview.heldSymbols).toEqual(["7709.HK", "NVDA.US", "SNXX.US"]);
+
+      // fund_positions 失败时不影响股票与期权持仓读取
+      fundShouldFail = true;
+      const degraded = await getPortfolioOverview({ dataRoot, force: true, fetchImpl: mockFetch });
+      const lbDegraded = degraded.accounts.find((a) => a.id === "longbridge")!;
+      expect(lbDegraded.status).toBe("connected");
+      expect(lbDegraded.positionsCount).toBe(3);
+    } finally {
+      resetMcpOAuthRuntimeForTest();
+      resetPortfolioCacheForTest();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 });

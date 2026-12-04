@@ -4,7 +4,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { assistantImageFile, assistantImagesOf, dispatchToRole, loadAssistantImages, saveAssistantImages } from "./assistant.ts";
+import { assistantImageFile, assistantImagesOf, assistantUploadsOf, dispatchToRole, loadAssistantImages, loadAssistantUploads, saveAssistantImages } from "./assistant.ts";
+import { sealUploadScope, stageUpload } from "./session-uploads.ts";
 import { assistantName } from "./assistant-name.ts";
 
 const roots: string[] = [];
@@ -92,5 +93,34 @@ describe("dispatchToRole 收图", () => {
   test("光有图没有话：说清楚要先说一句", async () => {
     const r = await dispatchToRole("owner-whatever", "  ", [{ media_type: "image/png", data: PNG }]);
     expect(r).toEqual({ ok: false, msg: "光有图不知道要办什么：说一句话再发" });
+  });
+});
+
+describe("主助手文件附件落定与读回", () => {
+  test("draft scope 落定为 sent scope 后，assistantUploadsOf 与 loadAssistantUploads 返回正确目录和文件列表", () => {
+    const root = mk();
+    const draft = "draft-11111111-2222-3333-4444-555555555555";
+    stageUpload(draft, "report.pdf", Buffer.from("pdf-data"), root);
+    const sealed = sealUploadScope(draft, root);
+    expect(sealed.scope).toBe("sent-11111111-2222-3333-4444-555555555555");
+    mkdirSync(join(root, "assistant"), { recursive: true });
+    writeFileSync(join(root, "assistant", "thread.jsonl"), JSON.stringify({
+      id: "m-up-1",
+      role: "user",
+      text: "帮我看这份报告",
+      ts: "2026-12-04T12:00:00Z",
+      uploadScope: sealed.scope,
+      uploads: sealed.files.map(({ name, bytes }) => ({ name, bytes })),
+    }) + "\n");
+    expect(assistantUploadsOf("m-up-1", root)).toEqual({
+      uploadScope: sealed.scope,
+      uploads: [{ name: "report.pdf", bytes: 8 }],
+    });
+    const loaded = loadAssistantUploads({ uploadScope: sealed.scope }, root);
+    expect(loaded?.scope).toBe(sealed.scope);
+    expect(loaded?.dir).toBe(join(root, "uploads", sealed.scope));
+    expect(loaded?.files).toHaveLength(1);
+    expect(loaded?.files[0]?.name).toBe("report.pdf");
+    expect(loadAssistantUploads(undefined, root)).toBeNull();
   });
 });

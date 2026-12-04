@@ -1,15 +1,13 @@
-// 一件事（DESIGN.md §7 主区结构）：标题（16/600，模型一句话 headline）+ 原话副标题（12.5，一行省略）+ 芯片行（项目色块 · 角色 · 引擎·模型 · 分支 mono · 起始时间）
-// → 汇报卡 / 进行中卡 → 流水线一行 → 对话 → 请求坞 → 输入框，主区单一滚动；右侧面板四页（Drawer.tsx）。
-// 旧的 view=conclusion|chat|process 三页签取消：主区永远是「卡 + 对话」，过程在面板（地址 view=process 已在 route.ts 映射成 drawer=process）。
-// 面板开合：地址 drawer= 说了算，没说按默认规则（≥ 1440 开过程页）；⌘J 开合（WorkPage）、⌘⇧1/2/3/4 切页（这里）。
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+// 一件事（DESIGN.md §7 主区结构）：会话页为单行顶栏（角色面包屑 › 标题 · 项目 | 过程与改动 · 会话 · …）
+// → 汇报卡 / 进行中卡 → 对话 → 请求坞 → 输入框，主区单一滚动；右侧面板三页（过程 / 改动 / 任务，Drawer.tsx）。
+// 面板开合：地址 drawer= 说了算，没说按默认规则（≥ 1440 开过程页）；⌘J 开合（WorkPage）、⌘⇧1/2/3 切页（这里）。
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import { topLayer } from "../a11y.ts";
 import { conversationModel, latestErrors } from "../conversation/view-model.ts";
 import { t } from "../i18n.ts";
 import { DRAWERS } from "../route.ts";
-import { navigate, route } from "../router.ts";
-import { roleById } from "../roles/store.ts";
-import { nextRoleTab } from "../role-workspace/store.ts";
+import { route } from "../router.ts";
+import { WorkspaceChromeContext } from "../role-workspace/chrome-context.ts";
 import { closeDrawer, openDrawer, panelTab } from "../state/drawer.ts";
 import { detail } from "../state/selected.ts";
 import { session } from "../state/session.ts";
@@ -63,10 +61,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   const isThread = item.kind === "thread";
   // 输入框上方的角色上下文条只在「真角色的一件事」里出现（主助手 / 旁观 / 无角色卡不塞无效入口）
   const roleId = item.who?.roleId || task?.roleId || "";
-  const ownerRole = roleById(roleId);
-  const [roleCardOpen, setRoleCardOpen] = useState(false);
-  useEffect(() => { setRoleCardOpen(false); }, [item.id]);
-  const longConversation = task?.kind === "role-main" || !!ownerRole?.mainTaskId && ownerRole.mainTaskId === item.id;
+  const chrome = useContext(WorkspaceChromeContext);
   const matterBar = target.kind === "session" && item.kind === "task" && !!roleId;
   const model = useMemo(() => (dev && (!isThread || thread) ? conversationModel({
     messages: dev.messages || [], omitted: dev.omitted, turn: dev.turn, pendingCount: (dev.pending || []).length,
@@ -108,7 +103,12 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
     };
     focusTimer.current = setTimeout(attempt, 0);
   };
-  const openProcessPanel = () => { openedFromMenu.current = true; openDrawer("process"); focusPanel(item.id); };
+  const toggleProcessPanel = () => {
+    if (drawerOpen) { closeDrawer(); return; }
+    openedFromMenu.current = true;
+    openDrawer("process");
+    focusPanel(item.id);
+  };
   // 记住焦点最后是不是在面板里：关闭时只把「被面板带走的焦点」还回「…」，
   // 用户后来自己聚焦的输入框 / 事项栏 / 菜单入口不动（document 级，焦点移出面板也算离开）。
   useEffect(() => {
@@ -129,7 +129,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
     const active = document.activeElement;
     const lost = !active || active === document.body || !active.isConnected;
     if (!lost && !panelFocused.current) return;
-    wrap.querySelector<HTMLButtonElement>(".nx-head-tools .nx-more-btn")?.focus();
+    (wrap.querySelector<HTMLButtonElement>(".nx-head-tools [data-act='toggle-drawer']") || wrap.querySelector<HTMLButtonElement>(".nx-head-tools .nx-more-btn"))?.focus();
   }, [drawerOpen]);
   useEffect(() => () => stopPanelFocus(), []);
 
@@ -137,12 +137,12 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   useEffect(() => { Drawer.preload(); }, []);
   // 角色上下文条同理：挂载就预取，打开时不用等（chunk 到之前那一格先空着，高度由 .nx-rw-quick-slot 占住）
   useEffect(() => { if (matterBar) MatterBar.preload(); }, [matterBar]);
-  // ⌘⇧1/2/3/4：面板四页（焦点在输入框里也认——带 ⌘ 的组合键不和打字冲突）
+  // ⌘⇧1/2/3：面板三页（焦点在输入框里也认——带 ⌘ 的组合键不和打字冲突）
   useEffect(() => {
     if (target.kind !== "session") return;
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey) return;
-      const m = /^Digit([1-4])$/.exec(e.code);
+      const m = /^Digit([1-3])$/.exec(e.code);
       if (!m) return;
       e.preventDefault(); openDrawer(DRAWERS[Number(m[1]) - 1]!);
     };
@@ -161,61 +161,113 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
     : hasReport ? <><ReportCard item={item} data={d?.data || null} model={model} sessionId={sessionId} /><StepsLine item={item} /></> : null;
   const canMarkHeadSeen = !running && !failed && item.acts.includes("seen") && !item.seen;
 
+  const metaHint = [item.who?.project, engine, task?.branch, started ? t("{0} 起", formatTime(started, "short")) : ""].filter(Boolean).join(" · ");
+  const titleHint = head.sub ? `${head.title}\n${t("原话：")}${head.sub}` : item.title;
+
   return (
     <div ref={wrapRef} class="nx-item-wrap" data-drawer-overlay={drawerOverlay ? "true" : undefined} data-drawer={drawerOpen ? "true" : undefined} data-panel={drawerOpen ? "true" : undefined}>
       <section class="nx-item" aria-labelledby="nx-item-title">
-        <header class="nx-head">
-          <BackButton />
-          <div class="nx-head-main">
-            <h1 id="nx-item-title" class="nx-head-title" title={item.title}>
-              {head.title || t("（没有标题）")}
-              {item.family && item.family.count > 1 && <span class="nx-chip nx-head-fam" title={t("同一原话、同一项目、24 小时内重复派发折成一条")}>×{item.family.count} · {t("同一件事派了 {0} 次", item.family.count)}</span>}
-            </h1>
-            {head.sub && <div class="nx-head-sub" title={head.sub}>{t("原话：")}{head.sub}</div>}
-            <div class="nx-head-chips">
-              {item.who?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${own}`} aria-hidden="true" />{item.who.project}</span>}
-              {whoName(item) && whoName(item) !== item.who?.project && (roleId
-                ? <button type="button" class="nx-chip nx-role-chip" title={t("查看角色摘要与记忆")} aria-expanded={roleCardOpen} onClick={() => setRoleCardOpen((v) => !v)}>{whoName(item)}</button>
-                : <span class="nx-chip">{whoName(item)}</span>)}
-              {engine && <span class="nx-chip">{engine}</span>}
-              {task?.branch && <span class="nx-chip mono">{task.branch}</span>}
-              {target.kind === "session" && sessionId && !task?.branch && <span class="nx-chip mono">{sessionId}</span>}
-              {started && <span class="nx-head-time mono">{t("{0} 起", formatTime(started, "short"))}</span>}
+        {target.kind === "session" ? (
+          <header class="nx-head nx-head-bar">
+            <div class="nx-head-bar-left">
+              {chrome?.sidebarButton}
+              <BackButton />
+              {chrome?.roleCrumb && (
+                <>
+                  <button
+                    type="button"
+                    class="nx-link nx-rw-crumb-home"
+                    data-act="crumb-role"
+                    title={t("打开角色主页、记忆与全部会话")}
+                    onClick={chrome.roleCrumb.onOpen}
+                  >
+                    {chrome.roleCrumb.label}
+                  </button>
+                  {chrome.roleCrumb.historical && <span class="nx-head-hist">{t("历史角色")}</span>}
+                  <span class="nx-head-sep" aria-hidden="true">›</span>
+                </>
+              )}
+              <h1 id="nx-item-title" class="nx-head-title" title={titleHint}>
+                {head.title || t("（没有标题）")}
+              </h1>
+              {item.family && item.family.count > 1 && (
+                <span class="nx-chip nx-head-fam" title={t("同一原话、同一项目、24 小时内重复派发折成一条")}>
+                  ×{item.family.count}
+                </span>
+              )}
+              {item.who?.project && (
+                <span class="nx-head-proj" title={metaHint}>
+                  <i class="nx-sw" style={`--c:${own}`} aria-hidden="true" />
+                  <span>{item.who.project}</span>
+                </span>
+              )}
             </div>
-            {roleCardOpen && roleId && (
-              <div class="nx-role-peek" role="region" aria-label={t("角色摘要")}>
-                <div class="nx-role-peek-body">
-                  <strong>{ownerRole?.name || whoName(item)}</strong>
-                  <span>{ownerRole?.description || t("负责该事项的角色工作空间")}</span>
-                </div>
-                <div class="nx-role-peek-acts">
-                  <button type="button" class="nx-btn sm" onClick={() => { setRoleCardOpen(false); nextRoleTab.value = "profile"; navigate({ tab: "roles", item: `role-chat:${roleId}` }); }}>{t("记忆与配置")}</button>
-                  <button type="button" class="nx-btn sm ghost" onClick={() => { setRoleCardOpen(false); nextRoleTab.value = "sessions"; navigate({ tab: "roles", item: `role-chat:${roleId}` }); }}>{t("全部会话")}</button>
-                  <button type="button" class="nx-btn sm ghost" aria-label={t("关闭")} onClick={() => setRoleCardOpen(false)}>×</button>
-                </div>
-              </div>
-            )}
-          </div>
-          <div class="nx-head-tools">
-            {canMarkHeadSeen && (
+            <div class="nx-head-tools">
+              {canMarkHeadSeen && (
+                <button
+                  type="button"
+                  class="nx-btn sm nx-head-done"
+                  data-act="head-seen"
+                  title={t("标为已读：收进已完成·更早")}
+                  onClick={() => void markSeen([item.id])}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+                  <span>{t("标为已读")}</span>
+                </button>
+              )}
               <button
                 type="button"
-                class="nx-btn sm nx-head-done"
-                data-act="head-seen"
-                title={t("标为已读：收进已完成·更早")}
-                onClick={() => void markSeen([item.id])}
+                class="nx-btn sm ghost nx-head-inspect"
+                data-act="toggle-drawer"
+                data-on={drawerOpen ? "true" : undefined}
+                aria-expanded={drawerOpen}
+                title={t("过程、改动与任务详情（⌘J）")}
+                onClick={toggleProcessPanel}
               >
-                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
-                <span>{t("标为已读")}</span>
+                <svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true">
+                  <rect x="3" y="4" width="14" height="12" rx="2" />
+                  <path d="M12.5 4v12" />
+                </svg>
+                <span class="nx-head-inspect-lbl">{t("过程与改动")}</span>
+                {errs > 0 && (
+                  <span class="nx-err-dot" role="status" title={t("最近一轮 {0} 处出错", errs)} aria-label={t("最近一轮 {0} 处出错", errs)}>{errs}</span>
+                )}
               </button>
-            )}
-            {errs > 0 && (
-              <span class="nx-err-dot" role="status" title={t("最近一轮 {0} 处出错", errs)} aria-label={t("最近一轮 {0} 处出错", errs)}>{errs}</span>
-            )}
-            {target.kind === "session" && <ItemMenu item={item} sessionId={sessionId} onOpenProcess={openProcessPanel} />}
-          </div>
-        </header>
-        {drawerOverlay && target.kind === "session" && <div class="nx-rw-context" data-kind={longConversation ? "long" : "task"}><strong>{t(longConversation ? "长期沟通" : "会话")}</strong><span>{t(longConversation ? "聊背景、查问题、直接改代码；并行任务可另开会话" : "这个会话的对话、执行和交付都在这里")}</span></div>}
+              {chrome?.mattersControl}
+              <ItemMenu item={item} sessionId={sessionId} roleId={roleId} />
+            </div>
+          </header>
+        ) : (
+          <header class="nx-head">
+            <BackButton />
+            <div class="nx-head-main">
+              <h1 id="nx-item-title" class="nx-head-title" title={item.title}>
+                {head.title || t("（没有标题）")}
+                {item.family && item.family.count > 1 && <span class="nx-chip nx-head-fam" title={t("同一原话、同一项目、24 小时内重复派发折成一条")}>×{item.family.count} · {t("同一件事派了 {0} 次", item.family.count)}</span>}
+              </h1>
+              {head.sub && <div class="nx-head-sub" title={head.sub}>{t("原话：")}{head.sub}</div>}
+              <div class="nx-head-chips">
+                {item.who?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${own}`} aria-hidden="true" />{item.who.project}</span>}
+                {whoName(item) && whoName(item) !== item.who?.project && <span class="nx-chip">{whoName(item)}</span>}
+                {started && <span class="nx-head-time mono">{t("{0} 起", formatTime(started, "short"))}</span>}
+              </div>
+            </div>
+            <div class="nx-head-tools">
+              {canMarkHeadSeen && (
+                <button
+                  type="button"
+                  class="nx-btn sm nx-head-done"
+                  data-act="head-seen"
+                  title={t("标为已读：收进已完成·更早")}
+                  onClick={() => void markSeen([item.id])}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
+                  <span>{t("标为已读")}</span>
+                </button>
+              )}
+            </div>
+          </header>
+        )}
         {target.kind === "session" && <Collaboration view={d?.data?.collaboration} selected={item.id} />}
         {target.kind !== "session"
           ? <div class="nx-main nx-scroll"><div class="nx-main-col"><ConclusionView item={item} data={d?.data || null} loading={!!d?.loading} error={d?.error || ""} /></div></div>

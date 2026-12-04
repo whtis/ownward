@@ -30,11 +30,9 @@ afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 const click = async (el: Element | null) => { expect(el).not.toBeNull(); await act(async () => { (el as HTMLElement).click(); await flush(); }); };
-/** 头部「…」→「过程与改动」：常驻分栏按钮已移进菜单，冒烟走真实点击路径 */
+/** 头部单行顶栏「过程与改动」按钮：直接切换右侧面板 */
 const openProcessFromMenu = async (root: Element) => {
-  await click(root.querySelector(".nx-head-tools .nx-more-btn"));
-  await act(flush);
-  await click(root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
+  await click(root.querySelector(".nx-head-tools [data-act='toggle-drawer']"));
 };
 const mount = () => { const root = document.createElement("div"); document.body.appendChild(root); return root; };
 const ts = (i: number) => new Date(Date.UTC(2026, 10, 4, 8, 0, i)).toISOString();
@@ -76,9 +74,11 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
   const task = taskOf("t1", { final: "sum.ts 新增 multiply(a, b)，签名和导出方式与已有的 sum 一致。" });
   const root = await open("t1", it, task, devOf(msgs), { drawer: "off" });
   expect(root.querySelector(".nx-head-title")?.textContent).toContain("给 sum.ts 加 multiply");
+  expect(root.querySelector(".nx-head-title")?.getAttribute("title")).toContain("原话：给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。");
   expect(root.querySelector(".nx-head-fam")?.textContent).toContain("×3");
-  expect(root.querySelector(".nx-head-sub")?.textContent).toBe("原话：给 sum.ts 加一个 multiply(a, b) 函数，返回两数之积，并在 sum.test.ts 里补上测试。");
-  expect([...root.querySelectorAll(".nx-head-chips .nx-chip")].map((x) => x.textContent)).toEqual(["p2-sandbox", "Owner", "claude · sonnet", "ownward/t1"]);
+  expect(root.querySelector(".nx-head-proj")?.textContent).toContain("p2-sandbox");
+  expect(root.querySelector(".nx-head-sub")).toBeNull();          // 单行顶栏不再堆副标题与冗余芯片行
+  expect(root.querySelector(".nx-head-chips")).toBeNull();
   expect(root.querySelector(".nx-view-tab")).toBeNull();          // 三页签没了
   expect(root.querySelector(".nx-drawer")).toBeNull();            // drawer=off：面板关着
   expect(root.querySelector(".nx-report-outcome")?.textContent).toBe("✓ 已答");
@@ -198,8 +198,8 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   expect(location.search).toBe("?tab=work&item=t3&drawer=process&turn=0");
   expect(route.value.drawer).toBe("process");
   const root = await open("t3", item("t3", "done", { conclusion: "测试没过" }), taskOf("t3"), devOf(msgs, { cwd: "/ws/p" }), { drawer: "process", turn: 0 });
-  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.getAttribute("data-tab"))).toEqual(["process", "changes", "task", "checks"]);
-  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.firstChild?.textContent)).toEqual(["过程", "改动", "任务", "检查"]);
+  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.getAttribute("data-tab"))).toEqual(["process", "changes", "task"]);
+  expect([...root.querySelectorAll(".nx-ptab")].map((x) => x.firstChild?.textContent)).toEqual(["过程", "改动", "任务"]);
   expect(root.querySelector(".nx-ptab[data-tab='process'] .nx-err-badge")?.textContent).toBe("⚠ 1");
   expect(root.querySelector(".nx-turn-pos")?.textContent).toContain("第 1 轮 / 1");
   const bad = root.querySelector(".nx-tool[data-err='true']");
@@ -210,7 +210,6 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   expect(root.querySelector(".nx-proc-foot")?.textContent).toContain("任务号 t3 · /ws/p · 审批 策略自动");
   await act(flush);
   expect(root.querySelector(".nx-ptab[data-tab='changes'] .nx-ds")?.textContent).toBe("+4 −0");
-  expect(root.querySelector(".nx-ptab[data-tab='checks'] .nx-ptab-trail")?.textContent).toBe("0/4");
   // 改动页
   await click(root.querySelector(".nx-ptab[data-tab='changes']"));
   await act(flush);
@@ -225,13 +224,9 @@ test("面板：四页签、过程 ⚠ 计数与失败行展开、改动页 diffs
   await click(root.querySelector("[data-scope='turn']"));
   expect(root.querySelector(".nx-file-p")?.textContent).toBe("src/sum.ts");
   expect(root.querySelector(".nx-file .nx-ds")?.textContent).toBe("+4 −0");
-  // ⌘⇧4 → 检查页
-  await act(async () => { dispatchEvent(new KeyboardEvent("keydown", { code: "Digit4", key: "4", metaKey: true, shiftKey: true, bubbles: true })); await flush(); });
-  expect(location.search).toContain("drawer=checks");
-  expect(root.querySelector(".nx-checks-top")?.textContent).toBe("以下检查项来自会话验证记录与仓库状态");
-  expect([...root.querySelectorAll(".nx-checks-list dt")].map((x) => x.textContent)).toEqual(["—verify", "—测试", "—预发布", "—PR CI"]);
-  // 任务页：审批档位就地切换，附全局默认链接
-  await click(root.querySelector(".nx-ptab[data-tab='task']"));
+  // ⌘⇧3 → 任务页：审批档位就地切换，附全局默认链接
+  await act(async () => { dispatchEvent(new KeyboardEvent("keydown", { code: "Digit3", key: "3", metaKey: true, shiftKey: true, bubbles: true })); await flush(); });
+  expect(location.search).toContain("drawer=task");
   expect(root.querySelector('.nx-approval-mode .nx-mode-seg [data-mode="ask"][data-on="true"]')).toBeTruthy();
   expect(root.querySelector(".nx-approval-mode .nx-mode-settings")?.getAttribute("href")).toBe("/?tab=settings&item=approvals");
   // ✕ → drawer=off，面板关掉
@@ -356,43 +351,40 @@ test("头部「…」菜单的「过程与改动」打开当前会话面板：�
     { role: "assistant", text: "测试没过，我再看看。", ts: ts(2) },
   ];
   const root = await open("t9", item("t9", "done", { conclusion: "测试没过" }), taskOf("t9"), devOf(msgs, { cwd: "/ws/p" }), { drawer: "off" });
-  // 标题栏不再有常驻分栏按钮；最近一轮出错数留在「…」旁，菜单关着也看得见
-  expect(root.querySelector(".nx-drawer-toggle")).toBeNull();
+  // 单行顶栏右侧直接提供「过程与改动」按钮，最近一轮出错数常驻其上；低频项收在「…」菜单
+  const inspectBtn = root.querySelector(".nx-head-tools [data-act='toggle-drawer']") as HTMLButtonElement | null;
+  expect(inspectBtn).not.toBeNull();
   const badge = root.querySelector(".nx-head-tools .nx-err-dot");
   expect(badge?.textContent).toBe("1");
   expect(badge?.getAttribute("aria-label")).toContain("1");
   expect(root.querySelector(".nx-more-menu")).toBeNull();
-  // 草稿：菜单动作只开面板，不换事项、不发业务请求
+  // 草稿：开面板不换事项、不发业务请求
   const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
   ta.value = "这段草稿不能丢"; ta.dispatchEvent(new Event("input", { bubbles: true }));
   calls.length = 0;
   await click(root.querySelector(".nx-head-tools .nx-more-btn"));
   expect(root.querySelector(".nx-more-menu")?.getAttribute("role")).toBe("menu");
-  // 菜单可达：原有「置顶」还在；焦点落在第一项（过程与改动），↑↓ / Home 在项间走
+  // 菜单可达：保留置顶与角色记忆入口，不再重复放「过程与改动」
   const keys = [...root.querySelectorAll(".nx-more-item")].map((x) => x.getAttribute("data-key"));
-  expect(keys[0]).toBe("process");
   expect(keys).toContain("pin");
-  expect(document.activeElement?.getAttribute("data-key")).toBe("process");
-  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })); await flush(); });
-  expect(document.activeElement?.getAttribute("data-key")).toBe("pin");
-  await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })); await flush(); });
-  expect(document.activeElement?.getAttribute("data-key")).toBe("process");
-  await click(root.querySelector(".nx-head-tools .nx-more-menu .nx-more-item[data-key='process']"));
+  expect(keys).not.toContain("process");
+  await click(root.querySelector(".nx-head-tools .nx-more-btn"));
+  await click(inspectBtn);
   expect(location.search).toContain("drawer=process");
   expect(route.value.item).toBe("t9");
   expect(calls.filter((c) => /\/api\/dev\/send|\/api\/decisions|\/api\/work/.test(c.url))).toEqual([]);
   expect((root.querySelector("textarea.nx-input") as HTMLTextAreaElement).value).toBe("这段草稿不能丢");
   expect(root.querySelector(".nx-more-menu")).toBeNull();
-  expect(root.querySelector(".nx-head-tools .nx-err-dot")?.textContent).toBe("1");   // 菜单关了，错误计数仍在
+  expect(root.querySelector(".nx-head-tools .nx-err-dot")?.textContent).toBe("1");   // 错误计数仍在
   // 焦点进面板；原对话里的「过程 ›」入口还在
   await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
   expect(root.querySelector(".nx-drawer")?.contains(document.activeElement)).toBe(true);
   expect(root.querySelector(".nx-proc-entry")).not.toBeNull();
-  // 原面板 × 关闭后，焦点回到稳定的「…」入口（不是已卸载的菜单项）
+  // 面板 × 关闭后，焦点回到「过程与改动」入口
   await click(root.querySelector(".nx-panel-close"));
   expect(location.search).toContain("drawer=off");
   await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
-  expect(document.activeElement === root.querySelector(".nx-head-tools .nx-more-btn")).toBe(true);
+  expect(document.activeElement === root.querySelector(".nx-head-tools [data-act='toggle-drawer']")).toBe(true);
   render(null, root);
   navigate({ item: null, drawer: null, turn: null });
 });

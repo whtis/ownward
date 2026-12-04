@@ -291,6 +291,27 @@ describe("dispatch_task：派发、去重、台账、红线 4", () => {
     boom = false;
     expect(await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "x" })).toMatchObject({ task_id: "t-ok" });
   });
+  test("用户附带文件附件时，dispatch_task 透传 uploadScope，follow_task 授权目录并附路径", async () => {
+    const addedDirs: { taskId: string; dir: string }[] = [];
+    const sentMsgs: { taskId: string; text: string }[] = [];
+    const uploadScope = "sent-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const uploadDir = "/data/uploads/" + uploadScope;
+    const fakeUploads = { scope: uploadScope, dir: uploadDir, files: [{ name: "spec.pdf", path: `${uploadDir}/spec.pdf`, bytes: 2048 }] };
+    const w = world({
+      list: [ORG, task("t1", { roleId: "owner-internal" })],
+      users: [user("u1", "按这份文档改", { uploadScope, uploads: [{ name: "spec.pdf", bytes: 2048 }] })],
+      current: "u1",
+      uploads: async (m) => (m?.uploadScope === uploadScope ? fakeUploads : null),
+      addDirectory: async (taskId, dir) => { addedDirs.push({ taskId, dir }); },
+      send: async (taskId, input) => { sentMsgs.push({ taskId, text: input.text }); return { queued: false }; },
+    });
+    await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "按文档修改" });
+    expect((w.dispatched[0] as any).uploadScope).toBe(uploadScope);
+    await followTaskTool(caller(), { task_id: "t1", message: "补充附件" });
+    expect(addedDirs).toEqual([{ taskId: "t1", dir: uploadDir }]);
+    expect(sentMsgs[0]?.text).toContain("[附件]");
+    expect(sentMsgs[0]?.text).toContain(`${uploadDir}/spec.pdf`);
+  });
 });
 
 describe("follow_task", () => {

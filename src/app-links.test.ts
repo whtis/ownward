@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { appLink, appLinkForWorkbenchUrl } from "./app-links.ts";
+import { appLink, appLinkForWorkbenchUrl, reportDraftAppLink } from "./app-links.ts";
 
 describe("appLink：移动端 ownward:// 深链格式（iOS / Android 按这个注册，改了旧卡片全失效）", () => {
-  test("三种 kind", () => {
+  test("三种 kind + 报告草稿深链", () => {
     expect(appLink("item", "t-123")).toBe("ownward://item/t-123?view=chat");
     expect(appLink("decision", "t-123:req-9")).toBe("ownward://decision/t-123%3Areq-9");
     expect(appLink("today")).toBe("ownward://today");
+    expect(reportDraftAppLink("work-daily-curator", "2026-12-03"))
+      .toBe("ownward://today?draft=work-daily-curator%3A2026-12-03");
   });
 
   test("含冒号 / 中文 / 斜杠的 id 编码后能原样解回", () => {
@@ -32,6 +34,8 @@ describe("appLinkForWorkbenchUrl：从工作台链接推深链", () => {
       .toBe(`ownward://item/${encodeURIComponent("任务:1")}?view=chat`);
     expect(appLinkForWorkbenchUrl(`${base}?item=t-7`, base)).toBe("ownward://item/t-7?view=chat");
     expect(appLinkForWorkbenchUrl(`${base}?tab=today`, base)).toBe("ownward://today");
+    expect(appLinkForWorkbenchUrl(`${base}?tab=today&draft=${encodeURIComponent("work-daily-curator:2026-12-03")}`, base))
+      .toBe("ownward://today?draft=work-daily-curator%3A2026-12-03");
   });
   test("工作台其它页 / 非工作台链接 → null", () => {
     expect(appLinkForWorkbenchUrl(`${base}strategy.html`, base)).toBeNull();

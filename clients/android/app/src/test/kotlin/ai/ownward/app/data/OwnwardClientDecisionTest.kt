@@ -130,6 +130,45 @@ class OwnwardClientDecisionTest {
         server.takeRequest().let { assertEquals("/api/assistant/choose", it.path); assertEquals("""{"askId":"mw23tox7-fwtld","roleId":"ownward"}""", it.body.readUtf8()) }
     }
 
+    @Test fun assistantUploadAndSendWithAttachments() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"name":"spec.pdf","bytes":12}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"id":"mw23u1p7-att","msg":"已收到"}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"msg":"已移除"}"""))
+        val scope = "draft-11111111-2222-3333-4444-555555555555"
+        val staged = client.uploadFile(scope, "spec.pdf", "hello-report".toByteArray())
+        assertEquals("spec.pdf", staged.name)
+        assertEquals(12L, staged.bytes)
+        server.takeRequest().let {
+            assertEquals("POST", it.method)
+            assertEquals("/api/uploads?scope=$scope&name=spec.pdf", it.path)
+            assertEquals("application/octet-stream", it.getHeader("Content-Type")?.substringBefore(";"))
+            assertEquals("hello-report", it.body.readUtf8())
+        }
+        val sent = client.assistantSend(
+            text = "看附件和图",
+            clientMutationId = "m-att",
+            threadId = "root-1",
+            images = listOf(OutImage("image/png", "AA==")),
+            uploadScope = scope,
+        )
+        assertEquals("mw23u1p7-att", sent.id)
+        server.takeRequest().let {
+            assertEquals("POST", it.method)
+            assertEquals("/api/assistant/send", it.path)
+            assertEquals(
+                """{"text":"看附件和图","clientMutationId":"m-att","threadId":"root-1","images":[{"media_type":"image/png","data":"AA=="}],"uploadScope":"$scope"}""",
+                it.body.readUtf8(),
+            )
+        }
+        assertEquals(true, client.removeUpload(scope, "spec.pdf").ok)
+        server.takeRequest().let {
+            assertEquals("POST", it.method)
+            assertEquals("/api/uploads/remove", it.path)
+            assertEquals("""{"scope":"$scope","name":"spec.pdf"}""", it.body.readUtf8())
+        }
+        assertEquals("/api/assistant/image?msg=m-1&i=2", client.assistantImagePath("m-1", 2))
+    }
+
     @Test fun workItemDetailFullShape() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"ok":true,"item":{"id":"20261104-6jsh","title":"Adapt inspector","task":"核查网关告警","roleName":"voice-bot Owner","roleId":"","project":"voice-bot","projectDir":"/x","branch":"b","kind":"","status":"exited","exitCode":0,"startedAt":"2026-11-04T11:50:01.410Z","endedAt":"2026-11-04T12:20:01.410Z","pending":0,"turn":"idle","final":"覆盖了","pipeline":null},"card":null,"ask":"核查网关告警","report":"","thread":null,"notices":[]}"""))
         val d = client.workItemDetail("20261104-6jsh")

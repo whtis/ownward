@@ -35,7 +35,7 @@ test("混排：本地在前；远端只在对应当前查询时拼上，去重�
 test("设置项：空查询不列；输「巡检」从标签、提示或 terms 命中，排在设置分节后面、一件事前面", () => {
   const settings = [
     { key: "field:/watchdog/enabled", group: "setting" as const, label: "启用卡住巡检", hint: "派发 · 卡住巡检", terms: "卡住巡检 超时检查", ptr: "/watchdog/enabled", target: { route: { tab: "settings" as const, item: "dispatch", field: "/watchdog/enabled" } } },
-    { key: "field:/heartbeat/enabled", group: "setting" as const, label: "启用心跳", hint: "自动化", terms: "", ptr: "/heartbeat/enabled", target: { route: { tab: "settings" as const, item: "automation", field: "/heartbeat/enabled" } } },
+    { key: "field:/heartbeat/enabled", group: "setting" as const, label: "启用心跳", hint: "主助手", terms: "", ptr: "/heartbeat/enabled", target: { route: { tab: "settings" as const, item: "assistant", field: "/heartbeat/enabled" } } },
   ];
   const all = localItems({ sections: [{ id: "dispatch", label: "派发", desc: "卡住巡检、Worktree" }], work: [W("t3", "巡检一下登录")], verticals: [], settings });
   expect(filterLocal(all, "").some((x) => x.group === "setting")).toBe(false);

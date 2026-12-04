@@ -2,6 +2,13 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.6.0] — 2026-12-04
+
+- **Main assistant image & file attachments (Server, Android & iOS)**: added end-to-end attachment sealing (`uploadScope`) and directory forwarding across the main assistant, `dispatch_task`, and `follow_task`, plus multi-image and file upload support with previews, progress states, removal, and rendered attachments in Android and iOS main assistant cards.
+- **Today scheduled tasks & report draft preview**: consolidated Shift scheduling into **Today**, unified active scheduled task sorting, restored report draft Markdown previews with Lark deep links, and fixed iOS `todayDraft` route handling.
+- **Roles, Notes & Session workspace refinements**: redesigned Roles list, detail, and edit views with centered hairline panels and timeline pagination (**Load earlier**), unified the **Notes** paper editor with debounced auto-save status indicators, and streamlined session headers into a single row with mutually exclusive side drawers.
+- **Runner storage compaction & sharing utilities**: added incremental snapshot bucketing, 2-hex payload sharding, and storage compaction in the Runner, along with sandboxed HTML share publishing, daily Git hygiene reminders, and Longbridge portfolio holding parsing fixes.
+
 ## [4.5.0] — 2026-12-03
 
 - **macOS desktop updater & About/Updates UI**: added built-in desktop update checks, an **About & Updates** settings section, DMG SHA-256 verification, and an automated Apple Silicon DMG release workflow.

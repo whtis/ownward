@@ -14,11 +14,7 @@ let h: any, render: any, act: any;
 const CONF = await Bun.file(new URL("../../../config.default.json", import.meta.url)).json();
 const SCHEMA = buildSettingsSchema(CONF);
 const requests: { path: string; method: string }[] = [];
-const roleSchedule = { id: "daily-role", name: "业务运营日报", roleId: "biz", scope: "work", enabled: true,
-  instruction: "按业务运营职责整理日报，保留来源。", schedule: { kind: "weekly", days: [1, 2, 3, 4, 5], time: "18:30", timezone: "Asia/Shanghai" },
-  model: "codex/gpt-6.1-sol", nextAt: "2026-11-19T10:30:00Z", revision: "r1" };
 const reply = (url: string): unknown => {
-  if (url === "/api/role-automations") return { rules: [roleSchedule], roles: [{ id: "biz", name: "业务运营", scope: "work" }], occurrences: [] };
   if (url === "/api/turn-memory") return { receipts: [] };
   if (url === "/api/config/schema" || url === "/api/settings/schema") return SCHEMA;
   if (url === "/api/config/effective" || url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: CONF, override: {}, provenance: {} };
@@ -68,7 +64,7 @@ test("旧地址：首屏 ?tab=settings&item=engines&field= → 模型节，field
   render(null, root);
 });
 
-test("五组 17 节：导航有组头；每节都画得出来，且归到它的每个可编辑字段都在那一节里（含「高级」）", async () => {
+test("五组 12 节：导航有组头；每节都画得出来，且归到它的每个可编辑字段都在那一节里（含「高级」）", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const { SETTINGS_SECTIONS } = await import("./sections.ts");
   const { placeOf } = await import("./placement.ts");
@@ -181,16 +177,4 @@ test("⌘K 搜「卡住」：设置项索引懒加载后能选到「启用卡住
   const page = await mount(h(SettingsPage, {}));
   await until(() => at(page, "/watchdog/enabled")?.getAttribute("data-flash") === "true");
   render(null, page);
-});
-
-
-test("旧自动化地址（routines）重定向到 automation 分节", async () => {
-  const { SettingsPage } = await import("./SettingsPage.tsx");
-  const { navigate } = await import("../router.ts");
-  await act(() => navigate({ item: "routines", field: null }));
-  const since = requests.length, root = await mount(h(SettingsPage, {}));
-  await until(() => location.search === "?tab=settings&item=automation");
-  expect(location.search).toBe("?tab=settings&item=automation");
-  expect(requests.slice(since).filter((r) => r.path.startsWith("/api/routines/"))).toEqual([]);
-  render(null, root);
 });

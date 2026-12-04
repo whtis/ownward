@@ -361,8 +361,6 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
 }
 @media (prefers-reduced-motion: reduce) { .nx-use-body, .nx-use-s1, .nx-use-s2, .nx-use-role-bar { transition: none; } }
 
-.nx-automation-evidence { overflow-wrap: anywhere; }
-
 /* 关于与更新（GeneralSection 底部） */
 .nx-set-about-list { display: flex; flex-direction: column; gap: 0; }
 .nx-set-about-row, .nx-set-about-link {
