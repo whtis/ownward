@@ -175,6 +175,13 @@
       "command": [
         "agy"
       ]
+    },
+    "pi": {
+      "enabled": false,
+      "version": "1.0.0",
+      "command": [
+        "pi"
+      ]
     }
   },
   "prerelease": {

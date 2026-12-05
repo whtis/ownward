@@ -11,6 +11,18 @@ export const DEFAULT_CODEX_MODEL = "gpt-5.6-sol" as const;
 export function defaultCodexModel(fallback?: string): string {
   return readCodexCliDefaults().model || fallback || DEFAULT_CODEX_MODEL;
 }
+/** pi 的思考档位（`pi --help` 2026-12-03 v1.7.0：off, minimal, low, medium, high, xhigh, max）。
+ *  比 claude 多一档 off（显式关掉思考），所以不能复用 CLAUDE_EFFORTS。 */
+export const PI_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type PiEffort = typeof PI_EFFORTS[number];
+export function isPiEffort(value: unknown): value is PiEffort { return PI_EFFORTS.includes(value as PiEffort); }
+/** pi 的型号是 `provider/model`（如 magpie/auto/claude-opus-5-5），CLI 自己按 provider 解析；
+ *  「哪些型号支持思考」写在 `pi --list-models` 的 thinking 列里，没有型号×档位的细表——
+ *  所以这里只认档位本身，型号不认识由 CLI 报错（实测：stderr 一句 Model "x" not found + exit 1）。 */
+export function isPiModelEffortPair(model: string | undefined, effort: string | undefined): boolean {
+  if (effort === undefined) return true;
+  return model === undefined || isPiEffort(effort);
+}
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 /** CodeBuddy 复用 Claude 协议但多一档 minimal（`codebuddy --help` 2026-09-05：minimal/low/medium/high/xhigh/max） */
 export const CODEBUDDY_EFFORTS = ["minimal", ...CLAUDE_EFFORTS] as const;
@@ -32,8 +44,13 @@ export function isCodexModelEffortPair(model: string | undefined, effort: string
   return isCodexEffort(effort) && codexEffortsForModel(model)?.includes(effort) === true;
 }
 /** Provider 侧统一校验（Kernel 与 Runner consumer 共用，两边不许各写一份）：非法直接抛 Error */
-export function assertProviderOptions(providerId: "claude" | "codex" | "codebuddy" | "agy", model?: string, effort?: string): void {
+export function assertProviderOptions(providerId: "claude" | "codex" | "codebuddy" | "agy" | "pi", model?: string, effort?: string): void {
   if (model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) throw new Error("model 非法");
+  if (providerId === "pi") {
+    if (effort !== undefined && !isPiEffort(effort)) throw new Error("pi effort 非法");
+    if (!isPiModelEffortPair(model, effort)) throw new Error("pi model/effort 组合非法");
+    return;
+  }
   if (providerId === "codex") {
     if (effort !== undefined && !isCodexEffort(effort)) throw new Error("codex effort 非法");
     if (!isCodexModelEffortPair(model, effort)) throw new Error("codex model/effort 组合非法");

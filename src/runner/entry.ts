@@ -3,6 +3,7 @@ import { join, resolve } from "path";
 import { ClaudeCodeRunnerProvider } from "../providers/claude-code/adapter.ts";
 import { CodexRunnerProvider } from "../providers/codex/adapter.ts";
 import { AgyRunnerProvider } from "../providers/agy/adapter.ts";
+import { PiRunnerProvider } from "../providers/pi/adapter.ts";
 import { parseAgyExtraMcpServers } from "../agent-tools.ts";
 import { cfg, rotateLogFile } from "../util.ts";
 import { emitCoreLog } from "../kernel/observability/contracts.ts";
@@ -10,14 +11,17 @@ import { createBreaker } from "../heartbeat-breaker.ts";
 
 const dataRoot = resolve(process.env.OWNWARD_DATA_ROOT || "data");
 if (process.env.OWNWARD_RUNNER_ALLOW_FAKE === "1") throw new Error("生产 Runner 拒绝启用 Fake Provider");
-const command=(id:"claude-code"|"codex"|"codebuddy"|"agy",fallback:string):string[]=>{const value=cfg.providers?.[id]?.command;if(!Array.isArray(value)||!value.length||value.some((part:unknown)=>typeof part!=="string"||!part))return[fallback];return[...value];};
-const providers=new Map<string,ClaudeCodeRunnerProvider|CodexRunnerProvider|AgyRunnerProvider>();
+const command=(id:"claude-code"|"codex"|"codebuddy"|"agy"|"pi",fallback:string):string[]=>{const value=cfg.providers?.[id]?.command;if(!Array.isArray(value)||!value.length||value.some((part:unknown)=>typeof part!=="string"||!part))return[fallback];return[...value];};
+const providers=new Map<string,ClaudeCodeRunnerProvider|CodexRunnerProvider|AgyRunnerProvider|PiRunnerProvider>();
 if(cfg.providers?.["claude-code"]?.enabled!==false){const provider=new ClaudeCodeRunnerProvider(command("claude-code","claude"),process.env,{dataRoot});providers.set(provider.id,provider);}
 if(cfg.providers?.codex?.enabled!==false){const provider=new CodexRunnerProvider(command("codex","codex"),process.env,{dataRoot});providers.set(provider.id,provider);}
 // CodeBuddy（腾讯）：CLI 是 Claude Code 协议克隆，复用同一 adapter 换命令即可。
 // opt-in（enabled===true 才启）：默认装机没有这个 CLI，别让 resolver 报「未注册」变成常态
 if(cfg.providers?.codebuddy?.enabled===true){const provider=new ClaudeCodeRunnerProvider(command("codebuddy","codebuddy"),process.env,{dataRoot,providerId:"codebuddy"});providers.set(provider.id,provider);}
 if(cfg.providers?.agy?.enabled===true){const extraMcpServers=parseAgyExtraMcpServers(cfg.providers?.agy?.mcpServers);const idleTtlMs=typeof cfg.providers?.agy?.idleTtlMs==="number"&&Number.isFinite(cfg.providers.agy.idleTtlMs)&&cfg.providers.agy.idleTtlMs>=0?cfg.providers.agy.idleTtlMs:undefined;const provider=new AgyRunnerProvider(command("agy","agy"),process.env,{dataRoot,extraMcpServers,...(idleTtlMs!==undefined?{idleTtlMs}:{})});providers.set(provider.id,provider);}
+// pi（@earendil-works/pi-coding-agent）：JSONL 事件流 + --session-id 续聊，走 codex 那套每轮一进程。
+// opt-in（enabled===true 才启）：默认装机不一定有 pi，别让 resolver 报「未注册」变成常态
+if(cfg.providers?.pi?.enabled===true){const provider=new PiRunnerProvider(command("pi","pi"),process.env,{dataRoot});providers.set(provider.id,provider);}
 const resolver: RunnerProviderResolver = (providerId) => {
   const provider=providers.get(providerId);if(provider)return provider;
   throw new Error(`Provider 未注册: ${providerId}`);
