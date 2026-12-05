@@ -19,8 +19,8 @@ describe("roleEngineOf（批 2 模型无关·单一解析入口）", () => {
       .toEqual({ providerId: "codex", model: "gpt-5.6-sol", effort: codexEffort });
   });
 
-  // ② 三个 engine 各自的合法 model/effort 都通过校验（ROLE_ENGINES 是中性取值域）
-  test("claude / codex / codebuddy 三家合法 model/effort 通过校验", () => {
+  // ② 各家 engine 各自的合法 model/effort 都通过校验（ROLE_ENGINES 是中性取值域）
+  test("claude / codex / codebuddy / agy / pi 各家的合法 model/effort 通过校验", () => {
     const codexEffort = codexEffortsForModel("gpt-5.6-sol")?.[0] ?? "low";
     expect(roleEngineOf({ engine: "claude", model: "sonnet", effort: "high" }))
       .toEqual({ providerId: "claude", model: "sonnet", effort: "high" });
@@ -30,7 +30,10 @@ describe("roleEngineOf（批 2 模型无关·单一解析入口）", () => {
       .toEqual({ providerId: "codebuddy", model: "opus", effort: "minimal" });
     expect(roleEngineOf({ engine: "agy", model: "gemini-4-carbon", effort: "medium" }))
       .toEqual({ providerId: "agy", model: "gemini-4-carbon", effort: "medium" });
-    expect(ROLE_ENGINES).toEqual(["claude", "codex", "codebuddy", "agy"]);
+    // pi：型号是 provider/model 拼起来的 id，档位比 claude 多一档 off
+    expect(roleEngineOf({ engine: "pi", model: "magpie/auto/gpt-5.6-sol", effort: "off" }))
+      .toEqual({ providerId: "pi", model: "magpie/auto/gpt-5.6-sol", effort: "off" });
+    expect(ROLE_ENGINES).toEqual(["claude", "codex", "codebuddy", "agy", "pi"]);
   });
 
   // ③ 非法值必须抛清晰错误，不能静默吞掉（写入侧 roles.ts 会把它转成 Fail，见 roles.test.ts）

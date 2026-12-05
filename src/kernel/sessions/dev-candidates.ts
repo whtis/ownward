@@ -4,7 +4,9 @@ import { inspectCcSessionFile, type CcSessionMeta } from "../../cc-sessions.ts";
 import { findCodexSessionFresh, type CodexMeta } from "../../codex-sessions.ts";
 import { findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
 
-export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy";
+// 与 Kernel 的 SessionProviderId 对齐；pi 还没有「发现本机原生会话」的扫描器（同一处也只有 codebuddy 没有），
+// 所以它目前只出现在类型里，不会被 issue 出来。
+export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy" | "pi";
 type FileIdentity = { dev: number; ino: number; mtimeMs: number; size: number };
 type PrivateCandidate = {
   token: string; provider: CandidateProvider; nativeId: string; path: string; home?: string;

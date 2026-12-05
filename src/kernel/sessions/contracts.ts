@@ -1,7 +1,11 @@
 import type { DevImage, DevMsg, AgentControl } from "./types.ts";
 import type { SessionProviderId } from "../../sessions/repository.ts";
 
-export type SessionCapability = "stream" | "resume" | "interrupt" | "approval" | "images" | "tools" | "add-dir" | "set-access" | "set-options" | "new-session" | "fork";
+export type SessionCapability = "stream" | "resume" | "interrupt" | "approval" | "images" | "tools" | "add-dir" | "set-access" | "set-options" | "new-session" | "fork"
+  // model / effort：能不能在同一会话里换型号与思考深度。四家目前都用 set-options 隐式支持，
+  // 只有 pi 在 Runner 能力集里把它们单独列出来（见 providers/pi/protocol.ts 的 PI_PROVIDER_CAPABILITIES），
+  // 所以白名单要认得这两个词，否则 PROVIDER_CAPABILITIES.pi 根本写不进来。
+  | "model" | "effort";
 export type KernelGrantedAccess = "workspace" | "full-access" | "bypass";
 export function parseSessionMigrationMode(value: unknown): "off" | "runner" { if (value === undefined) return "runner"; if (value !== "off" && value !== "runner") throw new Error(`未知 sessionRunnerMode: ${String(value)}（仅支持 off/runner）`); return value; }
 /** Runner canary is stable by persisted task identity. Empty allowlist means all tasks when mode=runner. */

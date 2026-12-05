@@ -62,7 +62,7 @@ export interface OrgMainDeps {
   vaultRoot: () => string;
   sessionOf: (taskId: string) => { id: string; nativeRef: string | null } | null;
   /** providerId 可选：没给就按引擎缺省回退（生产 realDeps 恒取 roleEngineOf 的结果，注入测试可忽略） */
-  createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" }) => Promise<{ id: string }>;
+  createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" | "pi" }) => Promise<{ id: string }>;
   grant: (sessionId: string) => Promise<void>;
   /** 在岗、无冲突的角色（字段同 assistant.ts roleBriefs） */
   roles: () => Promise<RoleBrief[]>;
@@ -71,7 +71,7 @@ export interface OrgMainDeps {
   commands: (sessionId: string) => BridgeCommand[];
   userMsg: (id: string) => Promise<AssistantMsg | undefined>;
   images: (m: AssistantMsg | undefined) => Promise<{ media_type: string; data: string }[]>;
-  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
+  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
   /** 流水线任务的追加：不是流水线返回 null；已上线抛错 */
   pipelineFollowUp: (taskId: string, text: string) => Promise<string | null>;
   send: (taskId: string, input: SessionInput) => Promise<SessionMutationResult>;
@@ -152,7 +152,7 @@ export function ensureOrgMain(user?: OrgTurn): Promise<WorkTask> {
     const root = deps.vaultRoot(), model = spec.model, name = assistantName();
     const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
     const t: WorkTask = {
-      id, project: basename(root) || "vault", projectDir: root, cwd: root, task: `${name} 主会话`, title: `${name} 主会话`, mode: `${spec.providerId}-bg`, engine: true, kind: "org-main", model, ...(spec.effort ? { effort: spec.effort } : {}),
+      id, project: basename(root) || "vault", projectDir: root, cwd: root, task: `${name} 主会话`, title: `${name} 主会话`, mode: `${spec.providerId}-bg` as WorkTask["mode"], engine: true, kind: "org-main", model, ...(spec.effort ? { effort: spec.effort } : {}),
       ...(cardKey && { orgCardKey: cardKey }), modelInput: true, startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
     };
     deps.addTask(t);

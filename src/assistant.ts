@@ -60,6 +60,10 @@ export function assistantEngine(raw: unknown): AssistantEngine | undefined {
   const { providerId, ...options } = roleEngineOf({ engine: provider, model, effort });
   return { provider: providerId, ...options };
 }
+/** daemon 侧能用「一次 `-p` 拿 JSON」叫起来的那几家（llm.ts 的 LlmEngine）。
+ *  pi 不在里面：它是 Runner 引擎（靠 adapter 跑会话），后台档位没有它这一项。 */
+const DAEMON_BACKENDS: readonly string[] = ["claude", "codex", "codebuddy", "agy"];
+const isDaemonBackend = (provider: string): provider is "claude" | "codex" | "codebuddy" | "agy" => DAEMON_BACKENDS.includes(provider);
 export interface AssistantMsg {
   engineScope?: string;       // 默认档共享 default:<日期>；重发和作答沿用原消息的路由键
   engine?: AssistantEngine;   // 只绑定这一句；队列、重试和模型工具按消息身份取值
@@ -802,7 +806,10 @@ ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.ima
   let raw: RawDecision | null = null;
   try {
     const { llmJson, queryProviderJson } = await import("./llm.ts");
-    if (user.engine) {
+    // 选择的后台档位只有 claude/codex/codebuddy/agy 四家（llm.ts 的 LlmEngine）：它们都能用「一次 `-p` 拿 JSON」调用。
+    // pi 是 Runner 引擎（靠 adapter 跑会话），daemon 侧没有这个后端；让它落到默认后台档位，
+    // 而不是拿一个不存在的 CLI 参数去试（那样只会得到一个看不懂的模型报错）。派发那条路仍按用户选的引擎走。
+    if (user.engine && isDaemonBackend(user.engine.provider)) {
       const result = await queryProviderJson(user.engine.provider, prompt, { timeoutMs: 120_000, model: user.engine.model, effort: user.engine.effort });
       if (result.value === null) throw new Error(result.error || "模型没有返回有效回复");
       raw = result.value;

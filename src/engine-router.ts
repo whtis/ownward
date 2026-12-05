@@ -27,6 +27,7 @@ export interface DetectedClisInput {
   claude?: { id?: string; installed: boolean; bin?: string | null };
   codex?: { id?: string; installed: boolean; bin?: string | null };
   codebuddy?: { id?: string; installed: boolean; bin?: string | null };
+  pi?: { id?: string; installed: boolean; bin?: string | null };
   installedProviders?: readonly string[];
   recommendedProvider?: string;
 }
@@ -64,6 +65,7 @@ function isCliAvailable(
   if (provider === "claude") return detected.claude ? detected.claude.installed : false;
   if (provider === "codex") return detected.codex ? detected.codex.installed : false;
   if (provider === "codebuddy") return detected.codebuddy ? detected.codebuddy.installed : false;
+  if (provider === "pi") return detected.pi ? detected.pi.installed : false;
   return true;
 }
 
@@ -77,7 +79,7 @@ function pickInstalledCli(detected?: DetectedClisInput | null): RoleProviderId |
       if (isValidProvider(p) && isCliAvailable(p, detected)) return p;
     }
   }
-  for (const p of ["agy", "claude", "codex", "codebuddy"] as const) {
+  for (const p of ["agy", "claude", "codex", "codebuddy", "pi"] as const) {
     if (detected[p]?.installed) return p;
   }
   return undefined;

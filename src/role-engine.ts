@@ -9,10 +9,10 @@
 // session-options.ts 的 assertProviderOptions，别处（含 roles.ts）不许再写一份判断。
 import { assertProviderOptions } from "./session-options.ts";
 
-export type RoleProviderId = "claude" | "codex" | "codebuddy" | "agy";
+export type RoleProviderId = "claude" | "codex" | "codebuddy" | "agy" | "pi";
 
 /** 引擎族取值域（中性，不是任何 CLI 的参数名）。roles.ts 与这里共用同一张表。 */
-export const ROLE_ENGINES: readonly RoleProviderId[] = ["claude", "codex", "codebuddy", "agy"];
+export const ROLE_ENGINES: readonly RoleProviderId[] = ["claude", "codex", "codebuddy", "agy", "pi"];
 
 export interface RoleEngineSpec {
   providerId: RoleProviderId;

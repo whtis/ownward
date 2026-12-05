@@ -29,8 +29,12 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SessionProviderId, ReadonlyS
   // transcript 是私有格式，无 history 能力（adapter readHistory 会拒）；--fork-session 未实测，不声明 fork
   codebuddy: new Set(["stream", "resume", "interrupt", "approval", "images", "tools", "add-dir", "set-access", "set-options", "new-session"]),
   agy: new Set(["stream", "resume", "interrupt", "approval", "images", "tools", "add-dir", "set-access", "set-options", "new-session"]),
+  // pi：能力集必须与 providers/pi/protocol.ts 的 PI_PROVIDER_CAPABILITIES 逐字一致。
+  // pi 没有沙箱、审批与额外目录协议（`--approve` 只管项目本地文件信任），也收不了图片入参：
+  // 这里漏写一道声明就会让控制命令打到 adapter 才被拒，而多写一道（比如 approval）会让 UI 画出永远答不了的审批卡。
+  pi: new Set(["stream", "resume", "interrupt", "tools", "new-session", "model", "effort", "fork"]),
 };
-const PROVIDER_LABEL: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity" };
+const PROVIDER_LABEL: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi" };
 
 export class KernelSessionPolicyError extends Error {
   readonly code: string;

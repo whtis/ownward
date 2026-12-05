@@ -12,6 +12,7 @@ import { cfg } from "../../util.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
 import { inputForRunner, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant } from "./runner-consumer.ts";
 import { CLAUDE_PROVIDER_CAPABILITIES } from "../../providers/claude-code/protocol.ts";
+import { PI_PROVIDER_CAPABILITIES } from "../../providers/pi/protocol.ts";
 import { RunnerServer, type RunnerProvider } from "../../runner/server.ts";
 import { pruneBridgeCommands, SessionRunnerBridgeStore } from "./bridge-store.ts";
 import { createSessionService, SESSION_SERVICE_CACHE_LIMIT } from "../../session-service.ts";
@@ -32,7 +33,7 @@ beforeAll(() => { process.env.CODEX_HOME = isolatedCodexHome; });
 afterAll(() => { if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome; rmSync(isolatedCodexHome, { recursive: true, force: true }); });
 
 afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
-function seed(root: string, providerId: "claude" | "codex" | "codebuddy" = "claude") {
+function seed(root: string, providerId: "claude" | "codex" | "codebuddy" | "agy" | "pi" = "claude") {
   const cwd = join(root, "repo"); mkdirSync(cwd);
   const session = new SessionRepository(root).reserve({ taskId: "task", providerId, cwd });
   return { cwd, session };
@@ -414,6 +415,22 @@ describe("Kernel SessionService migration modes", () => {
     const service = new KernelSessionService(root, { mode: "runner" }, runner);
     const error = await service.respondApproval("task", "request", { allow: true }).then(() => null, (e) => e);
     expect(error?.code).not.toBe("PROVIDER_CAPABILITY_UNSUPPORTED");
+  });
+
+  // pi 没有沙箱 / 审批 / 额外目录协议：能力表既不能多写（UI 会画出永远答不了的审批卡），也不能少写
+  // （控制命令会一直打到 adapter 才被拒）。两处能力表同源：Kernel 白名单必须与 Runner 侧声明逐字一致。
+  test("pi：能力表与 Runner 侧声明逐字一致，approval / add-dir / set-access 在连 Runner 之前就被挡住", async () => {
+    expect([...PROVIDER_CAPABILITIES.pi].sort()).toEqual([...PI_PROVIDER_CAPABILITIES].sort());
+    for (const capability of ["approval", "add-dir", "set-access", "images"] as const) expect(PROVIDER_CAPABILITIES.pi.has(capability)).toBe(false);
+    const root = fresh(); seed(root, "pi"); let clients = 0;
+    const runner = new RunnerSessionConsumer(root, () => { clients++; throw new Error("unexpected"); });
+    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const approval = await service.respondApproval("task", "request", { allow: true }).then(() => null, (e) => e);
+    expect(approval).toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    expect(approval.message).toBe("pi 不支持 approval");
+    await expect(service.setAccess("task", "bypass")).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    await expect(service.addDirectory("task", root)).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    expect(clients).toBe(0);
   });
 
   test("control uncertainty preserves receipt, does not drift grants, and approval forwards remember", async () => {

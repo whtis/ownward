@@ -171,7 +171,7 @@ export interface WorkOptions {
   ordinary?: boolean;
   bg?: boolean;
   codex?: boolean;   // 旧调用方布尔开关；新调用方用 provider 字段，provider 优先
-  provider?: "claude" | "codex" | "codebuddy" | "agy";
+  provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   worktree?: boolean;   // 显式覆盖默认（terminal 默认原地，bg 默认 worktree）
   branch?: string;
   kind?: "evolve";
@@ -571,7 +571,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
   if (!dir) throw Object.assign(new Error("没有可派发的目录：设置页填「派发默认值」目录，或在 config.json 配 architecture.allowedRoots"), { code: "DISPATCH_DIR_MISSING" });
   const explicitProvider = pick(input.provider);
-  const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
+  const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
   return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;

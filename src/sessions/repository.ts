@@ -7,7 +7,7 @@ import { inventoryLegacySessions, type SessionInventoryEntry } from "../session-
 import { kernelSessionsFile, legacySessionsFile } from "../storage/layout.ts";
 import { defaultCodexModel } from "../session-options.ts";
 
-export type SessionProviderId = "claude" | "codex" | "codebuddy" | "agy";
+export type SessionProviderId = "claude" | "codex" | "codebuddy" | "agy" | "pi";
 
 export const SESSION_STORE_MIGRATION_ID = "stage6-kernel-sessions-v1";
 export interface ArchivedSessionProvenance {
@@ -112,7 +112,9 @@ function normalizeRecord(raw: unknown, index: number): SessionRecord {
   if (!raw || typeof raw !== "object") throw new SessionRepositoryError(`sessions.json sessions[${index}] 不是对象`);
   const r = raw as any;
   if (typeof r.id !== "string" || !r.id) throw new SessionRepositoryError(`sessions.json sessions[${index}] 缺少 id`);
-  if (r.providerId !== "claude" && r.providerId !== "codex" && r.providerId !== "codebuddy" && r.providerId !== "agy") throw new SessionRepositoryError(`session ${r.id} providerId 非法`);
+  // 运行时白名单：读既有 sessions.json 时逐家判（类型只在编译期，磁盘上的旧文件才是真输入）。
+  // 新增引擎忘了补这里，后果是读取历史会话就报「providerId 非法」→ 整个会话库打不开。
+  if (r.providerId !== "claude" && r.providerId !== "codex" && r.providerId !== "codebuddy" && r.providerId !== "agy" && r.providerId !== "pi") throw new SessionRepositoryError(`session ${r.id} providerId 非法`);
   if (r.providerHome !== undefined && (r.providerId !== "codex" || typeof r.providerHome !== "string" || !r.providerHome)) {
     throw new SessionRepositoryError(`session ${r.id} providerHome 非法`);
   }

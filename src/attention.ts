@@ -26,7 +26,7 @@ export type AttentionKind = "stuck" | "done";
 export interface AttentionItem {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   kind: AttentionKind;
   title: string;   // 会话/任务标题（精炼标题优先）
   detail: string;  // 一句话说清为什么需要关注
@@ -41,7 +41,7 @@ export interface RememberHint { kind: "bash" | "tool"; pattern: string; risky: b
 export interface ApprovalItem {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   title: string;
   requestId: string;
   toolName: string;
@@ -60,7 +60,7 @@ export interface ApprovalItem {
 export interface SessionSnapshot {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   live: boolean;            // 是否内存活会话（非活的只可能进 done）
   turn: string;             // running | idle
   alive: boolean;           // 底层进程是否存活
@@ -153,7 +153,8 @@ export async function collectAgentSignals(): Promise<{ attention: AttentionItem[
   for (const t of picked) {
     const state = live.get(t.id);
     let session:any=null;try{session=repo.getByTaskId(t.id);}catch{/* repository damage degrades to task mode */}
-    const backend: "claude" | "codex" | "codebuddy" | "agy" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : "claude");
+    // backend 取会话真的 providerId；mode 串只是兜底（pi 还没有自己的 `<id>-bg` 串，走 session 那条路才准）
+    const backend: "claude" | "codex" | "codebuddy" | "agy" | "pi" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : "claude");
 
     let turn = "idle", alive = false, lastActivityAt = 0;
     let hasApproval = false;

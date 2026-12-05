@@ -122,6 +122,8 @@ export function resumeFor(s: Pick<SessionRecord, "providerId" | "cwd" | "provide
   const cmd = s.providerId === "claude" ? `cd ${shellQuote(s.cwd)} && claude --resume ${shellQuote(nativeRef)}`
     : s.providerId === "codebuddy" ? `cd ${shellQuote(s.cwd)} && codebuddy --resume ${shellQuote(nativeRef)}`
     : s.providerId === "agy" ? `cd ${shellQuote(s.cwd)} && agy --conversation ${shellQuote(nativeRef)}`
+    // pi 的恢复是 `--session <id>`（不带 -p 就是交互式打开），session id 就是 nativeRef
+    : s.providerId === "pi" ? `cd ${shellQuote(s.cwd)} && pi --session ${shellQuote(nativeRef)}`
     : buildCodexResumeCommand(s.cwd, nativeRef, s.providerHome || "codex");
   return { id: nativeRef, tool: s.providerId, cmd };
 }

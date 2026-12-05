@@ -1138,8 +1138,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     } catch (e) { return sessionError(e); }
   }
   if(req.method==="POST"&&p==="/api/dev/handoff"){
-    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
-    if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
+    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy"|"pi";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
+    if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy","pi"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
     if (body.providerId !== "claude" && loadTasks().some(t => t.id === body.id && (t.kind === "role-main" || t.kind === "org-main"))) {
       // 旧移动端也用 handoff 调当前模型；同引擎在 Kernel 内走 reconfigure，沿用原会话授权。
       const { SessionRepository } = await import("./sessions/repository.ts");
