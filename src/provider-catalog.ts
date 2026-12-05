@@ -1,14 +1,16 @@
 // Provider 能力目录：客户端派任务弹窗 / 会话重配 / 设置页共用的一份「谁有哪些模型、各支持哪些思考深度」。
-// 三家的真相来源各不相同，这里统一成一个形状：
+// 各家的真相来源各不相同，这里统一成一个形状：
 //   codex     → CLI 自己缓存的官方模型表（codex-catalog.ts）
 //   claude    → 内置别名 + ~/.claude.json 服务端下发的额外型号；档位解析 `claude --help`
 //   codebuddy → 型号与档位都解析 `codebuddy --help`（只在 providers.codebuddy.enabled 时探测）
+//   pi        → `pi --list-models`（provider/model 拼成 `--model` 认的 id；只在 providers.pi.enabled 时探测）
 // 每家都带 source 说明来源，探测失败回退内置快照并注明 reason。web/src/new/catalog.ts 与安卓/iOS 各带一份同内容的
 // 内置表作为离线兜底，服务端这份到达后覆盖。
 import { readCodexCatalog, readCodexCliDefaults, type CodexCatalog } from "./codex-catalog.ts";
 import { claudeAdditionalModels, claudeCliDefaults, probeCliHelp } from "./cli-catalog.ts";
 import { AGY_EFFORTS, probeAgyCatalog, readAgyCliDefaults, type AgyCatalog } from "./agy-catalog.ts";
-import { CLAUDE_EFFORTS, CODEBUDDY_EFFORTS, defaultCodexModel } from "./session-options.ts";
+import { probePiCatalog } from "./pi-catalog.ts";
+import { CLAUDE_EFFORTS, CODEBUDDY_EFFORTS, defaultCodexModel, PI_EFFORTS } from "./session-options.ts";
 import { cfg } from "./util.ts";
 
 export interface StaticProviderCapability {
@@ -47,8 +49,9 @@ export interface ProviderCatalog {
   claude: CliProviderCatalog;
   codebuddy: CliProviderCatalog;
   agy: AgyProviderCatalog;
+  pi: CliProviderCatalog;
   /** 被 providers.<id>.enabled=false 关掉的引擎不该还摆在派发弹窗的下拉里——选了必然 PROVIDER_MISSING */
-  enabled: Record<"claude" | "codex" | "codebuddy" | "agy", boolean>;
+  enabled: Record<"claude" | "codex" | "codebuddy" | "agy" | "pi", boolean>;
   codex: {
     label: string; source: CodexCatalog["source"]; fetchedAt: string | null; reason?: string;
     defaultModel: string; handoffModel: string; handoffEffort: string;
@@ -58,7 +61,7 @@ export interface ProviderCatalog {
   };
 }
 
-const providerCommand = (id: "claude-code" | "codebuddy" | "agy", fallback: string): string[] => {
+const providerCommand = (id: "claude-code" | "codebuddy" | "agy" | "pi", fallback: string): string[] => {
   const raw = (cfg.providers as Record<string, { command?: unknown }> | undefined)?.[id]?.command;
   return Array.isArray(raw) && raw.length && raw.every((x) => typeof x === "string" && x) ? [...raw] : [fallback];
 };
@@ -99,19 +102,37 @@ async function agyCatalog(): Promise<AgyProviderCatalog> {
     modelInfo: Object.fromEntries(cat.models.map((m) => [m.slug, { displayName: m.displayName, defaultEffort: m.defaultEffort }])),
   };
 }
+/** pi 的目录来自 `pi --list-models`（六列 TSV：provider / model / context / max-out / thinking / images，
+ *  provider/model 拼起来就是 `--model` 认的 id）。档位是全局的一张表（pi 没有型号×档位细表）。
+ *  source 借 CliProviderCatalog 的既有词汇：pi 的 cli-models 就是别家的 cli-help，不改契约联合类型。 */
+async function piCatalog(): Promise<CliProviderCatalog> {
+  const cat = await probePiCatalog(providerCommand("pi", "pi"), { enabled: cfg.providers?.pi?.enabled === true });
+  return {
+    label: "pi",
+    models: cat.models.map((m) => m.slug),
+    efforts: PI_EFFORTS,
+    defaultModel: "",
+    handoffModel: "",
+    handoffEffort: "medium",
+    source: cat.source === "cli-models" ? "cli-help" : cat.source,
+    ...(cat.reason ? { reason: cat.reason } : {}),
+  };
+}
 export async function providerCatalog(): Promise<ProviderCatalog> {
   const codex = readCodexCatalog(), codexCli = readCodexCliDefaults(), codexDefault = defaultCodexModel(cfg.llm?.codexModel);
-  const [claude, codebuddy, agy] = await Promise.all([claudeCatalog(), codebuddyCatalog(), agyCatalog()]);
+  const [claude, codebuddy, agy, pi] = await Promise.all([claudeCatalog(), codebuddyCatalog(), agyCatalog(), piCatalog()]);
   return {
     claude,
     codebuddy,
     agy,
-    // claude 的配置键是 claude-code；codebuddy / agy 是显式 opt-in（enabled 必须为 true），与 runner/entry.ts 同口径
+    pi,
+    // claude 的配置键是 claude-code；codebuddy / agy / pi 是显式 opt-in（enabled 必须为 true），与 runner/entry.ts 同口径
     enabled: {
       claude: cfg.providers?.["claude-code"]?.enabled !== false,
       codex: cfg.providers?.codex?.enabled !== false,
       codebuddy: cfg.providers?.codebuddy?.enabled === true,
       agy: cfg.providers?.agy?.enabled === true,
+      pi: cfg.providers?.pi?.enabled === true,
     },
     codex: {
       label: "Codex", source: codex.source, fetchedAt: codex.fetchedAt, ...(codex.reason ? { reason: codex.reason } : {}),

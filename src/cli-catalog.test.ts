@@ -83,13 +83,13 @@ describe("provider catalog enabled 标记", () => {
       (cfg as any).providers = { "claude-code": { command: ["claude"] }, codex: { command: ["codex"], enabled: false }, codebuddy: { command: ["codebuddy"] } };
       resetCliHelpCache();
       const off = await providerCatalog();
-      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false, agy: false });
+      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false, agy: false, pi: false });
 
       (cfg as any).providers = { "claude-code": { enabled: false }, codex: {}, codebuddy: { enabled: true, command: ["/nonexistent/codebuddy"] }, agy: { enabled: true, command: ["/nonexistent/agy"] } };
       resetCliHelpCache();
       resetAgyCatalogCache();
       const on = await providerCatalog();
-      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true, agy: true });
+      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true, agy: true, pi: false });
     } finally { (cfg as any).providers = previous; resetCliHelpCache(); resetAgyCatalogCache(); }
   });
 });

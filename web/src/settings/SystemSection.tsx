@@ -13,6 +13,7 @@ const LOGIN_HINT: Record<string, string> = {
   codex: "在终端运行 codex login",
   codebuddy: "在终端运行 codebuddy 登录",
   agy: "在终端运行 agy 登录",
+  pi: "在终端运行 pi auth login 登录",
 };
 
 function Providers() {

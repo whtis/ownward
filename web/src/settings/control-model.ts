@@ -47,7 +47,7 @@ const GROUP_NAMES: Record<string, string> = {
   approval: "审批策略", precheck: "Codex 预审", assistant: "主助手",
   coding: "编码流水线", pipeline: "流水线", staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", release: "上线", prerelease: "预发布", connectors: "连接器", targets: "仓位目标", rules: "风控规则", layers: "分层", monitor: "盘中监控",
-  "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", activeEngine: "当前活跃引擎",
+  "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同（chat/providers 是对话可选的模型，不是 Provider 开关） */
 const GROUP_KEY_NAMES: Record<string, string> = { "chat/providers": "对话可选模型", "assistant/lark": "飞书私聊转给主助手" };
@@ -318,8 +318,8 @@ export const isFrozen = (op: SettingsOperation | null | undefined) => op?.phase 
 /** 已知可枚举字段的下拉（schema 不带 enum，按 pointer 末段硬编码；同旧 SELECT_OPTIONS） */
 export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   listen: [["local", "仅本机 (127.0.0.1)"], ["all", "局域网可访问 (0.0.0.0)"]],
-  engine: [["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["codechat", "CodeChat"]],
-  provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"]],
+  engine: [["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"], ["codechat", "CodeChat"]],
+  provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"]],
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
 };

@@ -14,7 +14,7 @@ export type Caps = {
   enabled: Record<string, boolean>;
   source: string;
 };
-export const PROVIDERS = ["claude", "codex", "codebuddy", "agy"] as const;
+export const PROVIDERS = ["claude", "codex", "codebuddy", "agy", "pi"] as const;
 
 export const BUILTIN: Caps = {
   caps: {
@@ -22,6 +22,8 @@ export const BUILTIN: Caps = {
     codex: { label: "Codex", models: ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"], defaultModel: "gpt-5.6-sol", handoffModel: "gpt-5.6-sol", handoffEffort: "medium" },
     codebuddy: { label: "CodeBuddy", models: ["hy3", "hy3-x", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5v-turbo", "minimax-m3-pay", "minimax-m2.7", "kimi-k3-2", "kimi-k2.7", "kimi-k2.6", "deepseek-v4-pro", "deepseek-v4-flash"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "hy3", handoffEffort: "medium" },
     agy: { label: "Antigravity", models: ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b-medium"], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "gemini-4-carbon", handoffEffort: "medium" },
+    // pi 的型号是 `provider/model`（`--list-models` 的前两列拼起来）；档位全局一张表，比 claude 多一档 off
+    pi: { label: "pi", models: ["cc-switch-deep-seek/deepseek-v4-pro", "magpie/auto/auto", "magpie/auto/claude-opus-5-5", "magpie/auto/claude-sonnet-5-5", "magpie/auto/gpt-5.6-sol", "magpie/auto/gpt-6-astra", "magpie/auto/glm-5.3"], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
   },
   codexEfforts: {
     "gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"], "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -37,7 +39,7 @@ export const BUILTIN: Caps = {
     "claude-sonnet-5-5": ["low", "medium", "high"], "gpt-oss-120b-medium": [],
   },
   agyInfo: {},
-  enabled: { claude: true, codex: true, codebuddy: true, agy: true },
+  enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: true },
   source: "builtin",
 };
 
@@ -50,7 +52,7 @@ export function applyCatalog(catalog: any): Caps | null {
   const models = (catalog.codex.models as any[]).filter((m) => m && typeof m.slug === "string" && m.slug && Array.isArray(m.efforts) && m.efforts.every((x: unknown) => typeof x === "string" && x));
   if (!models.length) return null;
   const caps: Record<string, Cap> = { ...BUILTIN.caps };
-  for (const id of ["claude", "codebuddy", "agy"]) {
+  for (const id of ["claude", "codebuddy", "agy", "pi"]) {
     const c = catalog[id];
     if (c && strings(c.models) && strings(c.efforts)) caps[id] = { ...BUILTIN.caps[id], models: [...c.models], efforts: [...c.efforts], cliDefault: cliDefault(c.cliDefault) };
   }

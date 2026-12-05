@@ -30,6 +30,7 @@ const GLOBAL_PROVIDERS = [
   { id: "claude", short: "Claude" },
   { id: "codex", short: "Codex" },
   { id: "codebuddy", short: "Buddy" },
+  { id: "pi", short: "pi" },
 ] as const;
 
 const EFFORT_SHORT: Record<string, string> = {
@@ -94,6 +95,7 @@ export function EngineTuplePicker({
             claude: d.claude?.installed !== false,
             codex: d.codex?.installed !== false,
             codebuddy: d.codebuddy?.installed !== false,
+            pi: d.pi?.installed !== false,
           });
         })
         .catch(() => {});

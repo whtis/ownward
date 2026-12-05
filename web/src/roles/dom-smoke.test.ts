@@ -120,8 +120,8 @@ test("编辑表单：引擎 / 模型 / 思考深度三个控件在；换引擎�
   const model = root.querySelector("#nx-rf-model") as HTMLInputElement;
   const effort = root.querySelector("#nx-rf-effort") as HTMLSelectElement;
   expect([!!engine, !!model, !!effort]).toEqual([true, true, true]);
-  // 引擎下拉 = 默认 + 四家（能力表关掉的除外；BUILTIN 默认全开）
-  expect([...engine.options].map((o) => o.value)).toEqual(["", "claude", "codex", "codebuddy", "agy"]);
+  // 引擎下拉 = 默认 + 五家（能力表关掉的除外；BUILTIN 默认全开）
+  expect([...engine.options].map((o) => o.value)).toEqual(["", "claude", "codex", "codebuddy", "agy", "pi"]);
   // 未配引擎时档位按 claude 的档位给
   expect([...effort.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh", "max"]);
   // 先按 claude 填一个型号，再切到 codex：型号必须被清掉（否则 codex 继承 sonnet 必炸），档位换成 codex 的

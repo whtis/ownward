@@ -1187,6 +1187,7 @@ window.I18N_EN = {
 "在终端运行 codex login":"Run codex login in a terminal",
 "在终端运行 codebuddy 登录":"Run codebuddy in a terminal to sign in",
 "在终端运行 agy 登录":"Run agy in a terminal to sign in",
+  "在终端运行 pi auth login 登录":"Run pi auth login in a terminal to sign in",
 "已启用 · {0} 个模型":"Enabled · {0} models",
 "模型目录来源：{0}":"Model catalog source: {0}",
 "内置兜底表（服务端目录没拉到）":"built-in fallback (server catalog unavailable)",
