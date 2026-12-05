@@ -44,6 +44,8 @@
 | `roles.memoryMode` | `core` | 任务首条消息 / 主会话 / 流水线各段带的角色记忆。`core`（P3）：项目现状 + 已知陷阱 + 按任务原文挑出的相关决策和日志，其余只给目录和绝对路径，agent 要细节用 Read 去读（生产 60 个任务实测：中位数 6963 字 → 约 1.6K 字）；`full`：老的全量档，不管问什么都按固定顺序塞满预算 |
 | `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude / Antigravity（agy 须在 `session-updated.commands` 里宣告了 `compact`）后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；每轮巡检（120s）最多发 2 个（主会话优先、其余最近活动的优先），不齐射；发送失败不锁死同一占用、过冷却期会重试；跑着的流水线不碰；`/compact` 维护轮不改写 `endedAt` / `exitCode`、不触发 `flight` 与 `harvest`。上下文只认 request 级**正值** usage（Magpie 等兼容网关 assistant 帧报 0、`message_delta` 才给真值，adapter 会补采；agy 的 `/compact` 那一轮不报占用、成功发 `compact_ok` 清零）。只在轮次之间生效——单轮内部的上下文增长靠引擎自己的压缩。0 关闭；`engine.autoCompact=false` 也关 |
 | `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
+| `providers.pi.enabled` | `false` | 启用 pi（`@earendil-works/pi-coding-agent`）作为可派发引擎。opt-in：默认关，没装 pi 的机器行为完全不变。pi 没有沙箱与审批协议，`add-dir` / `set-access` / 审批请求一律显式返回 `PROVIDER_CAPABILITY_UNSUPPORTED` |
+| `providers.pi.command` | `["pi"]` | pi 启动命令（argv）。launchd 的 PATH 不含 npm-global / nvm，建议写绝对路径 |
 | `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
 | `dispatch.worktreeRoot` | `~/.ownward-worktrees` | bg 编码任务的隔离 worktree 存放处 |
 | `dispatch.autoRole` | `true` | 人派的任务（工作台 / 手机 / `own work`）缺省由角色接：按目录匹配这个 git 仓库的项目 Owner，没有就自动建（vault `<scope>/roles/owner-<项目>/`），它的记忆（角色原则 + 项目 README/决策/近期工作日志）随首条消息带给 agent；跨几个项目时派发弹窗问要不要建跨项目角色；主目录不是仓库（`~/workspace` 这类）时按任务描述匹配「领域角色」（角色页「新建领域角色」，管没有仓库的那类活，拿不准就让人手选）。默认一个仓库一个 Owner，有几个模块也不拆；只有领域没分开的历史单体仓库才拆：`POST /api/roles/domain` 建一个 `dirs` 指向仓库的领域角色，派到这个仓库时先按描述匹配它，其余归 Owner。`false` 关闭；单次派发选「不用角色」或 `own work --no-role` |
@@ -77,7 +79,7 @@ Ownward 启动 Codex Provider 时为项目指令预留 128 KiB。本机 Codex �
 
 思考深度按 Provider/模型校验：Claude 支持 `low/medium/high/xhigh/max`，CodeBuddy 多一档 `minimal`——两家的档位
 都解析各自 `--help` 的 `--effort` 一行；CodeBuddy 的型号表也解析 `--help` 里的「Currently supported」（只在
-`providers.codebuddy.enabled` 时探测）；Claude 的型号 = 别名 `fable/opus/sonnet/haiku` + `~/.claude.json` 里服务端
+`providers.codebuddy.enabled` 时探测）；pi 的型号表唯一真相是 `pi --list-models`（六列 provider / model / context / max-out / thinking / images），`--model` 认的是 `provider/model` 拼起来的 id，只在 `providers.pi.enabled` 时探测、结果缓存 6 小时，探测失败退回 `src/pi-catalog.ts` 的内置快照；pi 的深度是 `off/minimal/low/medium/high/xhigh/max`（比 Claude 多一档 `off`）。Claude 的型号 = 别名 `fable/opus/sonnet/haiku` + `~/.claude.json` 里服务端
 下发的 `additionalModelOptionsCache`（`claude --help` 不列型号）。Codex 的型号表与
 各型号支持的深度**直接读 CLI 的官方缓存** `~/.codex/models_cache.json`（`codex` 每次启动都会从后端刷新，
 TUI 的 `/model` 菜单画的就是它；`/api/providers/catalog` 把它下发给客户端）。缓存缺失/损坏时退回

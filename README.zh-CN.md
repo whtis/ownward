@@ -66,12 +66,14 @@ cd ownward
 
 ## 引擎支持与安全边界
 
-| 能力 | Antigravity (`agy`) | Claude Code (`claude`) | Codex (`codex`) | CodeBuddy |
-| --- | :---: | :---: | :---: | :---: |
-| 工作台派发、流式续聊、审批与收尾 | ✓ | ✓ | ✓ | ✓ |
-| 会话内切换模型 / 思考深度 & 跨引擎接力 | ✓ | ✓ | ✓ | ✓ |
-| 统一 MCP 工具注入（Topic / Shift / 插件） | ✓ | ✓ | ✓ | ✓ |
-| 外部终端会话自动发现、旁观与接管 | ✓ | ✓ | ✓ | — |
+| 能力 | Antigravity (`agy`) | Claude Code (`claude`) | Codex (`codex`) | CodeBuddy | pi |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 工作台派发、流式续聊、审批与收尾 | ✓ | ✓ | ✓ | ✓ | ✓\* |
+| 会话内切换模型 / 思考深度 & 跨引擎接力 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| 统一 MCP 工具注入（Topic / Shift / 插件） | ✓ | ✓ | ✓ | ✓ | — |
+| 外部终端会话自动发现、旁观与接管 | ✓ | ✓ | ✓ | — | — |
+
+\* pi 没有沙箱，也没有人工审批协议，所以 `add-dir` / `set-access` / 审批请求会显式返回 `PROVIDER_CAPABILITY_UNSUPPORTED`，而不是静默忽略。pi 是 opt-in：`providers.pi.enabled` 默认 `false`。
 
 **运行与安全边界**（详见 [SECURITY.md](SECURITY.md)）：
 - **数据完全留本机**：代码、凭据、本地插件（`~/.ownward/plugins/`）与 Markdown 记忆库始终留在你的电脑上；手机端仅为远程控制面，绝不在手机复制或执行代码。
