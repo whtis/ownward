@@ -18,6 +18,7 @@ import {
 import { extname, join, resolve } from "path";
 import { MainError } from "./agent-mcp.ts";
 import { registerAgentTool } from "./agent-tool-registry.ts";
+import { BRAND_FAVICON_LINK_TAG, injectShareBrandHead } from "./brand-icon.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { cfg, ensureDir, expandHome, log, workbenchUrl } from "./util.ts";
 
@@ -144,7 +145,9 @@ function escapeHtmlText(s: string): string {
 
 function normalizeHtmlDocument(html: string, title: string): string {
   const trimmed = html.trim();
-  if (/^<!doctype\s+html\b/i.test(trimmed) || /<html[\s>]/i.test(trimmed)) return html;
+  if (/^<!doctype\s+html\b/i.test(trimmed) || /<html[\s>]/i.test(trimmed)) {
+    return injectShareBrandHead(html, { title });
+  }
   return [
     "<!doctype html>",
     '<html lang="zh-CN">',
@@ -152,6 +155,7 @@ function normalizeHtmlDocument(html: string, title: string): string {
     '  <meta charset="utf-8">',
     '  <meta name="viewport" content="width=device-width, initial-scale=1">',
     `  <title>${escapeHtmlText(title)}</title>`,
+    `  ${BRAND_FAVICON_LINK_TAG}`,
     "  <style>",
     "    :root { color-scheme: light dark; }",
     "    body { font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif; line-height: 1.65; max-width: 900px; margin: 0 auto; padding: 28px 20px 56px; }",
@@ -432,9 +436,12 @@ export function resolveShareRequest(
 
     const isHtml = ext === ".html" || ext === ".htm";
     const assetPrefix = isHtml && opts.requestOrigin ? `${opts.requestOrigin.replace(/\/+$/, "")}/share/${token}/` : undefined;
+    const bin = isHtml
+      ? Buffer.from(injectShareBrandHead(readFileSync(realTarget, "utf8"), { title: entry.title, origin: opts.requestOrigin }), "utf8")
+      : readFileSync(realTarget);
     return {
       kind: "file",
-      bin: readFileSync(realTarget),
+      bin,
       mime,
       isHtml,
       entry,

@@ -125,6 +125,19 @@ describe("ensureOrgMain", () => {
     expect(orgMainToolTimeoutMs({})).toBe(330_000);
     expect(orgMainToolTimeoutMs({ assistant: { consultTimeoutSec: "x" } })).toBe(330_000);
   });
+  test("pi 暂不接入主助手 MCP 桥：卡内显式选 pi 明确拒绝，全局 activeEngine=pi 时主助手自动避让", async () => {
+    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine;
+    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; };
+    const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
+    world({ list: [], sessionOf: () => null, grant: async () => {}, createSession: async (input) => { sessions.push(input); return { id: input.taskId }; } });
+    await expect(ensureOrgMain(user("pi-explicit", "用 pi 跑主助手", { engine: { provider: "pi", model: "demo/model-alpha" } })))
+      .rejects.toThrow("pi 暂不支持 Ownward 主会话 MCP 编排工具");
+    cfg.activeEngine = { provider: "pi", model: "demo/model-alpha", effort: "high" };
+    cfg.dispatch.defaults = { ...defaults, provider: "claude", model: "sonnet", effort: "" };
+    const fallback = await ensureOrgMain();
+    expect(fallback.mode).toBe("claude-bg");
+    expect(sessions[0]?.providerId).toBe("claude");
+  });
 });
 
 describe("userMsgIdOf（包 B consult_role 同一规则）", () => {

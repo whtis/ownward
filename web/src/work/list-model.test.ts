@@ -250,6 +250,7 @@ describe("手机胶囊（DESIGN §7 / §9.7）", () => {
     expect(capsuleFor([d("x", { risky: true })])?.oneTap).toBe(false);
     expect(capsuleFor([d("x", { rememberLimit: "any", policy: null })])?.oneTap).toBe(false);
     expect(capsuleFor([d("x", { rememberLimit: "any", kind: "question" })])?.oneTap).toBe(false);
+    expect(capsuleFor([d("x", { rememberLimit: "any", kind: "signoff" })])?.oneTap).toBe(false);
     expect(capsuleFor([d("x", { state: "decided" })])).toBeNull();
     expect(capsuleFor([d("x", { rememberLimit: "none" })])?.oneTap).toBe(false);        // always-ask 档的高危 / 归纳不出键：不一键放行
     expect(capsuleFor([d("x", { rememberLimit: "any" })], false)?.oneTap).toBe(false); // approval.mobileQuickAllow = false：只给「看」

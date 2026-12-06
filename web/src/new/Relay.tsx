@@ -7,7 +7,7 @@ import { refreshSession } from "../state/session.ts";
 import { toast } from "../state/toast.ts";
 import type { DevMessages } from "../types.ts";
 import { configBlocked } from "../work/Composer.tsx";
-import { capOf, caps, dialogChoice, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
+import { capOf, caps, dialogChoice, modelDisplayName, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
 
 export function HandoffPop({ sessionId, dev, onClose }: { sessionId: string; dev: DevMessages; onClose: () => void }) {
   const c = caps.value, cur = dev.backend || dev.providerId || "claude";
@@ -31,7 +31,7 @@ export function HandoffPop({ sessionId, dev, onClose }: { sessionId: string; dev
       <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { setProvider((e.target as HTMLSelectElement).value); setSel({}); }}>
         {PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{capOf(c, p).label}{p === cur ? t("（当前）") : ""}</option>)}</select></label>
       <label class="nx-field">{t("模型")}<select class="nx-select" value={ch.model} onChange={(e) => setSel({ model: (e.target as HTMLSelectElement).value })}>
-        <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
+        <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
       <label class="nx-field">{t("思考深度")}<select class="nx-select" value={ch.effort} onChange={(e) => setSel({ ...sel, effort: (e.target as HTMLSelectElement).value })}>
         <option value="">{t(ch.effortLabel)}</option>{ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
       <div class="nx-dim">{t(provider === cur ? "同一家引擎：就地切换模型 / 深度，不丢上下文，下一轮生效" : "原会话保留，新引擎只带有界的近期历史（不是完整上下文）")}</div>

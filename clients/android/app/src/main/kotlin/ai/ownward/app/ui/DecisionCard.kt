@@ -2,6 +2,7 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.ui.theme.ownwardColors
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -70,7 +72,12 @@ fun DecisionCard(
                 StatusDot(ownwardColors.Warn)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    when (kind) { "question" -> tr("agent 在问你", "The agent is asking you"); "bash" -> tr("要你批准：Bash", "Needs your approval: Bash"); else -> tr("要你批准：", "Needs your approval: ") + perm.toolName },
+                    when (kind) {
+                        "question" -> tr("agent 在问你", "The agent is asking you")
+                        "signoff" -> tr("需要你拍板", "Needs your sign-off")
+                        "bash" -> tr("要你批准：Bash", "Needs your approval: Bash")
+                        else -> tr("要你批准：", "Needs your approval: ") + perm.toolName
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = ownwardColors.Warn,
                 )
@@ -88,10 +95,20 @@ fun DecisionCard(
             Spacer(Modifier.height(6.dp))
             when (phase) {
                 is CardPhase.Settled -> {
-                    Text(if (kind == "question") questionOf(perm).question else perm.brief, style = MaterialTheme.typography.bodyMedium, maxLines = 3)
-                    Spacer(Modifier.height(6.dp))
                     Text(
-                        settledText(phase, if (phase.by == "you") tr("刚刚", "just now") else ""),
+                        when (kind) {
+                            "question" -> questionOf(perm).question
+                            "signoff" -> signoffOf(perm).title
+                            else -> perm.brief
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 3,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    val base = settledText(phase, if (phase.by == "you") tr("刚刚", "just now") else "")
+                    val suffix = if (phase.choice != "allow" && !phase.answer.isNullOrBlank()) " · ${phase.answer}" else ""
+                    Text(
+                        base + suffix,
                         // 答完 / 别处答了：读屏主动播报一次
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = MaterialTheme.typography.bodySmall,
@@ -99,7 +116,11 @@ fun DecisionCard(
                     )
                 }
                 else -> {
-                    if (kind == "question") QuestionBody(perm, busy, onSubmit) else ToolBody(perm, busy, onSubmit)
+                    when (kind) {
+                        "question" -> QuestionBody(perm, busy, onSubmit)
+                        "signoff" -> SignoffBody(perm, busy, onSubmit)
+                        else -> ToolBody(perm, busy, onSubmit)
+                    }
                     if (phase is CardPhase.Error) {
                         Spacer(Modifier.height(6.dp))
                         Text(phase.msg, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger,
@@ -193,6 +214,102 @@ private fun ToolBody(perm: PendingPerm, busy: Boolean, onSubmit: (String, String
                 stateDescription = if (reason.isBlank()) tr("不附理由", "No reason given") else tr("附理由：$reason", "With reason: $reason")
             },
         ) { Text(tr("拒绝", "Deny")) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SignoffBody(perm: PendingPerm, busy: Boolean, onSubmit: (String, String, String) -> Unit) {
+    val s = signoffOf(perm)
+    val stateKey = perm.decisionId ?: perm.requestId
+    var selected by rememberSaveable(stateKey) { mutableStateOf("") }
+    var reason by rememberSaveable(stateKey) { mutableStateOf("") }
+    val activeOption = if (s.options.any { it.label == selected }) selected else ""
+    val accent = MaterialTheme.colorScheme.primary
+
+    Text(s.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+    if (s.summary.isNotEmpty()) {
+        Spacer(Modifier.height(4.dp))
+        SelectionContainer {
+            Text(s.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+    if (s.options.isNotEmpty()) {
+        Spacer(Modifier.height(8.dp))
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            s.options.forEach { opt ->
+                val on = activeOption == opt.label
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (on) accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, if (on) accent.copy(alpha = 0.6f) else ownwardColors.OutlineFaint),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .selectable(selected = on, enabled = !busy, role = Role.RadioButton) { selected = opt.label },
+                ) {
+                    Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = on, onClick = null, enabled = !busy)
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                opt.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (on) accent else MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (opt.description.isNotBlank()) {
+                                Text(opt.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (signoffNeedsConfirm(s.gate, activeOption, s.options)) {
+        signoffConfirmMessage(s.gate)?.let { warn ->
+            Spacer(Modifier.height(6.dp))
+            Text(warn, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Warn)
+        }
+    }
+    Spacer(Modifier.height(6.dp))
+    Text(
+        tr("拍板没有「记住」：每次都要你亲手选", "Sign-offs cannot be remembered; choose each time"),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(6.dp))
+    OutlinedTextField(
+        value = reason,
+        onValueChange = { reason = it },
+        placeholder = { Text(tr("搁置理由（可选，会告诉 agent）", "Reason for shelving (optional, sent to the agent)")) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodySmall,
+        enabled = !busy,
+    )
+    Spacer(Modifier.height(8.dp))
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = { if (activeOption.isNotEmpty()) onSubmit("answer", activeOption, "") },
+            enabled = !busy && activeOption.isNotEmpty(),
+            colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Success),
+            modifier = Modifier.semantics {
+                stateDescription = when {
+                    busy -> tr("提交中", "Submitting")
+                    activeOption.isEmpty() -> tr("请先选一个选项", "Select an option first")
+                    else -> tr("已选：$activeOption", "Selected: $activeOption")
+                }
+            },
+        ) { Text(if (busy) tr("提交中…", "Submitting…") else tr("确认提交", "Submit choice")) }
+        OutlinedButton(
+            onClick = { onSubmit("deny", reason, "") },
+            enabled = !busy,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ownwardColors.Danger),
+            modifier = Modifier.semantics {
+                stateDescription = if (reason.isBlank()) tr("不附理由", "No reason given") else tr("附理由：$reason", "With reason: $reason")
+            },
+        ) { Text(tr("搁置", "Shelve")) }
     }
 }
 

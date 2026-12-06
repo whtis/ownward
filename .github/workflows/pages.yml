@@ -11,17 +11,18 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   build:
     if: github.repository == 'whtis/ownward' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Generate Android metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -189,10 +190,35 @@ jobs:
             )
           print(f'Generated site/macos.json -> {name} ({build})')
           MACOS_PY
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
         with:
           enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with: { path: site }
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    # Keep deploy in a separate job so artifact indexing settles across runner
+    # lifecycles (actions/deploy-pages#451/#458) and "Re-run failed jobs" does not
+    # re-upload a duplicate github-pages artifact (#338).
+    # Intentionally omit `environment: github-pages` because that environment
+    # restricts deployments to branch `main`, which would block `release` tags.
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for github-pages artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            count=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=github-pages" --jq '.artifacts | map(select(.name == "github-pages" and (.expired | not))) | length' 2>/dev/null || echo 0)
+            if [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -ge 1 ]; then
+              echo "Artifact github-pages is visible (count=${count}, attempt=${attempt})"
+              exit 0
+            fi
+            echo "Waiting for github-pages artifact metadata (attempt ${attempt}/10)..."
+            sleep 3
+          done
+          echo "::warning::Artifact github-pages not yet visible via REST API after 30s; proceeding to deploy-pages"
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

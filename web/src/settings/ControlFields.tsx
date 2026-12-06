@@ -17,7 +17,7 @@ import {
   schema, setDraft, setField, shownAt, snap, toggleConfirmation, validation,
 } from "./control-store.ts";
 
-const EFFORT_LABELS: Record<string, string> = { minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极限" };
+const EFFORT_LABELS: Record<string, string> = { off: "关闭", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极限" };
 
 function optionsFor(f: Field): [string, string][] | null {
   if (f.pointer === "/dispatch/defaults/model") {

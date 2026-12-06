@@ -16,12 +16,21 @@ const ROLES = [
   { id: "ops", name: "运维", status: "active", type: "project", origin: "domain", primaryProject: "ops", projects: ["ops"], dirs: ["/ws"] },
   { id: "arch", name: "架构负责人", status: "active", type: "lead", origin: "", projects: ["erp"], dirs: ["/ws/erp", "/ws/web"] },
 ];
+const CATALOG = {
+  claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+  codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+  codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" } } },
+  pi: { label: "pi", source: "disabled", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: false },
+};
 const reply = (url: string): unknown => {
   if (url === "/api/assistant/dispatch-role") return { ok: true, taskId: "20261104-newt", msg: "已派给 ERP Owner" };
   if (url === "/api/roles") return { ok: true, roles: ROLES };
   if (url === "/api/roles/resolve") return { ok: true, projects: [], auto: { roleId: "erp", name: "ERP Owner", willCreate: false, reason: "" }, cross: null };
   if (url === "/api/work") return { ok: true, msg: "已派发 [20261104-wkok]", task: { id: "20261104-wkok" } };
   if (url === "/api/projects") return [{ name: "erp", dir: "/ws/erp" }, { name: "web", dir: "/ws/web" }];
+  if (url === "/api/providers/catalog") return CATALOG;
   if (url.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
   return { ok: true };
 };
@@ -105,6 +114,7 @@ test("派发草稿单独选模型，派出后回到侧栏的活跃模型", async
   const active = { provider: "claude", model: "opus", effort: "high" };
   daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: active, dispatchDefaults: { dir: "/ws/erp", provider: "agy" } };
   const root = await mount(h("div", {}, h(ActiveEnginePill, {}), h(DispatchForm, {})));
+  await act(async () => { await sleep(20); });
   const [provider, model, effort] = root.querySelectorAll<HTMLSelectElement>(".nx-f-grid select");
   const pill = root.querySelector(".nx-sb-engine")!;
   const previousTitle = pill.getAttribute("title");

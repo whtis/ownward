@@ -48,4 +48,40 @@ class OwnwardClientSessionTest {
             server.shutdown()
         }
     }
+
+    @Test fun `vaultFile 兼容浮点 mtime，vaultSave 发送 content 与 baseMtime`() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val client = OwnwardClient(server.url("/").toString(), "tok")
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"ok":true,"text":"完成研发工作\n","mtime":1796375571557.461}"""),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"ok":true,"msg":"已保存","mtime":1796375571999.25}"""),
+            )
+
+            val file = client.vaultFile("/v/memory/goals.md")
+            assertTrue(file.ok)
+            assertEquals(1796375571557L, file.mtime)
+
+            val saved = client.vaultSave("/v/memory/goals.md", "新正文", file.mtime)
+            assertTrue(saved.ok)
+            assertEquals(1796375571999L, saved.mtime)
+
+            val req1 = server.takeRequest()
+            assertTrue(req1.path!!.startsWith("/api/vault/file?path="))
+            val req2 = server.takeRequest()
+            assertEquals("/api/vault/save", req2.path)
+            val body = req2.body.readUtf8()
+            assertTrue(body.contains("\"content\":\"新正文\""))
+            assertTrue(body.contains("\"baseMtime\":1796375571557"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }

@@ -24,7 +24,7 @@ export function createNewSessionService(roots: string[] = [], dataRoot = DATA): 
 /** 接管幂等查询：这个 Provider 原生会话（codex rollout / claude session id）是否已被接管过。
  *  repo.bind() 本来就按 nativeRef 去重——只把新 taskId 追加进同一条 Session——所以调用方
  *  若先 mint 了 task 再 adopt，多出来的那张卡就永远指向同一个对话。建卡前先问这一句。 */
-export function adoptedSessionFor(providerId:"claude"|"codex"|"codebuddy"|"agy",nativeRef:string,dataRoot=DATA){
+export function adoptedSessionFor(providerId:"claude"|"codex"|"codebuddy"|"agy"|"pi",nativeRef:string,dataRoot=DATA){
   try{return new SessionRepository(dataRoot).findByNative(providerId,nativeRef);}catch{return null;}
 }
 /** 老链路已移除（批 1）：不再有任何 legacy 审批状态机需要 sweep，也不再 import 待删模块；

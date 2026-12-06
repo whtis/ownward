@@ -374,3 +374,55 @@ test("TIS.ME 事卡（kind=ask）与失败态事项渲染 danger 着色阿柴轮
   render(null, root);
   root.remove();
 });
+
+test("左侧事项栏直接展示父事项下的协作子任务：活跃/未读默认展开缩进，已读历史默认收起且可点击角标切换", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  const router = await import("../router.ts");
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = { done: true };
+  router.navigate({ tab: "work", item: "parent-live" }, { replace: true });
+
+  const liveCollab = { rootTaskId: "parent-live", total: 2, running: 1, needsAttention: 0, reported: 1 };
+  const doneCollab = { rootTaskId: "parent-done", total: 2, running: 0, needsAttention: 0, reported: 1 };
+  workState.workItems.value = {
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 0, running: 1, done: 3 },
+    items: [
+      mkBoardItem("parent-live", "running", { headline: "调研多角色协作方案", lastAt: now - 5_000, collaboration: liveCollab }) as any,
+      mkBoardItem("child-live", "done", { seen: false, acts: ["seen"], headline: "设计运行洞察看板方案", who: { roleId: "owner-public", roleName: "public Owner", project: "public" }, lastAt: now - 4_000, collaboration: liveCollab }) as any,
+      mkBoardItem("parent-done", "done", { seen: true, headline: "历史主事项", lastAt: now - 50_000, collaboration: doneCollab }) as any,
+      mkBoardItem("child-done", "done", { seen: true, headline: "历史已读子任务", lastAt: now - 60_000, collaboration: doneCollab }) as any,
+    ],
+  };
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(async () => { render(h(SidebarMatters, {}), root); await sleep(20); });
+
+  // 活跃未读子任务默认展开缩进显示，点击子行直接导航
+  const childRow = root.querySelector<HTMLElement>('.nx-sb-children .nx-sb-matter[data-id="child-live"][data-child="true"]')!;
+  expect(childRow).not.toBeNull();
+  const liveToggle = root.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="parent-live"] [data-act="sb-sub-toggle"]')!;
+  expect(liveToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(liveToggle.textContent).toContain("1");
+
+  await act(async () => { liveToggle.click(); await sleep(15); });
+  expect(root.querySelector('.nx-sb-matter[data-id="child-live"]')).toBeNull();
+  expect(router.route.value.item).toBe("parent-live");
+
+  await act(async () => { liveToggle.click(); await sleep(15); });
+  const reopenedChild = root.querySelector<HTMLElement>('.nx-sb-matter[data-id="child-live"]')!;
+  await act(async () => { reopenedChild.click(); await sleep(15); });
+  expect(router.route.value.item).toBe("child-live");
+
+  // 历史全已读子任务默认折叠，点角标展开后可见
+  expect(root.querySelector('.nx-sb-matter[data-id="child-done"]')).toBeNull();
+  const doneToggle = root.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="parent-done"] [data-act="sb-sub-toggle"]')!;
+  expect(doneToggle.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => { doneToggle.click(); await sleep(15); });
+  expect(root.querySelector('.nx-sb-matter[data-id="child-done"][data-child="true"]')).not.toBeNull();
+
+  render(null, root);
+  root.remove();
+});

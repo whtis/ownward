@@ -56,6 +56,41 @@
     "risky": false
   },
   {
+    "id": "20261104-ctrt:action:deliver:20261104-ctrt",
+    "taskId": "20261104-ctrt",
+    "sessionId": "20261104-ctrt",
+    "requestId": "action:deliver:20261104-ctrt",
+    "runId": "",
+    "kind": "signoff",
+    "origin": "action",
+    "actionId": "deliver:20261104-ctrt",
+    "gate": "other",
+    "subject": {
+      "toolName": "拍板",
+      "brief": "可交付放行：修复持续集成故障",
+      "question": "分支 ownward/20261104-ctrt 已就绪，可直接一键执行交付。\n摘要：已补齐回归测试并通过验证。",
+      "options": [
+        {
+          "label": "预发布并上线"
+        },
+        {
+          "label": "仅放预发布"
+        },
+        {
+          "label": "提交并开 PR"
+        },
+        {
+          "label": "暂不发布"
+        }
+      ]
+    },
+    "policy": null,
+    "state": "pending",
+    "requestedAt": "2026-11-04T08:59:24.000Z",
+    "rememberLimit": "none",
+    "risky": false
+  },
+  {
     "id": "20261104-ctap:approval-request",
     "taskId": "20261104-ctap",
     "sessionId": "20261104-ctap",

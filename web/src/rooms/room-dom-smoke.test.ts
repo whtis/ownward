@@ -1,0 +1,232 @@
+// 协作室（RoomPane）组件冒烟（happy-dom，由 verify.sh 在 web/ 目录下独立执行）。
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import { h, render } from "preact";
+import { paneKind } from "../new/route-kinds.ts";
+
+let win: Window;
+let origFetch: typeof fetch;
+
+beforeEach(() => {
+  win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=room:rm-20261205-abc123" });
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    HTMLElement: win.HTMLElement,
+    HTMLInputElement: win.HTMLInputElement,
+    HTMLTextAreaElement: win.HTMLTextAreaElement,
+    HTMLSelectElement: win.HTMLSelectElement,
+    Event: win.Event,
+    KeyboardEvent: win.KeyboardEvent,
+    location: win.location,
+    history: win.history,
+    localStorage: win.localStorage,
+    matchMedia: win.matchMedia.bind(win),
+    requestAnimationFrame: (fn: FrameRequestCallback) => setTimeout(() => fn(0), 0),
+    cancelAnimationFrame: clearTimeout,
+  });
+  origFetch = globalThis.fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = origFetch;
+  win.close();
+});
+
+const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+describe("RoomPane 协作室视图与新建页冒烟", () => {
+  test("paneKind 正确路由 new:room 与 room:<id>", () => {
+    expect(paneKind("new:room")).toBe("room");
+    expect(paneKind("room:rm-20261205-abc123")).toBe("room");
+  });
+
+  test("渲染协作室详情：顶栏阶段、时间线、黑板抽屉、请求坞与一键上线按钮", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      calls.push(`${init?.method || "GET"} ${u}`);
+      if (u.includes("/api/rooms/rm-20261205-abc123/deliver")) {
+        return new Response(JSON.stringify({ ok: true, msg: "已启动预发布上线" }), { status: 200 });
+      }
+      if (u.includes("/api/rooms/rm-20261205-abc123")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          room: {
+            id: "rm-20261205-abc123",
+            title: "站内协作室联动",
+            goal: "实现 3 棒协作与一键交付",
+            scope: "private",
+            project: "internal",
+            repoDir: "/tmp/internal",
+            stage: "deliver",
+            status: "ready_to_deliver",
+            deliveryPolicy: "gated",
+            autoShipAfterQa: false,
+            participants: [
+              { seat: "dev", roleId: "owner-internal", roleName: "ownward Owner", mode: "rw", taskId: "20261205-d001", branch: "ownward/20261205-d001", status: "done" },
+              { seat: "qa", roleId: "qa-verifier-private", roleName: "独立验收员（个人）", mode: "ro", taskId: "20261205-q001", status: "done" },
+            ],
+            activeSeat: null,
+            budget: { autoHops: 2, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+            createdAt: "2026-12-05T01:00:00.000Z",
+            updatedAt: "2026-12-05T01:10:00.000Z",
+          },
+          timeline: [
+            { id: "e1", ts: "2026-12-05T01:05:00.000Z", roomId: "rm-20261205-abc123", type: "handoff", actor: { kind: "role", name: "ownward Owner", seat: "dev" }, text: "交棒 → @独立验收员：已完成实现" },
+          ],
+          blackboard: {
+            brief: "# 站内协作室联动",
+            spec: "# Spec\n- AC-1: 展示黑板与交付按钮",
+            devHandoff: { branch: "ownward/20261205-d001", commitSha: "12345678abcd", summary: "实现完成", changedFiles: ["src/rooms/engine.ts"], updatedAt: "2026-12-05T01:04:00.000Z", byRoleId: "owner-internal", taskId: "20261205-d001" },
+            qaReport: { verdict: "pass", commitSha: "12345678abcd", summary: "验收全绿", checks: [{ id: "AC-1", title: "展示黑板", status: "pass", evidence: "已验证" }], rejectReasons: [], updatedAt: "2026-12-05T01:09:00.000Z", byRoleId: "qa-verifier-private" },
+          },
+          decisions: [],
+          capability: { isGit: true, hasStageShip: true },
+          deliveryJobs: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "room:rm-20261205-abc123" }), root);
+    await tick();
+
+    expect(root.textContent).toContain("站内协作室联动");
+    expect(root.textContent).toContain("ownward Owner");
+    expect(root.textContent).toContain("独立验收员（个人）");
+
+    // 打开黑板抽屉并核对 spec 内容
+    const boardBtn = root.querySelector<HTMLButtonElement>('[data-act="toggle-board"]')!;
+    boardBtn.click();
+    await tick();
+    expect(root.querySelector(".nx-rm-board")?.textContent).toContain("AC-1");
+
+    // 点击一键预发布上线
+    const shipBtn = root.querySelector<HTMLButtonElement>('[data-act="room-ship"]')!;
+    shipBtn.click();
+    await tick();
+    expect(calls.some((c) => c.includes("POST /api/rooms/rm-20261205-abc123/deliver"))).toBe(true);
+    render(null, root);
+  });
+
+  test("渲染新建协作室页：包含研发选择、QA 勾选与一键角色配置", async () => {
+    globalThis.fetch = mock(async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("/api/rooms/presets")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          scopes: ["work", "private"],
+          qaRoles: [
+            { scope: "work", roleId: "qa-verifier-work", exists: false, active: false },
+            { scope: "private", roleId: "qa-verifier-private", exists: false, active: false },
+          ],
+          specRoles: [{ id: "spec-pm", name: "产品经理", scope: "work" }],
+          devOwners: [{ id: "owner-internal", name: "ownward Owner", scope: "private", primaryProject: "internal", repoDir: "/tmp/internal", hasStageShip: true }],
+          dormantCandidates: [{ id: "domain-biz-ops", name: "业务运营", scope: "work", description: "old" }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, rooms: [] }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "new:room" }), root);
+    await tick();
+
+    expect(root.textContent).toContain("新建协作室");
+    expect(root.textContent).toContain("ownward Owner");
+    expect(root.querySelector('[data-act="setup-qa-roles"]')).not.toBeNull();
+    expect(root.textContent).toContain("归档冗余角色");
+    render(null, root);
+  });
+
+  test("协作室底部拍板坞渲染交付选项与搁置按钮，点击选项提交 answer", async () => {
+    const decidedBodies: unknown[] = [];
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/decisions/") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        decidedBodies.push(body);
+        return new Response(JSON.stringify({
+          ok: true,
+          decision: {
+            id: "20261205-d001:action:deliver:20261205-d001",
+            state: "decided",
+            outcome: { by: "human", choice: body.choice, answer: body.answer, at: "2026-12-05T02:00:00.000Z", via: "web" },
+          },
+        }), { status: 200 });
+      }
+      if (u.includes("/api/rooms/rm-20261205-signoff")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          room: {
+            id: "rm-20261205-signoff",
+            title: "交付拍板验证",
+            goal: "验证协作室交付放行卡",
+            scope: "private",
+            project: "internal",
+            repoDir: "/tmp/internal",
+            stage: "deliver",
+            status: "ready_to_deliver",
+            deliveryPolicy: "gated",
+            autoShipAfterQa: false,
+            participants: [
+              { seat: "dev", roleId: "owner-internal", roleName: "ownward Owner", mode: "rw", taskId: "20261205-d001", branch: "ownward/20261205-d001", status: "done" },
+            ],
+            activeSeat: null,
+            budget: { autoHops: 1, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+            createdAt: "2026-12-05T01:00:00.000Z",
+            updatedAt: "2026-12-05T01:10:00.000Z",
+          },
+          timeline: [],
+          blackboard: { brief: "", spec: "" },
+          decisions: [
+            {
+              id: "20261205-d001:action:deliver:20261205-d001",
+              taskId: "20261205-d001",
+              sessionId: "20261205-d001",
+              requestId: "action:deliver:20261205-d001",
+              kind: "signoff",
+              subject: {
+                toolName: "拍板",
+                brief: "可交付放行：修复公开仓持续集成故障",
+                question: "分支已就绪，可直接一键执行交付。",
+                options: [{ label: "预发布并上线" }, { label: "仅放预发布" }, { label: "暂不发布" }],
+              },
+              policy: null,
+              state: "pending",
+              requestedAt: "2026-12-05T01:15:00.000Z",
+              rememberLimit: "none",
+              risky: false,
+            },
+          ],
+          capability: { isGit: true, hasStageShip: true },
+          deliveryJobs: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "room:rm-20261205-signoff" }), root);
+    await tick();
+
+    expect(root.querySelector(".nx-rm-dock")?.textContent).toContain("需要你拍板：可交付放行：修复公开仓持续集成故障");
+    expect(root.querySelector(".nx-rm-dock-why")?.textContent).toContain("分支已就绪");
+    expect(root.querySelector('[data-act="deny"]')?.textContent).toContain("搁置");
+    const optBtn = root.querySelector<HTMLButtonElement>('[data-act="option"][data-option="仅放预发布"]')!;
+    expect(optBtn).not.toBeNull();
+    optBtn.click();
+    await tick();
+    expect(decidedBodies[0]).toMatchObject({ choice: "answer", answer: "仅放预发布", via: "web" });
+    render(null, root);
+  });
+});

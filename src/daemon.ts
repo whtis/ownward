@@ -288,6 +288,7 @@ async function main() {
             reportKickDirty = false;
             await import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`));
             await import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`));
+            await import("./rooms/engine.ts").then((m) => m.sweepRoomTurns()).catch((e) => log(`room turns sweep: ${e}`));
           } while (reportKickDirty);
         } finally { reportKickRunning = false; }
       })();
@@ -295,7 +296,14 @@ async function main() {
     void import("./kernel/sessions/service.ts").then((m) => {
       m.onRunnerTurnTerminal((root) => { if (root === DATA) kickReports(); });
     }).catch((e) => log(`turn terminal hook: ${e}`));
-    setInterval(() => { import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`)); }, 10_000);
+    void import("./rooms/engine.ts").then(async (m) => {
+      const { notifyWorkChanged } = await import("./work-items.ts");
+      m.onRoomEvent(() => notifyWorkChanged("room"));
+    }).catch((e) => log(`room event hook: ${e}`));
+    setInterval(() => {
+      import("./assistant.ts").then((m) => m.sweepAssistantReports()).catch((e) => log(`assistant reports: ${e}`));
+      import("./rooms/engine.ts").then((m) => m.sweepRoomTurns()).catch((e) => log(`room turns sweep: ${e}`));
+    }, 10_000);
   }
   if (cfg.assistant?.lark?.enabled === true) {
     void import("./assistant.ts").then(async (m) => {

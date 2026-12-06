@@ -44,6 +44,8 @@
 | `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude / Antigravity（agy 须在 `session-updated.commands` 里宣告了 `compact`）后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；每轮巡检（120s）最多发 2 个（主会话优先、其余最近活动的优先），不齐射；发送失败不锁死同一占用、过冷却期会重试；`/compact` 维护轮不改写 `endedAt` / `exitCode`、不触发 `flight` 与 `harvest`。上下文只认 request 级**正值** usage（Magpie 等兼容网关 assistant 帧报 0、`message_delta` 才给真值，adapter 会补采；agy 的 `/compact` 那一轮不报占用、成功发 `compact_ok` 清零）。只在轮次之间生效——单轮内部的上下文增长靠引擎自己的压缩。0 关闭；`engine.autoCompact=false` 也关 |
 | `providers.agy.mcpServers` | `[]` | agy acp 在 `session/new` / `session/resume` 时**同步**预加载的额外 stdio MCP：`[{name, command, args, env}]`（`env` 可写对象或 `[{name,value}]`；保留名 `ownward` 不许占）。用途：agy 插件 MCP（如 agy-fast）在 ACP 冷启时异步加载、第一轮工具表里没有（2026-12-01 实测：首轮 NONE、第二轮才出现）。名字写成插件注册时的同名（agy-fast 是 `agy-fast_fast`，工具名才是 `mcp_agy-fast_fast_*`，插件随后加载也不会重复注册）；`command` 写绝对路径（launchd 的 PATH 不含 nvm）|
 | `providers.agy.idleTtlMs` | `1200000` | 空闲的 `agy acp` 常驻进程（连同它拉起的 MCP 子进程）多久没活动就回收，`nativeRef` 保留，下一句自动 `session/resume`（多 2–6 秒冷启）。0 = 不回收 |
+| `providers.pi.enabled` | `false` | 启用 pi（`@earendil-works/pi-coding-agent`）作为可派发引擎。opt-in 默认关闭；支持流式输出、续聊、中断、会话内 `set-options` 与 `--fork`，不支持沙箱/审批/额外目录/图片入参与主会话 MCP 编排 |
+| `providers.pi.command` | `["pi"]` | pi 启动命令（argv）。launchd 的 PATH 不含 npm-global / nvm，建议写绝对路径 |
 | `dispatch.worktreeRoot` | `~/.ownward-worktrees` | bg 编码任务的隔离 worktree 存放处 |
 | `dispatch.autoRole` | `true` | 人派的任务（工作台 / 手机 / `own work`）缺省由角色接：按目录匹配这个 git 仓库的项目 Owner，没有就自动建（vault `<scope>/roles/owner-<项目>/`），它的记忆（角色原则 + 项目 README/决策/近期工作日志）随首条消息带给 agent；跨几个项目时派发弹窗问要不要建跨项目角色；主目录不是仓库（`~/workspace` 这类）时按任务描述匹配「领域角色」（角色页「新建领域角色」，管没有仓库的那类活，拿不准就让人手选）。默认一个仓库一个 Owner，有几个模块也不拆；只有领域没分开的历史单体仓库才拆：`POST /api/roles/domain` 建一个 `dirs` 指向仓库的领域角色，派到这个仓库时先按描述匹配它，其余归 Owner。`false` 关闭；单次派发选「不用角色」或 `own work --no-role` |
 | `dispatch.autoApprove` | 关 / `main master release release/*` | 审批策略（`src/approval-policy.ts`）：任务在自己工作区里读、改、跑测试、提交、推分支、开 PR、合 integration 都由 Kernel 自动放行，只有推 / 合进 `protectedBranches`、打 tag、发 release、部署、`own stage promote`、发飞书消息、碰工作区外面、凭据路径（如 Python `dotenv_values(".env")`；`source .env` 只加载不打印，放行）才弹审批卡，卡上写明为什么。判成要问人的是硬门，必须逐次确认，不能「记住」；只有策略未判定时规则才可能自动放行。每次自动放行记审计（`by: policy`）。会话切到「全部放行」时 CLI 不再走审批通道，这些门也就不在了 |
@@ -53,7 +55,7 @@
 | `approval.oneAtATime` | `true` | 请求坞同一件事同时只显示一个待处理请求，其余排队；`false` 时同一件事的请求一起列出 |
 | `share` | `~/.ownward/share` / `link` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，生成不可猜测的高熵链接 `https://<workbenchUrl>/share/<token>`；HTML 强制加无 `allow-same-origin` 的沙箱 CSP 隔离同源 Cookie；`defaultVisibility` 可选 `link`（免登随机链接）或 `auth`（需登录令牌）；`defaultExpireDays` 为 0 表示永久，支持工作台 `DELETE /api/shares/:token` 手动撤销 |
 | `gitHygiene` | 开 / 每日 `23:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；按状态指纹去重冷却（默认 3 天），含 P1 时自动生成 Share HTML 清单并经飞书卡片（`quietExempt` 不受 23:00 静默时段误吞）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
-| `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉。主会话（Ownward 主会话、角色主会话）也看：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡。|
+| `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
 | `activeEngine` | 跟随默认 | Web 侧栏底部选择全局默认引擎、模型及思考深度。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
 | `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「AI 引擎 → 派发默认值」可编辑，描述留空=开「待命会话」进会话再说。model/effort 留空 = 跟随各 CLI 自己的配置（Claude 读 `~/.claude/settings.json`，Codex 读 `~/.codex/config.toml` 顶层 `model`），弹窗「默认」会标出落到哪个 |
@@ -74,14 +76,12 @@
 
 Ownward 启动 Codex Provider 时为项目指令预留 128 KiB。本机 Codex 配置顶层的 `project_doc_max_bytes` 达到或超过该值时沿用配置；原生终端直接运行 Codex 使用自身的预算。
 
-思考深度按 Provider/模型校验：Claude 支持 `low/medium/high/xhigh/max`，CodeBuddy 多一档 `minimal`——两家的档位
-都解析各自 `--help` 的 `--effort` 一行；CodeBuddy 的型号表也解析 `--help` 里的「Currently supported」（只在
-`providers.codebuddy.enabled` 时探测）；Claude 的型号 = 别名 `fable/opus/sonnet/haiku` + `~/.claude.json` 里服务端
-下发的 `additionalModelOptionsCache`（`claude --help` 不列型号）。Codex 的型号表与
-各型号支持的深度**直接读 CLI 的官方缓存** `~/.codex/models_cache.json`（`codex` 每次启动都会从后端刷新，
-TUI 的 `/model` 菜单画的就是它；`/api/providers/catalog` 把它下发给客户端）。缓存缺失/损坏时退回
-`src/codex-catalog.ts` 里的内置快照（2026-09-05：`gpt-6-astra`/`gpt-5.6-sol`/`gpt-5.6-terra` 到 `ultra`，
-`gpt-5.6-luna` 到 `max`，`gpt-5.5`、`gpt-5.3-codex-spark` 到 `xhigh`）。新型号上线不用改代码，跑一次 `codex` 即可。
+思考深度与模型目录统一由各家 CLI 动态拉取（`/api/providers/catalog`，支持 `?refresh=1` 强制刷新，默认缓存 6 小时，前后端不再硬编码写死具体模型清单）：
+- **Claude Code**：档位与别名解析 `claude --help`，自定义与账号扩展型号读取 `~/.claude.json`（`additionalModelOptionsCache`）及 `~/.claude/settings.json`（`modelPicker.options`、`availableModels`、`model`、`effortLevel`）；
+- **Codex**：优先实时执行 `codex debug models` 拉取当前完整模型清单与各模型思考深度，失败时回落 `$CODEX_HOME/config.toml` 的 `model_catalog_json` 与 `$CODEX_HOME/models_cache.json`；
+- **Antigravity (`agy`)**：实时执行 `agy models` 拉取模型族与思考深度，读取 `~/.gemini/antigravity-cli/settings.json` 的默认项（仅在 `providers.agy.enabled` 开启时探测）；
+- **CodeBuddy**：解析 `codebuddy --help` 的 `Currently supported` 与 `--effort` 档位，读取 `~/.codebuddy/settings.json`（仅在 `providers.codebuddy.enabled` 开启时探测）；
+- **pi**：实时执行 `pi --list-models` 解析 `provider/model` 型号、`thinking` / `images` 能力，读取 `~/.pi/agent/settings.json` 的默认项；支持 `off/minimal/low/medium/high/xhigh/max` 七档思考深度（`thinking=false` 的型号仅放行 `off`；仅在 `providers.pi.enabled` 开启时探测）。
 Codex 的「Fast」（`service_tier = "priority"`，更快但额度消耗更高）目前跟随你的 `~/.codex/config.toml`，Ownward 不单独下发。
 Claude Code 的 Fast mode 在 headless 下要 `--settings '{"fastMode":true}'` 才允许开启，且订阅未开 extra usage 的账号
 会被服务端拒（init 帧 `fast_mode_disabled_reason=extra_usage_disabled`），Ownward 暂不暴露开关。

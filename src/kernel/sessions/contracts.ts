@@ -29,7 +29,10 @@ export interface KernelSessionState {
   backend: SessionProviderId; providerId: SessionProviderId; control: AgentControl;
   resume: { id: string; tool: string; cmd: string } | null;
   queued?: unknown[]; plan?: unknown[]; tokens?: unknown; model?: string; effort?: string; commands?: string[];
-  ctxTokens?: number; ctxWindow?: number; lastActivityAt?: number; fullAccess?: boolean;
+  ctxTokens?: number; ctxWindow?: number; lastActivityAt?: number;
+  /** 当前活跃轮次的实际启动时刻（epoch ms，由 Runner started 事件投影，轮次结束后清空） */
+  turnStartedAt?: number;
+  fullAccess?: boolean;
   /** 主线程已答完、挂着等后台子代理汇报（看门狗不能当卡住打断，打断会连后台任务一起停掉） */
   awaitingBackground?: boolean;
   /** 会话审批档位（kernel/approval）：ask = 策略能答的策略答、其余问人；never = 每条都问人；all-access = CLI 级全部放行（同 fullAccess） */

@@ -2,6 +2,7 @@ package ai.ownward.app.data
 
 import ai.ownward.app.ui.tr
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 
@@ -117,6 +118,7 @@ data class LarkChat(
     val mode: String = "",
     val target_type: String = "",
     val last_text: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val last_ts: Long = 0,
     val last_sender: String = "",
     val unread: Int = 0,
@@ -211,6 +213,7 @@ data class RecentSession(
     val mode: String = "",
     val status: String = "",
     val startedAt: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val lastAt: Long = 0, // epoch ms
     val msgs: Int = 0,
     val userMsgs: Int = 0,
@@ -253,20 +256,64 @@ data class PendingPerm(
     val brief: String = "",
     val remember: RememberHint? = null,
     val decisionId: String? = null,
-    val kind: String? = null,          // tool | bash | question
+    val kind: String? = null,          // tool | bash | question | signoff
     val policy: DecisionPolicy? = null,
     val rememberLimit: String? = null, // none | session | any
     val question: String? = null,
     val options: List<AskMetaOption>? = null,
     val multiSelect: Boolean? = null,
+    val gate: String? = null,          // evolve | routine | memory | vet | other
 ) {
     val atMs: Long get() = epochMsOf(at)
 }
 
-/** 数字（毫秒）或 ISO 串 → 毫秒；解析不出是 0 */
+/** 兼容整数与浮点（如 APFS/Node stat.mtimeMs 输出的 1796375571557.461）的毫秒时间戳解析，保留 64 位整数精度。 */
+internal fun parseFlexibleEpochMs(v: JsonElement?): Long? {
+    val p = v as? kotlinx.serialization.json.JsonPrimitive ?: return null
+    if (p is kotlinx.serialization.json.JsonNull) return null
+    val raw = p.content.trim()
+    if (raw.isEmpty()) return null
+    raw.toLongOrNull()?.let { return it }
+    val d = raw.toDoubleOrNull() ?: return null
+    if (!d.isFinite()) return null
+    val floored = kotlin.math.floor(d)
+    if (floored < Long.MIN_VALUE.toDouble() || floored >= Long.MAX_VALUE.toDouble()) return null
+    return floored.toLong()
+}
+
+/** 毫秒时间戳反序列化：同时兼容整数与浮点 JSON 数字，避免遇到小数点抛 JsonDecodingException；缺省 / null 落 0。 */
+object EpochMsSerializer : kotlinx.serialization.KSerializer<Long> {
+    override val descriptor = kotlinx.serialization.descriptors.PrimitiveSerialDescriptor(
+        "EpochMs",
+        kotlinx.serialization.descriptors.PrimitiveKind.LONG,
+    )
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: Long) = encoder.encodeLong(value)
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Long {
+        val json = decoder as? kotlinx.serialization.json.JsonDecoder ?: return decoder.decodeLong()
+        return parseFlexibleEpochMs(json.decodeJsonElement()) ?: 0L
+    }
+}
+
+/** 可选毫秒时间戳反序列化：兼容整数与浮点 JSON 数字，null 落 null。 */
+object NullableEpochMsSerializer : kotlinx.serialization.KSerializer<Long?> {
+    private val inner = EpochMsSerializer.nullable
+    override val descriptor = inner.descriptor
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: Long?) = inner.serialize(encoder, value)
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Long? {
+        val json = decoder as? kotlinx.serialization.json.JsonDecoder ?: return inner.deserialize(decoder)
+        return parseFlexibleEpochMs(json.decodeJsonElement())
+    }
+}
+
+/** 数字（毫秒，兼容整数与浮点）或 ISO 串 → 毫秒；解析不出是 0 */
 fun epochMsOf(v: JsonElement?): Long {
+    parseFlexibleEpochMs(v)?.let { return it }
     val p = v as? kotlinx.serialization.json.JsonPrimitive ?: return 0
-    if (!p.isString) return p.content.toDoubleOrNull()?.toLong() ?: 0
+    if (!p.isString) return 0
     return runCatching { java.time.OffsetDateTime.parse(p.content).toInstant().toEpochMilli() }
         .recoverCatching { java.time.Instant.parse(p.content).toEpochMilli() }
         .getOrDefault(0)
@@ -309,6 +356,9 @@ data class Decision(
     val state: String = "",    // pending | decided | expired
     val requestedAt: String = "",
     val outcome: DecisionOutcome? = null,
+    val origin: String? = null, // runner | action
+    val actionId: String? = null, // signoff 背后的 Action id
+    val gate: String? = null, // evolve | routine | memory | vet | other
     /** 派生字段（服务端 rememberLimitOf，2026-11 起 /api/decisions 与 SSE 都带）：none | session | any；老 daemon 不下发 = null */
     val rememberLimit: String? = null,
     /** 派生字段（2026-11 起，服务端一处算）：question/signoff → false；rememberLimit=session 或命令任一段命中风险键表（git push / sudo / rm -rf …）→ true。老 daemon 不下发 = null，胶囊条退回只看 rememberLimit */
@@ -379,6 +429,7 @@ data class WorkItem(
     val pending: Int = 0,
     val nodes: List<WorkNode> = emptyList(),
     val conclusion: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val lastAt: Long = 0,
     val startedAt: String? = null,
     val links: WorkLinks = WorkLinks(),
@@ -540,6 +591,16 @@ data class AssistantMsg(
     val askUser: AssistantAskUser? = null,
     /** 你这句是在回答哪张 ask_user 卡 */
     val answers: AskUserAnswers? = null,
+    /** 由 Shift 定时任务主动冒泡到主助手的元数据（仅异常/告警/自动暂停或显式 main 模式写入） */
+    val shift: AssistantShiftMeta? = null,
+)
+
+@Serializable
+data class AssistantShiftMeta(
+    val jobId: String = "",
+    val jobName: String? = null,
+    val taskId: String? = null,
+    val status: String? = null,
 )
 
 // ---- ask_user 卡（src/ask-ledger.ts；web/src/types.ts AssistantAskUser 同形） ----
@@ -689,6 +750,7 @@ data class AgentState(
     // provider init 帧回报的 slash_commands（输入框 / 补全用）；codex 之类不回报时为空表
     val commands: List<String> = emptyList(),
     val ctxTokens: Long? = null,
+    @Serializable(with = EpochMsSerializer::class)
     val lastActivityAt: Long = 0,
     // Runner 不可达时服务端仍回 200 但标 stale——不显示会让人对着过期快照以为 agent 还在干活
     val stale: Boolean = false,
@@ -784,6 +846,7 @@ data class ObservedSession(
     val project: String = "",
     val title: String = "",
     val firstUser: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val mtime: Long = 0, // epoch ms
     val active: Boolean = false, // 2 分钟内有写入 = 正被别的端驱动，此时不能接管
     val kind: String? = null,
@@ -997,6 +1060,7 @@ data class RoleSessionItem(
     val providerId: String? = null,
     val status: String = "",
     val startedAt: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val lastAt: Long = 0,
     val msgs: Int = 0,
     val last: String = "",
@@ -1011,6 +1075,7 @@ data class RoleSessionSummary(
     val total: Int = 0,
     val running: Int = 0,
     val pending: Int = 0,
+    @Serializable(with = EpochMsSerializer::class)
     val lastAt: Long = 0,
     val last: String = "",
     val mainTaskId: String? = null,
@@ -1135,6 +1200,7 @@ data class VaultSearchHit(
     val path: String = "",
     val name: String = "",
     val dir: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val mtime: Long = 0,
     val matches: List<VaultLineHit> = emptyList(),
 )
@@ -1153,6 +1219,7 @@ data class VaultFileResponse(
     val ok: Boolean = false,
     val msg: String = "",
     val text: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val mtime: Long = 0,
 )
 
@@ -1174,6 +1241,7 @@ data class VaultPrefsResponse(
 data class VaultSaveResponse(
     val ok: Boolean = false,
     val msg: String = "",
+    @Serializable(with = EpochMsSerializer::class)
     val mtime: Long = 0,
     val code: String? = null,
 )
@@ -1206,6 +1274,7 @@ data class ActiveEngineResponse(
 data class ShiftScheduleSpec(
     val kind: String = "cron",
     val at: String? = null,
+    @Serializable(with = NullableEpochMsSerializer::class)
     val everyMs: Long? = null,
     val expr: String? = null,
     val tz: String? = null,
@@ -1213,9 +1282,12 @@ data class ShiftScheduleSpec(
 
 @Serializable
 data class ShiftRuntimeStateSpec(
+    @Serializable(with = NullableEpochMsSerializer::class)
     val nextRunAtMs: Long? = null,
+    @Serializable(with = NullableEpochMsSerializer::class)
     val runningAtMs: Long? = null,
     val runningTaskId: String? = null,
+    @Serializable(with = NullableEpochMsSerializer::class)
     val lastRunAtMs: Long? = null,
     val lastStatus: String? = null,
     val lastError: String? = null,

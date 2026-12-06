@@ -70,6 +70,7 @@ func engineLabel(_ mode: String, backend: String? = nil, providerId: String? = n
     if mode.hasPrefix("codex") { return "codex" }
     if mode.hasPrefix("codebuddy") { return "codebuddy" }
     if mode.hasPrefix("agy") { return "agy" }
+    if mode.hasPrefix("pi") { return "pi" }
     return "claude"
 }
 

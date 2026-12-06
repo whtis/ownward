@@ -440,7 +440,11 @@ struct SessionDrawerSheet: View {
         ForEach(Array(store.decided.enumerated()), id: \.offset) { _, d in
             let o = outcomeText(d)
             VStack(alignment: .leading, spacing: 1) {
-                Text(pendingSentence(d).replacingOccurrences(of: tr("需要你批准 ", "Approve "), with: "")).font(.owBodyS).lineLimit(1)
+                let summary = pendingSentence(d)
+                    .replacingOccurrences(of: tr("需要你批准 ", "Approve "), with: "")
+                    .replacingOccurrences(of: tr("等你回答：", "Waiting for your answer: "), with: "")
+                    .replacingOccurrences(of: tr("等你拍板：", "Waiting for your sign-off: "), with: "")
+                Text(summary).font(.owBodyS).lineLimit(1)
                 Text([o.by, o.what, TimeFormat.ago(iso: d.outcome?.at ?? d.requestedAt)].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
             }

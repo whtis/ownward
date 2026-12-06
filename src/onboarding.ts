@@ -292,7 +292,8 @@ export async function scanOnboardingState(welcome = false) {
     }
     bucket.sessions.push(s);
     bucket.providers.add(s.provider);
-    if (s.mtime > bucket.lastActiveAt) bucket.lastActiveAt = s.mtime;
+    const mtime = Math.floor(s.mtime);
+    if (mtime > bucket.lastActiveAt) bucket.lastActiveAt = mtime;
     const cleanTitle = String(s.title || "").replace(/\s+/g, " ").trim();
     if (cleanTitle && !cleanTitle.startsWith("(") && bucket.titles.length < 3 && !bucket.titles.includes(cleanTitle)) {
       bucket.titles.push(cleanTitle.slice(0, 48));
@@ -605,7 +606,7 @@ async function runImport(ledger: ImportLedger, opts: ImportOptions) {
     const selected = sessions.filter((s) => (s.identity === undefined ? deps.identityOf(s.cwd) : s.identity)?.root === id.root);
     indexImportedSessions(deps.dataDir(), selected.map((s) => ({
       id: s.id, kind: s.provider, projectDir: id.root, cwd: s.cwd, title: s.title,
-      mtime: s.mtime, size: s.size ?? 0, firstUser: s.firstUser ?? "", project: s.project || basename(s.cwd), active: false,
+      mtime: Math.floor(s.mtime), size: s.size ?? 0, firstUser: s.firstUser ?? "", project: s.project || basename(s.cwd), active: false,
     })));
     const first = !ledger.prepared.includes(id.root);
     if (first) ledger.prepared.push(id.root);

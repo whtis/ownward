@@ -27,6 +27,7 @@ export interface DetectedClisInput {
   claude?: { id?: string; installed: boolean; bin?: string | null };
   codex?: { id?: string; installed: boolean; bin?: string | null };
   codebuddy?: { id?: string; installed: boolean; bin?: string | null };
+  pi?: { id?: string; installed: boolean; bin?: string | null };
   installedProviders?: readonly string[];
   recommendedProvider?: string;
 }
@@ -64,6 +65,7 @@ function isCliAvailable(
   if (provider === "claude") return detected.claude ? detected.claude.installed : false;
   if (provider === "codex") return detected.codex ? detected.codex.installed : false;
   if (provider === "codebuddy") return detected.codebuddy ? detected.codebuddy.installed : false;
+  if (provider === "pi") return detected.pi ? detected.pi.installed : false;
   return true;
 }
 
@@ -72,12 +74,14 @@ function pickInstalledCli(detected?: DetectedClisInput | null): RoleProviderId |
   if (isValidProvider(detected.recommendedProvider) && isCliAvailable(detected.recommendedProvider, detected)) {
     return detected.recommendedProvider;
   }
+  // probeInstalledClis 已按 enabled 门过滤出 installedProviders；显式传入（含空数组）时绝不绕过 opt-in 开关去兜底选用未启用的 pi/codebuddy
   if (Array.isArray(detected.installedProviders)) {
     for (const p of detected.installedProviders) {
       if (isValidProvider(p) && isCliAvailable(p, detected)) return p;
     }
+    return undefined;
   }
-  for (const p of ["agy", "claude", "codex", "codebuddy"] as const) {
+  for (const p of ["agy", "claude", "codex", "codebuddy", "pi"] as const) {
     if (detected[p]?.installed) return p;
   }
   return undefined;

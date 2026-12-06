@@ -1,6 +1,6 @@
 import { createHash } from "crypto";
 import { describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isolatedEnv, prepareRoot } from "../test/daemon-fixture.ts";
@@ -478,6 +478,123 @@ else:
       });
     } finally {
       rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("GitHub Actions 外部 CI 工作流契约", () => {
+  test("所有外部 CI workflow 均为合法 YAML 且不再引用已弃用的 Node 20 action 主版本", () => {
+    const dir = join(REPO_ROOT, ".github", "workflows");
+    const files = readdirSync(dir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml")).sort();
+    expect(files.length).toBeGreaterThanOrEqual(4);
+
+    const deprecatedActionRe = /^actions\/(?:checkout@v[1-4]|configure-pages@v[1-5]|upload-pages-artifact@v[1-3]|deploy-pages@v[1-4]|upload-artifact@v[1-4]|download-artifact@v[1-4])(?:$|\b)/;
+    for (const file of files) {
+      const raw = readFileSync(join(dir, file), "utf8");
+      const doc = Bun.YAML.parse(raw) as { jobs?: Record<string, { steps?: Array<{ uses?: string }> }> };
+      expect(doc && typeof doc === "object", `${file} YAML parse failed`).toBe(true);
+      expect(doc.jobs && typeof doc.jobs === "object", `${file} missing jobs`).toBe(true);
+      for (const [jobId, job] of Object.entries(doc.jobs ?? {})) {
+        for (const step of job.steps ?? []) {
+          if (typeof step.uses === "string") {
+            expect(deprecatedActionRe.test(step.uses), `${file}:${jobId} uses deprecated Node 20 action ${step.uses}`).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  test("pages.yml 将上传与部署拆分为 build/deploy 两个独立 job，避免同 job 竞态并等待 artifact 元数据可见", () => {
+    const raw = readFileSync(join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
+    const doc = Bun.YAML.parse(raw) as {
+      permissions?: Record<string, string>;
+      concurrency?: { group?: string; "cancel-in-progress"?: boolean };
+      jobs?: Record<string, {
+        needs?: string | string[];
+        environment?: unknown;
+        steps?: Array<{ name?: string; uses?: string; run?: string }>;
+      }>;
+    };
+
+    expect(doc.permissions).toMatchObject({
+      contents: "read",
+      actions: "read",
+      pages: "write",
+      "id-token": "write",
+    });
+    expect(doc.concurrency?.["cancel-in-progress"]).toBe(false);
+
+    const buildJob = doc.jobs?.build;
+    const deployJob = doc.jobs?.deploy;
+    expect(buildJob).toBeDefined();
+    expect(deployJob).toBeDefined();
+
+    const buildUses = (buildJob?.steps ?? []).map((s) => s.uses).filter(Boolean);
+    expect(buildUses.some((u) => u?.startsWith("actions/upload-pages-artifact@v5"))).toBe(true);
+    expect(buildUses.some((u) => u?.startsWith("actions/deploy-pages@"))).toBe(false);
+
+    const deployNeeds = Array.isArray(deployJob?.needs) ? deployJob?.needs : [deployJob?.needs];
+    expect(deployNeeds).toContain("build");
+    // 保留无 environment 约束，避免 release tag 事件被 main-only github-pages 环境规则拦截
+    expect(deployJob?.environment).toBeUndefined();
+
+    const deploySteps = deployJob?.steps ?? [];
+    const waitStep = deploySteps.find((s) => s.name === "Wait for github-pages artifact metadata");
+    const deployStep = deploySteps.find((s) => s.uses?.startsWith("actions/deploy-pages@v5"));
+    expect(waitStep?.run).toBeTruthy();
+    expect(deployStep).toBeDefined();
+    expect(deploySteps.indexOf(waitStep!)).toBeLessThan(deploySteps.indexOf(deployStep!));
+
+    const work = mkdtempSync(join(tmpdir(), "ownward-pages-wait-"));
+    try {
+      const binDir = join(work, "bin");
+      mkdirSync(binDir, { recursive: true });
+      const countFile = join(work, "calls.txt");
+      const fakeSleep = join(binDir, "sleep");
+      writeFileSync(fakeSleep, "#!/usr/bin/env bash\nexit 0\n");
+      chmodSync(fakeSleep, 0o755);
+
+      const fakeGh = join(binDir, "gh");
+      writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env bash
+set -euo pipefail
+n=$(($(cat "${countFile}" 2>/dev/null || echo 0) + 1))
+echo "$n" > "${countFile}"
+if [ "\${MODE:-retry}" = "retry" ] && [ "$n" -ge 2 ]; then
+  echo 1
+else
+  echo 0
+fi
+`,
+      );
+      chmodSync(fakeGh, 0o755);
+
+      const baseEnv = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: "whtis/ownward",
+        GITHUB_RUN_ID: "47400551671",
+      };
+
+      const retryProc = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", waitStep!.run!], {
+        cwd: work,
+        env: { ...baseEnv, MODE: "retry" },
+      });
+      expect(retryProc.exitCode, retryProc.stderr.toString()).toBe(0);
+      expect(retryProc.stdout.toString()).toContain("attempt=2");
+      expect(readFileSync(countFile, "utf8").trim()).toBe("2");
+
+      writeFileSync(countFile, "0");
+      const fallbackProc = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", waitStep!.run!], {
+        cwd: work,
+        env: { ...baseEnv, MODE: "empty" },
+      });
+      expect(fallbackProc.exitCode, fallbackProc.stderr.toString()).toBe(0);
+      expect(fallbackProc.stdout.toString()).toContain("::warning::");
+      expect(readFileSync(countFile, "utf8").trim()).toBe("10");
+    } finally {
+      rmSync(work, { recursive: true, force: true });
     }
   });
 });

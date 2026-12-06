@@ -105,6 +105,21 @@ describe("V4 动态引擎路由器 resolveEngineSpec", () => {
     expect(res.model).toBeUndefined();
     expect(res.degradedNote).toContain("未安装");
   });
+
+  test("未显式启用的 opt-in 引擎（如 pi）即使本机装了二进制也不会被 autoCli 自动选中", () => {
+    const res = resolveEngineSpec({
+      detectedClis: {
+        pi: { id: "pi", installed: true, bin: "/usr/local/bin/pi" },
+        claude: { id: "claude", installed: false, bin: null },
+        codex: { id: "codex", installed: false, bin: null },
+        agy: { id: "agy", installed: false, bin: null },
+        installedProviders: [],
+        recommendedProvider: null,
+      },
+    });
+    expect(res.providerId).toBe("claude");
+    expect(res.source).toBe("fallback");
+  });
 });
 
 describe("cleanStaleRoleEngines 清洗 vault 失效引擎配置", () => {

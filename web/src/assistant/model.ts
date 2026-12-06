@@ -258,6 +258,15 @@ export function threadTaskIds(g: Pick<ThreadInput, "items">): string[] {
   return [...ids];
 }
 
+/** Shift 定时异常/告警卡关联的最近执行任务 ID（用于直达例行执行会话，不计入主助手派发未读结论） */
+export function threadShiftTaskId(g: Pick<ThreadInput, "items">): string {
+  for (let i = g.items.length - 1; i >= 0; i--) {
+    const tid = g.items[i]?.shift?.taskId;
+    if (tid) return tid;
+  }
+  return "";
+}
+
 /** 方案 B 双栏 Bento 分组与排序：待拍板/异常/进行中/未读新结论/未收口置顶，已手动收口（archived）归入已收口分组 */
 export function splitBentoThreads(
   threads: readonly Thread[],

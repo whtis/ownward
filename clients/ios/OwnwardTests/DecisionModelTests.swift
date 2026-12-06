@@ -111,6 +111,7 @@ struct DecisionModelTests {
     // MARK: 卡片内容
     @Test func 类别兜底_提问读投影的选项与多选_老形状兜底() throws {
         #expect(pendingKind(PendingPerm(requestId: "r", toolName: "AskUserQuestion")) == "question")
+        #expect(pendingKind(PendingPerm(requestId: "r", toolName: "拍板", kind: "signoff")) == "signoff")
         #expect(pendingKind(PendingPerm(requestId: "r", toolName: "Bash", kind: "tool")) == "bash")
         #expect(pendingKind(PendingPerm(requestId: "r", toolName: "Edit", kind: "tool")) == "tool")
         let p: PendingPerm = try json(#"{"requestId":"r","question":"走哪边？","options":[{"label":"左","description":"近"}],"multiSelect":true,"input":{"questions":[{"question":"旧","options":[]}]}}"#)
@@ -118,6 +119,17 @@ struct DecisionModelTests {
         let old: PendingPerm = try json(#"{"requestId":"r","brief":"x","input":{"questions":[{"question":"旧问句","options":[{"label":"A"}]}]}}"#)
         #expect(questionOf(old) == QuestionView(question: "旧问句", options: [AskOption(label: "A", description: "")], multiSelect: false))
         #expect(multiAnswer(["A", "C"]) == "A、C")
+        let so = PendingPerm(requestId: "action:deliver:t1", toolName: "拍板", brief: "可交付放行：修 CI", decisionId: "t1:action:deliver:t1", kind: "signoff", rememberLimit: "none",
+                             question: "分支已就绪\n摘要：全绿", options: [AskMetaOption(label: "预发布并上线", description: ""), AskMetaOption(label: "仅放预发布", description: "")], gate: "other")
+        #expect(signoffOf(so) == SignoffView(title: "可交付放行：修 CI", summary: "分支已就绪\n摘要：全绿", options: [AskOption(label: "预发布并上线", description: ""), AskOption(label: "仅放预发布", description: "")], gate: "other"))
+        // question 与 brief 相同时不重复展示摘要
+        let dup = PendingPerm(requestId: "action:a", brief: "同一句", kind: "signoff", question: "同一句")
+        #expect(signoffOf(dup).summary == "")
+        #expect(signoffNeedsConfirm(gate: "evolve", option: "上线", options: [AskOption(label: "上线", description: ""), AskOption(label: "不上线", description: "")]))
+        #expect(!signoffNeedsConfirm(gate: "evolve", option: "不上线", options: [AskOption(label: "上线", description: ""), AskOption(label: "不上线", description: "")]))
+        #expect(!signoffNeedsConfirm(gate: "other", option: "预发布并上线", options: [AskOption(label: "预发布并上线", description: "")]))
+        #expect(signoffConfirmMessage("evolve")?.contains("重启 daemon") == true)
+        #expect(signoffConfirmMessage("other") == nil)
     }
 
     // 会话 DTO 的真实形状（对着 bun scripts/dev-web.ts 的 seed 抓的）
@@ -199,6 +211,7 @@ struct DecisionModelTests {
         #expect(pendingSentence(try dec(command: "find data/releases -maxdepth 2 -type l -name node_modules -delete", brief: "")) == "需要你批准 Bash: find data/releases -maxdepth 2 -type…")
         #expect(pendingSentence(try dec(kind: "tool", toolName: "WebFetch", command: nil, brief: "WebFetch: https://x.invalid")) == "需要你批准 WebFetch: https://x.invalid")
         #expect(pendingSentence(try dec(kind: "question", toolName: "AskUserQuestion", command: nil, brief: "", question: "空号率的分母用哪个？")) == "等你回答：空号率的分母用哪个？")
+        #expect(pendingSentence(try dec(kind: "signoff", toolName: "拍板", command: nil, brief: "可交付放行：修复公开仓持续集成故障", question: "分支已就绪", verdict: nil)) == "等你拍板：可交付放行：修复公开仓持续集成故障")
         #expect(pendingSentence(nil) == "")
     }
 
@@ -233,6 +246,8 @@ struct DecisionModelTests {
         ("question", "ask", "none", nil, false),    // 提问要选项，没法一键
         ("question", "ask", "any", false, false),
         ("question", nil, "none", nil, false),
+        ("signoff", "ask", "any", false, false),    // 拍板永远不能一键批准，必须打开选选项
+        ("signoff", nil, "none", false, false),
     ]
 
     @Test func 胶囊条一键批准的判定表() {
@@ -278,6 +293,23 @@ struct DecisionModelTests {
         let q = pendingPerm(try dec(kind: "question", toolName: "AskUserQuestion", command: nil, brief: "", question: "走哪边？", verdict: nil), rememberLimit: nil)
         #expect(questionOf(q).question == "走哪边？")
         #expect(q.input == nil)
+        let sd: Decision = try json(#"{"id":"t1:action:deliver:t1","taskId":"t1","sessionId":"t1","requestId":"action:deliver:t1","kind":"signoff","origin":"action","actionId":"deliver:t1","gate":"evolve","subject":{"toolName":"拍板","brief":"可交付放行","question":"分支就绪","options":[{"label":"预发布并上线"},{"label":"暂不发布"}]},"policy":null,"state":"pending","requestedAt":"\#(AT)","rememberLimit":"none","risky":false}"#)
+        let sp = pendingPerm(sd, rememberLimit: sd.rememberLimit)
+        #expect(pendingKind(sp) == "signoff")
+        #expect(sp.gate == "evolve")
+        #expect(signoffOf(sp).options.map(\.label) == ["预发布并上线", "暂不发布"])
+    }
+
+    @Test func 会话底部队列合并拍板并按时间去重排序() throws {
+        let runnerPerm = PendingPerm(requestId: "r1", toolName: "Bash", at: 1_793_786_405_000, brief: "Bash: ls", decisionId: "t1:r1", kind: "bash")
+        let s1: Decision = try json(#"{"id":"t1:action:deliver:t1","taskId":"t1","sessionId":"t1","requestId":"action:deliver:t1","kind":"signoff","subject":{"toolName":"拍板","brief":"可交付放行","question":"已就绪","options":[{"label":"预发布并上线"}]},"state":"pending","requestedAt":"2026-11-04T10:00:00.000Z","rememberLimit":"none"}"#)
+        let otherTask: Decision = try json(#"{"id":"t2:action:deliver:t2","taskId":"t2","sessionId":"t2","requestId":"action:deliver:t2","kind":"signoff","subject":{"toolName":"拍板","brief":"别的任务"},"state":"pending","requestedAt":"2026-11-04T09:59:00.000Z"}"#)
+        let settled: Decision = try json(#"{"id":"t1:action:old","taskId":"t1","sessionId":"t1","requestId":"action:old","kind":"signoff","subject":{"toolName":"拍板","brief":"已处理"},"state":"decided","requestedAt":"2026-11-04T09:58:00.000Z"}"#)
+        // 重复传入同条 signoff（例如 ApprovalCenter + store.pendingSignoffs 合并）会去重，且按 at 升序排在 runnerPerm 前面
+        let merged = mergeTaskPending(sessionPending: [runnerPerm], decisions: [s1, s1, otherTask, settled], taskId: "t1")
+        #expect(merged.map(\.requestId) == ["action:deliver:t1", "r1"])
+        #expect(pendingKind(merged[0]) == "signoff")
+        #expect(merged[0].rememberLimit == "none")
     }
 
     // MARK: M4 胶囊条 / 审批卡的读屏文案（iOS 独有的一列：安卓同名函数在 ui/DecisionModel.kt 时对表）
@@ -285,12 +317,14 @@ struct DecisionModelTests {
     @Test func 胶囊条文案与读屏value() {
         #expect(capsuleHeadline(count: 1, isQuestion: true) == "agent 在等你回答")
         #expect(capsuleHeadline(count: 1, isQuestion: false) == "1 个等你审批")
+        #expect(capsuleHeadline(count: 1, kind: "signoff") == "1 个等你拍板")
         #expect(capsuleHeadline(count: 3, isQuestion: true) == "3 个等你处理")
         #expect(capsuleAccessibilityValue(count: 3, first: "需要你批准 Bash: ls") == "3 个等你，最早的：需要你批准 Bash: ls")
         #expect(capsuleAccessibilityValue(count: 1, first: "") == "1 个等你")
     }
 
     @Test(.lang(.en)) func 胶囊条文案英文() {
+        #expect(capsuleHeadline(count: 1, kind: "signoff") == "1 sign-off waiting for you")
         #expect(capsuleHeadline(count: 2, isQuestion: false) == "2 waiting for you")
         #expect(capsuleAccessibilityValue(count: 2, first: "Approve Bash: ls") == "2 waiting, earliest: Approve Bash: ls")
     }
@@ -303,10 +337,16 @@ struct DecisionModelTests {
         #expect(allowAccessibilityHint(remember: "session", options: none) == "只允许这一次")   // 禁用的档不算数
         #expect(denyAccessibilityHint(reason: "  ") == "拒绝这一次操作")
         #expect(denyAccessibilityHint(reason: "别推 master") == "拒绝，并把理由告诉 agent")
+        #expect(signoffSubmitAccessibilityHint(selected: "") == "请先选一个选项再提交")
+        #expect(signoffSubmitAccessibilityHint(selected: "预发布并上线") == "按所选「预发布并上线」提交拍板决定")
+        #expect(signoffShelveAccessibilityHint(reason: "") == "暂不拍板，收起这张卡")
+        #expect(signoffShelveAccessibilityHint(reason: "等 CI") == "搁置这张卡，并把理由告诉 agent")
     }
 
     @Test(.lang(.en)) func 允许拒绝的读屏提示英文() {
         #expect(allowAccessibilityHint(remember: "window", options: rememberOptions("any")) == "Allows it and remembers: for 2 hours")
         #expect(denyAccessibilityHint(reason: "") == "Denies this action")
+        #expect(signoffSubmitAccessibilityHint(selected: "Ship") == "Submits your sign-off choice: Ship")
+        #expect(signoffShelveAccessibilityHint(reason: "") == "Shelves this sign-off card for now")
     }
 }

@@ -138,7 +138,7 @@ if [ "$BOOT_OK" = 1 ]; then
   for ep in "" "?tab=today&item=x&view=chat" "index.html" "?tab=tasks&session=x"; do
     if curl -sf "http://127.0.0.1:$PORT/$ep" 2>/dev/null | grep -q 'src="/main.js"'; then ok "/$ep 是前端壳"; else bad "/$ep 没回壳"; fi
   done
-  for ep in "main.js" "boot.js" "main.css" "style.css" "i18n-en.js" "i18n.js" "manifest.webmanifest" "icon.svg"; do
+  for ep in "main.js" "boot.js" "main.css" "style.css" "i18n-en.js" "i18n.js" "manifest.webmanifest" "icon.svg" "favicon.ico" "apple-touch-icon.png" "icon-192.png" "icon-512.png"; do
     if curl -sf "http://127.0.0.1:$PORT/$ep" >/dev/null 2>&1; then ok "$ep"; else bad "$ep"; fi
   done
   PRE1=$(grep -o 'rel="modulepreload" href="/[^"]*"' web/dist/index.html | head -1 | sed 's#.*href="/##; s#"$##')

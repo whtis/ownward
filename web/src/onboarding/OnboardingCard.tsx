@@ -13,7 +13,7 @@ import { toast } from "../state/toast.ts";
 export type OnboardingDepth = "roles-only" | "distill" | "full";
 
 export interface OnboardingCli {
-  id: "agy" | "claude" | "codex" | "codebuddy";
+  id: "agy" | "claude" | "codex" | "codebuddy" | "pi";
   label: string;
   installed: boolean;
   bin: string | null;

@@ -8,13 +8,17 @@ export type ImportedSession = CcSessionMeta & { kind: "claude" | "codex" | "agy"
 
 export function readImportedSessions(root = DATA): ImportedSession[] {
   const file = join(root, "onboarding-sessions.json");
-  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  if (!existsSync(file)) return [];
+  const list = JSON.parse(readFileSync(file, "utf8")) as ImportedSession[];
+  return list.map((s) => (typeof s.mtime === "number" && Number.isFinite(s.mtime) ? { ...s, mtime: Math.floor(s.mtime) } : s));
 }
 
 export function indexImportedSessions(root: string, sessions: ImportedSession[]) {
   if (!sessions.length) return;
   const rows = new Map(readImportedSessions(root).map((s) => [s.id, s]));
-  for (const session of sessions) rows.set(session.id, session);
+  for (const session of sessions) {
+    rows.set(session.id, typeof session.mtime === "number" && Number.isFinite(session.mtime) ? { ...session, mtime: Math.floor(session.mtime) } : session);
+  }
   mkdirSync(root, { recursive: true });
   writeFileAtomic(join(root, "onboarding-sessions.json"), JSON.stringify([...rows.values()]), { mode: 0o600 });
 }

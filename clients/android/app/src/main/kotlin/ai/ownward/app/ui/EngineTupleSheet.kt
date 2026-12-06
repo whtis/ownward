@@ -108,10 +108,13 @@ fun EngineTupleSheet(
             }
         )
     }
+    var catalogLoaded by remember { mutableStateOf(false) }
     var catalogModels by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogEfforts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var catalogHandoffModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var catalogDisplayNames by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
     var codexEffortsByModel by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-    var agyEffortsByModel by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
+    var modelEffortsByProvider by remember { mutableStateOf<Map<String, Map<String, List<String>>>>(emptyMap()) }
     var enabledProviders by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var saving by remember { mutableStateOf(false) }
     var confirmUnknown by remember { mutableStateOf(false) }
@@ -128,51 +131,76 @@ fun EngineTupleSheet(
 
             val mMap = mutableMapOf<String, List<String>>()
             val eMap = mutableMapOf<String, List<String>>()
-            val agyMap = mutableMapOf<String, List<String>>()
-            for (p in listOf("claude", "codebuddy", "agy")) {
+            val hMap = mutableMapOf<String, String>()
+            val dMap = mutableMapOf<String, Map<String, String>>()
+            val meMap = mutableMapOf<String, Map<String, List<String>>>()
+            for (p in listOf("claude", "codebuddy", "agy", "pi")) {
                 val sec = root[p] as? JsonObject ?: continue
                 (sec["models"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty) }
-                    ?.takeIf { it.isNotEmpty() }?.let { mMap[p] = it }
+                    ?.let { mMap[p] = it }
                 (sec["efforts"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty) }
                     ?.takeIf { it.isNotEmpty() }?.let { eMap[p] = it }
-                if (p == "agy") {
-                    (sec["modelEfforts"] as? JsonObject)?.forEach { (mKey, arrVal) ->
-                        (arrVal as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.let { agyMap[mKey] = it }
+                (sec["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap[p] = it }
+                (sec["modelEfforts"] as? JsonObject)?.let { obj ->
+                    val inner = mutableMapOf<String, List<String>>()
+                    obj.forEach { (mKey, arrVal) ->
+                        (arrVal as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.let { inner[mKey] = it }
                     }
+                    meMap[p] = inner
+                }
+                (sec["modelInfo"] as? JsonObject)?.let { obj ->
+                    val names = mutableMapOf<String, String>()
+                    obj.forEach { (mKey, infoVal) ->
+                        ((infoVal as? JsonObject)?.get("displayName") as? JsonPrimitive)?.content
+                            ?.takeIf(String::isNotEmpty)?.let { names[mKey] = it }
+                    }
+                    dMap[p] = names
                 }
             }
             val cdxMap = mutableMapOf<String, List<String>>()
-            val cdxModels = (root["codex"] as? JsonObject)?.get("models") as? JsonArray
+            val cdxNames = mutableMapOf<String, String>()
+            val cdxObj = root["codex"] as? JsonObject
+            val cdxModels = cdxObj?.get("models") as? JsonArray
             val slugs = mutableListOf<String>()
             cdxModels?.forEach { item ->
                 val obj = item as? JsonObject ?: return@forEach
                 val slug = (obj["slug"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty) ?: return@forEach
                 slugs += slug
+                (obj["displayName"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cdxNames[slug] = it }
                 (obj["efforts"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.let { cdxMap[slug] = it }
             }
-            if (slugs.isNotEmpty()) mMap["codex"] = slugs
+            if (cdxObj != null) {
+                mMap["codex"] = slugs
+                dMap["codex"] = cdxNames
+                (cdxObj["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap["codex"] = it }
+            }
             catalogModels = mMap
             catalogEfforts = eMap
+            catalogHandoffModels = hMap
+            catalogDisplayNames = dMap
             codexEffortsByModel = cdxMap
-            agyEffortsByModel = agyMap
+            modelEffortsByProvider = meMap
+            catalogLoaded = true
         }
     }
 
     fun modelsFor(p: String): List<String> {
         if (p.isEmpty()) return emptyList()
-        val dyn = catalogModels[p].orEmpty()
-        val fb = workProviderModels(p, catalogModels)
-        return (dyn + fb).filter { it.isNotEmpty() }.distinct()
+        val base = if (catalogLoaded) catalogModels[p].orEmpty() else workProviderModels(p, catalogModels)
+        val extra = if (model.isNotEmpty() && p == provider && model !in base) listOf(model) else emptyList()
+        return (extra + base).filter { it.isNotEmpty() }.distinct()
     }
+
+    fun displayNameFor(p: String, m: String): String = catalogDisplayNames[p]?.get(m) ?: m
 
     fun effortsFor(p: String, m: String): List<String> {
         if (p.isEmpty()) return emptyList()
         if (p == "codex") {
-            val effM = m.ifEmpty { workProviderDefaultModel("codex") }
-            return codexEffortsByModel[effM]?.takeIf { it.isNotEmpty() } ?: workProviderEfforts("codex", effM)
+            val effM = m.ifEmpty { catalogModels["codex"]?.firstOrNull() ?: workProviderDefaultModel("codex") }
+            return codexEffortsByModel[effM] ?: if (catalogLoaded) emptyList() else workProviderEfforts("codex", effM)
         }
-        if (p == "agy" && m.isNotEmpty()) {
-            agyEffortsByModel[m]?.takeIf { it.isNotEmpty() }?.let { return it }
+        if (m.isNotEmpty()) {
+            modelEffortsByProvider[p]?.get(m)?.let { return it }
         }
         return catalogEfforts[p]?.takeIf { it.isNotEmpty() } ?: workProviderEfforts(p, m)
     }
@@ -197,6 +225,9 @@ fun EngineTupleSheet(
         if (enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isDraft && currentSessionProvider == "codebuddy")) {
             add("codebuddy" to "CodeBuddy")
         }
+        if (enabledProviders["pi"] == true || provider == "pi" || (!isDraft && currentSessionProvider == "pi")) {
+            add("pi" to "pi")
+        }
     }
 
     fun selectProvider(next: String) {
@@ -211,7 +242,7 @@ fun EngineTupleSheet(
             effort = sessionState.effort.orEmpty()
         } else {
             val mList = modelsFor(next)
-            val defM = workProviderHandoffModel(next)
+            val defM = catalogHandoffModels[next] ?: workProviderHandoffModel(next)
             model = if (defM in mList) defM else (mList.firstOrNull() ?: defM)
             val eList = effortsFor(next, model)
             effort = if ("medium" in eList) "medium" else (eList.firstOrNull() ?: "medium")
@@ -304,7 +335,7 @@ fun EngineTupleSheet(
                     Text(tr("2. 模型 (Model)", "2. Model"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.Surface1, modifier = Modifier.fillMaxWidth()) {
                         Column {
-                            val allModels = if (allowEmptyModelEffort) listOf("" to tr("默认模型（跟随 CLI）", "Default model (CLI)")) + models.map { it to it } else models.map { it to it }
+                            val allModels = if (allowEmptyModelEffort) listOf("" to tr("默认模型（跟随 CLI）", "Default model (CLI)")) + models.map { it to displayNameFor(provider, it) } else models.map { it to displayNameFor(provider, it) }
                             allModels.forEach { (v, lbl) ->
                                 val selected = model == v
                                 Row(

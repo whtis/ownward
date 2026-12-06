@@ -11,9 +11,22 @@ func isTaskClass(_ id: String) -> Bool { id.hasPrefix("perm:") || id.hasPrefix("
 /// V4 已移除旧 routines 引擎：遗留的 routine:* 行动项不再进入行动卡（草稿由 /api/report-drafts 承载）
 func isLegacyRoutine(_ id: String) -> Bool { id.hasPrefix("routine:") }
 
-/// 今日页「需要你处理」的行动项：open / snoozed，去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序
-func todayActions(_ list: [ActionItem]) -> [ActionItem] {
-    let open = list.filter { ($0.state == "open" || $0.state == "snoozed") && !isTaskClass($0.id) && !isLegacyRoutine($0.id) }
+/// pending 的拍板 Decision 背后的 Action id（web today/model.ts signoffActionIds 同口径）：已在请求坞/胶囊条承载，今日行动卡不重复摆
+func signoffActionIds(_ decisions: [Decision]) -> Set<String> {
+    var ids: Set<String> = []
+    for d in decisions where d.state == "pending" && d.kind == "signoff" {
+        if let aid = d.actionId, !aid.isEmpty { ids.insert(aid) }
+        else if d.requestId.hasPrefix("action:") {
+            let tail = String(d.requestId.dropFirst("action:".count))
+            if !tail.isEmpty { ids.insert(tail) }
+        }
+    }
+    return ids
+}
+
+/// 今日页「需要你处理」的行动项：open / snoozed，去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序
+func todayActions(_ list: [ActionItem], excluding bridged: Set<String> = []) -> [ActionItem] {
+    let open = list.filter { ($0.state == "open" || $0.state == "snoozed") && !isTaskClass($0.id) && !isLegacyRoutine($0.id) && !bridged.contains($0.id) }
     // 稳定排序：Swift 的 sort 不保证稳定，带上原下标
     return open.enumerated().sorted { x, y in
         let ax = x.element.kind == "approve" ? 0 : 1, ay = y.element.kind == "approve" ? 0 : 1
@@ -165,8 +178,8 @@ func hello(_ hour: Int) -> String {
 }
 
 /// 「N 件待办」= 今日行动项（todayActions）+ 运行关注（attention 全部）+ 待审草稿。不含审批（在胶囊条 / 事项页）。
-func todayPendingCount(actions: [ActionItem], attention: [AttentionItem], pendingDrafts: Int = 0) -> Int {
-    todayActions(actions).count + attention.count + max(0, pendingDrafts)
+func todayPendingCount(actions: [ActionItem], attention: [AttentionItem], pendingDrafts: Int = 0, excluding bridged: Set<String> = []) -> Int {
+    todayActions(actions, excluding: bridged).count + attention.count + max(0, pendingDrafts)
 }
 
 /// 页头一句：没拿到数据不等于没有事——任一来源失败都不说「都处理完了」（同 web zen 的口径）

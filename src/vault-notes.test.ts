@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, ut
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  applyNotePref, buildLinkIndex, findBacklinks, joinRel, notePrefsView, readNotePrefs, resolveVaultAsset,
+  applyNotePref, buildLinkIndex, findBacklinks, intMtimeMs, joinRel, notePrefsView, readNotePrefs, resolveVaultAsset,
   compactVaultList, saveVaultNote, scanVault, searchVault, wikiTarget, writeNotePrefs, RECENT_CAP,
 } from "./vault-notes.ts";
 
@@ -151,21 +151,86 @@ describe("resolveVaultAsset", () => {
 });
 
 describe("saveVaultNote", () => {
-  test("writes when the base version still matches and reports the new mtime", () => {
+  test("writes when the base version still matches and reports the new integer mtime", () => {
     const f = put("a.md", "v1", 1_000);
-    const base = statSync(f).mtimeMs;
+    const base = intMtimeMs(statSync(f).mtimeMs);
     const r = saveVaultNote(f, "v2", base);
     expect(r.ok).toBe(true);
     expect(readFileSync(f, "utf8")).toBe("v2");
-    expect(r.ok && r.mtime).toBe(statSync(f).mtimeMs);
+    expect(r.ok && Number.isInteger(r.mtime)).toBe(true);
+    expect(r.ok && r.mtime).toBe(intMtimeMs(statSync(f).mtimeMs));
+  });
+
+  test("normalises fractional stat.mtimeMs to integer ms across scan, search, backlinks, save and HTTP routes", async () => {
+    expect(intMtimeMs(1796375571557.461)).toBe(1796375571557);
+    expect(intMtimeMs(1796375571557)).toBe(1796375571557);
+    const goals = put("memory/goals.md", "# goals\n完成研发工作\n");
+    const ref = put("daily/ref.md", "关联 [[memory/goals]]\n");
+    // 写入带亚毫秒小数的时间戳（贴近真实 APFS 场景 1796375571557.461ms）
+    utimesSync(goals, 1796375571.461, 1796375571.461);
+    utimesSync(ref, 1796375572.789, 1796375572.789);
+    const { files } = scanVault(root);
+    expect(files.every((f) => Number.isInteger(f.mtime))).toBe(true);
+    const searchRes = searchVault(files, "完成研发工作");
+    expect(searchRes.hits.length).toBe(1);
+    expect(Number.isInteger(searchRes.hits[0].mtime)).toBe(true);
+    const backlinks = findBacklinks(buildLinkIndex(files), files, files.find((f) => f.path === goals)!);
+    expect(backlinks.length).toBe(1);
+    expect(Number.isInteger(backlinks[0].mtime)).toBe(true);
+
+    // 兼容旧版客户端带回的浮点 baseMtime（同毫秒小数不误判冲突），保存后返回整数 mtime
+    const exactInt = intMtimeMs(statSync(goals).mtimeMs);
+    const savedWithFloatBase = saveVaultNote(goals, "# goals\nupdated-float\n", exactInt + 0.461);
+    expect(savedWithFloatBase.ok).toBe(true);
+    expect(savedWithFloatBase.ok && Number.isInteger(savedWithFloatBase.mtime)).toBe(true);
+
+    // 验证 /api/vault/file、/api/vault/search、/api/vault/backlinks、/api/vault/save 原始 JSON 均不含浮点 mtime
+    const dataDir = join(outside, "data"), cfgDir = join(outside, "cfg");
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ vault: { root } }));
+    utimesSync(goals, 1796375571.461, 1796375571.461);
+    const script = `
+      const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+      const call = async (path, init) => {
+        const u = new URL("http://localhost" + path);
+        const r = await handleWorkbench(new Request(u, init), u);
+        return { status: r.status, raw: await r.text() };
+      };
+      const file = await call("/api/vault/file?path=" + encodeURIComponent(${JSON.stringify(goals)}));
+      const fileJson = JSON.parse(file.raw);
+      const search = await call("/api/vault/search?q=" + encodeURIComponent("updated-float"));
+      const backlinks = await call("/api/vault/backlinks?path=" + encodeURIComponent(${JSON.stringify(goals)}));
+      const saveNew = await call("/api/vault/save", { method: "POST", body: JSON.stringify({ path: ${JSON.stringify(goals)}, content: "# goals\\nsaved-new\\n", baseMtime: fileJson.mtime }) });
+      const saveNewJson = JSON.parse(saveNew.raw);
+      const saveLegacy = await call("/api/vault/save", { method: "POST", body: JSON.stringify({ path: ${JSON.stringify(goals)}, text: "# goals\\nsaved-legacy\\n", mtime: saveNewJson.mtime }) });
+      console.log(JSON.stringify({ file, search, backlinks, saveNew, saveLegacy }));
+    `;
+    const proc = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: import.meta.dir,
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataDir, OWNWARD_CONFIG_ROOT: cfgDir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, err).toBe(0);
+    const res = JSON.parse(out.trim().split("\n").at(-1)!);
+    for (const part of [res.file, res.search, res.backlinks, res.saveNew, res.saveLegacy]) {
+      expect(part.status).toBe(200);
+      expect(part.raw).not.toMatch(/"mtime"\s*:\s*\d+\.\d+/);
+    }
+    expect(Number.isInteger(JSON.parse(res.file.raw).mtime)).toBe(true);
+    expect(Number.isInteger(JSON.parse(res.saveNew.raw).mtime)).toBe(true);
+    expect(Number.isInteger(JSON.parse(res.saveLegacy.raw).mtime)).toBe(true);
+    expect(readFileSync(goals, "utf8")).toBe("# goals\nsaved-legacy\n");
   });
 
   test("refuses to overwrite a file changed elsewhere, and reports a deleted one", () => {
     const f = put("a.md", "v1", 1_000);
-    const base = statSync(f).mtimeMs;
+    const base = intMtimeMs(statSync(f).mtimeMs);
     put("a.md", "harvest appended", 2_000);
     const r = saveVaultNote(f, "mine", base);
-    expect(r).toEqual({ ok: false, code: "VAULT_CONFLICT", mtime: statSync(f).mtimeMs });
+    expect(r).toEqual({ ok: false, code: "VAULT_CONFLICT", mtime: intMtimeMs(statSync(f).mtimeMs) });
     expect(readFileSync(f, "utf8")).toBe("harvest appended");
     expect(saveVaultNote(join(root, "gone.md"), "x", 1)).toEqual({ ok: false, code: "VAULT_GONE" });
   });

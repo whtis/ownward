@@ -10,7 +10,7 @@ const pathFor = (root: string, id: string) => join(root, "session-history", `${e
 function normalizeMessages(raw: unknown): DevMsg[] { if(!Array.isArray(raw))return[];return raw.flatMap((m:any,idx)=>{if(!m||typeof m.text!=="string")return[];const role=["user","assistant","tool","system"].includes(m.role)?m.role:m.role==="thinking"?"assistant":null;if(!role)return[];const askUser=m.askUser?normalizeAskCard(m.askUser,`hist-ask-${idx}`):null;return[{role,text:m.text,...(typeof m.name==="string"?{name:m.name}:{}),...(askUser?{askUser}:{}),ts:Number.isFinite(Date.parse(m.ts))?m.ts:new Date().toISOString()} as DevMsg];}); }
 function parse(raw: unknown): InitialHistorySnapshot {
   const x: any = raw;
-  if (!x || ![1, 2].includes(x.schemaVersion) || typeof x.sessionId !== "string" || !["claude", "codex", "codebuddy", "agy"].includes(x.providerId) || typeof x.nativeRef !== "string" || !Array.isArray(x.messages)) throw new Error("initial history schema 非法");x.messages=normalizeMessages(x.messages);
+  if (!x || ![1, 2].includes(x.schemaVersion) || typeof x.sessionId !== "string" || !["claude", "codex", "codebuddy", "agy", "pi"].includes(x.providerId) || typeof x.nativeRef !== "string" || !Array.isArray(x.messages)) throw new Error("initial history schema 非法");x.messages=normalizeMessages(x.messages);
   const markerOnly=x.messages.length>0&&x.messages.every((m:any)=>m.role==="system"&&["history","diagnostic"].includes(String(m.name||"")));
   const status = markerOnly ? "unavailable" : x.schemaVersion === 1 ? "ok" : x.status;
   if(markerOnly)x.messages=[];

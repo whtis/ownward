@@ -40,8 +40,16 @@ class PayloadDecodeTest {
         val list = decode<List<Decision>>("decisions")
         val pending = list.single { it.state == "pending" && it.kind == "bash" }
         val question = list.single { it.state == "pending" && it.kind == "question" }
+        val signoff = list.single { it.state == "pending" && it.kind == "signoff" }
         assertEquals("none", question.rememberLimit)
         assertEquals(listOf("拨打总数", "接通数"), question.subject.options?.map { it.label })
+        assertEquals("action", signoff.origin)
+        assertEquals("deliver:20261104-ctrt", signoff.actionId)
+        assertEquals("other", signoff.gate)
+        assertEquals("none", signoff.rememberLimit)
+        assertEquals(false, signoff.risky)
+        assertEquals(listOf("预发布并上线", "仅放预发布", "提交并开 PR", "暂不发布"), signoff.subject.options?.map { it.label })
+        assertTrue(ai.ownward.app.ui.signoffOf(ai.ownward.app.ui.decisionToPerm(signoff)).summary.contains("摘要："))
         val decided = list.single { it.state == "decided" }
         assertEquals("none", pending.rememberLimit)
         assertEquals("推到受保护分支 master", pending.policy?.why)
@@ -157,5 +165,71 @@ class PayloadDecodeTest {
         val rs = decode<RoleSessionsResponse>("role_sessions")
         assertTrue(rs.ok && rs.total == 3)
         assertTrue(rs.roles.any { it.activeTaskId == "20261104-ctpl" })
+    }
+
+    @Test fun `笔记与会话时间戳兼容浮点与整数 mtime`() {
+        val fileFloat = AppJson.decodeFromString<VaultFileResponse>(
+            """{"ok":true,"text":"完成研发工作\n","mtime":1796375571557.461}""",
+        )
+        assertTrue(fileFloat.ok)
+        assertEquals("完成研发工作\n", fileFloat.text)
+        assertEquals(1796375571557L, fileFloat.mtime)
+
+        val fileInt = AppJson.decodeFromString<VaultFileResponse>(
+            """{"ok":true,"text":"整数","mtime":1796375571557}""",
+        )
+        assertEquals(1796375571557L, fileInt.mtime)
+
+        val fileNull = AppJson.decodeFromString<VaultFileResponse>(
+            """{"ok":true,"text":"缺省","mtime":null}""",
+        )
+        assertEquals(0L, fileNull.mtime)
+
+        val saveFloat = AppJson.decodeFromString<VaultSaveResponse>(
+            """{"ok":true,"msg":"已保存","mtime":1796375571557.999}""",
+        )
+        assertEquals(1796375571557L, saveFloat.mtime)
+        val saveInt = AppJson.decodeFromString<VaultSaveResponse>(
+            """{"ok":false,"code":"VAULT_CONFLICT","msg":"冲突","mtime":1796375571558}""",
+        )
+        assertEquals(1796375571558L, saveInt.mtime)
+
+        val search = AppJson.decodeFromString<VaultSearchResponse>(
+            """{"ok":true,"total":2,"truncated":false,"hits":[
+                {"path":"/v/goals.md","name":"goals","dir":"memory","mtime":1796375571557.461,"matches":[{"line":1,"text":"研发"}]},
+                {"path":"/v/ok.md","name":"ok","dir":"","mtime":1796375571557,"matches":[]}
+            ]}""",
+        )
+        assertEquals(listOf(1796375571557L, 1796375571557L), search.hits.map { it.mtime })
+
+        val observed = AppJson.decodeFromString<List<ObservedSession>>(
+            """[
+                {"id":"p/1","cwd":"/repo","project":"repo","title":"a","mtime":1796375571557.461,"active":false},
+                {"id":"p/2","cwd":"/repo","project":"repo","title":"b","mtime":1796375571557,"active":true}
+            ]""",
+        )
+        assertEquals(listOf(1796375571557L, 1796375571557L), observed.map { it.mtime })
+
+        val recent = AppJson.decodeFromString<RecentSession>(
+            """{"id":"t1","lastAt":1796375571557.461}""",
+        )
+        assertEquals(1796375571557L, recent.lastAt)
+
+        val work = AppJson.decodeFromString<WorkItem>(
+            """{"id":"w1","lastAt":1796375571557.461}""",
+        )
+        assertEquals(1796375571557L, work.lastAt)
+
+        val agent = AppJson.decodeFromString<AgentState>(
+            """{"lastActivityAt":1796375571557.461}""",
+        )
+        assertEquals(1796375571557L, agent.lastActivityAt)
+
+        val shift = AppJson.decodeFromString<ShiftRuntimeStateSpec>(
+            """{"nextRunAtMs":1796375571557.461,"runningAtMs":null,"lastRunAtMs":1796375571558}""",
+        )
+        assertEquals(1796375571557L, shift.nextRunAtMs)
+        assertEquals(null, shift.runningAtMs)
+        assertEquals(1796375571558L, shift.lastRunAtMs)
     }
 }

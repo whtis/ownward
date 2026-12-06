@@ -58,9 +58,7 @@ fun ApprovalBar(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (items.size == 1) {
-                        if (first.kind == "question") tr("agent 在等你回答", "The agent is waiting for your answer") else tr("1 个等你审批", "1 approval waiting")
-                    } else tr("${items.size} 个等你审批", "${items.size} approvals waiting"),
+                    capsuleHeadline(items.size, first.kind),
                     style = MaterialTheme.typography.labelSmall,
                     color = ownwardColors.Warn,
                     fontWeight = FontWeight.Bold,
@@ -109,7 +107,7 @@ fun ApprovalBottomSheet(
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(bottom = 32.dp)) {
             Text(
-                tr("等你审批", "Waiting for your approval"),
+                tr("等你处理", "Waiting for you"),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),

@@ -5,7 +5,8 @@
 // 内容是 2026-09-05 的目录快照，别再往里手工加型号，跑一次 codex 让它自己刷新缓存。
 import { existsSync, readFileSync, statSync } from "fs";
 import { homedir } from "os";
-import { join } from "path";
+import { isAbsolute, join } from "path";
+import { MODEL_ID_RE } from "./pi-catalog.ts";
 
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export type CodexEffort = typeof CODEX_EFFORTS[number];
@@ -25,8 +26,8 @@ export interface CodexCatalogModel {
   contextWindow: number | null;
 }
 export interface CodexCatalog {
-  /** official-cache = 读到了 CLI 的缓存；builtin = 兜底快照（缓存缺失/损坏，reason 说明为什么） */
-  source: "official-cache" | "builtin";
+  /** cli-models = `codex debug models` 实时拉取；official-cache = 读到了 CLI 缓存/配置目录；builtin = 本地兜底快照；unavailable/disabled = 不可用或未启用 */
+  source: "cli-models" | "official-cache" | "builtin" | "unavailable" | "disabled";
   file: string;
   fetchedAt: string | null;
   reason?: string;
@@ -56,7 +57,7 @@ const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 
 
 /** 把官方缓存里的一条记录规整成 Ownward 认识的形状；不合法的整条丢弃（返回 null）而不是猜 */
 function normalizeModel(raw: unknown, now: number): CodexCatalogModel | null {
-  if (!plain(raw) || typeof raw.slug !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(raw.slug)) return null;
+  if (!plain(raw) || typeof raw.slug !== "string" || !MODEL_ID_RE.test(raw.slug)) return null;
   if (raw.visibility !== "list") return null;                       // hide = 内部/实验型号，TUI 也不列
   const upgrade = plain(raw.upgrade) ? raw.upgrade : null;
   const retirement = typeof upgrade?.retirement_at === "string" ? Date.parse(upgrade.retirement_at) : NaN;
@@ -87,30 +88,135 @@ export function parseCodexCatalog(text: string, file: string, now = Date.now()):
   return { source: "official-cache", file, fetchedAt: typeof raw.fetched_at === "string" ? raw.fetched_at : null, models };
 }
 
-interface CacheEntry { file: string; mtimeMs: number; size: number; checkedAt: number; catalog: CodexCatalog }
+interface CacheEntry { sig: string; checkedAt: number; catalog: CodexCatalog }
 const cache = new Map<string, CacheEntry>();
 const STAT_THROTTLE_MS = 2_000;
+const PROBE_TTL_MS = 6 * 60 * 60 * 1000;
+const PROBE_TIMEOUT_MS = 15_000;
+let probedCache: { key: string; home: string; at: number; catalog: CodexCatalog } | null = null;
+const probedInflight = new Map<string, Promise<CodexCatalog>>();
 let lastWarning = "";
-/** 读官方缓存；按 mtime/size 复用解析结果，最多每 2s stat 一次。永不抛：读不到就回内置快照并注明原因 */
+
+function resolveHomePath(raw: string, home: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return isAbsolute(trimmed) ? trimmed : join(home, trimmed);
+}
+
+/** 从 $CODEX_HOME/config.toml 解析自定义 model_catalog_json 路径（Codex CLI 官方支持项） */
+function configuredCatalogPath(home: string): { path: string; configSig: string } {
+  const cfgFile = join(home, "config.toml");
+  try {
+    if (!existsSync(cfgFile)) return { path: "", configSig: "none" };
+    const st = statSync(cfgFile);
+    const parsed = parseCodexConfigDefaults(readFileSync(cfgFile, "utf8"));
+    return { path: parsed.catalogJson ? resolveHomePath(parsed.catalogJson, home) : "", configSig: `${st.mtimeMs}:${st.size}` };
+  } catch {
+    return { path: "", configSig: "err" };
+  }
+}
+
+/** 读官方缓存（优先 config.toml 的 model_catalog_json，其次 models_cache.json）；按 mtime/size 复用解析结果，最多每 2s stat 一次。永不抛 */
 export function readCodexCatalog(options: { home?: string; now?: number } = {}): CodexCatalog {
-  const file = codexCatalogFile(options.home), now = options.now ?? Date.now(), hit = cache.get(file);
+  const home = options.home ?? codexHomeDir(), defaultFile = codexCatalogFile(home), now = options.now ?? Date.now(), hit = cache.get(home);
   if (hit && now - hit.checkedAt < STAT_THROTTLE_MS) return hit.catalog;
   let catalog: CodexCatalog;
+  let targetFile = defaultFile;
   try {
-    if (!existsSync(file)) throw new Error("文件不存在（这台机器还没跑过 codex）");
-    const st = statSync(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) { hit.checkedAt = now; return hit.catalog; }
-    catalog = parseCodexCatalog(readFileSync(file, "utf8"), file, now);
-    cache.set(file, { file, mtimeMs: st.mtimeMs, size: st.size, checkedAt: now, catalog });
+    const custom = configuredCatalogPath(home);
+    if (custom.path && existsSync(custom.path)) targetFile = custom.path;
+    if (!existsSync(targetFile)) throw new Error("文件不存在（这台机器还没跑过 codex）");
+    const st = statSync(targetFile);
+    const sig = `${custom.configSig}|${targetFile}|${st.mtimeMs}:${st.size}`;
+    if (hit && hit.sig === sig) { hit.checkedAt = now; return hit.catalog; }
+    catalog = parseCodexCatalog(readFileSync(targetFile, "utf8"), targetFile, now);
+    cache.set(home, { sig, checkedAt: now, catalog });
     return catalog;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    const warning = `${file}: ${reason}`;
+    const warning = `${targetFile}: ${reason}`;
     if (warning !== lastWarning) { lastWarning = warning; console.error(`codex-catalog: 官方模型缓存不可用，回退内置快照 — ${warning}`); }
-    catalog = { source: "builtin", file, fetchedAt: null, reason, models: BUILTIN_CODEX_CATALOG };
-    cache.set(file, { file, mtimeMs: -1, size: -1, checkedAt: now, catalog });
+    catalog = { source: "builtin", file: targetFile, fetchedAt: null, reason, models: BUILTIN_CODEX_CATALOG };
+    cache.set(home, { sig: `err:${targetFile}`, checkedAt: now, catalog });
     return catalog;
   }
+}
+
+/** 优先跑 `codex debug models` 实时从 Codex CLI 拉取模型目录（6h 缓存、支持 force 刷新），
+ *  失败再回落到 CLI 本地配置/缓存文件（model_catalog_json → models_cache.json）；两者皆不可用返回空列表而非过期硬编码型号。 */
+export function probeCodexCatalog(
+  command: readonly string[],
+  options: { enabled?: boolean; home?: string; now?: number; env?: Record<string, string | undefined>; force?: boolean } = {},
+): Promise<CodexCatalog> {
+  const home = options.home ?? codexHomeDir();
+  if (options.enabled === false) {
+    return Promise.resolve({ source: "disabled", file: codexCatalogFile(home), fetchedAt: null, reason: "providers.codex.enabled 未开启，未探测 CLI", models: [] });
+  }
+  const key = `${command.join(" ")}@${home}`, now = options.now ?? Date.now();
+  if (probedCache && probedCache.key === key && !options.force && now - probedCache.at < PROBE_TTL_MS) {
+    return Promise.resolve(probedCache.catalog);
+  }
+  const running = probedInflight.get(key);
+  if (running && !options.force) return running;
+
+  const task = (async (): Promise<CodexCatalog> => {
+    let cliReason = "";
+    try {
+      if (!command.length || !command[0]) throw new Error("命令为空");
+      const env = { ...(options.env ?? process.env), ...(options.home ? { CODEX_HOME: options.home } : {}) };
+      const proc = Bun.spawn([...command, "debug", "models"], { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, PROBE_TIMEOUT_MS);
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
+        new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
+        proc.exited,
+      ]).finally(() => clearTimeout(timer));
+      if (code !== 0) throw new Error(`退出码 ${code}${stderr.trim() ? `: ${stderr.trim().slice(0, 120)}` : ""}`);
+      const parsed = parseCodexCatalog(stdout, "codex debug models", now);
+      const live: CodexCatalog = { ...parsed, source: "cli-models", fetchedAt: parsed.fetchedAt ?? new Date(now).toISOString() };
+      probedCache = { key, home, at: now, catalog: live };
+      return live;
+    } catch (error) {
+      cliReason = error instanceof Error ? error.message : String(error);
+    }
+    const local = readCodexCatalog({ home, now: now + STAT_THROTTLE_MS + 1 });
+    if (local.source === "official-cache") {
+      probedCache = { key, home, at: now, catalog: local };
+      return local;
+    }
+    const unavailable: CodexCatalog = {
+      source: "unavailable",
+      file: local.file,
+      fetchedAt: null,
+      reason: `codex debug models 失败（${cliReason}）；${local.reason || "官方缓存不可用"}`,
+      models: [],
+    };
+    probedCache = { key, home, at: now, catalog: unavailable };
+    return unavailable;
+  })().finally(() => { if (probedInflight.get(key) === task) probedInflight.delete(key); });
+
+  probedInflight.set(key, task);
+  return task;
+}
+
+export function resetCodexCatalogCache(): void {
+  cache.clear();
+  defaultsCache.clear();
+  probedCache = null;
+  probedInflight.clear();
+  lastWarning = "";
+}
+
+/** 当前进程已拿到的实时 Codex 目录（仅当来自 CLI 或本地官方缓存时返回；否则 null） */
+export function currentCodexLiveCatalog(home?: string): CodexCatalog | null {
+  const targetHome = home ?? codexHomeDir();
+  if (probedCache && probedCache.home === targetHome && (probedCache.catalog.source === "cli-models" || probedCache.catalog.source === "official-cache")) {
+    return probedCache.catalog;
+  }
+  const local = readCodexCatalog({ home: targetHome });
+  return local.source === "official-cache" ? local : null;
 }
 
 /** Codex CLI 自己的默认型号 / 思考深度（用户在终端里 `codex` 不带参数时用的那组）。 */
@@ -119,7 +225,7 @@ export interface CodexCliDefaults { file: string; model?: string; effort?: Codex
 /** 只读 config.toml 里决定默认型号的那几个键：顶层 model / model_reasoning_effort；顶层写了 profile = "x" 时
  *  [profiles.x] 里的同名键优先（CLI 自己就是这么叠的）。别的段（[sandbox_workspace_write] 之类）里同名的键不算。
  *  不是通用 TOML 解析器：只认单行字符串值，其余一律跳过。 */
-export function parseCodexConfigDefaults(text: string): { model?: string; effort?: string } {
+export function parseCodexConfigDefaults(text: string): { model?: string; effort?: string; catalogJson?: string } {
   const top: Record<string, string> = {}, profiles: Record<string, Record<string, string>> = {};
   let section: string | null = null;
   for (const raw of text.split(/\r?\n/)) {
@@ -135,7 +241,8 @@ export function parseCodexConfigDefaults(text: string): { model?: string; effort
   }
   const profile = top.profile ? profiles[top.profile] ?? {} : {};
   const model = profile.model ?? top.model, effort = profile.model_reasoning_effort ?? top.model_reasoning_effort;
-  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+  const catalogJson = profile.model_catalog_json ?? top.model_catalog_json;
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(catalogJson ? { catalogJson } : {}) };
 }
 
 interface DefaultsEntry { mtimeMs: number; size: number; checkedAt: number; value: CodexCliDefaults }
@@ -150,7 +257,7 @@ export function readCodexCliDefaults(options: { home?: string; now?: number } = 
     const st = statSync(file);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) { hit.checkedAt = now; return hit.value; }
     const raw = parseCodexConfigDefaults(readFileSync(file, "utf8"));
-    const model = raw.model && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(raw.model) ? codexCatalogModel(raw.model, home) : undefined;
+    const model = raw.model && MODEL_ID_RE.test(raw.model) ? codexCatalogModel(raw.model, home) : undefined;
     if (model) value = { file, model: model.slug, ...(isCodexEffort(raw.effort) && model.efforts.includes(raw.effort) ? { effort: raw.effort } : {}) };
     defaultsCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, checkedAt: now, value });
   } catch {
@@ -159,8 +266,13 @@ export function readCodexCliDefaults(options: { home?: string; now?: number } = 
   return value;
 }
 
-/** 按 slug 查一条：先官方缓存，再内置快照（缓存里没有但内置有的老型号仍认，避免历史会话突然变非法） */
+/** 按 slug 查一条：先 `codex debug models` 实时探测缓存，再本地官方缓存（model_catalog_json / models_cache.json），最后内置快照兜底 */
 export function codexCatalogModel(slug: string | undefined, home?: string): CodexCatalogModel | undefined {
   if (!slug) return undefined;
-  return readCodexCatalog({ home }).models.find((m) => m.slug === slug) ?? BUILTIN_CODEX_CATALOG.find((m) => m.slug === slug);
+  const targetHome = home ?? codexHomeDir();
+  if (probedCache && probedCache.home === targetHome && probedCache.catalog.models.length) {
+    const hit = probedCache.catalog.models.find((m) => m.slug === slug);
+    if (hit) return hit;
+  }
+  return readCodexCatalog({ home: targetHome }).models.find((m) => m.slug === slug) ?? BUILTIN_CODEX_CATALOG.find((m) => m.slug === slug);
 }

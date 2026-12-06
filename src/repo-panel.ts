@@ -4,6 +4,7 @@ import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync } from "fs";
 import { join, normalize } from "path";
 import { loadTasks, updateTask } from "./dispatch.ts";
+import { resolveTaskGitBase } from "./git-base.ts";
 import { DATA, log, run } from "./util.ts";
 import { listTurns, turnDiff, type TurnDiff, type TurnSummary } from "./turn-snapshots.ts";
 
@@ -33,12 +34,13 @@ function taskCwd(id: string): { cwd: string; projectDir: string } {
 }
 
 /** 任务 diff 基线：优先派发时冻结的 startHead——agent 常自己 commit，只 diff HEAD 会把
- *  「已提交的活」全漏掉（用户看到的就是一句"工作区干净"）。startHead 失效（rebase/换仓）回退 HEAD。 */
+ *  「已提交的活」全漏掉（用户看到的就是一句"工作区干净"）。若分支合入了更新的上游默认分支则推进到 merge-base，
+ *  startHead 失效（rebase/换仓）回退 HEAD。 */
 async function diffBase(cwd: string, id: string): Promise<string> {
   const sh = loadTasks().find((x) => x.id === id)?.startHead;
   if (!sh) return "HEAD";
-  const ok = await run(["git", "-C", cwd, "merge-base", "--is-ancestor", sh, "HEAD"], { timeoutMs: 10_000 });
-  return ok.code === 0 ? sh : "HEAD";
+  const { base } = await resolveTaskGitBase(cwd, sh, (args) => run(["git", ...args], { timeoutMs: 10_000 }));
+  return base;
 }
 
 export async function repoStatus(id: string): Promise<RepoStatus> {

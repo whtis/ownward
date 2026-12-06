@@ -7,6 +7,8 @@ import type { CcSessionMeta } from "../../cc-sessions.ts";
 export function devObservationDto<T extends CcSessionMeta>(meta: T): Omit<T, "_path"> {
   const dto: any = { ...meta };
   delete dto._path;
+  // 历史持久化（onboarding-sessions.json）或底层 stat.mtimeMs 可能带小数，对外 DTO 统一规整为整数毫秒
+  if (typeof dto.mtime === "number" && Number.isFinite(dto.mtime)) dto.mtime = Math.floor(dto.mtime);
   return dto;
 }
 

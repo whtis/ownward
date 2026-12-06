@@ -21,9 +21,18 @@ const ST: AssistantState = { messages: [
 ] };
 let CUR: AssistantState = ST;
 let DECISIONS: unknown[] = [];
+const CATALOG = {
+  claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+  codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+  codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" } } },
+  pi: { label: "pi", source: "disabled", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: false },
+};
 const reply = (url: string): unknown => {
   if (url === "/api/assistant") return CUR;
   if (url === "/api/decisions") return DECISIONS;
+  if (url === "/api/providers/catalog") return CATALOG;
   if (url.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
   return { ok: true };
 };
@@ -96,7 +105,7 @@ test("方案 B 掌柜案头与 Bento 卡片：无底部常驻输入框、按钮�
   for (const b of bot) expect([...b.children].map((x) => x.className)).toEqual(["nx-cv-av assistant", "nx-cv-body"]);
   const botU1 = root.querySelector('[data-key="u1"] .nx-msg[data-role="assistant"]')!;
   const botU2 = root.querySelector('[data-key="u2"] .nx-msg[data-role="assistant"]')!;
-  expect(botU1.querySelector(".nx-cv-av")?.textContent).toBe("O");
+  expect(botU1.querySelector(".nx-cv-av img")?.getAttribute("src")).toBe("/achai.png");
   expect(botU1.querySelector(".nx-cv-body > .nx-cv-who > b")?.textContent).toBe("Ownward");
   // 派发卡紧跟在正文（markdown 渲染的 .nx-md）后面、同在包裹层里（不是 .nx-msg 的直接子元素）
   expect(botU1.querySelector(".nx-cv-body > .nx-md.nx-doc")?.textContent).toBe("交给业务运营按规则把内容写入目标飞书文档");
@@ -614,4 +623,37 @@ test("主助手 waiting=true 但暂未拿到 pending Decision 时显示降级提
     expect(root.querySelector(".nx-dock")!.textContent).toContain("/vault/README.md");
     expect(root.querySelector('[data-kind="active-turn"]')?.getAttribute("data-missing-decision")).toBeNull();
   } finally { render(null, root); root.remove(); DECISIONS = []; CUR = ST; }
+});
+
+test("Shift 定时异常/告警卡默认跨栏展开、标红显示异常原因、带直达例行会话按钮且不误显「较早的一问」", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { refreshAssistant } = await import("./store.ts");
+  const root = document.createElement("div"); document.body.appendChild(root);
+  try {
+    CUR = {
+      messages: [
+        {
+          id: "sh-err-1",
+          role: "assistant",
+          ts: "2026-12-05T02:15:00Z",
+          error: true,
+          text: "⚠️ 定时异常 · 记忆整理员（工作）\n拉取飞书文档超时",
+          shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error" },
+        },
+        ...ST.messages,
+      ],
+    };
+    await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+    await act(async () => { await refreshAssistant(); });
+    await act(async () => { await sleep(30); });
+
+    const card = root.querySelector('[data-key="sh-err-1"]')!;
+    expect(card).not.toBeNull();
+    expect(card.getAttribute("data-state")).toBe("bad");
+    expect(card.getAttribute("data-expanded")).toBe("true");
+    expect(card.textContent).not.toContain("较早的一问（已不在最近的记录里）");
+    expect(card.querySelector('.nx-alert[data-kind="error"]')?.textContent).toContain("拉取飞书文档超时");
+    expect(card.textContent).toContain("打开完整会话 ›");
+    expect(card.querySelector('[data-act="card-archive"]')).not.toBeNull();
+  } finally { render(null, root); root.remove(); CUR = ST; }
 });

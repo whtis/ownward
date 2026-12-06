@@ -90,7 +90,7 @@ function lastActive(path: string): number {
       try { newest = Math.max(newest, statSync(join(path, entry)).mtimeMs); } catch { /* 符号链接/权限：跳过 */ }
     }
   } catch { /* 读不了就用顶层 mtime */ }
-  return newest;
+  return Math.floor(newest);
 }
 
 /** 清单：worktreeRoot 下每个目录一行，带状态判断。withSize=false 时跳过 du（快路径）。 */

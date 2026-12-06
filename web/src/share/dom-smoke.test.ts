@@ -139,3 +139,50 @@ test("划选分享：只处理当前对话正文，点击保留选区并打开�
     root.remove(); outside.remove();
   }
 });
+
+test("分享图底栏品牌图标绘制新版柴犬掌柜阿柴，不再绘制旧蓝青折线图标", async () => {
+  const { drawLogo } = await import("./render.ts");
+  const fills: string[] = [];
+  const strokes: string[] = [];
+  const calls: string[] = [];
+  let currentFill = "";
+  let currentStroke = "";
+  const ctx = {
+    get fillStyle() { return currentFill; },
+    set fillStyle(v: string) { currentFill = v; },
+    get strokeStyle() { return currentStroke; },
+    set strokeStyle(v: string) { currentStroke = v; },
+    lineWidth: 1,
+    lineCap: "butt",
+    lineJoin: "miter",
+    save: () => calls.push("save"),
+    restore: () => calls.push("restore"),
+    translate: () => calls.push("translate"),
+    scale: () => calls.push("scale"),
+    beginPath: () => calls.push("beginPath"),
+    closePath: () => calls.push("closePath"),
+    moveTo: () => calls.push("moveTo"),
+    lineTo: () => calls.push("lineTo"),
+    quadraticCurveTo: () => calls.push("quadraticCurveTo"),
+    bezierCurveTo: () => calls.push("bezierCurveTo"),
+    arc: () => calls.push("arc"),
+    ellipse: () => calls.push("ellipse"),
+    fill: () => { calls.push("fill"); fills.push(currentFill); },
+    stroke: () => { calls.push("stroke"); strokes.push(currentStroke); },
+  } as unknown as CanvasRenderingContext2D;
+
+  drawLogo(ctx, 26, 100, 18);
+
+  expect(fills).not.toContain("#111720");
+  expect(fills).not.toContain("#47c7f4");
+  expect(strokes).not.toContain("#63a8ff");
+  expect(fills).toContain("#161E2A");
+  expect(fills).toContain("#E08631");
+  expect(fills).toContain("#E58D37");
+  expect(fills).toContain("#F8F4EC");
+  expect(fills).toContain("#3A3F4B");
+  expect(fills).toContain("#E5A246");
+  expect(strokes).toContain("#231F20");
+  expect(calls[0]).toBe("save");
+  expect(calls.at(-1)).toBe("restore");
+});

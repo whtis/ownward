@@ -7,7 +7,7 @@ import { buildShiftCalendarOverview } from "./calendar.ts";
 import { registerShiftTools } from "./mcp-tools.ts";
 import { routeShifts } from "./routes.ts";
 import { computeNextRunAtMs, ERROR_BACKOFF_MS, listOccurrencesInRange, MAX_CONSECUTIVE_ERRORS, validateSchedule } from "./schedule.ts";
-import { PERSISTENT_ROTATE_TOKENS, ShiftService, useShiftServiceForTest } from "./service.ts";
+import { parseShiftAlert, PERSISTENT_ROTATE_TOKENS, ShiftService, useShiftServiceForTest, type ShiftMainNoticeMeta } from "./service.ts";
 import { loadShifts, MAX_RECENT_RUNS, saveShifts } from "./store.ts";
 import { findAgentTool } from "../agent-tool-registry.ts";
 
@@ -348,5 +348,111 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       prompt: "x",
       schedule: { kind: "cron", expr: "0 2 * * *", tz: "Asia/Shanghai" },
     })).toThrow("格式不合法");
+  });
+
+  test("parseShiftAlert 精准识别显式异常协议，不误伤常规完成摘要与 SHIFT_OK", () => {
+    expect(parseShiftAlert("SHIFT_OK")).toEqual({ alert: false, body: "SHIFT_OK" });
+    expect(parseShiftAlert("已完成 2026-12-04 个人范围每日归档与待审记忆候选提炼。")).toEqual({
+      alert: false,
+      body: "已完成 2026-12-04 个人范围每日归档与待审记忆候选提炼。",
+    });
+    expect(parseShiftAlert("SHIFT_ALERT: 飞书登录态已过期，无法拉取昨日会议纪要")).toEqual({
+      alert: true,
+      body: "飞书登录态已过期，无法拉取昨日会议纪要",
+    });
+    expect(parseShiftAlert("**SHIFT_BLOCKED**：缺少目录写权限\n请人工确认授权。")).toEqual({
+      alert: true,
+      body: "缺少目录写权限\n请人工确认授权。",
+    });
+    expect(parseShiftAlert("[SHIFT_ERROR] 上游服务连续返回 503")).toEqual({
+      alert: true,
+      body: "上游服务连续返回 503",
+    });
+  });
+
+  test("announce 常规正常完成不写入主助手事项卡；仅执行失败、SHIFT_ALERT 或自动暂停才带 error 与 shift 元数据冒泡", async () => {
+    const root = makeTmp();
+    let clock = Date.parse("2026-12-05T02:15:00+08:00");
+    const mainPosts: { text: string; meta?: ShiftMainNoticeMeta }[] = [];
+    const announcements: { title: string; body: string; isError: boolean }[] = [];
+    let nextResult: { ok: boolean; summary?: string; error?: string } = {
+      ok: true,
+      summary: "已完成 **2026-12-04** 的个人范围每日归档与待审记忆候选提炼。",
+    };
+    let seq = 0;
+
+    const svc = new ShiftService({
+      root,
+      now: () => clock,
+      tasks: () => [],
+      contextTokensOf: () => 0,
+      launchIsolated: async (_job, prompt) => {
+        expect(prompt).toContain("SHIFT_ALERT:");
+        const id = `20261205-sh${++seq}`;
+        return { taskId: id, mutationId: `dispatch:${id}`, immediateResult: nextResult };
+      },
+      postMain: async (text, meta) => { mainPosts.push({ text, meta }); },
+      announce: async (title, body, isError) => { announcements.push({ title, body, isError }); },
+    });
+
+    const job = svc.create({
+      id: "private-daily-curator",
+      name: "记忆整理员（个人） | 每日个人归档与记忆候选",
+      prompt: "整理前一日个人归档",
+      schedule: { kind: "every", everyMs: 60_000, anchorMs: clock },
+      delivery: "announce",
+    });
+
+    // 1. 常规正常完成：进通知流（fyi），绝不写入主助手事项卡
+    clock += 61_000;
+    await svc.tick();
+    expect(announcements).toHaveLength(1);
+    expect(announcements[0]!.isError).toBe(false);
+    expect(mainPosts).toHaveLength(0);
+
+    // 2. 退出 0 但显式上报 SHIFT_ALERT：升级为告警通知并带 error+shift 元数据冒泡进主助手事项卡
+    nextResult = { ok: true, summary: "SHIFT_ALERT: 飞书授权已过期，无法同步今日议程。" };
+    clock += 61_000;
+    await svc.tick();
+    expect(announcements).toHaveLength(2);
+    expect(announcements[1]!.isError).toBe(true);
+    expect(mainPosts).toHaveLength(1);
+    expect(mainPosts[0]!.text).toContain("⚠️ 定时告警");
+    expect(mainPosts[0]!.text).toContain("飞书授权已过期");
+    expect(mainPosts[0]!.text).not.toContain("SHIFT_ALERT");
+    expect(mainPosts[0]!.meta).toEqual({
+      error: true,
+      shift: {
+        jobId: "private-daily-curator",
+        jobName: "记忆整理员（个人） | 每日个人归档与记忆候选",
+        taskId: "20261205-sh2",
+        status: "alert",
+      },
+    });
+
+    // 3. 执行失败：带 error+shift 元数据冒泡进主助手事项卡
+    nextResult = { ok: false, error: "CLI 连接超时" };
+    clock += 61_000;
+    await svc.tick();
+    expect(mainPosts).toHaveLength(2);
+    expect(mainPosts[1]!.text).toContain("⚠️ 定时异常");
+    expect(mainPosts[1]!.text).toContain("CLI 连接超时");
+    expect(mainPosts[1]!.meta).toMatchObject({
+      error: true,
+      shift: { jobId: "private-daily-curator", taskId: "20261205-sh3", status: "error" },
+    });
+
+    // 4. 连续失败达阈值自动暂停：必告警且带 auto_paused 冒泡进主助手事项卡
+    for (let i = 2; i <= MAX_CONSECUTIVE_ERRORS; i++) {
+      const cur = svc.get(job.id)!;
+      clock = cur.state.nextRunAtMs! + 1;
+      await svc.tick();
+    }
+    expect(svc.get(job.id)!.enabled).toBe(false);
+    expect(mainPosts.at(-1)!.text).toContain("⚠️ 定时任务已自动暂停");
+    expect(mainPosts.at(-1)!.meta).toMatchObject({
+      error: true,
+      shift: { jobId: "private-daily-curator", status: "auto_paused" },
+    });
   });
 });

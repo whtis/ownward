@@ -106,6 +106,7 @@ class DecisionModelTest {
     // ---- 卡片内容 ----
     @Test fun `kind 兜底、提问读 Decision 投影的选项与多选，老形状兜底`() {
         assertEquals("question", pendingKind(PendingPerm("r", toolName = "AskUserQuestion")))
+        assertEquals("signoff", pendingKind(PendingPerm("r", toolName = "拍板", kind = "signoff")))
         assertEquals("bash", pendingKind(PendingPerm("r", toolName = "Bash", kind = "tool")))
         assertEquals("tool", pendingKind(PendingPerm("r", toolName = "Edit", kind = "tool")))
         val legacyInput = buildJsonObject {
@@ -120,6 +121,27 @@ class DecisionModelTest {
         }
         assertEquals(QuestionView("旧问句", listOf(AskOption("A", "")), false), questionOf(PendingPerm("r", brief = "x", input = old)))
         assertEquals("A、C", multiAnswer(listOf("A", "C")))
+        val so = PendingPerm(
+            "action:deliver:t1",
+            toolName = "拍板",
+            brief = "可交付放行：修 CI",
+            decisionId = "t1:action:deliver:t1",
+            kind = "signoff",
+            rememberLimit = "none",
+            question = "分支已就绪\n摘要：全绿",
+            options = listOf(AskMetaOption("预发布并上线"), AskMetaOption("仅放预发布")),
+            gate = "other",
+        )
+        assertEquals(
+            SignoffView("可交付放行：修 CI", "分支已就绪\n摘要：全绿", listOf(AskOption("预发布并上线", ""), AskOption("仅放预发布", "")), "other"),
+            signoffOf(so),
+        )
+        assertEquals("", signoffOf(PendingPerm("action:a", brief = "同一句", kind = "signoff", question = "同一句")).summary)
+        assertTrue(signoffNeedsConfirm("evolve", "上线", listOf(AskOption("上线", ""), AskOption("不上线", ""))))
+        assertFalse(signoffNeedsConfirm("evolve", "不上线", listOf(AskOption("上线", ""), AskOption("不上线", ""))))
+        assertFalse(signoffNeedsConfirm("other", "预发布并上线", listOf(AskOption("预发布并上线", ""))))
+        assertTrue(signoffConfirmMessage("evolve")!!.contains("重启 daemon"))
+        assertEquals(null, signoffConfirmMessage("other"))
     }
 
     // ---- 会话 DTO 的真实形状（对着 bun scripts/dev-web.ts 的 seed 抓的）：at 是 ISO 串，Long 会把整份 AgentState 解挂 ----
@@ -176,6 +198,8 @@ class DecisionModelTest {
             Row("pending", "bash", null, "any", false, false),      // 策略没开：没人替你看过
             Row("pending", "question", "ask", "none", null, false), // 提问要答案，不能一键「批准」
             Row("pending", "question", "ask", "any", false, false),
+            Row("pending", "signoff", "ask", "any", false, false),  // 拍板永远不能一键批准，必须打开选选项
+            Row("pending", "signoff", null, "none", false, false),
             Row("decided", "bash", "ask", "any", null, false),      // 已经答过
             Row("expired", "bash", "ask", "any", null, false),
         )
@@ -210,7 +234,12 @@ class DecisionModelTest {
         assertEquals("需要你批准 Bash: find data/releases -maxdepth 2 -type…", pendingSentence(dec(subject = DecisionSubject("Bash", "find data/releases -maxdepth 2 -type l -name node_modules -delete", ""))))
         assertEquals("需要你批准 WebFetch: https://x.invalid", pendingSentence(dec(kind = "tool", subject = DecisionSubject("WebFetch", brief = "WebFetch: https://x.invalid"))))
         assertEquals("等你回答：空号率的分母用哪个？", pendingSentence(dec(kind = "question", subject = DecisionSubject("AskUserQuestion", brief = "", question = "空号率的分母用哪个？"))))
+        assertEquals("等你拍板：可交付放行：修复公开仓持续集成故障", pendingSentence(dec(kind = "signoff", subject = DecisionSubject("拍板", brief = "可交付放行：修复公开仓持续集成故障", question = "分支已就绪"))))
         assertEquals("", pendingSentence(null))
+        assertEquals("1 个等你拍板", capsuleHeadline(1, "signoff"))
+        assertEquals("agent 在等你回答", capsuleHeadline(1, "question"))
+        assertEquals("1 个等你审批", capsuleHeadline(1, "bash"))
+        assertEquals("3 个等你处理", capsuleHeadline(3, "signoff"))
         assertEquals(OutcomeText("策略", "允许"), outcomeText(dec("decided", DecisionOutcome("policy", "allow", at = AT))))
         assertEquals(OutcomeText("你（飞书）", "拒绝：别推"), outcomeText(dec("decided", DecisionOutcome("human", "deny", answer = "别推", at = AT, via = "lark"))))
         assertEquals("超时", outcomeText(dec("expired", DecisionOutcome("timeout", "deny", at = AT))).by)
@@ -231,5 +260,22 @@ class DecisionModelTest {
         assertEquals("t:r", perm.decisionId)
         assertEquals(listOf("session", "window", "global"), rememberOptions(perm.rememberLimit).filter { it.disabled }.map { it.value })
         assertEquals("bash", pendingKind(perm))
+
+        // 会话底部队列合并拍板并按时间去重排序
+        val runnerPerm = PendingPerm("r1", toolName = "Bash", at = kotlinx.serialization.json.JsonPrimitive("2026-11-04T10:00:05.000Z"), brief = "Bash: ls", decisionId = "t1:r1", kind = "bash")
+        val s1 = Decision(
+            id = "t1:action:deliver:t1", taskId = "t1", sessionId = "t1", requestId = "action:deliver:t1", kind = "signoff",
+            origin = "action", actionId = "deliver:t1", gate = "evolve",
+            subject = DecisionSubject("拍板", brief = "可交付放行", question = "分支已就绪", options = listOf(AskMetaOption("预发布并上线"), AskMetaOption("暂不发布"))),
+            state = "pending", requestedAt = "2026-11-04T10:00:00.000Z", rememberLimit = "none", risky = false,
+        )
+        val otherTask = s1.copy(id = "t2:action:deliver:t2", taskId = "t2", sessionId = "t2", requestId = "action:deliver:t2", requestedAt = "2026-11-04T09:59:00.000Z")
+        val settled = s1.copy(id = "t1:action:old", requestId = "action:old", state = "decided", requestedAt = "2026-11-04T09:58:00.000Z")
+        val merged = mergeTaskPending(listOf(runnerPerm), listOf(s1, s1, otherTask, settled), "t1")
+        assertEquals(listOf("action:deliver:t1", "r1"), merged.map { it.requestId })
+        assertEquals("signoff", pendingKind(merged[0]))
+        assertEquals("evolve", merged[0].gate)
+        assertEquals("none", merged[0].rememberLimit)
+        assertEquals(listOf("预发布并上线", "暂不发布"), signoffOf(merged[0]).options.map { it.label })
     }
 }

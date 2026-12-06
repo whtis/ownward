@@ -640,8 +640,12 @@ final class OwnwardClient: Sendable {
         try await get("/api/vault/search?q=" + Self.enc(query))
     }
 
+    static func vaultSaveBody(path: String, text: String, baseMtime: Int64) -> [String: JSONValue] {
+        ["path": .string(path), "content": .string(text), "baseMtime": .number(Double(baseMtime))]
+    }
+
     func vaultSave(path: String, text: String, baseMtime: Int64) async throws -> VaultSaveResponse {
-        try await post("/api/vault/save", ["path": .string(path), "text": .string(text), "mtime": .number(Double(baseMtime))])
+        try await post("/api/vault/save", Self.vaultSaveBody(path: path, text: text, baseMtime: baseMtime))
     }
 
     func activeEngine() async throws -> ActiveEngineResponse {
@@ -656,7 +660,7 @@ final class OwnwardClient: Sendable {
         let raw = try await providerCatalogRaw()
         guard case .object(let root) = raw else { return [:] }
         var out: [String: [String]] = [:]
-        for p in ["claude", "codebuddy", "agy"] {
+        for p in ["claude", "codebuddy", "agy", "pi"] {
             if case .object(let sec) = root[p], case .array(let arr) = sec["models"] {
                 let list = arr.compactMap { $0.stringValue }.filter { !$0.isEmpty }
                 if !list.isEmpty { out[p] = list }

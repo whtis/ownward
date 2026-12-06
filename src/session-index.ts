@@ -370,7 +370,7 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
         const s = JSON.parse(readFileSync(legacyFile, "utf8"));
         const messages: DevMsg[] = Array.isArray(s.messages) ? s.messages.filter((m: any) => m && typeof m.text === "string") : [];
         const summary = summarizeMessages(messages);
-        store.upsert({ key, kind: "legacy", sessionId: t.id, taskId: t.id, providerId: t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : "claude", signature: `legacy:${legacySig}`, source: legacyFile,
+        store.upsert({ key, kind: "legacy", sessionId: t.id, taskId: t.id, providerId: t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : t.mode === "pi-bg" ? "pi" : "claude", signature: `legacy:${legacySig}`, source: legacyFile,
           ...summary, lastAt: s.lastActivityAt || summary.lastAt, turn: s.turn || "", pending: ((s.pending ?? s.pendingPerms ?? []) as any[]).map((p) => ({ toolName: p?.toolName, brief: p?.brief })) }, messages);
         report.updated++; report.legacy++;
       } catch (error) { report.errors.push(`${key}: ${error instanceof Error ? error.message : error}`); }
@@ -397,7 +397,7 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
       if (!force && existing === signature) continue;
       if (existing && Date.now() - st.mtimeMs < CODEX_ROLLOUT_QUIET_MS) continue;   // 还在被写：等安静再解析
       const messages = readCodexMessages(path).messages as DevMsg[], summary = summarizeMessages(messages);
-      store.upsert({ key, kind: "codex", sessionId: `cdx:${meta.rolloutId}`, taskId: t.id, providerId: "codex", signature, source: path, ...summary, lastAt: Math.max(summary.lastAt, st.mtimeMs), turn: "", pending: [] }, messages);
+      store.upsert({ key, kind: "codex", sessionId: `cdx:${meta.rolloutId}`, taskId: t.id, providerId: "codex", signature, source: path, ...summary, lastAt: Math.max(summary.lastAt, Math.floor(st.mtimeMs)), turn: "", pending: [] }, messages);
       report.updated++; report.codex++;
       await yieldLoop();
     } catch { /* rollout 掉出最近窗口/已清理：按空壳处理，和原 recent 一致 */ }

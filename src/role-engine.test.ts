@@ -30,7 +30,9 @@ describe("roleEngineOf（批 2 模型无关·单一解析入口）", () => {
       .toEqual({ providerId: "codebuddy", model: "opus", effort: "minimal" });
     expect(roleEngineOf({ engine: "agy", model: "gemini-4-carbon", effort: "medium" }))
       .toEqual({ providerId: "agy", model: "gemini-4-carbon", effort: "medium" });
-    expect(ROLE_ENGINES).toEqual(["claude", "codex", "codebuddy", "agy"]);
+    expect(roleEngineOf({ engine: "pi", model: "demo/model-alpha", effort: "off" }))
+      .toEqual({ providerId: "pi", model: "demo/model-alpha", effort: "off" });
+    expect(ROLE_ENGINES).toEqual(["claude", "codex", "codebuddy", "agy", "pi"]);
   });
 
   // ③ 非法值必须抛清晰错误，不能静默吞掉（写入侧 roles.ts 会把它转成 Fail，见 roles.test.ts）
@@ -47,6 +49,9 @@ describe("roleEngineOf（批 2 模型无关·单一解析入口）", () => {
     expect(() => roleEngineOf({ engine: "claude", effort: "minimal" })).toThrow("claude effort 非法");
     expect(() => roleEngineOf({ engine: "codex", effort: "minimal" })).toThrow("codex effort 非法");
     expect(() => roleEngineOf({ engine: "agy", effort: "minimal" })).toThrow("agy effort 非法");
+    expect(() => roleEngineOf({ engine: "pi", effort: "ultra" })).toThrow("pi effort 非法");
+    expect(roleEngineOf({ engine: "pi", effort: "minimal" }).effort).toBe("minimal");
+    expect(roleEngineOf({ engine: "pi", effort: "off" }).effort).toBe("off");
     expect(CODEBUDDY_EFFORTS).toContain("minimal");
     expect(CLAUDE_EFFORTS).not.toContain("minimal");
     expect(CODEX_EFFORTS).not.toContain("minimal");

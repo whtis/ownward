@@ -14,8 +14,17 @@ let h: any, render: any, act: any;
 const CONF = await Bun.file(new URL("../../../config.default.json", import.meta.url)).json();
 const SCHEMA = buildSettingsSchema(CONF);
 const requests: { path: string; method: string }[] = [];
+const CATALOG = {
+  claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+  codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+  codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" } } },
+  pi: { label: "pi", source: "disabled", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: false },
+};
 const reply = (url: string): unknown => {
   if (url === "/api/turn-memory") return { receipts: [] };
+  if (url === "/api/providers/catalog") return CATALOG;
   if (url === "/api/config/schema" || url === "/api/settings/schema") return SCHEMA;
   if (url === "/api/config/effective" || url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: CONF, override: {}, provenance: {} };
   if (url === "/api/settings/operations/current") return { operation: null };
@@ -101,22 +110,25 @@ test("模型节：改派发默认引擎为 codex → 派发默认模型跟着换
   discardDraft();
   await act(async () => { navigate({ item: "models", field: null }); await sleep(10); });
   const root = await mount(h(SettingsPage, {}));
-  await until(() => at(root, "/dispatch/defaults/provider")?.querySelector("select"));
-  const sel = at(root, "/dispatch/defaults/provider")!.querySelector("select") as HTMLSelectElement;
-  expect(at(root, "/dispatch/defaults/provider")!.closest(".nx-set-panel")?.querySelector("h3")?.textContent).toBe("派发默认");
-  await act(async () => { sel.value = "codex"; sel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
-  expect(draft.value.get("/dispatch/defaults/provider")).toMatchObject({ value: "codex" });
-  expect(draft.value.get("/dispatch/defaults/model")).toMatchObject({ value: "gpt-5.6-sol" });
-  const models = [...(at(root, "/dispatch/defaults/model")!.querySelectorAll("option"))].map((o) => (o as HTMLOptionElement).value);
-  expect(models).toContain("gpt-5.6-sol");
-  expect(models).not.toContain("opus");
-  expect((at(root, "/dispatch/defaults/model")!.querySelector("select") as HTMLSelectElement).value).toBe("gpt-5.6-sol");
-  // 审批预审引擎：服务端只认 codex，下拉只给这一项（不借末段 engine 的四选项）
-  for (const d of root.querySelectorAll<HTMLDetailsElement>("details.nx-set-details")) d.open = true;
-  await until(() => at(root, "/approval/precheck/engine")?.querySelector("select"));
-  expect([...at(root, "/approval/precheck/engine")!.querySelectorAll("option")].map((o) => (o as HTMLOptionElement).value)).toEqual(["codex"]);
-  discardDraft();
-  render(null, root);
+  try {
+    await until(() => at(root, "/dispatch/defaults/provider")?.querySelector("select"));
+    const sel = at(root, "/dispatch/defaults/provider")!.querySelector("select") as HTMLSelectElement;
+    expect(at(root, "/dispatch/defaults/provider")!.closest(".nx-set-panel")?.querySelector("h3")?.textContent).toBe("派发默认");
+    await act(async () => { sel.value = "codex"; sel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
+    expect(draft.value.get("/dispatch/defaults/provider")).toMatchObject({ value: "codex" });
+    expect(draft.value.get("/dispatch/defaults/model")).toMatchObject({ value: "gpt-5.6-sol" });
+    const models = [...(at(root, "/dispatch/defaults/model")!.querySelectorAll("option"))].map((o) => (o as HTMLOptionElement).value);
+    expect(models).toContain("gpt-5.6-sol");
+    expect(models).not.toContain("opus");
+    expect((at(root, "/dispatch/defaults/model")!.querySelector("select") as HTMLSelectElement).value).toBe("gpt-5.6-sol");
+    // 审批预审引擎：服务端只认 codex，下拉只给这一项（不借末段 engine 的五选项）
+    for (const d of root.querySelectorAll<HTMLDetailsElement>("details.nx-set-details")) d.open = true;
+    await until(() => at(root, "/approval/precheck/engine")?.querySelector("select"));
+    expect([...at(root, "/approval/precheck/engine")!.querySelectorAll("option")].map((o) => (o as HTMLOptionElement).value)).toEqual(["codex"]);
+  } finally {
+    discardDraft();
+    render(null, root);
+  }
 });
 
 test("主助手节的「用的模型」只读行：点了去模型节、定位高亮主助手模型", async () => {

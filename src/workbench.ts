@@ -11,7 +11,7 @@ import { chatMeta, markRead, touchChat } from "./lark-state.ts";
 import { RESEARCH_DIR, VAULT_ROOT } from "./paths.ts";
 import { CONFIG_ROOT, DATA, ROOT, SOURCE_ROOT, cfg, expandHome, log, run, tailRead } from "./util.ts";
 import {
-  VAULT_LIST_CAP, applyNotePref, buildLinkIndex, findBacklinks, notePrefsView, readNotePrefs, resolveVaultAsset,
+  VAULT_LIST_CAP, applyNotePref, buildLinkIndex, findBacklinks, intMtimeMs, notePrefsView, readNotePrefs, resolveVaultAsset,
   saveVaultNote, scanVault, searchVault, writeNotePrefs, type LinkIndex, type VaultIndex,
   compactVaultList,
 } from "./vault-notes.ts";
@@ -123,7 +123,11 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
     const shiftTaskIds = new Set<string>();
     try {
       const { loadShifts } = await import("./shift/store.ts");
-      for (const j of loadShifts()) for (const r of j.recentRuns) if (r.taskId) shiftTaskIds.add(r.taskId);
+      for (const j of loadShifts()) {
+        if (j.state.runningTaskId) shiftTaskIds.add(j.state.runningTaskId);
+        if (j.state.persistentTaskId) shiftTaskIds.add(j.state.persistentTaskId);
+        for (const r of j.recentRuns) if (r.taskId) shiftTaskIds.add(r.taskId);
+      }
     } catch {}
     const list = tasks
       .map((t) => {
@@ -134,7 +138,7 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
         // Claude 的 /new 会轮换 native ref，但每个真实 Task 仍须单独展示；仅 Codex 接管副本去重。
         if (t.mode === "codex-bg") dk = sessionByTask.get(t.id) ?? dk;
         const provider = row?.kind === "runner" ? row.providerId : (t.mode === "codex-bg" ? "codex" : "claude");
-        const automated = !!(t.automation || t.kind === "routine" || (t as { shiftJobId?: string }).shiftJobId || shiftTaskIds.has(t.id));
+        const automated = !!(t.automation || t.kind === "routine" || t.shiftJobId || shiftTaskIds.has(t.id));
         const sRec = sessionRecByTask.get(t.id);
         const origin = classifyTaskAssistantOrigin(t, { automated, sessionSource: sRec?.source, sessionFork: sRec?.fork }, originCtx);
         return { id: t.id, project: t.project, title: t.title || String(t.task || "").slice(0, 80), askTitle: workItemTitle(t, asks.get(t.id)?.ask),
@@ -503,8 +507,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const full = normalize(raw);
     if (!isWithin(VAULT_ROOT, full) || !full.endsWith(".md")) return json({ ok: false, msg: "越界" }, 403);
     if (!existsSync(full)) return json({ ok: false, msg: "不存在" }, 404);
-    // mtime 是保存时的冲突基线：客户端带着它回来存，磁盘在这之后被改过就拒绝覆盖
-    return json({ ok: true, text: readFileSync(full, "utf8"), mtime: statSync(full).mtimeMs });
+    // mtime 是保存时的冲突基线：统一取整为整数毫秒，避免浮点 mtimeMs 导致强类型移动端解码失败
+    return json({ ok: true, text: readFileSync(full, "utf8"), mtime: intMtimeMs(statSync(full).mtimeMs) });
   }
   if (p === "/api/vault/search") {
     const q = (url.searchParams.get("q") || "").trim().slice(0, 200);
@@ -669,10 +673,14 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
 
   // ---- 笔记编辑（vault 写入，路径锁死 vault 内 .md） ----
   if (req.method === "POST" && p === "/api/vault/save") {
-    const body = await req.json() as { path: string; content: string; baseMtime?: number };
+    const body = await req.json() as { path: string; content?: string; text?: string; baseMtime?: number; mtime?: number };
     const full = vaultNotePath(body.path);
     if (!full) return json({ ok: false, msg: "只允许写 vault 内的 md" }, 400);
-    const res = saveVaultNote(full, body.content ?? "", typeof body.baseMtime === "number" ? body.baseMtime : undefined);
+    // 兼容旧版移动端发 { text, mtime }，新版各端统一发 { content, baseMtime }
+    const content = typeof body.content === "string" ? body.content : typeof body.text === "string" ? body.text : null;
+    if (content === null) return json({ ok: false, msg: "内容为空" }, 400);
+    const baseMtime = typeof body.baseMtime === "number" ? body.baseMtime : typeof body.mtime === "number" ? body.mtime : undefined;
+    const res = saveVaultNote(full, content, baseMtime);
     if ("code" in res) {   // tsconfig 非 strict，布尔字面量判别收窄不了，按 code 判
       return json(res.code === "VAULT_GONE"
         ? { ...res, msg: "这篇笔记已被删除或移走" }
@@ -1143,8 +1151,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     } catch (e) { return sessionError(e); }
   }
   if(req.method==="POST"&&p==="/api/dev/handoff"){
-    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
-    if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
+    const body=await req.json().catch(()=>({})) as {id?:string;providerId?:"claude"|"codex"|"codebuddy"|"agy"|"pi";model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean};
+    if(!body.id||!body.providerId||!["claude","codex","codebuddy","agy","pi"].includes(body.providerId))return json({ok:false,msg:"缺少合法 id/providerId"},400);
     if (body.providerId !== "claude" && loadTasks().some(t => t.id === body.id && (t.kind === "role-main" || t.kind === "org-main"))) {
       // 旧移动端也用 handoff 调当前模型；同引擎在 Kernel 内走 reconfigure，沿用原会话授权。
       const { SessionRepository } = await import("./sessions/repository.ts");
@@ -1831,8 +1839,17 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: false, msg: `未知的角色接口：${req.method} ${p}` }, 404);
   }
 
-  // 派发 / 会话重配用的 Provider 能力目录：Codex 部分来自 CLI 的官方模型缓存，客户端内置表只是兜底
-  if (p === "/api/providers/catalog") return json(await (await import("./provider-catalog.ts")).providerCatalog());
+  // 派发 / 会话重配用的 Provider 能力目录：各家全部由对应 CLI 动态拉取，支持 ?refresh=1 强制刷新缓存
+  if (p === "/api/providers/catalog") {
+    const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+    return json(await (await import("./provider-catalog.ts")).providerCatalog({ force }));
+  }
+
+  // 协作室（Room）与统一一键交付路由（替代未使用的 Topic）
+  if (p === "/api/rooms" || p.startsWith("/api/rooms/") || p === "/api/dev/deliver" || /^\/api\/tasks\/[^/]+\/upgrade-room$/.test(p)) {
+    const roomRes = await (await import("./rooms/routes.ts")).handleRoomRoutes(req, url);
+    if (roomRes) return roomRes;
+  }
 
   return null;
 }

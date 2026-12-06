@@ -4,7 +4,7 @@ import { dirname, join } from "path";
 import { ensureApiToken } from "../api-token.ts";
 import { canonicalConnectorOverlay } from "../connector-config.ts";
 import { ROLE_ENGINES } from "../role-engine.ts";
-import { effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair } from "../session-options.ts";
+import { effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair, isPiEffort, isPiModelEffortPair } from "../session-options.ts";
 import { CONFIG_ROOT, DATA, envConfigOverlayFile, ROOT, mergeDeep, reloadConfig, writeFileAtomic } from "../util.ts";
 import { probeInstalledClis, type CliProbeSnapshot } from "./cli-probe.ts";
 import { OBJECT_LEAF_PATHS, buildSettingsSchema, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
@@ -165,6 +165,10 @@ function validateEnginePair(prefix: string, spec: { provider?: unknown; model?: 
     if (effort && (!isAgyEffort(effort) || !isAgyModelEffortPair(model || undefined, effort))) {
       issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "Antigravity 模型与思考深度组合不受支持" });
     }
+  } else if (provider === "pi") {
+    if (effort && (!isPiEffort(effort) || !isPiModelEffortPair(model || undefined, effort))) {
+      issues.push({ path: `${prefix}/effort`, code: "VALUE", message: "pi 模型与思考深度组合不受支持" });
+    }
   } else if ((provider === "claude" || provider === "codebuddy") && effort && !effortsForProvider(provider).some((e) => e === effort)) {
     issues.push({ path: `${prefix}/effort`, code: "VALUE", message: `${provider} 思考深度不受支持` });
   }
@@ -184,7 +188,7 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
   if (path === "/dispatch/defaults/permission" && value !== "" && value !== "safe" && value !== "bypass") {
     issues.push({ path, code: "VALUE", message: "默认权限只能是 safe 或 bypass" });
   }
-  if (/\/(?:intervalMin|pollMin|maxBatch|watchSec)$/.test(path) && (value as number) < 0) issues.push({ path, code: "VALUE", message: "不能小于 0" });
+  if (/\/(?:intervalMin|pollMin|maxBatch|watchSec|maxTurnMinutes)$/.test(path) && (value as number) < 0) issues.push({ path, code: "VALUE", message: "不能小于 0" });
   if (path === "/engine/compactThreshold" && ((value as number) <= 0 || (value as number) > 1)) issues.push({ path, code: "VALUE", message: "必须大于 0 且不超过 1" });
   if (typeof value === "string" && /\/(?:time|start|end)$/.test(path) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) issues.push({ path, code: "VALUE", message: "时间必须是 HH:mm" });
   if (path === "/timezone" && typeof value === "string" && value !== "auto" && value !== "") { try { new Intl.DateTimeFormat("en", { timeZone: value }); } catch { issues.push({ path, code: "VALUE", message: "无效时区" }); } }

@@ -3,6 +3,7 @@ package ai.ownward.app.ui
 import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.AssistantUpload
+import ai.ownward.app.data.Decision
 import ai.ownward.app.data.DevMessagesResult
 import ai.ownward.app.data.DevMsg
 import ai.ownward.app.data.ImageEncoder
@@ -118,6 +119,7 @@ fun TaskDetailScreen(
     threadIndex: Int? = null,
     initialView: String? = null,
     focusRequestId: String? = null,
+    approvalCenter: ApprovalCenter? = null,
 ) {
     // 进程内缓存热启动：重进会话首帧秒出，不闪白屏
     val cached = remember(taskId) { SessionSnapshotCache.get(taskId) }
@@ -130,6 +132,7 @@ fun TaskDetailScreen(
     var allowFullAccess by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var phases by remember(taskId) { mutableStateOf(mapOf<String, CardPhase>()) }
+    var localSignoffs by remember(taskId) { mutableStateOf<List<Decision>>(emptyList()) }
     var usage by remember { mutableStateOf<ProvidersUsage?>(null) }
     var usageAt by remember { mutableStateOf(0L) }
 
@@ -163,7 +166,9 @@ fun TaskDetailScreen(
 
     // 分段与扁平化主流：只在消息 / 状态变化时算一次，绝不在 LazyColumn item 里重算
     val running = state?.turn == "running"
-    val pendingList = state?.pending.orEmpty()
+    val pendingList = remember(state?.pending, approvalCenter?.items, localSignoffs, taskId) {
+        mergeTaskPending(state?.pending.orEmpty(), (approvalCenter?.items.orEmpty()) + localSignoffs, taskId)
+    }
     val segs = remember(state?.messages, running, pendingList.size) {
         val msgs = state?.messages.orEmpty()
         val paused = running && (pendingList.isNotEmpty() || bgWaiting(msgs, state?.turn))
@@ -195,8 +200,27 @@ fun TaskDetailScreen(
     }
     val recentErrors = remember(segs) { latestErrors(segs) }
 
+    suspend fun refreshSignoffs() {
+        runCatching { client.decisions("pending", taskId = taskId) }.onSuccess { list ->
+            localSignoffs = list.filter { it.state == "pending" && it.kind == "signoff" }
+        }
+    }
+
+    fun applyDecisionEvent(data: String) {
+        val d = runCatching { ai.ownward.app.data.AppJson.decodeFromString<Decision>(data) }.getOrNull() ?: return
+        if (d.id.isEmpty()) return
+        if (d.state == "pending" && d.kind == "signoff" && (d.taskId == taskId || d.sessionId == taskId)) {
+            localSignoffs = localSignoffs.filterNot { it.id == d.id } + d
+        } else {
+            localSignoffs = localSignoffs.filterNot { it.id == d.id }
+        }
+    }
+
     LaunchedEffect(Unit) {
         runCatching { client.state() }.onSuccess { allowFullAccess = it.allowFullAccess; timezone = it.timezone }
+    }
+    LaunchedEffect(taskId) {
+        refreshSignoffs()
     }
 
     suspend fun refreshDetail() {
@@ -258,7 +282,10 @@ fun TaskDetailScreen(
         while (true) {
             try {
                 client.events().collect { (ev, data) ->
-                    if (ev == "decision" && decisionConcerns(data, taskId)) refresh(force = true)
+                    if (ev == "decision" && decisionConcerns(data, taskId)) {
+                        applyDecisionEvent(data)
+                        refresh(force = true)
+                    }
                     if (ev == "work") {
                         val card = runCatching { ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.WorkItemsPayload>(data) }
                             .getOrNull()?.items?.firstOrNull { it.id == cardId }
@@ -436,9 +463,17 @@ fun TaskDetailScreen(
             } catch (e: Exception) {
                 CardEvent.Fail(0, null, e.message ?: "", null, now)
             }
-            phases = phases + (key to nextPhase(phases[key] ?: started, ev))
+            val next = nextPhase(phases[key] ?: started, ev)
+            phases = phases + (key to next)
+            if (next is CardPhase.Settled) {
+                perm.decisionId?.takeIf { it.isNotEmpty() }?.let { id ->
+                    localSignoffs = localSignoffs.filterNot { it.id == id }
+                    approvalCenter?.markSettled(id)
+                }
+            }
             etag = null
             refresh(force = true)
+            refreshSignoffs()
         }
     }
 

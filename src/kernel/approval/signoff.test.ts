@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ApprovalService, DecisionError, type SignoffActionPort } from "./service.ts";
+import { noticeService } from "./notices.ts";
 import { foldDecisions, judge, rememberLimitOf, validateDecide, withRememberLimit } from "./decision.ts";
 import { bridgeable, gateOf, settleFromAction, signoffFromAction, signoffId, actionIdOf, type SignoffAction } from "./signoff.ts";
 import { withSignoffs, type WorkItem } from "../../work-items.ts";
@@ -30,7 +31,7 @@ function rig(actions: SignoffAction[], opts: { chooseStatus?: number } = {}) {
   };
   let t = Date.parse("2026-11-04T09:00:00Z");
   const svc = new ApprovalService(root, { actions: port, sessionOfTask: (id) => `sess-${id}`, now: () => (t += 1000), onPending: () => {}, phone: { async send() { return { ok: false }; } } });
-  return { svc, chosen, shelved, actions };
+  return { svc, chosen, shelved, actions, root };
 }
 
 describe("拍板：范围与形状", () => {
@@ -97,12 +98,21 @@ describe("拍板：桥接、作答、两边不打架", () => {
     expect(r.svc.get(d.id)!.outcome!.note).toBeUndefined();
     await expect(r.svc.decide(d.id, { choice: "answer", answer: "全量" })).rejects.toMatchObject({ status: 409, code: "DECISION_ALREADY_SETTLED" });
   });
-  test("deny = 搁置：Action 置 dismissed，Decision decided(deny)", async () => {
+  test("deny = 搁置：Action 置 dismissed，Decision decided(deny)；可选理由记进 outcome 与 notice", async () => {
     const r = rig([action()]);
     await r.svc.syncAction(r.actions[0]!);
     const d = await r.svc.decide("t1:action:dev:pick:1", { choice: "deny" }, "web");
     expect(r.shelved).toEqual(["dev:pick:1"]);
     expect(d).toMatchObject({ state: "decided", outcome: { choice: "deny", by: "human" } });
+    expect(d.outcome?.answer).toBeUndefined();
+
+    const r2 = rig([action({ id: "deliver:t1", source: "delivery", title: "可交付放行：修复故障" })]);
+    await r2.svc.syncAction(r2.actions[0]!);
+    const d2 = await r2.svc.decide("t1:action:deliver:t1", { choice: "deny", answer: "  先等 CI 变绿  " }, "mobile");
+    expect(r2.shelved).toEqual(["deliver:t1"]);
+    expect(d2).toMatchObject({ state: "decided", outcome: { choice: "deny", by: "human", via: "mobile", answer: "先等 CI 变绿" } });
+    const notices = noticeService(r2.root).list({ taskId: "t1" });
+    expect(notices.some((n) => n.kind === "deny-reason" && n.text.includes("先等 CI 变绿"))).toBe(true);
   });
   test("扩展没收下（502）：Decision 留 pending，错误原样回", async () => {
     const r = rig([action()], { chooseStatus: 502 });

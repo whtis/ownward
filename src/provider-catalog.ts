@@ -1,41 +1,46 @@
 // Provider 能力目录：客户端派任务弹窗 / 会话重配 / 设置页共用的一份「谁有哪些模型、各支持哪些思考深度」。
-// 三家的真相来源各不相同，这里统一成一个形状：
-//   codex     → CLI 自己缓存的官方模型表（codex-catalog.ts）
-//   claude    → 内置别名 + ~/.claude.json 服务端下发的额外型号；档位解析 `claude --help`
-//   codebuddy → 型号与档位都解析 `codebuddy --help`（只在 providers.codebuddy.enabled 时探测）
-// 每家都带 source 说明来源，探测失败回退内置快照并注明 reason。web/src/new/catalog.ts 与安卓/iOS 各带一份同内容的
-// 内置表作为离线兜底，服务端这份到达后覆盖。
-import { readCodexCatalog, readCodexCliDefaults, type CodexCatalog } from "./codex-catalog.ts";
-import { claudeAdditionalModels, claudeCliDefaults, probeCliHelp } from "./cli-catalog.ts";
-import { AGY_EFFORTS, probeAgyCatalog, readAgyCliDefaults, type AgyCatalog } from "./agy-catalog.ts";
-import { CLAUDE_EFFORTS, CODEBUDDY_EFFORTS, defaultCodexModel } from "./session-options.ts";
+// 五家全部从各自 CLI 与其本地配置动态拉取，不再硬编码模型清单：
+//   codex     → `codex debug models`（实时 JSON），失败回落 `$CODEX_HOME/config.toml` 的 `model_catalog_json` 与 `models_cache.json`
+//   claude    → `claude --help`（档位与别名）+ `~/.claude.json`（additionalModelOptionsCache）+ `~/.claude/settings.json`（modelPicker / availableModels）
+//   codebuddy → `codebuddy --help`（Currently supported 与 --effort）+ `~/.codebuddy/settings.json`（仅在 enabled 时探测）
+//   agy       → `agy models`（TSV 模型族与思考深度）+ `~/.gemini/antigravity-cli/settings.json`（仅在 enabled 时探测）
+//   pi        → `pi --list-models`（provider/model 与 thinking/images）+ `~/.pi/agent/settings.json`（仅在 enabled 时探测）
+import { probeCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache, type CodexCatalog } from "./codex-catalog.ts";
+import { claudeAdditionalModels, claudeCliDefaults, claudeSettingsModels, codebuddyCliDefaults, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
+import { AGY_EFFORTS, probeAgyCatalog, readAgyCliDefaults, resetAgyCatalogCache, type AgyCatalog } from "./agy-catalog.ts";
+import { PI_EFFORTS, probePiCatalog, readPiCliDefaults, resetPiCatalogCache, type PiCatalog } from "./pi-catalog.ts";
+import { CLAUDE_EFFORTS, CODEBUDDY_EFFORTS } from "./session-options.ts";
 import { cfg } from "./util.ts";
 
 export interface StaticProviderCapability {
   label: string; models: readonly string[]; efforts: readonly string[];
   defaultModel: string; handoffModel: string; handoffEffort: string;
 }
-/** 2026-09-05 快照：`claude --model` 认的别名（fable/opus/sonnet/haiku 实测都通） */
+/** 仅保留协议层固定元信息（不含硬编码模型名，具体模型全部从 CLI 与 CLI 配置动态拉取） */
 export const CLAUDE_CAPABILITY: StaticProviderCapability = Object.freeze({
-  label: "Claude Code", models: Object.freeze(["fable", "opus", "sonnet", "haiku"]), efforts: CLAUDE_EFFORTS,
-  defaultModel: "", handoffModel: "sonnet", handoffEffort: "medium",
+  label: "Claude Code", models: Object.freeze([]), efforts: CLAUDE_EFFORTS,
+  defaultModel: "", handoffModel: "", handoffEffort: "medium",
 });
-/** 2026-09-05 快照：`codebuddy --help` 的 Currently supported 列表与 --effort 档位 */
 export const CODEBUDDY_CAPABILITY: StaticProviderCapability = Object.freeze({
-  label: "CodeBuddy",
-  models: Object.freeze(["hy3", "hy3-x", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5v-turbo", "minimax-m3-pay", "minimax-m2.7", "kimi-k3-2", "kimi-k2.7", "kimi-k2.6", "deepseek-v4-pro", "deepseek-v4-flash"]),
-  efforts: CODEBUDDY_EFFORTS, defaultModel: "", handoffModel: "hy3", handoffEffort: "medium",
+  label: "CodeBuddy", models: Object.freeze([]),
+  efforts: CODEBUDDY_EFFORTS, defaultModel: "", handoffModel: "", handoffEffort: "medium",
+});
+export const PI_CAPABILITY: StaticProviderCapability = Object.freeze({
+  label: "pi", models: Object.freeze([]),
+  efforts: PI_EFFORTS, defaultModel: "", handoffModel: "", handoffEffort: "medium",
 });
 
+export interface CliDefault { model?: string; effort?: string }
 export interface CliProviderCatalog extends StaticProviderCapability {
-  source: "cli-help" | "builtin" | "cli-help+account" | "disabled";
+  source: "cli-help" | "cli-help+account" | "cli-models" | "unavailable" | "disabled";
   reason?: string;
-  /** 型号的展示名/说明（只有能拿到的才有：Claude 的额外型号带 label/description） */
+  /** 型号的展示名/说明（Claude 的额外/modelPicker 型号、pi 的 provider/上下文等） */
   modelInfo?: Record<string, { displayName: string; description: string }>;
+  /** 可选按型号细分的思考深度（如 pi 的 thinking=false 型号仅支持 off） */
+  modelEfforts?: Record<string, readonly string[]>;
   /** 选「默认」时 CLI 自己会用的型号/档位（读 CLI 的用户配置，只用于展示；派发时不传） */
   cliDefault?: CliDefault;
 }
-export interface CliDefault { model?: string; effort?: string }
 export interface AgyProviderCatalog extends StaticProviderCapability {
   source: AgyCatalog["source"];
   reason?: string;
@@ -47,50 +52,99 @@ export interface ProviderCatalog {
   claude: CliProviderCatalog;
   codebuddy: CliProviderCatalog;
   agy: AgyProviderCatalog;
+  pi: CliProviderCatalog;
   /** 被 providers.<id>.enabled=false 关掉的引擎不该还摆在派发弹窗的下拉里——选了必然 PROVIDER_MISSING */
-  enabled: Record<"claude" | "codex" | "codebuddy" | "agy", boolean>;
+  enabled: Record<"claude" | "codex" | "codebuddy" | "agy" | "pi", boolean>;
   codex: {
     label: string; source: CodexCatalog["source"]; fetchedAt: string | null; reason?: string;
     defaultModel: string; handoffModel: string; handoffEffort: string;
-    /** ~/.codex/config.toml 里的默认型号/档位；defaultModel 已经按它解析过（没配就是 llm.codexModel / 内置默认） */
     cliDefault: CliDefault;
     models: { slug: string; displayName: string; description: string; efforts: readonly string[]; defaultEffort: string; fast: { name: string; description: string } | null; contextWindow: number | null }[];
   };
 }
 
-const providerCommand = (id: "claude-code" | "codebuddy" | "agy", fallback: string): string[] => {
+const providerCommand = (id: "claude-code" | "codex" | "codebuddy" | "agy" | "pi", fallback: string): string[] => {
   const raw = (cfg.providers as Record<string, { command?: unknown }> | undefined)?.[id]?.command;
   return Array.isArray(raw) && raw.length && raw.every((x) => typeof x === "string" && x) ? [...raw] : [fallback];
 };
-/** Claude 只信 help 里声明的档位（内置五档是快照；将来 CLI 加档位这里自动跟上），型号 = 别名 + 账号额外型号 */
-async function claudeCatalog(): Promise<CliProviderCatalog> {
-  const probe = await probeCliHelp(providerCommand("claude-code", "claude"));
+
+/** Claude：档位与别名来自 `claude --help`，自定义/账号型号来自 `~/.claude.json` 与 `~/.claude/settings.json` */
+async function claudeCatalog(force: boolean): Promise<CliProviderCatalog> {
+  if (cfg.providers?.["claude-code"]?.enabled === false) {
+    return { ...CLAUDE_CAPABILITY, source: "disabled", reason: "providers.claude-code.enabled 未开启，未探测 CLI" };
+  }
+  const probe = await probeCliHelp(providerCommand("claude-code", "claude"), { force });
   const efforts = probe.ok && probe.efforts.length ? probe.efforts : [...CLAUDE_CAPABILITY.efforts];
   const extra = claudeAdditionalModels();
-  const models = [...CLAUDE_CAPABILITY.models], modelInfo: Record<string, { displayName: string; description: string }> = {};
-  for (const item of extra) {
-    // 服务端给的是全名（claude-fable-5-1[1m]）；内置别名已覆盖的（fable）不重复列，其余按全名追加
-    const alias = CLAUDE_CAPABILITY.models.find((a) => item.value.startsWith(`claude-${a}-`) || item.value === a);
-    if (alias) { modelInfo[alias] = { displayName: item.label, description: item.description }; continue; }
-    if (!models.includes(item.value)) { models.push(item.value); modelInfo[item.value] = { displayName: item.label, description: item.description }; }
+  const settings = claudeSettingsModels();
+  const cliDefault = claudeCliDefaults();
+  const models: string[] = [];
+  const modelInfo: Record<string, { displayName: string; description: string }> = {};
+  const addModel = (slug: string, info?: { displayName: string; description: string }) => {
+    if (!models.includes(slug)) models.push(slug);
+    if (info && !modelInfo[slug]) modelInfo[slug] = info;
+  };
+  if (probe.ok) {
+    const aliases = probe.aliases.length ? [...probe.aliases] : ["opus", "sonnet", "haiku"];
+    if ((aliases.includes("opus") || aliases.includes("sonnet")) && !aliases.includes("haiku")) aliases.push("haiku");
+    for (const a of aliases) addModel(a);
   }
-  return { ...CLAUDE_CAPABILITY, models, efforts, source: probe.ok ? (extra.length ? "cli-help+account" : "cli-help") : "builtin", ...(probe.ok ? {} : { reason: probe.reason }), ...(Object.keys(modelInfo).length ? { modelInfo } : {}), cliDefault: claudeCliDefaults() };
+  for (const item of extra) {
+    // 服务端给的是全名（claude-fable-5-1[1m]）；CLI 别名已覆盖的（fable）不重复列，其余按全名追加
+    const alias = models.find((a) => item.value.startsWith(`claude-${a}-`) || item.value === a);
+    if (alias) { modelInfo[alias] = { displayName: item.label, description: item.description }; continue; }
+    addModel(item.value, { displayName: item.label, description: item.description });
+  }
+  for (const m of settings.availableModels) addModel(m);
+  for (const item of settings.pickerOptions) addModel(item.value, { displayName: item.label, description: item.description });
+
+  const hasAccountOrSettings = extra.length > 0 || settings.availableModels.length > 0 || settings.pickerOptions.length > 0;
+  const source: CliProviderCatalog["source"] = probe.ok
+    ? (hasAccountOrSettings ? "cli-help+account" : "cli-help")
+    : (models.length ? "cli-help+account" : "unavailable");
+  const handoffModel = cliDefault.model || (models.includes("sonnet") ? "sonnet" : models[0] || "");
+  return {
+    ...CLAUDE_CAPABILITY,
+    models,
+    efforts,
+    handoffModel,
+    source,
+    ...(!probe.ok ? { reason: probe.reason } : {}),
+    ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
+    cliDefault,
+  };
 }
-async function codebuddyCatalog(): Promise<CliProviderCatalog> {
-  if (cfg.providers?.codebuddy?.enabled !== true) return { ...CODEBUDDY_CAPABILITY, source: "disabled", reason: "providers.codebuddy.enabled 未开启，未探测 CLI" };
-  const probe = await probeCliHelp(providerCommand("codebuddy", "codebuddy"));
-  if (!probe.ok) return { ...CODEBUDDY_CAPABILITY, source: "builtin", reason: probe.reason };
-  return { ...CODEBUDDY_CAPABILITY, models: probe.models.length ? probe.models : CODEBUDDY_CAPABILITY.models, efforts: probe.efforts.length ? probe.efforts : CODEBUDDY_CAPABILITY.efforts, source: "cli-help" };
+
+async function codebuddyCatalog(force: boolean): Promise<CliProviderCatalog> {
+  if (cfg.providers?.codebuddy?.enabled !== true) {
+    return { ...CODEBUDDY_CAPABILITY, source: "disabled", reason: "providers.codebuddy.enabled 未开启，未探测 CLI" };
+  }
+  const probe = await probeCliHelp(providerCommand("codebuddy", "codebuddy"), { force });
+  const cliDefault = codebuddyCliDefaults();
+  if (!probe.ok) {
+    return { ...CODEBUDDY_CAPABILITY, source: "unavailable", reason: probe.reason, cliDefault };
+  }
+  const handoffModel = cliDefault.model || probe.models[0] || "";
+  return {
+    ...CODEBUDDY_CAPABILITY,
+    models: probe.models,
+    efforts: probe.efforts.length ? probe.efforts : CODEBUDDY_CAPABILITY.efforts,
+    handoffModel,
+    source: "cli-help",
+    cliDefault,
+  };
 }
-async function agyCatalog(): Promise<AgyProviderCatalog> {
-  const cat = await probeAgyCatalog(providerCommand("agy", "agy"), { enabled: cfg.providers?.agy?.enabled === true });
+
+async function agyCatalog(force: boolean): Promise<AgyProviderCatalog> {
+  const cat = await probeAgyCatalog(providerCommand("agy", "agy"), { enabled: cfg.providers?.agy?.enabled === true, force });
   const cliDefault = readAgyCliDefaults(cat.models);
+  const models = cat.models.map((m) => m.slug);
   return {
     label: "Antigravity",
-    models: cat.models.map((m) => m.slug),
+    models,
     efforts: AGY_EFFORTS,
     defaultModel: "",
-    handoffModel: "gemini-4-carbon",
+    handoffModel: cliDefault.model || models[0] || "",
     handoffEffort: "medium",
     source: cat.source,
     ...(cat.reason ? { reason: cat.reason } : {}),
@@ -99,25 +153,86 @@ async function agyCatalog(): Promise<AgyProviderCatalog> {
     modelInfo: Object.fromEntries(cat.models.map((m) => [m.slug, { displayName: m.displayName, defaultEffort: m.defaultEffort }])),
   };
 }
-export async function providerCatalog(): Promise<ProviderCatalog> {
-  const codex = readCodexCatalog(), codexCli = readCodexCliDefaults(), codexDefault = defaultCodexModel(cfg.llm?.codexModel);
-  const [claude, codebuddy, agy] = await Promise.all([claudeCatalog(), codebuddyCatalog(), agyCatalog()]);
+
+async function piCatalog(force: boolean): Promise<CliProviderCatalog> {
+  const cat: PiCatalog = await probePiCatalog(providerCommand("pi", "pi"), { enabled: cfg.providers?.pi?.enabled === true, force });
+  const cliDefault = readPiCliDefaults();
+  const models = cat.models.map((m) => m.slug);
+  const modelEfforts: Record<string, readonly string[]> = Object.fromEntries(
+    cat.models.map((m) => [m.slug, m.thinking ? [...PI_EFFORTS] : ["off"]]),
+  );
+  const modelInfo: Record<string, { displayName: string; description: string }> = Object.fromEntries(
+    cat.models.map((m) => [
+      m.slug,
+      {
+        displayName: m.displayName,
+        description: `${m.provider}${m.contextTokens ? ` · ${m.contextTokens >= 1_000_000 ? `${(m.contextTokens / 1_000_000).toFixed(m.contextTokens % 1_000_000 === 0 ? 0 : 1)}M` : `${Math.round(m.contextTokens / 1000)}K`}` : ""}`,
+      },
+    ]),
+  );
+  return {
+    ...PI_CAPABILITY,
+    models,
+    efforts: PI_EFFORTS,
+    handoffModel: cliDefault.model || models[0] || "",
+    source: cat.source,
+    ...(cat.reason ? { reason: cat.reason } : {}),
+    ...(Object.keys(modelInfo).length ? { modelInfo } : {}),
+    ...(Object.keys(modelEfforts).length ? { modelEfforts } : {}),
+    cliDefault,
+  };
+}
+
+export function resetAllProviderCatalogCaches(): void {
+  resetCliHelpCache();
+  resetCodexCatalogCache();
+  resetAgyCatalogCache();
+  resetPiCatalogCache();
+}
+
+export async function providerCatalog(options: { force?: boolean } = {}): Promise<ProviderCatalog> {
+  const force = options.force === true;
+  const codexEnabled = cfg.providers?.codex?.enabled !== false;
+  const [codex, claude, codebuddy, agy, pi] = await Promise.all([
+    probeCodexCatalog(providerCommand("codex", "codex"), { enabled: codexEnabled, force }),
+    claudeCatalog(force),
+    codebuddyCatalog(force),
+    agyCatalog(force),
+    piCatalog(force),
+  ]);
+  const codexCli = readCodexCliDefaults();
+  const codexDefault = codexCli.model || codex.models[0]?.slug || cfg.llm?.codexModel || "";
   return {
     claude,
     codebuddy,
     agy,
-    // claude 的配置键是 claude-code；codebuddy / agy 是显式 opt-in（enabled 必须为 true），与 runner/entry.ts 同口径
+    pi,
+    // claude 的配置键是 claude-code；codebuddy / agy / pi 是显式 opt-in（enabled 必须为 true），与 runner/entry.ts 同口径
     enabled: {
       claude: cfg.providers?.["claude-code"]?.enabled !== false,
-      codex: cfg.providers?.codex?.enabled !== false,
+      codex: codexEnabled,
       codebuddy: cfg.providers?.codebuddy?.enabled === true,
       agy: cfg.providers?.agy?.enabled === true,
+      pi: cfg.providers?.pi?.enabled === true,
     },
     codex: {
-      label: "Codex", source: codex.source, fetchedAt: codex.fetchedAt, ...(codex.reason ? { reason: codex.reason } : {}),
-      defaultModel: codexDefault, handoffModel: codexDefault, handoffEffort: "medium",
+      label: "Codex",
+      source: codex.source,
+      fetchedAt: codex.fetchedAt,
+      ...(codex.reason ? { reason: codex.reason } : {}),
+      defaultModel: codexDefault,
+      handoffModel: codexDefault,
+      handoffEffort: "medium",
       cliDefault: { ...(codexCli.model ? { model: codexCli.model } : {}), ...(codexCli.effort ? { effort: codexCli.effort } : {}) },
-      models: codex.models.map((m) => ({ slug: m.slug, displayName: m.displayName, description: m.description, efforts: m.efforts, defaultEffort: m.defaultEffort ?? "", fast: m.fast ? { name: m.fast.name, description: m.fast.description } : null, contextWindow: m.contextWindow })),
+      models: codex.models.map((m) => ({
+        slug: m.slug,
+        displayName: m.displayName,
+        description: m.description,
+        efforts: m.efforts,
+        defaultEffort: m.defaultEffort ?? "",
+        fast: m.fast ? { name: m.fast.name, description: m.fast.description } : null,
+        contextWindow: m.contextWindow,
+      })),
     },
   };
 }

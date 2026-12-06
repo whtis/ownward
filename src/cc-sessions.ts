@@ -132,7 +132,7 @@ export function inspectCcSessionFile(path: string, id: string): CcSessionMeta {
   const project = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : projectFromHashDir(id.split("/")[0] || "");
   return {
     id, cwd, project,
-    title: firstUser ? sessionTitle(firstUser, project) : tailSummary(path, st.size) || sessionTitle("", project), firstUser, mtime: st.mtimeMs, size: st.size,
+    title: firstUser ? sessionTitle(firstUser, project) : tailSummary(path, st.size) || sessionTitle("", project), firstUser, mtime: Math.floor(st.mtimeMs), size: st.size,
     active: Date.now() - st.mtimeMs < 120_000,
   };
 }
@@ -155,7 +155,7 @@ export function listCcSessions(limit = 40): CcSessionMeta[] {
       try {
         const st = statSync(join(dp, f));
         if (st.size < 200) continue; // 空壳会话
-        files.push({ dir, f, path: join(dp, f), mtime: st.mtimeMs, size: st.size });
+        files.push({ dir, f, path: join(dp, f), mtime: Math.floor(st.mtimeMs), size: st.size });
       } catch { /* race */ }
     }
   }

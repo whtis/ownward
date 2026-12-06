@@ -70,10 +70,12 @@ function ordinaryTask(task: WorkTask): boolean {
 /** Uses task metadata only when a newly created task is not in the cached index projection yet. */
 function emptyRow(task: WorkTask): DevRecentItem {
   const provider = task.mode.endsWith("-bg") ? task.mode.slice(0, -3) : "claude";
+  const automated = !!(task.automation || task.kind === "routine" || task.shiftJobId);
   return {
     id: task.id, project: task.project, title: task.title || String(task.task || "").slice(0, 80), askTitle: workItemTitle(task),
     ...(task.roleId ? { roleId: task.roleId } : {}), ...(task.roleName ? { roleName: task.roleName } : {}),
     ...(task.kind === "role-main" ? { kind: task.kind } : {}),
+    ...(automated ? { automated: true as const } : {}),
     mode: task.mode, backend: provider, providerId: provider, status: task.status, exitCode: task.exitCode,
     uncertain: !!task.uncertain, runnerState: { pending: [], turn: "" }, startedAt: task.startedAt,
     lastAt: Date.parse(task.endedAt || task.startedAt) || 0, msgs: 0, userMsgs: 0, last: "",

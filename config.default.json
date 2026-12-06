@@ -101,7 +101,8 @@
   "watchdog": {
     "enabled": true,
     "stuckMinutes": 8,
-    "toolMinutes": 30
+    "toolMinutes": 30,
+    "maxTurnMinutes": 120
   },
   "roles": {
     "memoryMode": "core"
@@ -173,6 +174,13 @@
       "version": "1.0.0",
       "command": [
         "agy"
+      ]
+    },
+    "pi": {
+      "enabled": false,
+      "version": "1.0.0",
+      "command": [
+        "pi"
       ]
     }
   },

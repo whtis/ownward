@@ -16,6 +16,7 @@ export const ENGINE_SHORT: Record<string, string> = {
   codex: "Codex",
   agy: "AGY",
   codebuddy: "Buddy",
+  pi: "pi",
 };
 
 export function ActiveEnginePill({ slim = false }: { slim?: boolean }) {

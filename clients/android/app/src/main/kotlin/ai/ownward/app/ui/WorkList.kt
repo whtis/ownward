@@ -1,5 +1,6 @@
 package ai.ownward.app.ui
 
+import ai.ownward.app.R
 import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.AppJson
 import ai.ownward.app.data.OwnwardClient
@@ -7,6 +8,7 @@ import ai.ownward.app.data.WorkItem
 import ai.ownward.app.data.WorkItemsPayload
 import ai.ownward.app.ui.theme.ownwardColors
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,7 +39,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -172,17 +177,26 @@ private fun WorkRow(it: WorkItem, now: Long, timezone: String?, onOpen: () -> Un
                 .padding(start = 16.dp, end = if (showQuickSeen) 4.dp else 16.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
-            Box(
-                Modifier.size(32.dp).background(if (it.kind == "ask") color else color.copy(alpha = 0.16f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    avatarText(it),
-                    color = if (it.kind == "ask") Color.White else color,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
+            // 角色色头像：淡底 + 色字；主助手统一使用柴犬掌柜阿柴头像
+            if (it.kind == "ask") {
+                Image(
+                    painter = painterResource(R.drawable.achai_avatar),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)),
                 )
+            } else {
+                Box(
+                    Modifier.size(32.dp).background(color.copy(alpha = 0.16f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        avatarText(it),
+                        color = color,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

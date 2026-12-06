@@ -1,10 +1,9 @@
-# Ownward for Android 4.6.0
+# Ownward for Android 4.7.0
 
-Build 202612051.
+Build 202612061.
 
-- Unified single-stream session UI: removes the redundant Result / Chat / Process tabs, keeps the main feed focused on inputs & final replies with compact per-turn Process entries, and slims the top bar to a single line.
-- Adds a unified bottom drawer (Process / Changes / Task) with expandable unified diffs and tap-to-quote lines, plus a pinned bottom Request Dock for pending approvals.
-- Adds file attachment uploads, optimistic sending, instant in-memory snapshot reopen, ETag 304 conditional polling, and a floating Jump-to-Latest pill.
-- Adds Today report draft preview with Markdown rendering and retires legacy routine action cards.
+- Adds `pi` engine support and live CLI-discovered model catalogs across all five engines in the engine switcher and dispatch views.
+- Aligns signoff and delivery release card option display with `answer`/`deny` submissions, and keeps successful scheduled Shift runs in routine sessions so only failures and alerts surface into Main Assistant cards.
+- Adds float-compatible timestamp decoding for vault `mtime` values and aligns remaining Main Assistant avatars in the work list to the Shiba shopkeeper avatar.
 
 Check for updates in Settings or install the signed APK from the release page.

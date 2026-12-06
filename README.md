@@ -66,12 +66,14 @@ Review ready-to-merge PRs, candidate project memories, agenda items, and recurri
 
 ## Engine matrix & security boundaries
 
-| Capability | Antigravity (`agy`) | Claude Code (`claude`) | Codex (`codex`) | CodeBuddy |
-| --- | :---: | :---: | :---: | :---: |
-| Dispatch, live stream, approve & wrap up | ✓ | ✓ | ✓ | ✓ |
-| In-session model / effort tuning & cross-engine handoff | ✓ | ✓ | ✓ | ✓ |
-| Unified MCP tool injection (Topic / Shift / Plugins) | ✓ | ✓ | ✓ | ✓ |
-| External terminal session discovery, watch & takeover | ✓ | ✓ | ✓ | — |
+| Capability | Antigravity (`agy`) | Claude Code (`claude`) | Codex (`codex`) | CodeBuddy | pi |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Dispatch, live stream, approve & wrap up | ✓ | ✓ | ✓ | ✓ | ✓\* |
+| In-session model / effort tuning & cross-engine handoff | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Unified MCP tool injection (Topic / Shift / Plugins) | ✓ | ✓ | ✓ | ✓ | — |
+| External terminal session discovery, watch & takeover | ✓ | ✓ | ✓ | — | — |
+
+\* `pi` has no sandbox or human-approval protocol, so `add-dir`, `set-access`, `images` and approval requests are rejected explicitly with `PROVIDER_CAPABILITY_UNSUPPORTED`. `pi` is opt-in (`providers.pi.enabled` defaults to `false`) and models are discovered live from `pi --list-models`.
 
 **Boundaries to keep in mind** (full details in [SECURITY.md](SECURITY.md)):
 - **Everything stays on your machine**: source code, credentials, local plugins (`~/.ownward/plugins/`), and your Markdown vault never leave your host; mobile apps are strictly a remote control surface.

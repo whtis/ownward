@@ -81,6 +81,7 @@ function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compa
           {sid && isPinned("task", sid) && <PinMark />}
           <span class="nx-row-title" title={it.title}>{headlineOf(it)}</span>
           {n > 0 && <button type="button" class="nx-fam" aria-expanded={expanded} title={t("同一件事派了 {0} 次，点开看各次", n)} onClick={(e) => { e.stopPropagation(); toggleFamily(fam); }}>×{n}</button>}
+          {!sub && it.collaboration && it.collaboration.rootTaskId === it.id && it.collaboration.total > 1 && <span class="nx-fam" title={t("{0} 个子任务", it.collaboration.total - 1)}>↳{it.collaboration.total - 1}</span>}
           {compact && timeText && <time class="nx-row-time" title={timeFull || undefined} dateTime={timeIso}>{timeText}</time>}
         </span>
         <span class="nx-row-me">{me.map((el, i) => <Fragment key={i}>{i > 0 && <Sep />}{el}</Fragment>)}</span>

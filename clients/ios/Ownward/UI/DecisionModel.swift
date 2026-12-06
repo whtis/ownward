@@ -61,9 +61,36 @@ func settledText(choice: String, by: String, via: String?, age: String) -> Strin
 // MARK: - 类别与内容
 
 func pendingKind(_ p: PendingPerm) -> String {
+    if p.kind == "signoff" { return "signoff" }
     if p.kind == "question" || p.toolName == "AskUserQuestion" { return "question" }
     if p.kind == "bash" || p.toolName == "Bash" { return "bash" }
     return "tool"
+}
+
+struct SignoffView: Equatable, Sendable {
+    let title: String
+    let summary: String
+    let options: [AskOption]
+    let gate: String?
+}
+
+/// 拍板（signoff / 交付放行卡）的展示内容：brief = 标题、question = 摘要/理由（与标题重复则不复读）、options = 全部可选项
+func signoffOf(_ p: PendingPerm) -> SignoffView {
+    let rawTitle = p.brief.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = rawTitle.isEmpty ? tr("待拍板事项", "Item awaiting sign-off") : rawTitle
+    let rawSummary = (p.question ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let summary = rawSummary == title ? "" : rawSummary
+    let options = Array((p.options ?? []).map { AskOption(label: $0.label, description: $0.description) }.filter { !$0.label.isEmpty }.prefix(20))
+    return SignoffView(title: title, summary: summary, options: options, gate: p.gate)
+}
+
+/// evolve 门的第一个选项（「上线」）提示会合并代码并重启 daemon（与 web DecisionKeys 同口径）
+func signoffNeedsConfirm(gate: String?, option: String, options: [AskOption]) -> Bool {
+    gate == "evolve" && !option.isEmpty && options.first?.label == option
+}
+
+func signoffConfirmMessage(_ gate: String?) -> String? {
+    gate == "evolve" ? tr("上线会合并代码并重启 daemon，请再次确认", "Shipping merges code and restarts the daemon. Please double-check.") : nil
 }
 
 struct QuestionView: Equatable, Sendable {
@@ -169,11 +196,12 @@ func clipText(_ s: String, _ n: Int) -> String {
     return v.count > n ? String(v.prefix(n)) + "…" : v
 }
 
-/// 等你那一行：「需要你批准 Bash: git push …」「等你回答：…」
+/// 等你那一行：「需要你批准 Bash: git push …」「等你回答：…」「等你拍板：…」
 func pendingSentence(_ d: Decision?) -> String {
     guard let d else { return "" }
     let sub = d.subject
     if d.kind == "question" { return tr("等你回答：", "Waiting for your answer: ") + clipText(nonEmpty(sub?.question) ?? sub?.brief ?? "", 40) }
+    if d.kind == "signoff" { return tr("等你拍板：", "Waiting for your sign-off: ") + clipText(nonEmpty(sub?.brief) ?? nonEmpty(sub?.question) ?? "", 40) }
     let tool = nonEmpty(sub?.toolName) ?? tr("工具", "Tool")
     let what = d.kind == "bash" ? (sub?.command ?? "") : (sub?.brief ?? "").replacingOccurrences(of: #"^[^:]+:\s*"#, with: "", options: .regularExpression)
     return tr("需要你批准 ", "Approve ") + tool + (what.isEmpty ? "" : ": " + clipText(what, 36))
@@ -202,7 +230,7 @@ func outcomeText(_ d: Decision) -> OutcomeText {
 /// 或 rememberLimit=session；点了只打开卡，必须看「为什么问你」再答。risky 缺失（老 daemon）退回只看 rememberLimit。
 /// 策略没开（policy=nil）/ 判 allow·deny 的、以及 rememberLimit 还没拿到的（nil）一律不给——拿不准是不是高危，就当它是。
 func capsuleQuickApprovable(kind: String, verdict: String?, rememberLimit: String?, risky: Bool?) -> Bool {
-    guard risky != true, kind != "question", verdict == "ask", let limit = rememberLimit else { return false }
+    guard risky != true, kind != "question", kind != "signoff", verdict == "ask", let limit = rememberLimit else { return false }
     return limit == "any"
 }
 
@@ -216,15 +244,42 @@ func pendingPerm(_ d: Decision, rememberLimit: String?, remember: RememberHint? 
     let input: JSONValue? = s?.command.map { .object(["command": .string($0)]) }
     return PendingPerm(requestId: d.requestId, toolName: s?.toolName ?? "", input: input, at: Int64((TimeFormat.parse(d.requestedAt)?.timeIntervalSince1970 ?? 0) * 1000),
                        brief: s?.brief ?? "", remember: remember, decisionId: d.id, kind: d.kind, policy: d.policy,
-                       rememberLimit: rememberLimit, question: s?.question, options: s?.options, multiSelect: s?.multiSelect)
+                       rememberLimit: rememberLimit, question: s?.question, options: s?.options, multiSelect: s?.multiSelect, gate: d.gate)
+}
+
+/// 会话页底部请求坞的待处理队列：合并会话 DTO 的 pending[]（Runner 审批/提问）与该任务的 pending 拍板 Decision（signoff 不在会话 pending[] 里），按 decisionId/requestId 去重并按出现时间升序排
+func mergeTaskPending(sessionPending: [PendingPerm], decisions: [Decision], taskId: String) -> [PendingPerm] {
+    var out = sessionPending
+    var seenDecisionIds = Set(sessionPending.compactMap(\.decisionId))
+    var seenRequestIds = Set(sessionPending.map(\.requestId))
+    for d in decisions where d.state == "pending" && d.kind == "signoff" && (d.taskId == taskId || d.sessionId == taskId) {
+        if !d.id.isEmpty && seenDecisionIds.contains(d.id) { continue }
+        if !d.requestId.isEmpty && seenRequestIds.contains(d.requestId) { continue }
+        if !d.id.isEmpty { seenDecisionIds.insert(d.id) }
+        if !d.requestId.isEmpty { seenRequestIds.insert(d.requestId) }
+        out.append(pendingPerm(d, rememberLimit: "none"))
+    }
+    return out.enumerated().sorted { a, b in
+        let atA = a.element.at > 0 ? a.element.at : Int64.max
+        let atB = b.element.at > 0 ? b.element.at : Int64.max
+        return atA != atB ? atA < atB : a.offset < b.offset
+    }.map(\.element)
 }
 
 // MARK: - 胶囊条的文案（纯逻辑：DecisionModelTests 钉着；VoiceOver 的 value 也从这里出）
 
-/// 胶囊条第一行：一条提问 / 一条审批 / N 条
-func capsuleHeadline(count: Int, isQuestion: Bool) -> String {
-    if count == 1 { return isQuestion ? tr("agent 在等你回答", "An agent is waiting for your answer") : tr("1 个等你审批", "1 approval waiting for you") }
+/// 胶囊条第一行：一条提问 / 一条拍板 / 一条审批 / N 条
+func capsuleHeadline(count: Int, kind: String) -> String {
+    if count == 1 {
+        if kind == "question" { return tr("agent 在等你回答", "An agent is waiting for your answer") }
+        if kind == "signoff" { return tr("1 个等你拍板", "1 sign-off waiting for you") }
+        return tr("1 个等你审批", "1 approval waiting for you")
+    }
     return tr("\(String(count)) 个等你处理", "\(String(count)) waiting for you")
+}
+
+func capsuleHeadline(count: Int, isQuestion: Bool) -> String {
+    capsuleHeadline(count: count, kind: isQuestion ? "question" : "tool")
 }
 
 /// 胶囊条给 VoiceOver 的 value：「N 个等你，最早的：…」
@@ -248,5 +303,20 @@ func denyAccessibilityHint(reason: String) -> String {
     reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ? tr("拒绝这一次操作", "Denies this action")
         : tr("拒绝，并把理由告诉 agent", "Denies it and sends your reason to the agent")
+}
+
+/// 拍板「确认提交」的 hint
+func signoffSubmitAccessibilityHint(selected: String) -> String {
+    let s = selected.trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.isEmpty
+        ? tr("请先选一个选项再提交", "Select an option first before submitting")
+        : tr("按所选「\(s)」提交拍板决定", "Submits your sign-off choice: \(s)")
+}
+
+/// 拍板「搁置」的 hint
+func signoffShelveAccessibilityHint(reason: String) -> String {
+    reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? tr("暂不拍板，收起这张卡", "Shelves this sign-off card for now")
+        : tr("搁置这张卡，并把理由告诉 agent", "Shelves this card and sends your reason to the agent")
 }
 

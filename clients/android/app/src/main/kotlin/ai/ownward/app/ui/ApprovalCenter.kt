@@ -37,8 +37,8 @@ class ApprovalCenter(val client: OwnwardClient) {
 
     fun canQuickApprove(d: Decision): Boolean = quickApprovable(d, effectiveRememberLimit(d, perms[d.id]?.rememberLimit))
 
-    /** 要不要为这条去读会话 DTO 补字段：只在 Decision 没带 rememberLimit（老 daemon）、且还没补过时 */
-    internal fun needsSessionPerm(d: Decision): Boolean = d.rememberLimit == null && d.id !in perms
+    /** 要不要为这条去读会话 DTO 补字段：只在 Decision 没带 rememberLimit（老 daemon）、非拍板、且还没补过时 */
+    internal fun needsSessionPerm(d: Decision): Boolean = d.kind != "signoff" && d.rememberLimit == null && d.id !in perms
 
     internal fun ingest(list: List<Decision>) {
         // 服务端新→旧；条上先露最早等的那条
@@ -104,6 +104,13 @@ class ApprovalCenter(val client: OwnwardClient) {
             if ((e as? ApiException)?.errorCode == "DECISION_ALREADY_SETTLED") { items = items.filter { it.id != d.id }; null }
             else { inflight = inflight - d.id; e.message ?: tr("操作失败", "Action failed") }
         }
+    }
+
+    /** 会话页直接完成作答后同步移除（不等下一次轮询/SSE） */
+    fun markSettled(id: String) {
+        items = items.filter { it.id != id }
+        perms = perms - id
+        inflight = inflight - id
     }
 
     /** 审批 sheet 里的卡：与会话页同一个状态机（nextPhase）、同一个入口（POST /api/decisions/:id） */

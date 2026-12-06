@@ -61,6 +61,9 @@ export function assistantEngine(raw: unknown): AssistantEngine | undefined {
   const { providerId, ...options } = roleEngineOf({ engine: provider, model, effort });
   return { provider: providerId, ...options };
 }
+/** daemon 侧支持一次性 `-p` JSON 决策的后端（llm.ts 的 LlmEngine）；pi 仅作 Runner 会话引擎，不走 daemon 决策调用 */
+const DAEMON_BACKENDS: readonly string[] = ["claude", "codex", "codebuddy", "agy"];
+const isDaemonBackend = (provider: string): provider is "claude" | "codex" | "codebuddy" | "agy" => DAEMON_BACKENDS.includes(provider);
 export interface AssistantMsg {
   engineScope?: string;       // 默认档共享 default:<日期>；重发和作答沿用原消息的路由键
   engine?: AssistantEngine;   // 只绑定这一句；队列、重试和模型工具按消息身份取值
@@ -97,6 +100,14 @@ export interface AssistantMsg {
   answers?: { askId: string; picks: AskPick[] };
   /** 「新对话」分隔线（assistantNew）：主会话在这里丢了上下文重开。text 是给不认识这个字段的客户端（移动端）看的兜底 */
   divider?: true;
+  /** 由 Shift 定时任务主动冒泡到主助手的通知元数据（仅异常/告警/自动暂停或显式 main 模式写入） */
+  shift?: AssistantShiftMeta;
+}
+export interface AssistantShiftMeta {
+  jobId: string;
+  jobName?: string;
+  taskId?: string;
+  status: "error" | "alert" | "auto_paused" | "ok";
 }
 export interface AssistantAskUser { id: string; questions: AskQuestion[]; modelInput: true; answer?: { msgId: string; ts: string; picks: AskPick[] } }
 export interface AssistantImage { file: string; mediaType: string }
@@ -378,9 +389,48 @@ function append(m: AssistantMsg, root = DATA): AssistantMsg {
   notifyWorkChanged("assistant");   // 看板上的一问 / 派发 / 结论变了：SSE work 节流重推
   return m;
 }
-/** 供 Topic × Master 内联卡片与 Shift 主动播报向主助手线程追加通知消息 */
-export function appendAssistantNotice(text: string, root = DATA): AssistantMsg {
-  return append({ id: newId(), role: "assistant", ts: now(), text: String(text || "").trim() }, root);
+/** 供 Topic × Master 内联卡片与 Shift 异常/显式汇报向主助手线程追加通知消息 */
+export function appendAssistantNotice(
+  text: string,
+  root = DATA,
+  opts: { error?: boolean; shift?: AssistantShiftMeta } = {},
+): AssistantMsg {
+  return append({
+    id: newId(),
+    role: "assistant",
+    ts: now(),
+    text: String(text || "").trim(),
+    ...(opts.error ? { error: true } : {}),
+    ...(opts.shift ? { shift: opts.shift } : {}),
+  }, root);
+}
+
+const ROUTINE_SHIFT_ANNOUNCE_RE = /^###\s*🔔\s*定时播报(?:\s*[·|｜]|\s|$)/;
+const ROUTINE_SHIFT_DRAFT_HEAD_RE = /^###\s*📋\s+\S/;
+/** 判定历史或存量线程里的常规正常 Shift 播报（含正常报告草稿播报）：
+ *  仅在主助手投影侧隐藏（不删除 thread.jsonl 原始记录），保留一切异常/告警/自动暂停卡、显式 main 汇报及用户对话。 */
+export function isRoutineShiftNotice(m: AssistantMsg, referencedIds?: ReadonlySet<string>): boolean {
+  if (m.role !== "assistant") return false;
+  if (m.error || m.divider || m.replyTo || m.threadId || m.dispatch || m.report || m.ask || m.askUser || m.roleProposal) return false;
+  if (referencedIds?.has(m.id)) return false;
+  if (m.shift) return false;
+  const text = String(m.text || "").trim();
+  if (!text) return false;
+  if (ROUTINE_SHIFT_ANNOUNCE_RE.test(text)) return true;
+  if (ROUTINE_SHIFT_DRAFT_HEAD_RE.test(text) && (text.includes("tab=today&draft=") || text.includes("在今日页预览并确认写入"))) {
+    return true;
+  }
+  return false;
+}
+
+/** 过滤主助手事项卡视图中无需占位的历史常规定时播报（只读投影过滤，不改写磁盘记录） */
+export function filterRoutineShiftNotices(all: readonly AssistantMsg[]): AssistantMsg[] {
+  const referenced = new Set<string>();
+  for (const m of all) {
+    if (m.replyTo) referenced.add(m.replyTo);
+    if (m.threadId) referenced.add(m.threadId);
+  }
+  return all.filter((m) => !isRoutineShiftNotice(m, referenced));
 }
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const now = () => new Date().toISOString();
@@ -506,21 +556,22 @@ export function textForSend(text: string, resendOf?: string, root = DATA): strin
   if (t.length <= PAYLOAD_TEXT) return t;
   return users.findLast((m) => m.text.length > PAYLOAD_TEXT && clipPayloadText(m.text) === t)?.text ?? t;
 }
-export function assistantState(limit = 200) {
+export function assistantState(limit = 200, root = DATA) {
   // daemon 刚起、10 秒巡检还没跑过：在途的主会话那几句先找回来，免得头几秒被画成 orphan（找回是异步的，下一次轮询就对了）
-  if (!orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
-  const all = readThread();
-  const s = threadState(all.slice(-limit), inFlight());
+  if (root === DATA && !orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
+  const all = readThread(root);
+  const visible = filterRoutineShiftNotices(all);
+  const s = threadState(visible.slice(-limit), inFlight(root));
   const undelivered = undeliveredMessages(all);
   const messages = withAskAnswers(s.messages, all, undelivered).map((m) => {
     const delivery = m.role === "user" ? undelivered.get(m.id) : undefined;
     if (!m.roleProposal) return clipPayload(delivery ? { ...m, delivery } : m);
     let live: RoleProposalView | undefined;
-    try { live = roleProposal(m.roleProposal.id); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
+    try { live = roleProposal(m.roleProposal.id, root); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
     if (live) return clipPayload({ ...m, roleProposal: live, text: roleProposalText(live) });
     return { ...m, roleProposal: undefined, error: true, text: "角色建议暂时读不到，请刷新页面。" };
   });
-  const archivedThreads = readArchivedThreads();
+  const archivedThreads = readArchivedThreads(root);
   return {
     ...s, name: assistantName(), messages,
     ...(Object.keys(archivedThreads).length ? { archivedThreads } : {}),
@@ -871,7 +922,7 @@ ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.ima
   let raw: RawDecision | null = null;
   try {
     const { llmJson, queryProviderJson } = await import("./llm.ts");
-    if (user.engine) {
+    if (user.engine && isDaemonBackend(user.engine.provider)) {
       const result = await queryProviderJson(user.engine.provider, prompt, { timeoutMs: 120_000, model: user.engine.model, effort: user.engine.effort });
       if (result.value === null) throw new Error(result.error || "模型没有返回有效回复");
       raw = result.value;

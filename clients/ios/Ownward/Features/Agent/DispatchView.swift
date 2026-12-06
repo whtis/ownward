@@ -14,7 +14,7 @@ import PhotosUI
 
 /// /api/work 只认这三个引擎（src/verticals.ts 白名单）；chat 的 codex-alt 之类第二账号键派任务不可用
 let workEngines: [(key: String, label: String)] = [
-    ("claude", "Claude"), ("codex", "Codex"), ("codebuddy", "CodeBuddy"), ("agy", "Antigravity"),
+    ("claude", "Claude"), ("codex", "Codex"), ("codebuddy", "CodeBuddy"), ("agy", "Antigravity"), ("pi", "pi"),
 ]
 
 /// 服务端 chat.providers 没配该引擎时的兜底型号表（与 web/app.js 同一份）
@@ -29,6 +29,7 @@ private let workProviderEffortsByProvider: [String: [String]] = [
     "claude": ["low", "medium", "high", "xhigh", "max"],
     "codebuddy": ["minimal", "low", "medium", "high", "xhigh", "max"],   // codebuddy --help 比 claude 多一档 minimal
     "agy": ["low", "medium", "high", "xhigh", "max"],
+    "pi": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
 ]
 
 let workCodexModelEfforts: [String: [String]] = [
@@ -49,6 +50,7 @@ func workProviderHandoffModel(_ provider: String) -> String {
     case "codex": "gpt-5.6-sol"
     case "codebuddy": "hy3"
     case "agy": "gemini-4-carbon"
+    case "pi": ""
     default: "sonnet"
     }
 }

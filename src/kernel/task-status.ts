@@ -17,6 +17,8 @@ export function markTaskRunAccepted(dataRoot: string, taskId: string, command: {
       task.uncertain = false;
       delete task.endedAt;
       delete task.exitCode;
+      // 刻意保留 task.endNotice：它是跨轮次「结束播报」去重水位（task-end-notice.ts W8 A6），
+      // 仅用于防止多轮续跑每次都重复刷屏「编码任务结束」（结果翻转时会重新播报），不参与状态展示。
     }
     task.launchState = "accepted";
     task.launchAcceptedAt = new Date().toISOString();

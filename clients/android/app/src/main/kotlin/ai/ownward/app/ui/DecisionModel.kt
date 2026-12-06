@@ -62,10 +62,29 @@ fun settledText(p: CardPhase.Settled, age: String): String {
 
 /* ---------------- 类别与内容 ---------------- */
 fun pendingKind(p: PendingPerm): String = when {
+    p.kind == "signoff" -> "signoff"
     p.kind == "question" || p.toolName == "AskUserQuestion" -> "question"
     p.kind == "bash" || p.toolName == "Bash" -> "bash"
     else -> "tool"
 }
+
+data class SignoffView(val title: String, val summary: String, val options: List<AskOption>, val gate: String?)
+
+/** 拍板（signoff / 交付放行卡）的展示内容：brief = 标题、question = 摘要/理由（与标题重复则不复读）、options = 全部可选项 */
+fun signoffOf(p: PendingPerm): SignoffView {
+    val title = p.brief.trim().ifEmpty { tr("待拍板事项", "Item awaiting sign-off") }
+    val rawSummary = p.question?.trim().orEmpty()
+    val summary = if (rawSummary == title) "" else rawSummary
+    val options = p.options.orEmpty().map { AskOption(it.label, it.description) }.filter { it.label.isNotEmpty() }.take(20)
+    return SignoffView(title, summary, options, p.gate)
+}
+
+/** evolve 门的第一个选项（「上线」）提示会合并代码并重启 daemon（与 web DecisionKeys 同口径） */
+fun signoffNeedsConfirm(gate: String?, option: String, options: List<AskOption>): Boolean =
+    gate == "evolve" && option.isNotEmpty() && options.firstOrNull()?.label == option
+
+fun signoffConfirmMessage(gate: String?): String? =
+    if (gate == "evolve") tr("上线会合并代码并重启 daemon，请再次确认", "Shipping merges code and restarts the daemon. Please double-check.") else null
 
 data class QuestionView(val question: String, val options: List<AskOption>, val multiSelect: Boolean)
 
@@ -169,7 +188,7 @@ fun decisionFromErrorBody(body: String): Decision? =
 fun effectiveRememberLimit(d: Decision, fromSession: String?): String? = d.rememberLimit ?: fromSession
 
 fun quickApprovable(d: Decision, rememberLimit: String?): Boolean =
-    d.risky != true && d.state == "pending" && d.kind != "question" && d.subject.toolName != "AskUserQuestion" &&
+    d.risky != true && d.state == "pending" && d.kind != "question" && d.kind != "signoff" && d.subject.toolName != "AskUserQuestion" &&
         d.policy?.verdict == "ask" && rememberLimit == "any"
 
 internal fun clipLine(s: String, n: Int): String {
@@ -177,13 +196,22 @@ internal fun clipLine(s: String, n: Int): String {
     return if (v.length > n) v.substring(0, n) + "…" else v
 }
 
-/** 等你那一行：「需要你批准 Bash: git push …」「等你回答：…」（web pendingSentence 同口径） */
+/** 等你那一行：「需要你批准 Bash: git push …」「等你回答：…」「等你拍板：…」（web pendingSentence 同口径） */
 fun pendingSentence(d: Decision?): String {
     if (d == null) return ""
     if (d.kind == "question") return tr("等你回答：", "Waiting for your answer: ") + clipLine(d.subject.question?.ifEmpty { null } ?: d.subject.brief, 40)
+    if (d.kind == "signoff") return tr("等你拍板：", "Waiting for your sign-off: ") + clipLine(d.subject.brief.ifEmpty { null } ?: d.subject.question.orEmpty(), 40)
     val tool = d.subject.toolName.ifEmpty { tr("工具", "tool") }
     val what = if (d.kind == "bash") d.subject.command.orEmpty() else d.subject.brief.replaceFirst(Regex("^[^:]+:\\s*"), "")
     return tr("需要你批准 $tool", "Needs your approval: $tool") + if (what.isNotEmpty()) ": " + clipLine(what, 36) else ""
+}
+
+/** 胶囊条第一行：一条提问 / 一条拍板 / 一条审批 / N 条（与 iOS capsuleHeadline 同口径） */
+fun capsuleHeadline(count: Int, kind: String): String = when {
+    count == 1 && kind == "question" -> tr("agent 在等你回答", "The agent is waiting for your answer")
+    count == 1 && kind == "signoff" -> tr("1 个等你拍板", "1 sign-off waiting")
+    count == 1 -> tr("1 个等你审批", "1 approval waiting")
+    else -> tr("$count 个等你处理", "$count waiting")
 }
 
 val BY_LABEL = linkedMapOf("policy" to tr("策略", "policy"), "rule" to tr("规则", "rule"), "human" to tr("你", "you"), "timeout" to tr("超时", "timeout"), "all-access" to tr("全部放行", "Allow everything"))
@@ -218,7 +246,27 @@ fun decisionToPerm(d: Decision): PendingPerm = PendingPerm(
     question = d.subject.question,
     options = d.subject.options,
     multiSelect = d.subject.multiSelect,
+    gate = d.gate,
 )
+
+/** 会话页底部请求坞的待处理队列：合并会话 DTO 的 pending[]（Runner 审批/提问）与该任务的 pending 拍板 Decision（signoff 不在会话 pending[] 里），按 decisionId/requestId 去重并按出现时间升序排 */
+fun mergeTaskPending(sessionPending: List<PendingPerm>, decisions: List<Decision>, taskId: String): List<PendingPerm> {
+    val out = sessionPending.toMutableList()
+    val seenDecisionIds = sessionPending.mapNotNull { it.decisionId?.takeIf { id -> id.isNotEmpty() } }.toMutableSet()
+    val seenRequestIds = sessionPending.map { it.requestId }.filter { it.isNotEmpty() }.toMutableSet()
+    for (d in decisions) {
+        if (d.state != "pending" || d.kind != "signoff") continue
+        if (d.taskId != taskId && d.sessionId != taskId) continue
+        if (d.id.isNotEmpty() && d.id in seenDecisionIds) continue
+        if (d.requestId.isNotEmpty() && d.requestId in seenRequestIds) continue
+        if (d.id.isNotEmpty()) seenDecisionIds += d.id
+        if (d.requestId.isNotEmpty()) seenRequestIds += d.requestId
+        out += decisionToPerm(d).copy(rememberLimit = "none")
+    }
+    return out.withIndex()
+        .sortedWith(compareBy<IndexedValue<PendingPerm>> { if (it.value.atMs > 0L) it.value.atMs else Long.MAX_VALUE }.thenBy { it.index })
+        .map { it.value }
+}
 
 /** SSE `decision` 对胶囊条的作用：pending 进条（新的才提醒一次）、decided / expired 出条 */
 sealed class BarChange {

@@ -11,7 +11,19 @@ const KEYS = ["window", "document", "navigator", "location", "history", "localSt
 const saved: Record<string, unknown> = {};
 const calls: { url: string; body: any }[] = [];
 /** 按路径给回包；没登记的回空 ok */
-const replies: Record<string, { status: number; body: unknown }> = {};
+const replies: Record<string, { status: number; body: unknown }> = {
+  "/api/providers/catalog": {
+    status: 200,
+    body: {
+      claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+      codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+      codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+      agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" } } },
+      pi: { label: "pi", source: "disabled", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+      enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: false },
+    },
+  },
+};
 let h: any, render: any, act: any;
 
 beforeAll(async () => {
@@ -295,6 +307,7 @@ test("任务卡切模型只重配当前会话，保留侧栏的默认档位", as
   await act(() => render(h("div", {}, h(ActiveEnginePill, {}), h(Composer, {
     item: item("one-card", "done"), target: { kind: "session", sessionId: "one-card" }, dev, task: null,
   })), root));
+  await act(async () => { await flush(); });
   const title = root.querySelector(".nx-sb-engine")?.getAttribute("title");
   calls.length = 0;
   await click(root.querySelector(".nx-eng-chip"));

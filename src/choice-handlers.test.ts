@@ -118,10 +118,16 @@ describe("任务失败 / 卡住", () => {
     expect(await k.run(card, WAKE_HEALTH.ack)).toMatchObject({ ok: true });
     expect(k.calls).toEqual([]);
   });
-  test("卡住·再等等：只关卡，不碰会话", async () => {
+  test("卡住·再等等：只关卡并刷新看门狗冷却，不碰会话", async () => {
     const r = rig([{ id: "w1", status: "running" }]);
     expect(await r.run(act("watchdog:w1", "dispatch", optionsOf(TASK_STUCK)), TASK_STUCK.wait)).toMatchObject({ ok: true });
     expect(r.calls).toEqual([]);
+
+    const snoozed: string[] = [];
+    const r2 = rig([{ id: "w1", status: "running" }], { snoozeWatchdog: (id) => { snoozed.push(id); } });
+    expect(await r2.run(act("watchdog:w1", "dispatch", optionsOf(TASK_STUCK)), TASK_STUCK.wait)).toMatchObject({ ok: true });
+    expect(snoozed).toEqual(["w1"]);
+    expect(r2.calls).toEqual([]);
   });
 });
 

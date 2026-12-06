@@ -38,10 +38,12 @@ describe("agy-catalog", () => {
   test("settings.json 展示名反查回模型族与思考深度", () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-settings-")); dirs.push(dir);
     const file = join(dir, "settings.json");
+    const liveModels = parseAgyModelsOutput(SAMPLE_MODELS).models;
+    expect(BUILTIN_AGY_MODELS).toEqual([]);
     writeFileSync(file, JSON.stringify({ model: "Gemini 4 Carbon (Medium)" }));
-    expect(readAgyCliDefaults(BUILTIN_AGY_MODELS, file)).toEqual({ model: "gemini-4-carbon", effort: "medium" });
+    expect(readAgyCliDefaults(liveModels, file)).toEqual({ model: "gemini-4-carbon", effort: "medium" });
     writeFileSync(file, JSON.stringify({ model: "Orchestrator (Carbon)" }));
-    expect(readAgyCliDefaults(BUILTIN_AGY_MODELS, file)).toEqual({ model: "gemini-pro-orchestrator" });
+    expect(readAgyCliDefaults(liveModels, file)).toEqual({ model: "gemini-pro-orchestrator" });
   });
 
   test("model × effort 组合校验拦截越界档位与无档模型", () => {
@@ -58,6 +60,10 @@ describe("agy-catalog", () => {
   test("未启用时不调 CLI；启用时剥离 ANTIGRAVITY_* 环境变量并缓存结果", async () => {
     const disabled = await probeAgyCatalog(["/nonexistent/agy"], { enabled: false });
     expect(disabled.source).toBe("disabled");
+    expect(disabled.models).toEqual([]);
+    const missing = await probeAgyCatalog(["/nonexistent/agy"], { enabled: true, force: true });
+    expect(missing.source).toBe("unavailable");
+    expect(missing.models).toEqual([]);
 
     const dir = mkdtempSync(join(tmpdir(), "agy-fake-bin-")); dirs.push(dir);
     const bin = join(dir, "agy");

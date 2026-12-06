@@ -367,7 +367,7 @@ export function capsuleFor(ds: readonly DecisionView[], quickAllow: boolean = ap
   const asked = d.policy?.verdict === "ask";
   const risky = d.risky === true || d.risk === "high" || (d.rememberLimit !== undefined && d.rememberLimit !== "any");
   const known = d.rememberLimit !== undefined || d.risky !== undefined || d.risk !== undefined;
-  return { d, oneTap: quickAllow && d.kind !== "question" && asked && known && !risky };
+  return { d, oneTap: quickAllow && d.kind !== "question" && d.kind !== "signoff" && asked && known && !risky };
 }
 
 /** 进来先看什么：等你 / 在跑 → 对话（要你动手、或想看它在干嘛）；有结论 → 结论。ask / PR 卡没有会话，只有结论 */

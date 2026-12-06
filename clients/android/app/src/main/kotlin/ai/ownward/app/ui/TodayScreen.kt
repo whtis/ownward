@@ -114,6 +114,7 @@ fun TodayScreen(
     onOpenSettings: () -> Unit,
     initialDraftKey: String? = null,
     onDraftConsumed: () -> Unit = {},
+    bridgedActionIds: Set<String> = emptySet(),
 ) {
     val st = remember { TodayState() }
     val scope = rememberCoroutineScope()
@@ -263,7 +264,8 @@ fun TodayScreen(
                 bottom = LocalBottomBarPadding.current + 16.dp,
             ),
         ) {
-            item { TodayGreeting(st.actions, st.attention, st.reportDrafts.count { it.status == "pending" }, st.loadedOnce, st.timezone) }
+            val visibleActions = todayActions(st.actions, bridgedActionIds)
+            item { TodayGreeting(visibleActions, st.attention, st.reportDrafts.count { it.status == "pending" }, st.loadedOnce, st.timezone) }
             item { ErrorBanner(st.error) }
             if (st.activeDraft == null && !st.draftFeedback.isNullOrBlank()) {
                 item(key = "draft-feedback") {
@@ -527,7 +529,7 @@ fun TodayScreen(
 
             // 5. 行动卡 (Actions)
             val showActionsError = st.errors.containsKey("actions")
-            val actions = todayActions(st.actions)
+            val actions = visibleActions
             if (actions.isNotEmpty() || showActionsError) {
                 item { SectionHeader(tr("行动卡", "Actions")) }
                 if (showActionsError) {

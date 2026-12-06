@@ -55,7 +55,7 @@ test("真实MCP边界：token绑定角色事项；空闲/只读轮不派工，�
     const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     expect(await proc.exited, stderr).toBe(0);
     const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
-    expect(out.names.sort()).toEqual(["app_mcp_call", "app_mcp_tools", "delegate_task", "git_hygiene_scan", "list_collaborators", "list_shares", "portfolio_overview", "publish_share", "read_delegations"]);
+    expect(out.names.sort()).toEqual(["app_mcp_call", "app_mcp_tools", "delegate_task", "git_hygiene_scan", "list_collaborators", "list_shares", "portfolio_overview", "publish_share", "read_delegations", "request_delivery"]);
     expect(out.idle.body.result).toMatchObject({ isError: true }); expect(JSON.stringify(out.idle)).toContain("进行中的一轮");
     expect(out.consult.body.result).toMatchObject({ isError: true }); expect(JSON.stringify(out.consult)).toContain("只读问题");
     expect(out.controlOnly.body.result).toMatchObject({ isError: true }); expect(out.withOrigin).toBe(403); expect(out.released).toBe(401);

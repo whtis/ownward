@@ -7,8 +7,9 @@
 import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
+import { MODEL_ID_RE } from "./pi-catalog.ts";
 
-export interface CliHelpProbe { ok: boolean; efforts: string[]; models: string[]; reason?: string; at: number }
+export interface CliHelpProbe { ok: boolean; efforts: string[]; models: string[]; aliases: string[]; reason?: string; at: number }
 const HELP_TTL_MS = 6 * 60 * 60 * 1000;
 const HELP_TIMEOUT_MS = 15_000;
 const helpCache = new Map<string, CliHelpProbe>();
@@ -23,12 +24,27 @@ export function parseHelpEfforts(help: string): string[] {
   const m = block.match(/\(([^)]+)\)/);
   return m ? m[1].split(",").map((s) => s.trim()).filter((s) => /^[a-z]+$/.test(s)) : [];
 }
-/** CodeBuddy 的 `--model` 行：「Currently supported: (hy3, glm-5.3, …)」 */
+/** CodeBuddy 的 `--model` 行：「Currently supported: (hy4std, glm-5.3, …)」 */
 export function parseHelpModels(help: string): string[] {
   const start = help.search(/^\s*--model\s+<model>/m);
   if (start < 0) return [];
   const m = help.slice(start, start + 2000).match(/Currently supported:\s*\(([^)]+)\)/);
-  return m ? [...new Set(m[1].split(",").map((s) => s.trim()).filter((s) => /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(s)))] : [];
+  return m ? [...new Set(m[1].split(",").map((s) => s.trim()).filter((s) => MODEL_ID_RE.test(s)))] : [];
+}
+
+/** Claude Code 的 `--model` 说明里的引号别名（如 `e.g. 'fable', 'opus', or 'sonnet'`） */
+export function parseClaudeHelpAliases(help: string): string[] {
+  const lines = help.split("\n"), start = lines.findIndex((l) => /^\s*--model\s+<model>/.test(l));
+  if (start < 0) return [];
+  let block = lines[start]!;
+  for (let i = start + 1; i < lines.length && !/^\s*-{1,2}[A-Za-z]/.test(lines[i]!) && lines[i]!.trim(); i++) block += " " + lines[i]!.trim();
+  if (/Currently supported:/i.test(block)) return [];
+  const aliases: string[] = [];
+  for (const m of block.matchAll(/'([a-z][a-z0-9._-]{1,31})'/g)) {
+    const a = m[1]!;
+    if (!aliases.includes(a)) aliases.push(a);
+  }
+  return aliases;
 }
 
 /** 跑 `<cli> --help`（异步、有界超时、永不抛——daemon 的事件循环不能被 node 启动的一秒卡住）；同一命令 6 小时内复用，
@@ -47,11 +63,11 @@ export function probeCliHelp(command: readonly string[], options: { now?: number
       const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(), new Response(proc.stderr as ReadableStream<Uint8Array>).text(), proc.exited]).finally(() => clearTimeout(timer));
       const text = `${stdout}\n${stderr}`;
       if (code !== 0 && !text.includes("--help")) throw new Error(`退出码 ${code}`);
-      const efforts = parseHelpEfforts(text), models = parseHelpModels(text);
-      if (!efforts.length && !models.length) throw new Error("help 里没有可解析的 --effort / --model 声明");
-      probe = { ok: true, efforts, models, at: now };
+      const efforts = parseHelpEfforts(text), models = parseHelpModels(text), aliases = parseClaudeHelpAliases(text);
+      if (!efforts.length && !models.length && !aliases.length) throw new Error("help 里没有可解析的 --effort / --model 声明");
+      probe = { ok: true, efforts, models, aliases, at: now };
     } catch (error) {
-      probe = { ok: false, efforts: [], models: [], reason: error instanceof Error ? error.message : String(error), at: now };
+      probe = { ok: false, efforts: [], models: [], aliases: [], reason: error instanceof Error ? error.message : String(error), at: now };
     }
     helpCache.set(key, probe);
     return probe;
@@ -69,7 +85,7 @@ export interface ClaudeAdditionalModel { value: string; label: string; descripti
 export function claudeCliDefaults(file = join(process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude"), "settings.json")): { model?: string; effort?: string } {
   try {
     const raw = JSON.parse(readFileSync(file, "utf8")) as { model?: unknown; effortLevel?: unknown };
-    const model = typeof raw.model === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$/.test(raw.model) ? raw.model : undefined;
+    const model = typeof raw.model === "string" && MODEL_ID_RE.test(raw.model) ? raw.model : undefined;
     const effort = typeof raw.effortLevel === "string" && /^[a-z]{2,16}$/.test(raw.effortLevel) ? raw.effortLevel : undefined;
     return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   } catch { return {}; }
@@ -79,8 +95,56 @@ export function claudeAdditionalModels(file = join(process.env.HOME || homedir()
     if (!existsSync(file)) return [];
     const raw = JSON.parse(readFileSync(file, "utf8")) as { additionalModelOptionsCache?: unknown };
     const list = Array.isArray(raw.additionalModelOptionsCache) ? raw.additionalModelOptionsCache : [];
-    return list.flatMap((item: any) => typeof item?.value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$/.test(item.value)
+    return list.flatMap((item: any) => typeof item?.value === "string" && MODEL_ID_RE.test(item.value)
       ? [{ value: item.value, label: typeof item.label === "string" ? item.label : item.value, description: typeof item.description === "string" ? item.description : "" }]
       : []);
   } catch { return []; }
+}
+/** ~/.claude/settings.json 里的自定义模型清单（modelPicker.options 与 availableModels）：
+ *  用户接了自定义网关或模型选择器时，终端 `/model` 菜单里的真实型号就住在这里。 */
+export function claudeSettingsModels(
+  file = join(process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude"), "settings.json"),
+): { availableModels: string[]; pickerOptions: ClaudeAdditionalModel[] } {
+  try {
+    if (!existsSync(file)) return { availableModels: [], pickerOptions: [] };
+    const raw = JSON.parse(readFileSync(file, "utf8")) as {
+      availableModels?: unknown;
+      modelPicker?: { options?: unknown };
+    };
+    const availableModels = Array.isArray(raw.availableModels)
+      ? [...new Set(raw.availableModels.filter((x): x is string => typeof x === "string" && MODEL_ID_RE.test(x.trim())).map((x) => x.trim()))]
+      : [];
+    const opts = Array.isArray(raw.modelPicker?.options) ? raw.modelPicker!.options : [];
+    const seen = new Set<string>();
+    const pickerOptions: ClaudeAdditionalModel[] = [];
+    for (const item of opts as any[]) {
+      const value = typeof item?.model === "string" ? item.model.trim() : typeof item?.value === "string" ? item.value.trim() : "";
+      if (!value || !MODEL_ID_RE.test(value) || seen.has(value)) continue;
+      seen.add(value);
+      const rawLabel = typeof item?.label === "string" && item.label.trim()
+        ? item.label.trim()
+        : typeof item?.displayName === "string" && item.displayName.trim()
+          ? item.displayName.trim()
+          : "";
+      pickerOptions.push({
+        value,
+        label: rawLabel || value,
+        description: typeof item?.description === "string" ? item.description.trim() : "",
+      });
+    }
+    return { availableModels, pickerOptions };
+  } catch {
+    return { availableModels: [], pickerOptions: [] };
+  }
+}
+/** ~/.codebuddy/settings.json 里的用户默认型号与思考深度 */
+export function codebuddyCliDefaults(file = join(process.env.HOME || homedir(), ".codebuddy", "settings.json")): { model?: string; effort?: string } {
+  try {
+    if (!existsSync(file)) return {};
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { model?: unknown; effortLevel?: unknown; effort?: unknown };
+    const model = typeof raw.model === "string" && MODEL_ID_RE.test(raw.model.trim()) ? raw.model.trim() : undefined;
+    const rawEff = raw.effortLevel ?? raw.effort;
+    const effort = typeof rawEff === "string" && /^[a-z]{2,16}$/.test(rawEff.trim()) ? rawEff.trim() : undefined;
+    return { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+  } catch { return {}; }
 }

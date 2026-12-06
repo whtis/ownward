@@ -138,19 +138,75 @@ function layout(c: C2D, opts: CardOpts, draw: boolean): { height: number; frameB
   y += 30;
   const frameBottom = y;
   const fy = y + FOOT_H / 2 + 2;
-  if (draw) drawLogo(c, left - 4, fy - 8, 16);
+  if (draw) drawLogo(c, left - 4, fy - 9, 18);
   const made = isEn() ? "Made with Ownward" : "由 Ownward 生成";
-  text(made, left + 18, fy, `500 11px ${SANS}`, th.foot);
+  text(made, left + 20, fy, `500 11px ${SANS}`, th.foot);
   c.font = `500 11px ${SANS}`; const mw = c.measureText(made).width;
-  text("github.com/whtis/ownward", left + 18 + mw + 10, fy, `400 9.5px ${MONO}`, th.foot + "aa");
+  text("github.com/whtis/ownward", left + 20 + mw + 10, fy, `400 9.5px ${MONO}`, th.foot + "aa");
   return { height: Math.ceil(frameBottom + FOOT_H), frameBottom };
 }
-function drawLogo(c: C2D, x: number, y: number, size: number) {
+/** 柴犬掌柜「阿柴」矢量图标（与 web/public/icon.svg 同源 64×64 几何，纯 Canvas 2D 无外部资源依赖、Safari 零画布污染） */
+export function drawLogo(c: C2D, x: number, y: number, size: number) {
   const s = size / 64;
   c.save(); c.translate(x, y); c.scale(s, s);
-  roundRect(c, 0, 0, 64, 64, 14); c.fillStyle = "#111720"; c.fill();
-  c.beginPath(); c.moveTo(16, 44); c.lineTo(32, 16); c.lineTo(48, 44); c.strokeStyle = "#63a8ff"; c.lineWidth = 6.4; c.lineCap = "round"; c.lineJoin = "round"; c.stroke();
-  c.beginPath(); c.arc(32, 36, 4.8, 0, Math.PI * 2); c.fillStyle = "#47c7f4"; c.fill();
+  // 深墨蓝圆角底框与微弱内描边
+  roundRect(c, 0, 0, 64, 64, 14); c.fillStyle = "#161E2A"; c.fill();
+  roundRect(c, 0.75, 0.75, 62.5, 62.5, 13.25); c.strokeStyle = "rgba(255,255,255,0.1)"; c.lineWidth = 1.5; c.stroke();
+  // 左右竖耳
+  c.fillStyle = "#E08631";
+  c.beginPath(); c.moveTo(13, 28); c.lineTo(12, 11); c.lineTo(25, 18); c.closePath(); c.fill();
+  c.beginPath(); c.moveTo(51, 28); c.lineTo(52, 11); c.lineTo(39, 18); c.closePath(); c.fill();
+  // 橘色脸廓
+  c.fillStyle = "#E58D37";
+  c.beginPath(); c.ellipse(32, 34, 19.5, 17, 0, 0, Math.PI * 2); c.fill();
+  // 米白脸颊与眉豆
+  c.fillStyle = "#F8F4EC";
+  c.beginPath();
+  c.moveTo(13.5, 36);
+  c.bezierCurveTo(16, 32, 22, 32, 26, 36);
+  c.bezierCurveTo(29, 33, 35, 33, 38, 36);
+  c.bezierCurveTo(42, 32, 48, 32, 50.5, 36);
+  c.bezierCurveTo(49.5, 45, 42, 51, 32, 51);
+  c.bezierCurveTo(22, 51, 14.5, 45, 13.5, 36);
+  c.closePath(); c.fill();
+  c.beginPath(); c.ellipse(25, 25, 2.6, 1.6, 0, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.ellipse(39, 25, 2.6, 1.6, 0, 0, Math.PI * 2); c.fill();
+  // 掌柜帽顶与帽檐
+  c.fillStyle = "#3A3F4B";
+  c.beginPath();
+  c.moveTo(19, 19);
+  c.bezierCurveTo(19, 13.5, 24.8, 10, 32, 10);
+  c.bezierCurveTo(39.2, 10, 45, 13.5, 45, 19);
+  c.closePath(); c.fill();
+  c.fillStyle = "#252932";
+  c.beginPath();
+  c.moveTo(18, 18.5); c.lineTo(46, 18.5);
+  c.bezierCurveTo(46, 20.5, 41, 21.5, 32, 21.5);
+  c.bezierCurveTo(23, 21.5, 18, 20.5, 18, 18.5);
+  c.closePath(); c.fill();
+  // 眼睛与高光
+  c.fillStyle = "#18191E";
+  c.beginPath(); c.arc(24, 30.5, 2.7, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(40, 30.5, 2.7, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#FFFFFF";
+  c.beginPath(); c.arc(23.2, 29.7, 0.9, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(39.2, 29.7, 0.9, 0, Math.PI * 2); c.fill();
+  // 鼻子与微笑
+  c.fillStyle = "#231F20";
+  c.beginPath(); c.ellipse(32, 36.2, 3.2, 2.3, 0, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = "#231F20"; c.lineWidth = 2.2; c.lineCap = "round";
+  c.beginPath(); c.moveTo(26.5, 41.2); c.bezierCurveTo(28.5, 43.2, 35.5, 43.2, 37.5, 41.2); c.stroke();
+  // 白色领结
+  c.fillStyle = "#FFFFFF";
+  c.beginPath(); c.moveTo(21, 49); c.lineTo(28, 55); c.lineTo(32, 51); c.lineTo(36, 55); c.lineTo(43, 49); c.closePath(); c.fill();
+  // 金色前台铃铛
+  c.fillStyle = "#E5A246";
+  c.beginPath();
+  c.moveTo(44, 56);
+  c.bezierCurveTo(44, 52.5, 47, 50, 50.5, 50);
+  c.bezierCurveTo(54, 50, 57, 52.5, 57, 56);
+  c.closePath(); c.fill();
+  roundRect(c, 42.5, 56, 16, 2.6, 1.3); c.fillStyle = "#C47C22"; c.fill();
   c.restore();
 }
 /** 纸面：底色 + 品牌光晕 + 极淡的纸纹噪点（固定种子，同一内容每次画出来一样） */

@@ -14,6 +14,7 @@ const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 // W2：主助手对话一页；「全部」模式一页（随便问的新对话只在「全部」里有行，打开它列表就切到「全部」——列表模式不进地址，只能这样带进去）
 export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", path: "/" }, { label: "next-work", path: "/?tab=work" },
   { label: "next-assistant", path: "/?tab=work&item=assistant" },
+  { label: "next-room-new", path: "/?tab=work&item=new:room" },
   { label: "next-work-library", path: "/?tab=work&item=work-library" },
   { label: "next-today", path: "/?tab=today" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
   { label: "next-settings-general", path: "/?tab=settings&item=general" },

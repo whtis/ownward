@@ -1,6 +1,6 @@
 import { isAbsolute } from "path";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
-import { CODEX_EFFORTS, DEFAULT_CODEX_MODEL, isCodexEffort, isCodexModelEffortPair, type CodexEffort } from "../../session-options.ts";
+import { CODEX_EFFORTS, DEFAULT_CODEX_MODEL, isCodexEffort, isCodexModelEffortPair, MODEL_ID_RE, type CodexEffort } from "../../session-options.ts";
 
 export { CODEX_EFFORTS, CODEX_MODEL_EFFORTS, DEFAULT_CODEX_MODEL } from "../../session-options.ts";
 export type { CodexEffort } from "../../session-options.ts";
@@ -23,7 +23,7 @@ const exact = (v: Record<string, unknown>, keys: readonly string[], label: strin
 const text = (v: unknown, label: string, max = 1024 * 1024, nonempty = false) => { if (typeof v !== "string" || Buffer.byteLength(v) > max || v.includes("\0") || (nonempty && !v.trim())) throw new Error(`${label} 非法`); return v; };
 const absolute = (v: unknown, label: string) => { const s = text(v, label, 4096); if (!isAbsolute(s)) throw new Error(`${label} 必须是绝对路径`); return s; };
 const codexNativeRef = (v: unknown) => { const s = text(v, "nativeRef", 64, true); if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) throw new Error("nativeRef 必须是 Codex thread UUID"); return s; };
-const model = (v: unknown) => { const s = text(v, "model", 128, true); if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(s)) throw new Error("model 非法"); return s; };
+const model = (v: unknown) => { const s = text(v, "model", 128, true); if (!MODEL_ID_RE.test(s)) throw new Error("model 非法"); return s; };
 const effort = (v: unknown): CodexEffort => { if (!isCodexEffort(v)) throw new Error("effort 非法"); return v; };
 function images(v: unknown): CodexImage[] {
   if (!Array.isArray(v) || v.length > 20) throw new Error("images 非法");

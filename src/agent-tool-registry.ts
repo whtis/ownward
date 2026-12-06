@@ -12,9 +12,9 @@
 // 这边只在 daemon 进程里跑，可以引任务表等重依赖。
 import type { WorkTask } from "./dispatch.ts";
 
-/** 带工具的会话种类：role-main = 角色主会话（kind: "role-main" 的任务）；org-main = Ownward 主会话（全局一条） */
-export type AgentSessionKind = "role-main" | "org-main" | "task" | "topic-master";
-export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "topic-master"] as const;
+/** 带工具的会话种类：role-main = 角色主会话（kind: "role-main" 的任务）；org-main = Ownward 主会话（全局一条）；room-member = 协作室成员 */
+export type AgentSessionKind = "role-main" | "org-main" | "task" | "topic-master" | "room-member";
+export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "topic-master", "room-member"] as const;
 
 /** 调用者：由 /mcp/agent 按 token → session → 任务查出来，工具参数里没有「我是谁」 */
 export interface ToolCaller { mainTask: WorkTask; sessionLive: boolean; kind: AgentSessionKind; commandId?: string; runId?: string }
@@ -129,6 +129,7 @@ export const AGENT_TOOL_MODULES: readonly string[] = [
   "./git-hygiene.ts",
   "./plugins/mcp-gateway-tools.ts",
   "./portfolio/index.ts",
+  "./rooms/tools.ts",
 ];
 let loaded: Promise<void> | null = null;
 /** 处理 /mcp/agent 请求、给会话发授权文件之前调一次；之后是空操作（同时加载 ~/.ownward/plugins 工具） */

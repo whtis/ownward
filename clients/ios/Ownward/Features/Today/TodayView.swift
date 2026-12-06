@@ -155,7 +155,17 @@ struct TodayView: View {
     @State private var shiftsExpanded = false
     @State private var activeDraft: ReportDraftDetail?
     @Environment(AppSettings.self) private var settings
+    @Environment(ApprovalCenter.self) private var approvalCenter
     @Environment(\.openURL) private var openURL
+
+    private var bridgedSignoffs: Set<String> { signoffActionIds(approvalCenter.decisions) }
+    private var visibleActions: [ActionItem] { todayActions(store.actions, excluding: bridgedSignoffs) }
+    private var pendingCount: Int {
+        todayPendingCount(actions: store.actions, attention: store.attention, pendingDrafts: store.reportDrafts.filter { $0.status == "pending" }.count, excluding: bridgedSignoffs)
+    }
+    private var isEmpty: Bool {
+        store.loadedOnce && !store.failed && visibleActions.isEmpty && store.attention.isEmpty && store.reportDrafts.isEmpty && store.activeShifts.isEmpty
+    }
 
     init(
         client: OwnwardClient,
@@ -333,7 +343,7 @@ struct TodayView: View {
                 }
 
                 // 行动卡
-                let actions = store.visibleActions
+                let actions = visibleActions
                 if !actions.isEmpty || store.errors["actions"] != nil {
                     SectionHeader(text: tr("行动卡", "Action cards"))
                     if let err = store.errors["actions"] { SectionErrorRow(text: err) }
@@ -389,7 +399,7 @@ struct TodayView: View {
                     .padding(.horizontal, 12).padding(.vertical, 3)
                 }
 
-                if store.isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }
+                if isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }
                 Spacer(minLength: 24)
             }
             .padding(.top, 4)
@@ -450,8 +460,8 @@ struct TodayView: View {
         let now = Date()
         return VStack(alignment: .leading, spacing: 2) {
             if store.loadedOnce {
-                Text(todayHeadline(hour: TimeFormat.hour(now, timezone: store.timezone), count: store.pendingCount, failed: store.failed))
-                    .font(.owTitleM).foregroundStyle(store.pendingCount > 0 ? OW.text : (store.failed ? OW.warn : OW.textDim))
+                Text(todayHeadline(hour: TimeFormat.hour(now, timezone: store.timezone), count: pendingCount, failed: store.failed))
+                    .font(.owTitleM).foregroundStyle(pendingCount > 0 ? OW.text : (store.failed ? OW.warn : OW.textDim))
             } else {
                 Text(tr("正在整理今天的工作台…", "Putting today together…")).font(.owTitleM).foregroundStyle(OW.textDim)
             }

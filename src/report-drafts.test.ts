@@ -136,9 +136,10 @@ describe("report-drafts", () => {
     expect(denied?.status).toBe(403);
   });
 
-  test("Shift 完成落盘新草稿时触发飞书预览卡（带在 App 打开深链）与主助手通知", async () => {
+  test("Shift 完成落盘新草稿时触发飞书预览卡（带在 App 打开深链）与通知流，但不占主助手事项卡", async () => {
     const cards: any[] = [];
     const mainPosts: string[] = [];
+    const announcements: { title: string; body: string; isError: boolean }[] = [];
     const nowMs = Date.now();
     const svc = new ShiftService({
       root: dataRoot,
@@ -150,7 +151,7 @@ describe("report-drafts", () => {
         immediateResult: { ok: true, summary: "已生成草稿" },
       }),
       postMain: async (text) => { mainPosts.push(text); },
-      announce: async () => {},
+      announce: async (title, body, isError) => { announcements.push({ title, body, isError }); },
       sendDraftCard: async (draft) => { cards.push(draft); },
     });
 
@@ -183,7 +184,10 @@ describe("report-drafts", () => {
     await svc.tick();
     expect(cards.length).toBe(1);
     expect(cards[0].id).toBe("work-daily-curator:2026-12-03");
-    expect(mainPosts.some((m) => m.includes("日会周表草稿 · 2026-12-03") && m.includes("tab=today&draft="))).toBe(true);
+    expect(announcements.length).toBe(1);
+    expect(announcements[0]?.title).toBe("日会周表草稿 · 2026-12-03");
+    expect(announcements[0]?.isError).toBe(false);
+    expect(mainPosts).toEqual([]);
   });
 
   test("GET /api/shifts 为有近期草稿的 Shift 附带 latestDraft（含已跳过状态）供三端直达看草稿", async () => {

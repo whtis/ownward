@@ -1,14 +1,17 @@
 // 汇报卡（有结论时主区第一眼，DESIGN.md §6）：头行 结果 · 轮数 · 用时 · verify / 预发布；正文；指标行 文件 diffstat · 测试 · PR；
 // 动作行 看改动 · 打开 PR · 追问 · 右侧「标记已读」。数据沿用结论 / 会话 view-model，没有的读数不画。
 // 正文和下面对话里那条回复是同一段话时，卡里只放第一段 +「看完整答复 ↓」，全文只在对话里留一份（W17，2026-11-06 用户定）。
-import { useEffect } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
 import { segmentEdits } from "../conversation/split.ts";
 import { latestErrors, type ConvModel } from "../conversation/view-model.ts";
 import { parseStatLine } from "../conversation/diff.ts";
 import { t } from "../i18n.ts";
+import { deliverTaskApi, fetchTaskDeliveryInfo, upgradeTaskToRoomApi, type DeliveryActionKind, type TaskDeliveryInfo } from "../rooms/api.ts";
+import { navigate } from "../router.ts";
 import { openDrawer } from "../state/drawer.ts";
-import { markSeen } from "../state/work.ts";
+import { toast } from "../state/toast.ts";
+import { markSeen, refreshWork } from "../state/work.ts";
 import { durationText } from "../time.ts";
 import type { WorkItem, WorkItemDetail, WorkItemDetailResponse } from "../types.ts";
 import { Md } from "./bits.tsx";
@@ -29,7 +32,36 @@ const GLYPH = { ok: "✓", bad: "✕", wait: "◆" } as const;
 
 export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; data: WorkItemDetailResponse | null; model: ConvModel | null; sessionId: string }) {
   const task: WorkItemDetail | null = data?.item || null;
+  const [deliverInfo, setDeliverInfo] = useState<TaskDeliveryInfo | null>(null);
+  const [deliverBusy, setDeliverBusy] = useState(false);
   useEffect(() => { if (sessionId) void loadRepo(sessionId); }, [sessionId, task?.endedAt]);
+  useEffect(() => {
+    if (!sessionId || !task?.branch) { setDeliverInfo(null); return; }
+    let live = true;
+    void fetchTaskDeliveryInfo(sessionId).then((r) => { if (live && r?.ok && r.capability) setDeliverInfo(r); }).catch(() => {});
+    return () => { live = false; };
+  }, [sessionId, task?.branch, task?.endedAt]);
+  const runDeliver = async (action: DeliveryActionKind) => {
+    if (!sessionId || deliverBusy) return;
+    setDeliverBusy(true);
+    const res = await deliverTaskApi(sessionId, action);
+    setDeliverBusy(false);
+    if (!res.ok) { toast(res.msg, "bad"); return; }
+    toast(res.msg || t("已启动交付"), "info");
+    void loadRepo(sessionId, true);
+    void refreshWork();
+  };
+  const upgradeRoom = async () => {
+    if (!sessionId || deliverBusy) return;
+    if (deliverInfo?.roomId) { navigate({ item: `room:${deliverInfo.roomId}`, turn: null }); return; }
+    setDeliverBusy(true);
+    const res = await upgradeTaskToRoomApi(sessionId, { includeQa: true });
+    setDeliverBusy(false);
+    if (!res.ok) { toast(res.msg, "bad"); return; }
+    toast(t("已升级为协作室"), "info");
+    void refreshWork();
+    navigate({ item: `room:${res.room.id}`, turn: null });
+  };
   const repo = repoOf(sessionId)?.status || null;
   const body = bodyOf(item, data);
   const dup = model ? duplicateReplyIndex(body, model, model.segs.length - segLimit.value) : -1;
@@ -71,6 +103,17 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
       <div class="nx-report-acts">
         <button type="button" class="nx-act" onClick={() => openDrawer("changes")}>{t("看改动")}</button>
         {prUrl && <a class="nx-act" href={safeUrl(prUrl)} target="_blank" rel="noopener">{t("打开 PR")}</a>}
+        {task?.branch && deliverInfo?.capability?.hasStageShip && (
+          <button type="button" class="nx-act" disabled={deliverBusy} data-act="deliver-ship" onClick={() => void runDeliver("stage-ship")}>{t("预发布上线")}</button>
+        )}
+        {task?.branch && !prUrl && deliverInfo?.capability?.isGit && (
+          <button type="button" class="nx-act" disabled={deliverBusy} data-act="deliver-pr" onClick={() => void runDeliver("pr")}>{t("开 PR")}</button>
+        )}
+        {task?.branch && (
+          <button type="button" class="nx-act" disabled={deliverBusy} data-act="upgrade-room" onClick={() => void upgradeRoom()}>
+            {deliverInfo?.roomId ? t("打开协作室") : t("升为协作室")}
+          </button>
+        )}
         <button type="button" class="nx-act" onClick={focusComposer}>{t("追问")}</button>
         <span class="nx-spacer" />
         {canSeen && <button type="button" class="nx-btn sm" onClick={() => void markSeen([item.id])}>{t("标记已读")}</button>}

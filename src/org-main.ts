@@ -63,7 +63,7 @@ export interface OrgMainDeps {
   vaultRoot: () => string;
   sessionOf: (taskId: string) => { id: string; nativeRef: string | null } | null;
   /** providerId 可选：没给就按引擎缺省回退（生产 realDeps 恒取 roleEngineOf 的结果，注入测试可忽略） */
-  createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" }) => Promise<{ id: string }>;
+  createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" | "pi" }) => Promise<{ id: string }>;
   grant: (sessionId: string) => Promise<void>;
   /** 在岗、无冲突的角色（字段同 assistant.ts roleBriefs） */
   roles: () => Promise<RoleBrief[]>;
@@ -74,7 +74,7 @@ export interface OrgMainDeps {
   images: (m: AssistantMsg | undefined) => Promise<{ media_type: string; data: string }[]>;
   uploads?: (m: AssistantMsg | undefined) => Promise<{ scope: string; dir: string; files: StagedUpload[] } | null>;
   addDirectory?: (taskId: string, dir: string) => Promise<void>;
-  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
+  dispatch: (input: { dir?: string; prompt: string; role: string; provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi"; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean }) => Promise<WorkTask>;
   send: (taskId: string, input: SessionInput) => Promise<SessionMutationResult>;
   archived: (t: WorkTask) => boolean;
   snapshot: (t: WorkTask) => Promise<any>;
@@ -117,9 +117,20 @@ let deps: OrgMainDeps = realDeps;
 export const orgMainDeps = (): OrgMainDeps => deps;
 export function useOrgMainDepsForTest(patch: Partial<OrgMainDeps> | null): void { deps = patch ? { ...realDeps, ...patch } : realDeps; }
 
+/** pi 没有 CLI 级 /mcp/agent 注入协议，主会话（org-main）必须走支持编排 MCP 的引擎；
+ *  全局活跃引擎设为 pi 时只影响普通任务派发，主会话自动避开 pi 回落到其余可用引擎。 */
+function orgCapableDetected(raw: DetectedClisInput | null): DetectedClisInput | null {
+  if (!raw) return null;
+  const installedProviders = Array.isArray(raw.installedProviders) ? raw.installedProviders.filter((p) => p !== "pi") : undefined;
+  const recommendedProvider = raw.recommendedProvider === "pi" ? (installedProviders?.[0] ?? "") : raw.recommendedProvider;
+  return { ...raw, pi: { id: "pi", installed: false, bin: null }, ...(installedProviders ? { installedProviders } : {}), ...(recommendedProvider !== undefined ? { recommendedProvider } : {}) };
+}
+
 function defaultOrgSpec() {
-  return resolveEngineSpec({ activeEngine: cfg.activeEngine, dispatchDefaults: cfg.dispatch?.defaults,
-    legacyFallback: { model: orgMainModel() }, detectedClis: deps.detectedClis() });
+  const active = cfg.activeEngine?.provider === "pi" ? undefined : cfg.activeEngine;
+  const defaults = cfg.dispatch?.defaults?.provider === "pi" ? { ...cfg.dispatch.defaults, provider: "", model: "", effort: "" } : cfg.dispatch?.defaults;
+  return resolveEngineSpec({ activeEngine: active, dispatchDefaults: defaults,
+    legacyFallback: { model: orgMainModel() }, detectedClis: orgCapableDetected(deps.detectedClis()) });
 }
 
 /** 已有主会话与当前默认不同，给这次发送单独绑定当前默认，以便并发、排队和恢复。 */
@@ -145,13 +156,16 @@ export function ensureOrgMain(user?: OrgTurn): Promise<WorkTask> {
       const busyNow = s ? deps.commands(s.id).some((c) => !c.terminal && TURN_KINDS.has(c.kind)) : false;
       if (cardKey || startedDay === today || busyNow) {
         if (s) { await deps.grant(s.id); return existing; }
-        const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : "claude";
+        const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : existing.mode === "pi-bg" ? "pi" : "claude";
         const session = await deps.createSession({ taskId: existing.id, cwd: existing.cwd, model: existing.model, effort: existing.effort, providerId });
         await deps.grant(session.id);
         return existing;
       }
       deps.updateTask(existing.id, { orgRetired: true });
       log(`org main rotated for ${today}: retired [${existing.id}] (${startedDay})`);
+    }
+    if (user?.engine?.provider === "pi") {
+      throw new Error("pi 暂不支持 Ownward 主会话 MCP 编排工具，请改选 Claude / Codex / Antigravity，或在「指定目录派任务」中使用 pi");
     }
     const spec = user?.engine
       ? { providerId: user.engine.provider, model: user.engine.model, effort: user.engine.effort }

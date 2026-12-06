@@ -468,7 +468,7 @@ function buildMeta(conversationId: string, path: string, st: Stats, summary: Agy
     project,
     title,
     firstUser,
-    mtime: st.mtimeMs,
+    mtime: Math.floor(st.mtimeMs),
     size: st.size,
     active,
     _path: path,

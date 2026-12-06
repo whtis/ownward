@@ -120,3 +120,26 @@ export function readCodexTranscript(nativeRef: string, providerHome?: string, ho
     if (!out.length) return marker(invalid ? "⚠️ Codex 历史记录损坏，未能恢复可显示消息" : "Codex 历史记录中没有可显示消息"); return trimHistoryByBytes(out);
   } catch (error) { return marker(`⚠️ Codex 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`); }
 }
+/** pi 原生会话历史：`<agentDir>/sessions/--<path>--/<ts>_<nativeRef>.jsonl`。
+ *  严格校验 nativeRef 与根内路径、丢弃 84KB system 帧、先拆角色信封再截断，并按 768KB 上限裁剪防止超出 1MiB IPC 帧。 */
+export function readPiTranscript(nativeRef: string, agentDir?: string, home = homedir()): RunnerHistoryMessage[] {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(nativeRef)) throw new Error("pi nativeRef 非法");
+  try {
+    const base = agentDir?.trim() ? (isAbsolute(agentDir.trim()) ? agentDir.trim() : (() => { throw new Error("pi agentDir 非法"); })()) : join(home, ".pi", "agent");
+    const path = oneFile(join(base, "sessions"), (p) => p.endsWith(`_${nativeRef}.jsonl`));
+    const out: RunnerHistoryMessage[] = []; let invalid = 0;
+    for (const line of boundedLines(path)) {
+      let e: any; try { e = JSON.parse(line); } catch { invalid++; continue; }
+      if (!e || typeof e !== "object" || e.type !== "message" || !e.message || typeof e.message !== "object") continue;
+      const role = e.message.role;
+      if (role !== "user" && role !== "assistant") continue;
+      const raw = text(e.message.content).trim(), value = role === "user" ? stripRoleContext(raw) : raw;
+      if (!value) continue;
+      out.push({ role, text: value.slice(0, MAX_TEXT), ...(typeof e.timestamp === "string" ? { ts: e.timestamp } : {}) });
+    }
+    if (!out.length) return marker(invalid ? "⚠️ pi 历史记录损坏，未能恢复可显示消息" : "pi 历史记录中没有可显示消息");
+    return trimHistoryByBytes(out);
+  } catch (error) {
+    return marker(`⚠️ pi 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`);
+  }
+}

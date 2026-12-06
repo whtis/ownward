@@ -39,6 +39,16 @@ class TodayModelTest {
         assertFalse(isLegacyRoutine("lark:oc_1"))
     }
 
+    @Test fun `已桥接的拍板行动卡从今日去重`() {
+        val bridged = ai.ownward.app.data.Decision(id = "t1:action:deliver:t1", taskId = "t1", sessionId = "t1", requestId = "action:deliver:t1", kind = "signoff", actionId = "deliver:t1", state = "pending", requestedAt = "2026-11-04T10:00:00Z")
+        val legacy = ai.ownward.app.data.Decision(id = "t2:action:watchdog:t2", taskId = "t2", sessionId = "t2", requestId = "action:watchdog:t2", kind = "signoff", state = "pending", requestedAt = "2026-11-04T10:00:00Z")
+        val done = ai.ownward.app.data.Decision(id = "t3:action:deliver:t3", taskId = "t3", sessionId = "t3", requestId = "action:deliver:t3", kind = "signoff", actionId = "deliver:t3", state = "decided", requestedAt = "2026-11-04T10:00:00Z")
+        val ids = signoffActionIds(listOf(bridged, legacy, done))
+        assertEquals(setOf("deliver:t1", "watchdog:t2"), ids)
+        val acts = listOf(A("deliver:t1", kind = "decide"), A("watchdog:t2", kind = "decide"), A("deliver:t3", kind = "decide"), A("lark:1"))
+        assertEquals(listOf("deliver:t3", "lark:1"), todayActions(acts, excluding = ids).map { it.id })
+    }
+
     @Test fun `行动项状态的请求体：ids 数组 + state + 暂缓 120 分钟；单卡用 id`() {
         assertEquals("""{"ids":["a","b"],"state":"dismissed","snoozeMin":120}""", actionStateBody(listOf("a", "b"), "dismissed").toString())
         assertEquals("""{"id":"a","state":"resolved","snoozeMin":120}""", actionStateBody("a", "resolved").toString())

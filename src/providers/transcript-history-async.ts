@@ -1,7 +1,8 @@
 import type { RunnerHistoryMessage } from "../runner/server.ts";
 
 type Job = { kind: "claude"; nativeRef: string; home?: string }
-  | { kind: "codex"; nativeRef: string; providerHome?: string; home?: string };
+  | { kind: "codex"; nativeRef: string; providerHome?: string; home?: string }
+  | { kind: "pi"; nativeRef: string; agentDir?: string; home?: string };
 
 const MAX_WORKERS = 2;
 const WORKER_TIMEOUT_MS = 15_000;
@@ -36,3 +37,4 @@ async function run(job: Job): Promise<RunnerHistoryMessage[]> {
 
 export const readClaudeTranscriptAsync = (nativeRef: string, home?: string) => run({ kind: "claude", nativeRef, ...(home ? { home } : {}) });
 export const readCodexTranscriptAsync = (nativeRef: string, providerHome?: string, home?: string) => run({ kind: "codex", nativeRef, ...(providerHome ? { providerHome } : {}), ...(home ? { home } : {}) });
+export const readPiTranscriptAsync = (nativeRef: string, agentDir?: string, home?: string) => run({ kind: "pi", nativeRef, ...(agentDir ? { agentDir } : {}), ...(home ? { home } : {}) });

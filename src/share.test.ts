@@ -50,6 +50,11 @@ describe("share HTML hosting", () => {
       expect(resolved.csp).not.toContain("allow-same-origin");
       expect(resolved.csp).toContain("frame-ancestors 'none'");
       expect(resolved.csp).toContain(`https://own.example.com/share/${res.entry.token}/`);
+      const servedHtml = Buffer.from(resolved.bin).toString("utf8");
+      expect(servedHtml).toContain('rel="icon" type="image/svg+xml"');
+      expect(servedHtml).toContain("%23E58D37");
+      expect(servedHtml).toContain('property="og:image" content="https://own.example.com/icon-512.png"');
+      expect(servedHtml).toContain('rel="apple-touch-icon"');
     }
     expect(buildShareHtmlCsp()).not.toContain("allow-same-origin");
   });
@@ -139,6 +144,9 @@ describe("share HTML hosting", () => {
 
       const rLink = await fetch(base + "/share/" + pubLink.entry.token, { headers: remoteHdr });
       const rLinkBody = await rLink.text();
+      const rOgIcon = await fetch(base + "/icon-512.png", { headers: remoteHdr });
+      const rFavicon = await fetch(base + "/favicon.ico", { headers: remoteHdr });
+      const rApiDeny = await fetch(base + "/api/state", { headers: remoteHdr });
       const rAuthDeny = await fetch(base + "/share/" + pubAuth.entry.token, { headers: remoteHdr });
       const rAuthOk = await fetch(base + "/share/" + pubAuth.entry.token, { headers: { ...remoteHdr, authorization: "Bearer " + apiToken } });
       const rMissing = await fetch(base + "/share/aaaaaaaaaaaaaaaaaaaaaaaa", { headers: remoteHdr });
@@ -150,6 +158,11 @@ describe("share HTML hosting", () => {
       console.log(JSON.stringify({
         linkStatus: rLink.status,
         linkHasBody: rLinkBody.includes("Hello Share"),
+        linkHasBrandMeta: rLinkBody.includes("https://own.example.com/icon-512.png") && rLinkBody.includes("%23E58D37"),
+        ogIconStatus: rOgIcon.status,
+        ogIconMime: rOgIcon.headers.get("content-type") || "",
+        faviconStatus: rFavicon.status,
+        apiDenyStatus: rApiDeny.status,
         linkCsp: rLink.headers.get("content-security-policy") || "",
         linkRobots: rLink.headers.get("x-robots-tag") || "",
         authDenyStatus: rAuthDeny.status,
@@ -175,6 +188,11 @@ describe("share HTML hosting", () => {
     const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
     expect(out.linkStatus).toBe(200);
     expect(out.linkHasBody).toBe(true);
+    expect(out.linkHasBrandMeta).toBe(true);
+    expect(out.ogIconStatus).toBe(200);
+    expect(out.ogIconMime).toBe("image/png");
+    expect(out.faviconStatus).toBe(200);
+    expect(out.apiDenyStatus).toBe(401);
     expect(out.linkCsp).toContain("sandbox allow-scripts");
     expect(out.linkCsp).not.toContain("allow-same-origin");
     expect(out.linkRobots).toBe("noindex, nofollow");

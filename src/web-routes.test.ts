@@ -7,7 +7,7 @@ import { webStaticCache, webStaticEtag, webStaticRoute } from "./server.ts";
 
 const root = mkdtempSync(join(tmpdir(), "ownward-web-routes-"));
 const dist = join(root, "dist"), pub = join(root, "public");
-const PUBLIC_FILES = ["style.css", "i18n-en.js", "i18n.js", "icon.svg", "manifest.webmanifest", "strategy.html"];
+const PUBLIC_FILES = ["style.css", "i18n-en.js", "i18n.js", "icon.svg", "favicon.ico", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "strategy.html"];
 mkdirSync(dist); mkdirSync(pub);
 for (const f of ["index.html", "main.js", "boot.js", "main.css", "chunk-abc123.js"]) writeFileSync(join(dist, f), f);
 for (const f of PUBLIC_FILES) writeFileSync(join(pub, f), f);

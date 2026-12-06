@@ -50,6 +50,7 @@ import {
   splitBentoThreads,
   threadBriefTitle,
   threadPrimaryRole,
+  threadShiftTaskId,
   threadSummaryText,
   threadTaskIds,
   turnAutoFoldable,
@@ -255,7 +256,7 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
             {(st.orphans || []).includes(u.id) && <div class="nx-as-orphan">{t("这句没处理完（daemon 重启了）")} <button type="button" class="nx-btn sm ghost" onClick={() => onResend(u.id)}>{t("重发")}</button></div>}
           </div>
         </div>
-      ) : <div class="nx-dim">{t("较早的一问（已不在最近的记录里）")}</div>}
+      ) : turn.items.some((m) => !!m.replyTo) ? <div class="nx-dim">{t("较早的一问（已不在最近的记录里）")}</div> : null}
       {consults.length > 0 && <ConsultCard list={consults} />}
       {turn.items.map((m) => {
         const matchedTopic = m.dispatch ? topicsByTask.get(m.dispatch.taskId) : undefined;
@@ -313,6 +314,7 @@ function BentoCard({
   const summary = threadSummaryText(g);
   const lastDispatch = [...g.items].reverse().find((m) => !!m.dispatch)?.dispatch || null;
   const primaryTaskId = threadTaskIds(g).at(-1) || "";
+  const openTaskId = primaryTaskId || threadShiftTaskId(g);
   const age = g.lastTs ? ageText(Date.parse(g.lastTs), Date.now(), t) : "";
 
   if (!expanded) {
@@ -339,7 +341,7 @@ function BentoCard({
           <button type="button" class="nx-btn sm ghost" data-act="expand-card" onClick={() => onToggleExpand(g.key)}>{t("展开详情")}</button>
           {!!g.user && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("追问")}</button>}
           <span class="nx-spacer" />
-          {primaryTaskId && !lastDispatch && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开会话 ›")}</button>}
+          {openTaskId && !lastDispatch && <button type="button" class="nx-link" onClick={() => go(openTaskId)}>{t("打开会话 ›")}</button>}
           {canArchive && (
             <button type="button" class="nx-btn sm nx-head-done" data-act="card-archive" title={t("完成并收进「已收口」")} onClick={() => onArchive(g, true)}>
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
@@ -434,7 +436,7 @@ function BentoCard({
         {!!g.user && !continuing && (
           <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("接着这件事说")}</button>
         )}
-        {primaryTaskId && <button type="button" class="nx-link" onClick={() => go(primaryTaskId)}>{t("打开完整会话 ›")}</button>}
+        {openTaskId && <button type="button" class="nx-link" onClick={() => go(openTaskId)}>{t("打开完整会话 ›")}</button>}
         <span class="nx-spacer" />
         {canArchive && (
           <button type="button" class="nx-btn sm nx-head-done" data-act="card-archive" title={t("完成并收进「已收口」")} onClick={() => onArchive(g, true)}>
@@ -485,6 +487,7 @@ function FocusedCardView({
   const title = boardAskItem?.headline || threadBriefTitle(g);
   const rawPrompt = String(g.user?.text || "").replace(/\s+/g, " ").trim();
   const roleInfo = threadPrimaryRole(g);
+  const shiftTaskId = threadShiftTaskId(g);
   const allCardMsgs = turns.flatMap(({ user, items }) => (user ? [user, ...items] : items));
 
   return (
@@ -504,6 +507,9 @@ function FocusedCardView({
           </div>
         </div>
         <div class="nx-head-tools">
+          {shiftTaskId && (
+            <button type="button" class="nx-btn sm ghost" onClick={() => go(shiftTaskId)}>{t("打开完整会话 ›")}</button>
+          )}
           {canArchive && (
             <button type="button" class="nx-btn sm nx-head-done" data-act="card-archive" title={t("标为已读：收进已完成·更早")} onClick={() => onArchive(g, true)}>
               <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
@@ -949,6 +955,15 @@ export function AssistantView({ itemId }: { itemId: string }) {
                 )}
                 <button
                   type="button"
+                  class="nx-btn sm"
+                  data-act="new-room"
+                  title={t("新建多角色协作室（需求 → 研发 → 独立验收 → 一键交付）")}
+                  onClick={() => navigate({ item: "new:room", turn: null })}
+                >
+                  <span>{t("协作室")}</span>
+                </button>
+                <button
+                  type="button"
                   class="nx-btn nx-as-newcard"
                   data-act="new-card"
                   aria-expanded={showNewCardEditor}
@@ -1046,6 +1061,26 @@ export function AssistantView({ itemId }: { itemId: string }) {
               </>
             )}
 
+            {(workItems.value?.items || []).filter((it) => !!it.room).map((rm) => (
+              <div key={rm.id} data-span="2">
+                <button
+                  type="button"
+                  class="nx-rm-wall-card"
+                  data-needs={rm.column === "needs-you" ? "true" : undefined}
+                  onClick={() => navigate({ item: rm.id, turn: null })}
+                >
+                  <div class="nx-rm-wall-hd">
+                    <span class="nx-chip">{t("协作室")}</span>
+                    {rm.who.project && <span class="nx-chip">{rm.who.project}</span>}
+                    <span>{rm.reason || rm.room?.stage}</span>
+                    <span class="nx-spacer" />
+                    <span class="mono">{rm.room?.autoHops}/{rm.room?.maxAutoHops}</span>
+                  </div>
+                  <div class="nx-rm-wall-title">{rm.headline || rm.title}</div>
+                  {rm.conclusion && <div class="nx-rm-wall-sum">{rm.conclusion}</div>}
+                </button>
+              </div>
+            ))}
             {orphanTopics.map((tp) => <div key={tp.id} data-span="2"><TopicCard topic={tp} go={(id) => navigate({ item: id, turn: null })} /></div>)}
             {st && assistantError.value && <div data-span="2" class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
             {busy && !hasTurn && !st?.breaker && (

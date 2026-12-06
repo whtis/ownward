@@ -68,8 +68,12 @@ struct ContactRow: View {
     @ViewBuilder private var avatar: some View {
         switch contact.key {
         case .assistant:
-            Text("O").font(.owLabelM).foregroundStyle(.white).frame(width: 34, height: 34)
-                .background(Color(hexString: roleColor("Ownward")), in: Circle())
+            Image("ShibaAvatar")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 34, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OW.outline, lineWidth: 0.75))
         case .role:
             let c = Color(hexString: contact.role.map(roleHue) ?? roleColor(contact.name))
             Text(String(contact.name.prefix(1)).uppercased()).font(.owLabelM).foregroundStyle(c).frame(width: 34, height: 34)
@@ -166,8 +170,12 @@ struct DraftHead: View {
             Group {
                 switch target {
                 case .assistant:
-                    Text("O").font(.owLabelM).foregroundStyle(.white).frame(width: 40, height: 40)
-                        .background(Color(hexString: roleColor("Ownward")), in: Circle())
+                    Image("ShibaAvatar")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(OW.outline, lineWidth: 0.75))
                 case .role(_, let name, _, let color):
                     let c = Color(hexString: color)
                     Text(String(name.prefix(1)).uppercased()).font(.owLabelM).foregroundStyle(c).frame(width: 40, height: 40)

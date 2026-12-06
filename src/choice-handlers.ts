@@ -28,6 +28,10 @@ export interface ChoiceDeps {
   /** 「11-04 17:02」：notice 里的时刻（notices.ts noticeTime） */
   clock(): string;
   resetBreaker: typeof recoverBackgroundAI;
+  /** 点「再等等」时刷新看门狗冷却起点，避免用户稍晚点选后短时间内被再次打扰 */
+  snoozeWatchdog?: (taskId: string) => void;
+  runDelivery?: typeof import("./delivery-actions.ts").runDeliveryAction;
+  handleRoomChoice?: typeof import("./rooms/engine.ts").handleRoomDecisionChoice;
 }
 
 export { HUMAN_VIA };
@@ -111,7 +115,11 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
           d.log(`choice [${a.id}] 中断本轮`);
           return ok("已请求中断");
         }
-        if (option === TASK_STUCK.wait) { d.log(`choice [${a.id}] 再等等`); return ok("再等等：看门狗过一小时再来看它"); }
+        if (option === TASK_STUCK.wait) {
+          try { d.snoozeWatchdog?.(id); } catch (e) { d.log(`choice [${a.id}] 刷新看门狗冷却没成：${e instanceof Error ? e.message : e}`); }
+          d.log(`choice [${a.id}] 再等等`);
+          return ok("再等等：看门狗过一小时再来看它");
+        }
         return fail(`不认识的选项「${option}」`, 400);
       },
     },
@@ -139,6 +147,46 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
         return fail(`不认识的选项「${option}」`, 400);
       },
     },
+    {
+      name: "delivery",
+      match: (a) => a.id.startsWith("deliver:") && a.source === "delivery",
+      ownsNotice: (_a, o) => o !== "暂不发布",
+      async handle(a, option, ctx) {
+        if (!HUMAN_VIA.has(ctx.via)) {
+          d.log(`choice [${a.id}] 拒绝：来源 ${ctx.via} 不是人的入口`);
+          return fail("代码交付与发布只能由人在网页、飞书或手机上拍板", 403);
+        }
+        const id = taskOf(a);
+        const { mapOptionToDeliveryKind, runDeliveryAction } = await import("./delivery-actions.ts");
+        const kind = mapOptionToDeliveryKind(option);
+        if (!kind) return fail(`不认识的交付选项「${option}」`, 400);
+        if (kind === "skip") {
+          d.recordNotice({ taskId: id, kind: "note", source: ctx.via, text: `用户在 ${d.clock()} 选择「暂不发布」` });
+          return ok("已暂不发布，分支与工作区保留");
+        }
+        const roomNote = typeof a.ref?.note === "string" && a.ref.note.startsWith("room:") ? a.ref.note.slice("room:".length) : undefined;
+        const exec = d.runDelivery ?? runDeliveryAction;
+        const res = await exec({ taskId: id, action: kind, via: ctx.via, ...(roomNote ? { roomId: roomNote } : {}) });
+        if (res.ok) return ok(res.msg);
+        const err = res as { ok: false; msg: string; status?: number };
+        return fail(err.msg, err.status ?? 409);
+      },
+    },
+    {
+      name: "room-decision",
+      match: (a) => a.source === "room" && (a.id.startsWith("room-plan:") || a.id.startsWith("room-qa:") || a.id.startsWith("room-halt:")),
+      async handle(a, option, ctx) {
+        if (!HUMAN_VIA.has(ctx.via)) {
+          d.log(`choice [${a.id}] 拒绝：来源 ${ctx.via} 不是人的入口`);
+          return fail("协作室拍板只能由人在网页、飞书或手机上操作", 403);
+        }
+        const kind = a.id.startsWith("room-plan:") ? "plan" : a.id.startsWith("room-qa:") ? "qa" : "halt";
+        const roomId = a.id.slice(a.id.indexOf(":") + 1);
+        const handler = d.handleRoomChoice ?? (await import("./rooms/engine.ts")).handleRoomDecisionChoice;
+        const res = await handler(roomId, kind, option);
+        return res.ok ? ok(res.msg) : fail(res.msg, 409);
+      },
+    },
   ];
 }
 
@@ -163,6 +211,11 @@ export function realChoiceDeps(): ChoiceDeps {
     log: (msg) => utilMod!.log(msg),
     clock: () => noticesMod!.noticeTime(Date.now()),
     resetBreaker: recoverBackgroundAI,
+    snoozeWatchdog(id) {
+      const t = dispatchMod!.loadTasks().find((x) => x.id === id);
+      if (!t) return;
+      dispatchMod!.updateTask(id, { watchdog: { ...(t.watchdog ?? {}), escalatedAt: new Date().toISOString() } });
+    },
   };
 }
 let dispatchMod: typeof import("./dispatch.ts") | null = null;

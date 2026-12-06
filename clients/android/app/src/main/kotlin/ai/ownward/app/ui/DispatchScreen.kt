@@ -83,7 +83,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /** /api/work 只认这三个引擎（src/verticals.ts 白名单）；chat 的 codex-alt 之类第二账号键派任务不可用 */
-private val ENGINES = listOf("claude" to "Claude", "codex" to "Codex", "codebuddy" to "CodeBuddy", "agy" to "Antigravity")
+private val ENGINES = listOf("claude" to "Claude", "codex" to "Codex", "codebuddy" to "CodeBuddy", "agy" to "Antigravity", "pi" to "pi")
 
 /** 服务端 chat.providers 没配该引擎时的兜底型号表（与 web/app.js 同一份） */
 private val FALLBACK_MODELS = mapOf(
@@ -97,6 +97,7 @@ private val WORK_PROVIDER_EFFORTS = mapOf(
     "claude" to listOf("low", "medium", "high", "xhigh", "max"),
     "codebuddy" to listOf("minimal", "low", "medium", "high", "xhigh", "max"),   // codebuddy --help 比 claude 多一档 minimal
     "agy" to listOf("low", "medium", "high", "xhigh", "max"),
+    "pi" to listOf("off", "minimal", "low", "medium", "high", "xhigh", "max"),
 )
 
 internal val WORK_CODEX_MODEL_EFFORTS = linkedMapOf(
@@ -115,6 +116,7 @@ internal fun workProviderHandoffModel(provider: String): String = when (provider
     "codex" -> "gpt-5.6-sol"
     "codebuddy" -> "hy3"
     "agy" -> "gemini-4-carbon"
+    "pi" -> ""
     else -> "sonnet"
 }
 

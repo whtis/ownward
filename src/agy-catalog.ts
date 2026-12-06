@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
+import { MODEL_ID_RE } from "./pi-catalog.ts";
 import { AGY_EFFORTS, type AgyEffort } from "./providers/agy/protocol.ts";
 
 export { AGY_EFFORTS, type AgyEffort };
@@ -20,7 +21,7 @@ export interface AgyModelEntry {
 }
 
 export interface AgyCatalog {
-  source: "cli-models" | "builtin" | "disabled";
+  source: "cli-models" | "unavailable" | "disabled";
   reason?: string;
   models: readonly AgyModelEntry[];
   rawSlugs: ReadonlySet<string>;
@@ -29,29 +30,9 @@ export interface AgyCatalog {
 const HELP_TTL_MS = 6 * 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 15_000;
 
-export const BUILTIN_AGY_MODELS: readonly AgyModelEntry[] = Object.freeze([
-  { slug: "gemini-4-neon", displayName: "Gemini 4 Neon", efforts: Object.freeze(["low", "medium", "high", "xhigh"] as const), defaultEffort: "high" },
-  { slug: "gemini-4-carbon", displayName: "Gemini 4 Carbon", efforts: Object.freeze(["low", "medium", "high"] as const), defaultEffort: "medium" },
-  { slug: "gemini-4-argon", displayName: "Gemini 4 Argon", efforts: Object.freeze(["low", "medium", "high"] as const), defaultEffort: "medium" },
-  { slug: "gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", efforts: Object.freeze(["low", "medium", "high", "xhigh"] as const), defaultEffort: "high" },
-  { slug: "gemini-pro-orchestrator-neon", displayName: "Orchestrator (Neon)", efforts: Object.freeze([]), defaultEffort: "" },
-  { slug: "gemini-pro-orchestrator", displayName: "Orchestrator (Carbon)", efforts: Object.freeze([]), defaultEffort: "" },
-  { slug: "gemini-pro-orchestrator-argon", displayName: "Orchestrator (Argon)", efforts: Object.freeze([]), defaultEffort: "" },
-  { slug: "gemini-3.8-flash", displayName: "Gemini 3.8 Flash", efforts: Object.freeze(["low", "medium", "high"] as const), defaultEffort: "medium" },
-  { slug: "claude-opus-5-5", displayName: "Claude Opus 5.5", efforts: Object.freeze(["low", "medium", "high"] as const), defaultEffort: "medium" },
-  { slug: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", efforts: Object.freeze(["low", "medium", "high"] as const), defaultEffort: "medium" },
-  { slug: "gpt-oss-120b-medium", displayName: "GPT-OSS 120B (Medium)", efforts: Object.freeze([]), defaultEffort: "" },
-]);
-
-function expandBuiltinRawSlugs(models: readonly AgyModelEntry[]): Set<string> {
-  const out = new Set<string>();
-  for (const m of models) {
-    if (m.efforts.length) for (const e of m.efforts) out.add(`${m.slug}-${e}`);
-    else out.add(m.slug);
-  }
-  return out;
-}
-const BUILTIN_RAW_SLUGS = expandBuiltinRawSlugs(BUILTIN_AGY_MODELS);
+/** 不再内置硬编码的 agy 模型表：模型列表全部来自 `agy models` 实时拉取 */
+export const BUILTIN_AGY_MODELS: readonly AgyModelEntry[] = Object.freeze([]);
+const EMPTY_RAW_SLUGS: ReadonlySet<string> = new Set();
 
 const SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/;
 const LABEL_SUFFIX_RE = /\s*\((?:Low|Medium|High|XHigh|Extra|Max)\)\s*$/i;
@@ -67,7 +48,7 @@ export function parseAgyModelsOutput(output: string): { models: AgyModelEntry[];
     const tab = line.indexOf("\t");
     if (tab <= 0) continue;
     const slug = line.slice(0, tab).trim(), name = line.slice(tab + 1).trim();
-    if (!slug || !name || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(slug) || rawSlugs.has(slug)) continue;
+    if (!slug || !name || !MODEL_ID_RE.test(slug) || rawSlugs.has(slug)) continue;
     rawSlugs.add(slug);
     const m = slug.match(SUFFIX_RE);
     if (m && AGY_EFFORTS.includes(m[2] as AgyEffort)) {
@@ -107,12 +88,12 @@ const inflight = new Map<string, Promise<AgyCatalog>>();
 export function resetAgyCatalogCache(): void { cache = null; inflight.clear(); }
 
 export function currentAgyCatalog(): AgyCatalog {
-  return cache?.catalog ?? { source: "builtin", models: BUILTIN_AGY_MODELS, rawSlugs: BUILTIN_RAW_SLUGS };
+  return cache?.catalog ?? { source: "unavailable", models: BUILTIN_AGY_MODELS, rawSlugs: EMPTY_RAW_SLUGS };
 }
 
 export function probeAgyCatalog(command: readonly string[], options: { enabled?: boolean; now?: number; env?: Record<string, string | undefined>; force?: boolean } = {}): Promise<AgyCatalog> {
   if (options.enabled !== true) {
-    return Promise.resolve({ source: "disabled", reason: "providers.agy.enabled 未开启，未探测 CLI", models: BUILTIN_AGY_MODELS, rawSlugs: BUILTIN_RAW_SLUGS });
+    return Promise.resolve({ source: "disabled", reason: "providers.agy.enabled 未开启，未探测 CLI", models: BUILTIN_AGY_MODELS, rawSlugs: EMPTY_RAW_SLUGS });
   }
   const key = command.join(" "), now = options.now ?? Date.now();
   if (cache && cache.key === key && !options.force && now - cache.at < HELP_TTL_MS) return Promise.resolve(cache.catalog);
@@ -137,7 +118,7 @@ export function probeAgyCatalog(command: readonly string[], options: { enabled?:
       if (!parsed.models.length) throw new Error("agy models 未返回可解析型号");
       catalog = { source: "cli-models", models: parsed.models, rawSlugs: parsed.rawSlugs };
     } catch (error) {
-      catalog = { source: "builtin", reason: error instanceof Error ? error.message : String(error), models: BUILTIN_AGY_MODELS, rawSlugs: BUILTIN_RAW_SLUGS };
+      catalog = { source: "unavailable", reason: error instanceof Error ? error.message : String(error), models: BUILTIN_AGY_MODELS, rawSlugs: EMPTY_RAW_SLUGS };
     }
     cache = { key, at: now, catalog };
     return catalog;
@@ -174,7 +155,7 @@ export function readAgyCliDefaults(
       const eff = rawSlugMatch[2] as AgyEffort;
       if (family) return { model: family.slug, ...(family.efforts.includes(eff) ? { effort: eff } : {}) };
     }
-    if (/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(saved)) return { model: saved };
+    if (MODEL_ID_RE.test(saved)) return { model: saved };
     return {};
   } catch {
     return {};

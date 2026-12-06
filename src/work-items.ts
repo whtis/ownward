@@ -80,6 +80,17 @@ export interface WorkItem {
   automated?: true;
   /** 真实来源标记：来自 TIS.ME（主助手事卡）的事项（主助手事卡本身、由主助手事卡派发或关联跟进的普通事项；排除普通角色直聊、外部接管会话、协作子任务与自动例行任务） */
   fromAssistant?: true;
+  /** 站内多角色协作室投影元信息（id = "room:<roomId>" 时携带，旧移动端忽略该可选字段保持兼容） */
+  room?: {
+    id: string;
+    stage: string;
+    status: string;
+    activeSeat: string | null;
+    participantCount: number;
+    autoHops: number;
+    maxAutoHops: number;
+    devTaskId?: string;
+  };
 }
 export interface WorkColumns { "needs-you": number; running: number; done: number }
 export interface WorkItemsPayload { items: WorkItem[]; columns: WorkColumns; generatedAt: string }
@@ -879,9 +890,12 @@ export async function workItemsSnapshot(opts: { fresh?: boolean; maxAgeMs?: numb
   if (!opts.fresh && inflight) return inflight;
   const run: Promise<WorkItemsPayload> = (async () => {
     const s = await sources(now);
-    const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), await pendingSignoffs()), await roleColors(now)));
     const { withCollaboration } = await import("./collaboration-view.ts"), { readLedger } = await import("./agent-mcp.ts"), { loadTasks } = await import("./dispatch.ts");
-    const items = withCollaboration(base, loadTasks(), readLedger(), s.store);
+    const tasksAll = loadTasks();
+    const pendingList = await pendingSignoffs();
+    const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), pendingList), await roleColors(now)));
+    const collab = withCollaboration(base, tasksAll, readLedger(), s.store);
+    const items = await withRoomItems(collab, pendingList, s.store);
     const value = { items, columns: workColumns(items), generatedAt: new Date(now).toISOString() };
     if (!cache || cache.started <= now) cache = { at: Date.now(), started: now, value };
     remember(value);
@@ -900,6 +914,106 @@ async function withDiffstat(items: WorkItem[]): Promise<WorkItem[]> {
     diffstatCache ??= D.createDiffstatCache({ onChange: () => notifyWorkChanged("diffstat") });
     return await diffstatCache.apply(items, loadTasks());
   } catch (e) { log(`work-items: diffstat 没算出来（${e instanceof Error ? e.message : e}），这一帧不带`); return items; }
+}
+
+/** 站内协作室投影进统一工作看板：不破坏 iOS/Android 既有 WorkItem 形状（kind 沿用 "task"，附加可选 room 字段），
+ *  并把挂靠在活跃协作室下的子席位任务收口到对应协作室卡，聚合其待拍板 Decision。 */
+async function withRoomItems(items: WorkItem[], signoffs: readonly PendingSignoff[], store: WorkSeenStore): Promise<WorkItem[]> {
+  try {
+    const { listRooms } = await import("./rooms/store.ts");
+    const rooms = listRooms({ dataRoot: DATA });
+    if (!rooms.length) return items;
+
+    const childTaskIds = new Set<string>();
+    const roomCards: WorkItem[] = [];
+    const stageOrder = ["spec", "dev", "verify", "deliver"] as const;
+    const stageLabels: Record<string, string> = { spec: "需求", dev: "研发", verify: "验收", deliver: "交付" };
+
+    for (const r of rooms) {
+      const memberTaskIds = new Set<string>(r.participants.map((p) => p.taskId).filter((x): x is string => !!x));
+      for (const tid of memberTaskIds) childTaskIds.add(tid);
+      const relatedSignoffs = signoffs.filter((s) => s.taskId === r.id || memberTaskIds.has(s.taskId));
+      const pending = relatedSignoffs.length;
+      const decisionIds = relatedSignoffs.map((s) => s.id);
+
+      const devP = r.participants.find((p) => p.seat === "dev");
+      const activeP = r.activeSeat ? r.participants.find((p) => p.seat === r.activeSeat) : undefined;
+      const primaryP = activeP ?? devP ?? r.participants[0];
+      const lastAt = Date.parse(r.updatedAt) || Date.parse(r.createdAt) || Date.now();
+      const seenAt = store.seen[`room:${r.id}`] ?? 0;
+      const isNeedsYou = pending > 0 || r.status === "ready_to_deliver" || r.status === "halted";
+      const column: WorkColumn = isNeedsYou ? "needs-you" : r.status === "running" ? "running" : "done";
+      const seen = !isNeedsYou && column === "done" && seenAt >= lastAt;
+      const curIdx = r.stage === "done" ? 4 : Math.max(0, stageOrder.indexOf(r.stage as (typeof stageOrder)[number]));
+      const hasSpec = r.participants.some((p) => p.seat === "spec");
+      const hasQa = r.participants.some((p) => p.seat === "qa");
+      const nodes: WorkNode[] = stageOrder.map((st, idx) => {
+        if (st === "spec" && !hasSpec) return { stage: st, label: stageLabels[st]!, state: "skipped" };
+        if (st === "verify" && !hasQa) return { stage: st, label: stageLabels[st]!, state: "skipped" };
+        if (idx < curIdx) return { stage: st, label: stageLabels[st]!, state: "done" };
+        if (idx === curIdx) {
+          return {
+            stage: st,
+            label: stageLabels[st]!,
+            state: r.status === "running" ? "running" : r.status === "halted" ? "failed" : isNeedsYou ? "waiting" : "pending",
+          };
+        }
+        return { stage: st, label: stageLabels[st]!, state: "pending" };
+      });
+      const reason = pending > 0
+        ? `等你拍板：${relatedSignoffs[0]!.brief}`
+        : r.status === "halted"
+          ? (r.lastError || "自动流转触发熔断，等你裁决")
+          : r.status === "ready_to_deliver"
+            ? "可交付放行，等你一键确认"
+            : r.status === "running" && activeP
+              ? `${activeP.roleName} 正在执行`
+              : r.status === "waiting_human"
+                ? "等待你继续指示"
+                : "";
+      roomCards.push({
+        id: `room:${r.id}`,
+        kind: "task",
+        title: oneLine(r.goal || r.title, 90),
+        headline: clipSmart(r.title, 24).text,
+        who: {
+          ...(primaryP?.roleId ? { roleId: primaryP.roleId } : {}),
+          roleName: primaryP?.roleName || "协作室",
+          project: r.project || "协作室",
+          ...(primaryP?.color ? { color: primaryP.color } : {}),
+        },
+        column,
+        reason,
+        pending,
+        ...(decisionIds.length ? { decisionIds } : {}),
+        nodes,
+        conclusion: r.summary || "",
+        lastAt,
+        startedAt: r.createdAt,
+        links: { sessionId: devP?.taskId || r.activeTaskId || "" },
+        seen,
+        fresh: !seen && column === "done",
+        acts: seen ? ["open"] : ["open", "seen"],
+        ...(r.status === "halted" ? { failed: true as const } : {}),
+        room: {
+          id: r.id,
+          stage: r.stage,
+          status: r.status,
+          activeSeat: r.activeSeat,
+          participantCount: r.participants.length,
+          autoHops: r.budget.autoHops,
+          maxAutoHops: r.budget.maxAutoHops,
+          ...(devP?.taskId ? { devTaskId: devP.taskId } : {}),
+        },
+      });
+    }
+
+    const filtered = items.filter((it) => !(it.kind === "task" && childTaskIds.has(it.id)));
+    return [...roomCards, ...filtered];
+  } catch (e) {
+    log(`work-items: 协作室投影失败（${e instanceof Error ? e.message : e}）`);
+    return items;
+  }
 }
 
 /** POST /api/work/items/seen */
@@ -975,7 +1089,7 @@ export async function workInputsSignature(root = DATA, now = Date.now()): Promis
   const st = (f: string) => { try { const x = statSync(f); return `${x.size}:${x.mtimeMs}`; } catch { return "-"; } };
   const { kernelSessionsFile } = await import("./storage/layout.ts");
   const files = [join(root, "runner", "events.jsonl"), join(root, "runner", "commands.jsonl"), join(root, "kernel", "decisions.jsonl"), join(root, "tasks.json"),
-    join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "orchestrator", "topics.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), kernelSessionsFile(root),
+    join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "orchestrator", "topics.json"), join(root, "rooms", "index.json"), join(root, "rooms", "delivery-jobs.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), kernelSessionsFile(root),
     // legacy 会话文件 / codex 元数据都是原子写（临时文件 + rename），目录 mtime 跟着变
     join(root, "tasks")];
   const G = await import("./github-pr.ts"), A = await import("./assistant.ts");

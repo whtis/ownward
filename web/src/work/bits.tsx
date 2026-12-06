@@ -6,7 +6,7 @@ import { t } from "../i18n.ts";
 import type { WorkItem, WorkNode } from "../types.ts";
 import { avatarChar, roleColor, whoName, type StatusTone } from "./list-model.ts";
 
-/** 角色色头像：淡底 + 色字（角色色只出现在头像和 2px 细条上，不做大色块）；主助手是唯一实色头像 */
+/** 角色色头像：淡底 + 色字（角色色只出现在头像和 2px 细条上，不做大色块）；主助手统一使用柴犬掌柜阿柴头像 */
 export function Avatar({ item, size = 32, badge, live }: { item: Pick<WorkItem, "kind" | "who">; size?: number; badge?: number; live?: boolean }) {
   const name = whoName(item);
   // 角色表配过颜色的用角色色（服务端已校验成 #rrggbb，这里再校验一次才拼进 style），没配就按名字哈希
@@ -15,16 +15,20 @@ export function Avatar({ item, size = 32, badge, live }: { item: Pick<WorkItem, 
   const cls = item.kind === "ask" ? "nx-av assistant" : item.kind === "pr" ? "nx-av pr" : "nx-av";
   return (
     <span class={cls} style={style} aria-hidden="true">
-      {item.kind === "ask" ? "O" : item.kind === "pr" ? "PR" : avatarChar(name)}
+      {item.kind === "ask" ? <img class="nx-av-img" src="/achai.png" alt="" width={size} height={size} /> : item.kind === "pr" ? "PR" : avatarChar(name)}
       {badge ? <span class="nx-av-badge">{badge}</span> : live ? <span class="nx-av-dot" /> : null}
     </span>
   );
 }
 
-/** 对话流的 22px 方头像（DESIGN §6）：我 = 墨底反色「我」；主助手 Ownward = 墨底反色 O（唯一实色头像）；角色 = 角色色淡底色字（角色色只做头像淡底，不做大色块） */
+/** 对话流的 22px 方头像（DESIGN §6）：我 = 墨底反色「我」；主助手 Ownward = 柴犬掌柜阿柴头像；角色 = 角色色淡底色字（角色色只做头像淡底，不做大色块） */
 export function Sq({ me, assistant, name, color }: { me?: boolean; assistant?: boolean; name: string; color?: string }) {
   const solid = me || assistant;
-  return <span class={me ? "nx-cv-av me" : assistant ? "nx-cv-av assistant" : "nx-cv-av"} style={solid ? undefined : `--c:${color || roleColor(name)}`} aria-hidden="true">{me ? t("我") : avatarChar(name)}</span>;
+  return (
+    <span class={me ? "nx-cv-av me" : assistant ? "nx-cv-av assistant" : "nx-cv-av"} style={solid ? undefined : `--c:${color || roleColor(name)}`} aria-hidden="true">
+      {me ? t("我") : assistant ? <img class="nx-av-img" src="/achai.png" alt="" width="22" height="22" /> : avatarChar(name)}
+    </span>
+  );
 }
 
 /** markdown 块：mdHtml 先转义再组装，所以这里可以 innerHTML（全前端只有这一处这么做） */

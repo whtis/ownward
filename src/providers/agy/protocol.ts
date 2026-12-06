@@ -1,6 +1,7 @@
 import { createHash } from "crypto";
 import { isAbsolute } from "path";
 import { parseAskOptionLabel } from "../../ask-questions.ts";
+import { MODEL_ID_RE } from "../../pi-catalog.ts";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
 
 export const AGY_PROVIDER_ID = "agy" as const;
@@ -35,7 +36,7 @@ const absolute = (value: unknown, label: string): string => {
 };
 const model = (value: unknown): string => {
   const result = text(value, "model", 128);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(result)) throw new Error("model 非法");
+  if (!MODEL_ID_RE.test(result)) throw new Error("model 非法");
   return result;
 };
 const effort = (value: unknown): AgyEffort => {

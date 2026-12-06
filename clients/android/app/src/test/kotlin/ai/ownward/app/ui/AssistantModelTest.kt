@@ -252,6 +252,23 @@ class AssistantModelTest {
         val g4 = th.first { it.key == "u4" }
         assertEquals("改日报编号", threadSummaryText(g4))
     }
+
+    @Test fun `Shift 定时异常卡：解码 shift 元数据、按 bad 置顶且可取原执行会话 ID`() {
+        val raw = """{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"""
+        val decoded = AppJson.decodeFromString<AssistantState>(raw)
+        val msg = decoded.messages.single()
+        assertEquals("work-daily-curator", msg.shift?.jobId)
+        assertEquals("20261205-sh9", msg.shift?.taskId)
+        assertEquals("error", msg.shift?.status)
+        val combined = ST.copy(messages = ST.messages + msg)
+        val th = asThreads(combined)
+        val card = th.first { it.key == "sh-err-1" }
+        assertEquals(AsState("bad", "出错了"), asThreadState(card, combined))
+        assertEquals("20261205-sh9", threadShiftTaskId(card))
+        assertEquals(emptyList<String>(), threadTaskIds(card))
+        val split = splitBentoThreads(th, combined, { if (it == "run1") "running" else "" }, setOf("20261205-sh9"))
+        assertEquals(listOf("u4", "sh-err-1"), split.active.take(2).map { it.key })
+    }
 }
 
 private fun act(id: String, replyTo: String, startMin: Int, state: String = "answered", late: Boolean = false, outcome: String? = null,

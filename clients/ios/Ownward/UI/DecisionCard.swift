@@ -12,6 +12,7 @@ struct DecisionCardView: View {
     @State private var reason = ""
     @State private var picked: [String] = []
     @State private var freeText = ""
+    @State private var selectedOption = ""
 
     @Environment(\.dynamicTypeSize) private var typeSize
     private var kind: String { pendingKind(perm) }
@@ -21,18 +22,24 @@ struct DecisionCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 StatusDot(color: OW.warn).accessibilityHidden(true)
-                Text(kind == "question" ? tr("agent 在问你", "The agent is asking you") : tr("要你批准：", "Needs your approval: ") + perm.toolName).font(.owLabel).foregroundStyle(OW.warn)
+                Text(kind == "question" ? tr("agent 在问你", "The agent is asking you")
+                     : kind == "signoff" ? tr("需要你拍板", "Needs your sign-off")
+                     : tr("要你批准：", "Needs your approval: ") + perm.toolName).font(.owLabel).foregroundStyle(OW.warn)
                 if kind == "question", questionOf(perm).multiSelect { Text(tr("可多选", "Multiple choice")).caption() }
             }
             let why = policyWhy(perm)
             if !why.isEmpty { Text(tr("为什么问你：", "Why you're asked: ") + why).font(.owBodyS).foregroundStyle(OW.warn) }
             switch phase {
-            case let .settled(choice, by, _, via, _):
-                Text(kind == "question" ? questionOf(perm).question : perm.brief).listBody().lineLimit(3)
-                Text(settledText(choice: choice, by: by, via: via, age: by == "you" ? tr("刚刚", "just now") : ""))
+            case let .settled(choice, by, _, via, answer):
+                Text(kind == "question" ? questionOf(perm).question : kind == "signoff" ? signoffOf(perm).title : perm.brief).listBody().lineLimit(3)
+                let base = settledText(choice: choice, by: by, via: via, age: by == "you" ? tr("刚刚", "just now") : "")
+                let suffix = (choice != "allow" && !(answer ?? "").isEmpty) ? " · \(answer!)" : ""
+                Text(base + suffix)
                     .font(.owBodyS).foregroundStyle(by == "you" ? OW.success : OW.textDim)
             default:
-                if kind == "question" { questionBody } else { toolBody }
+                if kind == "question" { questionBody }
+                else if kind == "signoff" { signoffBody }
+                else { toolBody }
                 if case let .error(msg) = phase { Text(msg).font(.owBodyS).foregroundStyle(OW.danger) }
             }
         }
@@ -98,6 +105,88 @@ struct DecisionCardView: View {
         Button { Haptics.warning(); onSubmit("deny", reason, "") } label: { Text(tr("拒绝", "Deny")).fixedSize() }
             .buttonStyle(.bordered).tint(OW.danger).controlSize(.large)
             .accessibilityHint(denyAccessibilityHint(reason: reason))
+    }
+
+    private var signoffBody: some View {
+        let s = signoffOf(perm)
+        let activeOption = s.options.contains { $0.label == selectedOption } ? selectedOption : ""
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(s.title).listBody().fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+            if !s.summary.isEmpty {
+                Text(s.summary).font(.owBodyS).foregroundStyle(OW.textDim).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !s.options.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(s.options, id: \.self) { opt in
+                        let on = activeOption == opt.label
+                        Button {
+                            Haptics.selection()
+                            selectedOption = opt.label
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Image(systemName: on ? "largecircle.fill.circle" : "circle")
+                                    .font(.owBodyM).foregroundStyle(on ? OW.accent : OW.textDim)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.label).listBody().foregroundStyle(on ? OW.accent : OW.text)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if !opt.description.isEmpty {
+                                        Text(opt.description).caption().fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(on ? OW.accent.opacity(0.14) : OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: OWRadius.m)
+                                    .stroke(on ? OW.accent.opacity(0.6) : OW.textDim.opacity(0.18), lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                        .accessibilityHint(tr("选中此选项，再点「确认提交」", "Selects this option; then tap “Submit choice”"))
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(tr("拍板选项", "Sign-off options"))
+            }
+            if signoffNeedsConfirm(gate: s.gate, option: activeOption, options: s.options), let msg = signoffConfirmMessage(s.gate) {
+                Text(msg).font(.owBodyS).foregroundStyle(OW.warn).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(tr("拍板没有「记住」：每次都要你亲手选", "Sign-offs cannot be remembered; choose each time")).caption()
+            TextField(tr("搁置理由（可选，会告诉 agent）", "Reason for shelving (optional, sent to the agent)"), text: $reason)
+                .font(.owBodyS).textFieldStyle(.roundedBorder)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { signoffSubmitButton(activeOption); signoffShelveButton }
+                VStack(alignment: .leading, spacing: 8) { signoffSubmitButton(activeOption); signoffShelveButton }
+            }
+            .font(.owLabel)
+        }
+    }
+
+    private func signoffSubmitButton(_ selected: String) -> some View {
+        Button {
+            guard !selected.isEmpty else { return }
+            Haptics.action()
+            onSubmit("answer", selected, "")
+        } label: {
+            Text(busy ? tr("提交中…", "Submitting…") : tr("确认提交", "Submit choice")).fixedSize()
+        }
+        .buttonStyle(.borderedProminent).tint(OW.success).controlSize(.large)
+        .disabled(selected.isEmpty)
+        .accessibilityHint(signoffSubmitAccessibilityHint(selected: selected))
+    }
+
+    private var signoffShelveButton: some View {
+        Button { Haptics.warning(); onSubmit("deny", reason, "") } label: {
+            Text(tr("搁置", "Shelve")).fixedSize()
+        }
+        .buttonStyle(.bordered).tint(OW.danger).controlSize(.large)
+        .accessibilityHint(signoffShelveAccessibilityHint(reason: reason))
     }
 
     private var questionBody: some View {

@@ -23,6 +23,7 @@ import { homedir } from "os";
 import { basename, join, resolve } from "path";
 import { pathToFileURL } from "url";
 import { AGENT_SESSION_KINDS, registerAgentTool, type AgentSessionKind, type AgentToolDef } from "../agent-tool-registry.ts";
+import { BRAND_FAVICON_LINK_TAG } from "../brand-icon.ts";
 import { buildNoticeCard, sendCardToChat, sendMarkdownToChat, sendTextToChat } from "../lark-cards.ts";
 import { notify, type NotifyLevel } from "../notify.ts";
 import { computeNextRunAtMs, validateSchedule } from "../shift/schedule.ts";
@@ -1137,6 +1138,7 @@ function renderOAuthCallbackHtml(result: { ok: boolean; appId?: string; appName?
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title} · Ownward</title>
+${BRAND_FAVICON_LINK_TAG}
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #F5F3EE; color: #1B1A17; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
   .card { background: #FFFFFF; border: 1px solid #D6D1C7; border-radius: 10px; padding: 24px 28px; max-width: 440px; width: 100%; }

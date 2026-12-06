@@ -8,6 +8,7 @@ import { createHash } from "crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "fs";
 import { basename, join, resolve } from "path";
 import { registerAgentTool } from "./agent-tool-registry.ts";
+import { BRAND_FAVICON_LINK_TAG } from "./brand-icon.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { notify } from "./notify.ts";
 import { isWithin } from "./path-within.ts";
@@ -620,6 +621,7 @@ export function renderGitHygieneHtml(report: GitHygieneReport): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Git 工作区清理清单 · ${escapeHtml(dateLabel)}</title>
+${BRAND_FAVICON_LINK_TAG}
 <style>
   :root { --bg:#F5F3EE; --sf:#FFFFFF; --sf2:#F1EFEA; --bd:#E6E2DA; --tx:#1B1A17; --tx2:#5A574F; --tx3:#75716A; --warn-bg:#FBEFE2; --warn-tx:#B5621F; --danger-bg:#FADFE3; --danger-tx:#C73342; --acc:#176FC1; }
   @media (prefers-color-scheme: dark) {

@@ -44,6 +44,17 @@ struct TodayModelTests {
         #expect(!isLegacyRoutine("lark:oc_1"))
     }
 
+    @Test func 已桥接的拍板行动卡从今日去重() throws {
+        let bridged: Decision = try JSONDecoder().decode(Decision.self, from: Data(#"{"id":"t1:action:deliver:t1","taskId":"t1","sessionId":"t1","requestId":"action:deliver:t1","kind":"signoff","actionId":"deliver:t1","state":"pending","requestedAt":"2026-11-04T10:00:00Z"}"#.utf8))
+        let legacy: Decision = try JSONDecoder().decode(Decision.self, from: Data(#"{"id":"t2:action:watchdog:t2","taskId":"t2","sessionId":"t2","requestId":"action:watchdog:t2","kind":"signoff","state":"pending","requestedAt":"2026-11-04T10:00:00Z"}"#.utf8))
+        let done: Decision = try JSONDecoder().decode(Decision.self, from: Data(#"{"id":"t3:action:deliver:t3","taskId":"t3","sessionId":"t3","requestId":"action:deliver:t3","kind":"signoff","actionId":"deliver:t3","state":"decided","requestedAt":"2026-11-04T10:00:00Z"}"#.utf8))
+        let ids = signoffActionIds([bridged, legacy, done])
+        #expect(ids == ["deliver:t1", "watchdog:t2"])
+        let acts = [A(id: "deliver:t1", kind: "decide"), A(id: "watchdog:t2", kind: "decide"), A(id: "deliver:t3", kind: "decide"), A(id: "lark:1")]
+        #expect(todayActions(acts, excluding: ids).map(\.id) == ["deliver:t3", "lark:1"])
+        #expect(todayPendingCount(actions: acts, attention: [], excluding: ids) == 2)
+    }
+
     // MARK: 预制草稿
 
     @Test func 草稿徽标() {

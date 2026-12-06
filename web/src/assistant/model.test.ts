@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -323,5 +323,23 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(threadTaskIds(g1)).toEqual(["run1"]);
     const g4 = th.find((g) => g.key === "u4")!;
     expect(threadSummaryText(g4)).toBe("改日报编号");
+  });
+
+  test("Shift 定时异常/告警卡按 bad 置顶展开、提供原会话跳转 ID 且不混入未读新结论", () => {
+    const shiftErr = m("sh-err-1", "assistant", NOW - 0.1 * H, {
+      error: true,
+      text: "⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时",
+      shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error" },
+    });
+    const st: AssistantState = { ...ST, messages: [...ST.messages, shiftErr] };
+    const th = asThreads(st);
+    const card = th.find((g) => g.key === "sh-err-1")!;
+    expect(card.user).toBeNull();
+    expect(asThreadState(card, st)).toEqual({ key: "bad", label: "出错了" });
+    expect(threadShiftTaskId(card)).toBe("20261205-sh9");
+    expect(threadTaskIds(card)).toEqual([]);
+    const split = splitBentoThreads(th, st, iso(NOW - H), (id) => (id === "run1" ? "running" : ""), new Set(["20261205-sh9"]));
+    expect(split.active.slice(0, 2).map((g) => g.key)).toEqual(["u4", "sh-err-1"]);
+    expect(asIsUnreadNew(card, iso(NOW - H), new Set(["20261205-sh9"]), st)).toBe(false);
   });
 });

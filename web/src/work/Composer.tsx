@@ -19,7 +19,7 @@ import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
-import { caps } from "../new/catalog.ts";
+import { caps, modelDisplayName, refreshCatalog } from "../new/catalog.ts";
 import { control, interrupt, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
 import { modeLabel } from "./decision-model.ts";
 import { dockBusy } from "./Dock.tsx";
@@ -121,6 +121,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   liveKey.current = draftKey;
   const alive = useRef(true);
   useEffect(() => () => { liveKey.current = ""; alive.current = false; }, []);
+  useEffect(() => { void refreshCatalog(); }, []);
   // 附件的所有权：picsRef 是「这一刻真正挂在这个输入框上的图」，同步改，别等下一次渲染。
   // 发送清空、删图、异步准备完成都先改它，卸载时只把「还没发出去」的那些留给这件事。
   const picsRef = useRef<ComposerImage[]>([]);
@@ -315,7 +316,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
           {target.kind === "session" && dev && (() => {
             const p = dev.backend || dev.providerId || "claude";
             const c = caps.value;
-            const mName = dev.model ? (p === "codex" ? c.codexInfo[dev.model]?.displayName : p === "agy" ? c.agyInfo[dev.model]?.displayName : undefined) || dev.model : t("默认模型");
+            const mName = dev.model ? modelDisplayName(c, p, dev.model) : t("默认模型");
             const chipText = [ENGINE_SHORT[p] || p, mName, dev.effort].filter(Boolean).join(" · ");
             return <>
               <span class="nx-pop-anchor">
@@ -365,7 +366,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
             const ae = engine || (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
             const p = ae.provider || "";
             const c = caps.value;
-            const mName = p && ae.model ? (p === "codex" ? c.codexInfo[ae.model]?.displayName : p === "agy" ? c.agyInfo[ae.model]?.displayName : undefined) || ae.model : "";
+            const mName = p && ae.model ? modelDisplayName(c, p, ae.model) : "";
             const label = p
               ? [ENGINE_SHORT[p] || p, mName, ae.effort].filter(Boolean).join(" · ")
               : t("跟随角色");

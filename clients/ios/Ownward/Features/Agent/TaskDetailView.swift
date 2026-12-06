@@ -47,6 +47,8 @@ final class TaskSessionStore {
     var rules: [ApprovalRuleView] = []
     var decided: [Decision] = []
     var approvalInfoError: String?
+    /// 本任务的 pending 拍板 Decision（kind=signoff 不在会话 DTO pending[] 里，补进底部请求坞）
+    var pendingSignoffs: [Decision] = []
     /// ETag 条件轮询（304 跳过传输与解码）
     private var etag: String?
 
@@ -283,7 +285,23 @@ final class TaskSessionStore {
         await refresh(force: true)
     }
 
-    func decide(_ perm: PendingPerm, choice: String, answer: String, remember: String) async {
+    func refreshSignoffs() async {
+        if let list = try? await client.decisions(state: "pending", taskId: taskId) {
+            pendingSignoffs = list.filter { $0.state == "pending" && $0.kind == "signoff" }
+        }
+    }
+
+    func applyDecisionEvent(_ data: String) {
+        guard let d = try? JSONDecoder().decode(Decision.self, from: Data(data.utf8)), !d.id.isEmpty else { return }
+        if d.state == "pending" && d.kind == "signoff" && (d.taskId == taskId || d.sessionId == taskId) {
+            if let idx = pendingSignoffs.firstIndex(where: { $0.id == d.id }) { pendingSignoffs[idx] = d }
+            else { pendingSignoffs.append(d) }
+        } else {
+            pendingSignoffs.removeAll { $0.id == d.id }
+        }
+    }
+
+    func decide(_ perm: PendingPerm, choice: String, answer: String, remember: String, approvalCenter: ApprovalCenter? = nil) async {
         guard let id = perm.decisionId, !id.isEmpty else { return }
         let key = perm.requestId
         let cur = phases[key] ?? .idle
@@ -292,18 +310,30 @@ final class TaskSessionStore {
         phases[key] = started
         let now = ISO8601DateFormatter().string(from: Date())
         let ev: CardEvent
+        var settledDecision: Decision?
         do {
-            ev = .ok(decision: try await client.decide(decisionId: id, body: decideBody(choice, answer: answer, remember: remember)).decision, at: now)
+            let d = try await client.decide(decisionId: id, body: decideBody(choice, answer: answer, remember: remember)).decision
+            settledDecision = d
+            ev = .ok(decision: d, at: now)
         } catch let e as ApiError {
-            ev = .fail(status: e.code, errorCode: e.errorCode, msg: e.message, decision: decisionFromErrorBody(e.body), at: now)
+            let d = decisionFromErrorBody(e.body)
+            if e.code == 409 && e.errorCode == "DECISION_ALREADY_SETTLED" { settledDecision = d }
+            ev = .fail(status: e.code, errorCode: e.errorCode, msg: e.message, decision: d, at: now)
         } catch {
             ev = .fail(status: 0, errorCode: nil, msg: error.userMessage, decision: nil, at: now)
         }
         let next = nextPhase(phases[key] ?? started, ev)
         phases[key] = next
-        if case .error = next { Haptics.error() } else { Haptics.success() }
+        if case .error = next {
+            Haptics.error()
+        } else {
+            Haptics.success()
+            pendingSignoffs.removeAll { $0.id == id }
+            approvalCenter?.markSettled(id: id, decision: settledDecision)
+        }
         etag = nil
         await refresh(force: true)
+        await refreshSignoffs()
     }
 
     func setMode(_ mode: String) async {
@@ -318,6 +348,7 @@ final class TaskSessionStore {
 
     func loadAux(threadIndex: Int?) async {
         if let s = try? await client.state() { allowFullAccess = s.allowFullAccess; timezone = s.timezone }
+        await refreshSignoffs()
         if detail == nil { await refreshDetail() }
         guard threadIndex != nil else { return }
         focusOrd = detail?.thread?.fromOrd
@@ -345,7 +376,10 @@ final class TaskSessionStore {
             do {
                 for try await ev in client.events() {
                     if Task.isCancelled { break }
-                    if ev.event == "decision", decisionConcerns(ev.data, taskId: taskId) { await refresh(force: true) }
+                    if ev.event == "decision", decisionConcerns(ev.data, taskId: taskId) {
+                        applyDecisionEvent(ev.data)
+                        await refresh(force: true)
+                    }
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -371,6 +405,7 @@ struct TaskDetailView: View {
     @State private var showEngineSheet = false
     @State private var activePendingId: String?
     @FocusState private var focused: Bool
+    @Environment(ApprovalCenter.self) private var approvalCenter
 
     init(client: OwnwardClient, taskId: String, threadIndex: Int? = nil, initialView: ItemView = .chat, focusRequestId: String? = nil) {
         self.client = client
@@ -383,7 +418,9 @@ struct TaskDetailView: View {
 
     private var state: AgentState? { store.state }
     private var running: Bool { state?.isRunning ?? false }
-    private var pendingList: [PendingPerm] { state?.pending ?? [] }
+    private var pendingList: [PendingPerm] {
+        mergeTaskPending(sessionPending: state?.pending ?? [], decisions: approvalCenter.decisions + store.pendingSignoffs, taskId: taskId)
+    }
     private var dockPerm: PendingPerm? {
         guard !pendingList.isEmpty else { return nil }
         if let activePendingId, let hit = pendingList.first(where: { $0.requestId == activePendingId }) { return hit }
@@ -604,8 +641,9 @@ struct TaskDetailView: View {
                 }
                 ScrollView {
                     DecisionCardView(perm: perm, phase: store.phases[perm.requestId] ?? .idle) { choice, answer, remember in
-                        Task { await store.decide(perm, choice: choice, answer: answer, remember: remember) }
+                        Task { await store.decide(perm, choice: choice, answer: answer, remember: remember, approvalCenter: approvalCenter) }
                     }
+                    .id(perm.decisionId ?? perm.requestId)
                 }
                 .frame(maxHeight: 340)
             }

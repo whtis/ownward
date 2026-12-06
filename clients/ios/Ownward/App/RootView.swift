@@ -225,7 +225,7 @@ struct MainShell: View {
 
     private var visibleApprovals: [PendingDecision] {
         let suppressed = suppressedTaskId
-        return approvalCenter.pending.filter { $0.taskId != suppressed }
+        return approvalCenter.pending.filter { $0.taskId != suppressed && $0.decision.sessionId != suppressed }
     }
 
     @ViewBuilder

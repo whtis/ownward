@@ -7,6 +7,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, extname, join, normalize, relative, sep } from "path";
 import { isStrictlyWithin } from "./path-within.ts";
 
+/** 将 stat.mtimeMs 规整为整数毫秒：APFS / Linux 的 mtimeMs 常带纳秒小数（如 1796375571557.461），
+ *  直接序列化进 JSON 会让强类型客户端（Kotlin Long / Swift Int64）解析失败或落默认值。 */
+export const intMtimeMs = (ms: number): number => Math.floor(ms);
+
 export type VaultFile = { path: string; name: string; dir: string; mtime: number };
 export type VaultIndex = { files: VaultFile[]; assets: Map<string, string[]> };
 export type LineHit = { line: number; text: string };
@@ -55,7 +59,7 @@ export function scanVault(root: string): VaultIndex {
         const st = statSync(full);
         if (!st.isFile()) continue;
         const slash = rel.lastIndexOf("/");
-        files.push({ path: full, name: rel.slice(slash + 1, -3), dir: slash < 0 ? "" : rel.slice(0, slash), mtime: st.mtimeMs });
+        files.push({ path: full, name: rel.slice(slash + 1, -3), dir: slash < 0 ? "" : rel.slice(0, slash), mtime: intMtimeMs(st.mtimeMs) });
       } catch { /* 扫描途中被删 */ }
     } else if (ASSET_TYPES[extname(rel).toLowerCase()]) {
       const key = basename(rel).toLowerCase();
@@ -237,12 +241,13 @@ export type SaveResult =
 export function saveVaultNote(full: string, content: string, baseMtime?: number): SaveResult {
   if (typeof baseMtime === "number") {
     if (!existsSync(full)) return { ok: false, code: "VAULT_GONE" };
-    const cur = statSync(full).mtimeMs;
-    if (cur !== baseMtime) return { ok: false, code: "VAULT_CONFLICT", mtime: cur };
+    const cur = intMtimeMs(statSync(full).mtimeMs);
+    // 兼容升级过渡期已打开页面带回的浮点 baseMtime：统一向下取整到整数毫秒再比对
+    if (!Number.isFinite(baseMtime) || cur !== intMtimeMs(baseMtime)) return { ok: false, code: "VAULT_CONFLICT", mtime: cur };
   }
   mkdirSync(dirname(full), { recursive: true });
   writeFileSync(full, content);
-  return { ok: true, mtime: statSync(full).mtimeMs };
+  return { ok: true, mtime: intMtimeMs(statSync(full).mtimeMs) };
 }
 
 /** 「最近打开 / 收藏」：存 vault 相对路径，换 vault 根目录也不失效；落 data/，手机和电脑共用一份 */

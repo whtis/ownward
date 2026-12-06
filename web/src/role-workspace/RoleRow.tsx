@@ -12,7 +12,7 @@ export function RoleRow({ role, selected, onClick, onAttention }: { role: Worksp
     <div class="nx-rw-role-wrap" data-role-key={role.key}>
       <button type="button" class="nx-rw-role" data-nav-row data-on={selected ? "true" : undefined} aria-current={selected ? "true" : undefined} onClick={onClick}>
         <span class={`nx-av ${role.key === ASSISTANT ? "assistant" : "nx-rw-av"}`} style={`--c:${roleAvatarColor(role)}`}>
-          {avatarChar(role.name)}
+          {role.key === ASSISTANT ? <img class="nx-av-img" src="/achai.png" alt="" width="32" height="32" /> : avatarChar(role.name)}
           {!attention && (summary?.running || 0) > 0 && <i class="nx-av-dot" />}
         </span>
         <span class="nx-rw-role-content">

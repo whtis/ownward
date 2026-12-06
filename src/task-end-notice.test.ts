@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { mutateTasksAt, type WorkTask } from "./dispatch.ts";
+import { markTaskRunAccepted } from "./kernel/task-status.ts";
 import { announceTaskEnd, endNoticeDue, endOutcome } from "./task-end-notice.ts";
 
 const roots: string[] = [];
@@ -17,7 +18,7 @@ function store() {
   const mark = (id: string, patch: Partial<WorkTask>) => mutateTasksAt(root, (ts) => { Object.assign(ts.find((t) => t.id === id)!, patch); return ts; });
   // 一次 reap：Runner 一个新 run 收尾 → reapExited 从磁盘读出任务、补上退出码交给 daemon
   const reap = (exitCode: number, runId: string): WorkTask => { mark("20261103-s49e", { status: "exited", exitCode, runId }); return read(); };
-  return { read, mark, reap };
+  return { root, read, mark, reap };
 }
 
 describe("announceTaskEnd", () => {
@@ -53,5 +54,28 @@ describe("announceTaskEnd", () => {
     const daemon = readFileSync(join(import.meta.dir, "daemon.ts"), "utf8");
     expect(daemon.indexOf("announceTaskEnd(t,")).toBeLessThan(daemon.indexOf("applyTaskOutcome(t)"));
     expect(daemon).toContain("try { await reapOne(t); } catch");
+  });
+  test("续跑新 turn（markTaskRunAccepted）：清空 endedAt/exitCode 但保留 endNotice 作为跨轮去重水位，仅结果翻转才再播", async () => {
+    const s = store(), feed: boolean[] = [];
+    let t = s.reap(0, "run-1");
+    expect(await announceTaskEnd(t, async (ok) => { feed.push(ok); }, s.mark)).toBe(true);
+    expect(s.read()).toMatchObject({ status: "exited", exitCode: 0, endNotice: { ok: true, exitCode: 0 } });
+
+    // 续跑 Run 2：任务恢复 running、清空旧 endedAt/exitCode，刻意保留 endNotice 避免 Run 2 正常结束时重复刷屏
+    markTaskRunAccepted(s.root, "20261103-s49e", { commandId: "cmd-2", runId: "run-2" });
+    const mid = s.read();
+    expect(mid.status).toBe("running");
+    expect(mid.endedAt).toBeUndefined();
+    expect(mid.exitCode).toBeUndefined();
+    expect(mid.endNotice).toMatchObject({ ok: true, exitCode: 0 });
+
+    // Run 2 正常结束（exitCode 0）→ 不重复播；Run 3 失败（exitCode 1）→ 结果翻转，重新播报
+    t = s.reap(0, "run-2");
+    expect(await announceTaskEnd(t, async (ok) => { feed.push(ok); }, s.mark)).toBe(false);
+    markTaskRunAccepted(s.root, "20261103-s49e", { commandId: "cmd-3", runId: "run-3" });
+    t = s.reap(1, "run-3");
+    expect(await announceTaskEnd(t, async (ok) => { feed.push(ok); }, s.mark)).toBe(true);
+    expect(feed).toEqual([true, false]);
+    expect(s.read().endNotice).toMatchObject({ ok: false, exitCode: 1 });
   });
 });

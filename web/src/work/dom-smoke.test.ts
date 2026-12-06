@@ -208,6 +208,15 @@ test("手机胶囊：策略判问且非高危 → 允许一次 + 看；拿不到
   await act(() => render(h(Capsule, {}), root));
   expect(root.querySelector('[data-act="allow"]')).toBeNull();
   expect(root.querySelector('[data-act="open"]')).not.toBeNull();
+  // 拍板（signoff）：胶囊提示「等你拍板」+ 展示摘要、绝不给一键允许
+  pendingDecisions.value = [decision("c1:action:deliver:c1", {
+    taskId: "c1", sessionId: "c1", requestId: "action:deliver:c1", kind: "signoff", policy: null, rememberLimit: "none", risky: false,
+    subject: { toolName: "拍板", brief: "可交付放行：修故障", question: "分支已就绪，可直接发布", options: [{ label: "预发布并上线" }, { label: "仅放预发布" }] },
+  })] as any;
+  await act(() => render(h(Capsule, {}), root));
+  expect(root.querySelector(".nx-capsule-l1")?.textContent).toBe("ownward Owner 等你拍板 可交付放行：修故障");
+  expect(root.querySelector(".nx-capsule-l2")?.textContent).toBe("分支已就绪，可直接发布");
+  expect(root.querySelector('[data-act="allow"]')).toBeNull();
   pendingDecisions.value = [];
   render(null, root);
 });

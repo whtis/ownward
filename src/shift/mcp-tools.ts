@@ -76,7 +76,7 @@ registerAgentTool({
       role_id: { type: "string", description: "可选：绑定角色 id，不绑传 'none'" },
       dir: { type: "string", description: "可选：执行目录绝对路径" },
       session_target: { type: "string", enum: ["isolated", "persistent"], description: "isolated=每次干净新会话（推荐默认）；persistent=跨次复用并在超150k token时自动轮转" },
-      delivery: { type: "string", enum: ["silent", "announce", "main"], description: "silent=静默执行；announce=仅异常或有实质产出时播报（推荐默认）；main=每次汇报进主对话" },
+      delivery: { type: "string", enum: ["silent", "announce", "main"], description: "silent=静默执行（仅连续失败告警）；announce=正常留在例行会话与通知流，仅异常或需人工介入时冒泡进主助手事项卡（推荐默认）；main=每次强制汇报进主助手事项卡" },
       delete_after_run: { type: "boolean", description: "一次性任务执行成功后是否自动清理（at 默认 true）" },
       engine: { type: "string", enum: ["agy", "claude", "codex"], description: "可选：指定执行引擎" },
       model: { type: "string", description: "可选：指定模型" },

@@ -1292,6 +1292,7 @@ private fun AsCardShell(
     val title = threadBriefTitle(g)
     val role = threadPrimaryRole(g)
     val latestDispatch = g.items.lastOrNull { it.dispatch != null }?.dispatch
+    val shiftTaskId = threadShiftTaskId(g)
     val archived = isThreadArchived(g, st)
     val canArchive = !archived && (s.key == "done" || s.key == "bad")
 
@@ -1352,6 +1353,9 @@ private fun AsCardShell(
                         TextButton(onClick = { onArchive(false) }) {
                             Text(tr("放回案头", "Restore"), style = MaterialTheme.typography.labelSmall)
                         }
+                    }
+                    if (latestDispatch == null && shiftTaskId.isNotEmpty()) {
+                        TextButton(onClick = { onOpenTask(shiftTaskId) }) { Text(tr("打开会话", "Open session"), style = MaterialTheme.typography.labelSmall) }
                     }
                     if (g.user != null) {
                         TextButton(onClick = onStartContinue) { Text(tr("接着说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
@@ -1426,7 +1430,7 @@ private fun AsCardShell(
                         Text(tr("这句没处理完（daemon 重启了）", "This one wasn't finished (the daemon restarted)"), style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger, modifier = Modifier.weight(1f))
                         OutlinedButton(onClick = { onResend(u) }) { Text(tr("重发", "Resend")) }
                     }
-                } else if (idx == 0) {
+                } else if (idx == 0 && turn.items.any { !it.replyTo.isNullOrEmpty() }) {
                     Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in the recent history)"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 turn.items.forEach { m ->
@@ -1501,6 +1505,9 @@ private fun AsCardShell(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (g.user != null && !continuing) {
                     TextButton(onClick = onStartContinue) { Text(tr("接着这件事说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
+                }
+                if (shiftTaskId.isNotEmpty()) {
+                    TextButton(onClick = { onOpenTask(shiftTaskId) }) { Text(tr("打开完整会话", "Open full session"), style = MaterialTheme.typography.labelSmall) }
                 }
                 Spacer(Modifier.weight(1f))
                 if (canArchive) {

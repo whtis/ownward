@@ -76,7 +76,7 @@ export function inspectCodexSessionFile(path: string, home: string): CodexMeta {
     kind: "codex", id: `cdx:${home}:${id}`, home, rolloutId: id, cwd, repoUrl, originator,
     project: cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex",
     title: sessionTitle(title, cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "codex"), firstUser: title,
-    mtime: st.mtimeMs, size: st.size, active: Date.now() - st.mtimeMs < 120_000,
+    mtime: Math.floor(st.mtimeMs), size: st.size, active: Date.now() - st.mtimeMs < 120_000,
     // @ts-expect-error private exact-file identity, never serialize
     _path: path,
   };
@@ -112,7 +112,7 @@ export function listCodexSessions(limit = 30, homes?: ReadonlyArray<readonly [st
         const full = join(root, f);
         const st = statSync(full);
         if (!st.isFile() || !st.size) continue;
-        files.push({ home, path: full, mtime: st.mtimeMs, size: st.size });
+        files.push({ home, path: full, mtime: Math.floor(st.mtimeMs), size: st.size });
       } catch { /* race */ }
     }
   }

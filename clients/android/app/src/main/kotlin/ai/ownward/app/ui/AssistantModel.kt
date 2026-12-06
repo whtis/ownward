@@ -369,6 +369,15 @@ fun threadTaskIds(g: AsThread): List<String> {
     return seen.toList()
 }
 
+/** Shift 定时异常/告警卡关联的最近执行任务 ID（用于直达例行执行会话，不计入主助手派发未读结论） */
+fun threadShiftTaskId(g: AsThread): String {
+    for (m in g.items.asReversed()) {
+        val tid = m.shift?.taskId
+        if (!tid.isNullOrEmpty()) return tid
+    }
+    return ""
+}
+
 /** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头） */
 fun isThreadArchived(g: AsThread, st: AssistantState?): Boolean {
     val at = st?.archivedThreads?.get(g.key).orEmpty()

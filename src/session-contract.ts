@@ -7,7 +7,7 @@ import type { WorkTask } from "./dispatch.ts";
 
 export interface SessionInventoryEntry {
   sessionId: string;
-  providerId: "claude" | "codex" | "codebuddy" | "agy";
+  providerId: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   providerHome?: string;
   nativeRef: string | null;
   control: AgentControl;

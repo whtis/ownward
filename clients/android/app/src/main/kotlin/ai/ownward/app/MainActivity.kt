@@ -27,6 +27,7 @@ import ai.ownward.app.ui.TodayScreen
 import ai.ownward.app.ui.WorkScreen
 import ai.ownward.app.ui.glassBar
 import ai.ownward.app.ui.needsYouBadgeCount
+import ai.ownward.app.ui.signoffActionIds
 import ai.ownward.app.ui.theme.OwnwardTheme
 import ai.ownward.app.ui.tr
 import android.net.Uri
@@ -312,6 +313,7 @@ private fun MainShell(
                                     onOpenSettings = { nav.navigate("settings") },
                                     initialDraftKey = pendingDraftKey,
                                     onDraftConsumed = { pendingDraftKey = null },
+                                    bridgedActionIds = signoffActionIds(approvalCenter.items),
                                 )
                             }
                             composable("more") {
@@ -417,6 +419,7 @@ private fun MainShell(
                                         threadIndex = entry.arguments?.getString("thread")?.toIntOrNull(),
                                         initialView = entry.arguments?.getString("view"),
                                         focusRequestId = entry.arguments?.getString("focus"),
+                                        approvalCenter = approvalCenter,
                                     )
                                 }
                             }

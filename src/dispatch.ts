@@ -23,7 +23,7 @@ export interface WorkTask {
   task: string;           // 任务描述（原文）
   title?: string;         // 轻量模型生成的精炼标题（列表展示用，异步补齐）
   extraDirs?: string[];   // 附加项目：agent 也能读写（跨仓库任务）
-  mode: "terminal" | "claude-bg" | "codex-bg" | "codebuddy-bg" | "agy-bg";
+  mode: "terminal" | "claude-bg" | "codex-bg" | "codebuddy-bg" | "agy-bg" | "pi-bg";
   engine?: boolean;       // claude-bg 走会话引擎（可追问/审批/中断），false 为旧式单发
   model?: string;
   effort?: string;
@@ -84,6 +84,7 @@ export interface WorkTask {
   lastCompactCtx?: number;
   modelInput?: boolean;   // 收到过模型写的话（不可撤销）：t.task 和收割条目不算人的决策证据（红线 4）
   automation?: { occurrenceId: string; ruleId: string; scope: import("./paths.ts").Scope; sessionId?: string; commandId?: string; runId?: string };
+  shiftJobId?: string;    // V4 Shift 定时任务归属 id（侧栏归入自动例行，失败/待批时冒泡需要你）
   mainRequestId?: string; // 由主会话开的任务：台账里的请求 id，崩溃后靠它查回来
   mainMemoryHash?: string; // 主会话上次带给模型的记忆指纹，变了就重新带
   mainDirty?: number;     // 主会话目录里未提交的文件数
@@ -97,6 +98,9 @@ export interface WorkTask {
   workspaceKind?: "scratch";
   /** 由协作服务在创建时冻结，客户端及扩展不能提供此字段。 */
   delegation?: { parentTaskId: string; rootTaskId: string; depth: number; purpose: "work" | "review" | "research" };
+  /** 站内协作室绑定：归属的 Room id 及席位（spec / dev / qa / guest）。 */
+  roomId?: string;
+  roomSeat?: "spec" | "dev" | "qa" | "guest";
 }
 
 const TASKS_FILE = join(DATA, "tasks.json");
@@ -169,7 +173,7 @@ export interface WorkOptions {
   ordinary?: boolean;
   bg?: boolean;
   codex?: boolean;   // 旧调用方布尔开关；新调用方用 provider 字段，provider 优先
-  provider?: "claude" | "codex" | "codebuddy" | "agy";
+  provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   worktree?: boolean;   // 显式覆盖默认（terminal 默认原地，bg 默认 worktree）
   branch?: string;
   kind?: "evolve";
@@ -188,6 +192,11 @@ export interface WorkOptions {
   mainRequestId?: string;
   /** 主会话派的任务，指令是不是模型写的（原文照转 = 人的原话，不打 modelInput）；缺省 true */
   modelInput?: boolean;
+  /** QA 只读验收：按 Dev 的精确 commit SHA 创建 detached worktree，避免基于旧 master 开分支。 */
+  checkoutRef?: string;
+  /** 站内协作室绑定：归属的 Room id 及席位，自动授予 room-member MCP 工具集。 */
+  roomId?: string;
+  roomSeat?: "spec" | "dev" | "qa" | "guest";
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
@@ -243,15 +252,20 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
   let branch: string | undefined;
   let baseNote = "";
   if (useWorktree) {
-    branch = opts.branch || `ownward/${id}`;
     const wtRoot = expandHome(cfg.dispatch.worktreeRoot);
     ensureDir(wtRoot);
     cwd = join(wtRoot, `${project}-${id}`);
-    // 从多领域仓库拆出来的角色从 origin 默认分支开（为什么只有它们见 worktree-base.ts）
-    const base = bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir) ? await remoteWorktreeBase(dir) : null;
-    baseNote = base?.note ?? "";
-    const r = await run(worktreeAddArgs(dir, cwd, branch, base?.ref ?? null), { timeoutMs: 60_000 });
-    if (r.code !== 0) throw new Error(`worktree 创建失败: ${r.stderr.slice(0, 300)}`);
+    if (opts.checkoutRef) {
+      const r = await run(["git", "-C", dir, "worktree", "add", "--detach", cwd, opts.checkoutRef], { timeoutMs: 60_000 });
+      if (r.code !== 0) throw new Error(`只读验收 worktree 检出失败: ${r.stderr.slice(0, 300)}`);
+    } else {
+      branch = opts.branch || `ownward/${id}`;
+      // 从多领域仓库拆出来的角色从 origin 默认分支开（为什么只有它们见 worktree-base.ts）
+      const base = bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir) ? await remoteWorktreeBase(dir) : null;
+      baseNote = base?.note ?? "";
+      const r = await run(worktreeAddArgs(dir, cwd, branch, base?.ref ?? null), { timeoutMs: 60_000 });
+      if (r.code !== 0) throw new Error(`worktree 创建失败: ${r.stderr.slice(0, 300)}`);
+    }
   } else if (bound.role && (await import("./role-auto.ts")).isRepoDomainRole(bound.role, dir)) {
     baseNote = "这次没开 worktree，用的是主检出的当前分支，代码可能不是最新";
   }
@@ -299,6 +313,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ...(opts.automation ? { automation: opts.automation, modelInput: true } : {}),
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
+    ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
   };
   if (baseNote) {
     log(`work [${id}] ${project}: ${baseNote}`);
@@ -324,7 +339,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
       if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.verticalId) {
         const { loadAgentTools } = await import("./agent-tool-registry.ts"), { grantAgentTools } = await import("./agent-mcp.ts");
         await loadAgentTools();
-        grantAgentTools(session.id, DATA, false, { kind: "task" });
+        grantAgentTools(session.id, DATA, false, { kind: t.roomId ? "room-member" : "task" });
       }
       const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接，读取原资料使用准确路径。\n\n` : "";
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
@@ -461,12 +476,12 @@ export function buildTerminalShellCommand(cwd: string, task: string, taskId: str
   const clean = CLAUDE_CHILD_ENVS.map((v) => `-u ${v}`).join(" ");
   const envAssign = `OWNWARD_TASK_ID=${shq(taskId)} OWNWARD_PORT=${shq(String(port))} OWNWARD_ADOPT_LAUNCH_ID=${shq(launch.launchId)} OWNWARD_ADOPT_TOKEN_FILE=${shq(launch.tokenFile)}`;
   const cli = providerId;   // 中性引擎族与 Kernel providerId 同名，直接当 CLI 命令名
-  if (providerId === "codex" || providerId === "agy") {
-    // codex / agy 没有 --append-system-prompt 通道，也不认 Claude Code 的 --settings 钩子：同一份角色记忆拼到 prompt 头。
-    // agy 交互续聊用 -i (--prompt-interactive)。
+  if (providerId === "codex" || providerId === "agy" || providerId === "pi") {
+    // codex / agy / pi 没有 --append-system-prompt 通道，也不认 Claude Code 的 --settings 钩子：同一份角色记忆拼到 prompt 头。
+    // agy 交互续聊用 -i (--prompt-interactive)；pi 用 `--` 隔离正文，避免正文前导 `-` 被当成参数。
     const NL2 = "$'\\n\\n'";   // shell ANSI-C quoting：两个换行
     const prompt = roleContextFile ? `"$(cat ${shq(roleContextFile)})"${NL2}${shq(task)}` : shq(task);
-    const flag = providerId === "agy" ? "-i " : "";
+    const flag = providerId === "agy" ? "-i " : providerId === "pi" ? "-- " : "";
     return `cd ${shq(cwd)} && env ${clean} ${envAssign} ${cli} ${flag}${prompt}`;
   }
   let hookArgs = "";
@@ -563,7 +578,7 @@ export async function dispatchTask(input: { dir?: string; prompt: string; role?:
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
   if (!dir) throw Object.assign(new Error("没有可派发的目录：设置页填「派发默认值」目录，或在 config.json 配 architecture.allowedRoots"), { code: "DISPATCH_DIR_MISSING" });
   const explicitProvider = pick(input.provider);
-  const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
+  const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
   const scopedRoots = [...roots];
   if (input.uploadScope) {
     const { uploadScopeDir } = await import("./session-uploads.ts");

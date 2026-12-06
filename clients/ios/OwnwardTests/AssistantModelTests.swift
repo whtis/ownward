@@ -260,6 +260,21 @@ struct AssistantModelTests {
         let g4 = th.first { $0.key == "u4" }!
         #expect(threadSummaryText(g4) == "改日报编号")
     }
+
+    @Test func Shift定时异常卡_解码元数据_bad置顶且可取执行会话ID() throws {
+        let raw = #"{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"#
+        let decoded = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        let msg = try #require(decoded.messages.first)
+        #expect(msg.shift == AssistantShiftMeta(jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error"))
+        var combined = ST; combined.messages.append(msg)
+        let th = asThreads(combined)
+        let card = try #require(th.first { $0.key == "sh-err-1" })
+        #expect(asThreadState(card, combined) == ThreadState(key: .bad, label: "出错了"))
+        #expect(threadShiftTaskId(card) == "20261205-sh9")
+        #expect(threadTaskIds(card).isEmpty)
+        let split = splitBentoThreads(th, combined, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["20261205-sh9"])
+        #expect(Array(split.active.prefix(2).map(\.key)) == ["u4", "sh-err-1"])
+    }
 }
 
 // 了解情况的夹具（web model.test.ts 的 act / ACT 原样搬）：roleName = id，问题「问 <id>」，startedAt = NOW + startMin 分钟

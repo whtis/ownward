@@ -454,4 +454,31 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(s.messages[0].text).toBe(longReport);
     expect(s.messages[0].text.endsWith("严格只读，未修改原飞书日报。")).toBe(true);
   });
+
+  test("turnStartedAt 按当前活跃轮次 started 事件投影，终态清空，续跑新轮次刷新为新启动时间", () => {
+    const t0 = Date.parse("2026-08-20T00:00:00.000Z");
+    const running1 = project([
+      { type: "started", commandId: "c1" },
+      { type: "delta", commandId: "c1", body: "hi" },
+      { type: "message-completed", commandId: "c1", body: { role: "assistant", text: "hi" } },
+    ]);
+    expect(running1.turn).toBe("running");
+    expect(running1.turnStartedAt).toBe(t0);
+
+    const idle1 = project([
+      { type: "started", commandId: "c1" },
+      { type: "completed", commandId: "c1" },
+    ]);
+    expect(idle1.turn).toBe("idle");
+    expect(idle1.turnStartedAt).toBeUndefined();
+
+    const running2 = project([
+      { type: "started", commandId: "c1" },
+      { type: "completed", commandId: "c1" },
+      { type: "started", commandId: "c2" },
+      { type: "delta", commandId: "c2", body: "next" },
+    ]);
+    expect(running2.turn).toBe("running");
+    expect(running2.turnStartedAt).toBe(t0 + 2_000);
+  });
 });

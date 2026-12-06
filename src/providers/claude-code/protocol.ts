@@ -1,6 +1,6 @@
 import { isAbsolute } from "path";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
-import { CLAUDE_PROTOCOL_EFFORTS, type ClaudeEffort } from "../../session-options.ts";
+import { CLAUDE_PROTOCOL_EFFORTS, MODEL_ID_RE, type ClaudeEffort } from "../../session-options.ts";
 
 export { CLAUDE_EFFORTS } from "../../session-options.ts";
 export type { ClaudeEffort } from "../../session-options.ts";
@@ -35,7 +35,7 @@ const absolute = (value: unknown, label: string): string => {
 };
 const model = (value: unknown): string => {
   const result = text(value, "model", 128);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(result)) throw new Error("model 非法");
+  if (!MODEL_ID_RE.test(result)) throw new Error("model 非法");
   return result;
 };
 const effort = (value: unknown): ClaudeEffort => {

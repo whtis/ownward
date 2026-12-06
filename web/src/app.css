@@ -184,6 +184,22 @@ html[data-wp] .nx-shell { background: transparent; }
   flex: none; padding: 0 3.5px; border-radius: 4px; background: var(--surface-3); color: var(--text-tertiary);
   font: 500 10px/15px var(--font-mono); font-variant-numeric: tabular-nums;
 }
+.nx-sb-sub-toggle {
+  flex: none; display: inline-flex; align-items: center; gap: 2px; height: 16px; padding: 0 4px;
+  border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--surface-3);
+  color: var(--text-tertiary); font: 500 10px/1 var(--font-mono); font-variant-numeric: tabular-nums;
+  cursor: pointer; transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.nx-sb-sub-toggle svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.nx-sb-sub-toggle[data-active="true"] { color: var(--text-secondary); border-color: var(--border-default); }
+.nx-sb-sub-toggle:hover, .nx-sb-sub-toggle:focus-visible { background: var(--surface-2); color: var(--text-primary); border-color: var(--border-strong); }
+.nx-sb-children {
+  margin: 1px 0 3px 16px; padding-left: 7px; border-left: 1px solid var(--border-subtle);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.nx-sb-matter[data-child="true"] { height: 28px; font-size: 12px; padding: 0 6px; }
+.nx-sb-matter[data-child="true"] .nx-sb-dot-slot { width: 15px; height: 15px; }
+.nx-sb-matter[data-child="true"] .nx-sb-check-btn { width: 15px; height: 15px; }
 .nx-sb-matter-m { font-size: 11px; color: var(--text-tertiary); flex: none; font-variant-numeric: tabular-nums; }
 .nx-sb-matter-m[data-warn="true"] { color: var(--attention-ink); font-weight: 600; }
 .nx-sb-matter-m[data-bad="true"] { color: var(--danger); font-weight: 500; }

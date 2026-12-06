@@ -347,7 +347,15 @@ fun ApprovalInfoSection(rules: List<ApprovalRuleView>?, decided: List<Decision>?
         else -> decided.forEach { d ->
             val o = outcomeText(d)
             Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                Text(pendingSentence(d).removePrefix(tr("需要你批准 ", "Needs your approval: ")).removePrefix(tr("等你回答：", "Waiting for your answer: ")), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    pendingSentence(d)
+                        .removePrefix(tr("需要你批准 ", "Needs your approval: "))
+                        .removePrefix(tr("等你回答：", "Waiting for your answer: "))
+                        .removePrefix(tr("等你拍板：", "Waiting for your sign-off: ")),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(listOf(o.by, o.what, d.outcome?.at?.let { timeAgoIso(it) }.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

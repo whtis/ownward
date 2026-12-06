@@ -24,6 +24,7 @@ const LOADERS: Record<Lazy, () => Promise<Pane>> = {
   cc: () => import("../observe/ObserveView.tsx").then((m) => m.ObserveView),
   pr: () => import("../pr/PrPane.tsx").then((m) => m.PrPane),
   roles: () => import("../roles/RolesPane.tsx").then((m) => m.RolesPane),
+  room: () => import("../rooms/RoomPane.tsx").then((m) => m.RoomPane),
 };
 const loaded = signal<Partial<Record<Lazy, Pane>>>({});
 const failed = signal<Partial<Record<Lazy, string>>>({});

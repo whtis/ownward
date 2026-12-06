@@ -1,19 +1,37 @@
 // 搬自 web/provider-catalog.test.ts 的两张用例表（旧的在真 Chrome 里求值 app.js，这里直接调纯函数）——两边期望值逐字一致
 import { describe, expect, test } from "bun:test";
-import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, providerEfforts, providerForModel } from "./catalog.ts";
+import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, modelDisplayName, providerEfforts, providerForModel } from "./catalog.ts";
 
 describe("provider catalog（web/provider-catalog.test.ts）", () => {
-  test("model→provider 反查；服务端目录整体替换内置表，形状不对整份不用", () => {
-    expect({ opus: providerForModel(BUILTIN, "opus"), sol: providerForModel(BUILTIN, "gpt-5.6-sol"), hy3: providerForModel(BUILTIN, "hy3"), agy: providerForModel(BUILTIN, "gemini-4-carbon"), none: providerForModel(BUILTIN, "nope"), blank: providerForModel(BUILTIN, "") })
-      .toEqual({ opus: "claude", sol: "codex", hy3: "codebuddy", agy: "agy", none: "", blank: "" });
-    expect(providerEfforts(BUILTIN, "agy", "gemini-4-carbon")).toEqual(["low", "medium", "high"]);
-    expect(providerEfforts(BUILTIN, "agy", "gemini-pro-orchestrator")).toEqual([]);
-    expect(applyCatalog({ codex: { models: [] } })).toBeNull();
+  test("BUILTIN 不写死模型列表；model→provider 反查与服务端目录整体替换（含 pi 与空列表容错）", () => {
+    // CLI-first：未拉取服务端目录前，BUILTIN 不含写死模型名
+    expect(capOf(BUILTIN, "claude").models).toEqual([]);
+    expect(capOf(BUILTIN, "codex").models).toEqual([]);
+    expect(capOf(BUILTIN, "codebuddy").models).toEqual([]);
+    expect(capOf(BUILTIN, "agy").models).toEqual([]);
+    expect(capOf(BUILTIN, "pi").models).toEqual([]);
     expect(applyCatalog(null)).toBeNull();
+    expect(applyCatalog({ nope: true })).toBeNull();
+    // CLI 暂未探测到 Codex 模型时（models: []）仍返回合法目录而不是整份丢弃
+    const emptyCodex = applyCatalog({ codex: { label: "Codex", source: "unavailable", models: [] } });
+    expect(emptyCodex).not.toBeNull();
+    expect(capOf(emptyCodex!, "codex").models).toEqual([]);
+
     const c = applyCatalog({
-      claude: { label: "Claude Code", models: ["fable", "opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
-      codebuddy: { label: "CodeBuddy", models: ["hy3"], efforts: ["low", "medium", "high", "xhigh", "max"] },
-      codex: { label: "Codex", source: "official-cache", defaultModel: "gpt-5.6-sol", models: [
+      claude: { label: "Claude Code", source: "cli-help+settings", models: ["fable", "opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"], modelInfo: { "fable": { displayName: "Claude Fable" } } },
+      codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+      agy: {
+        label: "Antigravity", source: "cli-models", models: ["gemini-4-carbon", "gemini-pro-orchestrator"], efforts: ["low", "medium", "high", "xhigh", "max"],
+        modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"], "gemini-pro-orchestrator": [] },
+        modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" }, "gemini-pro-orchestrator": { displayName: "Orchestrator (Carbon)" } },
+      },
+      pi: {
+        label: "pi", source: "cli-models", defaultModel: "demo/model-alpha", models: ["demo/model-alpha", "demo/no-think"],
+        efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        modelEfforts: { "demo/model-alpha": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "demo/no-think": ["off"] },
+        modelInfo: { "demo/model-alpha": { displayName: "demo/model-alpha" }, "demo/no-think": { displayName: "demo/no-think" } },
+      },
+      codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [
         { slug: "gpt-7-nova", displayName: "GPT-7-Nova", efforts: ["low", "medium", "high", "ultra"], defaultEffort: "medium", fast: { name: "Fast", description: "2x" } },
         { slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low", fast: null },
         { slug: "broken", efforts: "nope" },
@@ -21,12 +39,22 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
     })!;
     expect(c).not.toBeNull();
     expect({
+      opus: providerForModel(c, "opus"), sol: providerForModel(c, "gpt-5.6-sol"), cb: providerForModel(c, "hy4std"),
+      agy: providerForModel(c, "gemini-4-carbon"), pi: providerForModel(c, "demo/model-alpha"), none: providerForModel(c, "nope"), blank: providerForModel(c, ""),
+    }).toEqual({ opus: "claude", sol: "codex", cb: "codebuddy", agy: "agy", pi: "pi", none: "", blank: "" });
+    expect(providerEfforts(c, "agy", "gemini-4-carbon")).toEqual(["low", "medium", "high"]);
+    expect(providerEfforts(c, "agy", "gemini-pro-orchestrator")).toEqual([]);
+    expect(providerEfforts(c, "pi", "demo/model-alpha")).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(providerEfforts(c, "pi", "demo/no-think")).toEqual(["off"]);
+    expect(modelDisplayName(c, "claude", "fable")).toBe("Claude Fable");
+    expect(modelDisplayName(c, "codex", "gpt-7-nova")).toBe("GPT-7-Nova");
+    expect({
       models: capOf(c, "codex").models, nova: providerEfforts(c, "codex", "gpt-7-nova"), novaDefault: defaultEffort(c, "codex", "gpt-7-nova"),
       gone: providerEfforts(c, "codex", "gpt-5.5"), provider: providerForModel(c, "gpt-7-nova"), codebuddy: capOf(c, "codebuddy").models,
       claudeEfforts: providerEfforts(c, "claude", "opus"), source: c.source, info: c.codexInfo["gpt-7-nova"],
     }).toEqual({
       models: ["gpt-7-nova", "gpt-5.6-sol"], nova: ["low", "medium", "high", "ultra"], novaDefault: "medium", gone: [], provider: "codex",
-      codebuddy: ["hy3"], claudeEfforts: ["low", "medium", "high", "xhigh", "max"], source: "official-cache", info: { displayName: "GPT-7-Nova", defaultEffort: "medium" },
+      codebuddy: ["hy4std"], claudeEfforts: ["low", "medium", "high", "xhigh", "max"], source: "cli-models", info: { displayName: "GPT-7-Nova", defaultEffort: "medium" },
     });
   });
 
@@ -65,10 +93,14 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
   });
 
   test("打开派发框：引擎和模型一起回默认，没配引擎按默认模型反查（不画出 codex + opus）", () => {
-    expect(defaultProvider(BUILTIN, { model: "opus" })).toBe("claude");
-    expect(defaultProvider(BUILTIN, { model: "gpt-5.5" })).toBe("codex");
-    expect(defaultProvider(BUILTIN, { provider: "codebuddy", model: "opus" })).toBe("codebuddy");
-    expect(defaultProvider(BUILTIN, { codex: true })).toBe("codex");
-    expect(defaultProvider(BUILTIN, {})).toBe("claude");
+    const c = applyCatalog({
+      claude: { label: "Claude Code", models: ["opus", "sonnet"], efforts: ["low", "medium", "high"] },
+      codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.5", models: [{ slug: "gpt-5.5", displayName: "GPT-5.5", efforts: ["low", "high"], defaultEffort: "high" }] },
+    })!;
+    expect(defaultProvider(c, { model: "opus" })).toBe("claude");
+    expect(defaultProvider(c, { model: "gpt-5.5" })).toBe("codex");
+    expect(defaultProvider(c, { provider: "codebuddy", model: "opus" })).toBe("codebuddy");
+    expect(defaultProvider(c, { codex: true })).toBe("codex");
+    expect(defaultProvider(c, {})).toBe("claude");
   });
 });

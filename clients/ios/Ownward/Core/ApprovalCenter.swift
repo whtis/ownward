@@ -104,8 +104,8 @@ final class ApprovalCenter {
     private func enrich() async {
         let todo = decisions.filter { !enriched.contains($0.id) }
         guard !todo.isEmpty else { return }
-        for d in todo where d.rememberLimit != nil { enriched.insert(d.id) }
-        for taskId in Set(todo.filter { $0.rememberLimit == nil }.map(\.taskId)) {
+        for d in todo where d.rememberLimit != nil || d.kind == "signoff" { enriched.insert(d.id) }
+        for taskId in Set(todo.filter { $0.rememberLimit == nil && $0.kind != "signoff" }.map(\.taskId)) {
             guard let st = try? await client.devMessages(id: taskId, tail: 0) else { continue }
             for p in st.pending { if let id = p.decisionId { perms[id] = p } }
             for d in todo where d.taskId == taskId { enriched.insert(d.id) }
@@ -116,15 +116,25 @@ final class ApprovalCenter {
         }
     }
 
+    /// 会话页直接完成作答后同步移除（不等下一次轮询/SSE）
+    func markSettled(id: String, decision: Decision? = nil) {
+        if let decision, decision.state != "pending" {
+            apply(decision)
+            return
+        }
+        withOWAnimation(.snappy) { decisions.removeAll { $0.id == id } }
+        inflight.remove(id)
+    }
+
     /// 作答：POST /api/decisions/:id（via=mobile）；409 已收敛 = 「已在别处处理」，不当错误。返回 nil = 成功，否则给 toast 的错误文案
     @discardableResult
-    func decide(_ item: PendingDecision, choice: String, answer: String = "", remember: String = "") async -> String? {
+    func decide(_ item: PendingDecision, choice: String, answer: String = "", remember: String = "", hideWhileInflight: Bool = true) async -> String? {
         let key = item.id
         let cur = phases[key] ?? .idle
         let started = nextPhase(cur, .submit(choice))
         if started == cur { return nil }    // 提交中 / 已答过：不重复提交
         phases[key] = started
-        withOWAnimation(.snappy) { _ = inflight.insert(key) }
+        if hideWhileInflight { withOWAnimation(.snappy) { _ = inflight.insert(key) } }
         let now = ISO8601DateFormatter().string(from: Date())
         let ev: CardEvent
         do {
@@ -142,7 +152,10 @@ final class ApprovalCenter {
             return msg
         }
         Haptics.success()
-        withOWAnimation(.snappy) { decisions.removeAll { $0.id == key } }
+        withOWAnimation(.snappy) {
+            decisions.removeAll { $0.id == key }
+            _ = inflight.remove(key)
+        }
         return nil
     }
 }

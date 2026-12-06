@@ -6,10 +6,14 @@ import type { RoleView } from "../types.ts";
 import { avatarChar } from "../work/list-model.ts";
 import { roleHue, roleKind } from "./model.ts";
 
-/** kind：assistant = 主助手的实色 O；chat = 随便问的 ?；dir = 派发的 ⌂ */
+/** kind：assistant = 主助手阿柴头像；chat = 随便问的 ?；dir = 派发的 ⌂ */
 export function RoleAv({ name, color, size = 32, kind }: { name: string; color?: string; size?: number; kind?: "assistant" | "chat" | "dir" }) {
   const style = `--c:${color || "var(--text-tertiary)"};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.42)}px`;
-  return <span class={kind === "assistant" ? "nx-av assistant" : "nx-av"} style={style} aria-hidden="true">{kind === "chat" ? "?" : kind === "dir" ? "⌂" : avatarChar(name)}</span>;
+  return (
+    <span class={kind === "assistant" ? "nx-av assistant" : "nx-av"} style={style} aria-hidden="true">
+      {kind === "assistant" ? <img class="nx-av-img" src="/achai.png" alt="" width={size} height={size} /> : kind === "chat" ? "?" : kind === "dir" ? "⌂" : avatarChar(name)}
+    </span>
+  );
 }
 
 export function RoleCard({ role }: { role: RoleView }) {

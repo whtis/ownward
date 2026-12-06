@@ -33,10 +33,13 @@ struct EngineTupleSheet: View {
     @State private var provider: String = ""
     @State private var model: String = ""
     @State private var effort: String = ""
+    @State private var catalogLoaded = false
     @State private var catalogModels: [String: [String]] = [:]
     @State private var catalogEfforts: [String: [String]] = [:]
+    @State private var catalogHandoffModels: [String: String] = [:]
+    @State private var catalogDisplayNames: [String: [String: String]] = [:]
     @State private var codexEffortsByModel: [String: [String]] = [:]
-    @State private var agyEffortsByModel: [String: [String]] = [:]
+    @State private var modelEffortsByProvider: [String: [String: [String]]] = [:]
     @State private var enabledProviders: [String: Bool] = [:]
     @State private var saving = false
     @State private var confirmUnknown = false
@@ -74,29 +77,36 @@ struct EngineTupleSheet: View {
         if enabledProviders["codebuddy"] == true || provider == "codebuddy" || (!isDraft && currentSessionProvider == "codebuddy") {
             list.append(("codebuddy", "CodeBuddy"))
         }
+        if enabledProviders["pi"] == true || provider == "pi" || (!isDraft && currentSessionProvider == "pi") {
+            list.append(("pi", "pi"))
+        }
         return list
     }
 
     private func modelsFor(_ p: String) -> [String] {
         guard !p.isEmpty else { return [] }
-        let dynamic = catalogModels[p] ?? []
-        let fallback = workProviderModels(p, providers: catalogModels)
+        let base = catalogLoaded ? (catalogModels[p] ?? []) : workProviderModels(p, providers: catalogModels)
         var out: [String] = []
-        for m in dynamic + fallback where !m.isEmpty && !out.contains(m) {
+        if !model.isEmpty && p == provider && !base.contains(model) { out.append(model) }
+        for m in base where !m.isEmpty && !out.contains(m) {
             out.append(m)
         }
         return out
     }
 
+    private func displayNameFor(_ p: String, model m: String) -> String {
+        catalogDisplayNames[p]?[m] ?? m
+    }
+
     private func effortsFor(_ p: String, model m: String) -> [String] {
         guard !p.isEmpty else { return [] }
         if p == "codex" {
-            let effModel = m.isEmpty ? workProviderDefaultModel("codex") : m
-            if let dyn = codexEffortsByModel[effModel], !dyn.isEmpty { return dyn }
-            return workProviderEfforts("codex", model: effModel)
+            let effModel = m.isEmpty ? (catalogModels["codex"]?.first ?? workProviderDefaultModel("codex")) : m
+            if let dyn = codexEffortsByModel[effModel] { return dyn }
+            return catalogLoaded ? [] : workProviderEfforts("codex", model: effModel)
         }
-        if p == "agy" {
-            if !m.isEmpty, let dyn = agyEffortsByModel[m], !dyn.isEmpty { return dyn }
+        if !m.isEmpty, let dyn = modelEffortsByProvider[p]?[m] {
+            return dyn
         }
         if let dyn = catalogEfforts[p], !dyn.isEmpty { return dyn }
         return workProviderEfforts(p, model: m)
@@ -173,7 +183,7 @@ struct EngineTupleSheet: View {
                                     modelOptionRow(value: "", label: tr("默认模型（跟随 CLI）", "Default model (CLI)"))
                                 }
                                 ForEach(models, id: \.self) { m in
-                                    modelOptionRow(value: m, label: m)
+                                    modelOptionRow(value: m, label: displayNameFor(provider, model: m))
                                 }
                             }
                             .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
@@ -308,7 +318,7 @@ struct EngineTupleSheet: View {
             effort = s.effort ?? ""
         } else {
             let mList = modelsFor(next)
-            let defM = workProviderHandoffModel(next)
+            let defM = catalogHandoffModels[next] ?? workProviderHandoffModel(next)
             model = mList.contains(defM) ? defM : (mList.first ?? defM)
             let eList = effortsFor(next, model: model)
             effort = eList.contains("medium") ? "medium" : (eList.first ?? "medium")
@@ -333,7 +343,7 @@ struct EngineTupleSheet: View {
                     if case .bool(let b) = v { enabledProviders[k] = b }
                 }
             }
-            for p in ["claude", "codebuddy", "agy"] {
+            for p in ["claude", "codebuddy", "agy", "pi"] {
                 guard case .object(let sec) = root[p] else { continue }
                 if case .array(let arr) = sec["models"] {
                     catalogModels[p] = arr.compactMap { $0.stringValue }.filter { !$0.isEmpty }
@@ -341,25 +351,46 @@ struct EngineTupleSheet: View {
                 if case .array(let arr) = sec["efforts"] {
                     catalogEfforts[p] = arr.compactMap { $0.stringValue }.filter { !$0.isEmpty }
                 }
-                if p == "agy", case .object(let me) = sec["modelEfforts"] {
+                if let hm = sec["handoffModel"]?.stringValue, !hm.isEmpty {
+                    catalogHandoffModels[p] = hm
+                }
+                if case .object(let me) = sec["modelEfforts"] {
+                    var map: [String: [String]] = [:]
                     for (mKey, val) in me {
                         if case .array(let arr) = val {
-                            agyEffortsByModel[mKey] = arr.compactMap { $0.stringValue }
+                            map[mKey] = arr.compactMap { $0.stringValue }
                         }
                     }
+                    modelEffortsByProvider[p] = map
+                }
+                if case .object(let mi) = sec["modelInfo"] {
+                    var names: [String: String] = [:]
+                    for (mKey, val) in mi {
+                        if case .object(let infoObj) = val, let dn = infoObj["displayName"]?.stringValue, !dn.isEmpty {
+                            names[mKey] = dn
+                        }
+                    }
+                    catalogDisplayNames[p] = names
                 }
             }
             if case .object(let cdx) = root["codex"], case .array(let arr) = cdx["models"] {
                 var slugs: [String] = []
+                var names: [String: String] = [:]
                 for item in arr {
                     guard case .object(let mObj) = item, let slug = mObj["slug"]?.stringValue, !slug.isEmpty else { continue }
                     slugs.append(slug)
+                    if let dn = mObj["displayName"]?.stringValue, !dn.isEmpty { names[slug] = dn }
                     if case .array(let eArr) = mObj["efforts"] {
                         codexEffortsByModel[slug] = eArr.compactMap { $0.stringValue }
                     }
                 }
-                if !slugs.isEmpty { catalogModels["codex"] = slugs }
+                catalogModels["codex"] = slugs
+                catalogDisplayNames["codex"] = names
+                if let hm = cdx["handoffModel"]?.stringValue, !hm.isEmpty {
+                    catalogHandoffModels["codex"] = hm
+                }
             }
+            catalogLoaded = true
         }
     }
 

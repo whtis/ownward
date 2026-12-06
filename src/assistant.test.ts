@@ -7,7 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { appendLedger } from "./agent-mcp.ts";
 import { NO_CONCLUSION } from "./command-report.ts";
-import { assistantEngine, assistantState, orgTurnReplies, readArchivedThreads, recoverOrgPending, setThreadArchived, sweepOrgMainTurns, threadInheritedEngine } from "./assistant.ts";
+import { appendAssistantNotice, assistantEngine, assistantState, filterRoutineShiftNotices, isRoutineShiftNotice, orgTurnReplies, readArchivedThreads, readThread, recoverOrgPending, setThreadArchived, sweepOrgMainTurns, threadInheritedEngine } from "./assistant.ts";
 import { assistantRecoverOrphans, clipPayload, isModelWritten, LONG_TEXT, MAX_TEXT, parseThread, PAYLOAD_TEXT, planFromDecision, plannerView, verbatimForLong, sweepAssistantReports, textForSend, threadState, useAssistantOutboundForTest, type AssistantMsg, type AssistantOrigin, type RoleBrief, type TaskBrief } from "./assistant.ts";
 import type { CommandDeps } from "./command-report.ts";
 
@@ -607,5 +607,78 @@ describe("一件事一张卡：线程根归一与续接协议", () => {
       engine: { provider: "claude", model: "opus" },
       engineScope: "u-custom",
     });
+  });
+
+  test("assistantState 投影只读隐藏历史常规定时播报与草稿卡（不删磁盘），保留异常/告警、显式 main 汇报与用户事卡", () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-shift-filter-"));
+    try {
+      mkdirSync(join(root, "assistant"), { recursive: true });
+      const lines: AssistantMsg[] = [
+        { id: "u-1", role: "user", text: "多 Agent 协作室设计", ts: "2026-12-04T10:00:00.000Z" },
+        { id: "a-1", role: "assistant", text: "已完成调研", ts: "2026-12-04T10:05:00.000Z", replyTo: "u-1" },
+        {
+          id: "sh-routine-1",
+          role: "assistant",
+          ts: "2026-12-05T02:15:00.000Z",
+          text: "### 🔔 定时播报 · 记忆整理员（个人） | 每日个人归档与记忆候选\n已完成 2026-12-04 个人范围每日归档。",
+        },
+        {
+          id: "sh-draft-1",
+          role: "assistant",
+          ts: "2026-12-05T02:20:00.000Z",
+          text: "### 📋 日会周表草稿 · 2026-12-04\n> 2 处空栏待填\n\n### 2026-12-04（周五）结果\n\n[在今日页预览并确认写入](http://127.0.0.1:4517/?tab=today&draft=work-daily-curator%3A2026-12-04)",
+        },
+        {
+          id: "sh-old-err",
+          role: "assistant",
+          ts: "2026-12-05T02:25:00.000Z",
+          text: "### ⚠️ 定时异常 · 记忆整理员（工作）\n拉取飞书文档超时",
+        },
+        {
+          id: "sh-main-1",
+          role: "assistant",
+          ts: "2026-12-05T02:30:00.000Z",
+          text: "### ⏱️ 定时汇报 · 20分钟后复查发布\n线上健康度 100%。",
+        },
+        {
+          id: "git-1",
+          role: "assistant",
+          ts: "2026-12-05T03:00:00.000Z",
+          text: "### 🧹 Git 清理提醒：1 个仓库未提交/未推送",
+        },
+      ];
+      writeFileSync(join(root, "assistant", "thread.jsonl"), lines.map((x) => JSON.stringify(x)).join("\n") + "\n");
+      const newAlert = appendAssistantNotice("⚠️ 定时告警 · 线上探针\n错误率突破 5%", root, {
+        error: true,
+        shift: { jobId: "probe", jobName: "线上探针", taskId: "20261205-err1", status: "alert" },
+      });
+
+      expect(isRoutineShiftNotice(lines[2]!)).toBe(true);
+      expect(isRoutineShiftNotice(lines[3]!)).toBe(true);
+      expect(isRoutineShiftNotice(lines[4]!)).toBe(false);
+      expect(isRoutineShiftNotice(lines[5]!)).toBe(false);
+      expect(isRoutineShiftNotice(lines[6]!)).toBe(false);
+      expect(isRoutineShiftNotice(newAlert)).toBe(false);
+
+      // 磁盘原始记录完好无损，不删除任何历史行
+      expect(readThread(root).map((m) => m.id)).toEqual([
+        "u-1", "a-1", "sh-routine-1", "sh-draft-1", "sh-old-err", "sh-main-1", "git-1", newAlert.id,
+      ]);
+
+      // assistantState 投影自动隐藏两条历史常规定时播报，保留其余所有事卡与异常卡
+      const st = assistantState(200, root);
+      expect(st.messages.map((m) => m.id)).toEqual(["u-1", "a-1", "sh-old-err", "sh-main-1", "git-1", newAlert.id]);
+      expect(st.messages.at(-1)).toMatchObject({
+        id: newAlert.id,
+        error: true,
+        shift: { jobId: "probe", taskId: "20261205-err1", status: "alert" },
+      });
+
+      // 过滤发生在 limit 裁剪之前：常规播报不挤占最近窗口名额
+      expect(filterRoutineShiftNotices(lines).map((m) => m.id)).toEqual(["u-1", "a-1", "sh-old-err", "sh-main-1", "git-1"]);
+      expect(assistantState(4, root).messages.map((m) => m.id)).toEqual(["sh-old-err", "sh-main-1", "git-1", newAlert.id]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

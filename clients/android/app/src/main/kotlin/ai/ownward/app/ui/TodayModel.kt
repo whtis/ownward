@@ -2,6 +2,7 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.Action
 import ai.ownward.app.data.AttentionItem
+import ai.ownward.app.data.Decision
 import ai.ownward.app.data.GoalsSummary
 import ai.ownward.app.data.StewardInfo
 import kotlinx.serialization.json.JsonObject
@@ -20,9 +21,19 @@ fun isTaskClass(id: String): Boolean = id.startsWith("perm:") || id.startsWith("
 /** V4 已移除旧 routines 引擎：遗留的 routine:* 行动项不再进入行动卡（草稿由 /api/report-drafts 承载） */
 fun isLegacyRoutine(id: String): Boolean = id.startsWith("routine:")
 
-/** 「需要你处理」的行动项：open / snoozed、去掉任务类与旧 routine；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
-fun todayActions(list: List<Action>): List<Action> =
-    list.filter { (it.state == "open" || it.state == "snoozed") && !isTaskClass(it.id) && !isLegacyRoutine(it.id) }
+/** pending 的拍板 Decision 背后的 Action id（web today/model.ts signoffActionIds 同口径）：已在请求坞/胶囊条承载，今日行动卡不重复摆 */
+fun signoffActionIds(decisions: List<Decision>): Set<String> = buildSet {
+    for (d in decisions) {
+        if (d.state != "pending" || d.kind != "signoff") continue
+        val id = d.actionId?.takeIf { it.isNotEmpty() }
+            ?: d.requestId.takeIf { it.startsWith("action:") }?.removePrefix("action:")
+        if (!id.isNullOrEmpty()) add(id)
+    }
+}
+
+/** 「需要你处理」的行动项：open / snoozed、去掉任务类、旧 routine 与已桥接为拍板 Decision 的行动卡；approve 排前面，其余保持服务端顺序（sortedBy 稳定） */
+fun todayActions(list: List<Action>, excluding: Set<String> = emptySet()): List<Action> =
+    list.filter { (it.state == "open" || it.state == "snoozed") && !isTaskClass(it.id) && !isLegacyRoutine(it.id) && it.id !in excluding }
         .sortedBy { if (it.kind == "approve") 0 else 1 }
 
 val KIND_LABEL = mapOf("reply" to tr("回复", "Reply"), "review" to "Review", "approve" to tr("审批", "Approvals"), "follow_up" to tr("跟进", "Follow up"), "decide" to tr("决定", "Decide"))

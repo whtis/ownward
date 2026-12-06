@@ -97,7 +97,7 @@ export interface RoleFields {
   history: string[];
   /** 引擎族（中性标识，由 Provider adapter 映射到具体 CLI）；不写任何 CLI 参数名。
    *  三个都是可选：旧 role.json 没有 → 缺省回退（见 role-engine.ts），行为不变。 */
-  engine?: "claude" | "codex" | "codebuddy" | "agy";
+  engine?: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   model?: string;
   effort?: string;
 }

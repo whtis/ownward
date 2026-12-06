@@ -181,7 +181,7 @@ export function decisionWhy(d: Pick<DecisionX, "policy" | "rememberLimit">, item
 }
 /** 三个键能不能用（DESIGN §9.5：灰掉的要写一句为什么）。本任务：rememberLimit none 不能记；提问没有允许 / 拒绝，只有去答 / 跳过 */
 export function decisionKeyState(d: Pick<DecisionX, "kind" | "rememberLimit">): { allow: boolean; session: boolean; sessionWhy: string } {
-  if (d.kind === "question") return { allow: false, session: false, sessionWhy: "" };
+  if (d.kind === "question" || d.kind === "signoff") return { allow: false, session: false, sessionWhy: "" };
   const limit = d.rememberLimit || "none";
   return { allow: true, session: limit !== "none", sessionWhy: limit === "none" ? "这一类记不住，请按次确认" : "" };
 }

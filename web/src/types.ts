@@ -41,6 +41,17 @@ export interface WorkItem {
   automated?: true;
   /** 来自 TIS.ME（主助手事卡）的事项 */
   fromAssistant?: true;
+  /** 站内多角色协作室元信息（id = "room:<roomId>"） */
+  room?: {
+    id: string;
+    stage: string;
+    status: string;
+    activeSeat: string | null;
+    participantCount: number;
+    autoHops: number;
+    maxAutoHops: number;
+    devTaskId?: string;
+  };
 }
 export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string }
 
@@ -191,6 +202,8 @@ export interface AssistantMsg {
   roleProposal?: AssistantRoleProposal;
   /** 你这句是在回答哪张 ask_user 卡 */
   answers?: { askId: string; picks: AskPick[] };
+  /** 由 Shift 定时任务主动冒泡到主助手的元数据（仅异常/告警/自动暂停或显式 main 模式写入） */
+  shift?: { jobId: string; jobName?: string; taskId?: string; status?: "error" | "alert" | "auto_paused" | "ok" };
 }
 export interface AssistantRoleProposal {
   id: string; kind: "domain" | "owner"; name: string; description: string;

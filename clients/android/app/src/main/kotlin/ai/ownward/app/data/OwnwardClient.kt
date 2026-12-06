@@ -634,8 +634,8 @@ class OwnwardClient(
     suspend fun vaultSave(path: String, text: String, baseMtime: Long): VaultSaveResponse =
         post("/api/vault/save", buildJsonObject {
             put("path", path)
-            put("text", text)
-            put("mtime", baseMtime)
+            put("content", text)
+            put("baseMtime", baseMtime)
         })
 
     suspend fun activeEngine(): ActiveEngineResponse = get("/api/engine/active")
@@ -645,7 +645,7 @@ class OwnwardClient(
     suspend fun providerCatalogModels(): Map<String, List<String>> {
         val root = providerCatalogRaw()
         val out = LinkedHashMap<String, List<String>>()
-        for (p in listOf("claude", "codebuddy", "agy")) {
+        for (p in listOf("claude", "codebuddy", "agy", "pi")) {
             val sec = root[p] as? JsonObject ?: continue
             val models = (sec["models"] as? kotlinx.serialization.json.JsonArray)
                 ?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf(String::isNotEmpty) }

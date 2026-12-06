@@ -185,6 +185,7 @@ fun engineLabel(mode: String, backend: String? = null, providerId: String? = nul
             mode.startsWith("codex") -> "codex"
             mode.startsWith("codebuddy") -> "codebuddy"
             mode.startsWith("agy") -> "agy"
+            mode.startsWith("pi") -> "pi"
             else -> "claude"
         }
 

@@ -3,7 +3,7 @@ import { homedir } from "os";
 import { isAbsolute, join } from "path";
 import { cfg, expandHome } from "../util.ts";
 
-export type ProbedCliId = "agy" | "claude" | "codex" | "codebuddy";
+export type ProbedCliId = "agy" | "claude" | "codex" | "codebuddy" | "pi";
 
 export interface DetectedCli {
   id: ProbedCliId;
@@ -16,6 +16,7 @@ export interface CliProbeSnapshot {
   claude: DetectedCli;
   codex: DetectedCli;
   codebuddy: DetectedCli;
+  pi: DetectedCli;
   installedProviders: ProbedCliId[];
   recommendedProvider: ProbedCliId | "";
   probedAt: string;
@@ -101,12 +102,21 @@ export function probeInstalledClis(opts: { force?: boolean; config?: Record<stri
   const claudeBin = resolveCliBinary(cmdOf("claude-code", "claudeBin", "claude"), opts);
   const codexBin = resolveCliBinary(cmdOf("codex", "codexBin", "codex"), opts);
   const codebuddyBin = resolveCliBinary(cmdOf("codebuddy", "codebuddyBin", "codebuddy"), opts);
+  const piBin = resolveCliBinary(cmdOf("pi", "piBin", "pi"), opts);
   const agy: DetectedCli = { id: "agy", installed: !!agyBin, bin: agyBin };
   const claude: DetectedCli = { id: "claude", installed: !!claudeBin, bin: claudeBin };
   const codex: DetectedCli = { id: "codex", installed: !!codexBin, bin: codexBin };
   const codebuddy: DetectedCli = { id: "codebuddy", installed: !!codebuddyBin, bin: codebuddyBin };
-  // claude 已安装时保持既有默认兼容；未安装 claude 的机器自动推荐 agy -> codex -> codebuddy
-  const candidates = [claude, agy, codex, ...(c?.providers?.codebuddy?.enabled === false ? [] : [codebuddy])];
+  const pi: DetectedCli = { id: "pi", installed: !!piBin, bin: piBin };
+  // claude 已安装时保持既有默认兼容；未安装 claude 的机器自动推荐 agy -> codex -> codebuddy -> pi。
+  // codebuddy / pi 均为显式 opt-in（与 runner/entry.ts、provider-catalog.ts 保持同一口径：必须 enabled === true 才进自动推荐）
+  const candidates = [
+    claude,
+    agy,
+    codex,
+    ...(c?.providers?.codebuddy?.enabled === true ? [codebuddy] : []),
+    ...(c?.providers?.pi?.enabled === true ? [pi] : []),
+  ];
   const installedProviders = candidates.filter((x) => x.installed).map((x) => x.id);
   const recommendedProvider = installedProviders[0] ?? "";
   const data: CliProbeSnapshot = {
@@ -114,6 +124,7 @@ export function probeInstalledClis(opts: { force?: boolean; config?: Record<stri
     claude,
     codex,
     codebuddy,
+    pi,
     installedProviders,
     recommendedProvider,
     probedAt: new Date().toISOString(),

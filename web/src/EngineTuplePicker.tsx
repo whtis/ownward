@@ -4,7 +4,7 @@ import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
 import { t } from "./i18n.ts";
-import { caps, capOf, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
+import { caps, capOf, modelDisplayName, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
 
 export interface EngineTuple {
   provider: string;
@@ -30,9 +30,11 @@ const GLOBAL_PROVIDERS = [
   { id: "claude", short: "Claude" },
   { id: "codex", short: "Codex" },
   { id: "codebuddy", short: "Buddy" },
+  { id: "pi", short: "pi" },
 ] as const;
 
 const EFFORT_SHORT: Record<string, string> = {
+  off: "off",
   minimal: "min",
   low: "low",
   medium: "med",
@@ -94,6 +96,7 @@ export function EngineTuplePicker({
             claude: d.claude?.installed !== false,
             codex: d.codex?.installed !== false,
             codebuddy: d.codebuddy?.installed !== false,
+            pi: d.pi?.installed !== false,
           });
         })
         .catch(() => {});
@@ -146,10 +149,7 @@ export function EngineTuplePicker({
   const rawEfforts = activeProvider ? providerEfforts(c, activeProvider, model) : [];
   const efforts = effort && !rawEfforts.includes(effort) ? [effort, ...rawEfforts] : rawEfforts;
 
-  const modelLabelOf = (m: string) => {
-    const info = activeProvider === "codex" ? c.codexInfo[m] : activeProvider === "agy" ? c.agyInfo[m] : undefined;
-    return info?.displayName || m;
-  };
+  const modelLabelOf = (m: string) => modelDisplayName(c, activeProvider, m);
 
   const panel = (
     <div
@@ -226,6 +226,9 @@ export function EngineTuplePicker({
               <span class="nx-etp-model-t">{t("默认模型")}</span>
               {model === "" && <span class="nx-etp-check" aria-hidden="true">✓</span>}
             </button>
+          )}
+          {models.length === 0 && (
+            <div class="nx-dim" style={{ padding: "6px 10px", fontSize: "12px" }}>{t("未从 CLI 检测到可用模型")}</div>
           )}
           {models.map((m) => {
             const selected = model === m;

@@ -15,7 +15,7 @@ import type { RolePreview } from "../types.ts";
 import { imageFits, prepareImage, type ComposerImage } from "../work/images.ts";
 import { RoleAv } from "../roles/bits.tsx";
 import { loadRoles, roles } from "../roles/store.ts";
-import { capOf, caps, defaultProvider, dialogChoice, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
+import { capOf, caps, defaultProvider, dialogChoice, modelDisplayName, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
 import { DirPicker } from "./DirPicker.tsx";
 import { DraftHead } from "./Draft.tsx";
 import { dirsKey, dispatchBody, MATCHING_MSG, PICK_MSG, pickCandidates, roleHint, roleOptions, roleSubmit, validateDispatch } from "./dispatch-model.ts";
@@ -200,7 +200,7 @@ export function DispatchForm() {
             <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { const provider = e.currentTarget.value; setSelection(provider ? { provider } : null); }}>
               <option value="">{t("跟随全局默认")}</option>{PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
             <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider} value={ch.model} onChange={(e) => setSelection({ provider, model: e.currentTarget.value, effort: ch.effort })}>
-              <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
+              <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
             <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!provider} value={ch.effort} onChange={(e) => setSelection({ provider, model: ch.model, effort: e.currentTarget.value })}>
               <option value="">{t(ch.effortLabel)}</option>{ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>

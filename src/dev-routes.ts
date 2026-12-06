@@ -20,7 +20,7 @@ export interface ScopedTaskInput {
   task: string;
   bg?: boolean;
   codex?: boolean;
-  provider?: "claude" | "codex" | "codebuddy" | "agy";
+  provider?: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   worktree?: boolean;
   model?: string;
   effort?: string;
@@ -110,7 +110,7 @@ export function scopedTasks(
         throw new Error("VERTICAL_TASK_INPUT_INVALID");
       }
       if (input.permission !== undefined && !["safe", "bypass"].includes(input.permission)) throw new Error("VERTICAL_TASK_INPUT_INVALID");
-      if (input.provider !== undefined && !["claude", "codex", "codebuddy", "agy"].includes(input.provider)) throw new Error("VERTICAL_TASK_INPUT_INVALID");
+      if (input.provider !== undefined && !["claude", "codex", "codebuddy", "agy", "pi"].includes(input.provider)) throw new Error("VERTICAL_TASK_INPUT_INVALID");
       if (input.permission === "bypass" && (!capabilities.includes("tasks:full-access") || cfg.architecture?.allowFullAccess !== true)) {
         throw Object.assign(new Error("SESSION_ACCESS_NOT_GRANTED: 需要开启 architecture.allowFullAccess"), { code: "SESSION_ACCESS_NOT_GRANTED" });
       }

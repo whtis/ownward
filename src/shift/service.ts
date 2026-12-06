@@ -4,7 +4,7 @@ import { dispatchTask, loadTasks, updateTask, type WorkTask } from "../dispatch.
 import { notify } from "../notify.ts";
 import { getRole } from "../roles.ts";
 import { findFreshDraftForShift, type ReportDraftDetail } from "../report-drafts.ts";
-import { cfg, DATA, expandHome, log, workbenchUrl } from "../util.ts";
+import { cfg, DATA, expandHome, log } from "../util.ts";
 import {
   applyFailureBackoff,
   CATCH_UP_WINDOW_MS,
@@ -40,7 +40,7 @@ export function wrapShiftPrompt(
   const scheduledAttr = meta.scheduledFor ? ` scheduledFor="${meta.scheduledFor}"` : "";
   const nextAttr = meta.nextScheduledFor ? ` nextScheduledFor="${meta.nextScheduledFor}"` : "";
   const announceHint = job.delivery === "announce"
-    ? "\n- 结果投递档位为 announce：若本次巡检一切正常、无需打扰用户，请仅回复 `SHIFT_OK`；若发现异常或有实质产出，请直接给出精炼结论。"
+    ? "\n- 结果投递档位为 announce：常规正常完成只留在例行会话与通知流，不会生成主助手事项卡；若本次巡检一切正常且无需通知，请仅回复 `SHIFT_OK`；若发现异常、报错、阻塞或需要用户人工介入处理的问题，请在首行以 `SHIFT_ALERT:` 开头给出精炼原因与建议动作，系统会将其冒泡到主助手事项卡提醒用户。"
     : "";
   const triggerLine = meta.manual
     ? `- 触发来源：manual（手动试跑${meta.scheduledFor ? `，参考时间 ${meta.scheduledFor}` : ""}）。`
@@ -62,6 +62,33 @@ export function isSilentAck(text: string | undefined): boolean {
   return !t || /^(?:SHIFT_OK|HEARTBEAT_OK|NO_ANOMALY)\.?$/i.test(t);
 }
 
+const SHIFT_ALERT_PREFIX_RE = /^(?:[#>*-]\s*)*(?:\*{1,2})?(?:⚠️\s*)?(?:\[\s*)?(?:SHIFT_ALERT|SHIFT_BLOCKED|SHIFT_ERROR|SHIFT_PROBLEM)(?:\s*\])?(?:\*{1,2})?(?:\s*[:：—-]\s*|\s+|$)/i;
+
+/** 判定正常退出的 Shift 是否通过显式协议标记上报了异常/阻塞/需人工介入的问题，并剥离前缀标记 */
+export function parseShiftAlert(text: string | undefined): { alert: boolean; body: string } {
+  const raw = String(text || "").trim();
+  if (!raw) return { alert: false, body: "" };
+  const lines = raw.split(/\r?\n/);
+  const firstIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstIdx < 0) return { alert: false, body: "" };
+  const firstLine = lines[firstIdx]!.trim();
+  if (!SHIFT_ALERT_PREFIX_RE.test(firstLine)) return { alert: false, body: raw };
+  const restOfFirst = firstLine.replace(SHIFT_ALERT_PREFIX_RE, "").trim();
+  const tail = lines.slice(firstIdx + 1);
+  const body = [restOfFirst, ...tail].join("\n").trim();
+  return { alert: true, body: body || raw };
+}
+
+export interface ShiftMainNoticeMeta {
+  error?: boolean;
+  shift?: {
+    jobId: string;
+    jobName?: string;
+    taskId?: string;
+    status: "error" | "alert" | "auto_paused" | "ok";
+  };
+}
+
 export interface ShiftExecutionHandle {
   taskId: string;
   mutationId: string;
@@ -77,7 +104,7 @@ export interface ShiftServiceDeps {
   launchIsolated?: (job: ShiftJob, wrappedPrompt: string) => Promise<ShiftExecutionHandle>;
   sendPersistent?: (taskId: string, job: ShiftJob, wrappedPrompt: string, mutationId?: string) => Promise<ShiftExecutionHandle>;
   inspectOutcome?: (taskId: string, mutationId: string, ageMs: number) => Promise<{ done: boolean; ok?: boolean; summary?: string; error?: string }>;
-  postMain?: (text: string) => Promise<void>;
+  postMain?: (text: string, meta?: ShiftMainNoticeMeta) => Promise<void>;
   announce?: (title: string, body: string, isError: boolean) => Promise<void>;
   sendDraftCard?: (draft: ReportDraftDetail, job: ShiftJob) => Promise<void>;
 }
@@ -109,7 +136,7 @@ function defaultDeps(root = DATA, runsRoot?: string): Required<Omit<ShiftService
         modelInput: true,
         ordinary: true,
       });
-      updateTask(task.id, { title: `[定时] ${job.name}`.slice(0, 60), shiftJobId: job.id } as any);
+      updateTask(task.id, { title: `[定时] ${job.name}`.slice(0, 60), shiftJobId: job.id });
       return { taskId: task.id, mutationId: `dispatch:${task.id}` };
     },
     sendPersistent: async (taskId, job, wrappedPrompt, providedMutationId) => {
@@ -132,9 +159,12 @@ function defaultDeps(root = DATA, runsRoot?: string): Required<Omit<ShiftService
       if (judged.outcome === "done") return { done: true, ok: true, summary: judged.report };
       return { done: true, ok: false, error: judged.report || `执行状态: ${judged.outcome}` };
     },
-    postMain: async (text) => {
+    postMain: async (text, meta) => {
       const { appendAssistantNotice } = await import("../assistant.ts");
-      appendAssistantNotice(text, root);
+      appendAssistantNotice(text, root, {
+        ...(meta?.error ? { error: true } : {}),
+        ...(meta?.shift ? { shift: meta.shift } : {}),
+      });
     },
     announce: async (title, body, isError) => {
       await notify(`${isError ? "⚠️" : "🔔"} ${title}\n${body.slice(0, 500)}`, {
@@ -552,26 +582,50 @@ export class ShiftService {
 
   private async deliverOutcome(job: ShiftJob, finished: ShiftRunLog, autoPaused = false): Promise<void> {
     const isErr = finished.status === "error";
-    const text = isErr ? (finished.error || "执行异常") : (finished.summary || "");
+    const rawText = isErr ? (finished.error || "执行异常") : (finished.summary || "");
+    const alertInfo = isErr ? { alert: false, body: rawText } : parseShiftAlert(rawText);
+    const hasProblem = autoPaused || isErr || alertInfo.alert;
+    const text = alertInfo.alert ? alertInfo.body : rawText;
+    const shiftMeta = (status: "error" | "alert" | "auto_paused" | "ok") => ({
+      jobId: job.id,
+      jobName: job.name,
+      ...(finished.taskId ? { taskId: finished.taskId } : {}),
+      status,
+    });
     try {
       if (autoPaused) {
         const msg = `连续失败 ${job.state.consecutiveErrors} 次，已自动暂停排班：${text}`;
         await this.deps.announce(`Shift 自动暂停 · ${job.name}`, msg, true);
-        if (job.delivery !== "silent") {
-          await this.deps.postMain(`### ⚠️ 定时任务已自动暂停 · ${job.name}\n${msg}`);
-        }
+        await this.deps.postMain(
+          `⚠️ 定时任务已自动暂停 · ${job.name}\n${msg}`,
+          { error: true, shift: shiftMeta("auto_paused") },
+        );
         return;
       }
       if (job.delivery === "silent") {
         if (isErr && job.state.consecutiveErrors >= 2) {
           await this.deps.announce(`定时任务连续失败：${job.name}`, text, true);
+          await this.deps.postMain(
+            `⚠️ 定时任务连续失败（${job.state.consecutiveErrors} 次） · ${job.name}\n${text}`,
+            { error: true, shift: shiftMeta("error") },
+          );
         }
         return;
       }
       if (job.delivery === "announce") {
-        if (!isErr && isSilentAck(text)) return;
-        // 若本轮正常落盘了待审报告草稿（如 work-daily-curator 日会周表草稿），飞书直发带正文预览与「在 App 打开」的卡片
-        if (!isErr && !finished.manual) {
+        if (!hasProblem && isSilentAck(text)) return;
+        // 仅执行失败或显式上报异常/阻塞时冒泡进主助手事项卡；常规正常完成（含报告草稿）留在例行会话、今日页与通知流
+        if (hasProblem) {
+          await this.deps.announce(`Shift · ${job.name}`, text, true);
+          const heading = isErr ? "⚠️ 定时异常" : "⚠️ 定时告警";
+          await this.deps.postMain(
+            `${heading} · ${job.name}\n${text}`,
+            { error: true, shift: shiftMeta(isErr ? "error" : "alert") },
+          );
+          return;
+        }
+        // 若本轮正常落盘了待审报告草稿（如 work-daily-curator 日会周表草稿），飞书直发带正文预览与「在 App 打开」的卡片并推通知流，不占主助手事项卡
+        if (!finished.manual) {
           const runStartMs = Date.parse(finished.runAt) || this.deps.now();
           const draft = findFreshDraftForShift(job.id, runStartMs, {
             dataRoot: this.deps.root,
@@ -579,22 +633,27 @@ export class ShiftService {
           });
           if (draft) {
             await this.deps.sendDraftCard(draft, job);
-            const draftParam = encodeURIComponent(`${draft.jobId}:${draft.date}`);
-            const link = workbenchUrl(`/?tab=today&draft=${draftParam}`);
             await this.deps.announce(draft.title, `${draft.diffSummary ? `${draft.diffSummary}\n` : ""}${draft.preview.slice(0, 400)}`, false);
-            await this.deps.postMain(
-              `### 📋 ${draft.title}\n${draft.diffSummary ? `> ${draft.diffSummary}\n\n` : ""}${draft.preview.slice(0, 800)}\n\n[在今日页预览并确认写入](${link})`,
-            );
             return;
           }
         }
-        await this.deps.announce(`Shift · ${job.name}`, text, isErr);
-        await this.deps.postMain(`### ${isErr ? "⚠️ 定时异常" : "🔔 定时播报"} · ${job.name}\n${text}`);
+        await this.deps.announce(`Shift · ${job.name}`, text, false);
         return;
       }
-      // delivery === "main"
+      // delivery === "main"：显式要求每次汇报进主助手事项卡
+      if (hasProblem) {
+        const heading = isErr ? "⚠️ 定时失败" : "⚠️ 定时告警";
+        await this.deps.postMain(
+          `${heading} · ${job.name}\n${text}`,
+          { error: true, shift: shiftMeta(isErr ? "error" : "alert") },
+        );
+        return;
+      }
       const body = text && !isSilentAck(text) ? text : "本轮已按计划完成（无异常事项）。";
-      await this.deps.postMain(`### ${isErr ? "⚠️ 定时失败" : "⏱️ 定时汇报"} · ${job.name}\n${body}`);
+      await this.deps.postMain(
+        `### ⏱️ 定时汇报 · ${job.name}\n${body}`,
+        { shift: shiftMeta("ok") },
+      );
     } catch (e) {
       log(`shift delivery [${job.id}] failed: ${e instanceof Error ? e.message : String(e)}`);
     }

@@ -29,5 +29,30 @@ class ApprovalTest {
         assertEquals(2, center.pending.size)
         assertEquals(false, center.canQuickApprove(center.items[0]))
         assertEquals("t1:r1", center.permOf(center.items[0]).decisionId)
+
+        // 拍板（交付放行卡）不触发会话 pending 补拉、不可一键批、markSettled 立刻移出
+        val signoff = Decision(
+            id = "20261205-cyet:action:deliver:20261205-cyet",
+            taskId = "20261205-cyet",
+            sessionId = "20261205-cyet",
+            requestId = "action:deliver:20261205-cyet",
+            kind = "signoff",
+            origin = "action",
+            actionId = "deliver:20261205-cyet",
+            gate = "other",
+            subject = DecisionSubject("拍板", brief = "可交付放行：修复故障", question = "分支已就绪", options = listOf(AskMetaOption("预发布并上线"), AskMetaOption("暂不发布"))),
+            state = "pending",
+            requestedAt = "2026-11-04T10:00:00.000Z",
+            rememberLimit = "none",
+            risky = false,
+        )
+        center.ingest(listOf(signoff))
+        assertFalse(center.canQuickApprove(signoff))
+        assertFalse(center.needsSessionPerm(signoff))
+        val perm = center.permOf(signoff)
+        assertEquals("signoff", pendingKind(perm))
+        assertEquals(listOf("预发布并上线", "暂不发布"), signoffOf(perm).options.map { it.label })
+        center.markSettled(signoff.id)
+        assertTrue(center.items.isEmpty())
     }
 }

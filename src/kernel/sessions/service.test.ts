@@ -12,6 +12,7 @@ import { cfg } from "../../util.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
 import { inputForRunner, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant } from "./runner-consumer.ts";
 import { CLAUDE_PROVIDER_CAPABILITIES } from "../../providers/claude-code/protocol.ts";
+import { PI_PROVIDER_CAPABILITIES } from "../../providers/pi/protocol.ts";
 import { RunnerServer, type RunnerProvider } from "../../runner/server.ts";
 import { pruneBridgeCommands, SessionRunnerBridgeStore } from "./bridge-store.ts";
 import { createSessionService, SESSION_SERVICE_CACHE_LIMIT } from "../../session-service.ts";
@@ -32,7 +33,7 @@ beforeAll(() => { process.env.CODEX_HOME = isolatedCodexHome; });
 afterAll(() => { if (savedCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = savedCodexHome; rmSync(isolatedCodexHome, { recursive: true, force: true }); });
 
 afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true }); });
-function seed(root: string, providerId: "claude" | "codex" | "codebuddy" = "claude") {
+function seed(root: string, providerId: "claude" | "codex" | "codebuddy" | "pi" = "claude") {
   const cwd = join(root, "repo"); mkdirSync(cwd);
   const session = new SessionRepository(root).reserve({ taskId: "task", providerId, cwd });
   return { cwd, session };
@@ -414,6 +415,23 @@ describe("Kernel SessionService migration modes", () => {
     const service = new KernelSessionService(root, { mode: "runner" }, runner);
     const error = await service.respondApproval("task", "request", { allow: true }).then(() => null, (e) => e);
     expect(error?.code).not.toBe("PROVIDER_CAPABILITY_UNSUPPORTED");
+  });
+
+  test("pi 能力表与 Runner 声明同源：含 set-options，拦 approval/add-dir/set-access", async () => {
+    expect([...PROVIDER_CAPABILITIES.pi].sort()).toEqual([...PI_PROVIDER_CAPABILITIES].sort());
+    expect(PROVIDER_CAPABILITIES.pi.has("set-options")).toBe(true);
+    expect(PROVIDER_CAPABILITIES.pi.has("approval")).toBe(false);
+    const root = fresh(), { cwd } = seed(root, "pi");
+    let clients = 0;
+    const runner = new RunnerSessionConsumer(root, () => { clients++; throw new Error("unexpected"); });
+    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    await expect(service.respondApproval("task", "request", { allow: true })).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    await expect(service.addDirectory("task", cwd)).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    await expect(service.setAccess("task", "full-access")).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
+    expect(clients).toBe(0);
+    // reconfigure (set-options) 放行到 Runner 阶段，不被能力门误拦
+    const recErr = await service.reconfigure("task", { model: "demo/model-alpha" }).then(() => null, (e) => e);
+    expect(recErr?.code).not.toBe("PROVIDER_CAPABILITY_UNSUPPORTED");
   });
 
   test("control uncertainty preserves receipt, does not drift grants, and approval forwards remember", async () => {

@@ -46,7 +46,7 @@ export function Peek({ it, onOpen = openItem }: { it: WorkItem; onOpen?: (it: Wo
     );
   }
   const ph = phaseOf(d.id);
-  const body = peekBody(d), why = d.policy?.why || "";
+  const body = peekBody(d), why = d.kind === "signoff" ? (d.subject.question || "") : (d.policy?.why || "");
   return (
     <div class="nx-peek" ref={box} role="group" aria-label={t("需要你")} data-kind={d.kind}>
       <div class="nx-peek-cmd mono" title={body}>{body}</div>
@@ -73,13 +73,14 @@ export function Capsule() {
   const who = it ? whoName(it) : d.taskId;
   const ph = phaseOf(d.id), busy = ph.k === "submitting";
   const what = d.kind === "question" ? d.subject.question || d.subject.brief : d.kind === "bash" ? d.subject.command || d.subject.brief : d.subject.brief;
+  const sub = d.kind === "signoff" ? d.subject.question : d.policy?.why;
   const look = () => { if (it) openItem(it); else navigate({ tab: "work", item: d.taskId, turn: null }, { via: WORK_SIDEBAR }); };
   return (
-    <div class="nx-capsule" role="group" aria-label={t("需要你批准")}>
+    <div class="nx-capsule" role="group" aria-label={t(d.kind === "signoff" ? "需要你拍板" : "需要你批准")}>
       <svg class="nx-capsule-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="9" width="12" height="8" rx="2" /><path d="M7 9V6.5a3 3 0 0 1 6 0V9" /></svg>
       <div class="nx-capsule-t">
-        <div class="nx-capsule-l1">{d.kind === "question" ? t("{0} 想问你", who) : t("{0} 想运行", who)} <span class="mono">{clipTitle(what, 24)}</span></div>
-        {d.policy?.why && <div class="nx-capsule-l2">{d.policy.why}</div>}
+        <div class="nx-capsule-l1">{d.kind === "question" ? t("{0} 想问你", who) : d.kind === "signoff" ? t("{0} 等你拍板", who) : t("{0} 想运行", who)} <span class="mono">{clipTitle(what, 24)}</span></div>
+        {sub && <div class="nx-capsule-l2">{sub}</div>}
       </div>
       {oneTap && <button type="button" class="nx-capsule-btn" data-act="allow" disabled={busy} onClick={() => void submitDecision(d.id, "allow", {})}>{t("允许一次")}</button>}
       <button type="button" class="nx-capsule-btn ghost" data-act="open" onClick={look}>{t("看")}</button>

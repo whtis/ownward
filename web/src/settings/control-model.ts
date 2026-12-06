@@ -47,7 +47,7 @@ const GROUP_NAMES: Record<string, string> = {
   approval: "审批策略", precheck: "Codex 预审", assistant: "主助手",
   staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", release: "上线", prerelease: "预发布", connectors: "连接器", targets: "仓位目标", rules: "风控规则", layers: "分层", monitor: "盘中监控",
-  "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", activeEngine: "当前活跃引擎",
+  "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
   share: "外部分享", gitHygiene: "Git 清理提醒",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同（chat/providers 是对话可选的模型，不是 Provider 开关） */
@@ -93,6 +93,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/providers/codex/enabled": "启用 Codex",
   "/providers/codebuddy/enabled": "启用 CodeBuddy",
   "/providers/agy/enabled": "启用 Antigravity",
+  "/providers/pi/enabled": "启用 pi",
   "/connectors/lark/enabled": "启用飞书",
   "/connectors/lark/pollMin": "飞书轮询间隔（分钟）",
   "/connectors/github/enabled": "启用 GitHub",
@@ -177,6 +178,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/proactive/rules": "主动建议触发规则",
   "/watchdog/stuckMinutes": "无动作多久算卡住（分钟）",
   "/watchdog/toolMinutes": "单条命令多久算卡住（分钟）",
+  "/watchdog/maxTurnMinutes": "单轮连续运行多久提醒（分钟，0 关闭）",
   "/roles/mainSession": "开主会话的角色",
   "/roles/memoryMode": "角色记忆模式",
   "/roles/mainSessionNoShell": "主会话禁用命令行",
@@ -199,6 +201,8 @@ const POINTER_LABELS: Record<string, string> = {
   "/providers/codebuddy/command": "CodeBuddy 启动命令",
   "/providers/agy/version": "版本",
   "/providers/agy/command": "Antigravity 启动命令",
+  "/providers/pi/version": "版本",
+  "/providers/pi/command": "pi 启动命令",
   "/release/observationSec": "上线观察期（秒）",
   "/release/providerCanary": "Provider 金丝雀",
   "/verticals/externalPaths": "外接扩展目录",
@@ -312,7 +316,7 @@ export const isFrozen = (op: SettingsOperation | null | undefined) => op?.phase 
 export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   listen: [["local", "仅本机 (127.0.0.1)"], ["all", "局域网可访问 (0.0.0.0)"]],
   engine: [["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["codechat", "CodeChat"]],
-  provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"]],
+  provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"]],
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
 };

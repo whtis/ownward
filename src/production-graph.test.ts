@@ -21,8 +21,9 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
       "./git-hygiene.ts",
       "./plugins/mcp-gateway-tools.ts",
       "./portfolio/index.ts",
+      "./rooms/tools.ts",
     ]);
-    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master"]);
+    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master", "room-member"]);
   });
 
   test("② /api/topics 不再注册：workbench.ts 里没有该路由；handleWorkbench 返回 null（外层 404，而不是 405/500）", async () => {
@@ -39,7 +40,7 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
   });
 
   test("③ 普通角色事项只新增 task 工具集，不恢复 topic-task 或 topicId", () => {
-    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master"]);
+    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master", "room-member"]);
     for (const file of ["src/agent-mcp.ts", "src/dispatch.ts"]) {
       const text = source(file);
       expect(text).not.toContain('"topic-task"');

@@ -87,8 +87,8 @@ const CRON_PRESETS: readonly { label: string; expr: string }[] = [
 ];
 
 const DELIVERY_LABEL: Record<ShiftView["delivery"], string> = {
-  announce: "异常/产出通知",
-  main: "每次汇报主对话",
+  announce: "仅异常进事卡",
+  main: "每次汇报事卡",
   silent: "静默执行",
 };
 
@@ -406,8 +406,8 @@ export function ShiftForm({
         <label class="nx-shift-field">
           <span>{t("结果投递")}</span>
           <select class="nx-input" value={form.delivery} onChange={(e) => patchForm({ delivery: (e.target as HTMLSelectElement).value as FormState["delivery"] })}>
-            <option value="announce">{t("有异常/产出才通知（SHIFT_OK 静默）")}</option>
-            <option value="main">{t("每次汇报到主对话")}</option>
+            <option value="announce">{t("正常留例行会话，仅异常/告警进事卡（推荐）")}</option>
+            <option value="main">{t("每次都汇报到主助手事项卡")}</option>
             <option value="silent">{t("静默执行（仅连续失败告警）")}</option>
           </select>
         </label>

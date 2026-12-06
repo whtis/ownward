@@ -20,6 +20,8 @@ export interface SidebarMatterGroup {
   attentionCount: number;
   runningCount: number;
   items: WorkItemX[];
+  /** 挂载在组内父事项下方的协作子任务（key = 父事项 id，按紧急度与最近活跃排序） */
+  childrenByRoot?: Record<string, WorkItemX[]>;
 }
 
 const BUCKET_ORDER: Record<Bucket, number> = {
@@ -71,7 +73,34 @@ export function mergeSidebarPool(
   return pool;
 }
 
-/** 组内 family 与协作主子卡去重；keepAllWaiting=true 时保留每一条需要你处理的事项；当前选中项若在组内则保底保留 */
+const byUrgencyAndTime = (a: WorkItemX, b: WorkItemX) =>
+  (BUCKET_ORDER[bucketOf(a)] ?? 9) - (BUCKET_ORDER[bucketOf(b)] ?? 9) || byTimeDesc(a, b);
+
+/** 判断父事项的子任务里是否有活跃/未读/待处理项或当前正被选中（有则左栏默认展开子行） */
+export function hasActiveSubtask(children: readonly WorkItemX[], selectedId?: string | null): boolean {
+  return children.some((c) => {
+    if (selectedId && c.id === selectedId) return true;
+    const b = bucketOf(c);
+    return b === "needs-you" || b === "running" || b === "review";
+  });
+}
+
+/** 收集全池中属于各父事项的非待处理协作子任务（needs-you 子任务始终独立置顶，绝不折入父行下） */
+function buildPoolChildrenMap(pool: readonly WorkItemX[]): Map<string, WorkItemX[]> {
+  const byRoot = new Map<string, WorkItemX[]>();
+  for (const it of pool) {
+    const rootId = it.collaboration?.rootTaskId;
+    if (!rootId || rootId === it.id) continue;
+    if (bucketOf(it) === "needs-you") continue;
+    let list = byRoot.get(rootId);
+    if (!list) { list = []; byRoot.set(rootId, list); }
+    list.push(it);
+  }
+  for (const list of byRoot.values()) list.sort(byUrgencyAndTime);
+  return byRoot;
+}
+
+/** 组内 family 与协作主子卡去重；keepAllWaiting=true 时保留每一条需要你处理的事项；当前选中项若已挂在父行子列表下则不重复补到底部 */
 export function dedupeSidebarItems(
   members: readonly WorkItemX[],
   selectedId?: string | null,
@@ -91,17 +120,41 @@ export function dedupeSidebarItems(
   const visible = reps.filter((it) => !it.collaboration || it.collaboration.rootTaskId === it.id || !ids.has(it.collaboration.rootTaskId));
   if (selectedId) {
     const exact = members.find((it) => it.id === selectedId);
-    if (exact && !visible.some((it) => it.id === exact.id)) visible.push(exact);
+    const coveredAsChild = Boolean(exact?.collaboration && exact.collaboration.rootTaskId !== exact.id && visible.some((v) => v.id === exact.collaboration!.rootTaskId));
+    if (exact && !coveredAsChild && !visible.some((it) => it.id === exact.id)) visible.push(exact);
   }
   return visible;
+}
+
+function attachGroupChildren(
+  parents: readonly WorkItemX[],
+  poolChildren: ReadonlyMap<string, WorkItemX[]>,
+  claimed: Set<string>,
+  allowChild: (child: WorkItemX) => boolean = () => true,
+): Record<string, WorkItemX[]> | undefined {
+  let out: Record<string, WorkItemX[]> | undefined;
+  for (const p of parents) {
+    const raw = poolChildren.get(p.id);
+    if (!raw?.length) continue;
+    const picked = raw.filter((c) => !claimed.has(c.id) && allowChild(c));
+    if (!picked.length) continue;
+    for (const c of picked) claimed.add(c.id);
+    if (!out) out = {};
+    out[p.id] = picked;
+  }
+  return out;
 }
 
 /** 「状态」视角分组：空组一律隐藏 */
 export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?: string | null): SidebarMatterGroup[] {
   const out: SidebarMatterGroup[] = [];
+  const poolChildren = buildPoolChildrenMap(pool);
+  const claimed = new Set<string>();
 
   const needsMembers = pool.filter((it) => bucketOf(it) === "needs-you").sort(byTimeDesc);
   if (needsMembers.length > 0) {
+    const needsItems = dedupeSidebarItems(needsMembers, selectedId, true);
+    const childrenByRoot = attachGroupChildren(needsItems, poolChildren, claimed, (c) => !c.automated);
     out.push({
       key: "needs-you",
       label: "需要你",
@@ -110,17 +163,15 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
       defaultOpen: true,
       attentionCount: needsMembers.length,
       runningCount: 0,
-      items: dedupeSidebarItems(needsMembers, selectedId, true),
+      items: needsItems,
+      ...(childrenByRoot ? { childrenByRoot } : {}),
     });
   }
 
-  const activeMembers = pool.filter((it) => !it.automated && (bucketOf(it) === "running" || bucketOf(it) === "review"));
-  const activeItems = dedupeSidebarItems(activeMembers, selectedId).sort((a, b) => {
-    const ra = BUCKET_ORDER[bucketOf(a)] ?? 9;
-    const rb = BUCKET_ORDER[bucketOf(b)] ?? 9;
-    return ra - rb || byTimeDesc(a, b);
-  });
+  const activeMembers = pool.filter((it) => !it.automated && !claimed.has(it.id) && (bucketOf(it) === "running" || bucketOf(it) === "review"));
+  const activeItems = dedupeSidebarItems(activeMembers, selectedId).sort(byUrgencyAndTime);
   if (activeItems.length > 0) {
+    const childrenByRoot = attachGroupChildren(activeItems, poolChildren, claimed, (c) => !c.automated);
     out.push({
       key: "active",
       label: "活跃事项",
@@ -130,12 +181,14 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
       attentionCount: 0,
       runningCount: activeItems.filter((it) => bucketOf(it) === "running").length,
       items: activeItems,
+      ...(childrenByRoot ? { childrenByRoot } : {}),
     });
   }
 
-  const doneMembers = pool.filter((it) => !it.automated && (bucketOf(it) === "done" || bucketOf(it) === "pr"));
+  const doneMembers = pool.filter((it) => !it.automated && !claimed.has(it.id) && (bucketOf(it) === "done" || bucketOf(it) === "pr"));
   const doneItems = dedupeSidebarItems(doneMembers, selectedId).sort(byTimeDesc);
   if (doneItems.length > 0) {
+    const childrenByRoot = attachGroupChildren(doneItems, poolChildren, claimed, (c) => !c.automated && (bucketOf(c) === "done" || bucketOf(c) === "pr"));
     out.push({
       key: "done",
       label: "已完成 · 更早",
@@ -145,16 +198,14 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
       attentionCount: 0,
       runningCount: 0,
       items: doneItems,
+      ...(childrenByRoot ? { childrenByRoot } : {}),
     });
   }
 
-  const autoMembers = pool.filter((it) => !!it.automated && bucketOf(it) !== "needs-you");
-  const autoItems = dedupeSidebarItems(autoMembers, selectedId).sort((a, b) => {
-    const ra = BUCKET_ORDER[bucketOf(a)] ?? 9;
-    const rb = BUCKET_ORDER[bucketOf(b)] ?? 9;
-    return ra - rb || byTimeDesc(a, b);
-  });
+  const autoMembers = pool.filter((it) => !!it.automated && !claimed.has(it.id) && bucketOf(it) !== "needs-you");
+  const autoItems = dedupeSidebarItems(autoMembers, selectedId).sort(byUrgencyAndTime);
   if (autoItems.length > 0) {
+    const childrenByRoot = attachGroupChildren(autoItems, poolChildren, claimed, (c) => !!c.automated);
     out.push({
       key: "auto",
       label: "自动例行",
@@ -164,6 +215,7 @@ export function buildStatusSidebarGroups(pool: readonly WorkItemX[], selectedId?
       attentionCount: 0,
       runningCount: autoItems.filter((it) => bucketOf(it) === "running").length,
       items: autoItems,
+      ...(childrenByRoot ? { childrenByRoot } : {}),
     });
   }
 
@@ -175,9 +227,13 @@ export function buildProjectSidebarGroups(
   pool: readonly WorkItemX[],
   selectedId?: string | null,
 ): SidebarMatterGroup[] {
+  const poolChildren = buildPoolChildrenMap(pool);
   const waiting = pool.filter((it) => bucketOf(it) === "needs-you");
-  const rest = dedupeSidebarItems(pool.filter((it) => bucketOf(it) !== "needs-you"), selectedId);
+  const waitingIds = new Set(waiting.map((it) => it.id));
+  const restPool = pool.filter((it) => bucketOf(it) !== "needs-you" && (!it.collaboration || it.collaboration.rootTaskId === it.id || !waitingIds.has(it.collaboration.rootTaskId)));
+  const rest = dedupeSidebarItems(restPool, selectedId);
   const combined = [...waiting, ...rest];
+  const claimed = new Set<string>();
 
   const byGroup = new Map<string, WorkItemX[]>();
   for (const it of combined) {
@@ -190,8 +246,10 @@ export function buildProjectSidebarGroups(
   const groups: { group: SidebarMatterGroup; latestAt: number }[] = [];
   for (const [name, list] of byGroup) {
     if (!list.length) continue;
-    list.sort((a, b) => BUCKET_ORDER[bucketOf(a)] - BUCKET_ORDER[bucketOf(b)] || byTimeDesc(a, b));
-    const latestAt = Math.max(0, ...list.map((it) => it.lastAt || 0));
+    list.sort(byUrgencyAndTime);
+    const childrenByRoot = attachGroupChildren(list, poolChildren, claimed);
+    const childList = childrenByRoot ? Object.values(childrenByRoot).flat() : [];
+    const latestAt = Math.max(0, ...list.map((it) => it.lastAt || 0), ...childList.map((c) => c.lastAt || 0));
     groups.push({
       latestAt,
       group: {
@@ -202,8 +260,9 @@ export function buildProjectSidebarGroups(
         defaultOpen: false,
         color: roleColor(undefined, name),
         attentionCount: list.filter((it) => bucketOf(it) === "needs-you").length,
-        runningCount: list.filter((it) => bucketOf(it) === "running").length,
+        runningCount: list.filter((it) => bucketOf(it) === "running").length + childList.filter((c) => bucketOf(c) === "running").length,
         items: list,
+        ...(childrenByRoot ? { childrenByRoot } : {}),
       },
     });
   }
@@ -222,16 +281,19 @@ export function buildSidebarGroups(
     : buildStatusSidebarGroups(pool, selectedId);
 }
 
-/** 查找某个事项所在的二级分组（供深链 / ⌘K 跳转时自动展开折叠组） */
+/** 查找某个事项（或挂载在其父事项下的协作子任务）所在的二级分组（供深链 / ⌘K 跳转时自动展开折叠组） */
 export function groupContainingItem(
   groups: readonly SidebarMatterGroup[],
   itemId: string | null | undefined,
 ): SidebarMatterGroup | null {
   if (!itemId) return null;
-  return groups.find((g) => g.items.some((it) => it.id === itemId)) || null;
+  return groups.find((g) =>
+    g.items.some((it) => it.id === itemId)
+    || Object.values(g.childrenByRoot || {}).some((list) => list.some((c) => c.id === itemId)),
+  ) || null;
 }
 
-/** 计算单个组当前应渲染的事项切片：支持分批展开，且折叠时若组内含当前激活项则保底保留该行 */
+/** 计算单个组当前应渲染的事项切片：支持分批展开，且折叠时若组内含当前激活项（或其子任务）则保底保留该行 */
 export function sliceVisibleGroupItems(
   group: SidebarMatterGroup,
   isOpen: boolean,
@@ -241,11 +303,13 @@ export function sliceVisibleGroupItems(
   if (!group.collapsible) {
     return { shown: group.items, remaining: 0 };
   }
+  const matchesSelected = (it: WorkItemX) =>
+    !!selectedId && (it.id === selectedId || Boolean(group.childrenByRoot?.[it.id]?.some((c) => c.id === selectedId)));
   if (!isOpen) {
-    const active = selectedId ? group.items.find((it) => it.id === selectedId) : undefined;
+    const active = selectedId ? group.items.find(matchesSelected) : undefined;
     return { shown: active ? [active] : [], remaining: 0 };
   }
-  const selIdx = selectedId ? group.items.findIndex((it) => it.id === selectedId) : -1;
+  const selIdx = selectedId ? group.items.findIndex(matchesSelected) : -1;
   const cap = Math.max(SIDEBAR_PAGE_SIZE, limit, selIdx >= 0 ? selIdx + 1 : 0);
   const shown = group.items.slice(0, cap);
   return { shown, remaining: Math.max(0, group.items.length - shown.length) };

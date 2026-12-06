@@ -49,9 +49,17 @@ struct PayloadDecodeTests {
         let list = try Payload.decode("decisions", as: [Decision].self)
         let pending = try #require(list.first { $0.state == "pending" && $0.kind == "bash" })
         let question = try #require(list.first { $0.state == "pending" && $0.kind == "question" })
+        let signoff = try #require(list.first { $0.state == "pending" && $0.kind == "signoff" })
         #expect(list.filter { $0.state == "pending" && $0.kind == "bash" }.count == 1)
         #expect(question.rememberLimit == "none")
         #expect(question.subject?.options?.map(\.label) == ["拨打总数", "接通数"])
+        #expect(signoff.origin == "action")
+        #expect(signoff.actionId == "deliver:20261104-ctrt")
+        #expect(signoff.gate == "other")
+        #expect(signoff.rememberLimit == "none")
+        #expect(signoff.risky == false)
+        #expect(signoff.subject?.options?.map(\.label) == ["预发布并上线", "仅放预发布", "提交并开 PR", "暂不发布"])
+        #expect(signoffOf(pendingPerm(signoff, rememberLimit: signoff.rememberLimit)).summary.contains("摘要："))
         let decided = try #require(list.first { $0.state == "decided" })
         #expect(pending.rememberLimit == "none")
         #expect(pending.policy?.why == "推到受保护分支 master")
@@ -163,5 +171,55 @@ struct PayloadDecodeTests {
         let rs = try Payload.decode("role_sessions", as: RoleSessionsResponse.self)
         #expect(rs.ok == true && rs.total == 3)
         #expect(rs.roles.contains { $0.activeTaskId == "20261104-ctpl" })
+    }
+
+    @Test func 笔记与会话时间戳兼容浮点与整数mtime() throws {
+        let dec = JSONDecoder()
+
+        let fileFloat = try dec.decode(VaultFileResponse.self, from: Data(#"{"ok":true,"text":"完成研发工作\n","mtime":1796375571557.461}"#.utf8))
+        #expect(fileFloat.ok == true)
+        #expect(fileFloat.text == "完成研发工作\n")
+        #expect(fileFloat.mtime == 1796375571557)
+
+        let fileInt = try dec.decode(VaultFileResponse.self, from: Data(#"{"ok":true,"text":"整数","mtime":1796375571557}"#.utf8))
+        #expect(fileInt.mtime == 1796375571557)
+
+        let fileNull = try dec.decode(VaultFileResponse.self, from: Data(#"{"ok":true,"text":"缺省","mtime":null}"#.utf8))
+        #expect(fileNull.mtime == 0)
+
+        let saveFloat = try dec.decode(VaultSaveResponse.self, from: Data(#"{"ok":true,"msg":"已保存","mtime":1796375571557.999}"#.utf8))
+        #expect(saveFloat.mtime == 1796375571557)
+        let saveInt = try dec.decode(VaultSaveResponse.self, from: Data(#"{"ok":false,"code":"VAULT_CONFLICT","msg":"冲突","mtime":1796375571558}"#.utf8))
+        #expect(saveInt.mtime == 1796375571558)
+
+        let search = try dec.decode(VaultSearchResponse.self, from: Data(#"""
+        {"ok":true,"total":2,"truncated":false,"hits":[
+            {"path":"/v/goals.md","name":"goals","dir":"memory","mtime":1796375571557.461,"matches":[{"line":1,"text":"研发"}]},
+            {"path":"/v/ok.md","name":"ok","dir":"","mtime":1796375571557,"matches":[]}
+        ]}
+        """#.utf8))
+        #expect(search.hits.map(\.mtime) == [1796375571557, 1796375571557])
+
+        let observed = try dec.decode([ObservedSession].self, from: Data(#"""
+        [
+            {"id":"p/1","cwd":"/repo","project":"repo","title":"a","mtime":1796375571557.461,"active":false},
+            {"id":"p/2","cwd":"/repo","project":"repo","title":"b","mtime":1796375571557,"active":true}
+        ]
+        """#.utf8))
+        #expect(observed.map(\.mtime) == [1796375571557, 1796375571557])
+
+        let recent = try dec.decode(RecentSession.self, from: Data(#"{"id":"t1","lastAt":1796375571557.461}"#.utf8))
+        #expect(recent.lastAt == 1796375571557)
+
+        let work = try dec.decode(WorkItem.self, from: Data(#"{"id":"w1","lastAt":1796375571557.461}"#.utf8))
+        #expect(work.lastAt == 1796375571557)
+
+        let agent = try dec.decode(AgentState.self, from: Data(#"{"lastActivityAt":1796375571557.461}"#.utf8))
+        #expect(agent.lastActivityAt == 1796375571557)
+
+        let shift = try dec.decode(ShiftRuntimeStateSpec.self, from: Data(#"{"nextRunAtMs":1796375571557.461,"runningAtMs":null,"lastRunAtMs":1796375571558}"#.utf8))
+        #expect(shift.nextRunAtMs == 1796375571557)
+        #expect(shift.runningAtMs == nil)
+        #expect(shift.lastRunAtMs == 1796375571558)
     }
 }

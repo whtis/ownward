@@ -355,6 +355,14 @@ func threadTaskIds(_ g: AssistantThread) -> [String] {
     return out
 }
 
+/// Shift 定时异常/告警卡关联的最近执行任务 ID（用于直达例行执行会话，不计入主助手派发未读结论）
+func threadShiftTaskId(_ g: AssistantThread) -> String {
+    for m in g.items.reversed() {
+        if let tid = m.shift?.taskId, !tid.isEmpty { return tid }
+    }
+    return ""
+}
+
 /// 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头）
 func isThreadArchived(_ g: AssistantThread, _ st: AssistantState?) -> Bool {
     guard let at = st?.archivedThreads[g.key], !at.isEmpty else { return false }

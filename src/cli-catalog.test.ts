@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { claudeAdditionalModels, parseHelpEfforts, parseHelpModels, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
+import { claudeAdditionalModels, claudeSettingsModels, codebuddyCliDefaults, parseClaudeHelpAliases, parseHelpEfforts, parseHelpModels, probeCliHelp, resetCliHelpCache } from "./cli-catalog.ts";
 import { resetAgyCatalogCache } from "./agy-catalog.ts";
+import { resetPiCatalogCache } from "./pi-catalog.ts";
 import { providerCatalog } from "./provider-catalog.ts";
 import { cfg } from "./util.ts";
 
@@ -31,7 +32,25 @@ describe("cli catalog", () => {
     expect(parseHelpModels(CODEBUDDY_HELP)).toEqual(["hy3", "hy3-x", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5v-turbo", "minimax-m3-pay", "minimax-m2.7", "kimi-k3-2", "kimi-k2.7", "kimi-k2.6", "deepseek-v4-pro", "deepseek-v4-flash"]);
     expect(parseHelpEfforts(CLAUDE_HELP)).toEqual(["low", "medium", "high", "xhigh", "max"]);   // claude 的档位折到下一行
     expect(parseHelpModels(CLAUDE_HELP)).toEqual([]);
+    expect(parseClaudeHelpAliases(CLAUDE_HELP)).toEqual(["sonnet", "opus"]);
     expect(parseHelpEfforts("  --effort <level>   Effort (low, medium, high, xhigh, max)")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  test("~/.claude/settings.json 的 availableModels 与 modelPicker.options 及 ~/.codebuddy/settings.json 均动态解析", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-cli-settings-"));
+    const claudeFile = join(dir, "claude-settings.json");
+    writeFileSync(claudeFile, JSON.stringify({
+      model: "opus[1m]",
+      availableModels: ["sonnet", "bad model!"],
+      modelPicker: { options: [{ value: "demo/m4[1m]", displayName: "Demo M4 (1M)", description: "1M ctx" }] },
+    }));
+    expect(claudeSettingsModels(claudeFile)).toEqual({
+      availableModels: ["sonnet"],
+      pickerOptions: [{ value: "demo/m4[1m]", label: "Demo M4 (1M)", description: "1M ctx" }],
+    });
+    const cbFile = join(dir, "codebuddy-settings.json");
+    writeFileSync(cbFile, JSON.stringify({ model: "hy4std" }));
+    expect(codebuddyCliDefaults(cbFile)).toEqual({ model: "hy4std" });
   });
 
   test("probe 跑真实子进程：解析成功缓存 6 小时，失败带原因，force 重探，并发共用一次探测", async () => {
@@ -55,22 +74,24 @@ describe("cli catalog", () => {
     expect(claudeAdditionalModels(join(dir, "missing.json"))).toEqual([]);
   });
 
-  test("providerCatalog：CodeBuddy 未启用不探测；启用后型号/档位来自 help；Claude 档位来自 help、型号带账号额外项", async () => {
+  test("providerCatalog：CodeBuddy 未启用不探测且不返回写死模型；启用后型号/档位来自 help；Claude 档位与别名来自 help", async () => {
     resetCliHelpCache();
-    const codebuddy = fakeCli(CODEBUDDY_HELP), claude = fakeCli("  --effort <level>   Effort level (low, medium, high, xhigh, max, hyper)");
+    resetPiCatalogCache();
+    const codebuddy = fakeCli(CODEBUDDY_HELP);
+    const claude = fakeCli("  --effort <level>   Effort level (low, medium, high, xhigh, max, hyper)\n  --model <model>   Provide an alias (e.g. 'sonnet' or 'opus')");
     const prev = structuredClone(cfg.providers);
     try {
-      cfg.providers = { ...cfg.providers, "claude-code": { ...cfg.providers?.["claude-code"], command: [claude] }, codebuddy: { ...cfg.providers?.codebuddy, enabled: false, command: [codebuddy] } } as any;
+      cfg.providers = { ...cfg.providers, "claude-code": { ...cfg.providers?.["claude-code"], enabled: true, command: [claude] }, codebuddy: { ...cfg.providers?.codebuddy, enabled: false, command: [codebuddy] } } as any;
       let catalog = await providerCatalog();
-      expect(catalog.codebuddy).toMatchObject({ source: "disabled", models: expect.arrayContaining(["hy3", "deepseek-v4-flash"]), efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] });
+      expect(catalog.codebuddy).toMatchObject({ source: "disabled", models: [], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] });
       expect(catalog.claude.efforts).toEqual(["low", "medium", "high", "xhigh", "max", "hyper"]);   // CLI 加了档位就跟着走（Runner 那边仍按白名单拒，UI 不该先撒谎）
-      expect(catalog.claude.models.slice(0, 4)).toEqual(["fable", "opus", "sonnet", "haiku"]);
+      expect(catalog.claude.models).toEqual(expect.arrayContaining(["sonnet", "opus"]));
       expect(["cli-help", "cli-help+account"]).toContain(catalog.claude.source);
       cfg.providers = { ...cfg.providers, codebuddy: { ...cfg.providers?.codebuddy, enabled: true, command: [codebuddy] } } as any;
       catalog = await providerCatalog();
       expect(catalog.codebuddy).toMatchObject({ source: "cli-help", models: expect.arrayContaining(["hy3-x", "glm-5.3-flash"]), efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] });
       cfg.providers = { ...cfg.providers, codebuddy: { ...cfg.providers?.codebuddy, enabled: true, command: ["/nonexistent/codebuddy"] } } as any;
-      expect((await providerCatalog()).codebuddy).toMatchObject({ source: "builtin", reason: expect.any(String) });
+      expect((await providerCatalog()).codebuddy).toMatchObject({ source: "unavailable", models: [], reason: expect.any(String) });
     } finally { cfg.providers = prev; }
   });
 });
@@ -79,17 +100,20 @@ describe("provider catalog enabled 标记", () => {
   test("被 enabled=false 关掉的引擎要如实报出来——派发弹窗据此不再列它", async () => {
     const previous = structuredClone(cfg.providers ?? {});
     try {
-      // codebuddy 是显式 opt-in：不写 enabled:true 就算关（与 runner/entry.ts、canary 过滤同口径）
-      (cfg as any).providers = { "claude-code": { command: ["claude"] }, codex: { command: ["codex"], enabled: false }, codebuddy: { command: ["codebuddy"] } };
+      // codebuddy 与 pi 是显式 opt-in：不写 enabled:true 就算关（与 runner/entry.ts、canary 过滤同口径）
+      (cfg as any).providers = { "claude-code": { command: ["claude"] }, codex: { command: ["codex"], enabled: false }, codebuddy: { command: ["codebuddy"] }, pi: { command: ["pi"] } };
       resetCliHelpCache();
+      resetPiCatalogCache();
       const off = await providerCatalog();
-      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false, agy: false });
+      expect(off.enabled).toEqual({ claude: true, codex: false, codebuddy: false, agy: false, pi: false });
 
-      (cfg as any).providers = { "claude-code": { enabled: false }, codex: {}, codebuddy: { enabled: true, command: ["/nonexistent/codebuddy"] }, agy: { enabled: true, command: ["/nonexistent/agy"] } };
+      (cfg as any).providers = { "claude-code": { enabled: false }, codex: {}, codebuddy: { enabled: true, command: ["/nonexistent/codebuddy"] }, agy: { enabled: true, command: ["/nonexistent/agy"] }, pi: { enabled: true, command: ["/nonexistent/pi"] } };
       resetCliHelpCache();
       resetAgyCatalogCache();
+      resetPiCatalogCache();
       const on = await providerCatalog();
-      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true, agy: true });
-    } finally { (cfg as any).providers = previous; resetCliHelpCache(); resetAgyCatalogCache(); }
+      expect(on.enabled).toEqual({ claude: false, codex: true, codebuddy: true, agy: true, pi: true });
+      expect(on.pi).toMatchObject({ source: "unavailable", models: [] });
+    } finally { (cfg as any).providers = previous; resetCliHelpCache(); resetAgyCatalogCache(); resetPiCatalogCache(); }
   });
 });

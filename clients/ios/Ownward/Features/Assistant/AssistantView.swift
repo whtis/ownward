@@ -1162,6 +1162,7 @@ private struct AssistantCardShell: View {
         let title = threadBriefTitle(g)
         let role = threadPrimaryRole(g)
         let latestDispatch = g.items.last(where: { $0.dispatch != nil })?.dispatch
+        let shiftTaskId = threadShiftTaskId(g)
         let archived = isThreadArchived(g, st)
         let canArchive = !archived && (state.key == .done || state.key == .bad)
 
@@ -1222,6 +1223,10 @@ private struct AssistantCardShell: View {
                         }
                         .font(.owLabelS).buttonStyle(.borderless)
                     }
+                    if latestDispatch == nil && !shiftTaskId.isEmpty {
+                        Button(tr("打开会话", "Open session")) { Haptics.tap(); openItem(shiftTaskId) }
+                            .font(.owLabelS).buttonStyle(.borderless)
+                    }
                     if g.user != nil {
                         Button(tr("接着说", "Follow up")) { onStartContinue() }
                             .font(.owLabelS).buttonStyle(.borderless)
@@ -1270,7 +1275,7 @@ private struct AssistantCardShell: View {
                                 }
                             }
                         }
-                    } else if idx == 0 {
+                    } else if idx == 0 && turn.items.contains(where: { !($0.replyTo ?? "").isEmpty }) {
                         Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
                     }
                     ForEach(turn.items) { m in
@@ -1377,6 +1382,10 @@ private struct AssistantCardShell: View {
                 HStack(spacing: 12) {
                     if g.user != nil && !continuing {
                         Button(tr("接着这件事说", "Follow up")) { onStartContinue() }
+                            .font(.owLabelS).buttonStyle(.borderless)
+                    }
+                    if !shiftTaskId.isEmpty {
+                        Button(tr("打开完整会话", "Open full session")) { Haptics.tap(); openItem(shiftTaskId) }
                             .font(.owLabelS).buttonStyle(.borderless)
                     }
                     Spacer()

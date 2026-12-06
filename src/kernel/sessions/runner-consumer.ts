@@ -29,8 +29,10 @@ export const PROVIDER_CAPABILITIES: Readonly<Record<SessionProviderId, ReadonlyS
   // transcript 是私有格式，无 history 能力（adapter readHistory 会拒）；--fork-session 未实测，不声明 fork
   codebuddy: new Set(["stream", "resume", "interrupt", "approval", "images", "tools", "add-dir", "set-access", "set-options", "new-session"]),
   agy: new Set(["stream", "resume", "interrupt", "approval", "images", "tools", "add-dir", "set-access", "set-options", "new-session"]),
+  // pi 没有沙箱、审批、额外目录与图片入参协议，但支持会话内 set-options 与原生 fork；与 PI_PROVIDER_CAPABILITIES 逐字一致
+  pi: new Set(["stream", "resume", "interrupt", "tools", "set-options", "new-session", "fork"]),
 };
-const PROVIDER_LABEL: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity" };
+const PROVIDER_LABEL: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi" };
 
 export class KernelSessionPolicyError extends Error {
   readonly code: string;
@@ -277,7 +279,7 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
 export const DEFAULT_MESSAGE_TEXT_LIMIT = 64_000;
 export class RunnerAgentStateProjector {
-  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
+  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
   private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
   constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
     this.messages.push(...structuredClone(initial));
@@ -291,7 +293,14 @@ export class RunnerAgentStateProjector {
     if (!["provider-notice", "usage", "session-updated"].includes(event.type)) this.awaitingBackground = false;
     const body: any = event.payloadRef ? this.payload(event) : null;
     const command = this.command(event.commandId), isTurn = command?.kind === "start-run" || command?.kind === "resume-run" || command?.kind === "send-input";
-    if (event.type === "started" && isTurn) this.turn = "running";
+    if (event.type === "started" && isTurn) {
+      this.turn = "running";
+      const atMs = Date.parse(event.at) || 0;
+      if (this.turnCommandId !== event.commandId || !this.turnStartedAt) {
+        this.turnCommandId = event.commandId;
+        this.turnStartedAt = atMs;
+      }
+    }
     else if (event.type === "delta") {
       const chunk = typeof body === "string" ? body : String(body?.text ?? "");
       if (!(this.session.providerId === "agy" && this.pendingAskEcho?.commandId === event.commandId)) this.partial += chunk;
@@ -330,7 +339,7 @@ export class RunnerAgentStateProjector {
       this.tokens = { ...this.tokens, ...legacy, input: this.cumInput, output: this.cumOutput, total: this.cumInput + this.cumOutput };
     }
     else if (["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type) && isTurn) {
-      this.turn = "idle"; this.pending = []; this.partial = ""; this.pendingAskEcho = null;
+      this.turn = "idle"; this.turnStartedAt = 0; this.turnCommandId = undefined; this.pending = []; this.partial = ""; this.pendingAskEcho = null;
       // 这一轮怎么结束的：interrupted 不产生任何消息，光看消息流会把中途的话当结论（主助手带回结论靠它）
       this.turnEnds.push({ type: event.type, at: event.at }); if (this.turnEnds.length > 200) this.turnEnds.shift();
       // 失败必须看得见（规则 9）。以前这里只把 turn 拨回 idle：一条 failed 的 run 在界面上等于什么都
@@ -535,7 +544,7 @@ export class RunnerAgentStateProjector {
     }
     this.messages.push({ role: "system", ...(informational ? {} : { name: bgCurrent ? "background" : warning ? "warning" : "error" }), text, ts: at });
   }
-  state() { return { messages: structuredClone(this.messages), turnEnds: structuredClone(this.turnEnds), turn: this.turn, alive: this.turn === "running", partial: this.partial, pending: structuredClone(this.pending), resume: null, backend: this.session.providerId, providerId: this.session.providerId, control: this.session.control, queued: [], plan: structuredClone(this.plan), tokens: structuredClone(this.tokens), lastActivityAt: this.lastActivityAt, ...(this.awaitingBackground ? { awaitingBackground: true } : {}), ...(this.commands ? { commands: [...this.commands] } : {}), ...(this.model ? { model: this.model } : {}), ...(this.ctxTokens ? { ctxTokens: this.ctxTokens } : {}), ...(this.ctxWindow ? { ctxWindow: this.ctxWindow } : {}) }; }
+  state() { return { messages: structuredClone(this.messages), turnEnds: structuredClone(this.turnEnds), turn: this.turn, alive: this.turn === "running", partial: this.partial, pending: structuredClone(this.pending), resume: null, backend: this.session.providerId, providerId: this.session.providerId, control: this.session.control, queued: [], plan: structuredClone(this.plan), tokens: structuredClone(this.tokens), lastActivityAt: this.lastActivityAt, ...(this.turn === "running" && this.turnStartedAt ? { turnStartedAt: this.turnStartedAt } : {}), ...(this.awaitingBackground ? { awaitingBackground: true } : {}), ...(this.commands ? { commands: [...this.commands] } : {}), ...(this.model ? { model: this.model } : {}), ...(this.ctxTokens ? { ctxTokens: this.ctxTokens } : {}), ...(this.ctxWindow ? { ctxWindow: this.ctxWindow } : {}) }; }
 }
 
 export { expandCodexHome } from "../../sessions/provider-home.ts";

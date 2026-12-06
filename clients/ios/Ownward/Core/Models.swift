@@ -33,21 +33,58 @@ extension KeyedDecodingContainer {
     }
 }
 
-/// 毫秒时间戳：数字（legacy 链）或 ISO 串（Runner 链的 pending.at）都收，解不出 / 缺键落 0（android epochMsOf 同口径）
+/// 毫秒时间戳：整数 / 浮点数字（如 stat.mtimeMs 输出的 1796375571557.461）或 ISO 串都收，解不出 / 缺键落 0（android EpochMsSerializer / epochMsOf 同口径）
 @propertyWrapper
 struct EpochMs: Decodable, Sendable, Equatable, Hashable {
     var wrappedValue: Int64
     init(wrappedValue: Int64) { self.wrappedValue = wrappedValue }
+
+    static func decodeValue(from c: SingleValueDecodingContainer) -> Int64? {
+        if c.decodeNil() { return nil }
+        if (try? c.decode(Bool.self)) != nil { return nil }
+        if let i = try? c.decode(Int64.self) { return i }
+        if let n = try? c.decode(Double.self), n.isFinite {
+            let f = floor(n)
+            if f >= Double(Int64.min), f < Double(Int64.max) { return Int64(f) }
+            return nil
+        }
+        if let s = try? c.decode(String.self) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let i = Int64(trimmed) { return i }
+            if let n = Double(trimmed), n.isFinite {
+                let f = floor(n)
+                if f >= Double(Int64.min), f < Double(Int64.max) { return Int64(f) }
+                return nil
+            }
+            if let d = TimeFormat.parse(trimmed) { return Int64((d.timeIntervalSince1970 * 1000).rounded()) }
+        }
+        return nil
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if let n = try? c.decode(Double.self) { wrappedValue = Int64(n); return }
-        if let s = try? c.decode(String.self), let d = TimeFormat.parse(s) { wrappedValue = Int64((d.timeIntervalSince1970 * 1000).rounded()); return }
-        wrappedValue = 0
+        wrappedValue = Self.decodeValue(from: c) ?? 0
     }
 }
 extension KeyedDecodingContainer {
     func decode(_ type: EpochMs.Type, forKey key: Key) throws -> EpochMs {
         (try? decodeIfPresent(EpochMs.self, forKey: key)) ?? EpochMs(wrappedValue: 0)
+    }
+}
+
+/// 可选毫秒时间戳：兼容整数与浮点 JSON 数字，缺键 / null 落 nil
+@propertyWrapper
+struct OptionalEpochMs: Decodable, Sendable, Equatable, Hashable {
+    var wrappedValue: Int64?
+    init(wrappedValue: Int64? = nil) { self.wrappedValue = wrappedValue }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        wrappedValue = EpochMs.decodeValue(from: c)
+    }
+}
+extension KeyedDecodingContainer {
+    func decode(_ type: OptionalEpochMs.Type, forKey key: Key) throws -> OptionalEpochMs {
+        (try? decodeIfPresent(OptionalEpochMs.self, forKey: key)) ?? OptionalEpochMs(wrappedValue: nil)
     }
 }
 
@@ -359,7 +396,7 @@ struct RecentSession: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var mode: String
     @Defaulted var status: String
     @Defaulted var startedAt: String
-    @Defaulted var lastAt: Int64     // epoch ms
+    @EpochMs var lastAt: Int64     // epoch ms
     @Defaulted var msgs: Int
     @Defaulted var userMsgs: Int
     @Defaulted var last: String
@@ -407,17 +444,18 @@ struct PendingPerm: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var brief: String
     var remember: RememberHint?
     var decisionId: String?
-    var kind: String?                    // tool | bash | question
+    var kind: String?                    // tool | bash | question | signoff
     var policy: DecisionPolicy?
     var rememberLimit: String?           // none | session | any
     var question: String?
     var options: [AskMetaOption]?
     var multiSelect: Bool?
+    var gate: String?                    // evolve | routine | memory | vet | other
     var id: String { requestId }
 
     init(requestId: String, toolName: String = "", input: JSONValue? = nil, at: Int64 = 0, brief: String = "", remember: RememberHint? = nil,
          decisionId: String? = nil, kind: String? = nil, policy: DecisionPolicy? = nil, rememberLimit: String? = nil,
-         question: String? = nil, options: [AskMetaOption]? = nil, multiSelect: Bool? = nil) {
+         question: String? = nil, options: [AskMetaOption]? = nil, multiSelect: Bool? = nil, gate: String? = nil) {
         self.requestId = requestId
         self._toolName = Defaulted(wrappedValue: toolName)
         self.input = input
@@ -431,6 +469,7 @@ struct PendingPerm: Decodable, Sendable, Equatable, Hashable, Identifiable {
         self.question = question
         self.options = options
         self.multiSelect = multiSelect
+        self.gate = gate
     }
 }
 
@@ -471,6 +510,9 @@ struct Decision: Decodable, Sendable, Equatable {
     @Defaulted var state: String         // pending | decided | expired
     @Defaulted var requestedAt: String
     var outcome: DecisionOutcome?
+    var origin: String?                  // runner | action
+    var actionId: String?                // signoff 背后的 Action id
+    var gate: String?                    // evolve | routine | memory | vet | other
     /// 派生字段（2026-11 起 /api/decisions 与 SSE `decision` 都带）：none / session / any。老 daemon 没有 → nil，才去会话 pending[] 补
     var rememberLimit: String?
     /// 派生字段（2026-11 起，服务端一处算）：question/signoff → false；rememberLimit=session 或命令任一段命中风险键表（git push / sudo / rm -rf …）→ true。
@@ -536,7 +578,7 @@ struct WorkItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var pending: Int
     @Defaulted var nodes: [WorkNode]
     @Defaulted var conclusion: String
-    @Defaulted var lastAt: Int64
+    @EpochMs var lastAt: Int64
     var startedAt: String?
     @Defaulted var links: WorkLinks
     @Defaulted var seen: Bool
@@ -752,13 +794,24 @@ struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     /// 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补）
     var askUser: AssistantAskUser?
     var answers: AskUserAnswers?
+    var shift: AssistantShiftMeta?
 
     init(id: String, role: String, text: String = "", ts: String = "", replyTo: String? = nil, threadId: String? = nil, delivery: String? = nil, divider: Bool? = nil, error: Bool? = nil, reportFor: String? = nil, resolves: String? = nil,
-         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, images: [AssistantImage] = [], uploadScope: String? = nil, uploads: [AssistantUpload] = [], mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil) {
+         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, images: [AssistantImage] = [], uploadScope: String? = nil, uploads: [AssistantUpload] = [], mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil, shift: AssistantShiftMeta? = nil) {
         _id = Defaulted(wrappedValue: id); _role = Defaulted(wrappedValue: role); _text = Defaulted(wrappedValue: text); _ts = Defaulted(wrappedValue: ts)
         self.replyTo = replyTo; self.threadId = threadId; self.delivery = delivery; self.divider = divider; self.error = error; self.reportFor = reportFor; self.resolves = resolves
         self.dispatch = dispatch; self.ask = ask; self.report = report; _images = Defaulted(wrappedValue: images); self.uploadScope = uploadScope; _uploads = Defaulted(wrappedValue: uploads)
-        self.mode = mode; self.askUser = askUser; self.answers = answers
+        self.mode = mode; self.askUser = askUser; self.answers = answers; self.shift = shift
+    }
+}
+
+struct AssistantShiftMeta: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var jobId: String
+    var jobName: String?
+    var taskId: String?
+    var status: String?
+    init(jobId: String, jobName: String? = nil, taskId: String? = nil, status: String? = nil) {
+        _jobId = Defaulted(wrappedValue: jobId); self.jobName = jobName; self.taskId = taskId; self.status = status
     }
 }
 
@@ -939,7 +992,7 @@ struct AgentState: Decodable, Sendable, Equatable {
     var model: String?
     var effort: String?
     var ctxTokens: Int64?
-    @Defaulted var lastActivityAt: Int64
+    @EpochMs var lastActivityAt: Int64
     // Runner 不可达时服务端仍回 200 但标 stale——不显示会让人对着过期快照以为 agent 还在干活
     @Defaulted var stale: Bool
     var errorCode: String?
@@ -993,7 +1046,7 @@ struct ObservedSession: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var project: String
     @Defaulted var title: String
     @Defaulted var firstUser: String
-    @Defaulted var mtime: Int64          // epoch ms
+    @EpochMs var mtime: Int64          // epoch ms
     @Defaulted var active: Bool          // 2 分钟内有写入 = 正被别的端驱动，此时不能接管
     var kind: String?
     var isCodex: Bool { kind == "codex" }
@@ -1127,7 +1180,7 @@ struct LarkChat: Decodable, Sendable, Equatable, Identifiable, Hashable {
     @Defaulted var name: String
     @Defaulted var mode: String          // p2p | group
     @Defaulted var last_text: String
-    @Defaulted var last_ts: Int64
+    @EpochMs var last_ts: Int64
     @Defaulted var last_sender: String
     @Defaulted var unread: Int
     var id: String { chat_id }
@@ -1174,7 +1227,7 @@ struct RoleSessionItem: Decodable, Sendable, Equatable, Identifiable {
     var providerId: String?
     @Defaulted var status: String
     @Defaulted var startedAt: String
-    @Defaulted var lastAt: Int64
+    @EpochMs var lastAt: Int64
     @Defaulted var msgs: Int
     @Defaulted var last: String
     @Defaulted var archived: Bool
@@ -1187,7 +1240,7 @@ struct RoleSessionSummary: Decodable, Sendable, Equatable {
     @Defaulted var total: Int
     @Defaulted var running: Int
     @Defaulted var pending: Int
-    @Defaulted var lastAt: Int64
+    @EpochMs var lastAt: Int64
     @Defaulted var last: String
     var mainTaskId: String?
     var activeTaskId: String?
@@ -1300,7 +1353,7 @@ struct VaultSearchHit: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var path: String
     @Defaulted var name: String
     @Defaulted var dir: String
-    @Defaulted var mtime: Int64
+    @EpochMs var mtime: Int64
     @Defaulted var matches: [VaultLineHit]
     var id: String { path }
 }
@@ -1317,7 +1370,7 @@ struct VaultFileResponse: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var msg: String
     @Defaulted var text: String
-    @Defaulted var mtime: Int64
+    @EpochMs var mtime: Int64
 }
 
 struct VaultRecentRef: Decodable, Sendable, Equatable {
@@ -1335,7 +1388,7 @@ struct VaultPrefsResponse: Decodable, Sendable, Equatable {
 struct VaultSaveResponse: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var msg: String
-    @Defaulted var mtime: Int64
+    @EpochMs var mtime: Int64
     var code: String?
 }
 
@@ -1365,17 +1418,17 @@ extension ResolvedEngineSpec: DefaultValue { static var defaultValue: ResolvedEn
 struct ShiftScheduleSpec: Decodable, Sendable, Equatable {
     @Defaulted var kind: String          // at | every | cron
     var at: String?
-    var everyMs: Int64?
+    @OptionalEpochMs var everyMs: Int64? = nil
     var expr: String?
     var tz: String?
 }
 extension ShiftScheduleSpec: DefaultValue { static var defaultValue: ShiftScheduleSpec { ShiftScheduleSpec(kind: "cron") } }
 
 struct ShiftRuntimeStateSpec: Decodable, Sendable, Equatable {
-    var nextRunAtMs: Int64?
-    var runningAtMs: Int64?
+    @OptionalEpochMs var nextRunAtMs: Int64? = nil
+    @OptionalEpochMs var runningAtMs: Int64? = nil
     var runningTaskId: String?
-    var lastRunAtMs: Int64?
+    @OptionalEpochMs var lastRunAtMs: Int64? = nil
     var lastStatus: String?
     var lastError: String?
     @Defaulted var consecutiveErrors: Int

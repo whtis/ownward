@@ -118,13 +118,23 @@ private struct WorkRow: View {
         HStack(alignment: .center, spacing: 4) {
             Button(action: action) {
                 HStack(alignment: .top, spacing: 12) {
-                    // 角色色头像：淡底 + 色字；主助手是唯一实色头像（web Avatar 同款）
-                    Text(avatarText(item))
-                        .font(.owLabelM).foregroundStyle(item.kind == "ask" ? .white : color)
-                        .frame(width: 32, height: 32)
-                        .background(item.kind == "ask" ? color : color.opacity(0.16), in: Circle())
-                        .dynamicTypeSize(...DynamicTypeSize.xLarge)     // 头像是定尺寸的圆，字跟着放大就溢出圈外
-                        .accessibilityHidden(true)
+                    // 角色色头像：淡底 + 色字；主助手统一使用柴犬掌柜阿柴头像
+                    if item.kind == "ask" {
+                        Image("ShibaAvatar")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 32, height: 32)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(OW.outline, lineWidth: 0.75))
+                            .accessibilityHidden(true)
+                    } else {
+                        Text(avatarText(item))
+                            .font(.owLabelM).foregroundStyle(color)
+                            .frame(width: 32, height: 32)
+                            .background(color.opacity(0.16), in: Circle())
+                            .dynamicTypeSize(...DynamicTypeSize.xLarge)     // 头像是定尺寸的圆，字跟着放大就溢出圈外
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title.isEmpty ? item.id : item.title)
                             .font(item.seen ? .owBodyM : .owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 5 : 2)

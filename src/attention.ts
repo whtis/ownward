@@ -26,7 +26,7 @@ export type AttentionKind = "stuck" | "done";
 export interface AttentionItem {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   kind: AttentionKind;
   title: string;   // 会话/任务标题（精炼标题优先）
   detail: string;  // 一句话说清为什么需要关注
@@ -41,7 +41,7 @@ export interface RememberHint { kind: "bash" | "tool"; pattern: string; risky: b
 export interface ApprovalItem {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   title: string;
   requestId: string;
   toolName: string;
@@ -60,7 +60,7 @@ export interface ApprovalItem {
 export interface SessionSnapshot {
   taskId: string;
   project: string;
-  backend: "claude" | "codex" | "codebuddy" | "agy";
+  backend: "claude" | "codex" | "codebuddy" | "agy" | "pi";
   live: boolean;            // 是否内存活会话（非活的只可能进 done）
   turn: string;             // running | idle
   alive: boolean;           // 底层进程是否存活
@@ -139,7 +139,7 @@ export async function collectAgentSignals(): Promise<{ attention: AttentionItem[
   const now = Date.now();
 
   const dev = loadTasks()
-    .filter((t) => (t.mode === "claude-bg" || t.mode === "codex-bg" || t.mode === "codebuddy-bg" || t.mode === "agy-bg") && t.kind !== "role-main" && t.kind !== "org-main")
+    .filter((t) => (t.mode === "claude-bg" || t.mode === "codex-bg" || t.mode === "codebuddy-bg" || t.mode === "agy-bg" || t.mode === "pi-bg") && t.kind !== "role-main" && t.kind !== "org-main")
     .sort((a, b) => (b.startedAt || "").localeCompare(a.startedAt || ""));
 
   // Attention 不能把事实层损坏伪装成“没有待关注项”；由 API 边界显式返回失败。
@@ -153,7 +153,7 @@ export async function collectAgentSignals(): Promise<{ attention: AttentionItem[
   for (const t of picked) {
     const state = live.get(t.id);
     let session:any=null;try{session=repo.getByTaskId(t.id);}catch{/* repository damage degrades to task mode */}
-    const backend: "claude" | "codex" | "codebuddy" | "agy" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : "claude");
+    const backend: "claude" | "codex" | "codebuddy" | "agy" | "pi" = session?.providerId ?? (t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : t.mode === "pi-bg" ? "pi" : "claude");
 
     let turn = "idle", alive = false, lastActivityAt = 0;
     let hasApproval = false;

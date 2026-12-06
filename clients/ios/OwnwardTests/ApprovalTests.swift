@@ -38,6 +38,18 @@ struct ApprovalTests {
         center.apply(a1)
         #expect(center.items.count == 2)
         #expect(center.pending.count == 2)
+
+        // 拍板（交付放行卡）摄入后不可一键批准，且 markSettled 立刻移出
+        let signoff = try? JSONDecoder().decode(Decision.self, from: Data(#"{"id":"20261205-cyet:action:deliver:20261205-cyet","taskId":"20261205-cyet","sessionId":"20261205-cyet","requestId":"action:deliver:20261205-cyet","kind":"signoff","origin":"action","actionId":"deliver:20261205-cyet","gate":"other","subject":{"toolName":"拍板","brief":"可交付放行：修复故障","question":"分支已就绪","options":[{"label":"预发布并上线"},{"label":"暂不发布"}]},"policy":null,"state":"pending","requestedAt":"2026-11-04T10:00:00.000Z","rememberLimit":"none","risky":false}"#.utf8))
+        guard let signoff else { Issue.record("decode signoff"); return }
+        center.apply(signoff)
+        let first = center.items.first
+        #expect(first?.id == signoff.id)
+        #expect(first?.quickApprovable == false)
+        #expect(pendingKind(first!.perm) == "signoff")
+        #expect(signoffOf(first!.perm).options.map(\.label) == ["预发布并上线", "暂不发布"])
+        center.markSettled(id: signoff.id)
+        #expect(!center.items.contains { $0.id == signoff.id })
     }
 }
 

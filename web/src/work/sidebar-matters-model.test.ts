@@ -4,6 +4,7 @@ import { NO_PROJECT, type WorkItemX } from "./list-model.ts";
 import {
   buildSidebarGroups,
   groupContainingItem,
+  hasActiveSubtask,
   isAssistantMatter,
   mergeSidebarPool,
   SIDEBAR_PAGE_SIZE,
@@ -220,5 +221,48 @@ describe("V4 侧栏二级分组模型（状态 / 项目）", () => {
       "direct-old": false,
       "auto-old": false,
     });
+  });
+
+  test("协作子任务挂载在父事项下：同组与跨项目子任务不再静默吞掉；needs-you 独立置顶；不把活跃子任务吸进已折叠的已完成组", () => {
+    const collabActive = { rootTaskId: "p-run", total: 3, running: 1, needsAttention: 0, reported: 2 };
+    const pRun = item("p-run", "running", { who: { roleName: "ownward Owner", project: "internal" }, lastAt: 9_000, collaboration: collabActive });
+    const cUnread = item("c-unread", "done", { seen: false, who: { roleName: "public Owner", project: "public" }, lastAt: 8_500, collaboration: collabActive });
+    const cRead = item("c-read", "done", { seen: true, who: { roleName: "public Owner", project: "public" }, lastAt: 8_000, collaboration: collabActive });
+
+    // 父已进已完成，但子仍有未读结果：子保留在活跃事项顶层，不吸进默认折叠的 done 组
+    const collabOrphan = { rootTaskId: "p-done", total: 2, running: 0, needsAttention: 0, reported: 1 };
+    const pDone = item("p-done", "done", { seen: true, lastAt: 5_000, collaboration: collabOrphan });
+    const cActiveUnderDone = item("c-active", "done", { seen: false, lastAt: 5_500, collaboration: collabOrphan });
+
+    // 子任务需要你：永远留在 needs-you 顶层置顶
+    const collabWait = { rootTaskId: "p-wait", total: 2, running: 0, needsAttention: 1, reported: 0 };
+    const pWait = item("p-wait", "running", { lastAt: 7_000, collaboration: collabWait });
+    const cNeed = item("c-need", "needs-you", { pending: 1, reason: "待批准", lastAt: 7_500, collaboration: collabWait });
+
+    const pool = [pRun, cUnread, cRead, pDone, cActiveUnderDone, pWait, cNeed];
+    const statusGroups = buildSidebarGroups(pool, "status", "c-unread");
+
+    const needs = statusGroups.find((g) => g.key === "needs-you")!;
+    expect(needs.items.map((x) => x.id)).toEqual(["c-need"]);
+
+    const active = statusGroups.find((g) => g.key === "active")!;
+    expect(active.items.map((x) => x.id)).toEqual(["p-run", "p-wait", "c-active"]);
+    expect(active.childrenByRoot?.["p-run"]?.map((x) => x.id)).toEqual(["c-unread", "c-read"]);
+    expect(hasActiveSubtask(active.childrenByRoot!["p-run"]!)).toBe(true);
+    expect(hasActiveSubtask([cRead])).toBe(false);
+
+    // c-read 已被 p-run 收纳，不在 done 组重复列出
+    const done = statusGroups.find((g) => g.key === "done")!;
+    expect(done.items.map((x) => x.id)).toEqual(["p-done"]);
+
+    // 定位与折叠保底能命中挂载的子任务
+    expect(groupContainingItem(statusGroups, "c-unread")?.key).toBe("active");
+    expect(sliceVisibleGroupItems(active, false, SIDEBAR_PAGE_SIZE, "c-unread").shown.map((x) => x.id)).toEqual(["p-run"]);
+
+    // 项目视角下跨项目子任务（internal → public）挂在父事项下不丢失
+    const projGroups = buildSidebarGroups([pRun, cUnread], "project", "c-unread");
+    expect(projGroups.map((g) => g.key)).toEqual(["project:internal"]);
+    expect(projGroups[0]!.childrenByRoot?.["p-run"]?.map((x) => x.id)).toEqual(["c-unread"]);
+    expect(groupContainingItem(projGroups, "c-unread")?.key).toBe("project:internal");
   });
 });

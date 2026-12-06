@@ -2,7 +2,7 @@
 // 草稿只在本页内存里：切分节不丢，离开设置页（组件卸载）也不丢，整页刷新才丢——和旧 web 一样，beforeunload 时有草稿就拦一下。
 import { computed, signal } from "@preact/signals";
 import { toast } from "../state/toast.ts";
-import { capOf, caps, defaultEffort } from "../new/catalog.ts";
+import { capOf, caps, defaultEffort, refreshCatalog } from "../new/catalog.ts";
 import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withValue, type Draft, type Field } from "./control-model.ts";
 import { randomKey, rawGet, rawPost } from "./net.ts";
 import type { SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
@@ -91,6 +91,7 @@ export async function approveAndApply() {
   discardDraft();
   toast(r.body?.restartRequired ? "设置已保存，重启 daemon 后生效（令牌见 data/secrets/api-token.txt）" : "设置已实时生效");
   await loadControl(true);
+  void refreshCatalog(true);
 }
 
 let pTimer: ReturnType<typeof setTimeout> | undefined, failures = 0, startedAt = 0;

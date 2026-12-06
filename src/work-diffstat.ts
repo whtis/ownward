@@ -12,6 +12,7 @@
 //   完全没算过的（daemon 刚起 / 新任务）当场最多等 coldWaitMs，等不到的这一帧不带、算完 onChange 补一帧。
 import { existsSync, openSync, readSync, closeSync, readFileSync, statSync } from "fs";
 import { isAbsolute, join } from "path";
+import { resolveTaskGitBase } from "./git-base.ts";
 import type { WorkItem } from "./work-items.ts";
 import { run } from "./util.ts";
 
@@ -39,11 +40,7 @@ function countLines(path: string): number {
 /** 一个任务工作区相对基线的 diffstat；拿不到回 null */
 export async function computeDiffstat(cwd: string, startHead: string | undefined, git: DiffstatGit = realGit): Promise<WorkDiffstat | null> {
   if (!cwd || !isAbsolute(cwd) || !existsSync(cwd)) return null;
-  let base = "HEAD";
-  if (startHead && /^[0-9a-f]{7,64}$/i.test(startHead)) {
-    const ok = await git(["-C", cwd, "merge-base", "--is-ancestor", startHead, "HEAD"]);
-    if (ok.code === 0) base = startHead;
-  }
+  const { base } = await resolveTaskGitBase(cwd, startHead, git);
   const ns = await git(["-C", cwd, "diff", "--numstat", base]);
   if (ns.code !== 0) return null;
   const out: WorkDiffstat = { files: 0, add: 0, del: 0 };

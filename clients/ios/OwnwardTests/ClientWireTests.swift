@@ -117,5 +117,6 @@ struct ClientWireTests {
         let rules = try JSONDecoder().decode([ApprovalRuleView].self, from: Data(#"[{"id":"mw23go0d-2f9551","scope":"session","sessionId":"20261104-ctap","kind":"bash","pattern":"docker push","createdAt":"2026-11-04T12:29:53.677Z","hits":0},{"id":"g","scope":"global","kind":"bash","pattern":"git status","createdAt":"x","hits":3}]"#.utf8))
         #expect(rules.map(\.sessionId) == ["20261104-ctap", nil])
         #expect(rules[1].hits == 3)
+        #expect(try wire(OwnwardClient.vaultSaveBody(path: "/v/goals.md", text: "正文", baseMtime: 1796375571557)) == #"{"baseMtime":1796375571557,"content":"正文","path":"/v/goals.md"}"#)
     }
 }

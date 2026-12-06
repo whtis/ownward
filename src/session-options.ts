@@ -1,15 +1,16 @@
-import { CODEX_EFFORTS, codexCatalogModel, isCodexEffort, readCodexCliDefaults, type CodexEffort } from "./codex-catalog.ts";
+import { CODEX_EFFORTS, codexCatalogModel, currentCodexLiveCatalog, isCodexEffort, readCodexCliDefaults, type CodexEffort } from "./codex-catalog.ts";
 import { AGY_EFFORTS, isAgyEffort, isAgyModelEffortPair, type AgyEffort } from "./agy-catalog.ts";
+import { MODEL_ID_RE, PI_EFFORTS, isPiEffort, isPiModelEffortPair, type PiEffort } from "./pi-catalog.ts";
 
 export { CODEX_EFFORTS, isCodexEffort, type CodexEffort } from "./codex-catalog.ts";
 export { AGY_EFFORTS, isAgyEffort, isAgyModelEffortPair, type AgyEffort } from "./agy-catalog.ts";
+export { MODEL_ID_RE, PI_EFFORTS, isPiEffort, isPiModelEffortPair, type PiEffort } from "./pi-catalog.ts";
 
 export const DEFAULT_CODEX_MODEL = "gpt-5.6-sol" as const;
-/** 没指定型号时新 Codex 会话用哪个：先跟 CLI 自己的 ~/.codex/config.toml 走（终端里 `codex` 默认用什么，派发就用什么），
- *  再用调用方给的兜底（llm.codexModel），最后才是内置默认。这里只在新建时取一次、写进 Session——
- *  之后用户改 config.toml 不会让进行中的会话换型号（续聊按 Session 里记下的型号走）。 */
+/** 没指定型号时新 Codex 会话用哪个：先跟 CLI 自己的 ~/.codex/config.toml 走，再用调用方给的兜底（llm.codexModel），
+ *  再从实时 CLI/官方缓存目录取首项，最后才是兜底常量。只在新建时取一次、写进 Session。 */
 export function defaultCodexModel(fallback?: string): string {
-  return readCodexCliDefaults().model || fallback || DEFAULT_CODEX_MODEL;
+  return readCodexCliDefaults().model || fallback || currentCodexLiveCatalog()?.models[0]?.slug || DEFAULT_CODEX_MODEL;
 }
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 /** CodeBuddy 复用 Claude 协议但多一档 minimal（`codebuddy --help` 2026-09-05：minimal/low/medium/high/xhigh/max） */
@@ -32,8 +33,13 @@ export function isCodexModelEffortPair(model: string | undefined, effort: string
   return isCodexEffort(effort) && codexEffortsForModel(model)?.includes(effort) === true;
 }
 /** Provider 侧统一校验（Kernel 与 Runner consumer 共用，两边不许各写一份）：非法直接抛 Error */
-export function assertProviderOptions(providerId: "claude" | "codex" | "codebuddy" | "agy", model?: string, effort?: string): void {
-  if (model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) throw new Error("model 非法");
+export function assertProviderOptions(providerId: "claude" | "codex" | "codebuddy" | "agy" | "pi", model?: string, effort?: string): void {
+  if (model !== undefined && !MODEL_ID_RE.test(model)) throw new Error("model 非法");
+  if (providerId === "pi") {
+    if (effort !== undefined && !isPiEffort(effort)) throw new Error("pi effort 非法");
+    if (!isPiModelEffortPair(model, effort)) throw new Error("pi model/effort 组合非法");
+    return;
+  }
   if (providerId === "codex") {
     if (effort !== undefined && !isCodexEffort(effort)) throw new Error("codex effort 非法");
     if (!isCodexModelEffortPair(model, effort)) throw new Error("codex model/effort 组合非法");

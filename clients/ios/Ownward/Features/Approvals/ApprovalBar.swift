@@ -11,20 +11,20 @@ struct ApprovalBar: View {
 
     var body: some View {
         if let first = items.first {
-            let isQuestion = pendingKind(first.perm) == "question"
+            let kind = pendingKind(first.perm)
             let detail = pendingSentence(first.decision) + (first.title.isEmpty ? "" : " — \(first.title)")
             // 辅助功能字号：胶囊放不下一行，改成圆角卡、两段竖排（文字可换行，批准钮挪到下面），不裁字
             let big = typeSize.isAccessibilitySize
             Group {
                 if big {
                     VStack(alignment: .leading, spacing: 8) {
-                        summary(first, isQuestion: isQuestion, detail: detail, lines: 4)
+                        summary(first, kind: kind, detail: detail, lines: 4)
                         if first.quickApprovable { approve(first) }
                     }
                     .padding(.vertical, 10)
                 } else {
                     HStack(spacing: 10) {
-                        summary(first, isQuestion: isQuestion, detail: detail, lines: 1)
+                        summary(first, kind: kind, detail: detail, lines: 1)
                         if first.quickApprovable { approve(first) }
                     }
                 }
@@ -37,12 +37,12 @@ struct ApprovalBar: View {
     }
 
     /// 左边整块是一个按钮（打开面板）：VoiceOver 读「等你处理，N 个等你，<第一条>」+ 提示
-    private func summary(_ first: PendingDecision, isQuestion: Bool, detail: String, lines: Int) -> some View {
+    private func summary(_ first: PendingDecision, kind: String, detail: String, lines: Int) -> some View {
         Button(action: onExpand) {
             HStack(spacing: 10) {
                 StatusDot(color: OW.warn)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(capsuleHeadline(count: items.count, isQuestion: isQuestion))
+                    Text(capsuleHeadline(count: items.count, kind: kind))
                         .font(.owLabel).foregroundStyle(OW.warn).lineLimit(lines)
                     Text(detail).font(.owBodyS).foregroundStyle(OW.text).lineLimit(lines)
                 }
@@ -88,8 +88,9 @@ struct ApprovalSheet: View {
                                     .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                             }.padding(.horizontal, 16).padding(.top, 8)
                             DecisionCardView(perm: item.perm, phase: center.phases[item.id] ?? .idle) { choice, answer, remember in
-                                Task { toast = await center.decide(item, choice: choice, answer: answer, remember: remember) }
+                                Task { toast = await center.decide(item, choice: choice, answer: answer, remember: remember, hideWhileInflight: false) }
                             }
+                            .id(item.id)
                         }
                     }
                     if items.isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }

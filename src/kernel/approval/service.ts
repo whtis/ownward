@@ -305,7 +305,10 @@ export class ApprovalService {
     if (this.inflight.has(id)) throw new DecisionError("DECISION_IN_FLIGHT", "这条审批正在处理中，稍后再看结果", 409, d);
     const v = validateDecide(d, raw);
     this.inflight.add(id);
-    if (d.kind === "signoff") { try { return await this.decideSignoff(d, v.choice, v.answer, via); } finally { this.inflight.delete(id); } }
+    if (d.kind === "signoff") {
+      const signoffReason = v.choice === "deny" && typeof raw.answer === "string" ? raw.answer.trim() : "";
+      try { return await this.decideSignoff(d, v.choice, v.answer, via, signoffReason); } finally { this.inflight.delete(id); }
+    }
     try {
       try {
         await (await this.sessions(d.taskId)).respondApproval(d.sessionId, d.requestId, { ...v.response, ...(v.remember ? { remember: v.remember } : {}) });
@@ -525,8 +528,8 @@ export class ApprovalService {
       if (settled) this.commit(settled);
     }
   }
-  /** 拍板作答：answer → 与 /api/actions/choose 同一条路（记 notice、回调扩展、关卡）；deny → 搁置（Action 置 dismissed）。不走 respondApproval */
-  private async decideSignoff(d: Decision, choice: "allow" | "deny" | "answer", answer: string | undefined, via: DecisionVia): Promise<Decision> {
+  /** 拍板作答：answer → 与 /api/actions/choose 同一条路（记 notice、回调扩展、关卡）；deny → 搁置（Action 置 dismissed，可附理由）。不走 respondApproval */
+  private async decideSignoff(d: Decision, choice: "allow" | "deny" | "answer", answer: string | undefined, via: DecisionVia, denyReason = ""): Promise<Decision> {
     const port = this.actionPort();
     if (!port) throw new DecisionError("SIGNOFF_UNAVAILABLE", "这条拍板背后的行动卡读不到", 503);
     const actionId = actionIdOf(d) ?? "", at = () => new Date(this.now()).toISOString();
@@ -548,7 +551,10 @@ export class ApprovalService {
       const gone = this.commit({ ...d, state: "expired", outcome: { by: "timeout", choice: "deny", at: at(), note: "action-gone" } });
       throw new DecisionError("DECISION_ALREADY_SETTLED", "这张卡已经不在了", 409, gone);
     }
-    return this.commit({ ...d, state: "decided", outcome: { by: "human", choice, ...(choice === "answer" ? { answer } : {}), at: at(), via } });
+    const reason = choice === "deny" ? denyReason.trim() : "";
+    const decided = this.commit({ ...d, state: "decided", outcome: { by: "human", choice, ...(choice === "answer" ? { answer } : reason ? { answer: reason } : {}), at: at(), via } });
+    if (reason) recordNotice({ id: `deny:${d.id}`, taskId: d.taskId, sessionId: d.sessionId, kind: "deny-reason", decisionId: d.id, source: via, text: `用户在 ${noticeTime(this.now())} 搁置了「${d.subject.brief.slice(0, 120)}」，理由：${reason.slice(0, 500)}` }, this.dataRoot);
+    return decided;
   }
 
   /** sweep 的附加三步（与 journal 无关，journal 读不到也要跑）：拍板对账 → 补发提醒 → 补起预审（重启后） */

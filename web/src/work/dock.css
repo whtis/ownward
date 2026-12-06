@@ -28,7 +28,7 @@
 .nx-dock-cmd[data-open="true"] { max-height: none; }
 .nx-dock-brief { margin: 0; font: 12.5px/1.55 var(--font-mono); color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .nx-dock-more-body { align-self: flex-start; margin-top: -4px; }
-.nx-dock-why { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); overflow-wrap: anywhere; }
+.nx-dock-why { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
 .nx-dock-why b { font-weight: 500; color: var(--text-primary); }
 
 .nx-dock-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; padding: 10px 12px 0; }
@@ -91,6 +91,7 @@
 .nx-dock[data-mobile="true"] .nx-dock-why { font-size: 13.5px; }
 .nx-dock[data-mobile="true"] .nx-dock-acts { padding: 0; gap: 8px; flex-wrap: nowrap; }
 .nx-dock[data-mobile="true"] .nx-keys { display: flex; flex: 1 1 auto; flex-wrap: nowrap; gap: 8px; }
+.nx-dock[data-mobile="true"] .nx-keys[data-kind="signoff"] { flex-wrap: wrap; }
 .nx-dock[data-mobile="true"] .nx-keys .nx-btn { height: 44px; padding: 0 14px; border-radius: 10px; font-size: 15px; justify-content: center; }
 .nx-dock[data-mobile="true"] .nx-keys [data-act="allow"] { flex: 1.4 1 0; }
 .nx-dock[data-mobile="true"] .nx-keys [data-act="session"] { flex: 1 1 0; }

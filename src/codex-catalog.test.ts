@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "fs";
+import { chmodSync, mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { BUILTIN_CODEX_CATALOG, codexCatalogModel, parseCodexCatalog, parseCodexConfigDefaults, readCodexCatalog, readCodexCliDefaults } from "./codex-catalog.ts";
+import { BUILTIN_CODEX_CATALOG, codexCatalogModel, parseCodexCatalog, parseCodexConfigDefaults, probeCodexCatalog, readCodexCatalog, readCodexCliDefaults, resetCodexCatalogCache } from "./codex-catalog.ts";
 import { assertProviderOptions, CODEX_MODEL_EFFORTS, defaultCodexModel, DEFAULT_CODEX_MODEL, isCodexModelEffortPair } from "./session-options.ts";
 
 // 形状照抄 codex-cli 0.148 写出的 ~/.codex/models_cache.json（2026-09-05），字段裁剪到解析用到的
@@ -127,5 +127,34 @@ describe("Codex CLI defaults (~/.codex/config.toml)", () => {
     } finally {
       if (saved === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = saved;
     }
+  });
+
+  test("probeCodexCatalog 优先从 `codex debug models` 实时拉取模型，且 readCodexCatalog 支持 config.toml 的 model_catalog_json", async () => {
+    resetCodexCatalogCache();
+    const home = mkdtempSync(join(tmpdir(), "codex-live-probe-"));
+    const catalogPath = join(home, "custom_models.json");
+    writeFileSync(catalogPath, JSON.stringify({
+      models: [
+        { slug: "custom-codex-1", display_name: "Custom Codex 1", visibility: "list", priority: 1, supported_reasoning_levels: ["low", "high"].map(level), default_reasoning_level: "high", service_tiers: [], context_window: 200000 },
+      ],
+    }));
+    writeFileSync(join(home, "config.toml"), `model = "custom-codex-1"\nmodel_catalog_json = "${catalogPath}"\n`);
+    expect(parseCodexConfigDefaults(`model_catalog_json = "${catalogPath}"\n`).catalogJson).toBe(catalogPath);
+    const fromToml = readCodexCatalog({ home, now: Date.now() + 10_000 });
+    expect(fromToml.source).toBe("official-cache");
+    expect(fromToml.models.map((m) => m.slug)).toEqual(["custom-codex-1"]);
+
+    const bin = join(home, "fake-codex");
+    writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "debug" ] && [ "$2" = "models" ]; then\n  cat <<'JSON'\n${JSON.stringify({ models: [{ slug: "cli-probed-model", display_name: "CLI Probed Model", visibility: "list", priority: 1, supported_reasoning_levels: ["low", "medium", "high"].map(level), default_reasoning_level: "medium", service_tiers: [] }] })}\nJSON\n  exit 0\nfi\nexit 1\n`);
+    chmodSync(bin, 0o755);
+    const live = await probeCodexCatalog([bin], { enabled: true, force: true, home });
+    expect(live.source).toBe("cli-models");
+    expect(live.models.map((m) => m.slug)).toEqual(["cli-probed-model"]);
+    expect(codexCatalogModel("cli-probed-model", home)?.displayName).toBe("CLI Probed Model");
+
+    const disabled = await probeCodexCatalog([bin], { enabled: false, home });
+    expect(disabled.source).toBe("disabled");
+    expect(disabled.models).toEqual([]);
+    resetCodexCatalogCache();
   });
 });

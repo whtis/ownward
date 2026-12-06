@@ -2,6 +2,13 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.7.0] — 2026-12-06
+
+- **Unified Shiba brand icon across sharing, website, favicons & clients**: replaced the legacy blue-chevron logo on Web conversation share cards with the Shiba shopkeeper icon, added `favicon.ico`, `apple-touch-icon.png`, and `192`/`512` PWA PNG icons, injected Shiba favicon and OpenGraph/Twitter preview metadata into hosted `/share/<token>` HTML pages and server utility pages (with public static icon serving in remote mode), updated the project website (`site/`) wordmark and social preview card, refreshed README screenshots, and aligned remaining assistant avatars across Web, iOS, and Android.
+- **Multi-role collaboration rooms, sidebar subtasks & unified delivery cards**: added in-app multi-role collaboration rooms with presets, nested collaborative subtask visibility in the left sidebar with an upgraded top collaboration bar, and unified one-click delivery release cards (`request_delivery`) with hardened shared-process MCP registration.
+- **`pi` Provider & live CLI model catalogs across 5 engines**: added the opt-in `pi` Runner provider (`providers.pi.enabled = false`) and unified live CLI model discovery across Claude Code, Antigravity (`agy`), Codex, CodeBuddy, and `pi` (with `/api/providers/catalog?refresh=1`) across Web, iOS, and Android.
+- **Multi-platform approval, Shift routing, vault & CI fixes**: aligned signoff and delivery card option rendering with `answer`/`deny` submission on Web, iOS, and Android; kept successful Shift runs in routine sessions while surfacing only failures and alerts into Main Assistant cards; normalized integer-millisecond vault `mtime` timestamps with float-compatible mobile decoding; fixed unstaged diffstat path resolution and added active long-run watchdog alerts; and split GitHub Pages upload/deploy jobs on Node 24 Actions.
+
 ## [4.6.0] — 2026-12-04
 
 - **Main assistant image & file attachments (Server, Android & iOS)**: added end-to-end attachment sealing (`uploadScope`) and directory forwarding across the main assistant, `dispatch_task`, and `follow_task`, plus multi-image and file upload support with previews, progress states, removal, and rendered attachments in Android and iOS main assistant cards.

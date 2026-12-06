@@ -41,7 +41,11 @@ describe("computeDiffstat", () => {
     writeFileSync(join(cwd, "blob.bin"), Buffer.from([1, 0, 2, 10]));
     const g = fakeGit({ numstat: "3\t1\tsrc/a.ts\n-\t-\timg.png\n10\t0\told => new\n", untracked: ["new.ts", "blob.bin", "gone.txt"] });
     expect(await computeDiffstat(cwd, "abc1234", g.git)).toEqual({ files: 6, add: 16, del: 1 });
-    expect(g.calls.map((c) => c.slice(2).join(" "))).toEqual(["merge-base --is-ancestor abc1234 HEAD", "diff --numstat abc1234", "ls-files --others --exclude-standard -z"]);
+    expect(g.calls.filter((c) => ["merge-base", "diff", "ls-files"].includes(c[2])).map((c) => c.slice(2).join(" "))).toEqual([
+      "merge-base --is-ancestor abc1234 HEAD",
+      "diff --numstat abc1234",
+      "ls-files --others --exclude-standard -z",
+    ]);
   });
   test("startHead 不再是 HEAD 的祖先（rebase / 换仓）回退 HEAD；没有 startHead 直接 HEAD", async () => {
     const cwd = dir();
@@ -150,5 +154,52 @@ describe("真实 git：和任务 diff 同一口径", () => {
     expect(await computeDiffstat(repo, startHead)).toEqual({ files: 2, add: 5, del: 1 });
     expect(await computeDiffstat(repo, "0000000000000000000000000000000000000000")).toEqual({ files: 2, add: 3, del: 0 });   // 基线失效回退 HEAD
     expect(await computeDiffstat(dir(), undefined)).toBeNull();
+  });
+
+  test("上游默认分支 fast-forward 合入任务分支后，computeDiffstat 剔除上游提交；原地 main 开发保持 startHead", async () => {
+    const root = dir();
+    const remote = join(root, "remote.git");
+    const up = join(root, "up");
+    const local = join(root, "local");
+    sh(root, "init", "--bare", "-q", "-b", "develop", remote);
+    sh(root, "clone", "-q", remote, up);
+    writeFileSync(join(up, "base.txt"), "0\n");
+    sh(up, "add", ".");
+    sh(up, "commit", "-qm", "base");
+    sh(up, "push", "-q", "-u", "origin", "develop");
+
+    sh(root, "clone", "-q", remote, local);
+    const startHead = sh(local, "rev-parse", "HEAD");
+
+    // 上游新增 2 个大提交
+    writeFileSync(join(up, "up1.txt"), "1\n2\n3\n4\n5\n");
+    sh(up, "add", ".");
+    sh(up, "commit", "-qm", "upstream 1");
+    writeFileSync(join(up, "up2.txt"), "a\nb\nc\n");
+    sh(up, "add", ".");
+    sh(up, "commit", "-qm", "upstream 2");
+    sh(up, "push", "-q", "origin", "develop");
+    sh(local, "fetch", "-q", "origin");
+
+    // 任务分支 fast-forward 合入 origin/develop（含自定义默认分支 origin/HEAD -> origin/develop）
+    sh(local, "checkout", "-q", "-b", "ownward/ff-test");
+    sh(local, "merge", "--ff-only", "-q", "origin/develop");
+    expect(await computeDiffstat(local, startHead)).toEqual({ files: 0, add: 0, del: 0 });
+
+    // 再提交任务自己的 1 个文件
+    writeFileSync(join(local, "feature.ts"), "export const ok = true;\nexport const n = 2;\n");
+    sh(local, "add", "feature.ts");
+    sh(local, "commit", "-qm", "feat: own change");
+    expect(await computeDiffstat(local, startHead)).toEqual({ files: 1, add: 2, del: 0 });
+
+    // 原地默认分支开发（推送到 origin/develop 后仍保持 startHead）
+    sh(local, "checkout", "-q", "develop");
+    sh(local, "merge", "--ff-only", "-q", "origin/develop");
+    const directStart = sh(local, "rev-parse", "HEAD");
+    writeFileSync(join(local, "direct.ts"), "line1\nline2\nline3\n");
+    sh(local, "add", "direct.ts");
+    sh(local, "commit", "-qm", "direct commit");
+    sh(local, "push", "-q", "origin", "develop");
+    expect(await computeDiffstat(local, directStart)).toEqual({ files: 1, add: 3, del: 0 });
   });
 });

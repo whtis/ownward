@@ -2,6 +2,7 @@
 // SSE 靠 watch feed.jsonl 文件驱动——CLI 等外部进程写入的通知也能实时到达页面。
 import { ensureApiToken } from "./api-token.ts";
 import { assistantName } from "./assistant-name.ts";
+import { BRAND_FAVICON_LINK_TAG, PUBLIC_BRAND_ICON_PATHS } from "./brand-icon.ts";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, watch } from "fs";
 import { createHmac, randomBytes } from "crypto";
 import { join, resolve, sep } from "path";
@@ -290,7 +291,7 @@ function tokenEq(a: string, b: string): boolean {
 }
 
 // 远程模式下浏览器未带凭证时的令牌输入页(输入后走 ?token= 引导换 cookie)
-const TOKEN_PAGE = `<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ownward · 访问令牌</title>
+const TOKEN_PAGE = `<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ownward · 访问令牌</title>${BRAND_FAVICON_LINK_TAG}<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <body style="font:14px/1.6 -apple-system,'PingFang SC',sans-serif;background:#0d1117;color:#e6edf3;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
 <form onsubmit="location.search='token='+encodeURIComponent(document.getElementById('t').value.trim());return false" style="text-align:center;max-width:340px">
 <p style="margin-bottom:12px">远程访问需要<b>访问令牌</b><br><span style="color:#6e7681;font-size:12px">在主机的 data/secrets/api-token.txt 里,找管理员要一次即可,本浏览器会记住</span></p>
@@ -390,7 +391,7 @@ export function humanWriteDenial(req: Request, opts: { tokenAuthed: boolean }): 
 }
 
 const SHARE_ROUTE_RE = /^\/share\/([A-Za-z0-9_-]{20,64})(?:\/(.*))?$/;
-const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#333;text-align:center}h1{font-size:18px;margin-bottom:8px}p{color:#666;font-size:14px;line-height:1.6}</style><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台重新生成或联系分享者。</p>`;
+const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#333;text-align:center}h1{font-size:18px;margin-bottom:8px}p{color:#666;font-size:14px;line-height:1.6}</style><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台重新生成或联系分享者。</p>`;
 
 function requestPublicOrigin(req: Request, url: URL): string {
   const host = (req.headers.get("host") || "").trim();
@@ -547,6 +548,16 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             });
             if (shareResp) return shareResp;
           }
+          // 公开品牌静态图标（favicon / apple-touch-icon / og:image）：仅限 5 个硬编码只读图标文件，供令牌页与 /share/<token> 链接预览使用
+          if (PUBLIC_BRAND_ICON_PATHS.has(p) && (req.method === "GET" || req.method === "HEAD")) {
+            const iconHit = webStaticRoute(p, { distRoot: webDist });
+            if (iconHit?.kind === "file") {
+              const etag = webStaticEtag(statSync(iconHit.file));
+              const headers = { "Content-Type": iconHit.mime, "Cache-Control": "public, max-age=3600", ETag: etag };
+              if ((req.headers.get("if-none-match") || "").split(",").some((t) => t.trim() === etag)) return new Response(null, { status: 304, headers });
+              return new Response(req.method === "HEAD" ? null : readFileSync(iconHit.file), { headers });
+            }
+          }
           if (!authed) {
             // 浏览器引导:?token=xxx 验证通过 → 换 HttpOnly cookie → 跳回干净 URL(令牌不留在地址栏)
             const qt = url.searchParams.get("token") || "";
@@ -599,7 +610,7 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
       if (req.method === "GET" || req.method === "HEAD") {
         const hit = webStaticRoute(p, { distRoot: webDist });
         if (hit?.kind === "missing-dist") {
-          return new Response(`<!doctype html><meta charset="utf-8"><p>工作台前端还没构建：在 Ownward 源码目录跑 <code>bun run build:web</code>（或重新运行 <code>./install.sh</code>）。</p>`,
+          return new Response(`<!doctype html><meta charset="utf-8"><title>Ownward</title>${BRAND_FAVICON_LINK_TAG}<p>工作台前端还没构建：在 Ownward 源码目录跑 <code>bun run build:web</code>（或重新运行 <code>./install.sh</code>）。</p>`,
             { status: 503, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" } });
         }
         if (hit?.kind === "file") {

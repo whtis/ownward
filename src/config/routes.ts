@@ -1,5 +1,6 @@
 import { applyConfigPatches, defaultConfigFiles, loadSettings, validateSettingsPatches, type SettingsFiles } from "./index.ts";
 import { cleanStaleRoleEngines, currentEffectiveEngine } from "../engine-router.ts";
+import { resetAllProviderCatalogCaches } from "../provider-catalog.ts";
 
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
@@ -58,6 +59,7 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
         return json({ error: { code: "INVALID_REQUEST", message: "请求体必须是 JSON 对象" } }, 400);
       }
       const applied = applyConfigPatches(body as Record<string, unknown>, files, { dataRoot: ctx.dataRoot });
+      resetAllProviderCatalogCaches();
       ctx.onApplied?.();
       return json(applied);
     } catch (error: any) {

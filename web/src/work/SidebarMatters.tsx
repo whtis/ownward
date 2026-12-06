@@ -37,6 +37,7 @@ import { Peek } from "./Peek.tsx";
 import {
   buildSidebarGroups,
   groupContainingItem,
+  hasActiveSubtask,
   isAssistantMatter,
   mergeSidebarPool,
   SIDEBAR_PAGE_SIZE,
@@ -76,10 +77,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   useEffect(() => {
     if (r.tab === "work" && r.item?.startsWith("cc:")) setGroupMode("observe");
   }, [r.tab, r.item]);
-  const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:")) ? r.item : null;
+  const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:") || r.item.startsWith("room:")) ? r.item : null;
   const selected = currentId ? (selectedItem.value as WorkItemX | null) : null;
 
   const [limits, setLimits] = useState<Record<string, number>>({});
+  const [subOpen, setSubOpen] = useState<Record<string, boolean>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const autoOpenedRef = useRef<string>("");
 
@@ -167,7 +169,13 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     navigate({ tab: "work", item: id, drawer: null, turn: null }, { via: WORK_SIDEBAR });
   };
 
-  const renderMatter = (it: WorkItemX) => {
+  const isSubOpen = (parentId: string, children: WorkItemX[]) => {
+    if (children.some((c) => c.id === currentId)) return true;
+    if (Object.prototype.hasOwnProperty.call(subOpen, parentId)) return !!subOpen[parentId];
+    return hasActiveSubtask(children, currentId);
+  };
+
+  const renderMatter = (it: WorkItemX, group?: SidebarMatterGroup, child = false) => {
     const b = bucketOf(it);
     const active = r.tab === "work" && r.item === it.id;
     const failed = it.failed === true && !it.seen;
@@ -184,14 +192,19 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
           : b === "review"
             ? t("有结果")
             : shortAge(it.lastAt);
-    const fam = familyCount(it);
+    const fam = child ? 0 : familyCount(it);
     const title = headlineOf(it);
     const projHint = it.kind === "ask" ? projectOf(it) : it.who?.project;
-    const peek = peekItem.value === it.id && sidebarPeek.value && b === "needs-you";
+    const roleHint = child && it.who?.roleName && it.who.roleName !== projHint ? it.who.roleName : "";
+    const rowTitle = [roleHint, title, projHint].filter(Boolean).join(" · ");
+    const peek = !child && peekItem.value === it.id && sidebarPeek.value && b === "needs-you";
     const canMarkSeen = b === "review" && !failed && !it.seen && it.acts.includes("seen");
-    const fromAssistant = isAssistantMatter(it);
+    const fromAssistant = !child && isAssistantMatter(it);
+    const children = !child && group?.childrenByRoot?.[it.id] || [];
+    const subExpanded = children.length > 0 && isSubOpen(it.id, children);
+    const subActive = children.length > 0 && hasActiveSubtask(children, null);
     return (
-      <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined}>
+      <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined} data-has-children={children.length > 0 ? "true" : undefined}>
         <div
           role="button"
           tabIndex={0}
@@ -199,11 +212,12 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
           data-nav-row
           data-id={it.id}
           data-bucket={b}
+          data-child={child ? "true" : undefined}
           data-automated={it.automated ? "true" : undefined}
           data-from-assistant={fromAssistant ? "true" : undefined}
           data-on={active ? "true" : undefined}
           aria-current={active ? "true" : undefined}
-          title={projHint ? `${title} · ${projHint}` : title}
+          title={rowTitle || title}
           onClick={() => openMatter(it.id)}
           onKeyDown={(e) => {
             if (e.target !== e.currentTarget) return;
@@ -232,6 +246,24 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
             </span>
             <span class="nx-sb-matter-t">{title}</span>
             {fam > 1 && <span class="nx-sb-fam">×{fam}</span>}
+            {children.length > 0 && (
+              <button
+                type="button"
+                class="nx-sb-sub-toggle"
+                data-act="sb-sub-toggle"
+                data-active={subActive ? "true" : undefined}
+                aria-expanded={subExpanded}
+                aria-label={t("{0} 个子任务", children.length)}
+                title={t("{0} 个子任务，点击展开或收起", children.length)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSubOpen((prev) => ({ ...prev, [it.id]: !subExpanded }));
+                }}
+              >
+                <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.2 2v4.5a2 2 0 0 0 2 2h3.6M6.8 6.5l2 2-2 2" /></svg>
+                <span>{children.length}</span>
+              </button>
+            )}
           </span>
           {meta && (
             <span class="nx-sb-matter-m" data-warn={warn ? "true" : undefined} data-bad={failed ? "true" : undefined} data-ok={b === "review" && !failed ? "true" : undefined}>
@@ -240,6 +272,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
           )}
         </div>
         {peek && <Peek it={it} onOpen={() => openMatter(it.id)} />}
+        {subExpanded && (
+          <div class="nx-sb-children" role="group" aria-label={t("子任务")}>
+            {children.map((c) => renderMatter(c, undefined, true))}
+          </div>
+        )}
       </div>
     );
   };
@@ -248,8 +285,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     const open = g.collapsible ? isSidebarGroupOpen(g.key, g.defaultOpen) : true;
     const { shown, remaining } = sliceVisibleGroupItems(g, open, limits[g.key] || SIDEBAR_PAGE_SIZE, currentId);
     const label = g.kind === "project" ? (g.label === NO_PROJECT ? t(NO_PROJECT) : g.label) : t(g.label);
+    const groupPool = g.kind === "active"
+      ? [...g.items, ...Object.values(g.childrenByRoot || {}).flat()]
+      : [];
     const unseenIds = g.kind === "active"
-      ? g.items.filter((it) => bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen")).map((it) => it.id)
+      ? groupPool.filter((it) => bucketOf(it) === "review" && !it.failed && !it.seen && it.acts.includes("seen")).map((it) => it.id)
       : [];
     const hasReadAll = unseenIds.length >= 2;
 
@@ -291,7 +331,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
         </div>
         {shown.length > 0 && (
           <div class="nx-sb-matters-sub" data-nested="true">
-            {shown.map(renderMatter)}
+            {shown.map((it) => renderMatter(it, g))}
             {open && (g.kind === "done" || g.kind === "auto") && recentLoading.value && (
               <div class="nx-sb-hint">{t("正在合并更早记录…")}</div>
             )}

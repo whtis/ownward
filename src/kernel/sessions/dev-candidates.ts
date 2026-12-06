@@ -4,7 +4,7 @@ import { inspectCcSessionFile, type CcSessionMeta } from "../../cc-sessions.ts";
 import { findCodexSessionFresh, type CodexMeta } from "../../codex-sessions.ts";
 import { findAgySessionFresh, type AgyMeta } from "../../agy-sessions.ts";
 
-export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy";
+export type CandidateProvider = "claude" | "codex" | "codebuddy" | "agy" | "pi";
 type FileIdentity = { dev: number; ino: number; mtimeMs: number; size: number };
 type PrivateCandidate = {
   token: string; provider: CandidateProvider; nativeId: string; path: string; home?: string;
