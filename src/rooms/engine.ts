@@ -6,7 +6,8 @@ import { existsSync } from "fs";
 import { basename } from "path";
 import { loadTasks, startWork, type WorkOptions, type WorkTask } from "../dispatch.ts";
 import { realCommandDeps, reportFromCommand } from "../command-report.ts";
-import { openDeliveryCard, openRoomHaltCard, openRoomPlanCard, openRoomQaCard, runDeliveryAction } from "../delivery-actions.ts";
+import { onDeliveryRoomEvent, openDeliveryCard, openRoomHaltCard, openRoomPlanCard, openRoomQaCard, runDeliveryAction } from "../delivery-actions.ts";
+import { isRoomsLabEnabled, labDisabledMessage } from "../labs.ts";
 import { noticeTime, recordNotice, type NoticeSource } from "../kernel/approval/notices.ts";
 import { SessionRunnerBridgeStore, type BridgeCommand } from "../kernel/sessions/bridge-store.ts";
 import type { Scope } from "../paths.ts";
@@ -15,6 +16,7 @@ import { listRoles, type Role } from "../roles.ts";
 import { SessionRepository } from "../sessions/repository.ts";
 import { DATA, cfg, expandHome, log, run } from "../util.ts";
 import {
+  applyRoomRolePresetSetup,
   detectRepoDeliveryCapability,
   qaVerifierRoleId,
   resolveRoomSeats,
@@ -63,6 +65,8 @@ function emitRoomEvent(ev: RoomOutboundEvent): void {
   }
 }
 
+onDeliveryRoomEvent(emitRoomEvent);
+
 export interface RoomEngineDeps {
   dataRoot: string;
   roles: () => Role[];
@@ -72,7 +76,7 @@ export interface RoomEngineDeps {
   sessionOf: (taskId: string) => { id: string } | null;
   commands: (sessionId: string) => BridgeCommand[];
   commandReport: (taskId: string, cmd: BridgeCommand) => Promise<{ ok: boolean; report: string }>;
-  gitHead: (cwd: string) => Promise<{ branch: string; sha: string; dirty: number; diffStat: string; changedFiles: string[] } | null>;
+  gitHead: (cwd: string, baseSha?: string) => Promise<{ branch: string; sha: string; baseSha?: string; aheadCount?: number; dirty: number; diffStat: string; changedFiles: string[] } | null>;
   repoStatus: (taskId: string) => Promise<RepoStatus | null>;
   recordNotice: typeof recordNotice;
   log: (msg: string) => void;
@@ -105,20 +109,50 @@ const realDeps: RoomEngineDeps = {
     const r = reportFromCommand(termType, snap?.messages ?? [], cmd.createdAt, term?.at ?? new Date().toISOString());
     return { ok: r.outcome === "done", report: r.report || "" };
   },
-  gitHead: async (cwd) => {
+  gitHead: async (cwd, baseSha) => {
     if (!cwd || !existsSync(cwd)) return null;
-    const [br, head, st, ds, names] = await Promise.all([
+    const [br, head, st] = await Promise.all([
       run(["git", "-C", cwd, "branch", "--show-current"], { timeoutMs: 10_000 }),
       run(["git", "-C", cwd, "rev-parse", "HEAD"], { timeoutMs: 10_000 }),
       run(["git", "-C", cwd, "status", "--porcelain"], { timeoutMs: 10_000 }),
+    ]);
+    const sha = head.stdout.trim();
+    if (head.code !== 0 || !sha) return null;
+    const dirty = st.stdout.split("\n").filter(Boolean).length;
+
+    // 传入任务基线 baseSha 时严格按 baseSha..HEAD 计算，避免零提交时误把 master 上一条提交当成研发改动
+    if (baseSha) {
+      if (sha === baseSha) {
+        return { branch: br.stdout.trim(), sha, baseSha, aheadCount: 0, dirty, diffStat: "", changedFiles: [] };
+      }
+      const [cnt, ds, names] = await Promise.all([
+        run(["git", "-C", cwd, "rev-list", "--count", `${baseSha}..HEAD`], { timeoutMs: 10_000 }),
+        run(["git", "-C", cwd, "diff", "--stat", `${baseSha}..HEAD`], { timeoutMs: 10_000 }),
+        run(["git", "-C", cwd, "diff", "--name-only", `${baseSha}..HEAD`], { timeoutMs: 10_000 }),
+      ]);
+      if (cnt.code === 0) {
+        const aheadCount = Number.parseInt(cnt.stdout.trim(), 10);
+        return {
+          branch: br.stdout.trim(),
+          sha,
+          baseSha,
+          aheadCount: Number.isFinite(aheadCount) ? aheadCount : 0,
+          dirty,
+          diffStat: ds.stdout.split("\n").slice(-3).join("\n").trim(),
+          changedFiles: names.stdout.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 60),
+        };
+      }
+    }
+
+    const [ds, names] = await Promise.all([
       run(["git", "-C", cwd, "diff", "--stat", "HEAD~1..HEAD"], { timeoutMs: 10_000 }),
       run(["git", "-C", cwd, "diff", "--name-only", "HEAD~1..HEAD"], { timeoutMs: 10_000 }),
     ]);
-    if (head.code !== 0 || !head.stdout.trim()) return null;
     return {
       branch: br.stdout.trim(),
-      sha: head.stdout.trim(),
-      dirty: st.stdout.split("\n").filter(Boolean).length,
+      sha,
+      ...(baseSha ? { baseSha } : {}),
+      dirty,
       diffStat: ds.stdout.split("\n").slice(-3).join("\n").trim(),
       changedFiles: names.stdout.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 60),
     };
@@ -351,6 +385,7 @@ export async function openRoom(input: OpenRoomInput): Promise<Room> {
 
   const now = new Date().toISOString();
   const hasSpec = resolved.participants.some((p) => p.seat === "spec");
+  const hasQa = resolved.participants.some((p) => p.seat === "qa");
   const initialStage: RoomStage = hasSpec ? "spec" : "dev";
   const cap = detectRepoDeliveryCapability(resolved.repoDir);
 
@@ -364,7 +399,7 @@ export async function openRoom(input: OpenRoomInput): Promise<Room> {
     stage: initialStage,
     status: "open",
     deliveryPolicy: "gated",
-    autoShipAfterQa: Boolean(input.autoShipAfterQa && cap.hasStageShip),
+    autoShipAfterQa: Boolean(input.autoShipAfterQa && cap.hasStageShip && hasQa),
     participants: resolved.participants,
     activeSeat: null,
     budget: {
@@ -388,6 +423,19 @@ export async function openRoom(input: OpenRoomInput): Promise<Room> {
     meta: { stage: initialStage },
   }, deps.dataRoot);
   emitRoomEvent({ type: "timeline", roomId: room.id, event: ev });
+
+  const missingNotices: string[] = [];
+  if (resolved.missingSpecRole) missingNotices.push("产品/需求席位（当前范围尚无匹配角色）");
+  if (resolved.missingQaRole) missingNotices.push(`独立只读 QA 验收席位（${qaVerifierRoleId(resolved.scope)} 尚未初始化）`);
+  if (missingNotices.length > 0) {
+    const warnEv = appendTimeline(room.id, {
+      type: "status_change",
+      actor: { kind: "system", name: "协作室" },
+      text: `未装配${missingNotices.join("、")}，已先按现有席位启动；可随时在页面顶部一键补齐或添加协作者。`,
+      meta: { stage: initialStage },
+    }, deps.dataRoot);
+    emitRoomEvent({ type: "timeline", roomId: room.id, event: warnEv });
+  }
 
   if (input.startImmediately !== false) {
     const firstSeat = room.participants.find((p) => p.seat === initialStage) ?? room.participants[0]!;
@@ -431,7 +479,7 @@ export async function upgradeTaskToRoom(
     };
     participants.unshift(devP);
   }
-  const head = await deps.gitHead(task.cwd);
+  const head = await deps.gitHead(task.cwd, task.startHead);
   devP.taskId = task.id;
   devP.sessionId = deps.sessionOf(task.id)?.id;
   devP.branch = head?.branch || task.branch;
@@ -441,6 +489,7 @@ export async function upgradeTaskToRoom(
 
   const now = new Date().toISOString();
   const cap = detectRepoDeliveryCapability(task.projectDir);
+  const hasQa = participants.some((p) => p.seat === "qa");
   const room: Room = {
     id: newRoomId(),
     title: (task.title || task.task || task.project).replace(/\s+/g, " ").trim().slice(0, 80),
@@ -451,9 +500,9 @@ export async function upgradeTaskToRoom(
     stage: "dev",
     status: task.status === "running" ? "running" : "waiting_human",
     deliveryPolicy: "gated",
-    autoShipAfterQa: Boolean(opts.autoShipAfterQa && cap.hasStageShip),
+    autoShipAfterQa: Boolean(opts.autoShipAfterQa && cap.hasStageShip && hasQa),
     participants,
-    activeSeat: "dev",
+    activeSeat: task.status === "running" ? "dev" : null,
     activeRoleId: devP.roleId,
     activeTaskId: task.id,
     budget: {
@@ -475,7 +524,8 @@ export async function upgradeTaskToRoom(
     writeDevHandoff(room.id, {
       branch: head.branch || task.branch || "",
       commitSha: head.sha,
-      baseSha: task.startHead,
+      baseSha: head.baseSha ?? task.startHead,
+      ...(head.aheadCount !== undefined ? { aheadCount: head.aheadCount } : {}),
       summary: `由单任务 ${task.id} 升级接入协作室`,
       changedFiles: head.changedFiles,
       diffStat: head.diffStat,
@@ -823,19 +873,22 @@ export async function handoffRole(
   if (targetP.seat === "qa") {
     const devP = room.participants.find((p) => p.seat === "dev");
     if (devP?.worktreeDir) {
-      const head = await deps.gitHead(devP.worktreeDir);
+      const devTask = devP.taskId ? deps.tasks().find((t) => t.id === devP.taskId) : undefined;
+      const prev = readBlackboard(room.id, deps.dataRoot).devHandoff;
+      const baseSha = devTask?.startHead || prev?.baseSha;
+      const head = await deps.gitHead(devP.worktreeDir, baseSha);
       if (head) {
-        const prev = readBlackboard(room.id, deps.dataRoot).devHandoff;
         if (head.dirty > 0 && !input.humanOverride) {
           throw new Error(`研发工作区还有 ${head.dirty} 个未提交文件，请先 git commit 再交棒给独立 QA 验收`);
         }
         writeDevHandoff(room.id, {
           branch: head.branch || devP.branch || prev?.branch || "",
           commitSha: head.sha,
-          baseSha: prev?.baseSha,
+          baseSha: head.baseSha ?? baseSha,
+          ...(head.aheadCount !== undefined ? { aheadCount: head.aheadCount } : {}),
           summary: prev?.summary || summary,
-          changedFiles: head.changedFiles.length ? head.changedFiles : (prev?.changedFiles ?? []),
-          diffStat: head.diffStat || prev?.diffStat,
+          changedFiles: head.changedFiles.length ? head.changedFiles : (head.aheadCount === 0 ? [] : (prev?.changedFiles ?? [])),
+          diffStat: head.diffStat || (head.aheadCount === 0 ? "" : prev?.diffStat),
           dirtyCount: head.dirty,
           verifyCmd: prev?.verifyCmd,
           verifyOk: prev?.verifyOk,
@@ -958,6 +1011,7 @@ export async function handleRoomDecisionChoice(
   kind: "plan" | "qa" | "halt",
   option: string,
 ): Promise<{ ok: boolean; msg: string }> {
+  if (!isRoomsLabEnabled()) return { ok: false, msg: labDisabledMessage("rooms") };
   const room = getRoom(roomId, deps.dataRoot);
   if (!room) return { ok: false, msg: `协作室 ${roomId} 不存在` };
 
@@ -1008,22 +1062,34 @@ export async function handleRoomDecisionChoice(
 
 export function updateRoomSettings(
   roomId: string,
-  patch: { autoShipAfterQa?: boolean; archived?: boolean; status?: Room["status"]; addRoleId?: string; addSeat?: RoomSeat },
+  patch: { autoShipAfterQa?: boolean; archived?: boolean; status?: Room["status"]; addRoleId?: string; addSeat?: RoomSeat; ensureQa?: boolean },
 ): Room {
   const cur = getRoom(roomId, deps.dataRoot);
   if (!cur) throw new Error(`找不到协作室 ${roomId}`);
   const cap = detectRepoDeliveryCapability(cur.repoDir);
-  const next = updateRoom(roomId, (r) => {
-    if (patch.autoShipAfterQa !== undefined) {
-      if (patch.autoShipAfterQa && !cap.hasStageShip) {
-        throw new Error("当前仓库未配置 scripts/stage.sh，不能开启「QA 通过后自动预发布上线」");
-      }
-      r.autoShipAfterQa = patch.autoShipAfterQa;
+
+  let ensuredQaRole: Role | undefined;
+  if (patch.ensureQa) {
+    const qaId = qaVerifierRoleId(cur.scope);
+    ensuredQaRole = deps.roles().find((x) => x.status === "active" && x.id === qaId);
+    if (!ensuredQaRole) {
+      const setup = applyRoomRolePresetSetup({ ensureQaScopes: [cur.scope] });
+      if (setup.errors.length > 0) throw new Error(`初始化 QA 角色失败：${setup.errors.join("；")}`);
+      ensuredQaRole = deps.roles().find((x) => x.status === "active" && x.id === qaId);
     }
-    if (patch.archived !== undefined) r.archived = patch.archived;
-    if (patch.status && ["open", "paused", "done", "waiting_human"].includes(patch.status)) {
-      r.status = patch.status;
-      if (patch.status === "done") r.stage = "done";
+    if (!ensuredQaRole) throw new Error(`初始化 QA 角色 ${qaId} 后未找到该角色`);
+  }
+
+  const next = updateRoom(roomId, (r) => {
+    if (ensuredQaRole && !r.participants.some((p) => p.seat === "qa" || p.roleId === ensuredQaRole!.id)) {
+      r.participants.push({
+        seat: "qa",
+        roleId: ensuredQaRole.id,
+        roleName: ensuredQaRole.name,
+        ...(ensuredQaRole.color ? { color: ensuredQaRole.color } : {}),
+        mode: "ro",
+        status: "idle",
+      });
     }
     if (patch.addRoleId) {
       const role = deps.roles().find((x) => x.status === "active" && x.id === patch.addRoleId);
@@ -1041,83 +1107,151 @@ export function updateRoomSettings(
         });
       }
     }
+    if (patch.autoShipAfterQa !== undefined) {
+      if (patch.autoShipAfterQa && !cap.hasStageShip) {
+        throw new Error("当前仓库未配置 scripts/stage.sh，不能开启「QA 通过后自动预发布上线」");
+      }
+      if (patch.autoShipAfterQa && !r.participants.some((p) => p.seat === "qa")) {
+        throw new Error("协作室尚未装配独立 QA 验收席位，不能开启「QA 通过后自动预发布上线」");
+      }
+      r.autoShipAfterQa = patch.autoShipAfterQa;
+    }
+    if (patch.archived !== undefined) r.archived = patch.archived;
+    if (patch.status && ["open", "paused", "done", "waiting_human"].includes(patch.status)) {
+      r.status = patch.status;
+      if (patch.status === "done") {
+        r.stage = "done";
+        r.activeSeat = null;
+      } else if (r.stage === "done") {
+        r.stage = r.participants.some((p) => p.seat === "dev") ? "dev" : "spec";
+      }
+    }
   }, deps.dataRoot);
+  if (ensuredQaRole) {
+    const ev = appendTimeline(next.id, {
+      type: "status_change",
+      actor: { kind: "system", name: "协作室" },
+      text: `已补齐独立验收席位：${ensuredQaRole.name}（只读）。`,
+      meta: { toSeat: "qa", toRoleId: ensuredQaRole.id, toRoleName: ensuredQaRole.name },
+    }, deps.dataRoot);
+    emitRoomEvent({ type: "timeline", roomId: next.id, event: ev });
+  }
   emitRoomEvent({ type: "status", roomId: next.id, stage: next.stage, status: next.status });
   return next;
 }
 
-/** 终端唤醒巡检：挂载在 daemon.ts onRunnerTurnTerminal，捕获已完成席位回报并推进待拍板态。 */
+const MAX_TIMELINE_REPORT = 4000;
+
+/** 终端唤醒巡检：挂载在 daemon.ts onRunnerTurnTerminal，捕获已完成席位回报并推进状态。
+ *  注意：即使 room.status 已因 request_delivery 切到 ready_to_deliver，只要仍有 participant.status === "running"，
+ *  仍须等其底层命令到达终态后补写最终答复、刷新黑板 dev-handoff 并将席位收口为 done（但保留 ready_to_deliver 状态）。 */
 export async function sweepRoomTurns(): Promise<number> {
   let touched = 0;
   for (const room of listRooms({ dataRoot: deps.dataRoot })) {
-    if (room.status !== "running" || !room.activeSeat || !room.activeTaskId) continue;
-    const seat = room.participants.find((p) => p.seat === room.activeSeat && p.taskId === room.activeTaskId);
-    if (!seat || !seat.taskId) continue;
-    const sessionId = seat.sessionId || deps.sessionOf(seat.taskId)?.id;
-    if (!sessionId) continue;
-    const cmds = deps.commands(sessionId);
-    const cmd = seat.lastCommandId ? cmds.find((c) => c.commandId === seat.lastCommandId) : cmds.at(-1);
-    if (!cmd || !cmd.terminal) continue;
+    const runningSeats = room.participants.filter((p) => p.status === "running" && !!p.taskId);
+    if (!runningSeats.length) continue;
 
-    touched++;
-    let ok = !cmd.errorCode && cmd.disposition !== "rejected";
-    let report = "";
-    try {
-      const rep = await deps.commandReport(seat.taskId, cmd);
-      ok = rep.ok;
-      report = rep.report.trim();
-    } catch { /* 容错 */ }
+    for (const seat of runningSeats) {
+      if (!seat.taskId) continue;
+      const sessionId = seat.sessionId || deps.sessionOf(seat.taskId)?.id;
+      if (!sessionId) continue;
+      const cmds = deps.commands(sessionId);
+      const cmd = seat.lastCommandId ? cmds.find((c) => c.commandId === seat.lastCommandId) : cmds.at(-1);
+      if (!cmd || !cmd.terminal) continue;
 
-    // 若该轮模型没自己调 room_post，自动把最终答复写入时间线，避免沉默失联
-    const timeline = readTimeline(room.id, { limit: 15, dataRoot: deps.dataRoot });
-    const alreadyPosted = timeline.some((e) => e.meta?.taskId === seat.taskId && e.ts >= (seat.lastTurnAt || ""));
-    if (!alreadyPosted) {
-      const ev = appendTimeline(room.id, {
-        type: "role_reply",
-        actor: { kind: "role", roleId: seat.roleId, name: seat.roleName, seat: seat.seat, color: seat.color },
-        text: report ? report.slice(0, 1200) : (ok ? "本轮已完成，等待下一步指令。" : `本轮执行异常结束（${cmd.errorCode || cmd.disposition || "failed"}）。`),
-        meta: { taskId: seat.taskId, commandId: cmd.commandId },
-      }, deps.dataRoot);
-      emitRoomEvent({ type: "timeline", roomId: room.id, event: ev });
-    }
+      touched++;
+      let ok = !cmd.errorCode && cmd.disposition !== "rejected";
+      let report = "";
+      try {
+        const rep = await deps.commandReport(seat.taskId, cmd);
+        ok = rep.ok;
+        report = rep.report.trim();
+      } catch { /* 容错 */ }
 
-    // dev 结束时顺手刷新 git 状态到 dev-handoff.json
-    if (seat.seat === "dev" && seat.worktreeDir) {
-      const head = await deps.gitHead(seat.worktreeDir);
-      if (head) {
-        const prev = readBlackboard(room.id, deps.dataRoot).devHandoff;
-        writeDevHandoff(room.id, {
-          branch: head.branch || seat.branch || prev?.branch || "",
-          commitSha: head.sha,
-          baseSha: prev?.baseSha,
-          summary: prev?.summary || report.slice(0, 300) || "本轮代码改动完成",
-          changedFiles: head.changedFiles.length ? head.changedFiles : (prev?.changedFiles ?? []),
-          diffStat: head.diffStat || prev?.diffStat,
-          dirtyCount: head.dirty,
-          verifyCmd: prev?.verifyCmd,
-          verifyOk: prev?.verifyOk,
-          verifyOutput: prev?.verifyOutput,
-          knownRisks: prev?.knownRisks,
-          updatedAt: new Date().toISOString(),
-          byRoleId: seat.roleId,
-          taskId: seat.taskId,
+      // 若该轮模型没自己调 room_post，自动把最终答复写入时间线（只认 role_reply/artifact_update，不被 delivery_card 误判）
+      const timeline = readTimeline(room.id, { limit: 25, dataRoot: deps.dataRoot });
+      const alreadyPosted = timeline.some(
+        (e) =>
+          (e.type === "role_reply" || e.type === "artifact_update")
+          && e.actor.kind === "role"
+          && e.meta?.taskId === seat.taskId
+          && e.ts >= (seat.lastTurnAt || ""),
+      );
+      if (!alreadyPosted) {
+        const truncated = report.length > MAX_TIMELINE_REPORT;
+        const body = report
+          ? (truncated ? `${report.slice(0, MAX_TIMELINE_REPORT).trimEnd()}\n\n…（回复较长，已节选前 ${MAX_TIMELINE_REPORT} 字）` : report)
+          : (ok ? "本轮已完成，等待下一步指令。" : `本轮执行异常结束（${cmd.errorCode || cmd.disposition || "failed"}）。`);
+        const ev = appendTimeline(room.id, {
+          type: "role_reply",
+          actor: { kind: "role", roleId: seat.roleId, name: seat.roleName, seat: seat.seat, color: seat.color },
+          text: body,
+          meta: { taskId: seat.taskId, commandId: cmd.commandId, ...(truncated ? { truncated: true } : {}) },
         }, deps.dataRoot);
+        emitRoomEvent({ type: "timeline", roomId: room.id, event: ev });
       }
+
+      // dev 结束时按任务基线刷新 git 状态到 dev-handoff.json（零提交时不误报 master 前一条提交）
+      let latestCommitSha: string | undefined;
+      let latestBranch: string | undefined;
+      if (seat.seat === "dev" && seat.worktreeDir) {
+        const devTask = deps.tasks().find((t) => t.id === seat.taskId);
+        const prev = readBlackboard(room.id, deps.dataRoot).devHandoff;
+        const baseSha = devTask?.startHead || prev?.baseSha;
+        const head = await deps.gitHead(seat.worktreeDir, baseSha);
+        if (head) {
+          latestCommitSha = head.sha;
+          latestBranch = head.branch || seat.branch || prev?.branch || "";
+          writeDevHandoff(room.id, {
+            branch: latestBranch,
+            commitSha: head.sha,
+            baseSha: head.baseSha ?? baseSha,
+            ...(head.aheadCount !== undefined ? { aheadCount: head.aheadCount } : {}),
+            summary: prev?.summary || report.slice(0, 300) || "本轮工作完成",
+            changedFiles: head.changedFiles.length ? head.changedFiles : (head.aheadCount === 0 ? [] : (prev?.changedFiles ?? [])),
+            diffStat: head.diffStat || (head.aheadCount === 0 ? "" : prev?.diffStat),
+            dirtyCount: head.dirty,
+            verifyCmd: prev?.verifyCmd,
+            verifyOk: prev?.verifyOk,
+            verifyOutput: prev?.verifyOutput,
+            knownRisks: prev?.knownRisks,
+            updatedAt: new Date().toISOString(),
+            byRoleId: seat.roleId,
+            taskId: seat.taskId,
+          }, deps.dataRoot);
+          emitRoomEvent({ type: "blackboard", roomId: room.id });
+        }
+      }
+
+      // 重新读取房间：若模型中途通过 room_handoff 把同一席位发起了新命令，不覆盖新命令状态；
+      // 若 room.status 仍是 running，则收口为 waiting_human；若已因 request_delivery 切为 ready_to_deliver，保留之但仍清席位 running 态。
+      const latest = getRoom(room.id, deps.dataRoot);
+      if (!latest) continue;
+      const freshP = latest.participants.find((x) => x.seat === seat.seat && x.roleId === seat.roleId);
+      if (!freshP || freshP.status !== "running") continue;
+      if (freshP.lastCommandId && seat.lastCommandId && freshP.lastCommandId !== seat.lastCommandId) continue;
+
+      const updated = updateRoom(room.id, (r) => {
+        const p = r.participants.find((x) => x.seat === seat.seat && x.roleId === seat.roleId);
+        if (p) {
+          p.status = ok ? "done" : "failed";
+          if (latestCommitSha) p.commitSha = latestCommitSha;
+          if (latestBranch) p.branch = latestBranch;
+        }
+        const isCurrentActive = r.activeSeat === seat.seat && (!r.activeTaskId || r.activeTaskId === seat.taskId);
+        if (isCurrentActive) {
+          r.activeSeat = null;
+        }
+        if (r.status === "running" && isCurrentActive) {
+          r.status = "waiting_human";
+          if (!ok) r.lastError = `席位「${seat.roleName}」本轮执行异常结束`;
+        }
+        if (report && (!r.summary || r.status === "waiting_human")) {
+          r.summary = report.slice(0, 180);
+        }
+      }, deps.dataRoot);
+      emitRoomEvent({ type: "status", roomId: updated.id, stage: updated.stage, status: updated.status });
     }
-
-    // 注意：若该轮模型已经通过 room_handoff 切走了 activeSeat，此处不要覆盖新状态
-    const latest = getRoom(room.id, deps.dataRoot);
-    if (!latest || latest.activeTaskId !== seat.taskId || latest.activeCommandId !== seat.lastCommandId) continue;
-
-    const updated = updateRoom(room.id, (r) => {
-      const p = r.participants.find((x) => x.seat === seat.seat && x.roleId === seat.roleId);
-      if (p) p.status = ok ? "done" : "failed";
-      r.activeSeat = null;
-      r.status = "waiting_human";
-      if (!ok) r.lastError = `席位「${seat.roleName}」本轮执行异常结束`;
-      if (report) r.summary = report.slice(0, 180);
-    }, deps.dataRoot);
-    emitRoomEvent({ type: "status", roomId: updated.id, stage: updated.stage, status: updated.status });
   }
   return touched;
 }

@@ -2,6 +2,13 @@
 
 All notable public changes to Ownward are documented here.
 
+## [4.8.0] — 2026-12-07
+
+- **Non-intrusive silent auto-updates across macOS, Web, Android & iOS**: added zero-dependency background `.zip` pre-downloading with SHA-256 and code-signature checks plus atomic `.app` swap on restart or quit for macOS Desktop; added a subtle sidebar update pill/popover with running-task guard and live daemon build refresh notice in Web; added 12-hour throttled background checks, unmetered Wi-Fi APK pre-download (Android), one-time 5s bottom pills, More-tab badges/inline cards, and per-build dismiss across Android and iOS; and updated release workflows and GitHub Pages feeds (`site/macos.json`, `site/android.json`) with package size and self-update metadata.
+- **Mobile & narrow-Web collaborative subtasks**: added nested collaborative subtask hierarchy in Android, iOS, and narrow-screen Web work lists along with a direct collaboration jump bar in task detail views.
+- **Operational Insights, Labs switches & share visibility paths**: added the Operational Insights dashboard and merged Settings status & usage into System Status; added Settings **Labs** switches gating experimental collaboration rooms off by default; and separated share URLs into unauthenticated `/share/link/<token>` and token-gated `/share/auth/<token>` routes with clear restricted-access prompts.
+- **Cross-platform polish & reliability**: unified centered paper-ink dialogs and configuration diff review layouts in Web; replaced generic default reasoning-effort labels with real per-engine effort identifiers across Web, iOS, and Android; prevented benign Codex tool-routing stderr from being misreported as turn failures; and hardened install-lock recovery and detached `launchd` delivery execution.
+
 ## [4.7.0] — 2026-12-06
 
 - **Unified Shiba brand icon across sharing, website, favicons & clients**: replaced the legacy blue-chevron logo on Web conversation share cards with the Shiba shopkeeper icon, added `favicon.ico`, `apple-touch-icon.png`, and `192`/`512` PWA PNG icons, injected Shiba favicon and OpenGraph/Twitter preview metadata into hosted `/share/<token>` HTML pages and server utility pages (with public static icon serving in remote mode), updated the project website (`site/`) wordmark and social preview card, refreshed README screenshots, and aligned remaining assistant avatars across Web, iOS, and Android.

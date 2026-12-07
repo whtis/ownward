@@ -1,7 +1,10 @@
 package ai.ownward.app.ui
 
 import ai.ownward.app.data.AppJson
+import ai.ownward.app.data.CollaborationNode
+import ai.ownward.app.data.CollaborationView
 import ai.ownward.app.data.DevMsg
+import ai.ownward.app.data.WorkCollaboration
 import ai.ownward.app.data.WorkItem
 import ai.ownward.app.data.WorkItemsPayload
 import ai.ownward.app.data.WorkLinks
@@ -201,5 +204,71 @@ class WorkModelTest {
         assertEquals(2, out[0].count)
         assertEquals("a3", out[1].item.id)
         assertEquals(1, out[1].count)
+    }
+
+    @Test fun `V4 合一事项页协作子任务挂载与详情条摘要（SELF md 规则 12 共享表）`() {
+        val cDone = WorkCollaboration("p-done-unread", total = 2, reported = 1)
+        val pDoneUnread = item("p-done-unread", "done", seen = false, lastAt = 9000).copy(collaboration = cDone)
+        val subDoneUnread = item("c-done-unread", "done", seen = false, lastAt = 8500, who = WorkWho(roleName = "public Owner", project = "public")).copy(collaboration = cDone)
+
+        val cRun = WorkCollaboration("p-run", total = 3, running = 1, reported = 2)
+        val pRun = item("p-run", "running", lastAt = 8000).copy(collaboration = cRun)
+        val subRunUnread = item("c-run-unread", "done", seen = false, lastAt = 7500).copy(collaboration = cRun)
+        val subRunSeen = item("c-run-seen", "done", seen = true, lastAt = 7000).copy(collaboration = cRun)
+
+        val cOrphan = WorkCollaboration("p-seen", total = 2, reported = 1)
+        val pSeen = item("p-seen", "done", seen = true, lastAt = 5000).copy(collaboration = cOrphan)
+        val subStillUnread = item("c-still-unread", "done", seen = false, lastAt = 5500).copy(collaboration = cOrphan)
+
+        val cHist = WorkCollaboration("p-hist", total = 2, reported = 1)
+        val pHist = item("p-hist", "done", seen = true, lastAt = 4000).copy(collaboration = cHist)
+        val subHist = item("c-hist", "done", seen = true, lastAt = 3500).copy(collaboration = cHist)
+
+        val cWait = WorkCollaboration("p-wait", total = 2, needsAttention = 2)
+        val pWait = item("p-wait", "needs-you", pending = 1, reason = "待批准", lastAt = 9500).copy(collaboration = cWait)
+        val subWait = item("c-wait", "needs-you", pending = 1, reason = "待批准", lastAt = 9400).copy(collaboration = cWait)
+
+        val sections = v4WorkSections(
+            listOf(pDoneUnread, subDoneUnread, pRun, subRunUnread, subRunSeen, pSeen, subStillUnread, pHist, subHist, pWait, subWait),
+            source = WorkSourceFilter.HAND,
+        )
+
+        val needs = sections.single { it.key == "needs-you" }
+        assertEquals(listOf("p-wait", "c-wait"), needs.items.map { it.id })
+
+        val running = sections.single { it.key == "running" }
+        assertEquals(listOf("p-run"), running.items.map { it.id })
+        assertEquals(listOf("c-run-unread", "c-run-seen"), running.childrenByRoot["p-run"]?.map { it.id })
+        assertTrue(hasActiveSubtask(running.childrenByRoot["p-run"]!!))
+        assertEquals(emptyList<String>(), unseenDone(running))
+
+        val done = sections.single { it.key == "done" }
+        assertEquals(listOf("p-done-unread", "c-still-unread"), done.items.map { it.id })
+        assertEquals(listOf("c-done-unread"), done.childrenByRoot["p-done-unread"]?.map { it.id })
+        assertEquals(listOf("p-seen", "p-hist"), done.seen.map { it.id })
+        assertEquals(null, done.childrenByRoot["p-seen"])
+        assertEquals(listOf("c-hist"), done.childrenByRoot["p-hist"]?.map { it.id })
+        assertTrue(hasActiveSubtask(done.childrenByRoot["p-done-unread"]!!))
+        assertEquals(false, hasActiveSubtask(done.childrenByRoot["p-hist"]!!))
+        assertTrue(hasActiveSubtask(done.childrenByRoot["p-hist"]!!, "c-hist"))
+        assertEquals(listOf("p-done-unread", "c-still-unread", "c-done-unread"), unseenDone(done))
+
+        val filtered = v4WorkSections(listOf(pDoneUnread, subDoneUnread), source = WorkSourceFilter.HAND, role = "public Owner")
+        assertEquals(listOf("c-done-unread"), filtered.flatMap { it.items }.map { it.id })
+        assertTrue(filtered.single().childrenByRoot.isEmpty())
+
+        val view = CollaborationView(
+            rootTaskId = "root",
+            nodes = listOf(
+                CollaborationNode(id = "root", taskId = "root", depth = 0, title = "调研多角色协作方案", roleName = "ownward Owner", purpose = "work", state = "ended"),
+                CollaborationNode(id = "sub-1", taskId = "sub-1", parentTaskId = "root", depth = 1, title = "设计运行洞察看板方案", roleName = "public Owner", purpose = "research", state = "reported"),
+            ),
+            reported = 1,
+        )
+        assertEquals("1 项已回报", collabSummaryText(view))
+        assertEquals(listOf("sub-1"), collabQuickNodes(view, "root").map { it.taskId })
+        assertEquals(listOf("root"), collabQuickNodes(view, "sub-1").map { it.taskId })
+        assertTrue(isSafeGithubPrUrl("https://github.com/whtis/ownward/pull/1"))
+        assertEquals(false, isSafeGithubPrUrl("javascript:alert(1)"))
     }
 }

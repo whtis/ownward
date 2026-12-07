@@ -506,6 +506,8 @@ class OwnwardClient(
                     downloadUrl = pub.downloadUrl.ifBlank { srv.downloadUrl },
                     sha256 = pub.sha256.ifBlank { srv.sha256 },
                     notes = pub.notes.ifBlank { srv.notes },
+                    sizeBytes = if (pub.sizeBytes > 0L) pub.sizeBytes else srv.sizeBytes,
+                    minRequiredBuild = maxOf(pub.minRequiredBuild, srv.minRequiredBuild),
                     forceUpdate = pub.forceUpdate || srv.forceUpdate,
                     daemonFallbackAvailable = true,
                 )
@@ -520,7 +522,12 @@ class OwnwardClient(
         }
     }
 
-    private fun downloadAndVerifyApk(request: Request, dest: java.io.File, expectedSha256: String) {
+    private fun downloadAndVerifyApk(
+        request: Request,
+        dest: java.io.File,
+        expectedSha256: String,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ) {
         val parent = dest.parentFile ?: java.io.File(".")
         parent.mkdirs()
         val part = java.io.File(parent, dest.name + ".part")
@@ -530,7 +537,26 @@ class OwnwardClient(
                     throw ApiException(resp.code, tr("下载失败 HTTP ${resp.code}", "Download failed: HTTP ${resp.code}"))
                 }
                 val body = resp.body ?: throw IOException(tr("下载内容为空", "Empty download response"))
-                part.outputStream().use { out -> body.byteStream().copyTo(out) }
+                val total = body.contentLength()
+                var downloaded = 0L
+                var lastReportMs = 0L
+                val buf = ByteArray(32 * 1024)
+                part.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (onProgress != null && (now - lastReportMs >= 120L || (total > 0L && downloaded >= total))) {
+                                lastReportMs = now
+                                onProgress(downloaded, total)
+                            }
+                        }
+                    }
+                }
+                onProgress?.invoke(downloaded, total)
             }
             val expected = expectedSha256.trim()
             if (expected.isNotEmpty()) {
@@ -559,16 +585,17 @@ class OwnwardClient(
         downloadUrl: String? = null,
         fallbackToDaemon: Boolean = false,
         expectedSha256: String = "",
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         val primaryUrl = downloadUrl?.trim().orEmpty()
         if (primaryUrl.isNotEmpty()) {
             val primaryAttempt = runCatching {
-                downloadAndVerifyApk(Request.Builder().url(primaryUrl).build(), dest, expectedSha256)
+                downloadAndVerifyApk(Request.Builder().url(primaryUrl).build(), dest, expectedSha256, onProgress)
             }
             if (primaryAttempt.isSuccess) return@withContext
             if (!fallbackToDaemon) throw primaryAttempt.exceptionOrNull()!!
         }
-        downloadAndVerifyApk(req("/app/ownward.apk").build(), dest, expectedSha256)
+        downloadAndVerifyApk(req("/app/ownward.apk").build(), dest, expectedSha256, onProgress)
     }
 
     companion object { private const val PUBLIC_RELEASE_URL = "https://whtis.github.io/ownward/android.json" }

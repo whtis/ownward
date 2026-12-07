@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -19,7 +19,14 @@ function fixture(scenario: string) {
   tool("launchctl", `echo "$*" >> "$TEST_ROOT/launchctl.log"; n=$(($(cat "$TEST_ROOT/launch-count" 2>/dev/null || echo 0)+1)); echo "$n" > "$TEST_ROOT/launch-count"; if [ "$SCENARIO" = enable ] && [ "$1" = enable ] && [ ! -f "$TEST_ROOT/enable-failed" ]; then touch "$TEST_ROOT/enable-failed"; exit 1; fi; if [ "$SCENARIO" = bootstrap ] && [ "$1" = bootstrap ] && [ ! -f "$TEST_ROOT/bootstrap-failed" ]; then c=$(cat "$TEST_ROOT/bootstrap-count" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$TEST_ROOT/bootstrap-count"; if [ "$c" -le 5 ]; then [ "$c" -eq 5 ] && touch "$TEST_ROOT/bootstrap-failed"; exit 1; fi; fi; exit 0`);
   tool("bun", `if [ "$1" = -e ] || [ "$1" = src/runner/build-identity.ts ]; then exec "$REAL_BUN" "$@"; fi
 echo "$*" >> "$TEST_ROOT/health-args"
-[ "$SCENARIO" = concurrent ] && [ ! -f "$TEST_ROOT/concurrent-held" ] && { touch "$TEST_ROOT/concurrent-held"; /bin/sleep 0.4; }
+[ -n "\${RUNNER_INSTALLER_TAG:-}" ] && echo "$RUNNER_INSTALLER_TAG" >> "$TEST_ROOT/health-callers"
+if [ "$SCENARIO" = concurrent ] && mkdir "$TEST_ROOT/concurrent-held" 2>/dev/null; then
+  i=0
+  while [ ! -f "$TEST_ROOT/release-winner" ] && [ "$i" -lt 250 ]; do
+    /bin/sleep 0.02
+    i=$((i+1))
+  done
+fi
 if [ "\${2:-}" = --quiesce-control-only ]; then touch "$TEST_ROOT/draining" "$TEST_ROOT/quiesced-once"; echo '{"ok":true,"control":"quiesce"}'; exit 0; fi
 if [ "\${2:-}" = --resume-control-only ]; then [ "$SCENARIO" = resumefail ] && { echo 'resume rpc failed' >&2; exit 1; }; rm -f "$TEST_ROOT/draining"; echo '{"ok":true,"control":"resume"}'; exit 0; fi
 c=$(($(cat "$TEST_ROOT/health-count" 2>/dev/null || echo 0)+1)); echo "$c" > "$TEST_ROOT/health-count"; old=false; grep -Eq 'OLD|old-build-id' "$HOME/Library/LaunchAgents/ai.ownward.v4.runner.plist" 2>/dev/null && old=true; if $old; then build=old; else build=$("$REAL_BUN" src/runner/build-identity.ts "$TEST_ROOT"); fi; draining=false; [ -f "$TEST_ROOT/draining" ] && draining=true
@@ -28,7 +35,43 @@ case "$SCENARIO" in newprovider) if $old && printf '%s' "$*" | grep -q -- --requ
   return { root, home, bin, plist, scenario };
 }
 async function run(scenario: string) { const f = fixture(scenario), args = ["bash", "launchd/install-runner.sh", ...(scenario === "repair" ? ["--repair", "CONFIRM_NO_ACTIVE_RUNNER"] : [])], proc = Bun.spawn(args, { cwd: f.root, env: { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT:join(f.root,"data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: scenario, OWNWARD_LANG: "en" }, stdout: "pipe", stderr: "pipe" }); const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]); return { ...f, code, output: out + err, plistPath: f.plist, plist: readFileSync(f.plist, "utf8") }; }
-async function concurrent() { const f = fixture("concurrent"), stale = join(f.home, "Library", "LaunchAgents", ".ai.ownward.v4.runner.install.lock"); mkdirSync(stale); writeFileSync(join(stale, "owner"), "pid=99999999\n"); const env = { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT:join(f.root,"data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "concurrent" }, spawn = () => Bun.spawn(["bash", "launchd/install-runner.sh"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" }), a = spawn(), b = spawn(); return { codes: await Promise.all([a.exited, b.exited]), health: Number(readFileSync(join(f.root, "health-count"), "utf8")) }; }
+async function concurrent(opts?: { slowFindAba?: boolean }) {
+  const f = fixture("concurrent"), stale = join(f.home, "Library", "LaunchAgents", ".ai.ownward.v4.runner.install.lock");
+  mkdirSync(stale); writeFileSync(join(stale, "owner"), "pid=99999999\n");
+  const findEntered = join(f.root, "find-entered");
+  if (opts?.slowFindAba) {
+    const findShim = join(f.bin, "find");
+    writeFileSync(findShim, '#!/bin/bash\nout=$(/usr/bin/find "$@")\nif [ "${SLOW_FIND:-0}" = 1 ]; then touch "$TEST_ROOT/find-entered"; /bin/sleep 0.15; fi\nprintf "%s\\n" "$out"\n');
+    chmodSync(findShim, 0o755);
+  }
+  const baseEnv = { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT: join(f.root, "data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "concurrent", OWNWARD_LANG: "en" };
+  const spawn = (tag: string, extra?: Record<string, string>) => Bun.spawn(["bash", "launchd/install-runner.sh"], { cwd: f.root, env: { ...baseEnv, RUNNER_INSTALLER_TAG: tag, ...extra }, stdout: "pipe", stderr: "pipe" });
+  let a: ReturnType<typeof spawn>, b: ReturnType<typeof spawn>;
+  if (opts?.slowFindAba) {
+    // 让 A 在通过 old_pid/find 校验后暂停在窗口内，再拉起不延迟的 B：无 lockf 串行时 B 会先恢复锁，A 醒来后 mv 窃走 B 的活锁。
+    a = spawn("A", { SLOW_FIND: "1" });
+    const deadline = Date.now() + 5000;
+    while (!existsSync(findEntered) && Date.now() < deadline) await Bun.sleep(10);
+    expect(existsSync(findEntered), "A should enter stale-lock find before spawning B").toBe(true);
+    b = spawn("B", { SLOW_FIND: "0" });
+  } else {
+    a = spawn("A"); b = spawn("B");
+  }
+  // 任一进程先退（通常是拿到 75 的竞争失败方）立刻放行持锁者，避免依赖固定墙钟 sleep 在繁忙 CI 上假红。
+  void Promise.race([a.exited, b.exited]).then(() => writeFileSync(join(f.root, "release-winner"), "1"));
+  const [ca, cb, oa, ea, ob, eb] = await Promise.all([a.exited, b.exited, new Response(a.stdout).text(), new Response(a.stderr).text(), new Response(b.stdout).text(), new Response(b.stderr).text()]);
+  const callers = existsSync(join(f.root, "health-callers")) ? readFileSync(join(f.root, "health-callers"), "utf8").trim().split("\n").filter(Boolean) : [];
+  return {
+    root: f.root,
+    home: f.home,
+    lockPath: stale,
+    guardPath: join(f.home, "Library", "LaunchAgents", ".ai.ownward.v4.runner.install.guard"),
+    codes: [ca, cb],
+    health: existsSync(join(f.root, "health-count")) ? Number(readFileSync(join(f.root, "health-count"), "utf8")) : 0,
+    uniqueCallers: new Set(callers),
+    detail: `codes=[${ca},${cb}] callers=${JSON.stringify([...new Set(callers)])}\nA: ${(oa + ea).trim()}\nB: ${(ob + eb).trim()}`,
+  };
+}
 
 describe("Runner installer transactional failures", () => {
   test("first install validates the new build identity", async () => { const r = await run("first"); expect(r.code, r.output).toBe(0); expect(r.plist).not.toBe("OLD\n"); });
@@ -89,5 +132,44 @@ describe("Runner installer transactional failures", () => {
   test("drain timeout resumes the old Runner before returning", async () => { const r = await run("timeout"); expect(r.code).toBe(75); expect(r.plist).toBe("OLD\n"); expect(readFileSync(join(r.root, "health-args"), "utf8")).toContain("--resume"); },10_000);
   test("resume RPC failure is fatal and diagnosed as failed recovery", async () => { const r = await run("resumefail"); expect(r.code).toBe(70); expect(r.output).toContain("failed to resume previous Runner"); },10_000);
   test("schema failure after quiesce automatically resumes the previous Runner", async () => { const r = await run("schema_after_quiesce"); expect(r.code).toBe(65); const calls = readFileSync(join(r.root, "health-args"), "utf8"); expect(calls).toContain("--quiesce-control-only"); expect(calls).toContain("--resume-control-only"); expect(() => readFileSync(join(r.root, "draining"))).toThrow(); },10_000);
-  test("two concurrent stale-lock recoverers allow at most one past health/quiesce", async () => { const r = await concurrent(); expect(r.codes.filter((c) => c === 0)).toHaveLength(1); expect(r.codes.filter((c) => c === 75)).toHaveLength(1); expect(r.health).toBeGreaterThan(0); });
+  test("two concurrent stale-lock recoverers allow at most one past health/quiesce", async () => {
+    const r = await concurrent();
+    expect(r.codes.filter((c) => c === 0), r.detail).toHaveLength(1);
+    expect(r.codes.filter((c) => c === 75), r.detail).toHaveLength(1);
+    expect(r.uniqueCallers.size, r.detail).toBe(1);
+    expect(r.health, r.detail).toBeGreaterThan(0);
+    expect(existsSync(r.lockPath), r.detail).toBe(false);
+    expect(statSync(r.guardPath).mode & 0o777).toBe(0o600);
+  }, 15_000);
+  test("stale-lock recovery serializes slow find without ABA lock stealing", async () => {
+    const r = await concurrent({ slowFindAba: true });
+    expect(r.codes.filter((c) => c === 0), r.detail).toHaveLength(1);
+    expect(r.codes.filter((c) => c === 75), r.detail).toHaveLength(1);
+    expect(r.uniqueCallers.size, r.detail).toBe(1);
+    expect(r.health, r.detail).toBeGreaterThan(0);
+    expect(existsSync(r.lockPath), r.detail).toBe(false);
+  }, 15_000);
+  test("lock safety refuses live owner, invalid owner, and unexpected lock contents without deleting lock", async () => {
+    for (const kind of ["live", "invalid", "unexpected"] as const) {
+      const f = fixture("success");
+      const lock = join(f.home, "Library", "LaunchAgents", ".ai.ownward.v4.runner.install.lock");
+      mkdirSync(lock);
+      if (kind === "live") writeFileSync(join(lock, "owner"), `pid=${process.pid}\n`);
+      if (kind === "invalid") writeFileSync(join(lock, "owner"), "pid=not-a-pid\n");
+      if (kind === "unexpected") {
+        writeFileSync(join(lock, "owner"), "pid=99999999\n");
+        writeFileSync(join(lock, "extra"), "keep\n");
+      }
+      const proc = Bun.spawn(["bash", "launchd/install-runner.sh"], {
+        cwd: f.root,
+        env: { ...process.env, HOME: f.home, PATH: `${f.bin}:/usr/bin:/bin`, OWNWARD_DATA_ROOT: join(f.root, "data"), OWNWARD_BUN: join(f.bin, "bun"), REAL_BUN: process.execPath, TEST_ROOT: f.root, SCENARIO: "success", OWNWARD_LANG: "en" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      expect(code, `${kind}: ${out + err}`).toBe(75);
+      expect(existsSync(lock), `${kind}: lock should remain intact`).toBe(true);
+      expect(existsSync(join(f.root, "health-args")), `${kind}: should not reach health`).toBe(false);
+    }
+  });
 });

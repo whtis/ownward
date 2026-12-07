@@ -1,6 +1,7 @@
 // Ownward 外部可访问静态 HTML 分享托管：
 // 非项目类产物（调研报告、数据对比、专题分析、复盘简报等）统一落盘到 ~/.ownward/share/（可配置），
-// 对外暴露不可猜测的高熵随机链接 https://<workbenchUrl>/share/<token>，并强制沙箱 CSP 隔离同源 Cookie。
+// 按可见性暴露高熵随机链接：免登 `/share/link/<token>`、需令牌 `/share/auth/<token>`（向下兼容旧 `/share/<token>`），
+// 并强制沙箱 CSP 隔离同源 Cookie。
 import { randomBytes } from "crypto";
 import {
   copyFileSync,
@@ -23,6 +24,15 @@ import { isStrictlyWithin } from "./path-within.ts";
 import { cfg, ensureDir, expandHome, log, workbenchUrl } from "./util.ts";
 
 export type ShareVisibility = "link" | "auth";
+export type ShareRouteMode = ShareVisibility | "legacy";
+
+export interface ParsedShareRoute {
+  mode: ShareRouteMode;
+  token: string;
+  subPath: string | undefined;
+  hasTrailingSlash: boolean;
+  basePath: string;
+}
 
 export interface ShareEntry {
   token: string;
@@ -31,6 +41,7 @@ export interface ShareEntry {
   relDir: string;
   entry: string;
   visibility: ShareVisibility;
+  isDir?: boolean;
   roleId?: string;
   taskId?: string;
   createdAt: string;
@@ -59,15 +70,68 @@ export interface PublishShareResult {
   entry: ShareEntry;
   url: string;
   localPath: string;
+  visibilityLabel: string;
 }
 
 export type ResolveShareResult =
   | { kind: "file"; bin: Uint8Array; mime: string; isHtml: boolean; entry: ShareEntry; csp?: string }
-  | { kind: "auth-required"; entry: ShareEntry }
+  | { kind: "redirect"; location: string; reason: "trailing-slash" | "visibility-mismatch"; entry: ShareEntry }
+  | { kind: "auth-required"; entry?: ShareEntry; canonicalPath?: string }
   | { kind: "expired"; entry: ShareEntry }
   | { kind: "not-found" };
 
 export const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{20,64}$/;
+export const SHARE_AUTH_REQUIRED_TEXT = "这是一份受限分享，需要 Ownward 令牌/登录后访问";
+const SHARE_TYPED_ROUTE_RE = /^\/share\/(link|auth)\/([A-Za-z0-9_-]{20,64})(?:\/(.*))?$/;
+const SHARE_LEGACY_ROUTE_RE = /^\/share\/([A-Za-z0-9_-]{20,64})(?:\/(.*))?$/;
+
+export function normalizeShareVisibility(v: unknown): ShareVisibility {
+  // 任何未知/损坏值一律 fail-closed 按 auth 处理，绝不意外放开免登访问
+  return v === "link" ? "link" : "auth";
+}
+
+export function sharePathFor(visibility: ShareVisibility, token: string): string {
+  return `/share/${visibility === "link" ? "link" : "auth"}/${token}`;
+}
+
+export function shareVisibilityLabel(visibility: ShareVisibility): string {
+  return visibility === "auth" ? "需令牌" : "免登";
+}
+
+export function shareVisibilityHint(visibility: ShareVisibility): string {
+  return visibility === "auth"
+    ? "需 Ownward 令牌/登录后访问（不可免登外发）"
+    : "持链免登可访问（可直接外发）";
+}
+
+export function parseShareRoutePath(pathname: string): ParsedShareRoute | null {
+  const typed = pathname.match(SHARE_TYPED_ROUTE_RE);
+  if (typed) {
+    const mode = typed[1] as ShareVisibility;
+    const token = typed[2]!;
+    const subPath = typed[3];
+    return {
+      mode,
+      token,
+      subPath,
+      hasTrailingSlash: subPath !== undefined && (subPath === "" || subPath.endsWith("/")),
+      basePath: `/share/${mode}/${token}`,
+    };
+  }
+  const legacy = pathname.match(SHARE_LEGACY_ROUTE_RE);
+  if (legacy) {
+    const token = legacy[1]!;
+    const subPath = legacy[2];
+    return {
+      mode: "legacy",
+      token,
+      subPath,
+      hasTrailingSlash: subPath !== undefined && (subPath === "" || subPath.endsWith("/")),
+      basePath: `/share/${token}`,
+    };
+  }
+  return null;
+}
 const MAX_SINGLE_HTML_BYTES = 20 * 1024 * 1024;
 const MAX_DIR_TOTAL_BYTES = 30 * 1024 * 1024;
 const MAX_DIR_FILES = 100;
@@ -241,6 +305,11 @@ export function buildShareHtmlCsp(shareAssetPrefix?: string): string {
   ].join("; ");
 }
 
+/** 独立打开 SVG 子资源时的只读沙箱 CSP（禁脚本、无 allow-same-origin）。 */
+export function buildShareSvgCsp(): string {
+  return "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'";
+}
+
 export function publishShare(input: PublishShareInput, opts: { root?: string; now?: number; baseUrl?: string } = {}): PublishShareResult {
   const title = String(input.title || "").trim().slice(0, 140);
   if (!title) throw new Error("title 不能为空");
@@ -263,6 +332,7 @@ export function publishShare(input: PublishShareInput, opts: { root?: string; no
 
   let entryName = "index.html";
   let bytes = 0;
+  let isDir = false;
 
   try {
     if (hasHtml) {
@@ -290,6 +360,7 @@ export function publishShare(input: PublishShareInput, opts: { root?: string; no
         const copied = copySafeDirectory(src, targetDir);
         if (!existsSync(join(targetDir, entryName))) throw new Error(`目录中未找到入口文件: ${entryName}`);
         bytes = copied.totalBytes;
+        isDir = true;
       } else {
         throw new Error("sourcePath 必须是普通文件或目录");
       }
@@ -312,6 +383,7 @@ export function publishShare(input: PublishShareInput, opts: { root?: string; no
     relDir,
     entry: entryName,
     visibility,
+    ...(isDir ? { isDir: true } : {}),
     ...(input.roleId ? { roleId: input.roleId } : {}),
     ...(input.taskId ? { taskId: input.taskId } : {}),
     createdAt: new Date(nowMs).toISOString(),
@@ -323,21 +395,22 @@ export function publishShare(input: PublishShareInput, opts: { root?: string; no
   index.items.unshift(entry);
   writeIndex(root, index);
 
-  const pathPart = `/share/${token}`;
+  const pathPart = sharePathFor(visibility, token);
   const url = opts.baseUrl ? `${opts.baseUrl.replace(/\/+$/, "")}${pathPart}` : workbenchUrl(pathPart);
-  return { entry, url, localPath: join(targetDir, entryName) };
+  return { entry, url, localPath: join(targetDir, entryName), visibilityLabel: shareVisibilityLabel(visibility) };
 }
 
-export function listShares(opts: { root?: string; includeExpired?: boolean; now?: number; baseUrl?: string } = {}): Array<ShareEntry & { url: string; expired: boolean }> {
+export function listShares(opts: { root?: string; includeExpired?: boolean; now?: number; baseUrl?: string } = {}): Array<ShareEntry & { url: string; visibilityLabel: string; expired: boolean }> {
   const root = shareRoot(opts.root);
   const now = opts.now ?? Date.now();
   const base = opts.baseUrl ? opts.baseUrl.replace(/\/+$/, "") : "";
   return readIndex(root).items
     .map((entry) => {
+      const visibility = normalizeShareVisibility(entry.visibility);
       const expired = isShareExpired(entry, now);
-      const pathPart = `/share/${entry.token}`;
+      const pathPart = sharePathFor(visibility, entry.token);
       const url = base ? `${base}${pathPart}` : workbenchUrl(pathPart);
-      return { ...entry, url, expired };
+      return { ...entry, visibility, url, visibilityLabel: shareVisibilityLabel(visibility), expired };
     })
     .filter((item) => opts.includeExpired || !item.expired);
 }
@@ -395,24 +468,74 @@ export function pruneExpiredShares(opts: { root?: string; now?: number; graceDay
   return pruned;
 }
 
+function encodeSubPath(segs: string[]): string {
+  return segs.map((s) => encodeURIComponent(s)).join("/");
+}
+
+function buildCanonicalAuthPath(token: string, rawSubPath: string | undefined, hasTrailingSlash: boolean): string {
+  const base = sharePathFor("auth", token);
+  if (!rawSubPath) return hasTrailingSlash ? `${base}/` : base;
+  try {
+    const decoded = decodeURIComponent(rawSubPath);
+    if (decoded.endsWith("//")) return base;
+    const trailing = decoded.endsWith("/");
+    const trimmed = trailing ? decoded.slice(0, -1) : decoded;
+    const segs = safeSubPathSegments(trimmed);
+    if (!segs || !segs.length) return base;
+    return `${base}/${encodeSubPath(segs)}${trailing ? "/" : ""}`;
+  } catch {
+    return base;
+  }
+}
+
+function isDirectoryShare(entry: ShareEntry, realShareDir: string): boolean {
+  if (entry.isDir === true) return true;
+  if (entry.entry.includes("/")) return true;
+  if (entry.isDir === false) return false;
+  // 兼容旧版 index.json（无 isDir 字段）：目录内包含多文件或入口非单文件则视为目录型静态站点
+  try {
+    const names = readdirSync(realShareDir).filter((n) => !n.startsWith("."));
+    return names.length > 1 || (names.length === 1 && names[0] !== entry.entry);
+  } catch {
+    return false;
+  }
+}
+
 export function resolveShareRequest(
   token: string,
   subPath: string | undefined,
-  opts: { root?: string; authed?: boolean; now?: number; requestOrigin?: string } = {},
+  opts: {
+    root?: string;
+    authed?: boolean;
+    now?: number;
+    requestOrigin?: string;
+    routeMode?: ShareRouteMode;
+    hasTrailingSlash?: boolean;
+  } = {},
 ): ResolveShareResult {
   if (!SHARE_TOKEN_RE.test(token)) return { kind: "not-found" };
+  const routeMode: ShareRouteMode = opts.routeMode ?? "legacy";
   const root = shareRoot(opts.root);
   const entry = readIndex(root).items.find((x) => x.token === token);
-  if (!entry) return { kind: "not-found" };
-  if (isShareExpired(entry, opts.now ?? Date.now())) return { kind: "expired", entry };
-  if (entry.visibility === "auth" && !opts.authed) return { kind: "auth-required", entry };
-
-  let decodedSub = "";
-  if (subPath) {
-    try { decodedSub = decodeURIComponent(subPath); } catch { return { kind: "not-found" }; }
+  if (!entry) {
+    // 未登录访问 /share/auth/<token> 不暴露 token 存在性，统一要求鉴权
+    if (routeMode === "auth" && !opts.authed) return { kind: "auth-required" };
+    return { kind: "not-found" };
   }
-  const relSegments = decodedSub ? safeSubPathSegments(decodedSub) : safeSubPathSegments(entry.entry);
-  if (!relSegments || !relSegments.length) return { kind: "not-found" };
+
+  const realVisibility = normalizeShareVisibility(entry.visibility);
+  const hasTrailingSlash = opts.hasTrailingSlash ?? (subPath === "" || Boolean(subPath && subPath.endsWith("/")));
+
+  // 严守权限边界：任何 auth 分享（无论经 /share/auth/、旧 /share/ 还是手工拼 /share/link/）在未鉴权时一律先拦住，
+  // 既不绕过鉴权，也不在未登录时暴露是否过期或是否为目录型站点。
+  if (realVisibility === "auth" && !opts.authed) {
+    const canonicalPath = routeMode === "link"
+      ? buildCanonicalAuthPath(token, subPath, hasTrailingSlash)
+      : undefined;
+    return { kind: "auth-required", entry, ...(canonicalPath ? { canonicalPath } : {}) };
+  }
+
+  if (isShareExpired(entry, opts.now ?? Date.now())) return { kind: "expired", entry };
 
   const relDirSegments = safeSubPathSegments(entry.relDir);
   if (!relDirSegments || !relDirSegments.length) return { kind: "not-found" };
@@ -424,18 +547,97 @@ export function resolveShareRequest(
     const realShareDir = realpathSync(shareDir);
     if (!isStrictlyWithin(realRoot, realShareDir)) return { kind: "not-found" };
 
-    const target = join(realShareDir, ...relSegments);
-    if (!existsSync(target)) return { kind: "not-found" };
-    const realTarget = realpathSync(target);
-    if (!isStrictlyWithin(realShareDir, realTarget)) return { kind: "not-found" };
-    if (!statSync(realTarget).isFile()) return { kind: "not-found" };
+    const canonicalBasePath = sharePathFor(realVisibility, token);
+    const modeMismatch = routeMode !== "legacy" && routeMode !== realVisibility;
+    const targetBasePath = routeMode === "legacy" ? `/share/${token}` : canonicalBasePath;
+
+    let realTarget: string;
+    if (!subPath) {
+      const entrySegs = safeSubPathSegments(entry.entry);
+      if (!entrySegs || !entrySegs.length) return { kind: "not-found" };
+      const entryCandidate = join(realShareDir, ...entrySegs);
+      if (!existsSync(entryCandidate)) return { kind: "not-found" };
+      const realEntry = realpathSync(entryCandidate);
+      if (!isStrictlyWithin(realShareDir, realEntry) || !statSync(realEntry).isFile()) return { kind: "not-found" };
+
+      if (entrySegs.length > 1) {
+        return {
+          kind: "redirect",
+          location: `${targetBasePath}/${encodeSubPath(entrySegs)}`,
+          reason: modeMismatch ? "visibility-mismatch" : "trailing-slash",
+          entry,
+        };
+      }
+      if (isDirectoryShare(entry, realShareDir)) {
+        if (modeMismatch || !hasTrailingSlash) {
+          return {
+            kind: "redirect",
+            location: `${targetBasePath}/`,
+            reason: modeMismatch ? "visibility-mismatch" : "trailing-slash",
+            entry,
+          };
+        }
+      } else if (modeMismatch) {
+        return {
+          kind: "redirect",
+          location: `${canonicalBasePath}${hasTrailingSlash ? "/" : ""}`,
+          reason: "visibility-mismatch",
+          entry,
+        };
+      }
+      realTarget = realEntry;
+    } else {
+      let decodedSub = "";
+      try { decodedSub = decodeURIComponent(subPath); } catch { return { kind: "not-found" }; }
+      if (decodedSub.endsWith("//")) return { kind: "not-found" };
+      const wantDirIndex = decodedSub.endsWith("/");
+      const trimmedSub = wantDirIndex ? decodedSub.slice(0, -1) : decodedSub;
+      const segs = safeSubPathSegments(trimmedSub);
+      if (!segs || !segs.length) return { kind: "not-found" };
+
+      const candidate = join(realShareDir, ...segs);
+      if (!existsSync(candidate)) return { kind: "not-found" };
+      const realCandidate = realpathSync(candidate);
+      if (!isStrictlyWithin(realShareDir, realCandidate)) return { kind: "not-found" };
+      const st = statSync(realCandidate);
+
+      if (st.isDirectory()) {
+        const dirIndex = join(realCandidate, "index.html");
+        if (!existsSync(dirIndex)) return { kind: "not-found" };
+        const realDirIndex = realpathSync(dirIndex);
+        if (!isStrictlyWithin(realShareDir, realDirIndex) || !statSync(realDirIndex).isFile()) return { kind: "not-found" };
+        if (modeMismatch || !wantDirIndex) {
+          return {
+            kind: "redirect",
+            location: `${targetBasePath}/${encodeSubPath(segs)}/`,
+            reason: modeMismatch ? "visibility-mismatch" : "trailing-slash",
+            entry,
+          };
+        }
+        realTarget = realDirIndex;
+      } else if (st.isFile()) {
+        if (wantDirIndex) return { kind: "not-found" };
+        if (modeMismatch) {
+          return {
+            kind: "redirect",
+            location: `${canonicalBasePath}/${encodeSubPath(segs)}`,
+            reason: "visibility-mismatch",
+            entry,
+          };
+        }
+        realTarget = realCandidate;
+      } else {
+        return { kind: "not-found" };
+      }
+    }
 
     const ext = extname(realTarget).toLowerCase();
     const mime = SHARE_MIME[ext];
     if (!mime) return { kind: "not-found" };
 
     const isHtml = ext === ".html" || ext === ".htm";
-    const assetPrefix = isHtml && opts.requestOrigin ? `${opts.requestOrigin.replace(/\/+$/, "")}/share/${token}/` : undefined;
+    const assetPrefix = isHtml && opts.requestOrigin ? `${opts.requestOrigin.replace(/\/+$/, "")}${targetBasePath}/` : undefined;
+    const csp = isHtml ? buildShareHtmlCsp(assetPrefix) : ext === ".svg" ? buildShareSvgCsp() : undefined;
     const bin = isHtml
       ? Buffer.from(injectShareBrandHead(readFileSync(realTarget, "utf8"), { title: entry.title, origin: opts.requestOrigin }), "utf8")
       : readFileSync(realTarget);
@@ -445,7 +647,7 @@ export function resolveShareRequest(
       mime,
       isHtml,
       entry,
-      ...(isHtml ? { csp: buildShareHtmlCsp(assetPrefix) } : {}),
+      ...(csp ? { csp } : {}),
     };
   } catch {
     return { kind: "not-found" };
@@ -457,9 +659,9 @@ export function registerShareTools(): void {
     name: "publish_share",
     kinds: ["task", "topic-master", "org-main"],
     description: [
-      "将非项目类产出（调研报告、数据对比、专题分析、复盘简报、可视化展示等）以自包含 HTML 发布到 Ownward share 目录，返回外部可直接访问的分享链接。",
+      "将非项目类产出（调研报告、数据对比、专题分析、复盘简报、可视化展示等）以自包含 HTML 发布到 Ownward share 目录，返回按可见性区分的分享链接：免登链接为 /share/link/<token>，需令牌链接为 /share/auth/<token>。",
       "与具体代码项目直接相关的文档/设计仍应写入对应项目目录或项目知识库的 .md 文件，不要滥用此工具。",
-      "请提供 html（完整自包含 HTML 字符串，内联 CSS/JS 且适配手机与桌面端）或 source_path（工作区内已生成的 .html 文件或静态站点目录）。",
+      "请提供 html（完整自包含 HTML 字符串，内联 CSS/JS 且适配手机与桌面端）或 source_path（工作区内已生成的 .html 文件或静态站点目录）。回传给用户时请明确注明可见性（「免登」或「需令牌」）。",
     ].join("\n"),
     inputSchema: {
       type: "object",
@@ -469,7 +671,7 @@ export function registerShareTools(): void {
         source_path: { type: "string", description: "已生成的本地 .html 文件或静态目录绝对路径（与 html 二选一）" },
         slug: { type: "string", description: "可选：英文/拼音短名，用于本地目录命名（如 q4-pricing-review）" },
         entry: { type: "string", description: "可选：source_path 为目录时的入口文件名，默认 index.html" },
-        visibility: { type: "string", enum: ["link", "auth"], description: "link=随机不可猜测链接免登可看（默认）；auth=需登录 Ownward 令牌才可看（敏感内容）" },
+        visibility: { type: "string", enum: ["link", "auth"], description: "link=免登随机链接（/share/link/<token>，持链免登可看，默认）；auth=受限链接（/share/auth/<token>，需 Ownward 令牌/登录后访问，适合敏感内容）" },
         expires_days: { type: "integer", description: "可选：有效天数（默认 30；0 表示永久）" },
       },
       required: ["title"],
@@ -494,6 +696,9 @@ export function registerShareTools(): void {
           url: res.url,
           local_path: res.localPath,
           visibility: res.entry.visibility,
+          visibility_label: res.visibilityLabel,
+          access_hint: shareVisibilityHint(res.entry.visibility),
+          share_summary: `[${res.visibilityLabel}] ${res.entry.title} — ${res.url}`,
           expires_at: res.entry.expiresAt ?? null,
         };
       } catch (err) {
@@ -506,7 +711,7 @@ export function registerShareTools(): void {
     name: "list_shares",
     kinds: ["task", "topic-master", "org-main"],
     annotations: { readOnlyHint: true },
-    description: "列出近期发布到 Ownward share 目录的 HTML 分享页（标题、链接、创建时间与过期时间）。",
+    description: "列出近期发布到 Ownward share 目录的 HTML 分享页（标题、链接、可见性「免登/需令牌」、创建时间与过期时间）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -521,6 +726,8 @@ export function registerShareTools(): void {
         title: x.title,
         url: x.url,
         visibility: x.visibility,
+        visibility_label: x.visibilityLabel,
+        access_hint: shareVisibilityHint(x.visibility),
         role_id: x.roleId || null,
         created_at: x.createdAt,
         expires_at: x.expiresAt || null,

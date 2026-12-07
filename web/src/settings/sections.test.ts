@@ -15,7 +15,7 @@ const ids = SETTINGS_SECTIONS.map((s) => s.id);
 
 test("导航：五组 12 节，id 不重复，每节都在某一组里，组的顺序就是导航顺序", () => {
   expect(SETTINGS_GROUPS.map((g) => g.id)).toEqual(["common", "work", "outside", "system", "status"]);
-  expect(ids).toEqual(["general", "notify", "approvals", "models", "assistant", "dispatch", "connectors", "vault", "skills", "system", "status", "usage"]);
+  expect(ids).toEqual(["general", "notify", "approvals", "models", "assistant", "dispatch", "labs", "connectors", "vault", "skills", "system", "status"]);
   expect(new Set(ids).size).toBe(ids.length);
   // 同组的节在表里挨着：窄屏横条不显示组头，顺序靠表本身
   const order = SETTINGS_SECTIONS.map((s) => SETTINGS_GROUPS.findIndex((g) => g.id === s.group));
@@ -60,11 +60,13 @@ test("一个设置只住一处：选模型 / 引擎 / 深度的字段全在「�
   expect(refs.filter((p) => placeOf(p)?.[0] !== "models" || !editable.some((f) => f.pointer === p))).toEqual([]);
 });
 
-test("自定义渲染的块显式登记：审批策略、语言由分节自己画", () => {
+test("自定义渲染的块显式登记：审批策略、语言、实验室由分节自己画", () => {
   expect(placeOf("/approval/highRisk")).toEqual(["approvals", "policy"]);
   expect(BLOCKS.approvals?.policy?.custom).toBe(true);
   expect(placeOf("/lang")).toEqual(["general", "lang"]);
   expect(BLOCKS.general?.lang?.custom).toBe(true);
+  expect(placeOf("/labs/rooms")).toEqual(["labs", "experiments"]);
+  expect(BLOCKS.labs?.experiments?.custom).toBe(true);
 });
 
 test("常用组第一屏没有高风险项；每节第一屏最多三块", () => {
@@ -77,10 +79,10 @@ test("常用组第一屏没有高风险项；每节第一屏最多三块", () =>
   expect(Object.entries(BLOCKS).filter(([, bs]) => Object.values(bs!).filter((m) => !m.adv).length > 3).map(([s]) => s)).toEqual([]);
 });
 
-test("旧地址不失效：旧节 id 转新节（run 落到运行状态），其余同名不变，认不得回默认节「通用」", () => {
-  expect(OLD_SECTION_IDS).toEqual({ run: "status", engines: "models", ui: "general", worktrees: "dispatch" });
+test("旧地址不失效：旧节 id 转新节（run / usage 均落到系统状态），其余同名不变，认不得回默认节「通用」", () => {
+  expect(OLD_SECTION_IDS).toEqual({ run: "status", usage: "status", engines: "models", ui: "general", worktrees: "dispatch" });
   for (const [o, n] of Object.entries(OLD_SECTION_IDS)) expect(sectionOf(o)).toBe(n);
-  for (const same of ["assistant", "dispatch", "approvals", "connectors", "skills", "usage"]) expect(sectionOf(same)).toBe(same as never);
+  for (const same of ["assistant", "dispatch", "approvals", "connectors", "skills", "status"]) expect(sectionOf(same)).toBe(same as never);
   expect(sectionOf("nope")).toBe("general");
   expect(sectionOf(null)).toBe("general");
 });
@@ -117,6 +119,8 @@ describe("搜索", () => {
     const a = searchSettings(fields, "高危命令", id);
     expect(a.find((x) => x.id === "approvals")).toMatchObject({ jumps: ["/approval/highRisk"] });
     expect(a.find((x) => x.id === "approvals")?.pointers.size).toBe(0);
+    const labHit = searchSettings(fields, "协作室", id);
+    expect(labHit.find((x) => x.id === "labs")).toMatchObject({ jumps: ["/labs/rooms"] });
     expect(searchSettings(fields, "审批", id).find((x) => x.id === "models")?.pointers.has("/approval/precheck/engine")).toBe(true);
     expect(searchSettings(fields, "  ", id)).toEqual([]);
     expect(searchSettings(fields, "zzzz不存在", id)).toEqual([]);

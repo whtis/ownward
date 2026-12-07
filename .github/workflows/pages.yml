@@ -60,29 +60,34 @@ jobs:
             sha = next((line.split()[0] for line in txt.splitlines() if apk['name'] in line), '')
 
           notes = ''
+          size_bytes = int(apk.get('size') or 0)
           meta_asset = next((x for x in r.get('assets', []) if x.get('name') == 'android.json'), None)
           if meta_asset:
             try:
               meta_raw = subprocess.check_output(['gh', 'api', meta_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
-              notes = str(json.loads(meta_raw).get('notes', '')).strip()
+              meta_obj = json.loads(meta_raw)
+              notes = str(meta_obj.get('notes', '')).strip()
+              if not sha and isinstance(meta_obj.get('sha256'), str):
+                sha = meta_obj['sha256'].strip()
+              if size_bytes <= 0 and isinstance(meta_obj.get('sizeBytes'), int) and meta_obj['sizeBytes'] > 0:
+                size_bytes = meta_obj['sizeBytes']
             except Exception:
               notes = ''
           if not notes:
             notes = (r.get('body') or '').strip()
 
+          out_android = {
+            'ok': True,
+            'versionName': name,
+            'versionCode': code,
+            'notes': notes,
+            'downloadUrl': apk['browser_download_url'],
+            'sha256': sha,
+          }
+          if size_bytes > 0:
+            out_android['sizeBytes'] = size_bytes
           with open('site/android.json', 'w', encoding='utf-8') as f:
-            json.dump(
-              {
-                'ok': True,
-                'versionName': name,
-                'versionCode': code,
-                'notes': notes,
-                'downloadUrl': apk['browser_download_url'],
-                'sha256': sha,
-              },
-              f,
-              ensure_ascii=False,
-            )
+            json.dump(out_android, f, ensure_ascii=False)
           print(f'Generated site/android.json -> {name} ({code})')
           PY
       - name: Generate macOS metadata
@@ -118,6 +123,9 @@ jobs:
               dmg = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.dmg')), None)
             if not dmg:
               continue
+            zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip') and 'arm64' in x.get('name', '')), None)
+            if not zip_asset:
+              zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip')), None)
 
             name = tag.removeprefix('v')
             build = 0
@@ -125,6 +133,8 @@ jobs:
             min_macos = '14.0'
             notes = ''
             sha = ''
+            update_sha = ''
+            update_size = int(zip_asset.get('size') or 0) if zip_asset else 0
 
             meta_asset = next((x for x in r.get('assets', []) if x.get('name') == 'macos.json'), None)
             if meta_asset:
@@ -142,6 +152,10 @@ jobs:
                   notes = meta['notes'].strip()
                 if isinstance(meta.get('sha256'), str):
                   sha = meta['sha256'].strip()
+                if isinstance(meta.get('updateSha256'), str):
+                  update_sha = meta['updateSha256'].strip()
+                if update_size <= 0 and isinstance(meta.get('updateSizeBytes'), int) and meta['updateSizeBytes'] > 0:
+                  update_size = meta['updateSizeBytes']
               except Exception:
                 pass
 
@@ -159,35 +173,52 @@ jobs:
                 except Exception:
                   sha = ''
 
+            if zip_asset and not update_sha:
+              zsha_asset = next((x for x in r.get('assets', []) if x.get('name') == f"{zip_asset['name']}.sha256"), None)
+              if zsha_asset:
+                try:
+                  txt = subprocess.check_output(['gh', 'api', zsha_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
+                  update_sha = next((line.split()[0] for line in txt.splitlines() if zip_asset['name'] in line), '')
+                  if not update_sha and txt.strip():
+                    update_sha = txt.strip().split()[0]
+                except Exception:
+                  update_sha = ''
+
             if not notes:
               notes = (r.get('body') or '').strip()
 
             published = r.get('published_at') or ''
-            candidates.append((build, published, name, arch, min_macos, notes, sha, r, dmg))
+            candidates.append((build, published, name, arch, min_macos, notes, sha, update_sha, update_size, r, dmg, zip_asset))
 
           if not candidates:
             print('::warning::No published v* release with DMG asset found; keeping checked-in site/macos.json', file=sys.stderr)
             sys.exit(0)
 
           candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-          build, _, name, arch, min_macos, notes, sha, r, dmg = candidates[0]
+          build, published, name, arch, min_macos, notes, sha, update_sha, update_size, r, dmg, zip_asset = candidates[0]
+
+          out_macos = {
+            'ok': True,
+            'versionName': name,
+            'build': build,
+            'arch': arch,
+            'minMacOS': min_macos,
+            'notes': notes,
+            'downloadUrl': dmg['browser_download_url'],
+            'releaseUrl': r.get('html_url') or f"https://github.com/whtis/ownward/releases/tag/{r.get('tag_name', '')}",
+            'sha256': sha,
+          }
+          if zip_asset and zip_asset.get('browser_download_url'):
+            out_macos['updateUrl'] = zip_asset['browser_download_url']
+          if update_sha:
+            out_macos['updateSha256'] = update_sha
+          if update_size > 0:
+            out_macos['updateSizeBytes'] = update_size
+          if published:
+            out_macos['publishedAt'] = published
 
           with open('site/macos.json', 'w', encoding='utf-8') as f:
-            json.dump(
-              {
-                'ok': True,
-                'versionName': name,
-                'build': build,
-                'arch': arch,
-                'minMacOS': min_macos,
-                'notes': notes,
-                'downloadUrl': dmg['browser_download_url'],
-                'releaseUrl': r.get('html_url') or f"https://github.com/whtis/ownward/releases/tag/{r.get('tag_name', '')}",
-                'sha256': sha,
-              },
-              f,
-              ensure_ascii=False,
-            )
+            json.dump(out_macos, f, ensure_ascii=False)
           print(f'Generated site/macos.json -> {name} ({build})')
           MACOS_PY
       - uses: actions/configure-pages@v6

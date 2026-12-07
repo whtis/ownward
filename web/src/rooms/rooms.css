@@ -192,6 +192,13 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+.nx-rm-ev-md {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+.nx-rm-ev-md > :first-child { margin-top: 0; }
+.nx-rm-ev-md > :last-child { margin-bottom: 0; }
 
 .nx-rm-ev-meta {
   display: flex;
@@ -452,6 +459,18 @@
   font-size: 13px;
   color: var(--text-primary);
   cursor: pointer;
+}
+
+.nx-rm-select-inline {
+  width: auto;
+  min-width: 200px;
+  max-width: 320px;
+  padding: 4px 8px;
+}
+
+.nx-rm-toggle[data-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .nx-rm-popover {

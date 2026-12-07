@@ -73,7 +73,7 @@ test("旧地址：首屏 ?tab=settings&item=engines&field= → 模型节，field
   render(null, root);
 });
 
-test("五组 12 节：导航有组头；每节都画得出来，且归到它的每个可编辑字段都在那一节里（含「高级」）", async () => {
+test("五组 11 节：导航有组头；每节都画得出来，且归到它的每个可编辑字段都在那一节里（含「高级」）", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const { SETTINGS_SECTIONS } = await import("./sections.ts");
   const { placeOf } = await import("./placement.ts");
@@ -117,10 +117,15 @@ test("模型节：改派发默认引擎为 codex → 派发默认模型跟着换
     await act(async () => { sel.value = "codex"; sel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
     expect(draft.value.get("/dispatch/defaults/provider")).toMatchObject({ value: "codex" });
     expect(draft.value.get("/dispatch/defaults/model")).toMatchObject({ value: "gpt-5.6-sol" });
+    expect(draft.value.get("/dispatch/defaults/effort")).toMatchObject({ value: "low" });
     const models = [...(at(root, "/dispatch/defaults/model")!.querySelectorAll("option"))].map((o) => (o as HTMLOptionElement).value);
     expect(models).toContain("gpt-5.6-sol");
     expect(models).not.toContain("opus");
     expect((at(root, "/dispatch/defaults/model")!.querySelector("select") as HTMLSelectElement).value).toBe("gpt-5.6-sol");
+    // 思考深度直接展示真实档位标识，不含笼统的「跟随引擎默认」或中文别名
+    const effortOpts = [...(at(root, "/dispatch/defaults/effort")!.querySelectorAll("option"))].map((o) => [(o as HTMLOptionElement).value, o.textContent]);
+    expect(effortOpts).toEqual([["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"], ["ultra", "ultra"]]);
+    expect((at(root, "/dispatch/defaults/effort")!.querySelector("select") as HTMLSelectElement).value).toBe("low");
     // 审批预审引擎：服务端只认 codex，下拉只给这一项（不借末段 engine 的五选项）
     for (const d of root.querySelectorAll<HTMLDetailsElement>("details.nx-set-details")) d.open = true;
     await until(() => at(root, "/approval/precheck/engine")?.querySelector("select"));

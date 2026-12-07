@@ -1,6 +1,13 @@
 /* ⌘K 面板：居中偏上的浮层，宽 640，手机上贴满宽度 */
-.nx-pal-overlay { position: fixed; inset: 0; z-index: 60; display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; background: #0005; }
-.nx-pal { width: min(640px, 100%); display: flex; flex-direction: column; max-height: 70vh; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); box-shadow: var(--shadow-popover); overflow: hidden; }
+.nx-pal-overlay {
+  position: fixed; inset: 0; z-index: 60; display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px;
+  background: color-mix(in srgb, var(--sf-subtle) 68%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+[data-theme="light"] .nx-pal-overlay { background: color-mix(in srgb, var(--text-primary) 32%, transparent); }
+.nx-pal { width: min(640px, 100%); display: flex; flex-direction: column; max-height: 70vh; border: 1px solid var(--border-default); border-radius: var(--radius-modal); background: var(--surface-popover); color: var(--text-primary); box-shadow: var(--shadow-popover); overflow: hidden; }
+[data-theme="light"] .nx-pal { background: var(--sf-1); }
 .nx-pal-input { height: 48px; padding: 0 16px; border: 0; border-bottom: 1px solid var(--border-subtle); background: transparent; color: var(--text-primary); font: inherit; font-size: 15px; outline: none; }
 .nx-pal-list { flex: 1 1 auto; overflow-y: auto; padding: 6px; }
 .nx-pal-item { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--radius-row); background: transparent; color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }

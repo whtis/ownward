@@ -193,6 +193,35 @@ export function findRoomBySourceTaskId(taskId: string, dataRoot = DATA): Room | 
   return null;
 }
 
+/** 协作室专属拍板卡的 actionId 前缀判定。 */
+export function isRoomSignoffActionId(actionId: unknown): boolean {
+  return /^room-(?:plan|qa|halt):/.test(String(actionId ?? ""));
+}
+
+/** 关闭实验室「协作室」时，需要从常规列表 / 历史 / 搜索 / 审批中隐藏的内部席位任务 id（保留由普通任务升级而来的 sourceTaskId）。 */
+export function hiddenRoomTaskIds(dataRoot = DATA, roomsEnabled?: boolean): Set<string> {
+  const out = new Set<string>();
+  const enabled = roomsEnabled ?? false;
+  if (enabled) return out;
+  for (const r of listRooms({ includeArchived: true, dataRoot })) {
+    for (const p of r.participants) {
+      if (p.taskId && p.taskId !== r.sourceTaskId) out.add(p.taskId);
+    }
+  }
+  return out;
+}
+
+/** 判断一条待处理 Decision 在协作室关闭态下是否应隐藏（协作室拍板卡或隐藏协作室内部席位的审批；磁盘记录完整保留）。 */
+export function isHiddenRoomDecision(
+  d: { actionId?: unknown; taskId?: unknown },
+  hiddenTasks: ReadonlySet<string>,
+  roomsEnabled = false,
+): boolean {
+  if (roomsEnabled) return false;
+  if (isRoomSignoffActionId(d.actionId)) return true;
+  return !!d.taskId && hiddenTasks.has(String(d.taskId));
+}
+
 export function appendTimeline(
   roomId: string,
   ev: Omit<RoomTimelineEvent, "id" | "ts" | "roomId"> & { id?: string; ts?: string },

@@ -22,7 +22,7 @@ export type PiImage = { mediaType: string; blob: RunnerAttachmentRef };
 export type PiOptions = { access: PiAccess; extraDirs: string[]; model?: string; effort?: PiEffort };
 export type PiStartInput = { text: string; cwd: string; images: PiImage[]; options: PiOptions; forkFrom?: string };
 export type PiSendInput = { text: string; images: PiImage[]; cwd?: string; options?: PiOptions; nativeRef?: string };
-export type PiSetOptionsInput = { model?: string; effort?: PiEffort };
+export type PiSetOptionsInput = { model?: string; effort?: PiEffort | null };
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const exact = (v: Record<string, unknown>, keys: readonly string[], label: string) => { if (Object.keys(v).some((k) => !keys.includes(k))) throw new Error(`${label} 含未知字段`); };
@@ -65,7 +65,9 @@ export function parsePiOptions(v: unknown): PiOptions {
 }
 
 export function withPiOptions(options: PiOptions, patch: PiSetOptionsInput): PiOptions {
-  return parsePiOptions({ ...options, ...patch });
+  const { effort: patchEffort, ...rest } = patch;
+  const merged = { ...options, ...rest, ...(patchEffort === null ? { effort: undefined } : patchEffort !== undefined ? { effort: patchEffort } : {}) };
+  return parsePiOptions(merged);
 }
 
 export function parsePiStartInput(input: string): PiStartInput {
@@ -84,7 +86,7 @@ export function parsePiSendInput(input: string): PiSendInput {
 
 export function parsePiSetOptions(input: string): PiSetOptionsInput {
   const v = JSON.parse(input); if (!plain(v)) throw new Error("set-options input 非法"); exact(v, ["model", "effort"], "set-options input");
-  const out: PiSetOptionsInput = { ...(v.model === undefined ? {} : { model: model(v.model) }), ...(v.effort === undefined ? {} : { effort: effort(v.effort) }) };
+  const out: PiSetOptionsInput = { ...(v.model === undefined ? {} : { model: model(v.model) }), ...(v.effort === undefined ? {} : { effort: v.effort === null ? null : effort(v.effort) }) };
   if (!Object.keys(out).length) throw new Error("set-options 至少要给 model 或 effort");
   return out;
 }

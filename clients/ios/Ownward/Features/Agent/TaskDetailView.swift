@@ -380,6 +380,14 @@ final class TaskSessionStore {
                         applyDecisionEvent(ev.data)
                         await refresh(force: true)
                     }
+                    if ev.event == "work",
+                       let payload = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)),
+                       let card = payload.items.first(where: { $0.id == detailId }) {
+                        let cur = detail?.card
+                        if cur == nil || card.lastAt != cur?.lastAt || card.column != cur?.column || card.pending != cur?.pending || card.collaboration != cur?.collaboration {
+                            await refreshDetail()
+                        }
+                    }
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -391,6 +399,7 @@ struct TaskDetailView: View {
     let client: OwnwardClient
     let taskId: String
     var threadIndex: Int? = nil
+    var openTask: (String) -> Void = { _ in }
     @State private var store: TaskSessionStore
     @State private var input = ""
     @State private var pendingImages: [PendingImage] = []
@@ -407,10 +416,11 @@ struct TaskDetailView: View {
     @FocusState private var focused: Bool
     @Environment(ApprovalCenter.self) private var approvalCenter
 
-    init(client: OwnwardClient, taskId: String, threadIndex: Int? = nil, initialView: ItemView = .chat, focusRequestId: String? = nil) {
+    init(client: OwnwardClient, taskId: String, threadIndex: Int? = nil, initialView: ItemView = .chat, focusRequestId: String? = nil, openTask: @escaping (String) -> Void = { _ in }) {
         self.client = client
         self.taskId = taskId
         self.threadIndex = threadIndex
+        self.openTask = openTask
         _store = State(initialValue: TaskSessionStore(client: client, taskId: taskId, threadIndex: threadIndex, focusRequestId: focusRequestId))
         _sheetTab = State(initialValue: initialView == .process ? .process : nil)
         _activePendingId = State(initialValue: focusRequestId)
@@ -585,9 +595,10 @@ struct TaskDetailView: View {
     private var alertStrips: some View {
         let showDangerMode = state?.approvalMode == "all-access"
         let showPlan = running && !(state?.plan.isEmpty ?? true)
+        let collab = store.detail?.collaboration
         let showStale = state?.stale == true
         let showErr = store.error != nil
-        if showDangerMode || showPlan || showStale || showErr {
+        if showDangerMode || showPlan || collab != nil || showStale || showErr {
             VStack(alignment: .leading, spacing: 2) {
                 if showDangerMode {
                     Button {
@@ -607,6 +618,9 @@ struct TaskDetailView: View {
                 }
                 if showPlan, let plan = state?.plan {
                     PlanStrip(plan: plan)
+                }
+                if let collab {
+                    CollaborationBarView(view: collab, currentTaskId: taskId, openTask: openTask)
                 }
                 if showStale {
                     StaleBanner(errorCode: state?.errorCode)
@@ -1074,8 +1088,10 @@ func agentProvider(_ state: AgentState) -> String {
 
 func sessionIdentityLabel(_ state: AgentState) -> String {
     let m = state.model?.isEmpty == false ? state.model! : tr("默认模型", "default model")
-    let e = state.effort?.isEmpty == false ? state.effort! : tr("默认深度", "default depth")
-    return "\(agentProvider(state)) · \(m) · \(e)"
+    if let e = state.effort, !e.isEmpty {
+        return "\(agentProvider(state)) · \(m) · \(e)"
+    }
+    return "\(agentProvider(state)) · \(m)"
 }
 
 func usageLabel(_ usage: ProviderUsage?, now: Date = Date()) -> String? {

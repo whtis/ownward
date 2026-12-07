@@ -153,6 +153,8 @@ export type Group = {
   /** 组里总数（已完成折叠时 items 只有前 DONE_SHOWN 条，count 仍是全部） */
   count: number;
   hidden: number;
+  /** 挂载在组内父事项下方的协作子任务（key = 父事项 id，按紧急度与最近活跃排序） */
+  childrenByRoot?: Record<string, WorkItemX[]>;
 };
 export const NO_PROJECT = "（无项目）";
 /** 按项目分组时的组名：主助手的问单独一组 */
@@ -180,31 +182,6 @@ function statusGroup(b: (typeof BUCKETS)[number], list: WorkItemX[], selected?: 
   const current = selected && list.find((it) => it.id === selected);
   if (current && !shown.includes(current)) shown.push(current);
   return { key: b.key, label: b.label, bucket: b.key, items: shown, count: list.length, hidden: list.length - shown.length };
-}
-
-/** 侧栏按状态独立归并。不同状态的子事项或重复派发各有入口，当前深链也保留准确的行。 */
-export function sidebarGroups(items: WorkItemX[], selected: WorkItemX | null): Group[] {
-  const board = visibleForList(items, "status");
-  if (selected && !board.some((it) => it.id === selected.id)) board.push(selected);
-  const order = ["running", "needs-you", "review", "done", "pr"] as const;
-  return order.map((key) => {
-    const bucket = BUCKETS.find((b) => b.key === key)!;
-    const members = board.filter((it) => bucketOf(it) === key);
-    // Each waiting row can carry its own decision, even within one family or collaboration.
-    if (key === "needs-you") return statusGroup(bucket, members);
-    const families = new Map<string, WorkItemX>();
-    for (const it of members) {
-      if (!it.family) continue;
-      const prior = families.get(it.family.key);
-      if (!prior || it.family.latest || (!prior.family?.latest && byTime(it, prior) < 0)) families.set(it.family.key, it);
-    }
-    const reps = members.filter((it) => !it.family || families.get(it.family.key) === it);
-    const ids = new Set(reps.map((it) => it.id));
-    const visible = reps.filter((it) => !it.collaboration || it.collaboration.rootTaskId === it.id || !ids.has(it.collaboration.rootTaskId));
-    const current = members.find((it) => it.id === selected?.id);
-    if (current && !visible.includes(current)) visible.push(current);
-    return statusGroup(bucket, visible, selected?.id);
-  }).filter((g) => g.key !== "pr" || g.count > 0);
 }
 /** 按项目：每个项目一组；组内 需要你 > 在跑 > 待看 > 已完成 再按时间；组按「最要紧的那条」再按最近动静排 */
 export function groupByProject(items: WorkItemX[], f: Pick<ListFilter, "query" | "role" | "project" | "source">): Group[] {

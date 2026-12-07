@@ -481,4 +481,32 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(running2.turn).toBe("running");
     expect(running2.turnStartedAt).toBe(t0 + 2_000);
   });
+
+  // 2026-12-06 20261206-ijqt 实撞：历史 journal 中 turn.completed 前落盘的 Codex tools::router stderr 降级为 warning，
+  // 既不画红框/重试，也不让 reportFromCommand 把已完成的调研翻盘成「没办成」
+  test("已 completed 轮次的普通 stderr 降级为 warning 且不翻盘主助手汇报；failed 轮次仍保留为 error", async () => {
+    const { reportFromCommand } = await import("../../command-report.ts");
+    const longCmd = "echo " + "x".repeat(600);
+    const routerTail = `2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\\"\`/bin/zsh -lc '${longCmd}; rm -f a'\` rejected: rm -f style commands are not permitted. Use a safer approach\\")" }`;
+    const okState = project([
+      { type: "started", commandId: "c-ijqt" },
+      { type: "message-completed", commandId: "c-ijqt", body: { role: "assistant", text: "Android 和 iOS 都未接入远程推送，报告已提交。" } },
+      { type: "provider-notice", commandId: "c-ijqt", body: { category: "stderr", source: "stderr", tail: routerTail } },
+      { type: "completed", commandId: "c-ijqt" },
+    ], "codex");
+    const last = okState.messages.at(-1);
+    expect(last).toMatchObject({ role: "system", name: "warning" });
+    expect(last?.text).toContain("部分命令被安全策略拒绝（rm -f style commands are not permitted. Use a safer approach）");
+
+    const rep = reportFromCommand("completed", okState.messages, "2026-08-20T00:00:00.000Z", "2026-08-20T00:01:00.000Z");
+    expect(rep.outcome).toBe("done");
+    expect(rep.report).toContain("Android 和 iOS 都未接入远程推送");
+
+    const failedState = project([
+      { type: "started", commandId: "c-fail" },
+      { type: "provider-notice", commandId: "c-fail", body: { category: "stderr", source: "stderr", tail: "fatal crash in codex" } },
+      { type: "failed", commandId: "c-fail", reason: "provider_exit", exitCode: 1 },
+    ], "codex");
+    expect(failedState.messages.at(-1)).toMatchObject({ role: "system", name: "error", text: "⚠️ stderr: fatal crash in codex" });
+  });
 });

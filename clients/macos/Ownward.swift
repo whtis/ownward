@@ -79,7 +79,12 @@ enum Web {
             isDesktop: true,
             version: \(jsonLiteral(Config.version)),
             build: \(Int(Config.build) ?? 0),
-            post: (action) => { try { webkit.messageHandlers.ownwardDesktop.postMessage({ action }); } catch (_) {} }
+            post: (action, payload) => {
+              try {
+                const msg = (payload && typeof payload === "object") ? Object.assign({ action }, payload) : { action };
+                webkit.messageHandlers.ownwardDesktop.postMessage(msg);
+              } catch (_) {}
+            }
           };
         })();
         """
@@ -258,8 +263,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
             pushUpdaterState()
         case "checkUpdate":
             DesktopUpdater.shared.checkForUpdates(userInitiated: true, presentUI: false)
-        case "installUpdate":
-            DesktopUpdater.shared.installAvailableUpdate(presentUI: false)
+        case "downloadUpdate":
+            DesktopUpdater.shared.downloadAvailableUpdate(presentUI: false, restartOnReady: false)
+        case "installUpdate", "restartAndInstall":
+            DesktopUpdater.shared.restartAndInstall(presentUI: false)
+        case "dismissUpdate":
+            DesktopUpdater.shared.dismissCurrentUpdate()
+        case "setPreferences":
+            DesktopUpdater.shared.setPreferences(
+                autoDownload: body["autoDownload"] as? Bool,
+                installOnQuit: body["installOnQuit"] as? Bool
+            )
         default:
             break
         }
@@ -478,16 +492,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pm = OwnwardPetManager()
         pm.onOpenRoute = { [weak self] path in self?.openRoute(path) }
         pm.onEnabledChanged = { [weak self] on in self?.petMenuItem?.state = on ? .on : .off }
-        pm.onCheckUpdate = { DesktopUpdater.shared.presentAvailableOrCheck() }
+        pm.onCheckUpdate = { [weak self] in self?.handleMenuUpdateAction() }
         pm.start()
         petManager = pm
         petMenuItem?.state = pm.isPetEnabled ? .on : .off
         syncUpdateMenu()
-        DesktopUpdater.shared.scheduleBackgroundCheckIfNeeded()
+        DesktopUpdater.shared.startBackgroundMonitoring()
         NSApp.activate()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DesktopUpdater.shared.installOnQuitIfReady()
         petManager?.stop()
     }
 
@@ -554,15 +569,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newWindow(_ sender: Any?) { openMainWindow() }
 
     @objc func checkForUpdates(_ sender: Any?) {
-        DesktopUpdater.shared.checkForUpdates(userInitiated: true, presentUI: true)
+        handleMenuUpdateAction(forceCheckIfIdle: true)
+    }
+
+    private func handleMenuUpdateAction(forceCheckIfIdle: Bool = false) {
+        switch DesktopUpdater.shared.phase {
+        case .ready, .available:
+            if let wc = windows.first, let url = wc.webView.url, Config.sameOrigin(url) {
+                wc.showWindow(nil)
+                wc.window?.deminiaturize(nil)
+                NSApp.activate()
+                wc.webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('ownward:open-update-popover'));") { _, _ in }
+            } else {
+                DesktopUpdater.shared.presentAvailableOrCheck()
+            }
+        case .downloading:
+            if let wc = windows.first {
+                wc.showWindow(nil)
+                wc.route("/?tab=settings&item=general")
+                NSApp.activate()
+            }
+        default:
+            if forceCheckIfIdle {
+                DesktopUpdater.shared.checkForUpdates(userInitiated: true, presentUI: true)
+            } else {
+                DesktopUpdater.shared.presentAvailableOrCheck()
+            }
+        }
     }
 
     @objc private func syncUpdateMenu() {
-        if let release = DesktopUpdater.shared.availableRelease {
-            updateMenuItem?.title = "有新版本可更新（v\(release.versionName)）…"
-            petManager?.setAvailableUpdateLabel("v\(release.versionName)")
-        } else {
+        switch DesktopUpdater.shared.phase {
+        case .checking:
+            updateMenuItem?.title = "正在检查更新…"
+            updateMenuItem?.isEnabled = false
+            petManager?.setAvailableUpdateLabel(nil)
+        case .downloading(let rel, let progress):
+            let pct = progress.map { " (\((Int(($0 * 100).rounded())))%)" } ?? ""
+            updateMenuItem?.title = "正在后台下载 v\(rel.versionName)\(pct)…"
+            updateMenuItem?.isEnabled = true
+            petManager?.setAvailableUpdateLabel("正在下载 v\(rel.versionName)\(pct)")
+        case .ready(let rel, _, let autoSwap):
+            let title = autoSwap ? "重启并更新至 v\(rel.versionName)…" : "安装更新（v\(rel.versionName)）…"
+            updateMenuItem?.title = title
+            updateMenuItem?.isEnabled = true
+            petManager?.setAvailableUpdateLabel(autoSwap ? "重启更新 v\(rel.versionName)" : "安装 v\(rel.versionName)")
+        case .installing(let rel):
+            updateMenuItem?.title = "正在安装 v\(rel.versionName)…"
+            updateMenuItem?.isEnabled = false
+            petManager?.setAvailableUpdateLabel(nil)
+        case .available(let rel):
+            updateMenuItem?.title = "有新版本可更新（v\(rel.versionName)）…"
+            updateMenuItem?.isEnabled = true
+            petManager?.setAvailableUpdateLabel("有新版本 v\(rel.versionName)")
+        default:
             updateMenuItem?.title = "检查更新…"
+            updateMenuItem?.isEnabled = true
             petManager?.setAvailableUpdateLabel(nil)
         }
     }

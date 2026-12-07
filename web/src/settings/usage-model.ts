@@ -1,6 +1,6 @@
-// 设置 → 用量：GET /api/stats?days=N 的手抄类型 + 纯函数（格式化、每天 token 的堆叠坐标、按角色折「其他」、覆盖率提示）。
-// 不碰 DOM、不引 i18n（usage-model.test.ts 直接测）；界面在 UsageSection.tsx。
-// 图表规范照 dataviz：细柱 ≤ 24px、只在数据端 4px 圆角、相邻填充留 2px 底色缝、单轴、刻度取整。
+import { BAR_GAP, BAR_MAX, BAR_RADIUS, barPath, fmtAxisNum, fmtCompactNum, fmtInteger, MIN_SLOT, niceTicks, shortDayLabel } from "../charts/bar-layout.ts";
+
+export { BAR_GAP, BAR_MAX, BAR_RADIUS, barPath, MIN_SLOT, niceTicks };
 
 export interface UsageTotals { turns: number; inputTokens: number; cacheReadTokens: number; cacheCreateTokens: number; outputTokens: number; costUsd: number | null }
 export type UsageKind = "task" | "role-main" | "org-main" | "chat" | "other";
@@ -61,28 +61,15 @@ export function tokenSplit(x: Pick<UsageTotals, "inputTokens" | "cacheReadTokens
 }
 
 /** token 缩写：< 1000 原样整数；之后 k / M / B，1 位小数（999.96k 进位成 1.0M，不出「1000.0k」） */
-export function fmtTokens(n: number): string {
-  const v = Math.max(0, Math.round(num(n)));
-  if (v < 1000) return String(v);
-  const units: [number, string][] = [[1e9, "B"], [1e6, "M"], [1e3, "k"]];
-  for (let i = 0; i < units.length; i++) {
-    const [base, u] = units[i]!;
-    if (v < base) continue;
-    const s = (v / base).toFixed(1);
-    // 进位到 1000.0 就升一档（只可能发生在 k→M、M→B）
-    if (Number(s) >= 1000 && i > 0) return `${(v / units[i - 1]![0]).toFixed(1)}${units[i - 1]![1]}`;
-    return `${s}${u}`;
-  }
-  return String(v);
-}
+export const fmtTokens = fmtCompactNum;
 /** 轴刻度：同 fmtTokens 但去掉「.0」（0 / 20k / 40k 比 20.0k 安静） */
-export const fmtAxis = (n: number): string => fmtTokens(n).replace(/\.0(?=[kMB]$)/, "");
+export const fmtAxis = fmtAxisNum;
 /** 折算费用：两位小数带 $；null（这一桶一轮都没带费用）= 「—」 */
 export const fmtCost = (c: number | null | undefined): string => (typeof c === "number" && Number.isFinite(c) ? `$${c.toFixed(2)}` : "—");
 /** 计数（轮次、会话…）：千分位 */
-export const fmtCount = (n: number): string => Math.round(num(n)).toLocaleString("en-US");
+export const fmtCount = fmtInteger;
 /** 列表里的日子：YYYY-MM-DD → MM-DD */
-export const shortDay = (day: string): string => (/^\d{4}-\d{2}-\d{2}$/.test(day) ? day.slice(5) : day);
+export const shortDay = shortDayLabel;
 
 /** 这个窗口一点用量都没有（不是接口坏了：接口好好的、这 N 天确实没用） */
 export function isEmptyStats(s: UsageStats): boolean {
@@ -118,19 +105,8 @@ export function foldRoles(rows: UsageRole[], max = MAX_ROLES): RoleBar[] {
   return [...head, other];
 }
 
-// ---- 每天 token：堆叠柱（下段输入含缓存、上段输出）的坐标 ----
+// ---- 每天 token：堆叠柱（下段输入含缓存、上段输出）的坐标（共用 web/src/charts/bar-layout.ts） ----
 
-/** 刻度取整：1 / 2 / 5 × 10^k 的步长（按 max/4 就近取），4–6 格，顶到刚好盖住 max */
-export function niceTicks(max: number, target = 4): number[] {
-  if (!(max > 0)) return [0, 1];
-  const raw = max / target, pow = 10 ** Math.floor(Math.log10(raw)), m = raw / pow;
-  const step = (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * pow;
-  const top = Math.ceil(max / step - 1e-9) * step, out: number[] = [];
-  for (let v = 0; v <= top + step / 2; v += step) out.push(Math.round(v));
-  return out;
-}
-
-export const BAR_MAX = 24, BAR_GAP = 2, BAR_RADIUS = 4, MIN_SLOT = 12;
 export type Seg = { key: "input" | "output"; value: number; y: number; h: number; round: boolean };
 export type DayCol = { day: string; index: number; x: number; w: number; cx: number; slotX: number; slotW: number; segs: Seg[]; total: number };
 export type DayLayout = { width: number; height: number; baseY: number; top: number; left: number; plotW: number; plotH: number; ticks: { v: number; y: number }[]; cols: DayCol[]; labelEvery: number };
@@ -164,11 +140,3 @@ export function dayLayout(days: UsageDay[], box: Box): DayLayout {
 }
 /** 第 i 天要不要标日子：按 labelEvery 从最后一天往前数（今天总有标签） */
 export const showDayLabel = (l: Pick<DayLayout, "labelEvery" | "cols">, i: number): boolean => (l.cols.length - 1 - i) % l.labelEvery === 0;
-
-/** 一段柱子的 SVG path：round = 顶上两个角 4px 圆角（半径不超过半宽和段高），底边方的 */
-export function barPath(x: number, y: number, w: number, h: number, round: boolean): string {
-  const f = (v: number) => Math.round(v * 100) / 100;
-  if (!round) return `M${f(x)},${f(y)}h${f(w)}v${f(h)}h${f(-w)}Z`;
-  const r = Math.max(0, Math.min(BAR_RADIUS, w / 2, h));
-  return `M${f(x)},${f(y + h)}V${f(y + r)}A${f(r)},${f(r)} 0 0 1 ${f(x + r)},${f(y)}H${f(x + w - r)}A${f(r)},${f(r)} 0 0 1 ${f(x + w)},${f(y + r)}V${f(y + h)}Z`;
-}

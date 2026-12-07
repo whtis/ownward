@@ -4,7 +4,7 @@ import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "./api.ts";
 import { t } from "./i18n.ts";
-import { caps, capOf, modelDisplayName, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
+import { caps, capOf, knownDefaultEffort, modelDisplayName, providerEfforts, providerEnabled, refreshCatalog } from "./new/catalog.ts";
 
 export interface EngineTuple {
   provider: string;
@@ -32,17 +32,6 @@ const GLOBAL_PROVIDERS = [
   { id: "codebuddy", short: "Buddy" },
   { id: "pi", short: "pi" },
 ] as const;
-
-const EFFORT_SHORT: Record<string, string> = {
-  off: "off",
-  minimal: "min",
-  low: "low",
-  medium: "med",
-  high: "high",
-  xhigh: "xh",
-  max: "max",
-  ultra: "ult",
-};
 
 type PopPos = { left: number; top?: number; bottom?: number };
 
@@ -196,7 +185,9 @@ export function EngineTuplePicker({
                   const nextCap = capOf(c, opt.id);
                   const nextModel = opt.id === value.provider ? (value.model || "") : (nextCap.cliDefault?.model || nextCap.defaultModel || "");
                   const nextEffs = providerEfforts(c, opt.id, nextModel);
-                  const nextEff = opt.id === value.provider && nextEffs.includes(value.effort || "") ? (value.effort || "") : "";
+                  const nextEff = opt.id === value.provider && value.effort && nextEffs.includes(value.effort)
+                    ? value.effort
+                    : knownDefaultEffort(c, opt.id, nextModel);
                   setProvider(opt.id); setModel(nextModel); setEffort(nextEff);
                   void onApply({ provider: opt.id, model: nextModel, effort: nextEff }, { keepOpen: true });
                 }}
@@ -219,8 +210,11 @@ export function EngineTuplePicker({
               data-on={model === "" ? "true" : undefined}
               disabled={saving}
               onClick={() => {
+                const allowed = providerEfforts(c, activeProvider, "");
+                const nextEff = effort && allowed.includes(effort) ? effort : knownDefaultEffort(c, activeProvider, "");
                 setModel("");
-                void onApply({ provider: activeProvider, model: "", effort }, { keepOpen: false });
+                setEffort(nextEff);
+                void onApply({ provider: activeProvider, model: "", effort: nextEff }, { keepOpen: false });
               }}
             >
               <span class="nx-etp-model-t">{t("默认模型")}</span>
@@ -243,9 +237,9 @@ export function EngineTuplePicker({
                 disabled={saving}
                 onClick={() => {
                   const allowed = providerEfforts(c, activeProvider, m);
-                  const nextEff = effort && allowed.length && !allowed.includes(effort)
-                    ? (mode === "session" ? (allowed[0] || "") : "")
-                    : effort;
+                  const nextEff = effort && allowed.includes(effort)
+                    ? effort
+                    : knownDefaultEffort(c, activeProvider, m);
                   setModel(m);
                   setEffort(nextEff);
                   void onApply({ provider: activeProvider, model: m, effort: nextEff }, { keepOpen: false });
@@ -263,20 +257,6 @@ export function EngineTuplePicker({
         <div class="nx-etp-eff-bar">
           <span class="nx-etp-eff-lbl">{t("深度")}</span>
           <div class="nx-etp-effs" role="group" aria-label={t("思考深度")}>
-            {mode !== "session" && (
-              <button
-                type="button"
-                class="nx-etp-eff"
-                data-on={effort === "" ? "true" : undefined}
-                disabled={saving}
-                onClick={() => {
-                  setEffort("");
-                  void onApply({ provider: activeProvider, model, effort: "" }, { keepOpen: true });
-                }}
-              >
-                {t("默认")}
-              </button>
-            )}
             {efforts.map((ef) => (
               <button
                 key={ef}
@@ -290,7 +270,7 @@ export function EngineTuplePicker({
                   void onApply({ provider: activeProvider, model, effort: ef }, { keepOpen: true });
                 }}
               >
-                {EFFORT_SHORT[ef] || ef}
+                {ef}
               </button>
             ))}
           </div>

@@ -67,8 +67,13 @@ sealed class EngineSheetMode {
 fun DraftEnginePicker(client: OwnwardClient, selection: ActiveEngineSpec?, onApplied: (ActiveEngineSpec?) -> Unit) {
     var presented by remember { mutableStateOf(false) }
     TextButton(onClick = { presented = true }) {
-        Text(selection?.let { it.model.ifEmpty { it.provider } } ?: tr("默认模型", "Default model"),
-            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            selection?.let { listOf(it.model.ifEmpty { it.provider }, it.effort).filter(String::isNotEmpty).joinToString(" · ") }
+                ?: tr("默认模型", "Default model"),
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
     if (presented) EngineTupleSheet(client, EngineSheetMode.Draft(selection, onApplied), onDismiss = { presented = false })
 }
@@ -112,11 +117,17 @@ fun EngineTupleSheet(
     var catalogModels by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogEfforts by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var catalogHandoffModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var catalogDefaultModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var catalogCliDefaultModels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var catalogCliDefaultEfforts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var catalogDisplayNames by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
+    var modelDefaultEffortsByProvider by remember { mutableStateOf<Map<String, Map<String, String>>>(emptyMap()) }
     var codexEffortsByModel by remember { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var modelEffortsByProvider by remember { mutableStateOf<Map<String, Map<String, List<String>>>>(emptyMap()) }
     var enabledProviders by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var saving by remember { mutableStateOf(false) }
+    var effortTouched by remember { mutableStateOf(false) }
+    var providerSwitched by remember { mutableStateOf(false) }
     var confirmUnknown by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -132,7 +143,11 @@ fun EngineTupleSheet(
             val mMap = mutableMapOf<String, List<String>>()
             val eMap = mutableMapOf<String, List<String>>()
             val hMap = mutableMapOf<String, String>()
+            val defModelMap = mutableMapOf<String, String>()
+            val cliModelMap = mutableMapOf<String, String>()
+            val cliEffortMap = mutableMapOf<String, String>()
             val dMap = mutableMapOf<String, Map<String, String>>()
+            val mdeMap = mutableMapOf<String, Map<String, String>>()
             val meMap = mutableMapOf<String, Map<String, List<String>>>()
             for (p in listOf("claude", "codebuddy", "agy", "pi")) {
                 val sec = root[p] as? JsonObject ?: continue
@@ -141,6 +156,11 @@ fun EngineTupleSheet(
                 (sec["efforts"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty) }
                     ?.takeIf { it.isNotEmpty() }?.let { eMap[p] = it }
                 (sec["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap[p] = it }
+                (sec["defaultModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { defModelMap[p] = it }
+                (sec["cliDefault"] as? JsonObject)?.let { cd ->
+                    (cd["model"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliModelMap[p] = it }
+                    (cd["effort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliEffortMap[p] = it }
+                }
                 (sec["modelEfforts"] as? JsonObject)?.let { obj ->
                     val inner = mutableMapOf<String, List<String>>()
                     obj.forEach { (mKey, arrVal) ->
@@ -150,15 +170,19 @@ fun EngineTupleSheet(
                 }
                 (sec["modelInfo"] as? JsonObject)?.let { obj ->
                     val names = mutableMapOf<String, String>()
+                    val defs = mutableMapOf<String, String>()
                     obj.forEach { (mKey, infoVal) ->
-                        ((infoVal as? JsonObject)?.get("displayName") as? JsonPrimitive)?.content
-                            ?.takeIf(String::isNotEmpty)?.let { names[mKey] = it }
+                        val infoObj = infoVal as? JsonObject ?: return@forEach
+                        (infoObj["displayName"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { names[mKey] = it }
+                        (infoObj["defaultEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { defs[mKey] = it }
                     }
                     dMap[p] = names
+                    if (defs.isNotEmpty()) mdeMap[p] = defs
                 }
             }
             val cdxMap = mutableMapOf<String, List<String>>()
             val cdxNames = mutableMapOf<String, String>()
+            val cdxDefs = mutableMapOf<String, String>()
             val cdxObj = root["codex"] as? JsonObject
             val cdxModels = cdxObj?.get("models") as? JsonArray
             val slugs = mutableListOf<String>()
@@ -167,17 +191,28 @@ fun EngineTupleSheet(
                 val slug = (obj["slug"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty) ?: return@forEach
                 slugs += slug
                 (obj["displayName"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cdxNames[slug] = it }
+                (obj["defaultEffort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cdxDefs[slug] = it }
                 (obj["efforts"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }?.let { cdxMap[slug] = it }
             }
             if (cdxObj != null) {
                 mMap["codex"] = slugs
                 dMap["codex"] = cdxNames
+                if (cdxDefs.isNotEmpty()) mdeMap["codex"] = cdxDefs
+                (cdxObj["defaultModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { defModelMap["codex"] = it }
                 (cdxObj["handoffModel"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { hMap["codex"] = it }
+                (cdxObj["cliDefault"] as? JsonObject)?.let { cd ->
+                    (cd["model"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliModelMap["codex"] = it }
+                    (cd["effort"] as? JsonPrimitive)?.content?.takeIf(String::isNotEmpty)?.let { cliEffortMap["codex"] = it }
+                }
             }
             catalogModels = mMap
             catalogEfforts = eMap
             catalogHandoffModels = hMap
+            catalogDefaultModels = defModelMap
+            catalogCliDefaultModels = cliModelMap
+            catalogCliDefaultEfforts = cliEffortMap
             catalogDisplayNames = dMap
+            modelDefaultEffortsByProvider = mdeMap
             codexEffortsByModel = cdxMap
             modelEffortsByProvider = meMap
             catalogLoaded = true
@@ -196,13 +231,41 @@ fun EngineTupleSheet(
     fun effortsFor(p: String, m: String): List<String> {
         if (p.isEmpty()) return emptyList()
         if (p == "codex") {
-            val effM = m.ifEmpty { catalogModels["codex"]?.firstOrNull() ?: workProviderDefaultModel("codex") }
+            val effM = m.ifEmpty { catalogDefaultModels["codex"] ?: catalogModels["codex"]?.firstOrNull() ?: workProviderDefaultModel("codex") }
             return codexEffortsByModel[effM] ?: if (catalogLoaded) emptyList() else workProviderEfforts("codex", effM)
         }
         if (m.isNotEmpty()) {
             modelEffortsByProvider[p]?.get(m)?.let { return it }
         }
         return catalogEfforts[p]?.takeIf { it.isNotEmpty() } ?: workProviderEfforts(p, m)
+    }
+
+    /** 仅返回引擎 / 模型明确声明的真实默认思考深度，未声明时返回空串，绝不猜测。 */
+    fun knownDefaultEffortFor(p: String, m: String): String {
+        if (p.isEmpty()) return ""
+        val allowed = effortsFor(p, m)
+        if (allowed.isEmpty()) return ""
+        val cliModel = catalogCliDefaultModels[p].orEmpty()
+        val cliEff = catalogCliDefaultEfforts[p].orEmpty()
+        val cliMatches = p != "agy" || m.isEmpty() || cliModel.isEmpty() || cliModel == m
+        if (cliMatches && cliEff.isNotEmpty() && cliEff in allowed) return cliEff
+        val effM = m.ifEmpty {
+            if (p == "codex") catalogDefaultModels["codex"] ?: catalogModels["codex"]?.firstOrNull().orEmpty() else cliModel
+        }
+        val modelDef = modelDefaultEffortsByProvider[p]?.get(effM).orEmpty()
+        if (modelDef.isNotEmpty() && modelDef in allowed) return modelDef
+        if (!catalogLoaded) {
+            val offlineDef = workProviderDefaultEffort(p, effM)
+            if (offlineDef.isNotEmpty() && offlineDef in allowed) return offlineDef
+        }
+        if (allowed.size == 1) return allowed.first()
+        return ""
+    }
+
+    LaunchedEffect(catalogLoaded) {
+        if (catalogLoaded && !effortTouched && providerSwitched && provider.isNotEmpty() && effort.isEmpty()) {
+            effort = knownDefaultEffortFor(provider, model)
+        }
     }
 
     val allowEmptyModelEffort = isDraft || provider == currentSessionProvider
@@ -233,10 +296,15 @@ fun EngineTupleSheet(
     fun selectProvider(next: String) {
         confirmUnknown = false
         errorMsg = null
+        providerSwitched = true
+        effortTouched = false
         provider = next
-        if (next.isEmpty() || isDraft) {
+        if (next.isEmpty()) {
             model = ""
             effort = ""
+        } else if (isDraft) {
+            model = ""
+            effort = knownDefaultEffortFor(next, "")
         } else if (next == currentSessionProvider && sessionState != null) {
             model = sessionState.model.orEmpty()
             effort = sessionState.effort.orEmpty()
@@ -244,8 +312,7 @@ fun EngineTupleSheet(
             val mList = modelsFor(next)
             val defM = catalogHandoffModels[next] ?: workProviderHandoffModel(next)
             model = if (defM in mList) defM else (mList.firstOrNull() ?: defM)
-            val eList = effortsFor(next, model)
-            effort = if ("medium" in eList) "medium" else (eList.firstOrNull() ?: "medium")
+            effort = knownDefaultEffortFor(next, model)
         }
     }
 
@@ -262,13 +329,13 @@ fun EngineTupleSheet(
                     }
                     is EngineSheetMode.Session -> {
                         val effM = if (!allowEmptyModelEffort && model.isEmpty()) workProviderHandoffModel(provider) else model
-                        val effE = if (!allowEmptyModelEffort && effort.isEmpty()) workProviderDefaultEffort(provider, effM) else effort
+                        // 按界面当前选中值原样提交，不背着界面静默替换未展示的档位
                         client.devHandoff(
                             id = mode.taskId,
                             providerId = provider,
                             confirmUnknownOutcome = confirmUnknown,
                             model = effM,
-                            effort = effE,
+                            effort = effort,
                             reason = if (provider == currentSessionProvider) "manual-reconfigure" else "manual-handoff",
                         )
                         confirmUnknown = false
@@ -344,8 +411,8 @@ fun EngineTupleSheet(
                                         errorMsg = null
                                         model = v
                                         val allowed = effortsFor(provider, v)
-                                        if (effort.isNotEmpty() && effort !in allowed) {
-                                            effort = if (allowEmptyModelEffort) "" else if ("medium" in allowed) "medium" else allowed.firstOrNull().orEmpty()
+                                        if (effort.isEmpty() || effort !in allowed) {
+                                            effort = knownDefaultEffortFor(provider, v)
                                         }
                                     }.padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -368,7 +435,8 @@ fun EngineTupleSheet(
                 }
 
                 // 3. Effort
-                val efforts = effortsFor(provider, model)
+                val rawEfforts = effortsFor(provider, model)
+                val efforts = if (effort.isNotEmpty() && effort !in rawEfforts) listOf(effort) + rawEfforts else rawEfforts
                 if (efforts.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(tr("3. 思考深度 (Effort)", "3. Thinking depth"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -376,17 +444,10 @@ fun EngineTupleSheet(
                             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (allowEmptyModelEffort) {
-                                FilterChip(
-                                    selected = effort.isEmpty(),
-                                    onClick = { confirmUnknown = false; errorMsg = null; effort = "" },
-                                    label = { Text(tr("默认", "Default")) },
-                                )
-                            }
                             efforts.forEach { ef ->
                                 FilterChip(
                                     selected = effort == ef,
-                                    onClick = { confirmUnknown = false; errorMsg = null; effort = ef },
+                                    onClick = { confirmUnknown = false; errorMsg = null; effortTouched = true; effort = ef },
                                     label = { Text(ef) },
                                 )
                             }

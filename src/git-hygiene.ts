@@ -13,7 +13,7 @@ import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { notify } from "./notify.ts";
 import { isWithin } from "./path-within.ts";
 import { listRoles, type Role } from "./roles.ts";
-import { publishShare } from "./share.ts";
+import { publishShare, shareVisibilityLabel, type ShareVisibility } from "./share.ts";
 import { cfg, DATA, ensureDir, expandHome, fmt, log, run, TZ, workbenchUrl } from "./util.ts";
 import { listWorktrees, worktreeRoot, type WorktreeEntry } from "./worktrees.ts";
 
@@ -107,7 +107,7 @@ export interface GitHygieneDeps {
   worktrees?: () => Promise<{ root: string; entries: WorktreeEntry[]; totalKb: number }>;
   notifyFn?: typeof notify;
   postAssistant?: (text: string, dataRoot: string) => Promise<void> | void;
-  publishHtml?: (title: string, html: string) => { url: string; localPath: string } | null;
+  publishHtml?: (title: string, html: string) => { url: string; localPath: string; visibility?: ShareVisibility } | null;
 }
 
 export interface GitHygieneRunResult {
@@ -115,6 +115,7 @@ export interface GitHygieneRunResult {
   notified: boolean;
   reason: string;
   shareUrl?: string;
+  shareVisibility?: ShareVisibility;
   freshP1Count: number;
   freshP2Count: number;
 }
@@ -675,6 +676,7 @@ function buildSummaryLines(
   repos: RepoHygieneFinding[],
   worktrees: WorktreeHygieneFinding[],
   shareUrl?: string,
+  shareVisibility: ShareVisibility = "link",
 ): { headline: string; context: string[]; assistantMarkdown: string } {
   const p1Repos = repos.filter((r) => r.severity === "p1");
   const p2Repos = repos.filter((r) => r.severity === "p2");
@@ -733,7 +735,7 @@ function buildSummaryLines(
     }
   }
   if (shareUrl) {
-    md.push(`\n完整交互清单：${shareUrl}（如需我派对应角色清理已合分支或 worktree，直接回复即可）`);
+    md.push(`\n完整交互清单（${shareVisibilityLabel(shareVisibility)}）：${shareUrl}（如需我派对应角色清理已合分支或 worktree，直接回复即可）`);
   }
   return { headline, context, assistantMarkdown: md.join("\n") };
 }
@@ -799,25 +801,29 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
 
   // 生成完整交互 HTML 报告并发布到 share
   let shareUrl: string | undefined;
+  let shareVisibility: ShareVisibility = "link";
   try {
     const html = renderGitHygieneHtml(report);
     const title = `Git 工作区清理清单 · ${clock.date}`;
     if (deps.publishHtml) {
-      shareUrl = deps.publishHtml(title, html)?.url;
+      const pub = deps.publishHtml(title, html);
+      shareUrl = pub?.url;
+      if (pub?.visibility === "auth" || pub?.visibility === "link") shareVisibility = pub.visibility;
     } else {
       const pub = publishShare(
         { title, html, slug: "git-hygiene", visibility: "link", expiresDays: 7 },
         { ...(deps.shareRoot ? { root: deps.shareRoot } : {}), now: nowMs },
       );
       shareUrl = pub.url;
+      shareVisibility = pub.entry.visibility;
     }
   } catch (e) {
     log(`git-hygiene: publish share html failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  const { headline, context, assistantMarkdown } = buildSummaryLines(freshRepos, freshWts, shareUrl);
+  const { headline, context, assistantMarkdown } = buildSummaryLines(freshRepos, freshWts, shareUrl, shareVisibility);
   const actions = [
-    ...(shareUrl ? [{ text: "查看完整清单", url: shareUrl, primary: true }] : []),
+    ...(shareUrl ? [{ text: `查看完整清单（${shareVisibilityLabel(shareVisibility)}）`, url: shareUrl, primary: true }] : []),
     { text: "打开工作台", url: workbenchUrl("/?tab=today"), primary: !shareUrl },
   ];
 
@@ -859,7 +865,15 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
   }
   writeHygieneState(state, dataRoot);
 
-  return { report, notified: true, reason: freshP1Count > 0 ? "p1-notified" : "p2-summary", shareUrl, freshP1Count, freshP2Count };
+  return {
+    report,
+    notified: true,
+    reason: freshP1Count > 0 ? "p1-notified" : "p2-summary",
+    shareUrl,
+    ...(shareUrl ? { shareVisibility } : {}),
+    freshP1Count,
+    freshP2Count,
+  };
 }
 
 let scheduleRunning = false;
@@ -911,10 +925,12 @@ export function registerGitHygieneTools(): void {
     handler: async (_caller, args) => {
       const report = await scanGitHygiene();
       let shareUrl: string | undefined;
+      let shareVisibility: ShareVisibility | undefined;
       if (args.publish_html === true) {
         const html = renderGitHygieneHtml(report);
         const pub = publishShare({ title: `Git 工作区清理清单 · ${fmt(new Date(), "date")}`, html, slug: "git-hygiene", visibility: "link", expiresDays: 7 });
         shareUrl = pub.url;
+        shareVisibility = pub.entry.visibility;
       }
       return {
         ok: true,
@@ -923,7 +939,11 @@ export function registerGitHygieneTools(): void {
         skipped_active: report.skippedActiveCount,
         p1_count: report.p1Count,
         p2_count: report.p2Count,
-        ...(shareUrl ? { share_url: shareUrl } : {}),
+        ...(shareUrl ? {
+          share_url: shareUrl,
+          share_visibility: shareVisibility,
+          share_visibility_label: shareVisibilityLabel(shareVisibility || "link"),
+        } : {}),
         repos: report.repos.slice(0, 30),
         worktrees: report.worktrees.slice(0, 30),
       };

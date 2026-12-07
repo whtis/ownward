@@ -51,6 +51,7 @@ export function parseRoute(search: string): Route {
   const tab = q.get("tab");
   if (tab === "sources") return parseRoute("?tab=plugins&item=sources");
   if (tab === "portfolio") return parseRoute("?tab=plugins&item=portfolio");
+  if (tab === "insights") return parseRoute("?tab=plugins&item=insights");
   const item = (q.get("item") || "").trim();
   const turnRaw = q.get("turn");
   const turn = turnRaw !== null && /^\d{1,7}$/.test(turnRaw) ? Number(turnRaw) : null;
@@ -170,6 +171,7 @@ export function placeOf(r: Route): string {
   if (r.todayView === "calendar") return "日历";
   if (r.tab === "plugins" && r.item === "sources") return "来源";
   if (r.tab === "plugins" && r.item === "portfolio") return "资产";
+  if (r.tab === "plugins" && r.item === "insights") return "洞察";
   return PLACE[r.tab];
 }
 /** 来处是列表里点的行（工作页上普通的一件事 / 没选中）：桌面上列表一直在，不算来处；手机上列表是一页，算 */

@@ -63,6 +63,14 @@ struct WorkListSection: View {
     var highlight: String? = nil
     let open: (WorkItem) -> Void
     @State private var expandedSeen: Set<String> = []
+    @State private var expandedSubtasks: [String: Bool] = [:]
+
+    private func isSubExpanded(_ parentId: String, children: [WorkItem], searching: Bool) -> Bool {
+        guard !children.isEmpty else { return false }
+        if searching { return true }
+        if let highlight, !highlight.isEmpty, children.contains(where: { $0.id == highlight }) { return true }
+        return expandedSubtasks[parentId] ?? hasActiveSubtask(children, selectedId: highlight)
+    }
 
     var body: some View {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -78,7 +86,9 @@ struct WorkListSection: View {
                     Button(tr("全部看过", "Mark all seen")) { Task { await store.markSeen(unseen) } }.font(.owLabelS).buttonStyle(.borderless).padding(.trailing, 16)
                 }
             }
-            ForEach(g.items) { it in row(it, now: now, canMark: true) }
+            ForEach(g.items) { it in
+                parentWithChildren(it, group: g, now: now, canMark: true, searching: searching)
+            }
             if !g.seen.isEmpty {
                 let isOpen = searching || expandedSeen.contains(g.key)
                 if !searching {
@@ -87,14 +97,64 @@ struct WorkListSection: View {
                     }
                     .font(.owLabelS).buttonStyle(.borderless).padding(.horizontal, 20).padding(.vertical, 4)
                 }
-                if isOpen { ForEach(g.seen) { it in row(it, now: now, canMark: false) } }
+                if isOpen {
+                    ForEach(g.seen) { it in
+                        parentWithChildren(it, group: g, now: now, canMark: false, searching: searching)
+                    }
+                }
             }
         }
     }
 
-    private func row(_ it: WorkItem, now: Int64, canMark: Bool) -> some View {
+    @ViewBuilder
+    private func parentWithChildren(_ parent: WorkItem, group: WorkGroup, now: Int64, canMark: Bool, searching: Bool) -> some View {
+        let children = group.childrenByRoot[parent.id] ?? []
+        let subOpen = isSubExpanded(parent.id, children: children, searching: searching)
+        let subActive = !children.isEmpty && hasActiveSubtask(children)
+        row(
+            parent,
+            now: now,
+            canMark: canMark,
+            isChild: false,
+            subtasksCount: children.count,
+            subtasksExpanded: subOpen,
+            subtasksActive: subActive,
+            onToggleSubtasks: children.isEmpty ? nil : {
+                Haptics.selection()
+                withOWAnimation(.snappy) {
+                    expandedSubtasks[parent.id] = !subOpen
+                }
+            }
+        )
+        if subOpen {
+            ForEach(children) { child in
+                row(child, now: now, canMark: !child.seen, isChild: true)
+            }
+        }
+    }
+
+    private func row(
+        _ it: WorkItem,
+        now: Int64,
+        canMark: Bool,
+        isChild: Bool = false,
+        subtasksCount: Int = 0,
+        subtasksExpanded: Bool = false,
+        subtasksActive: Bool = false,
+        onToggleSubtasks: (() -> Void)? = nil
+    ) -> some View {
         let quickSeen: (() -> Void)? = (canMark && canQuickMarkSeen(it)) ? { Task { await store.markSeen([it.id]) } } : nil
-        return WorkRow(item: it, now: now, timezone: store.timezone, onMarkSeen: quickSeen) { open(it) }
+        return WorkRow(
+            item: it,
+            now: now,
+            timezone: store.timezone,
+            isChild: isChild,
+            subtasksCount: subtasksCount,
+            subtasksExpanded: subtasksExpanded,
+            subtasksActive: subtasksActive,
+            onToggleSubtasks: onToggleSubtasks,
+            onMarkSeen: quickSeen
+        ) { open(it) }
             .background(highlight == it.id ? OW.accent.opacity(0.14) : .clear)
             .owAnimation(.snappy, value: highlight)
             .id(it.id)
@@ -108,6 +168,11 @@ private struct WorkRow: View {
     let item: WorkItem
     let now: Int64
     let timezone: String?
+    var isChild: Bool = false
+    var subtasksCount: Int = 0
+    var subtasksExpanded: Bool = false
+    var subtasksActive: Bool = false
+    var onToggleSubtasks: (() -> Void)? = nil
     var onMarkSeen: (() -> Void)? = nil
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -115,36 +180,49 @@ private struct WorkRow: View {
     var body: some View {
         let color = Color(hexString: itemColor(item))
         let st = itemStatus(item)
+        let avatarSize: CGFloat = isChild ? 24 : 32
         HStack(alignment: .center, spacing: 4) {
+            if isChild {
+                Rectangle()
+                    .fill(OW.outline)
+                    .frame(width: 1)
+                    .padding(.leading, 30)
+                    .padding(.trailing, 8)
+                    .accessibilityHidden(true)
+            }
             Button(action: action) {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: isChild ? 10 : 12) {
                     // 角色色头像：淡底 + 色字；主助手统一使用柴犬掌柜阿柴头像
                     if item.kind == "ask" {
                         Image("ShibaAvatar")
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 32, height: 32)
+                            .frame(width: avatarSize, height: avatarSize)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(OW.outline, lineWidth: 0.75))
                             .accessibilityHidden(true)
                     } else {
                         Text(avatarText(item))
-                            .font(.owLabelM).foregroundStyle(color)
-                            .frame(width: 32, height: 32)
+                            .font(isChild ? .owLabelS : .owLabelM).foregroundStyle(color)
+                            .frame(width: avatarSize, height: avatarSize)
                             .background(color.opacity(0.16), in: Circle())
                             .dynamicTypeSize(...DynamicTypeSize.xLarge)     // 头像是定尺寸的圆，字跟着放大就溢出圈外
                             .accessibilityHidden(true)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title.isEmpty ? item.id : item.title)
-                            .font(item.seen ? .owBodyM : .owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
+                            .font(isChild ? (item.seen ? .owBodyS : .owBodyS.weight(.semibold)) : (item.seen ? .owBodyM : .owBodyM.weight(.semibold)))
+                            .foregroundStyle(OW.text)
+                            .lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
                         Text(workSubtitle(item, now: now, timezone: timezone)).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
                         WorkStatusLine(st: st)
                     }
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
-                .padding(.leading, 16).padding(.trailing, onMarkSeen == nil ? 16 : 4).padding(.vertical, 8)
+                .padding(.leading, isChild ? 2 : 16)
+                .padding(.trailing, (onMarkSeen == nil && onToggleSubtasks == nil) ? 16 : 4)
+                .padding(.vertical, isChild ? 6 : 8)
             }
             .buttonStyle(.plain)
             // VoiceOver 一行一个元素：「标题 · 谁 · 状态」（时间放 value，不抢在前面）
@@ -152,6 +230,29 @@ private struct WorkRow: View {
             .accessibilityLabel(workRowAccessibilityLabel(item))
             .accessibilityValue(workTimeLabel(ms: item.lastAt, now: now, timezone: timezone))
             .accessibilityAddTraits(.isButton)
+
+            if !isChild, subtasksCount > 0, let onToggleSubtasks {
+                Button(action: onToggleSubtasks) {
+                    Text("↳ \(String(subtasksCount))")
+                        .font(.owLabelS.monospacedDigit())
+                        .fontWeight(subtasksActive ? .semibold : .medium)
+                        .foregroundStyle(subtasksActive || subtasksExpanded ? OW.text : OW.textDim)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(subtasksExpanded ? OW.surface3 : OW.surface2, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(subtasksActive ? OW.outline : OW.outlineFaint, lineWidth: 1)
+                        )
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, onMarkSeen == nil ? 12 : 2)
+                .accessibilityLabel(tr("\(String(subtasksCount)) 个子任务", "\(String(subtasksCount)) subtasks"))
+                .accessibilityValue(subtasksExpanded ? tr("已展开", "Expanded") : tr("已收起", "Collapsed"))
+                .accessibilityHint(subtasksExpanded ? tr("轻点收起子任务", "Tap to collapse subtasks") : tr("轻点展开子任务", "Tap to expand subtasks"))
+            }
 
             if let onMarkSeen {
                 Button {
@@ -170,7 +271,6 @@ private struct WorkRow: View {
             }
         }
     }
-
 }
 
 /// 一句状态：只有「等你」铺暖底；失败标红；在跑 / 有结论是色点 + 文字（列表行与一件事页的头部共用）

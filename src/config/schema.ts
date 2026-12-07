@@ -39,6 +39,7 @@ const TIERS: Record<string, SettingTier> = {
   connectors: "public",
   approval: "public",
   assistant: "public",
+  labs: "public",
   dashboard: "advanced",
   triage: "advanced",
   llm: "advanced",

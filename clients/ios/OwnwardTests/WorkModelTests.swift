@@ -206,4 +206,79 @@ struct WorkModelTests {
         let reports = routineReports([r1Old, r1New, r2, blocked])
         #expect(reports.map { "\($0.item.id):\($0.count)" } == ["a2:2", "a3:1"])
     }
+
+    @Test func V4合一事项页协作子任务挂载与详情条摘要_共享表() throws {
+        let cDone = WorkCollaboration(rootTaskId: "p-done-unread", total: 2, running: 0, needsAttention: 0, reported: 1)
+        var pDoneUnread = item("p-done-unread", "done", seen: false, lastAt: 9000)
+        var subDoneUnread = item("c-done-unread", "done", seen: false, roleName: "public Owner", project: "public", lastAt: 8500)
+        pDoneUnread.collaboration = cDone; subDoneUnread.collaboration = cDone
+
+        let cRun = WorkCollaboration(rootTaskId: "p-run", total: 3, running: 1, needsAttention: 0, reported: 2)
+        var pRun = item("p-run", "running", lastAt: 8000)
+        var subRunUnread = item("c-run-unread", "done", seen: false, lastAt: 7500)
+        var subRunSeen = item("c-run-seen", "done", seen: true, lastAt: 7000)
+        pRun.collaboration = cRun; subRunUnread.collaboration = cRun; subRunSeen.collaboration = cRun
+
+        let cOrphan = WorkCollaboration(rootTaskId: "p-seen", total: 2, running: 0, needsAttention: 0, reported: 1)
+        var pSeen = item("p-seen", "done", seen: true, lastAt: 5000)
+        var subStillUnread = item("c-still-unread", "done", seen: false, lastAt: 5500)
+        pSeen.collaboration = cOrphan; subStillUnread.collaboration = cOrphan
+
+        let cHist = WorkCollaboration(rootTaskId: "p-hist", total: 2, running: 0, needsAttention: 0, reported: 1)
+        var pHist = item("p-hist", "done", seen: true, lastAt: 4000)
+        var subHist = item("c-hist", "done", seen: true, lastAt: 3500)
+        pHist.collaboration = cHist; subHist.collaboration = cHist
+
+        let cWait = WorkCollaboration(rootTaskId: "p-wait", total: 2, running: 0, needsAttention: 2, reported: 0)
+        var pWait = item("p-wait", "needs-you", reason: "待批准", pending: 1, lastAt: 9500)
+        var subWait = item("c-wait", "needs-you", reason: "待批准", pending: 1, lastAt: 9400)
+        pWait.collaboration = cWait; subWait.collaboration = cWait
+
+        let sections = v4WorkSections(
+            [pDoneUnread, subDoneUnread, pRun, subRunUnread, subRunSeen, pSeen, subStillUnread, pHist, subHist, pWait, subWait],
+            source: .hand
+        )
+
+        let needs = try #require(sections.first { $0.key == "needs-you" })
+        #expect(needs.items.map(\.id) == ["p-wait", "c-wait"])
+
+        let running = try #require(sections.first { $0.key == "running" })
+        #expect(running.items.map(\.id) == ["p-run"])
+        #expect(running.childrenByRoot["p-run"]?.map(\.id) == ["c-run-unread", "c-run-seen"])
+        #expect(hasActiveSubtask(running.childrenByRoot["p-run"] ?? []))
+        #expect(unseenDone(running).isEmpty)
+
+        let done = try #require(sections.first { $0.key == "done" })
+        #expect(done.items.map(\.id) == ["p-done-unread", "c-still-unread"])
+        #expect(done.childrenByRoot["p-done-unread"]?.map(\.id) == ["c-done-unread"])
+        #expect(done.seen.map(\.id) == ["p-seen", "p-hist"])
+        #expect(done.childrenByRoot["p-seen"] == nil)
+        #expect(done.childrenByRoot["p-hist"]?.map(\.id) == ["c-hist"])
+        #expect(hasActiveSubtask(done.childrenByRoot["p-done-unread"] ?? []))
+        #expect(!hasActiveSubtask(done.childrenByRoot["p-hist"] ?? []))
+        #expect(hasActiveSubtask(done.childrenByRoot["p-hist"] ?? [], selectedId: "c-hist"))
+        #expect(unseenDone(done) == ["p-done-unread", "c-still-unread", "c-done-unread"])
+
+        let filtered = v4WorkSections([pDoneUnread, subDoneUnread], source: .hand, role: "public Owner")
+        #expect(filtered.flatMap(\.items).map(\.id) == ["c-done-unread"])
+        #expect(filtered.first?.childrenByRoot.isEmpty == true)
+
+        let view = CollaborationView(
+            rootTaskId: "root",
+            nodes: [
+                CollaborationNode(id: "root", taskId: "root", parentTaskId: nil, depth: 0, title: "调研多角色协作方案", roleName: "ownward Owner", purpose: "work", state: "ended", summary: "", prUrl: ""),
+                CollaborationNode(id: "sub-1", taskId: "sub-1", parentTaskId: "root", depth: 1, title: "设计运行洞察看板方案", roleName: "public Owner", purpose: "research", state: "reported", summary: "", prUrl: ""),
+            ],
+            truncated: false,
+            lastAt: 1000,
+            running: 0,
+            needsAttention: 0,
+            reported: 1
+        )
+        #expect(collabSummaryText(view) == "1 项已回报")
+        #expect(collabQuickNodes(view, selectedTaskId: "root").compactMap(\.taskId) == ["sub-1"])
+        #expect(collabQuickNodes(view, selectedTaskId: "sub-1").compactMap(\.taskId) == ["root"])
+        #expect(isSafeGithubPrUrl("https://github.com/whtis/ownward/pull/1"))
+        #expect(!isSafeGithubPrUrl("javascript:alert(1)"))
+    }
 }

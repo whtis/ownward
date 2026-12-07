@@ -416,6 +416,34 @@ data class WorkCollaboration(
     val running: Int = 0,
     val needsAttention: Int = 0,
     val reported: Int = 0,
+    val ownColumn: String? = null,
+    val ownFailed: Boolean = false,
+)
+
+@Serializable
+data class CollaborationNode(
+    val id: String = "",
+    val taskId: String? = null,
+    val parentTaskId: String? = null,
+    val depth: Int = 0,
+    val title: String = "",
+    val roleName: String = "",
+    val purpose: String = "work",       // work | review | research
+    val state: String = "ended",        // running | waiting | reported | ended | failed | unknown | missing
+    val summary: String = "",
+    val prUrl: String = "",
+)
+
+@Serializable
+data class CollaborationView(
+    val rootTaskId: String = "",
+    val nodes: List<CollaborationNode> = emptyList(),
+    val truncated: Boolean = false,
+    @Serializable(with = EpochMsSerializer::class)
+    val lastAt: Long = 0,
+    val running: Int = 0,
+    val needsAttention: Int = 0,
+    val reported: Int = 0,
 )
 
 @Serializable
@@ -530,6 +558,7 @@ data class WorkItemDetailLite(
     val ask: String = "",
     val report: String = "",
     val thread: WorkThreadSlice? = null,
+    val collaboration: CollaborationView? = null,
 )
 
 // ---- 主助手（src/assistant.ts，GET /api/assistant） ----
@@ -1038,11 +1067,16 @@ data class AppRelease(
     val notes: String = "",
     val downloadUrl: String = "",
     val sha256: String = "",
-    /** docs/app-guidelines.md §2：带 force_update 时弹窗不给「以后再说」 */
+    val sizeBytes: Long = 0,
+    val minRequiredBuild: Int = 0,
+    /** docs/app-guidelines.md §2：带 force_update 或低于 minRequiredBuild 时不给跳过 */
     @kotlinx.serialization.SerialName("force_update") val forceUpdate: Boolean = false,
     /** 仅客户端内部标记：daemon 的 /api/app/android 也处于同一 versionCode，GitHub 直链失败时可安全回退 /app/ownward.apk */
     @kotlinx.serialization.Transient val daemonFallbackAvailable: Boolean = false,
-)
+) {
+    fun isMandatory(currentCode: Int): Boolean =
+        forceUpdate || (minRequiredBuild > 0 && currentCode < minRequiredBuild)
+}
 
 // ---- V4 角色主页 / Topic 编排辩论 / Vault 笔记库 / 三元组引擎 / Shift 排班 ----
 

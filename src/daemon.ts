@@ -305,6 +305,20 @@ async function main() {
       import("./rooms/engine.ts").then((m) => m.sweepRoomTurns()).catch((e) => log(`room turns sweep: ${e}`));
     }, 10_000);
   }
+  {
+    const sweepDelivery = (startup = false) => void Promise.all([
+      import("./delivery-actions.ts"),
+      import("./work-items.ts"),
+    ]).then(([m, { notifyWorkChanged }]) => {
+      const settled = m.reconcileDeliveryJobs(DATA, { startup });
+      if (settled) {
+        if (startup) log(`delivery reconcile [startup]: settled ${settled} job(s)`);
+        notifyWorkChanged("room");
+      }
+    }).catch((e) => log(`delivery reconcile: ${e}`));
+    void import("./rooms/engine.ts").then(() => sweepDelivery(true)).catch(() => sweepDelivery(true));
+    setInterval(() => sweepDelivery(false), 10_000);
+  }
   if (cfg.assistant?.lark?.enabled === true) {
     void import("./assistant.ts").then(async (m) => {
       const n = await m.assistantRecoverOrphans();
@@ -391,6 +405,12 @@ async function main() {
   setInterval(() => { import("./session-index.ts").then((m) => m.sweepSessionIndex({ maxAgeMs: 4_000, roots: cfg.architecture?.allowedRoots ?? [] })).catch((e) => log(`session index: ${e}`)); }, 5_000);
   setTimeout(() => { import("./usage-stats.ts").then((m) => m.sweepUsage()).catch((e) => log(`usage stats: ${e}`)); }, 20_000);
   setInterval(() => { import("./usage-stats.ts").then((m) => m.sweepUsage({ maxAgeMs: 50_000 })).catch((e) => log(`usage stats: ${e}`)); }, 60_000);
+  setTimeout(() => { import("./insights/index.ts").then((m) => m.sweepInsights()).catch((e) => log(`insights: ${e}`)); }, 25_000);
+  setInterval(() => { import("./insights/index.ts").then((m) => m.sweepInsights({ maxAgeMs: 50_000 })).catch((e) => log(`insights: ${e}`)); }, 60_000);
+  if (!staging) {
+    setTimeout(() => { import("./insights/index.ts").then((m) => m.refreshWorktreeSnapshot()).catch((e) => log(`insights worktree: ${e}`)); }, 40_000);
+    setInterval(() => { import("./insights/index.ts").then((m) => m.refreshWorktreeSnapshot()).catch((e) => log(`insights worktree: ${e}`)); }, 15 * 60_000);
+  }
   setInterval(() => { import("./flight-record.ts").then((m) => m.sweepFlights().catch((e) => log(`flight sweep: ${e}`))); }, 300_000);
   if (!staging) {
     setInterval(() => { import("./memory.ts").then((m) => m.sweepMemoryChores().catch((e) => log(`memory chores: ${e}`))); }, 600_000);

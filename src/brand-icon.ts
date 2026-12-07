@@ -6,7 +6,7 @@ export const BRAND_FAVICON_DATA_URI =
 
 export const BRAND_FAVICON_LINK_TAG = `<link rel="icon" type="image/svg+xml" href="${BRAND_FAVICON_DATA_URI}">`;
 
-/** 远程访问模式下允许免登只读获取的公开品牌静态图标白名单（无任何用户数据，用于令牌页与 /share/<token> 链接预览） */
+/** 远程访问模式下允许免登只读获取的公开品牌静态图标白名单（无任何用户数据，用于令牌页与 /share/{link,auth}/<token>（及旧 /share/<token>）链接预览） */
 export const PUBLIC_BRAND_ICON_PATHS: ReadonlySet<string> = new Set([
   "/favicon.ico",
   "/icon.svg",

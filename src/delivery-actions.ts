@@ -3,18 +3,19 @@
 // - 所有高风险交付动作（开 PR / 推送 / 预发布 / 预发布上线）严格受 HUMAN_VIA（web / lark / mobile）人机门保护，
 //   api / vertical 来源一律 403（AGENTS.md 红线 4）；
 // - 卡片通过 actions.ts openAction(kind: "decide", options, ref: { task_id }) 落盘，由 kernel/approval/signoff.ts 自动桥接进请求坞。
-import { createWriteStream, existsSync, mkdirSync, readFileSync } from "fs";
-import { join } from "path";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "fs";
+import { dirname, join, resolve } from "path";
 import { openAction } from "./actions.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { HUMAN_VIA } from "./breaker-actions.ts";
 import { noticeTime, recordNotice, type NoticeSource } from "./kernel/approval/notices.ts";
 import { repoAct, repoStatus, type RepoStatus } from "./repo-panel.ts";
+import { isRoomsLabEnabled } from "./labs.ts";
 import { detectRepoDeliveryCapability } from "./rooms/presets.ts";
 import { appendTimeline, findRoomByTaskId, getRoom, updateRoom } from "./rooms/store.ts";
-import type { DeliveryActionKind, DeliveryJob, RepoDeliveryCapability } from "./rooms/types.ts";
-import { DATA, ensureDir, log } from "./util.ts";
+import type { DeliveryActionKind, DeliveryJob, RepoDeliveryCapability, Room, RoomOutboundEvent } from "./rooms/types.ts";
+import { DATA, ensureDir, log, taskLink, workbenchUrl } from "./util.ts";
 
 export const DELIVER_OPTS_STAGE = ["预发布并上线", "仅放预发布", "提交并开 PR", "暂不发布"] as const;
 export const DELIVER_OPTS_GIT = ["提交并开 PR", "仅推送分支", "暂不发布"] as const;
@@ -28,9 +29,266 @@ export const roomQaActionId = (roomId: string) => `room-qa:${roomId}`;
 export const roomHaltActionId = (roomId: string) => `room-halt:${roomId}`;
 
 const JOBS_CAP = 200;
+const DELIVERY_RESULTS_DIR = "delivery-results";
+export const DELIVERY_LAUNCHD_PREFIX = "ai.ownward.delivery.";
+const ORPHAN_GRACE_MS = 15_000;
+
+export type DetachedJobState =
+  | { state: "running" }
+  | { state: "pending" }
+  | { state: "exited"; exitCode?: number }
+  | { state: "missing" };
+
+type DeliveryRoomEventSink = (ev: RoomOutboundEvent) => void;
+const roomEventSinks = new Set<DeliveryRoomEventSink>();
+const inMemoryRunningJobs = new Set<string>();
+
+export function onDeliveryRoomEvent(fn: DeliveryRoomEventSink): () => void {
+  roomEventSinks.add(fn);
+  return () => { roomEventSinks.delete(fn); };
+}
+
+function emitDeliveryRoomEvent(ev: RoomOutboundEvent): void {
+  for (const fn of roomEventSinks) {
+    try {
+      fn(ev);
+    } catch (e) {
+      deliveryDeps.log(`delivery room event: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+}
 
 function jobsFile(dataRoot = DATA): string {
   return join(dataRoot, "rooms", "delivery-jobs.json");
+}
+
+function deliveryResultsDir(dataRoot = DATA): string {
+  return join(dataRoot, "rooms", DELIVERY_RESULTS_DIR);
+}
+
+export function deliveryArtifactPaths(jobId: string, dataRoot = DATA): {
+  dir: string;
+  resultPath: string;
+  wrapperPath: string;
+  plistPath: string;
+} {
+  const dir = deliveryResultsDir(dataRoot);
+  return {
+    dir,
+    resultPath: join(dir, `${jobId}.json`),
+    wrapperPath: join(dir, `${jobId}.sh`),
+    plistPath: join(dir, `${jobId}.plist`),
+  };
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function xmlEscape(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&apos;",
+  }[c] ?? c));
+}
+
+function buildCleanDeliveryEnv(baseEnv: Record<string, string | undefined> = process.env): Record<string, string> {
+  const home = baseEnv.HOME || process.env.HOME || "";
+  const extraPaths = [
+    dirname(process.execPath),
+    home ? join(home, ".local", "bin") : "",
+    home ? join(home, ".bun", "bin") : "",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ].filter(Boolean);
+  const existingPath = (baseEnv.PATH || "").split(":").filter(Boolean);
+  const mergedPath: string[] = [];
+  for (const p of [...existingPath, ...extraPaths]) {
+    if (!mergedPath.includes(p)) mergedPath.push(p);
+  }
+  const env: Record<string, string> = { PATH: mergedPath.join(":") };
+  for (const key of ["HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL"]) {
+    const val = baseEnv[key];
+    if (val) env[key] = val;
+  }
+  if (!env.SHELL) env.SHELL = "/bin/bash";
+  if (!env.LANG) env.LANG = "en_US.UTF-8";
+  return env;
+}
+
+export function buildDeliveryWrapperScript(opts: {
+  jobId: string;
+  projectDir: string;
+  stageScriptPath: string;
+  branch: string;
+  ship: boolean;
+  resultPath: string;
+  logPath: string;
+  appendLog?: boolean;
+}): string {
+  const stageArgs = [
+    shellQuote(opts.stageScriptPath),
+    ...(opts.ship ? ["--ship"] : []),
+    "--ref",
+    shellQuote(opts.branch),
+  ].join(" ");
+  const lines = [
+    "#!/bin/bash",
+    "set -uo pipefail",
+    `JOB_ID=${shellQuote(opts.jobId)}`,
+    `PROJECT_DIR=${shellQuote(opts.projectDir)}`,
+    `RESULT_PATH=${shellQuote(opts.resultPath)}`,
+    `LOG_PATH=${shellQuote(opts.logPath)}`,
+    "WROTE=0",
+    "write_result() {",
+    '  local code="${1:-1}" ended_at tmp',
+    '  [ "$WROTE" = 1 ] && return 0',
+    "  WROTE=1",
+    '  mkdir -p "$(dirname "$RESULT_PATH")" 2>/dev/null || true',
+    '  ended_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+    '  tmp="${RESULT_PATH}.tmp.$$"',
+    '  printf \'{"jobId":"%s","exitCode":%d,"endedAt":"%s"}\\n\' "$JOB_ID" "$code" "$ended_at" > "$tmp" && mv -f "$tmp" "$RESULT_PATH"',
+    "}",
+    "trap 'write_result 143; exit 143' TERM",
+    "trap 'write_result 130; exit 130' INT",
+    "trap 'rc=$?; write_result \"$rc\"' EXIT",
+  ];
+  if (opts.appendLog) {
+    lines.push('mkdir -p "$(dirname "$LOG_PATH")" 2>/dev/null || true');
+    lines.push('exec >> "$LOG_PATH" 2>&1');
+  }
+  lines.push(
+    'cd "$PROJECT_DIR" || exit 1',
+    `bash ${stageArgs}`,
+    "rc=$?",
+    'write_result "$rc"',
+    'exit "$rc"',
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function buildDeliveryLaunchdPlist(opts: {
+  label: string;
+  wrapperPath: string;
+  projectDir: string;
+  logPath: string;
+  env?: Record<string, string>;
+}): string {
+  const env = opts.env ?? buildCleanDeliveryEnv();
+  const envEntries = Object.entries(env)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(v)}</string>`)
+    .join("\n");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    "<dict>",
+    "  <key>Label</key>",
+    `  <string>${xmlEscape(opts.label)}</string>`,
+    "  <key>ProgramArguments</key>",
+    "  <array>",
+    "    <string>/bin/bash</string>",
+    `    <string>${xmlEscape(opts.wrapperPath)}</string>`,
+    "  </array>",
+    "  <key>WorkingDirectory</key>",
+    `  <string>${xmlEscape(opts.projectDir)}</string>`,
+    "  <key>EnvironmentVariables</key>",
+    "  <dict>",
+    envEntries,
+    "  </dict>",
+    "  <key>RunAtLoad</key>",
+    "  <true/>",
+    "  <key>KeepAlive</key>",
+    "  <false/>",
+    "  <key>Umask</key>",
+    "  <integer>63</integer>",
+    "  <key>StandardOutPath</key>",
+    `  <string>${xmlEscape(opts.logPath)}</string>`,
+    "  <key>StandardErrorPath</key>",
+    `  <string>${xmlEscape(opts.logPath)}</string>`,
+    "</dict>",
+    "</plist>",
+    "",
+  ].join("\n");
+}
+
+const SAFE_DELIVERY_LABEL_RE = /^ai\.ownward\.delivery\.[a-z0-9-]+$/i;
+
+function isSafeDeliveryLabel(label: string | undefined): label is string {
+  return typeof label === "string" && SAFE_DELIVERY_LABEL_RE.test(label);
+}
+
+function isSafeDeliveryArtifactPath(p: string | undefined, dataRoot: string): p is string {
+  if (!p) return false;
+  const base = resolve(deliveryResultsDir(dataRoot));
+  return resolve(p).startsWith(`${base}/`);
+}
+
+export function parseLaunchdPrintState(output: string): DetachedJobState {
+  if (/^\s*state\s*=\s*running\b/m.test(output) || /^\s*pid\s*=\s*[1-9]\d*\b/m.test(output)) {
+    return { state: "running" };
+  }
+  if (
+    /^\s*state\s*=\s*(?:spawn scheduled|spawning|waiting)\b/m.test(output)
+    || /^\s*runs\s*=\s*0\b/m.test(output)
+    || /^\s*last exit code\s*=\s*\(never exited\)/m.test(output)
+  ) {
+    return { state: "pending" };
+  }
+  const codeMatch = output.match(/^\s*last exit code\s*=\s*(-?\d+)\b/m);
+  if (codeMatch) return { state: "exited", exitCode: Number(codeMatch[1]) };
+  return { state: "pending" };
+}
+
+function launchdDomain(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+  return `gui/${uid}`;
+}
+
+function realInspectLaunchdJob(label: string): DetachedJobState {
+  if (process.platform !== "darwin" || !isSafeDeliveryLabel(label)) return { state: "missing" };
+  const res = Bun.spawnSync(["launchctl", "print", `${launchdDomain()}/${label}`], { stdout: "pipe", stderr: "pipe" });
+  if (res.exitCode !== 0) return { state: "missing" };
+  return parseLaunchdPrintState(Buffer.from(res.stdout).toString("utf8"));
+}
+
+function realCleanupLaunchdJob(label: string): void {
+  if (process.platform !== "darwin" || !isSafeDeliveryLabel(label)) return;
+  Bun.spawnSync(["launchctl", "bootout", `${launchdDomain()}/${label}`], { stdout: "ignore", stderr: "ignore" });
+}
+
+function readDeliveryResultFile(resultPath: string, dataRoot: string): { exitCode: number; endedAt?: string } | null {
+  if (!isSafeDeliveryArtifactPath(resultPath, dataRoot) || !existsSync(resultPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(resultPath, "utf8")) as { exitCode?: unknown; endedAt?: unknown };
+    if (typeof parsed.exitCode === "number" && Number.isFinite(parsed.exitCode)) {
+      return {
+        exitCode: parsed.exitCode,
+        ...(typeof parsed.endedAt === "string" && parsed.endedAt ? { endedAt: parsed.endedAt } : {}),
+      };
+    }
+  } catch { /* 写盘中或损坏，等待下一次巡检或进程退出兜底 */ }
+  return null;
+}
+
+function cleanupDeliveryArtifacts(job: DeliveryJob, dataRoot: string): void {
+  if (isSafeDeliveryLabel(job.launchdLabel)) {
+    try { deliveryDeps.cleanupLaunchdJob(job.launchdLabel); } catch { /* 容错 */ }
+  }
+  const paths = deliveryArtifactPaths(job.id, dataRoot);
+  for (const p of new Set([job.resultPath, paths.resultPath, paths.wrapperPath, paths.plistPath])) {
+    if (!isSafeDeliveryArtifactPath(p, dataRoot)) continue;
+    try { rmSync(p, { force: true }); } catch { /* 容错 */ }
+  }
 }
 
 export function listDeliveryJobs(filter: { taskId?: string; roomId?: string; dataRoot?: string } = {}): DeliveryJob[] {
@@ -59,22 +317,84 @@ function saveDeliveryJob(job: DeliveryJob, dataRoot = DATA): DeliveryJob {
   return job;
 }
 
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
+const MAX_LOG_TAIL_BYTES = 16 * 1024;
+const MAX_FAILURE_HINT_CHARS = 220;
+
+/** 从交付日志尾部提炼最关键的一行失败原因（优先最后一个 ❌ 行），避免只给用户冷冰冰的「退出码 1」。 */
+export function extractDeliveryFailureHint(logPath?: string): string {
+  if (!logPath || !existsSync(logPath)) return "";
+  try {
+    const size = statSync(logPath).size;
+    if (size <= 0) return "";
+    const readLen = Math.min(size, MAX_LOG_TAIL_BYTES);
+    const buf = Buffer.alloc(readLen);
+    const fd = openSync(logPath, "r");
+    try { readSync(fd, buf, 0, readLen, size - readLen); } finally { closeSync(fd); }
+    const lines = buf
+      .toString("utf8")
+      .replace(ANSI_RE, "")
+      .replace(/\r/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let hit = "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!;
+      const idx = line.indexOf("❌");
+      if (idx >= 0) {
+        hit = line.slice(idx + "❌".length).trim();
+        if (hit) break;
+      }
+    }
+    if (!hit) {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!;
+        if (/\b(?:CONFLICT|fatal:|ERROR:|Terminated:|INSTALL_EXIT\s+[1-9])/i.test(line)) {
+          hit = line;
+          break;
+        }
+      }
+    }
+    if (!hit) return "";
+    return hit.length > MAX_FAILURE_HINT_CHARS ? `${hit.slice(0, MAX_FAILURE_HINT_CHARS - 1)}…` : hit;
+  } catch {
+    return "";
+  }
+}
+
 export interface DeliveryDeps {
   dataRoot: string;
   task: (id: string) => WorkTask | undefined;
   repoStatus: (taskId: string) => Promise<RepoStatus>;
   repoAct: (taskId: string, action: "commit" | "push" | "pr", msg?: string) => Promise<string>;
   capability: (repoDir: string) => RepoDeliveryCapability;
+  detachMode: "launchd" | "inline";
+  inspectLaunchdJob: (label: string) => DetachedJobState;
+  cleanupLaunchdJob: (label: string) => void;
   spawnStage: (input: {
+    jobId: string;
     projectDir: string;
     stageScriptPath: string;
     branch: string;
     ship: boolean;
     logPath: string;
-    onExit: (code: number) => void;
+    resultPath: string;
+    launchdLabel?: string;
+    dataRoot: string;
+    onExit: (code: number, summaryOverride?: string) => void;
   }) => void;
   openAction: typeof openAction;
   recordNotice: typeof recordNotice;
+  notifyFailure?: (input: {
+    jobId: string;
+    taskId: string;
+    branch: string;
+    roomId?: string;
+    summary: string;
+    logPath?: string;
+  }) => void;
+  notifyWorkChanged?: (reason: string) => void;
   log: (msg: string) => void;
 }
 
@@ -84,35 +404,108 @@ const realDeliveryDeps: DeliveryDeps = {
   repoStatus: (taskId) => repoStatus(taskId),
   repoAct: (taskId, action, msg) => repoAct(taskId, action, msg),
   capability: (repoDir) => detectRepoDeliveryCapability(repoDir),
-  spawnStage: ({ projectDir, stageScriptPath, branch, ship, logPath, onExit }) => {
-    mkdirSync(join(DATA, "logs"), { recursive: true });
-    const args = ["bash", stageScriptPath, ...(ship ? ["--ship"] : []), "--ref", branch];
-    const proc = Bun.spawn(args, { cwd: projectDir, stdout: "pipe", stderr: "pipe", env: process.env });
-    const out = createWriteStream(logPath, { flags: "a" });
-    const pipeStream = async (stream: ReadableStream<Uint8Array> | null) => {
-      if (!stream) return;
-      const reader = stream.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          out.write(Buffer.from(value));
-        }
-      } catch { /* 流关闭 */ }
-    };
-    void Promise.all([pipeStream(proc.stdout), pipeStream(proc.stderr), proc.exited]).then(([, , code]) => {
-      out.end();
+  detachMode: process.platform === "darwin" ? "launchd" : "inline",
+  inspectLaunchdJob: realInspectLaunchdJob,
+  cleanupLaunchdJob: realCleanupLaunchdJob,
+  spawnStage: ({ jobId, projectDir, stageScriptPath, branch, ship, logPath, resultPath, launchdLabel, dataRoot, onExit }) => {
+    mkdirSync(join(dataRoot, "logs"), { recursive: true });
+    const artifacts = deliveryArtifactPaths(jobId, dataRoot);
+    mkdirSync(artifacts.dir, { recursive: true, mode: 0o700 });
+    const script = buildDeliveryWrapperScript({
+      jobId,
+      projectDir,
+      stageScriptPath,
+      branch,
+      ship,
+      resultPath,
+      logPath,
+      appendLog: !launchdLabel,
+    });
+    writeFileSync(artifacts.wrapperPath, script, { mode: 0o700 });
+    chmodSync(artifacts.wrapperPath, 0o700);
+
+    if (launchdLabel && process.platform === "darwin") {
+      // 脱离 ai.ownward.v4.daemon 的 launchd 进程组，避免 install.sh bootout 生产 daemon 时连带 SIGTERM 杀掉自身并触发回滚
+      appendFileSync(logPath, "");
+      try { chmodSync(logPath, 0o600); } catch { /* 容错 */ }
+      const plist = buildDeliveryLaunchdPlist({
+        label: launchdLabel,
+        wrapperPath: artifacts.wrapperPath,
+        projectDir,
+        logPath,
+      });
+      writeFileSync(artifacts.plistPath, plist, { mode: 0o600 });
+      chmodSync(artifacts.plistPath, 0o600);
+
+      const domain = launchdDomain();
+      Bun.spawnSync(["launchctl", "bootout", `${domain}/${launchdLabel}`], { stdout: "ignore", stderr: "ignore" });
+      Bun.spawnSync(["launchctl", "enable", `${domain}/${launchdLabel}`], { stdout: "ignore", stderr: "ignore" });
+      const boot = Bun.spawnSync(["launchctl", "bootstrap", domain, artifacts.plistPath], { stdout: "pipe", stderr: "pipe" });
+      if (boot.exitCode !== 0) {
+        const errText = Buffer.from(boot.stderr).toString("utf8").trim();
+        try {
+          appendFileSync(logPath, `[delivery] launchctl bootstrap ${domain} ${artifacts.plistPath} failed (exit ${boot.exitCode}): ${errText}\n`);
+        } catch { /* 容错 */ }
+        onExit(
+          boot.exitCode || 1,
+          `启动独立预发布任务失败（launchctl bootstrap 退出码 ${boot.exitCode}，日志：${logPath}）`,
+        );
+      }
+      return;
+    }
+
+    inMemoryRunningJobs.add(jobId);
+    const proc = Bun.spawn(["/bin/bash", artifacts.wrapperPath], {
+      cwd: projectDir,
+      stdout: "ignore",
+      stderr: "ignore",
+      env: buildCleanDeliveryEnv(),
+    });
+    void proc.exited.then((code) => {
+      inMemoryRunningJobs.delete(jobId);
       onExit(code);
     });
   },
   openAction,
   recordNotice,
+  notifyFailure: ({ jobId, taskId, branch, roomId, summary }) => {
+    void import("./notify.ts")
+      .then((m) => m.notify(`❌ 发布失败 [${branch}]\n${summary}`, {
+        source: "dispatch",
+        level: "act",
+        key: `delivery-fail:${jobId}`,
+        link: roomId ? workbenchUrl(`/?tab=work&item=${encodeURIComponent(`room:${roomId}`)}`) : taskLink(taskId),
+        context: [`分支: ${branch}`, `任务: ${taskId}`],
+      }))
+      .catch((e) => log(`delivery notify: ${e instanceof Error ? e.message : e}`));
+  },
+  notifyWorkChanged: (reason) => {
+    void import("./work-items.ts")
+      .then((m) => m.notifyWorkChanged(reason))
+      .catch(() => {});
+  },
   log,
 };
 
 let deliveryDeps: DeliveryDeps = realDeliveryDeps;
 export function useDeliveryDepsForTest(patch: Partial<DeliveryDeps> | null): void {
-  deliveryDeps = patch ? { ...realDeliveryDeps, ...patch } : realDeliveryDeps;
+  if (!patch) {
+    deliveryDeps = realDeliveryDeps;
+    inMemoryRunningJobs.clear();
+    return;
+  }
+  const hasCustomSpawn = Object.prototype.hasOwnProperty.call(patch, "spawnStage");
+  deliveryDeps = {
+    ...realDeliveryDeps,
+    ...(hasCustomSpawn
+      ? {
+          detachMode: "inline" as const,
+          inspectLaunchdJob: () => ({ state: "missing" as const }),
+          cleanupLaunchdJob: () => {},
+        }
+      : {}),
+    ...patch,
+  };
 }
 
 export function deliveryOptionsFor(cap: RepoDeliveryCapability): readonly string[] {
@@ -150,6 +543,7 @@ export async function openDeliveryCard(
   ].filter(Boolean).join("\n");
   const actionId = deliveryActionId(taskId);
   const options = [...deliveryOptionsFor(cap)];
+  // 同一任务多轮迭代或失败重来时 actionId 相同；必须 revive: true 复活已 resolved/dismissed 的旧卡并推动请求坞重出 pending 拍板
   deliveryDeps.openAction({
     id: actionId,
     kind: "decide",
@@ -158,12 +552,19 @@ export async function openDeliveryCard(
     reason,
     ref: { task_id: taskId, ...(opts.roomId ? { note: `room:${opts.roomId}` } : {}) },
     options,
-  });
+  }, { revive: true });
   if (opts.roomId && getRoom(opts.roomId, deliveryDeps.dataRoot)) {
+    const taskEnded = t.status !== "running";
     updateRoom(opts.roomId, (r) => {
       r.lastDeliveryActionId = actionId;
       r.stage = "deliver";
       r.status = "ready_to_deliver";
+      if (opts.summary && !r.summary) r.summary = opts.summary.slice(0, 180);
+      if (taskEnded) {
+        const p = r.participants.find((x) => x.taskId === taskId);
+        if (p && p.status === "running") p.status = "done";
+        if (r.activeTaskId === taskId) r.activeSeat = null;
+      }
     }, deliveryDeps.dataRoot);
     appendTimeline(opts.roomId, {
       type: "delivery_card",
@@ -185,7 +586,7 @@ export function openRoomPlanCard(roomId: string, anchorTaskId: string, reason: s
     reason: reason || "需求与验收清单（spec.md）已写完，确认后自动转研发开工。",
     ref: { task_id: anchorTaskId, note: `room:${roomId}` },
     options: [...ROOM_PLAN_OPTS],
-  });
+  }, { revive: true });
   return id;
 }
 
@@ -199,7 +600,7 @@ export function openRoomQaCard(roomId: string, anchorTaskId: string, reason: str
     reason: reason || "研发已完成代码改动，可一键转独立 QA 验收，或直接进入交付放行。",
     ref: { task_id: anchorTaskId, note: `room:${roomId}` },
     options: [...ROOM_QA_OPTS],
-  });
+  }, { revive: true });
   return id;
 }
 
@@ -213,7 +614,7 @@ export function openRoomHaltCard(roomId: string, anchorTaskId: string, reason: s
     reason,
     ref: { task_id: anchorTaskId, note: `room:${roomId}` },
     options: [...ROOM_HALT_OPTS],
-  });
+  }, { revive: true });
   return id;
 }
 
@@ -251,7 +652,7 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
 
   const room = input.roomId
     ? getRoom(input.roomId, deliveryDeps.dataRoot)
-    : findRoomByTaskId(input.taskId, deliveryDeps.dataRoot);
+    : (isRoomsLabEnabled() ? findRoomByTaskId(input.taskId, deliveryDeps.dataRoot) : null);
   const roomId = room?.id;
   const now = new Date().toISOString();
   const jobId = `dlv-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 6)}`;
@@ -320,8 +721,15 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
   if (rs.dirty > 0) {
     return { ok: false, msg: `worktree 仍有 ${rs.dirty} 个未提交改动，请先提交后再执行预发布`, status: 409 };
   }
+  const activeJob = listDeliveryJobs({ taskId: input.taskId, dataRoot: deliveryDeps.dataRoot })
+    .find((j) => j.status === "running");
+  if (activeJob) {
+    return { ok: false, msg: `该任务已有预发布任务正在进行中（${activeJob.id}），请等待完成`, status: 409 };
+  }
   const ship = input.action === "stage-ship";
   const logPath = join(deliveryDeps.dataRoot, "logs", `${jobId}.log`);
+  const { resultPath } = deliveryArtifactPaths(jobId, deliveryDeps.dataRoot);
+  const launchdLabel = deliveryDeps.detachMode === "launchd" ? `${DELIVERY_LAUNCHD_PREFIX}${jobId}` : undefined;
   const label = ship ? "预发布并上线 (stage --ship)" : "预发布 (:4519)";
   const job = saveDeliveryJob({
     id: jobId,
@@ -333,6 +741,8 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
     startedAt: now,
     summary: `已启动 ${label}（分支 ${branch}，自动排队验证中）`,
     logPath,
+    resultPath,
+    ...(launchdLabel ? { launchdLabel } : {}),
     via: input.via,
   }, deliveryDeps.dataRoot);
 
@@ -344,53 +754,191 @@ export async function runDeliveryAction(input: RunDeliveryInput): Promise<RunDel
   }, deliveryDeps.dataRoot);
 
   if (roomId) {
-    appendTimeline(roomId, {
+    const ev = appendTimeline(roomId, {
       type: "delivery_card",
       actor: { kind: input.allowAutoShipAfterQa ? "system" : "human", name: input.allowAutoShipAfterQa ? "自动门禁" : "你" },
       text: `已触发 ${label}（分支 ${branch}），预发布验证与排队进行中…`,
       meta: { taskId: input.taskId, branch, deliveryAction: input.action, via: input.via },
     }, deliveryDeps.dataRoot);
-    updateRoom(roomId, (r) => { r.stage = "deliver"; r.status = "running"; }, deliveryDeps.dataRoot);
+    const updated = updateRoom(roomId, (r) => { r.stage = "deliver"; r.status = "running"; delete r.lastError; }, deliveryDeps.dataRoot);
+    emitDeliveryRoomEvent({
+      type: "delivery_card",
+      roomId,
+      event: ev,
+      ...(updated ? { stage: updated.stage, status: updated.status } : {}),
+    });
   }
 
   deliveryDeps.spawnStage({
+    jobId,
     projectDir: t.projectDir,
     stageScriptPath: cap.stageScriptPath,
     branch,
     ship,
     logPath,
-    onExit: (code) => {
-      const ok = code === 0;
-      const endedAt = new Date().toISOString();
-      const summary = ok
-        ? `${label} 已完成（分支 ${branch}）`
-        : `${label} 失败（退出码 ${code}，日志：${logPath}）`;
-      saveDeliveryJob({ ...job, status: ok ? "succeeded" : "failed", endedAt, summary }, deliveryDeps.dataRoot);
-      deliveryDeps.log(`delivery [${jobId}] ${summary}`);
-      if (roomId && getRoom(roomId, deliveryDeps.dataRoot)) {
-        appendTimeline(roomId, {
-          type: "verify_receipt",
-          actor: { kind: "system", name: "预发布门禁" },
-          text: summary,
-          meta: { taskId: input.taskId, branch, deliveryAction: input.action, verdict: ok ? "pass" : "fail" },
-        }, deliveryDeps.dataRoot);
-        updateRoom(roomId, (r) => {
-          if (ok && ship) {
-            r.stage = "done";
-            r.status = "done";
-            r.summary = summary;
-          } else if (ok) {
-            r.stage = "deliver";
-            r.status = "ready_to_deliver";
-            r.summary = summary;
-          } else {
-            r.status = "waiting_human";
-            r.lastError = summary;
-          }
-        }, deliveryDeps.dataRoot);
-      }
+    resultPath,
+    ...(launchdLabel ? { launchdLabel } : {}),
+    dataRoot: deliveryDeps.dataRoot,
+    onExit: (code, summaryOverride) => {
+      settleDeliveryJob(jobId, { exitCode: code, ...(summaryOverride ? { summaryOverride } : {}) }, deliveryDeps.dataRoot);
     },
   });
 
-  return { ok: true, msg: job.summary, job };
+  const latest = listDeliveryJobs({ dataRoot: deliveryDeps.dataRoot }).find((x) => x.id === jobId) ?? job;
+  if (latest.status === "failed") {
+    return { ok: false, msg: latest.summary, status: 500 };
+  }
+  return { ok: true, msg: latest.summary, job: latest };
+}
+
+function settleDeliveryJob(
+  jobId: string,
+  outcome: { exitCode: number; endedAt?: string; summaryOverride?: string },
+  dataRoot = deliveryDeps.dataRoot,
+): boolean {
+  const all = listDeliveryJobs({ dataRoot });
+  const job = all.find((x) => x.id === jobId);
+  if (!job || job.status !== "running") return false;
+
+  const ok = outcome.exitCode === 0;
+  const ship = job.action === "stage-ship";
+  const label = ship ? "预发布并上线 (stage --ship)" : "预发布 (:4519)";
+  const endedAt = outcome.endedAt || new Date().toISOString();
+  const failureHint = !ok && !outcome.summaryOverride ? extractDeliveryFailureHint(job.logPath) : "";
+  const summary = outcome.summaryOverride ?? (ok
+    ? `${label} 已完成（分支 ${job.branch}）`
+    : failureHint
+      ? `${label} 失败：${failureHint}（退出码 ${outcome.exitCode}，日志：${job.logPath}）`
+      : `${label} 失败（退出码 ${outcome.exitCode}，日志：${job.logPath}）`);
+
+  saveDeliveryJob({ ...job, status: ok ? "succeeded" : "failed", endedAt, summary }, dataRoot);
+  deliveryDeps.log(`delivery [${job.id}] ${summary}`);
+  cleanupDeliveryArtifacts(job, dataRoot);
+
+  // 无论是否协作室，异步交付结果回写任务 Notice（下一轮对话可见），失败时再发一条 best-effort 提醒防止静默消失
+  try {
+    deliveryDeps.recordNotice({
+      taskId: job.taskId,
+      kind: ok ? "released" : "note",
+      source: job.via,
+      text: `${noticeTime(Date.parse(endedAt) || Date.now())} ${summary}`,
+    }, dataRoot);
+  } catch { /* 容错 */ }
+  if (!ok && (deliveryDeps.notifyFailure !== realDeliveryDeps.notifyFailure || dataRoot === DATA)) {
+    try {
+      deliveryDeps.notifyFailure?.({
+        jobId: job.id,
+        taskId: job.taskId,
+        branch: job.branch,
+        ...(job.roomId ? { roomId: job.roomId } : {}),
+        summary,
+        ...(job.logPath ? { logPath: job.logPath } : {}),
+      });
+    } catch { /* 容错 */ }
+  }
+  if (deliveryDeps.notifyWorkChanged !== realDeliveryDeps.notifyWorkChanged || dataRoot === DATA) {
+    try { deliveryDeps.notifyWorkChanged?.("delivery-settled"); } catch { /* 容错 */ }
+  }
+
+  const currentRoom = job.roomId ? getRoom(job.roomId, dataRoot) : null;
+  if (job.roomId && currentRoom) {
+    const ev = appendTimeline(job.roomId, {
+      type: "verify_receipt",
+      actor: { kind: "system", name: "预发布门禁" },
+      text: summary,
+      meta: { taskId: job.taskId, branch: job.branch, deliveryAction: job.action, verdict: ok ? "pass" : "fail" },
+    }, dataRoot);
+    const hasNewerRoomJob = all.some(
+      (other) => other.roomId === job.roomId && other.id !== job.id && other.startedAt > job.startedAt,
+    );
+    let updatedRoom: Room | null = null;
+    if (!hasNewerRoomJob && currentRoom.stage === "deliver" && currentRoom.status !== "done") {
+      updatedRoom = updateRoom(job.roomId, (r) => {
+        if (r.stage !== "deliver" || r.status === "done") return;
+        if (ok && ship) {
+          r.stage = "done";
+          r.status = "done";
+          r.summary = summary;
+          delete r.lastError;
+        } else if (ok) {
+          r.stage = "deliver";
+          r.status = "ready_to_deliver";
+          r.summary = summary;
+          delete r.lastError;
+        } else {
+          r.status = "waiting_human";
+          r.lastError = summary;
+        }
+      }, dataRoot);
+    }
+    emitDeliveryRoomEvent({
+      type: "timeline",
+      roomId: job.roomId,
+      event: ev,
+      ...(updatedRoom ? { stage: updatedRoom.stage, status: updatedRoom.status, summary: updatedRoom.summary } : {}),
+    });
+  }
+  return true;
+}
+
+/** 回收已落盘或异常中断的交付任务（含生产 daemon 重启后的独立 launchd 任务收口与旧版孤儿任务清理）。 */
+export function reconcileDeliveryJobs(
+  dataRoot = deliveryDeps.dataRoot,
+  opts: { startup?: boolean; nowMs?: number } = {},
+): number {
+  const running = listDeliveryJobs({ dataRoot }).filter((j) => j.status === "running");
+  if (!running.length) return 0;
+
+  const nowMs = opts.nowMs ?? Date.now();
+  let settled = 0;
+
+  for (const job of running) {
+    const label = job.action === "stage-ship" ? "预发布并上线 (stage --ship)" : "预发布 (:4519)";
+    const startedMs = Date.parse(job.startedAt);
+    const ageMs = Number.isFinite(startedMs) ? Math.max(0, nowMs - startedMs) : ORPHAN_GRACE_MS;
+
+    if (job.resultPath) {
+      const res = readDeliveryResultFile(job.resultPath, dataRoot);
+      if (res) {
+        if (settleDeliveryJob(job.id, res, dataRoot)) settled++;
+        continue;
+      }
+    }
+
+    if (isSafeDeliveryLabel(job.launchdLabel)) {
+      const probe = deliveryDeps.inspectLaunchdJob(job.launchdLabel);
+      if (probe.state === "running") continue;
+
+      // 进程刚写完结果并退出时的极短窗口复查一次
+      if (job.resultPath) {
+        const res = readDeliveryResultFile(job.resultPath, dataRoot);
+        if (res) {
+          if (settleDeliveryJob(job.id, res, dataRoot)) settled++;
+          continue;
+        }
+      }
+
+      if ((probe.state === "pending" || probe.state === "missing") && !opts.startup && ageMs < ORPHAN_GRACE_MS) {
+        continue;
+      }
+      const exitCode = probe.state === "exited" && typeof probe.exitCode === "number" && probe.exitCode !== 0
+        ? probe.exitCode
+        : 1;
+      const reason = probe.state === "exited"
+        ? `${label} 进程已退出但未写入结果文件（退出码 ${probe.exitCode ?? "unknown"}，日志：${job.logPath}）`
+        : probe.state === "pending"
+          ? `${label} 独立任务长时间未能启动，未收到退出回执（日志：${job.logPath}）`
+          : `${label} 独立任务已不存在，未收到退出回执（日志：${job.logPath}）`;
+      if (settleDeliveryJob(job.id, { exitCode, summaryOverride: reason }, dataRoot)) settled++;
+      continue;
+    }
+
+    if (inMemoryRunningJobs.has(job.id)) continue;
+    if (!opts.startup && ageMs < ORPHAN_GRACE_MS) continue;
+
+    const reason = `${label} 因 daemon 重启中断，未收到退出回执（日志：${job.logPath}）`;
+    if (settleDeliveryJob(job.id, { exitCode: 1, summaryOverride: reason }, dataRoot)) settled++;
+  }
+
+  return settled;
 }

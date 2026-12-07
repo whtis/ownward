@@ -96,16 +96,18 @@ export function parseClaudeAccess(input: string): ClaudeAccess {
   const raw = JSON.parse(input) as unknown; if (!plain(raw)) throw new Error("set-access input 非法"); exact(raw, ["access"], "set-access input");
   if (raw.access !== "standard" && raw.access !== "bypass") throw new Error("access 非法"); return raw.access;
 }
-export type ClaudeSetOptionsInput = { model?: string; effort?: ClaudeEffort };
+export type ClaudeSetOptionsInput = { model?: string; effort?: ClaudeEffort | null };
 export function parseClaudeSetOptions(input: string): ClaudeSetOptionsInput {
   const raw = JSON.parse(input) as unknown; if (!plain(raw)) throw new Error("set-options input 非法"); exact(raw, ["model", "effort"], "set-options input");
-  const out: ClaudeSetOptionsInput = { ...(raw.model === undefined ? {} : { model: model(raw.model) }), ...(raw.effort === undefined ? {} : { effort: effort(raw.effort) }) };
+  const out: ClaudeSetOptionsInput = { ...(raw.model === undefined ? {} : { model: model(raw.model) }), ...(raw.effort === undefined ? {} : { effort: raw.effort === null ? null : effort(raw.effort) }) };
   if (!Object.keys(out).length) throw new Error("set-options 至少要给 model 或 effort");
   return out;
 }
 /** options 的键序是 Session 身份的一部分（adapter 用 JSON.stringify 比对 resume 快照），改完必须按 parseClaudeOptions 的顺序重建 */
 export function withClaudeOptions(options: ClaudeSessionOptions, patch: ClaudeSetOptionsInput): ClaudeSessionOptions {
-  return parseClaudeOptions({ ...options, ...patch });
+  const { effort: patchEffort, ...rest } = patch;
+  const merged = { ...options, ...rest, ...(patchEffort === null ? { effort: undefined } : patchEffort !== undefined ? { effort: patchEffort } : {}) };
+  return parseClaudeOptions(merged);
 }
 export function parseClaudeNewSession(input: string): Record<string, never> {
   const raw = JSON.parse(input) as unknown; if (!plain(raw) || Object.keys(raw).length) throw new Error("new-session input 必须为空对象"); return {};

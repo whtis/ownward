@@ -12,6 +12,7 @@ import { registerChoiceHandler, type ChoiceCtx, type ChoiceResult } from "./acti
 import { BREAKER_PAUSED, EVOLVE_READY, TASK_FAIL, TASK_STUCK, WAKE_HEALTH, WAKE_STUCK } from "./choice-options.ts";
 import type { NoticeSource } from "./kernel/approval/notices.ts";
 import { breakerActionIncidentId, HUMAN_VIA, LEGACY_BREAKER_ACTION, recoverBackgroundAI } from "./breaker-actions.ts";
+import { isRoomsLabEnabled, labDisabledMessage } from "./labs.ts";
 
 type TaskLite = { id: string; kind?: string; status?: string; applied?: boolean; verify?: string };
 export interface ChoiceDeps {
@@ -176,6 +177,9 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
       name: "room-decision",
       match: (a) => a.source === "room" && (a.id.startsWith("room-plan:") || a.id.startsWith("room-qa:") || a.id.startsWith("room-halt:")),
       async handle(a, option, ctx) {
+        if (!isRoomsLabEnabled()) {
+          return fail(labDisabledMessage("rooms"), 403);
+        }
         if (!HUMAN_VIA.has(ctx.via)) {
           d.log(`choice [${a.id}] 拒绝：来源 ${ctx.via} 不是人的入口`);
           return fail("协作室拍板只能由人在网页、飞书或手机上操作", 403);

@@ -24,6 +24,9 @@ const now = () => new Date().toISOString();
 /** codex exec 见 stdin 不是终端就先在 stderr 说这一句（我们给的是 /dev/null，读到 EOF 立刻往下跑）：每轮都有，什么也不说明。
  *  留着它，本轮一失败它就成了唯一的「解释」，真正的退出原因被顶掉（2026-10-17 实撞：exit 143 只剩这一句） */
 const BENIGN_STDERR = /^Reading additional input from stdin\.\.\.[ \t]*\r?(?:\n|$)/gm;
+/** codex 工具路由被策略/沙箱拒单或执行出错时往 stderr 打的 Rust tracing 行：工具结果已交回模型继续处理；
+ *  本轮最终 turn.completed 时绝不能在最终答复之后倒灌成 stderr 失败红框，否则连主助手都会误判成「没办成」（2026-12-06 20261206-ijqt 实撞）。 */
+const CODEX_TOOL_ROUTER_STDERR = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(?:ERROR|WARN|INFO)\s+codex_core::tools::router:.*(?:\r?\n|$)/gm;
 
 const PROJECT_DOC_BUDGET = 128 * 1024;
 
@@ -140,8 +143,8 @@ export class CodexRunnerProvider implements RunnerProvider {
     if (raw.type === "turn.started") return;
     if (raw.type === "thread.started") { const id = typeof raw.thread_id === "string" ? raw.thread_id : plain(raw.thread) && typeof raw.thread.id === "string" ? raw.thread.id : ""; if (!nativeRefPattern.test(id) || (s.nativeRef && s.nativeRef !== id)) { t.failure = { reason: "provider_protocol_error", message: !nativeRefPattern.test(id) ? "Codex thread.started nativeRef 非 UUID" : "Codex nativeRef 漂移" }; this.signal(t, "SIGKILL"); return; } s.nativeRef = id; s.forkCopy = undefined; t.queue.push(this.event(c, "session-updated", { nativeRef: id, payload: JSON.stringify({ nativeRef: id }) })); return; }
     if ((raw.type === "item.started" || raw.type === "item.updated" || raw.type === "item.completed") && plain(raw.item)) { this.item(t, raw.type, raw.item); return; }
-    if (raw.type === "turn.completed") { this.flushDelta(t); const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }
-    if (raw.type === "turn.failed") { this.flushDelta(t); this.flushStderr(t); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: raw.error ?? null }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }
+    if (raw.type === "turn.completed") { this.flushDelta(t); const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t, !t.interrupted && !t.timedOut); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }
+    if (raw.type === "turn.failed") { this.flushDelta(t); this.flushStderr(t, false); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: raw.error ?? null }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }
     if (raw.type === "error") { t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: typeof raw.message === "string" ? raw.message : "Codex error" }) }, "best-effort")); return; }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-type:${raw.type}`);
   }
@@ -183,10 +186,21 @@ export class CodexRunnerProvider implements RunnerProvider {
     }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-item:${kind}`);
   }
-  private flushStderr(t: Turn): void { const tail = t.stderrTail.replace(BENIGN_STDERR, ""); if (!tail.trim() || t.stderrEmitted || t.terminal) return; t.stderrEmitted = true; this.metrics.notices++;
+  private flushStderr(t: Turn, completed = false): void { const tail = t.stderrTail.replace(BENIGN_STDERR, ""); if (!tail.trim() || t.stderrEmitted || t.terminal) return; t.stderrEmitted = true;
     // 锁冲突要排在最前：它的 stderr 里带 "thread/resume failed"，被裸 `resume` 一匹配就成了
     // resume_not_found，而两者的处置完全相反（找不到→新开会话；被占用→先释放持有者）。
-    const category = /already has an active writer|thread-store conflict/i.test(tail) ? "lock_conflict" : /auth|login|credential|token expired/i.test(tail) ? "auth_expired" : /rate.?limit|429/i.test(tail) ? "rate_limited" : /thread.*not found|rollout.*not found|resume.*not found/i.test(tail) ? "resume_not_found" : "stderr"; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category, source: "stderr", tail }) }, "best-effort")); }
+    const category = /already has an active writer|thread-store conflict/i.test(tail) ? "lock_conflict" : /auth|login|credential|token expired/i.test(tail) ? "auth_expired" : /rate.?limit|429/i.test(tail) ? "rate_limited" : /thread.*not found|rollout.*not found|resume.*not found/i.test(tail) ? "resume_not_found" : "stderr";
+    // 已正常 completed 的轮次：中途工具路由日志（codex_core::tools::router）纯属进程 tracing，模型已继续完成任务，不再发噪声 notice；
+    // 其余未知普通 stderr 降级为 provider_warning（保留诊断可见性，但不伪造成失败红框或翻盘主助手汇报）。
+    if (completed && category === "stderr") {
+      const remaining = tail.replace(CODEX_TOOL_ROUTER_STDERR, "").trim();
+      if (!remaining) return;
+      this.metrics.notices++;
+      t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "provider_warning", source: "stderr", message: remaining }) }, "best-effort"));
+      return;
+    }
+    this.metrics.notices++;
+    t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category, source: "stderr", tail }) }, "best-effort")); }
   private terminal(t: Turn, type: "completed" | "failed" | "interrupted", reason?: RunnerReasonCode, detail?: Record<string, unknown>) { if (t.terminal) return; this.flushDelta(t); if (detail?.message) { this.metrics.notices++; t.queue.push(this.event(t.command, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: detail.message }) }, "best-effort")); } t.terminal = true;
     // codex 吐第一行前就被打断（起进程那一两秒点停）：journal 不收 started 之前的 interrupted，会被 Runner 收成 unknown-outcome。
     // 进程已经起了、用户明确打断，结果是确定的：先补一条 started 再落 interrupted

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { addChips, fieldsUnder, flattenSchema, footerState, groupFields, groupKeyOf, groupLabel, hasLabel, isChipField, leafLabel, splitChips, parseInput, patchesOf, pointerParts, shownValue, withRemove, withValue, type Draft } from "./control-model.ts";
+import { addChips, confirmationLabel, diffValue, fieldsUnder, flattenSchema, footerState, groupFields, groupKeyOf, groupLabel, hasLabel, isChipField, jsonText, leafLabel, splitChips, parseInput, patchesOf, pointerParts, SELECT_OPTIONS, shownValue, withRemove, withValue, type Draft } from "./control-model.ts";
 import type { SettingsSchema, SettingsSnapshot } from "./types.ts";
 
 const meta = (risk = "low") => ({ editable: true, sensitive: false, restart: "paired-release", risk }) as any;
@@ -76,6 +76,11 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(leafLabel("/assistant/model")).toBe("主助手模型");
     expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
     expect(leafLabel("/strategy/monitor/intervalMin")).toBe("盘中监控间隔（分钟）");
+    expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（免登 / 需令牌）");
+    expect(SELECT_OPTIONS.defaultVisibility).toEqual([
+      ["link", "免登（/share/link/…）"],
+      ["auth", "需令牌（/share/auth/…）"],
+    ]);
     expect(groupLabel("chat/providers")).toBe("对话可选模型");
     expect(groupLabel("providers")).toBe("Provider");
   });
@@ -95,5 +100,26 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(isChipField(f("/support/excluded", []), [])).toBe(false);
     expect(isChipField(f("/x/mixed", []), [{ a: 1 }])).toBe(false);
     expect(isChipField({ pointer: "/x", type: "string", default: "" }, "a")).toBe(false);
+  });
+});
+
+describe("配置审阅 diffValue 与高风险确认文案", () => {
+  const id = (s: string) => s;
+  test("空串 / null / undefined 标为空，布尔值转中文状态，字符串与数组保留可读形态", () => {
+    expect(diffValue("", id)).toEqual({ text: "（空）", empty: true });
+    expect(diffValue(undefined, id)).toEqual({ text: "（空）", empty: true });
+    expect(diffValue(null, id)).toEqual({ text: "（空）", empty: true });
+    expect(diffValue([], id)).toEqual({ text: "[]", empty: true });
+    expect(diffValue(true, id)).toEqual({ text: "已开启" });
+    expect(diffValue(false, id)).toEqual({ text: "已关闭" });
+    expect(diffValue("high", id)).toEqual({ text: "high" });
+    expect(diffValue(["a", "b"], id)).toEqual({ text: '["a","b"]' });
+    expect(jsonText("")).toBe("（空）");
+  });
+  test("已知高风险确认码映射为明确中文说明，未知码原样保留", () => {
+    expect(confirmationLabel("dashboard-origin-change", id)).toContain("监听范围或端口");
+    expect(confirmationLabel("command-execution", id)).toContain("外部命令");
+    expect(confirmationLabel("full-access", id)).toContain("完整访问");
+    expect(confirmationLabel("custom-code", id)).toBe("custom-code");
   });
 });

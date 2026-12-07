@@ -200,7 +200,11 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
       else {
         const local = text.match(/^\/(model|effort)(?:\s+(\S+))?$/);
         if (local && !pics.length) {
-          if (!local[2]) { toast(t(local[1] === "model" ? "当前模型：{0}" : "当前思考深度：{0}", (local[1] === "model" ? dev?.model : dev?.effort) || t("Provider 默认"))); el.value = snapshot; setDraft(key, snapshot); grow(); return; }
+          if (!local[2]) {
+            if (local[1] === "model") toast(t("当前模型：{0}", dev?.model || t("Provider 默认")));
+            else toast(dev?.effort ? t("当前思考深度：{0}", dev.effort) : t("当前未指定思考深度"));
+            el.value = snapshot; setDraft(key, snapshot); grow(); return;
+          }
           ok = await reconfigure(target.sessionId, { [local[1]]: local[2] });
         } else ok = (await sendToSession(target.sessionId, text, pics, cmid)).ok;
       }

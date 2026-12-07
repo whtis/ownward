@@ -267,8 +267,8 @@ final class OwnwardPetManager: NSObject {
         let statusLine = NSMenuItem(title: snapshot.hoverSummary(for: activeState, demo: demoState != nil), action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
-        if let ver = availableUpdateLabel {
-            let upItem = NSMenuItem(title: "有新版本 \(ver) 可更新…", action: #selector(triggerUpdate), keyEquivalent: "")
+        if let label = availableUpdateLabel {
+            let upItem = NSMenuItem(title: "\(label)…", action: #selector(triggerUpdate), keyEquivalent: "")
             upItem.target = self
             menu.addItem(upItem)
         }

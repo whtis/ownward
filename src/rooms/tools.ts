@@ -5,6 +5,7 @@
 import { MainError } from "../agent-mcp.ts";
 import { registerAgentTool, type ToolCaller } from "../agent-tool-registry.ts";
 import { openDeliveryCard } from "../delivery-actions.ts";
+import { isRoomsLabEnabled, labDisabledMessage } from "../labs.ts";
 import type { Scope } from "../paths.ts";
 import { DATA, cfg, expandHome } from "../util.ts";
 import {
@@ -36,6 +37,7 @@ registerAgentTool({
   name: "open_room",
   description: "开启一个多角色协作室（替代旧 Topic），围绕一件事串联 需求/UI(spec) → 项目研发(dev) → 独立验收(qa) → 一键交付放行卡。仅在需求需要多阶段对齐、跨角色接力或独立验收时使用；简单单步任务仍用 dispatch_task。",
   kinds: ["org-main"],
+  lab: "rooms",
   inputSchema: {
     type: "object",
     properties: {
@@ -51,6 +53,7 @@ registerAgentTool({
   },
   async handler(caller, args) {
     if (caller.kind !== "org-main") throw new MainError("open_room 只给主助手使用");
+    if (!isRoomsLabEnabled()) throw new MainError(labDisabledMessage("rooms"), "LAB_DISABLED");
     const title = String(args.title ?? "").trim();
     const goal = String(args.goal ?? "").trim();
     const repoDir = typeof args.repo_dir === "string" && args.repo_dir.trim() ? expandHome(args.repo_dir.trim()) : undefined;
@@ -80,6 +83,7 @@ registerAgentTool({
   name: "list_rooms",
   description: "列出近期协作室（id、标题、阶段、状态、活跃席位与自动流转计数），供跟进或续推。",
   kinds: ["org-main"],
+  lab: "rooms",
   inputSchema: {
     type: "object",
     properties: {
@@ -88,6 +92,7 @@ registerAgentTool({
   },
   async handler(caller, args) {
     if (caller.kind !== "org-main") throw new MainError("list_rooms 只给主助手使用");
+    if (!isRoomsLabEnabled()) throw new MainError(labDisabledMessage("rooms"), "LAB_DISABLED");
     const rooms = listRoomSummaries({ includeArchived: args.include_archived === true, dataRoot: DATA }).slice(0, 30);
     return { rooms };
   },
@@ -97,6 +102,7 @@ registerAgentTool({
   name: "upgrade_task_to_room",
   description: "把一个已在进行的普通单任务无缝升级为协作室（保留原工作区与会话作为研发席位，并挂载独立 QA / 产品席位）。",
   kinds: ["org-main"],
+  lab: "rooms",
   inputSchema: {
     type: "object",
     properties: {
@@ -108,6 +114,7 @@ registerAgentTool({
   },
   async handler(caller, args) {
     if (caller.kind !== "org-main") throw new MainError("upgrade_task_to_room 只给主助手使用");
+    if (!isRoomsLabEnabled()) throw new MainError(labDisabledMessage("rooms"), "LAB_DISABLED");
     const taskId = String(args.task_id ?? "").trim();
     if (!taskId) throw new MainError("缺少 task_id");
     const room = await upgradeTaskToRoom(taskId, {
@@ -232,6 +239,7 @@ registerAgentTool({
   name: "room_handoff",
   description: "显式把协作室控制权交棒给下一席位（spec / dev / qa / deliver 或同范围协作者 role_id）。Agent 间交棒必须走此工具，自动受单写锁、QA 只读 commit 检出与熔断预算保护。",
   kinds: ["room-member"],
+  lab: "rooms",
   inputSchema: {
     type: "object",
     properties: {
@@ -243,6 +251,7 @@ registerAgentTool({
     required: ["to", "summary"],
   },
   async handler(caller, args) {
+    if (!isRoomsLabEnabled()) throw new MainError(labDisabledMessage("rooms"), "LAB_DISABLED");
     const roomId = resolveCallerRoomId(caller, args.room_id);
     const res = await handoffRole(roomId, caller.mainTask.id, {
       to: String(args.to ?? "").trim(),
@@ -265,6 +274,7 @@ registerAgentTool({
   name: "room_request_decision",
   description: "在协作室挂起自动流转，并向请求坞推送一张由人一键拍板的决策卡（approve_plan / ask_qa / deliver_branch / custom）。",
   kinds: ["room-member"],
+  lab: "rooms",
   inputSchema: {
     type: "object",
     properties: {
@@ -276,6 +286,7 @@ registerAgentTool({
     required: ["kind", "summary"],
   },
   async handler(caller, args) {
+    if (!isRoomsLabEnabled()) throw new MainError(labDisabledMessage("rooms"), "LAB_DISABLED");
     const roomId = resolveCallerRoomId(caller, args.room_id);
     const kind = String(args.kind ?? "") as "approve_plan" | "ask_qa" | "deliver_branch" | "custom";
     const options = Array.isArray(args.options) ? args.options.map((x) => String(x)) : undefined;
@@ -301,7 +312,9 @@ registerAgentTool({
     required: ["summary"],
   },
   async handler(caller, args) {
-    const room = caller.mainTask.roomId ? getRoom(caller.mainTask.roomId, DATA) : findRoomByTaskId(caller.mainTask.id, DATA);
+    const room = isRoomsLabEnabled()
+      ? (caller.mainTask.roomId ? getRoom(caller.mainTask.roomId, DATA) : findRoomByTaskId(caller.mainTask.id, DATA))
+      : null;
     const r = await openDeliveryCard(caller.mainTask.id, {
       ...(room ? { roomId: room.id } : {}),
       summary: String(args.summary ?? ""),

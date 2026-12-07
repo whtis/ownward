@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postJSON } from "../api.ts";
 import { t } from "../i18n.ts";
-import { caps, capOf, providerEfforts, providerEnabled, PROVIDERS, refreshCatalog } from "../new/catalog.ts";
+import { caps, capOf, knownDefaultEffort, providerEfforts, providerEnabled, PROVIDERS, refreshCatalog } from "../new/catalog.ts";
 import { navigate } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { currentTimeZone, formatTime } from "../time.ts";
@@ -418,7 +418,14 @@ export function ShiftForm({
         <div class="nx-shift-row">
           <label class="nx-shift-field">
             <span>{t("引擎")}</span>
-            <select class="nx-input" value={form.engine} onChange={(e) => patchForm({ engine: (e.target as HTMLSelectElement).value as FormState["engine"], model: "", effort: "" })}>
+            <select class="nx-input" value={form.engine} onChange={(e) => {
+              const nextEngine = (e.target as HTMLSelectElement).value as FormState["engine"];
+              patchForm({
+                engine: nextEngine,
+                model: "",
+                effort: nextEngine ? knownDefaultEffort(caps.value, nextEngine, "") : "",
+              });
+            }}>
               <option value="">{t("跟随活跃引擎 / 角色")}</option>
               {engineOptions.map((id) => <option key={id} value={id}>{id}</option>)}
             </select>
@@ -427,7 +434,14 @@ export function ShiftForm({
             <>
               <label class="nx-shift-field">
                 <span>{t("模型（可选）")}</span>
-                <select class="nx-input" value={form.model} onChange={(e) => patchForm({ model: (e.target as HTMLSelectElement).value, effort: "" })}>
+                <select class="nx-input" value={form.model} onChange={(e) => {
+                  const nextModel = (e.target as HTMLSelectElement).value;
+                  const nextEffs = providerEfforts(caps.value, form.engine, nextModel);
+                  const nextEffort = form.effort && nextEffs.includes(form.effort)
+                    ? form.effort
+                    : knownDefaultEffort(caps.value, form.engine, nextModel);
+                  patchForm({ model: nextModel, effort: nextEffort });
+                }}>
                   <option value="">{t("引擎默认")}</option>
                   {modelsFor.map((m) => <option key={m} value={m}>{m}</option>)}
                   {form.model && !modelsFor.includes(form.model) && <option value={form.model}>{form.model}</option>}
@@ -437,7 +451,8 @@ export function ShiftForm({
                 <label class="nx-shift-field">
                   <span>{t("思考深度（可选）")}</span>
                   <select class="nx-input" value={form.effort} onChange={(e) => patchForm({ effort: (e.target as HTMLSelectElement).value })}>
-                    <option value="">{t("模型默认")}</option>
+                    {!form.effort && <option value="" disabled>{t("未指定")}</option>}
+                    {form.effort && !effortsFor.includes(form.effort) && <option value={form.effort}>{form.effort}</option>}
                     {effortsFor.map((ef) => <option key={ef} value={ef}>{ef}</option>)}
                   </select>
                 </label>

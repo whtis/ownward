@@ -154,6 +154,9 @@ html[data-wp] .nx-grp-head { background: color-mix(in srgb, var(--sf-canvas) 45%
 /* ×n 家族芯片：16 高 10.5px，面 3 底 */
 .nx-fam { flex: none; height: 16px; padding: 0 5px; border: 0; border-radius: 5px; background: var(--surface-3); color: var(--text-secondary); font: 500 10.5px/16px var(--font-ui); font-variant-numeric: tabular-nums; cursor: pointer; }
 .nx-fam:hover, .nx-fam[aria-expanded="true"] { background: var(--surface-active); color: var(--text-primary); }
+.nx-sub-toggle { border: 1px solid var(--border-subtle); line-height: 14px; }
+.nx-row-children { margin: 2px 0 4px 18px; padding-left: 8px; border-left: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 1px; }
+.nx-row-children .nx-row[data-sub="true"] { padding-left: 8px; }
 .nx-row-me { display: flex; align-items: baseline; min-width: 0; margin-top: 1px; font-size: 11.5px; line-height: 1.45; color: var(--text-tertiary); overflow: hidden; white-space: nowrap; }
 .nx-row-me > * { flex: none; min-width: 0; }
 .nx-row-me > .nx-row-st { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
@@ -361,10 +364,126 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 .nx-toast[data-tone="bad"] { background: var(--danger); color: #fff; }
 .nx-toast-act { flex: none; padding: 3px 10px; border-radius: 6px; border: 1px solid currentColor; background: transparent; color: inherit; font: inherit; font-weight: 500; cursor: pointer; white-space: nowrap; }
 .nx-toast-act:hover { background: rgba(255, 255, 255, 0.16); }
-.nx-dialog { width: min(920px, calc(100vw - 32px)); max-height: calc(100vh - 64px); padding: 0; border: 1px solid var(--border-default); border-radius: var(--radius-panel); background: var(--surface-popover); color: var(--text-primary); box-shadow: var(--shadow-popover); }
-.nx-dialog::backdrop { background: #0006; }
-.nx-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); font-size: 14px; }
-.nx-dialog-body { margin: 0; padding: 12px 16px; max-height: calc(100vh - 140px); overflow: auto; font: 12px/1.55 var(--font-mono); white-space: pre; }
+/* 统一原生 <dialog> 弹层：显式 margin:auto 抵消 style.css 的 * { margin:0 }，确保视口水平垂直居中；
+ * 纸墨亮色用温润 --sf-1 底、石墨暗色用抬升 --surface-popover，主按钮用纸墨反色实底，避免生硬纯白与通用亮蓝。 */
+.nx-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  z-index: 60;
+  width: min(var(--nx-dialog-w, 840px), calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  height: fit-content;
+  max-height: calc(100vh - 48px);
+  max-height: calc(100dvh - 48px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-modal);
+  background: var(--surface-popover);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+}
+[data-theme="light"] .nx-dialog { background: var(--sf-1); }
+.nx-dialog[open] { display: flex; flex-direction: column; }
+.nx-dialog:focus, .nx-dialog:focus-visible { outline: none; }
+.nx-dialog::backdrop {
+  background: color-mix(in srgb, var(--sf-subtle) 68%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+[data-theme="light"] .nx-dialog::backdrop {
+  background: color-mix(in srgb, var(--text-primary) 32%, transparent);
+}
+.nx-dialog-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+.nx-dialog-head > b, .nx-dialog-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+.nx-dialog-x {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -6px -4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.nx-dialog-x:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-primary); }
+.nx-dialog-x:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.nx-dialog-x:disabled { opacity: .42; cursor: default; }
+.nx-dialog-x svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; }
+.nx-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 14px 18px 18px;
+  overflow: auto;
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  background: var(--sf-1);
+}
+[data-theme="light"] .nx-dialog-body { background: var(--sf-2); }
+.nx-dialog-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+.nx-dialog-foot .nx-btn { height: 30px; padding: 0 13px; font-size: 13px; }
+.nx-dialog .nx-btn.primary,
+.nx-picker .nx-btn.primary,
+.nx-share .nx-btn.primary {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--sf-canvas);
+  font-weight: 500;
+}
+.nx-dialog .nx-btn.primary:hover:not(:disabled),
+.nx-picker .nx-btn.primary:hover:not(:disabled),
+.nx-share .nx-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-primary) 86%, var(--sf-canvas));
+  border-color: color-mix(in srgb, var(--text-primary) 86%, var(--sf-canvas));
+}
+.nx-dialog .nx-btn.danger {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 36%, transparent);
+  color: var(--danger);
+  font-weight: 500;
+}
+.nx-dialog .nx-btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 18%, var(--danger-soft));
+  border-color: color-mix(in srgb, var(--danger) 52%, transparent);
+}
 
 /* ============ 断点（DESIGN §7 布局预算） ============ */
 /* < 1280 且面板开着：列表折起（主区 ≥ 480 永远最后让步）；⌘1 开成抽屉：贴着轨、320 宽、有阴影，选了一件事就收 */
@@ -414,6 +533,9 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
   .nx-grp-toggle { padding: 14px 4px 6px; font-size: 12px; letter-spacing: .03em; }
   .nx-grp-body { gap: 0; }
   .nx-row { gap: 10px; min-height: 56px; padding: 10px 6px; border-radius: 0; border-bottom: 1px solid var(--border-subtle); }
+  .nx-row-children { margin: 0 0 2px 16px; padding-left: 6px; }
+  .nx-row-children .nx-row[data-sub="true"] { min-height: 48px; padding: 8px 6px; }
+  .nx-sub-toggle { height: 22px; padding: 0 7px; font-size: 11.5px; line-height: 20px; }
   .nx-rowwrap[data-peek="true"] { border-radius: var(--radius-row); }
   .nx-glyph { width: 18px; height: 18px; margin-top: 2px; }
   .nx-glyph svg { width: 18px; height: 18px; }
@@ -443,6 +565,18 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
   .nx-status { margin: 0 16px 8px; }
   .nx-composer { padding: 6px 12px 12px; }
   .nx-composer-bar .nx-meter { display: none; }
+  .nx-dialog {
+    width: min(var(--nx-dialog-w, 840px), calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+    border-radius: var(--radius-panel);
+  }
+  .nx-dialog-head { padding: 13px 16px 11px; }
+  .nx-dialog-body { padding: 12px 16px; }
+  .nx-dialog-foot { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .nx-dialog-foot .nx-btn { min-height: 38px; padding: 0 14px; }
+  .nx-dialog-x { width: 34px; height: 34px; }
 }
 
 /* ============ 审批档位（W1b）：头部 pill + 抽屉审批页 ============ */

@@ -20,9 +20,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -37,10 +37,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,15 +51,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import ai.ownward.app.App
 import ai.ownward.app.BuildConfig
-import ai.ownward.app.data.AppRelease
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ServerConfig
+import ai.ownward.app.data.UpdatePhase
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.launch
-import java.io.File
 import java.util.Calendar
 
 /** 公开仓库与项目主页：设置页「关于」里的两条外链（docs/app-guidelines.md 要求设置页必须能找到仓库）。 */
@@ -79,12 +77,15 @@ fun SettingsScreen(app: App, config: ServerConfig, onBack: () -> Unit) {
     var saving by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf<String?>(null) }
     var msgError by remember { mutableStateOf(false) }   // 颜色按结果定，不按文案里有没有「失败」（英文界面下认不出）
-    var checking by remember { mutableStateOf(false) }
-    var aboutMsg by remember { mutableStateOf<String?>(null) }
-    var aboutError by remember { mutableStateOf(false) }
-    var release by remember { mutableStateOf<AppRelease?>(null) }          // 正在弹窗展示的新版本
-    var pending by remember { mutableStateOf<AppRelease?>(null) }          // 发现了但按了「以后再说」的新版本：行上留提示 + 侧栏红点
-    var downloading by remember { mutableStateOf(false) }
+    val updateState by app.updater.state.collectAsState()
+    val checking = updateState.phase is UpdatePhase.Checking
+    val downloadingPhase = updateState.phase as? UpdatePhase.Downloading
+    val aboutMsg: String? = when (val ph = updateState.phase) {
+        is UpdatePhase.UpToDate -> tr("当前已是最新版本", "You're on the latest version")
+        is UpdatePhase.Failed -> ph.message
+        else -> null
+    }
+    val aboutError = updateState.phase is UpdatePhase.Failed
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     // 时间显示按服务端时区（/api/state.timezone），不按手机本地：这里写明是哪个
@@ -167,31 +168,48 @@ fun SettingsScreen(app: App, config: ServerConfig, onBack: () -> Unit) {
                         title = tr("检查更新", "Check for updates"),
                         subtitle = when {
                             checking -> tr("检查中…", "Checking…")
-                            pending != null -> tr("可更新至 ${pending!!.versionName} (${pending!!.versionCode})", "Update available: ${pending!!.versionName} (${pending!!.versionCode})")
+                            downloadingPhase != null -> {
+                                val pct = downloadingPhase.progress?.let { "${(it * 100).toInt()}%" } ?: ""
+                                tr("正在下载更新 $pct…", "Downloading update $pct…")
+                            }
+                            updateState.phase is UpdatePhase.Ready && updateState.release != null ->
+                                tr("v${updateState.release!!.versionName} 已就绪，点击安装", "v${updateState.release!!.versionName} ready, tap to install")
+                            updateState.hasUpdate && updateState.release != null ->
+                                tr("可更新至 ${updateState.release!!.versionName} (${updateState.release!!.versionCode})", "Update available: ${updateState.release!!.versionName} (${updateState.release!!.versionCode})")
                             else -> tr("检查当前安装的版本是否有更新", "See whether a newer version is available")
                         },
                         enabled = !checking,
                         trailing = {
                             when {
-                                checking -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                pending != null -> Box(Modifier.size(8.dp).background(ownwardColors.Danger, CircleShape))
+                                checking || downloadingPhase != null -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                updateState.hasUpdate -> Box(Modifier.size(8.dp).background(ownwardColors.Accent, CircleShape))
                             }
                         },
                     ) {
-                        // 已经发现过新版本：直接再弹一次，不用重新联网
-                        pending?.let { release = it; return@AboutRow }
-                        checking = true; aboutMsg = null
-                        scope.launch {
-                            try {
-                                val r = app.client(config).appRelease()
-                                if (r.versionCode > BuildConfig.VERSION_CODE) release = r
-                                else { aboutMsg = tr("当前已是最新版本", "You're on the latest version"); aboutError = false; pending = null; app.updateAvailable.value = false }
-                            } catch (e: Exception) {
-                                aboutMsg = tr("检查失败：${e.message}", "Check failed: ${e.message}"); aboutError = true
-                            } finally {
-                                checking = false
-                            }
+                        if (updateState.hasUpdate) {
+                            app.updater.openSheet()
+                            return@AboutRow
                         }
+                        scope.launch { app.updater.checkManually(app.client(config)) }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(tr("Wi-Fi 下自动预下载更新", "Pre-download updates on Wi-Fi"), style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                tr("静默下载并校验，准备好后轻量提示安装", "Silently download and verify, then notify lightly"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = updateState.autoDownloadWifi,
+                            onCheckedChange = { app.updater.setAutoDownloadWifi(it) },
+                        )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     AboutRow(tr("源代码", "Source code"), "github.com/whtis/ownward · Apache-2.0", trailing = { ExternalLinkIcon() }) { open(REPO_URL) }
@@ -223,63 +241,6 @@ fun SettingsScreen(app: App, config: ServerConfig, onBack: () -> Unit) {
                 Spacer(Modifier.height(16.dp))
             }
         }
-    }
-
-    release?.let { r ->
-        AlertDialog(
-            onDismissRequest = { if (!downloading && !r.forceUpdate) { release = null; pending = r; app.updateAvailable.value = true } },
-            title = { Text(tr("发现新版本", "New version available")) },
-            text = {
-                Column {
-                    Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) → ${r.versionName} (${r.versionCode})")
-                    if (r.notes.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(r.notes, style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (downloading) {
-                        Spacer(Modifier.height(12.dp))
-                        CircularProgressIndicator(Modifier.height(24.dp))
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !downloading,
-                    onClick = {
-                        downloading = true
-                        scope.launch {
-                            try {
-                                val apk = File(context.cacheDir, "ownward-update.apk")
-                                app.client(config).downloadApk(
-                                    dest = apk,
-                                    downloadUrl = r.downloadUrl.takeIf { it.isNotBlank() },
-                                    fallbackToDaemon = r.daemonFallbackAvailable,
-                                    expectedSha256 = r.sha256,
-                                )
-                                val uri = FileProvider.getUriForFile(
-                                    context, BuildConfig.APPLICATION_ID + ".fileprovider", apk
-                                )
-                                context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(uri, "application/vnd.android.package-archive")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                                })
-                                release = null; pending = null; app.updateAvailable.value = false
-                            } catch (e: Exception) {
-                                aboutMsg = tr("下载失败：${e.message}", "Download failed: ${e.message}"); aboutError = true
-                                release = null; pending = r; app.updateAvailable.value = true
-                            } finally {
-                                downloading = false
-                            }
-                        }
-                    },
-                ) { Text(tr("立即更新", "Update now")) }
-            },
-            dismissButton = if (r.forceUpdate) null else ({
-                // 「以后再说」：行上保留可更新提示，侧栏设置按钮亮红点，直到装上新版或再查确认已是最新
-                TextButton(enabled = !downloading, onClick = { release = null; pending = r; app.updateAvailable.value = true }) { Text(tr("以后再说", "Later")) }
-            }),
-        )
     }
 }
 

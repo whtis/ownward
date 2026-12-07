@@ -131,6 +131,7 @@ export interface RoomTimelineEvent {
     stage?: RoomStage;
     status?: RoomStatus;
     via?: NoticeSource;
+    truncated?: boolean;
   };
 }
 
@@ -138,6 +139,7 @@ export interface DevHandoffArtifact {
   branch: string;
   commitSha: string;
   baseSha?: string;
+  aheadCount?: number;
   summary: string;
   changedFiles: string[];
   diffStat?: string;
@@ -196,6 +198,8 @@ export interface DeliveryJob {
   summary: string;
   url?: string;
   logPath?: string;
+  resultPath?: string;
+  launchdLabel?: string;
   via: NoticeSource;
 }
 

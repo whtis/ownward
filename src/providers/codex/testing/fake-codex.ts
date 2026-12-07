@@ -40,6 +40,23 @@ if (fakePrompt === "CONFIG_WARNING" || fakePrompt === "CONFIG_WARNING_DIE") {
   if (fakePrompt === "CONFIG_WARNING_DIE") { await Bun.sleep(20); process.exit(143); }
   send({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }); process.exit(0);
 }
+// 2026-12-06 线上实录（20261206-ijqt）：Codex 工具调用中途被 rm -f 规则拒单，stderr 打印 Rust tracing 行，模型换办法完成整轮
+if (fakePrompt === "TOOL_REJECTED_STDERR_COMPLETED" || fakePrompt === "TOOL_REJECTED_STDERR_FAILED" || fakePrompt === "MISC_STDERR_COMPLETED") {
+  process.stderr.write("Reading additional input from stdin...\n");
+  if (fakePrompt === "MISC_STDERR_COMPLETED") {
+    process.stderr.write("2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f a` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
+    process.stderr.write("custom diagnostic warning from codex\n");
+  } else {
+    process.stderr.write("2026-12-06T15:35:32.327447Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: \"Rejected(\\\"`rm -f a` rejected: rm -f style commands are not permitted. Use a safer approach\\\")\" }\n");
+  }
+  await Bun.sleep(30);
+  send({ type: "item.completed", item: { id: "item_done", type: "agent_message", text: "调研已完成" } });
+  if (fakePrompt === "TOOL_REJECTED_STDERR_FAILED") {
+    send({ type: "turn.failed", error: { message: "boom" } });
+    process.exit(1);
+  }
+  send({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }); process.exit(0);
+}
 if (fakePrompt === "LONG") { await Bun.sleep(30_000); process.exit(0); }
 if (fakePrompt === "CHILD_HANG") { const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }); send({ type: "item.completed", item: { id: "child", type: "agent_message", text: `child:${child.pid}` } }); await Bun.sleep(30_000); process.exit(0); }
 if (fakePrompt === "ONE_BAD") process.stdout.write("bad\n");

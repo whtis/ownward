@@ -62,6 +62,7 @@ import {
   type ThreadTurn,
 } from "./model.ts";
 import { assistantName, setAssistantName } from "../state/assistant-name.ts";
+import { roomsLabEnabled } from "../state/labs.ts";
 import { daemonState } from "../state.ts";
 import { WelcomeCard } from "./WelcomeCard.tsx";
 import { TopicCard, useTopics, type TopicView } from "./TopicCard.tsx";
@@ -953,15 +954,17 @@ export function AssistantView({ itemId }: { itemId: string }) {
                   <button type="button" class="nx-btn sm ghost" title={t("点选几条消息（或先在对话里划选一段），生成一张分享图片")}
                     onMouseDown={() => { shareRange = currentRange(); }} onClick={() => void share()}>{t("分享")}</button>
                 )}
-                <button
-                  type="button"
-                  class="nx-btn sm"
-                  data-act="new-room"
-                  title={t("新建多角色协作室（需求 → 研发 → 独立验收 → 一键交付）")}
-                  onClick={() => navigate({ item: "new:room", turn: null })}
-                >
-                  <span>{t("协作室")}</span>
-                </button>
+                {roomsLabEnabled() && (
+                  <button
+                    type="button"
+                    class="nx-btn sm"
+                    data-act="new-room"
+                    title={t("新建多角色协作室（需求 → 研发 → 独立验收 → 一键交付）")}
+                    onClick={() => navigate({ item: "new:room", turn: null })}
+                  >
+                    <span>{t("协作室")}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   class="nx-btn nx-as-newcard"
@@ -1061,7 +1064,7 @@ export function AssistantView({ itemId }: { itemId: string }) {
               </>
             )}
 
-            {(workItems.value?.items || []).filter((it) => !!it.room).map((rm) => (
+            {roomsLabEnabled() && (workItems.value?.items || []).filter((it) => !!it.room).map((rm) => (
               <div key={rm.id} data-span="2">
                 <button
                   type="button"

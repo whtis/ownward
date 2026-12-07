@@ -113,11 +113,16 @@ export function deleteStageArtifact(actionId: string): void {
 export function openAction(a: Omit<Action, "state" | "createdAt" | "updatedAt">, options:{revive?:boolean}={}) {
   const list = load();
   const cur = list.find((x) => x.id === a.id);
-  const now = new Date().toISOString();
+  let now = new Date().toISOString();
   if (cur) {
     const terminal=cur.state==="resolved"||cur.state==="dismissed";
     if (cur.state === "open" || cur.state === "snoozed" || (options.revive&&terminal)) {
-      if(options.revive&&terminal){cur.state="open";delete cur.resolution;delete cur.snoozedUntil;delete cur.expiresAt;}   // 复活=重新开始，旧的过期时刻不能带过来，否则下一次 sweep 立刻又收掉
+      if(options.revive&&terminal){
+        cur.state="open";delete cur.resolution;delete cur.snoozedUntil;delete cur.expiresAt;
+        // 拍板桥（signoff）按 a.updatedAt > decision.outcome.at 判新一轮复活；同毫秒重开时递增 1ms 保证严格单调
+        const prevMs = Date.parse(cur.updatedAt), nowMs = Date.parse(now);
+        if (Number.isFinite(prevMs) && (!Number.isFinite(nowMs) || nowMs <= prevMs)) now = new Date(prevMs + 1).toISOString();
+      }   // 复活=重新开始，旧的过期时刻不能带过来，否则下一次 sweep 立刻又收掉
       if (a.expiresAt) cur.expiresAt = a.expiresAt;
       // 输入变了（reason 换了 / 新一轮复活），已备好的预处理不再可信
       if ((cur.reason !== a.reason || options.revive) && cur.stage?.status === "ready") { cur.stage.status = "stale"; cur.stage.updatedAt = now; }

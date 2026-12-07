@@ -17,7 +17,8 @@ import { runTriage } from "./triage.ts";
 import { OWNWARD_DIR, VAULT_ROOT } from "./paths.ts";
 import { DATA, ROOT, TZ, cfg, expandHome, fmt, loadState, log, onConfigReload } from "./util.ts";
 import { handleWorkbench } from "./workbench.ts";
-import { notifyWorkChanged, setWorkBroadcaster, workItemsSnapshot } from "./work-items.ts";
+import { invalidateWorkItemsCache, notifyWorkChanged, setWorkBroadcaster, workItemsSnapshot } from "./work-items.ts";
+import { labsSnapshot } from "./labs.ts";
 import { connectorSourceSnapshot } from "./connector-config.ts";
 import { onboardingProgress, startOnboardingImports } from "./onboarding.ts";
 import { routeConfig } from "./config/routes.ts";
@@ -130,6 +131,11 @@ export interface MacosReleaseMeta {
   downloadUrl: string;
   releaseUrl: string;
   sha256: string;
+  updateUrl?: string;
+  updateSha256?: string;
+  updateSizeBytes?: number;
+  publishedAt?: string;
+  minRequiredBuild?: number;
   forceUpdate: boolean;
 }
 
@@ -140,6 +146,17 @@ function sameOriginUrl(a: URL, b: URL): boolean {
   return a.protocol === b.protocol && a.hostname.toLowerCase() === b.hostname.toLowerCase() && port(a) === port(b);
 }
 
+function isTrustedMacosAssetUrl(raw: string, feed: URL, feedUrl: string): boolean {
+  try {
+    const u = new URL(raw);
+    const official = u.protocol === "https:" && u.hostname.toLowerCase() === "github.com" && u.pathname.startsWith("/whtis/ownward/releases/download/");
+    const customSameOrigin = feedUrl !== DEFAULT_MACOS_FEED_URL && sameOriginUrl(u, feed);
+    return official || customSameOrigin;
+  } catch {
+    return false;
+  }
+}
+
 /** 校验 macOS 桌面版更新源元数据：只接受官方 GitHub Release 下载链接（或显式自定义 feed 的同源地址）。 */
 export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED_URL): MacosReleaseMeta | null {
   if (!raw || typeof raw !== "object") return null;
@@ -148,16 +165,13 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
   const versionName = typeof o.versionName === "string" ? o.versionName.trim() : "";
   const downloadUrl = typeof o.downloadUrl === "string" ? o.downloadUrl.trim() : "";
   if (!versionName || !downloadUrl) return null;
-  let dl: URL, feed: URL;
+  let feed: URL;
   try {
-    dl = new URL(downloadUrl);
     feed = new URL(feedUrl);
   } catch {
     return null;
   }
-  const officialDownload = dl.protocol === "https:" && dl.hostname.toLowerCase() === "github.com" && dl.pathname.startsWith("/whtis/ownward/releases/download/");
-  const customSameOrigin = feedUrl !== DEFAULT_MACOS_FEED_URL && sameOriginUrl(dl, feed);
-  if (!officialDownload && !customSameOrigin) return null;
+  if (!isTrustedMacosAssetUrl(downloadUrl, feed, feedUrl)) return null;
 
   const rawBuild = typeof o.build === "number" ? o.build : typeof o.versionCode === "number" ? o.versionCode : Number(o.build ?? 0);
   const build = Number.isFinite(rawBuild) && rawBuild > 0 ? Math.floor(rawBuild) : 0;
@@ -171,7 +185,15 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
       if (okRel) releaseUrl = rawRel;
     } catch { /* fallback to default releases page */ }
   }
-  return {
+  const rawUpdateUrl = typeof o.updateUrl === "string" ? o.updateUrl.trim() : "";
+  const updateUrl = rawUpdateUrl && isTrustedMacosAssetUrl(rawUpdateUrl, feed, feedUrl) ? rawUpdateUrl : undefined;
+  const updateSha256 = typeof o.updateSha256 === "string" && o.updateSha256.trim() ? o.updateSha256.trim().toLowerCase() : undefined;
+  const rawSize = typeof o.updateSizeBytes === "number" ? o.updateSizeBytes : Number(o.updateSizeBytes ?? 0);
+  const updateSizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : undefined;
+  const publishedAt = typeof o.publishedAt === "string" && o.publishedAt.trim() ? o.publishedAt.trim() : undefined;
+  const rawMinReq = typeof o.minRequiredBuild === "number" ? o.minRequiredBuild : Number(o.minRequiredBuild ?? 0);
+  const minRequiredBuild = Number.isFinite(rawMinReq) && rawMinReq > 0 ? Math.floor(rawMinReq) : undefined;
+  const meta: MacosReleaseMeta = {
     ok: true,
     versionName,
     build,
@@ -183,6 +205,12 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
     sha256: typeof o.sha256 === "string" ? o.sha256.trim().toLowerCase() : "",
     forceUpdate: Boolean(o.forceUpdate ?? o.force_update),
   };
+  if (updateUrl) meta.updateUrl = updateUrl;
+  if (updateSha256) meta.updateSha256 = updateSha256;
+  if (updateSizeBytes) meta.updateSizeBytes = updateSizeBytes;
+  if (publishedAt) meta.publishedAt = publishedAt;
+  if (minRequiredBuild) meta.minRequiredBuild = minRequiredBuild;
+  return meta;
 }
 
 /** 设置页页脚用的版本与构建：version 是根 package.json 的 version；build 是当前 release 的构建指纹
@@ -235,6 +263,7 @@ function stateSnapshot() {
     activeEngine: cfg.activeEngine || { provider: "", model: "", effort: "" },
     sources: connectorSourceSnapshot(cfg),
     approval: approvalPolicySnapshot(cfg),   // 审批策略四开关（config.approval，设置 · 审批 → 策略）：坞 / 手机胶囊 / 三端按它画
+    labs: labsSnapshot(cfg),                 // 实验室开关（config.labs，设置 · 实验室）：默认全部关闭，供前后端统一门控
   };
 }
 
@@ -390,8 +419,50 @@ export function humanWriteDenial(req: Request, opts: { tokenAuthed: boolean }): 
   return null;
 }
 
-const SHARE_ROUTE_RE = /^\/share\/([A-Za-z0-9_-]{20,64})(?:\/(.*))?$/;
 const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#333;text-align:center}h1{font-size:18px;margin-bottom:8px}p{color:#666;font-size:14px;line-height:1.6}</style><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台重新生成或联系分享者。</p>`;
+
+function renderShareAuthRequiredHtml(text: string, opts: { invalidToken?: boolean } = {}): string {
+  const errNote = opts.invalidToken
+    ? `<p class="err">访问令牌无效，请核对后重试。</p>`
+    : "";
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>受限分享 · Ownward</title>
+  ${BRAND_FAVICON_LINK_TAG}
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <style>
+    :root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F;--faint:#75716A;--accent:#176FC1;--warn-bg:#FBEFE2;--warn-ink:#B5621F;--err:#C73342;--in-bg:#FBFAF7}
+    @media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E;--faint:#8C8981;--accent:#6EA3F0;--warn-bg:#2E2416;--warn-ink:#E8AE62;--err:#F0717E;--in-bg:#141518}}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif}
+    main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px}
+    .badge{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--warn-bg);color:var(--warn-ink);font-size:12px;font-weight:600;margin-bottom:12px}
+    h1{margin:0 0 8px;font-size:17px;line-height:1.4;font-weight:600}
+    p{margin:0 0 14px;color:var(--muted);font-size:13.5px}
+    .err{color:var(--err);font-size:13px;margin:0 0 12px}
+    input{width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:var(--in-bg);color:var(--ink);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+    button{margin-top:10px;width:100%;padding:9px 16px;border-radius:8px;border:0;background:var(--accent);color:#fff;font-size:13.5px;font-weight:500;cursor:pointer}
+    .foot{margin:14px 0 0;font-size:12px;color:var(--faint)}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge">受限分享 · 需令牌</div>
+    <h1>${text}</h1>
+    <p>此链接未开启免登访问。若你是 Ownward 拥有者或已获授权，请在下方输入访问令牌后继续查看；如需对外免登分享，请联系分享者生成免登链接（<code>/share/link/…</code>）。</p>
+    ${errNote}
+    <form onsubmit="var v=document.getElementById('t').value.trim();if(!v)return false;var u=new URL(location.href);u.searchParams.set('token',v);location.href=u.toString();return false">
+      <input id="t" type="password" autofocus autocomplete="off" placeholder="输入 Ownward 访问令牌">
+      <button type="submit">验证并查看</button>
+    </form>
+    <p class="foot">访问令牌位于主机的 <code>data/secrets/api-token.txt</code>，验证通过后本浏览器将记住登录态。</p>
+  </main>
+</body>
+</html>`;
+}
 
 function requestPublicOrigin(req: Request, url: URL): string {
   const host = (req.headers.get("host") || "").trim();
@@ -404,20 +475,81 @@ function requestPublicOrigin(req: Request, url: URL): string {
 async function tryServeShareRoute(
   req: Request,
   url: URL,
-  opts: { authed: boolean; isLocal: boolean; authKey?: string; onNotFound?: () => void },
+  opts: {
+    authed: boolean;
+    isLocal: boolean;
+    authKey?: string;
+    apiToken?: string;
+    secureCookie?: string;
+    bearer?: string;
+    cookieTok?: string;
+    onNotFound?: () => void;
+    onAuthFail?: () => void;
+    onAuthOk?: () => void;
+  },
 ): Promise<Response | null> {
   if (req.method !== "GET" && req.method !== "HEAD") return null;
-  const m = url.pathname.match(SHARE_ROUTE_RE);
-  if (!m) return null;
-  const token = m[1]!;
-  const subPath = m[2];
-  const { resolveShareRequest } = await import("./share.ts");
-  const resolved = resolveShareRequest(token, subPath, {
+  if (!url.pathname.startsWith("/share/")) return null;
+  const { parseShareRoutePath, resolveShareRequest, SHARE_AUTH_REQUIRED_TEXT } = await import("./share.ts");
+  const parsed = parseShareRoutePath(url.pathname);
+  if (!parsed) return null;
+  const resolved = resolveShareRequest(parsed.token, parsed.subPath, {
     authed: opts.authed,
+    routeMode: parsed.mode,
+    hasTrailingSlash: parsed.hasTrailingSlash,
     requestOrigin: requestPublicOrigin(req, url),
   });
-  if (resolved.kind === "auth-required") return null;
+  if (resolved.kind === "auth-required") {
+    const qt = url.searchParams.get("token") || "";
+    if (opts.apiToken && tokenEq(qt, opts.apiToken)) {
+      opts.onAuthOk?.();
+      const clean = new URL(url.toString());
+      clean.searchParams.delete("token");
+      const nextPath = resolved.canonicalPath || url.pathname;
+      return new Response(null, {
+        status: 302,
+        headers: {
+          "Location": nextPath + clean.search,
+          "Set-Cookie": `ownward_token=${opts.apiToken}; Path=/; HttpOnly; SameSite=Strict${opts.secureCookie || ""}; Max-Age=31536000`,
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
+        },
+      });
+    }
+    const hadBadCred = Boolean(qt || opts.bearer || opts.cookieTok);
+    if (hadBadCred) opts.onAuthFail?.();
+    if ((req.headers.get("accept") || "").includes("text/html")) {
+      return new Response(req.method === "HEAD" ? null : renderShareAuthRequiredHtml(SHARE_AUTH_REQUIRED_TEXT, { invalidToken: hadBadCred }), {
+        status: 401,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Robots-Tag": "noindex, nofollow",
+        },
+      });
+    }
+    return new Response(req.method === "HEAD" ? null : SHARE_AUTH_REQUIRED_TEXT, {
+      status: 401,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+  if (resolved.kind === "redirect") {
+    if (opts.authed) opts.onAuthOk?.();
+    return new Response(null, {
+      status: 302,
+      headers: {
+        "Location": resolved.location + url.search,
+        "Cache-Control": "private, no-cache",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
   if (resolved.kind === "expired") {
+    if (opts.authed) opts.onAuthOk?.();
     return new Response(req.method === "HEAD" ? null : SHARE_EXPIRED_HTML, {
       status: 410,
       headers: {
@@ -434,6 +566,7 @@ async function tryServeShareRoute(
       headers: { "X-Robots-Tag": "noindex, nofollow" },
     });
   }
+  if (opts.authed) opts.onAuthOk?.();
   const headers: Record<string, string> = {
     "Content-Type": resolved.mime,
     "Cache-Control": "private, no-cache",
@@ -466,7 +599,11 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
     ?? (tokenAuthed || ownsBrowserSession(req) ? null : "页面会话已失效，请重新打开 dashboard 首页");
   startOnboardingImports((job) => broadcast("onboarding", job));
   watchFeed();
-  onConfigReload(() => broadcast("state", stateSnapshot()));
+  onConfigReload(() => {
+    broadcast("state", stateSnapshot());
+    invalidateWorkItemsCache();
+    notifyWorkChanged("config");
+  });
   // 审批：要问人的 Decision 变了（新的要问人 / 被答掉 / 超时）推一条最新状态；策略 / 规则当场放行的不推。只推真实数据根的（测试根不进广播）
   void import("./kernel/approval/service.ts").then((m) => m.onDecisionChanged((d, root, meta) => { if (root === DATA && meta.visible) broadcast("decision", d); })).catch((e) => log(`decision sse: ${e instanceof Error ? e.name : "unknown"}`));
   setInterval(() => broadcast("state", stateSnapshot()), 15_000);
@@ -538,17 +675,24 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
           const cookieTok = (req.headers.get("cookie") || "").match(/(?:^|;\s*)ownward_token=([A-Za-z0-9]+)/)?.[1] || "";
           const bearer = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
           const authed = tokenEq(bearer, apiToken) || tokenEq(cookieTok, apiToken);
-          // /share/<token>：高熵随机链接（visibility=link）允许免登只读访问，auth 级回退走下方标准登录鉴权；404 记入限速防爆破
-          if (SHARE_ROUTE_RE.test(p) && (req.method === "GET" || req.method === "HEAD")) {
+          // /share/link/<token>、/share/auth/<token> 及旧 /share/<token>：按记录真实 visibility 执行鉴权；
+          // auth 分享即使拼成 /share/link/ 也严格拦截返回受限提示；404 与错令牌记入限速防爆破
+          if ((req.method === "GET" || req.method === "HEAD") && p.startsWith("/share/")) {
             const shareResp = await tryServeShareRoute(req, url, {
               authed,
               isLocal: false,
               authKey,
+              apiToken,
+              secureCookie: secure,
+              bearer,
+              cookieTok,
               onNotFound: () => authFail(authKey),
+              onAuthFail: () => authFail(authKey),
+              onAuthOk: () => authFails.delete(authKey),
             });
             if (shareResp) return shareResp;
           }
-          // 公开品牌静态图标（favicon / apple-touch-icon / og:image）：仅限 5 个硬编码只读图标文件，供令牌页与 /share/<token> 链接预览使用
+          // 公开品牌静态图标（favicon / apple-touch-icon / og:image）：仅限 5 个硬编码只读图标文件，供令牌页与 /share/{link,auth}/<token> 链接预览使用
           if (PUBLIC_BRAND_ICON_PATHS.has(p) && (req.method === "GET" || req.method === "HEAD")) {
             const iconHit = webStaticRoute(p, { distRoot: webDist });
             if (iconHit?.kind === "file") {
@@ -690,7 +834,11 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
       if (p === "/api/state") return json(stateSnapshot());
       const configResponse = await routeConfig(req, url, undefined, {
         humanWriteDenial: () => humanWriteDenial(req, { tokenAuthed }),
-        onApplied: () => broadcast("state", stateSnapshot()),
+        onApplied: () => {
+          broadcast("state", stateSnapshot());
+          invalidateWorkItemsCache();
+          notifyWorkChanged("config");
+        },
       });
       if (configResponse) return configResponse;
       const skillsResponse = await routeSkills(req, url, {

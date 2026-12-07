@@ -15,7 +15,7 @@ import type { RolePreview } from "../types.ts";
 import { imageFits, prepareImage, type ComposerImage } from "../work/images.ts";
 import { RoleAv } from "../roles/bits.tsx";
 import { loadRoles, roles } from "../roles/store.ts";
-import { capOf, caps, defaultProvider, dialogChoice, modelDisplayName, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
+import { capOf, caps, defaultProvider, dialogChoice, modelDisplayName, providerEfforts, PROVIDERS, providerEnabled, refreshCatalog } from "./catalog.ts";
 import { DirPicker } from "./DirPicker.tsx";
 import { DraftHead } from "./Draft.tsx";
 import { dirsKey, dispatchBody, MATCHING_MSG, PICK_MSG, pickCandidates, roleHint, roleOptions, roleSubmit, validateDispatch } from "./dispatch-model.ts";
@@ -111,7 +111,8 @@ export function DispatchForm() {
 
   const submit = async () => {
     setFail("");
-    const explicit = provider && (selection || !active);
+    const activeEffortDiffers = !!active && !!ch.effort && ch.effort !== (active.effort || "");
+    const explicit = provider && (selection || !active || activeEffortDiffers);
     const fields = {
       dir, task, extraDirs: bg ? extra : [], bg, worktree, permission: perm, images,
       provider: explicit ? provider : "", model: explicit ? ch.model : "", effort: explicit ? ch.effort : "",
@@ -124,7 +125,7 @@ export function DispatchForm() {
     setBusy(true);
     const body = dispatchBody(fields, rs.role);
     const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/work",
-      selection && provider ? { ...body, model: ch.model, effort: ch.effort } : body);
+      (selection || activeEffortDiffers) && provider ? { ...body, model: ch.model, effort: ch.effort } : body);
     setBusy(false);
     if (!r.ok) { setFail(r.msg || t("派发失败")); toast(t(r.msg || "派发失败"), "bad"); return; }
     toast(r.msg || t("已派发"));
@@ -199,10 +200,17 @@ export function DispatchForm() {
             <label class="nx-check-l"><input type="checkbox" checked={worktree} onChange={(e) => setWorktree((e.target as HTMLInputElement).checked)} /> {t("worktree 隔离")}</label>
             <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { const provider = e.currentTarget.value; setSelection(provider ? { provider } : null); }}>
               <option value="">{t("跟随全局默认")}</option>{PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
-            <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider} value={ch.model} onChange={(e) => setSelection({ provider, model: e.currentTarget.value, effort: ch.effort })}>
+            <label class="nx-field">{t("模型")}<select class="nx-select" disabled={!provider} value={ch.model} onChange={(e) => {
+              const nextModel = e.currentTarget.value;
+              const nextEffs = providerEfforts(c, provider, nextModel);
+              setSelection({ provider, model: nextModel, ...(ch.effort && nextEffs.includes(ch.effort) ? { effort: ch.effort } : {}) });
+            }}>
               <option value="">{t(ch.modelLabel)}</option>{[...ch.customModel, ...capOf(c, provider).models].map((m) => <option key={m} value={m}>{modelDisplayName(c, provider, m)}</option>)}</select></label>
-            <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!provider} value={ch.effort} onChange={(e) => setSelection({ provider, model: ch.model, effort: e.currentTarget.value })}>
-              <option value="">{t(ch.effortLabel)}</option>{ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
+            <label class="nx-field">{t("思考深度")}<select class="nx-select" disabled={!provider || !ch.efforts.length} value={ch.effort} onChange={(e) => setSelection({ provider, model: ch.model, effort: e.currentTarget.value })}>
+              {!provider ? <option value="">{t("未指定")}</option>
+                : !ch.efforts.length ? <option value="">{t("无档位")}</option>
+                : !ch.effort ? <option value="" disabled>{t("未指定")}</option> : null}
+              {ch.efforts.map((m) => <option key={m} value={m}>{m}</option>)}</select></label>
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>
               <option value="">{t(full && d.permission !== "safe" ? "默认（全部放行）" : "默认（要审批）")}</option>{full && <option value="bypass">{t("全部放行（bypass）")}</option>}<option value="safe">{t("需要审批（safe）")}</option></select></label>
           </div>

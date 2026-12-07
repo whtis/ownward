@@ -98,13 +98,13 @@ button.nx-chip:disabled { opacity: 0.72; }
 .nx-etp-model-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nx-etp-check { flex: none; font-size: 12px; color: var(--accent); font-weight: 600; }
 .nx-etp-eff-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
   padding: 5px 3px 2px; border-top: 1px solid var(--border-subtle);
 }
-.nx-etp-eff-lbl { font-size: 11px; color: var(--text-tertiary); flex: none; }
+.nx-etp-eff-lbl { font-size: 11px; color: var(--text-tertiary); flex: none; line-height: 25px; }
 .nx-etp-effs {
-  display: inline-flex; align-items: center; gap: 1px; padding: 2px;
-  border-radius: var(--radius-control); background: var(--surface-3); flex-wrap: nowrap;
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 1px; padding: 2px;
+  border-radius: var(--radius-control); background: var(--surface-3); flex-wrap: wrap;
 }
 .nx-etp-eff {
   height: 21px; padding: 0 5px; border: 0; border-radius: 4px; cursor: pointer;

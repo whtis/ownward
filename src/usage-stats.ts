@@ -129,9 +129,40 @@ export class UsageStore {
     const first = this.db.query<{ at: string | null }, []>("select min(at) as at from turns where providerId = 'claude' and (model != '' or costUsd is not null)").get();
     return { turns: w?.turns ?? 0, turnsWithModel: w?.withModel ?? 0, turnsWithCost: w?.withCost ?? 0, firstDetailedAt: first?.at ?? null };
   }
+  bySessionDuration(from: string, to: string): SessionDurationRow[] {
+    return this.db.query<SessionDurationRow, [string, string]>(`
+      select sessionId, count(*) as turns,
+        sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
+        sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount,
+        max(at) as lastAt
+      from turns where day >= ? and day <= ? group by sessionId`).all(from, to);
+  }
+  byProvider(from: string, to: string): ProviderRow[] {
+    return this.db.query<ProviderRow, [string, string]>(`
+      select providerId, count(*) as turns, count(distinct sessionId) as sessions,
+        sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
+        sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount
+      from turns where day >= ? and day <= ? group by providerId`).all(from, to);
+  }
+  byModelDuration(from: string, to: string): ModelDurationRow[] {
+    return this.db.query<ModelDurationRow, [string, string]>(`
+      select model, providerId, count(*) as turns,
+        sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
+        sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount
+      from turns where day >= ? and day <= ? group by model, providerId`).all(from, to);
+  }
+  byDayTurns(from: string, to: string): DayTurnsRow[] {
+    return this.db.query<DayTurnsRow, [string, string]>(
+      "select day, count(*) as turns, count(distinct sessionId) as sessions from turns where day >= ? and day <= ? group by day",
+    ).all(from, to);
+  }
 }
 type SessionDayRow = { day: string; sessionId: string; turns: number; inputTokens: number; cacheReadTokens: number; cacheCreateTokens: number; outputTokens: number; costUsd: number | null; lastAt: string };
 type ModelRow = { model: string; turns: number; inputTokens: number; cacheReadTokens: number; cacheCreateTokens: number; outputTokens: number; costUsd: number | null };
+export type SessionDurationRow = { sessionId: string; turns: number; totalDurationMs: number; durationCount: number; lastAt: string };
+export type ProviderRow = { providerId: string; turns: number; sessions: number; totalDurationMs: number; durationCount: number };
+export type ModelDurationRow = { model: string; providerId: string; turns: number; totalDurationMs: number; durationCount: number };
+export type DayTurnsRow = { day: string; turns: number; sessions: number };
 
 // ---- usage 事件 → 台账行 ----
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);

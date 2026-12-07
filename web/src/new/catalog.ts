@@ -32,11 +32,11 @@ const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$/;
 
 export const BUILTIN: Caps = {
   caps: {
-    claude: { label: "Claude Code", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
-    codex: { label: "Codex", models: [], efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
-    codebuddy: { label: "CodeBuddy", models: [], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
-    agy: { label: "Antigravity", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
-    pi: { label: "pi", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "medium" },
+    claude: { label: "Claude Code", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
+    codex: { label: "Codex", models: [], efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultModel: "", handoffModel: "", handoffEffort: "" },
+    codebuddy: { label: "CodeBuddy", models: [], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
+    agy: { label: "Antigravity", models: [], efforts: ["low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
+    pi: { label: "pi", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], defaultModel: "", handoffModel: "", handoffEffort: "" },
   },
   codexEfforts: {},
   codexInfo: {},
@@ -102,7 +102,7 @@ export function applyCatalog(catalog: any): Caps | null {
       efforts,
       defaultModel: typeof c.defaultModel === "string" ? c.defaultModel : "",
       handoffModel: typeof c.handoffModel === "string" ? c.handoffModel : "",
-      handoffEffort: typeof c.handoffEffort === "string" && c.handoffEffort ? c.handoffEffort : "medium",
+      handoffEffort: typeof c.handoffEffort === "string" ? c.handoffEffort : "",
       cliDefault: cliDefault(c.cliDefault),
     };
     const me = parseModelEfforts(c.modelEfforts);
@@ -128,7 +128,7 @@ export function applyCatalog(catalog: any): Caps | null {
       models: codexModels.map((m) => m.slug),
       defaultModel,
       handoffModel: typeof codexRaw.handoffModel === "string" ? codexRaw.handoffModel : defaultModel,
-      handoffEffort: typeof codexRaw.handoffEffort === "string" && codexRaw.handoffEffort ? codexRaw.handoffEffort : "medium",
+      handoffEffort: typeof codexRaw.handoffEffort === "string" ? codexRaw.handoffEffort : "",
       cliDefault: cliDefault(codexRaw.cliDefault),
     };
     if (Object.keys(codexEfforts).length) modelEfforts.codex = codexEfforts;
@@ -182,9 +182,30 @@ export function providerEfforts(c: Caps, p: string, model: string): string[] {
   if (p === "pi") return !model ? (cap.efforts || []) : (c.modelEfforts?.pi?.[model] ?? cap.efforts ?? []);
   return cap.efforts || [];
 }
+/** 仅返回引擎 / 模型明确声明的真实默认思考深度（来自 CLI 配置或模型目录）；
+ *  未声明时返回空串，绝不猜测 medium 或首档。 */
+export function knownDefaultEffort(c: Caps, p: string, model: string): string {
+  if (!p) return "";
+  const cap = capOf(c, p);
+  const efforts = providerEfforts(c, p, model);
+  if (!efforts.length) return "";
+  const cli = cap.cliDefault || {};
+  // agy 的 settings.json 将型号与档位合并存成单一字符串，因此 cliDefault.effort 仅匹配对应型号或未选型号时生效
+  const cliMatchesModel = p !== "agy" || !model || !cli.model || cli.model === model;
+  if (cliMatchesModel && cli.effort && efforts.includes(cli.effort)) return cli.effort;
+  const effectiveModel = model || (p === "codex" ? cap.defaultModel : "") || cli.model || "";
+  const modelDefault =
+    (p === "codex" ? c.codexInfo[effectiveModel]?.defaultEffort : "")
+    || (p === "agy" ? c.agyInfo[effectiveModel]?.defaultEffort : "")
+    || c.modelInfo?.[p]?.[effectiveModel]?.defaultEffort
+    || "";
+  if (modelDefault && efforts.includes(modelDefault)) return modelDefault;
+  // 若该模型只支持唯一一个真实档位（例如 pi 非思考模型仅支持 off），直接确定为该档位
+  if (efforts.length === 1) return efforts[0]!;
+  return "";
+}
 export function defaultEffort(c: Caps, p: string, model: string): string {
-  const e = providerEfforts(c, p, model);
-  return e.includes("medium") ? "medium" : e[0] || "";
+  return knownDefaultEffort(c, p, model);
 }
 /** 只配了默认模型没配默认引擎时，按模型反查它属于哪家 */
 export function providerForModel(c: Caps, model: string): string {
@@ -192,9 +213,9 @@ export function providerForModel(c: Caps, model: string): string {
   return Object.keys(c.caps).find((p) => c.caps[p].models.includes(model)) || "";
 }
 
-export type Choice = { model: string; customModel: string[]; efforts: string[]; effort: string; modelLabel: string; effortLabel: string };
-/** 派发框的型号 / 深度选中项与「默认」文案。
- *  「默认」= 不传，交给 CLI 自己的配置，文案标出会落到哪；selection 是调用方显式要的，current 是下拉框当前值（切引擎时沿用） */
+export type Choice = { model: string; customModel: string[]; efforts: string[]; effort: string; modelLabel: string };
+/** 派发框 / 接力框的型号与真实思考深度选中项：
+ *  删掉笼统的「默认」档位，直接落到引擎/模型明确声明的真实档位标识；未声明时不猜测（保留空串）。 */
 export function dialogChoice(c: Caps, p: string, selection: { model?: string; effort?: string } = {}, current: { model?: string; effort?: string } = {}): Choice {
   const has = (k: "model" | "effort") => Object.prototype.hasOwnProperty.call(selection, k);
   const cap = capOf(c, p), cli = cap.cliDefault || {};
@@ -204,13 +225,11 @@ export function dialogChoice(c: Caps, p: string, selection: { model?: string; ef
   const customModel = explicitModel && !cap.models.includes(requestedModel) ? [requestedModel] : [];
   const efforts = providerEfforts(c, p, model);
   const requestedEffort = selection.effort ?? current.effort ?? "";
-  const cliEffortFits = !cli.effort || efforts.includes(cli.effort);
-  const effort = efforts.includes(requestedEffort) ? requestedEffort
-    : !model || (!requestedEffort && cliEffortFits) || (has("effort") && !requestedEffort) ? ""
-    : defaultEffort(c, p, model);
+  const effort = requestedEffort && efforts.includes(requestedEffort)
+    ? requestedEffort
+    : knownDefaultEffort(c, p, model);
   const dm = cli.model || (p === "codex" ? cap.defaultModel : "");
-  const de = !cliEffortFits ? "" : cli.effort || (p === "codex" ? c.codexInfo[model || cap.defaultModel]?.defaultEffort || "" : "");
-  return { model, customModel, efforts, effort, modelLabel: dm ? `默认（${dm}）` : "默认", effortLabel: de ? `默认（${de}）` : "默认" };
+  return { model, customModel, efforts, effort, modelLabel: dm ? `默认（${dm}）` : "默认" };
 }
 
 /** 派发框打开时引擎的默认值：引擎和模型必须一起回到默认，没配引擎按默认模型反查，再不行落 claude */

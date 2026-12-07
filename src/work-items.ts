@@ -15,6 +15,7 @@ import { dirname, join } from "path";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { DATA, log } from "./util.ts";
 import { clipSmart, firstClauseOf, LATIN_MAX } from "./headline-clip.ts";
+import { isRoomsLabEnabled, labsSignature } from "./labs.ts";
 import { splitEnvelopes } from "./role-context.ts";
 
 export const WORK_DAYS = 3;
@@ -676,7 +677,13 @@ export function withSignoffs(items: WorkItem[], signoffs: readonly PendingSignof
 async function pendingSignoffs(): Promise<PendingSignoff[]> {
   try {
     const { approvalService } = await import("./kernel/approval/service.ts");
-    return approvalService(DATA).list({ state: "pending" }).filter((d) => d.kind === "signoff").map((d) => ({ id: d.id, taskId: d.taskId, brief: d.subject.brief, requestedAt: d.requestedAt }));
+    const roomsOn = isRoomsLabEnabled();
+    const { hiddenRoomTaskIds, isHiddenRoomDecision } = await import("./rooms/store.ts");
+    const hiddenTasks = hiddenRoomTaskIds(DATA, roomsOn);
+    return approvalService(DATA)
+      .list({ state: "pending" })
+      .filter((d) => d.kind === "signoff" && !isHiddenRoomDecision(d, hiddenTasks, roomsOn))
+      .map((d) => ({ id: d.id, taskId: d.taskId, brief: d.subject.brief, requestedAt: d.requestedAt }));
   } catch (e) { log(`work-items signoffs: ${e instanceof Error ? e.message : e}`); return []; }
 }
 
@@ -916,104 +923,140 @@ async function withDiffstat(items: WorkItem[]): Promise<WorkItem[]> {
   } catch (e) { log(`work-items: diffstat 没算出来（${e instanceof Error ? e.message : e}），这一帧不带`); return items; }
 }
 
+/** 将单个 Room 投影为统一 WorkItem 卡（纯函数，供 withRoomItems 与单测共用） */
+export function projectRoomCard(
+  r: import("./rooms/types.ts").Room,
+  signoffs: readonly PendingSignoff[],
+  seenAt = 0,
+): WorkItem {
+  const stageOrder = ["spec", "dev", "verify", "deliver"] as const;
+  const stageLabels: Record<string, string> = { spec: "需求", dev: "研发", verify: "验收", deliver: "交付" };
+  const memberTaskIds = new Set<string>(r.participants.map((p) => p.taskId).filter((x): x is string => !!x));
+  const relatedSignoffs = signoffs.filter((s) => s.taskId === r.id || memberTaskIds.has(s.taskId));
+  const pending = relatedSignoffs.length;
+  const decisionIds = relatedSignoffs.map((s) => s.id);
+
+  const devP = r.participants.find((p) => p.seat === "dev");
+  const activeP = r.activeSeat ? r.participants.find((p) => p.seat === r.activeSeat) : undefined;
+  const primaryP = activeP ?? devP ?? r.participants[0];
+  const lastAt = Date.parse(r.updatedAt) || Date.parse(r.createdAt) || Date.now();
+  const isHardNeedsYou = pending > 0 || r.status === "ready_to_deliver" || r.status === "halted";
+  const isWaitingHuman = r.status === "waiting_human";
+  const seen = !isHardNeedsYou && seenAt >= lastAt;
+  const isNeedsYou = isHardNeedsYou || (isWaitingHuman && !seen);
+  const column: WorkColumn = isNeedsYou ? "needs-you" : r.status === "running" ? "running" : "done";
+  const curIdx = r.stage === "done" ? 4 : Math.max(0, stageOrder.indexOf(r.stage as (typeof stageOrder)[number]));
+  const hasSpec = r.participants.some((p) => p.seat === "spec");
+  const hasQa = r.participants.some((p) => p.seat === "qa");
+  const nodes: WorkNode[] = stageOrder.map((st, idx) => {
+    if (st === "spec" && !hasSpec) return { stage: st, label: stageLabels[st]!, state: "skipped" };
+    if (st === "verify" && !hasQa) return { stage: st, label: stageLabels[st]!, state: "skipped" };
+    if (idx < curIdx) return { stage: st, label: stageLabels[st]!, state: "done" };
+    if (idx === curIdx) {
+      return {
+        stage: st,
+        label: stageLabels[st]!,
+        state: r.status === "running"
+          ? "running"
+          : r.status === "halted"
+            ? "failed"
+            : (isHardNeedsYou || isWaitingHuman)
+              ? "waiting"
+              : r.status === "done"
+                ? "done"
+                : "pending",
+      };
+    }
+    return { stage: st, label: stageLabels[st]!, state: "pending" };
+  });
+  const reason = pending > 0
+    ? `等你拍板：${relatedSignoffs[0]!.brief}`
+    : r.status === "halted"
+      ? (r.lastError || "自动流转触发熔断，等你裁决")
+      : r.status === "ready_to_deliver"
+        ? "可交付放行，等你一键确认"
+        : r.status === "running" && activeP
+          ? `${activeP.roleName} 正在执行`
+          : r.status === "waiting_human"
+            ? "等待你继续指示"
+            : "";
+  return {
+    id: `room:${r.id}`,
+    kind: "task",
+    title: oneLine(r.goal || r.title, 90),
+    headline: clipSmart(r.title, 24).text,
+    who: {
+      ...(primaryP?.roleId ? { roleId: primaryP.roleId } : {}),
+      roleName: primaryP?.roleName || "协作室",
+      project: r.project || "协作室",
+      ...(primaryP?.color ? { color: primaryP.color } : {}),
+    },
+    column,
+    reason,
+    pending,
+    ...(decisionIds.length ? { decisionIds } : {}),
+    nodes,
+    conclusion: r.summary || "",
+    lastAt,
+    startedAt: r.createdAt,
+    links: { sessionId: devP?.taskId || r.activeTaskId || "" },
+    seen,
+    fresh: !seen && column === "done",
+    acts: seen ? ["open"] : ["open", "seen"],
+    ...(r.status === "halted" ? { failed: true as const } : {}),
+    room: {
+      id: r.id,
+      stage: r.stage,
+      status: r.status,
+      activeSeat: r.activeSeat,
+      participantCount: r.participants.length,
+      autoHops: r.budget.autoHops,
+      maxAutoHops: r.budget.maxAutoHops,
+      ...(devP?.taskId ? { devTaskId: devP.taskId } : {}),
+    },
+  };
+}
+
+/** 纯函数：将协作室按开关状态投影/收口进统一工作看板（便于测试验证默认关闭、开启恢复、升级原任务保留）。 */
+export function applyRoomsProjection(
+  items: WorkItem[],
+  rooms: readonly import("./rooms/types.ts").Room[],
+  signoffs: readonly PendingSignoff[],
+  seen: Readonly<Record<string, number>>,
+  enabled: boolean,
+): WorkItem[] {
+  if (!rooms.length) return items;
+  const childTaskIds = new Set<string>();
+  const roomCards: WorkItem[] = [];
+  for (const r of rooms) {
+    for (const p of r.participants) {
+      if (p.taskId && (enabled || p.taskId !== r.sourceTaskId)) childTaskIds.add(p.taskId);
+    }
+    if (!enabled) continue;
+    const seenAt = seen[`room:${r.id}`] ?? 0;
+    roomCards.push(projectRoomCard(r, signoffs, seenAt));
+  }
+  const filtered = items.filter((it) => !(it.kind === "task" && childTaskIds.has(it.id)));
+  return enabled ? [...roomCards, ...filtered] : filtered;
+}
+
 /** 站内协作室投影进统一工作看板：不破坏 iOS/Android 既有 WorkItem 形状（kind 沿用 "task"，附加可选 room 字段），
- *  并把挂靠在活跃协作室下的子席位任务收口到对应协作室卡，聚合其待拍板 Decision。 */
+ *  并把挂靠在活跃协作室下的子席位任务收口到对应协作室卡，聚合其待拍板 Decision。
+ *  当实验室「协作室」开关关闭时：不投影协作室卡、保留磁盘历史记录、仅过滤协作室内部席位任务（由普通任务升级而来的原任务仍可正常办理）。 */
 async function withRoomItems(items: WorkItem[], signoffs: readonly PendingSignoff[], store: WorkSeenStore): Promise<WorkItem[]> {
   try {
     const { listRooms } = await import("./rooms/store.ts");
     const rooms = listRooms({ dataRoot: DATA });
-    if (!rooms.length) return items;
-
-    const childTaskIds = new Set<string>();
-    const roomCards: WorkItem[] = [];
-    const stageOrder = ["spec", "dev", "verify", "deliver"] as const;
-    const stageLabels: Record<string, string> = { spec: "需求", dev: "研发", verify: "验收", deliver: "交付" };
-
-    for (const r of rooms) {
-      const memberTaskIds = new Set<string>(r.participants.map((p) => p.taskId).filter((x): x is string => !!x));
-      for (const tid of memberTaskIds) childTaskIds.add(tid);
-      const relatedSignoffs = signoffs.filter((s) => s.taskId === r.id || memberTaskIds.has(s.taskId));
-      const pending = relatedSignoffs.length;
-      const decisionIds = relatedSignoffs.map((s) => s.id);
-
-      const devP = r.participants.find((p) => p.seat === "dev");
-      const activeP = r.activeSeat ? r.participants.find((p) => p.seat === r.activeSeat) : undefined;
-      const primaryP = activeP ?? devP ?? r.participants[0];
-      const lastAt = Date.parse(r.updatedAt) || Date.parse(r.createdAt) || Date.now();
-      const seenAt = store.seen[`room:${r.id}`] ?? 0;
-      const isNeedsYou = pending > 0 || r.status === "ready_to_deliver" || r.status === "halted";
-      const column: WorkColumn = isNeedsYou ? "needs-you" : r.status === "running" ? "running" : "done";
-      const seen = !isNeedsYou && column === "done" && seenAt >= lastAt;
-      const curIdx = r.stage === "done" ? 4 : Math.max(0, stageOrder.indexOf(r.stage as (typeof stageOrder)[number]));
-      const hasSpec = r.participants.some((p) => p.seat === "spec");
-      const hasQa = r.participants.some((p) => p.seat === "qa");
-      const nodes: WorkNode[] = stageOrder.map((st, idx) => {
-        if (st === "spec" && !hasSpec) return { stage: st, label: stageLabels[st]!, state: "skipped" };
-        if (st === "verify" && !hasQa) return { stage: st, label: stageLabels[st]!, state: "skipped" };
-        if (idx < curIdx) return { stage: st, label: stageLabels[st]!, state: "done" };
-        if (idx === curIdx) {
-          return {
-            stage: st,
-            label: stageLabels[st]!,
-            state: r.status === "running" ? "running" : r.status === "halted" ? "failed" : isNeedsYou ? "waiting" : "pending",
-          };
-        }
-        return { stage: st, label: stageLabels[st]!, state: "pending" };
-      });
-      const reason = pending > 0
-        ? `等你拍板：${relatedSignoffs[0]!.brief}`
-        : r.status === "halted"
-          ? (r.lastError || "自动流转触发熔断，等你裁决")
-          : r.status === "ready_to_deliver"
-            ? "可交付放行，等你一键确认"
-            : r.status === "running" && activeP
-              ? `${activeP.roleName} 正在执行`
-              : r.status === "waiting_human"
-                ? "等待你继续指示"
-                : "";
-      roomCards.push({
-        id: `room:${r.id}`,
-        kind: "task",
-        title: oneLine(r.goal || r.title, 90),
-        headline: clipSmart(r.title, 24).text,
-        who: {
-          ...(primaryP?.roleId ? { roleId: primaryP.roleId } : {}),
-          roleName: primaryP?.roleName || "协作室",
-          project: r.project || "协作室",
-          ...(primaryP?.color ? { color: primaryP.color } : {}),
-        },
-        column,
-        reason,
-        pending,
-        ...(decisionIds.length ? { decisionIds } : {}),
-        nodes,
-        conclusion: r.summary || "",
-        lastAt,
-        startedAt: r.createdAt,
-        links: { sessionId: devP?.taskId || r.activeTaskId || "" },
-        seen,
-        fresh: !seen && column === "done",
-        acts: seen ? ["open"] : ["open", "seen"],
-        ...(r.status === "halted" ? { failed: true as const } : {}),
-        room: {
-          id: r.id,
-          stage: r.stage,
-          status: r.status,
-          activeSeat: r.activeSeat,
-          participantCount: r.participants.length,
-          autoHops: r.budget.autoHops,
-          maxAutoHops: r.budget.maxAutoHops,
-          ...(devP?.taskId ? { devTaskId: devP.taskId } : {}),
-        },
-      });
-    }
-
-    const filtered = items.filter((it) => !(it.kind === "task" && childTaskIds.has(it.id)));
-    return [...roomCards, ...filtered];
+    return applyRoomsProjection(items, rooms, signoffs, store.seen, isRoomsLabEnabled());
   } catch (e) {
     log(`work-items: 协作室投影失败（${e instanceof Error ? e.message : e}）`);
     return items;
   }
+}
+
+/** 配置热更新（例如切换实验室开关）后主动清空内存缓存，让下一次快照与 SSE 立即反映新状态。 */
+export function invalidateWorkItemsCache(): void {
+  cache = null;
 }
 
 /** POST /api/work/items/seen */
@@ -1035,9 +1078,33 @@ export async function markWorkItemsSeen(ids: string[]): Promise<{ marked: string
 
 /** GET /api/work/items/:id 的附加信息：这张卡、人的原话全文、结论全文、线程切片 */
 export async function workItemExtras(id: string): Promise<{ taskId: string; card: WorkItem | null; ask: string; report: string; thread: null | { index: number; fromOrd: number; toOrd?: number; ask: string; startedAt: string; messages: { role: string; text: string; ts: string }[] } } | null> {
-  const m = /^(.+)#(\d+)$/.exec(id), taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id, n = m && taskId ? Number(m[2]) : 0;
   const snap = await workItemsSnapshot();
   let card = snap.items.find((x) => x.id === id) ?? null;
+
+  // 协作室卡（id = "room:<roomId>"）：兼容尚未独立接入 /api/rooms 的移动端（iOS/Android）打开详情页与拍板，避免 404
+  if (id.startsWith("room:")) {
+    if (!isRoomsLabEnabled()) return null;
+    const roomId = id.slice("room:".length);
+    const { getRoom, readTimeline } = await import("./rooms/store.ts");
+    const room = getRoom(roomId, DATA);
+    if (!room) return null;
+    const devP = room.participants.find((p) => p.seat === "dev");
+    const linkedTaskId = devP?.taskId || room.activeTaskId || room.participants.find((p) => p.taskId)?.taskId || "";
+    const timeline = readTimeline(room.id, { limit: 12, dataRoot: DATA });
+    const lastRoleEv = [...timeline].reverse().find((e) => e.type === "role_reply" || e.type === "artifact_update" || e.type === "delivery_card" || e.type === "system_halt");
+    const report = lastRoleEv?.text || room.summary || "";
+    const { loadTasks } = await import("./dispatch.ts");
+    const hasLinkedTask = !!linkedTaskId && loadTasks().some((t) => t.id === linkedTaskId);
+    return {
+      taskId: hasLinkedTask ? linkedTaskId : "",
+      card,
+      ask: room.goal || room.title,
+      report,
+      thread: null,
+    };
+  }
+
+  const m = /^(.+)#(\d+)$/.exec(id), taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id, n = m && taskId ? Number(m[2]) : 0;
   if (!taskId) {
     if (!card && id.startsWith("as:")) {
       const key = id.slice(3);
@@ -1093,7 +1160,7 @@ export async function workInputsSignature(root = DATA, now = Date.now()): Promis
     // legacy 会话文件 / codex 元数据都是原子写（临时文件 + rename），目录 mtime 跟着变
     join(root, "tasks")];
   const G = await import("./github-pr.ts"), A = await import("./assistant.ts");
-  return [...files.map(st), G.prListCachedAt(), A.assistantPendingCount(), Math.floor(now / 30_000)].join("|");
+  return [...files.map(st), `labs:${labsSignature()}`, G.prListCachedAt(), A.assistantPendingCount(), Math.floor(now / 30_000)].join("|");
 }
 
 /** 测试可替换：签名的数据根与时钟（时间桶） */

@@ -1127,6 +1127,308 @@ html[data-wp] .nx-plg-view-head {
   flex-wrap: wrap;
   min-width: 0;
 }
+.nx-dv-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.nx-dv-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.nx-dv-act-link {
+  text-decoration: none;
+}
+.nx-dv-subdesc {
+  margin: -10px 0 0;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+.nx-dv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  transition: opacity 120ms ease;
+}
+.nx-dv-body[data-stale="true"] {
+  opacity: 0.55;
+}
+.nx-dv-kpi-sub {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.nx-dv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.nx-dv-span-full {
+  grid-column: 1 / -1;
+}
+.nx-dv-span-half {
+  grid-column: span 1;
+}
+.nx-dv-card-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.nx-dv-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  line-height: 1.4;
+}
+.nx-dv-card-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nx-dv-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+.nx-dv-link:hover {
+  text-decoration: underline;
+}
+.nx-dv-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+.nx-dv-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.nx-dv-sort-btn:hover,
+.nx-dv-sort-btn[data-active="true"] {
+  color: var(--text-primary);
+}
+.nx-dv-sort-ind {
+  font-size: 10.5px;
+  opacity: 0.7;
+}
+.nx-dv-table-foot {
+  display: flex;
+  justify-content: center;
+  padding-top: 4px;
+}
+
+/* 趋势柱图（trend-bars，严格复用 --chart-1 / --chart-2） */
+.nx-dv-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.nx-dv-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.nx-dv-sw {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.nx-dv-sw[data-s="1"],
+.nx-dv-key[data-s="1"] {
+  background: var(--chart-1);
+}
+.nx-dv-sw[data-s="2"],
+.nx-dv-key[data-s="2"] {
+  background: var(--chart-2);
+}
+.nx-dv-plot {
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+  min-width: 0;
+}
+.nx-dv-svg {
+  display: block;
+}
+.nx-dv-grid-line {
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+.nx-dv-base {
+  stroke: var(--border-default);
+  stroke-width: 1;
+}
+.nx-dv-axis {
+  fill: var(--text-tertiary);
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.nx-dv-s1 {
+  fill: var(--chart-1);
+  transition: opacity 120ms ease;
+}
+.nx-dv-s2 {
+  fill: var(--chart-2);
+  transition: opacity 120ms ease;
+}
+.nx-dv-svg[data-hover="true"] .nx-dv-col:not([data-on="true"]) path {
+  opacity: 0.4;
+}
+.nx-dv-hit {
+  fill: transparent;
+  outline: none;
+}
+.nx-dv-hit:focus-visible {
+  stroke: var(--focus-ring);
+  stroke-width: 1.5;
+}
+.nx-dv-tip {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  z-index: 2;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-popover);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.nx-dv-tip b {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.nx-dv-tip-h {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+.nx-dv-tip-sub {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+.nx-dv-key {
+  display: inline-block;
+  width: 10px;
+  height: 2px;
+  margin-right: 6px;
+  border-radius: 1px;
+  vertical-align: middle;
+}
+
+/* 横向分布条（bar-list） */
+.nx-dv-bars {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.nx-dv-bar-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 168px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+  font-size: 12.5px;
+  border-radius: 4px;
+}
+.nx-dv-bar-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.nx-dv-bar-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+.nx-dv-bar-track {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.nx-dv-bar-fill {
+  flex: none;
+  height: 13px;
+  min-width: 3px;
+  border-radius: 0 4px 4px 0;
+  background: var(--chart-1);
+  transition: opacity 120ms ease;
+}
+.nx-dv-bar-val {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.nx-dv-bar-val b {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.nx-dv-bars:has(.nx-dv-bar-row[data-on="true"]) .nx-dv-bar-row:not([data-on="true"]) .nx-dv-bar-fill {
+  opacity: 0.4;
+}
+
+/* 键值汇总卡（kv-cards） */
+.nx-dv-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+.nx-dv-kv-item {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.nx-dv-kv-val {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.nx-dv-kv-val[data-tone="ok"],
+.nx-dv-kpi-val[data-tone="ok"] {
+  color: var(--success);
+}
+.nx-dv-kv-val[data-tone="warn"],
+.nx-dv-kpi-val[data-tone="warn"] {
+  color: var(--attention-ink);
+}
+.nx-dv-kv-val[data-tone="bad"],
+.nx-dv-kpi-val[data-tone="bad"] {
+  color: var(--danger);
+}
 
 .nx-dv-conns {
   display: flex;
@@ -1360,13 +1662,14 @@ html[data-wp] .nx-plg-view-head {
 /* ============ 新建 / 编辑自定义功能弹窗 ============ */
 .nx-plg-modal {
   width: min(680px, 94vw);
-  max-height: 86vh;
+  max-height: min(86vh, calc(100dvh - 32px));
   padding: 0;
   gap: 0;
   overflow: hidden;
 }
 .nx-plg-modal-h {
-  padding: 14px 18px;
+  flex: none;
+  padding: 15px 18px 13px;
   border-bottom: 1px solid var(--border-subtle);
   align-items: center;
 }
@@ -1377,11 +1680,19 @@ html[data-wp] .nx-plg-view-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-left: 8px;
   flex-wrap: wrap;
 }
 .nx-plg-form {
-  padding: 16px 18px 18px;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.nx-plg-form-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 14px 18px 16px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -1401,6 +1712,7 @@ html[data-wp] .nx-plg-view-head {
 .nx-plg-form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  align-items: end;
   gap: 10px;
 }
 .nx-plg-icon-field {
@@ -1410,7 +1722,7 @@ html[data-wp] .nx-plg-view-head {
 }
 .nx-plg-icon-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
 }
 .nx-plg-icon-opt {
@@ -1463,17 +1775,22 @@ html[data-wp] .nx-plg-view-head {
   line-height: 1.5;
 }
 .nx-plg-form-foot {
+  flex: none;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
 }
 
 /* ============ 响应式与窄屏适配 ============ */
 @media (max-width: 900px) {
   .nx-plg-sec-sub {
     display: none;
+  }
+  .nx-dv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nx-dv-span-half {
+    grid-column: 1 / -1;
   }
 }
 
@@ -1565,5 +1882,11 @@ html[data-wp] .nx-plg-view-head {
 @media (prefers-reduced-motion: reduce) {
   .nx-plg-svg.is-spin {
     animation: none;
+  }
+  .nx-dv-body,
+  .nx-dv-s1,
+  .nx-dv-s2,
+  .nx-dv-bar-fill {
+    transition: none;
   }
 }

@@ -19,7 +19,7 @@ export type AgySessionOptions = { access: AgyAccess; extraDirs: string[]; model?
 export type AgyStartInput = { text: string; cwd: string; images: AgyImage[]; options: AgySessionOptions };
 export type AgySendInput = { text: string; images: AgyImage[]; cwd?: string; options?: AgySessionOptions; nativeRef?: string };
 export type AgyApprovalInput = { targetRunId: string; response: "allow" | "deny"; updatedInput?: Record<string, unknown>; message?: string; remember?: "session" | "global" | null };
-export type AgySetOptionsInput = { model?: string; effort?: AgyEffort };
+export type AgySetOptionsInput = { model?: string; effort?: AgyEffort | null };
 
 const plain = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const exact = (value: Record<string, unknown>, keys: readonly string[], label: string) => {
@@ -71,7 +71,9 @@ export function parseAgyOptions(raw: unknown): AgySessionOptions {
 }
 
 export function withAgyOptions(options: AgySessionOptions, patch: AgySetOptionsInput): AgySessionOptions {
-  return parseAgyOptions({ ...options, ...patch });
+  const { effort: patchEffort, ...rest } = patch;
+  const merged = { ...options, ...rest, ...(patchEffort === null ? { effort: undefined } : patchEffort !== undefined ? { effort: patchEffort } : {}) };
+  return parseAgyOptions(merged);
 }
 
 export function parseAgyStartInput(input: string): AgyStartInput {
@@ -126,7 +128,7 @@ export function parseAgySetOptions(input: string): AgySetOptionsInput {
   const raw = JSON.parse(input) as unknown; if (!plain(raw)) throw new Error("set-options input 非法"); exact(raw, ["model", "effort"], "set-options input");
   const out: AgySetOptionsInput = {
     ...(raw.model === undefined ? {} : { model: model(raw.model) }),
-    ...(raw.effort === undefined ? {} : { effort: effort(raw.effort) }),
+    ...(raw.effort === undefined ? {} : { effort: raw.effort === null ? null : effort(raw.effort) }),
   };
   if (!Object.keys(out).length) throw new Error("set-options 至少要给 model 或 effort");
   return out;

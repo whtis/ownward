@@ -16,6 +16,7 @@ const VETTED: Record<string, string[]> = {
   "work/bits.tsx": ["u"],                                    // safeTaskImageUrl 过滤后的图片
   "work/ChatView.tsx": ["prUrl"], "work/Item.tsx": ["prUrl"], "work/ConclusionView.tsx": ["prUrl", "url"],
   "settings/UsageSection.tsx": ["taskHref(x.taskId)"],     // taskHref = route.ts routeToSearch(mergeRoute(...))，只出 ?tab=work&item=<编码后的 id>
+  "plugins/DeclarativeView.tsx": ["href", "routeHref"],     // safeInternalRoute(...) 仅放行 ?tab=<合法 tab>... 站内路由
   "sources/MailTab.tsx": ["href"], "sources/FeedTab.tsx": ["link"], "sources/LarkTab.tsx": ["go", "link", "href"],
 };
 function* tsx(dir: string): Generator<string> {

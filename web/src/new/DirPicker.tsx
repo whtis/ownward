@@ -1,12 +1,14 @@
 // 浏览器内目录选择（旧 web openDirPicker）：/api/fs/dirs 列子目录，服务端 realpath 圈死在 architecture.allowedRoots。
 // 为什么不弹本机 Finder：远程打开时那个窗口出现在 daemon 那台机器的屏幕上，这边只会挂死。
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, type ApiError } from "../api.ts";
+import { DialogCloseButton } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 import type { FsDirs } from "../types.ts";
 
 export function DirPicker({ start, onPick, onClose }: { start: string | null; onPick: (dir: string) => void; onClose: () => void }) {
   const [d, setD] = useState<FsDirs | null>(null), [err, setErr] = useState(""), [loading, setLoading] = useState(true);
+  const dlg = useRef<HTMLDivElement>(null);
   const load = async (path: string | null, fallback = false) => {
     setLoading(true); setErr("");
     let r: FsDirs | null = null, msg = "";
@@ -17,12 +19,12 @@ export function DirPicker({ start, onPick, onClose }: { start: string | null; on
     if (!r || r.ok === false) { setErr(r?.msg || msg || t("目录载入失败")); return; }
     setD(r);
   };
-  useEffect(() => { void load(start, true); }, []);
+  useEffect(() => { dlg.current?.focus({ preventScroll: true }); void load(start, true); }, []);
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }; addEventListener("keydown", k, true); return () => removeEventListener("keydown", k, true); }, []);
   return (
     <div class="nx-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="nx-picker nx-dirpicker" role="dialog" aria-modal="true" aria-label={t("选择目录")}>
-        <div class="nx-picker-h"><b>{t("选择目录")}</b><span class="nx-spacer" /><button type="button" class="nx-icon-btn" aria-label={t("关闭")} onClick={onClose}>✕</button></div>
+      <div ref={dlg} tabIndex={-1} class="nx-picker nx-dirpicker" role="dialog" aria-modal="true" aria-label={t("选择目录")}>
+        <div class="nx-picker-h"><b>{t("选择目录")}</b><span class="nx-spacer" /><DialogCloseButton onClick={onClose} /></div>
         <div class="nx-dp-path mono">{d?.path || t("授权根目录")}</div>
         <div class="nx-picker-list">
           {loading ? <div class="nx-state" data-state="loading">{t("载入中…")}</div>

@@ -3,6 +3,7 @@
 // 每一行带 data-field=<pointer>：地址 ?tab=settings&item=<节>&field=<pointer> 按它滚到那一项并短暂高亮（SettingsPage useLocate）。
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { closeModalDialog, DialogCloseButton, openModalDialog, useBackdropClose } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 import { daemonState } from "../state.ts";
 import { navigate } from "../router.ts";
@@ -11,27 +12,28 @@ import { capOf, caps, providerEfforts, refreshCatalog } from "../new/catalog.ts"
 import { Panel } from "./bits.tsx";
 import { BLOCKS, placeOf } from "./placement.ts";
 import type { SettingsSection } from "./sections.ts";
-import { addChips, fieldLabel, fieldsUnder, groupFields, groupLabel, isChipField, jsonText, MULTI_OPTIONS, parseInput, pointerParts, SELECT_OPTIONS, shownValue, splitChips, toggleMulti, TZ_LIST, withRemove, withoutPointer, type Field } from "./control-model.ts";
+import { addChips, confirmationLabel, diffValue, fieldLabel, fieldsUnder, groupFields, groupLabel, isChipField, MULTI_OPTIONS, parseInput, pointerParts, SELECT_OPTIONS, shownValue, splitChips, toggleMulti, TZ_LIST, withRemove, withoutPointer, type Field } from "./control-model.ts";
 import {
   approveAndApply, bannerVisible, closeReview, discardDraft, draft, fields, footer, frozen, loadControl, loadErr, openReview, operation, review,
   schema, setDraft, setField, shownAt, snap, toggleConfirmation, validation,
 } from "./control-store.ts";
 
-const EFFORT_LABELS: Record<string, string> = { off: "关闭", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高", ultra: "极限" };
-
-function optionsFor(f: Field): [string, string][] | null {
+function optionsFor(f: Field): { options: [string, string][]; raw?: boolean; disabled?: boolean } | null {
   if (f.pointer === "/dispatch/defaults/model") {
     const p = String(shownAt("/dispatch/defaults/provider") || "claude");
-    return [["", "跟随引擎默认"], ...capOf(caps.value, p).models.map((m) => [m, m] as [string, string])];
+    return { options: [["", "跟随引擎默认"], ...capOf(caps.value, p).models.map((m) => [m, m] as [string, string])] };
   }
   if (f.pointer === "/dispatch/defaults/effort") {
-    const p = String(shownAt("/dispatch/defaults/provider") || "claude"), m = String(shownAt("/dispatch/defaults/model") || "");
-    return [["", "跟随引擎默认"], ...providerEfforts(caps.value, p, m).map((e) => [e, EFFORT_LABELS[e] || e] as [string, string])];
+    const p = String(shownAt("/dispatch/defaults/provider") || ""), m = String(shownAt("/dispatch/defaults/model") || "");
+    if (!p) return { options: [], raw: true, disabled: true };
+    const efforts = providerEfforts(caps.value, p, m);
+    return { options: efforts.map((e) => [e, e] as [string, string]), raw: true, disabled: !efforts.length };
   }
-  if (f.pointer === "/timezone") return [["auto", "跟随系统默认"], ...TZ_LIST.map((z) => [z, z] as [string, string])];
+  if (f.pointer === "/timezone") return { options: [["auto", "跟随系统默认"], ...TZ_LIST.map((z) => [z, z] as [string, string])] };
   // 审批预审引擎：服务端校验只认 codex（src/settings/service.ts），别借末段 engine 的四选项下拉让人选出一个必被拒的值
-  if (f.pointer === "/approval/precheck/engine") return [["codex", "Codex"]];
-  return SELECT_OPTIONS[pointerParts(f.pointer).pop()!] || null;
+  if (f.pointer === "/approval/precheck/engine") return { options: [["codex", "Codex"]] };
+  const base = SELECT_OPTIONS[pointerParts(f.pointer).pop()!];
+  return base ? { options: base } : null;
 }
 
 /** 输入解析不了的错（还没到服务端校验那一步）：只在本页记着，改对了就清 */
@@ -44,13 +46,17 @@ function Control({ f, id }: { f: Field; id: string }) {
   if (f.type === "boolean") {
     return <label class="nx-set-switch"><input id={id} type="checkbox" checked={!!v} disabled={off} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLInputElement).checked)} /><span>{v ? t("已开启") : t("已关闭")}</span></label>;
   }
-  const opts = f.type !== "number" ? optionsFor(f) : null;
-  if (opts) {
+  const spec = f.type !== "number" ? optionsFor(f) : null;
+  if (spec) {
+    const opts = spec.options;
     const cur = String(v ?? ""), known = opts.some(([o]) => o === cur);
+    const disabled = off || !!spec.disabled;
     return (
-      <select id={id} class="nx-select" disabled={off} value={cur} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLSelectElement).value)}>
-        {!known && <option value={cur}>{t("{0}（当前引擎不支持）", cur)}</option>}
-        {opts.map(([o, l]) => <option key={o} value={o}>{t(l)}</option>)}
+      <select id={id} class="nx-select" disabled={disabled} value={cur} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLSelectElement).value)}>
+        {!known && (cur === ""
+          ? <option value="" disabled>{t(spec.disabled && f.pointer === "/dispatch/defaults/effort" && !!shownAt("/dispatch/defaults/provider") ? "无档位" : "未指定")}</option>
+          : <option value={cur}>{t("{0}（当前引擎不支持）", cur)}</option>)}
+        {opts.map(([o, l]) => <option key={o} value={o}>{spec.raw ? l : t(l)}</option>)}
       </select>
     );
   }
@@ -109,7 +115,8 @@ function FieldRow({ f }: { f: Field }) {
     const active = daemonState.value?.activeEngine;
     const key = pointerParts(f.pointer).at(-1) as "provider" | "model" | "effort";
     const value = active?.[key] ?? shownAt(f.pointer);
-    return <div class="nx-set-field" data-field={f.pointer}><span>{fieldLabel(f.pointer, t)}</span><span>{String(value || t("自动"))}</span></div>;
+    const emptyLabel = key === "provider" ? t("自动") : t("未指定");
+    return <div class="nx-set-field" data-field={f.pointer}><span>{fieldLabel(f.pointer, t)}</span><span class={key === "effort" && value ? "mono" : undefined}>{String(value || emptyLabel)}</span></div>;
   }
   const dirty = draft.value.has(f.pointer), overridden = snap.value?.provenance?.[f.pointer] === "override";
   const issue = localIssues.get(f.pointer) || validation.value?.issues?.find((x) => x.path === f.pointer)?.message;
@@ -166,7 +173,11 @@ export function ControlFields({ place, roots, filter, empty }: { place?: readonl
 export function ModelRef({ pointers, names, what = "用的模型" }: { pointers: readonly string[]; names?: readonly string[]; what?: string }) {
   useEffect(() => { void loadControl(); }, []);
   if (!schema.value || !snap.value) return null;
-  const val = (p: string) => { const v = shownAt(p); return v === undefined || v === null || v === "" ? t("跟随默认") : String(v); };
+  const val = (p: string) => {
+    const v = shownAt(p);
+    if (v !== undefined && v !== null && v !== "") return String(v);
+    return /(?:\/effort|codexEffort)$/.test(p) ? t("未指定") : t("跟随默认");
+  };
   const text = pointers.map((p, i) => (names?.[i] ? `${t(names[i]!)} ${val(p)}` : val(p))).join(" · ");
   return (
     <div class="nx-set-modelref" data-ref={pointers[0]}>
@@ -226,32 +237,62 @@ function OpBanner() {
 
 function ReviewDialog() {
   const ref = useRef<HTMLDialogElement>(null), r = review.value, v = validation.value;
+  const backdrop = useBackdropClose(ref, closeReview, !!r.busy);
   useEffect(() => {
     const d = ref.current; if (!d) return;
-    if (r.open && !d.open) { try { d.showModal(); } catch { d.setAttribute("open", ""); } }
-    if (!r.open && d.open) { try { d.close(); } catch { d.removeAttribute("open"); } }
+    if (r.open) openModalDialog(d);
+    else closeModalDialog(d);
   }, [r.open]);
+  useEffect(() => { const d = ref.current; return () => { if (d) closeModalDialog(d); }; }, []);
   const diff = v?.redactedDiff || [], need = v?.risk?.confirmations || [];
   return (
-    <dialog ref={ref} class="nx-dialog nx-set-review" onClose={closeReview} aria-labelledby="nx-set-review-title">
+    <dialog
+      ref={ref}
+      tabIndex={-1}
+      class="nx-dialog nx-set-review"
+      {...backdrop}
+      onCancel={(e) => { if (r.busy) e.preventDefault(); }}
+      onClose={closeReview}
+      aria-labelledby="nx-set-review-title"
+    >
       {r.open && <>
-        <div class="nx-dialog-head"><b id="nx-set-review-title">{t("审阅 {0} 项配置变更", diff.length)}</b><button type="button" class="nx-btn sm ghost" disabled={!!r.busy} onClick={closeReview}>{t("关闭")}</button></div>
+        <div class="nx-dialog-head">
+          <b id="nx-set-review-title">{t("审阅 {0} 项配置变更", diff.length)}</b>
+          <DialogCloseButton disabled={!!r.busy} onClick={closeReview} />
+        </div>
         <div class="nx-set-review-body">
-          {diff.map((d) => (
-            <div class="nx-set-diff" key={d.path} data-risk={d.risk}>
-              <b>{fieldLabel(d.path, t)}</b><span class="mono nx-dim">{d.path} · {d.risk}</span>
-              <div class="nx-set-diff-v"><code>{jsonText(d.before)}</code><span>→</span><code>{jsonText(d.after)}</code></div>
-            </div>
-          ))}
+          <div class="nx-set-diffs">
+            {diff.map((d) => {
+              const before = diffValue(d.before, t), after = diffValue(d.after, t);
+              return (
+                <div class="nx-set-diff" key={d.path} data-risk={d.risk}>
+                  <div class="nx-set-diff-hd">
+                    <div class="nx-set-diff-title">
+                      <b>{fieldLabel(d.path, t)}</b>
+                      {d.risk !== "low" && <span class="nx-set-risk" data-risk={d.risk}>{t("高风险")}</span>}
+                    </div>
+                    <code class="nx-set-diff-path">{d.path}</code>
+                  </div>
+                  <div class="nx-set-diff-v">
+                    <code class="nx-set-diff-val nx-set-diff-old" data-empty={before.empty ? "true" : undefined}>{before.text}</code>
+                    <span class="nx-set-diff-arrow" aria-hidden="true">→</span>
+                    <code class="nx-set-diff-val nx-set-diff-new" data-empty={after.empty ? "true" : undefined}>{after.text}</code>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
           {need.length > 0 && <div class="nx-set-confirms">{need.map((c) => (
-            <label key={c}><input type="checkbox" checked={r.checked.includes(c)} disabled={!!r.busy} onChange={(e) => toggleConfirmation(c, (e.currentTarget as HTMLInputElement).checked)} /> {t("我理解并确认：{0}", c)}</label>
+            <label key={c}><input type="checkbox" checked={r.checked.includes(c)} disabled={!!r.busy} onChange={(e) => toggleConfirmation(c, (e.currentTarget as HTMLInputElement).checked)} /><span>{t("我理解并确认：{0}", confirmationLabel(c, t))}</span></label>
           ))}</div>}
-          <p class="nx-dim">{v?.restartRequired ? t("确认保存后写入 config.json（开启远程监听会自动生成 data/secrets/api-token.txt）；监听范围或端口变更需重启 daemon 后生效。") : t("确认保存后直接原子写入 config.json 并在当前进程实时热生效，无需弹窗或重启服务。")}</p>
+        </div>
+        <div class="nx-set-review-meta">
+          <p class="nx-set-review-note">{v?.restartRequired ? t("保存后将写入 config.json；监听范围或端口变更需重启 daemon 后生效（开启远程监听会自动生成 data/secrets/api-token.txt）。") : t("保存后将原子写入 config.json 并实时生效，无需重启服务。")}</p>
           {r.error && <div class="nx-set-issue" role="alert">{r.error}</div>}
         </div>
-        <div class="nx-set-confirm-acts">
-          <button type="button" class="nx-btn sm ghost" disabled={!!r.busy} onClick={closeReview}>{t("取消")}</button>
-          <button type="button" class="nx-btn sm primary" disabled={!!r.busy || frozen.value} onClick={() => void approveAndApply()}>
+        <div class="nx-dialog-foot nx-set-confirm-acts">
+          <button type="button" class="nx-btn ghost" disabled={!!r.busy} onClick={closeReview}>{t("取消")}</button>
+          <button type="button" class="nx-btn primary" disabled={!!r.busy || frozen.value} onClick={() => void approveAndApply()}>
             {r.busy ? t("正在保存…") : v?.restartRequired ? t("保存配置") : t("保存并热生效")}
           </button>
         </div>

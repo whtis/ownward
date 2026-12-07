@@ -341,7 +341,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
         await loadAgentTools();
         grantAgentTools(session.id, DATA, false, { kind: t.roomId ? "room-member" : "task" });
       }
-      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接，读取原资料使用准确路径。\n\n` : "";
+      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（回复时注明「免登」或「需令牌」），读取原资料使用准确路径。\n\n` : "";
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });

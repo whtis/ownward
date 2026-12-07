@@ -21,11 +21,14 @@ const SCHEMA = { version: 2, nodes: {
   support: { type: "object", tier: "public", default: {}, children: { excluded: { type: "array", tier: "public", default: [], metadata: meta() }, roles: { type: "array", tier: "public", default: [], metadata: meta() } } },
 } };
 const EFFECTIVE = { chat: { providers: { claude: ["sonnet", "opus"] }, codexEffort: "low" }, llm: { claudeBin: "claude", engine: "claude" }, support: { excluded: [{ project: "x" }], roles: [] }, providers: { codex: { command: ["codex", "-c", "a=1"] } } };
-const reply = (url: string): unknown => {
+let validateReply: unknown = { valid: true, issues: [], normalizedPatches: [] };
+let configPostCalls: unknown[] = [];
+const reply = (url: string, init?: RequestInit): unknown => {
   if (url === "/api/settings/schema") return SCHEMA;
   if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: EFFECTIVE, override: {}, provenance: {} };
   if (url === "/api/settings/operations/current") return { operation: null };
-  if (url === "/api/settings/validate") return { valid: true, issues: [], normalizedPatches: [] };
+  if (url === "/api/settings/validate") return validateReply;
+  if (url === "/api/config") { configPostCalls.push(init?.body ? JSON.parse(String(init.body)) : null); return { ok: true, restartRequired: false }; }
   return { ok: true };
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -33,7 +36,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 beforeAll(async () => {
   for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
   saved.fetch = g.fetch;
-  g.fetch = async (url: string) => new Response(JSON.stringify(reply(String(url).split("?")[0]!)), { status: 200 });
+  g.fetch = async (url: string, init?: RequestInit) => new Response(JSON.stringify(reply(String(url).split("?")[0]!, init)), { status: 200 });
   ({ h, render } = await import("preact"));
   ({ act } = await import("preact/test-utils"));
 });
@@ -85,5 +88,93 @@ test("标签是人话、pointer 在次级 mono；高风险是芯片；字符串�
   // 「撤销」照旧：草稿撤掉，回到生效值
   await act(async () => { ([...field(root, "/chat/providers/claude").querySelectorAll("button")].find((b) => b.textContent === "撤销") as HTMLElement).click(); await sleep(5); });
   expect(draft.value.has("/chat/providers/claude")).toBe(false);
+  render(null, root);
+});
+
+test("配置审阅弹窗 + ConfirmHost + TextDialog：打开后焦点落在 dialog 容器本身、空旧值显式标出、低风险不混拼 · low、文案自然无「无需弹窗」", async () => {
+  const { ApplyBar } = await import("./ControlFields.tsx");
+  const { ConfirmHost, askConfirm } = await import("./Confirm.tsx");
+  const { TextDialog, showText } = await import("../work/TextDialog.tsx");
+  const { discardDraft, loadControl, setField } = await import("./control-store.ts");
+  discardDraft();
+  configPostCalls = [];
+  validateReply = {
+    valid: true,
+    issues: [],
+    normalizedPatches: [
+      { op: "set", path: "/chat/codexEffort", value: "high" },
+      { op: "set", path: "/llm/claudeBin", value: "/usr/local/bin/claude" },
+    ],
+    redactedDiff: [
+      { path: "/chat/codexEffort", before: "", after: "high", risk: "low" },
+      { path: "/llm/claudeBin", before: "claude", after: "/usr/local/bin/claude", risk: "high" },
+    ],
+    risk: { level: "high", confirmations: ["command-execution"] },
+    restartRequired: false,
+  };
+  await loadControl(true);
+  const root = await mount(h("div", {}, h(ApplyBar, {}), h(ConfirmHost, {}), h(TextDialog, {})));
+  await act(async () => { setField("/chat/codexEffort", "high"); await sleep(360); });
+
+  // 点「审阅并应用」打开审阅弹窗
+  const reviewBtn = [...root.querySelectorAll(".nx-set-apply button")].find((b) => b.textContent?.trim() === "审阅并应用") as HTMLButtonElement;
+  expect(reviewBtn).toBeTruthy();
+  expect(reviewBtn.disabled).toBe(false);
+  await act(async () => { reviewBtn.click(); await sleep(20); });
+
+  const dlg = root.querySelector("dialog.nx-set-review") as HTMLDialogElement;
+  expect(dlg).toBeTruthy();
+  expect(dlg.open).toBe(true);
+  // 焦点落在 dialog 容器本身，而不是关闭按钮上（避免打开瞬间关闭键套蓝框）
+  expect(document.activeElement).toBe(dlg);
+  expect(dlg.querySelector(".nx-dialog-x")).toBeTruthy();
+  // 标题与变更明细层次清晰：低风险不拼 · low，空旧值显式标出「（空）」，高风险带芯片
+  const diffs = [...dlg.querySelectorAll(".nx-set-diff")];
+  expect(diffs.length).toBe(2);
+  expect(diffs[0]!.querySelector(".nx-set-diff-path")?.textContent).toBe("/chat/codexEffort");
+  expect(diffs[0]!.textContent).not.toContain("· low");
+  expect(diffs[0]!.querySelector(".nx-set-risk")).toBeNull();
+  expect(diffs[0]!.querySelector(".nx-set-diff-old")?.textContent).toBe("（空）");
+  expect(diffs[0]!.querySelector(".nx-set-diff-old")?.getAttribute("data-empty")).toBe("true");
+  expect(diffs[0]!.querySelector(".nx-set-diff-new")?.textContent).toBe("high");
+  expect(diffs[1]!.querySelector(".nx-set-risk")?.textContent).toBe("高风险");
+  expect(diffs[1]!.querySelector(".nx-set-diff-old")?.textContent).toBe("claude");
+  expect(diffs[1]!.querySelector(".nx-set-diff-new")?.textContent).toBe("/usr/local/bin/claude");
+  // 文案自然，不再出现「无需弹窗」
+  const note = dlg.querySelector(".nx-set-review-note")?.textContent || "";
+  expect(note).toContain("实时生效");
+  expect(note).not.toContain("无需弹窗");
+  // 未勾选高风险确认时阻止提交并报错；勾选后正常提交
+  const saveBtn = dlg.querySelector(".nx-dialog-foot .nx-btn.primary") as HTMLButtonElement;
+  await act(async () => { saveBtn.click(); await sleep(15); });
+  expect(configPostCalls.length).toBe(0);
+  expect(dlg.querySelector(".nx-set-issue")?.textContent).toContain("请逐项确认");
+  const cb = dlg.querySelector('.nx-set-confirms input[type="checkbox"]') as HTMLInputElement;
+  expect(dlg.querySelector(".nx-set-confirms")?.textContent).toContain("修改外部命令或启动参数");
+  await act(async () => { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });
+  await act(async () => { saveBtn.click(); await sleep(30); });
+  expect(configPostCalls.length).toBe(1);
+  expect(dlg.open).toBe(false);
+
+  // ConfirmHost：焦点落在 dialog 容器本身，支持头部关闭键与取消
+  let confirmed: boolean | null = null;
+  await act(async () => { void askConfirm({ title: "确认清理？", body: "仅清理空闲目录", ok: "清理" }).then((v) => { confirmed = v; }); await sleep(15); });
+  const cdlg = root.querySelector("dialog.nx-set-confirm") as HTMLDialogElement;
+  expect(cdlg.open).toBe(true);
+  expect(document.activeElement).toBe(cdlg);
+  await act(async () => { (cdlg.querySelector(".nx-dialog-x") as HTMLElement).click(); await sleep(15); });
+  expect(confirmed).toBe(false);
+  expect(cdlg.open).toBe(false);
+
+  // TextDialog：焦点落在 dialog 容器本身，点头部关闭键关闭
+  await act(async () => { showText("调度详情", "line 1\nline 2"); await sleep(15); });
+  const tdlg = root.querySelector("dialog.nx-dialog:not(.nx-set-review):not(.nx-set-confirm)") as HTMLDialogElement;
+  expect(tdlg.open).toBe(true);
+  expect(document.activeElement).toBe(tdlg);
+  expect(tdlg.querySelector(".nx-dialog-body")?.textContent).toContain("line 1");
+  await act(async () => { (tdlg.querySelector(".nx-dialog-x") as HTMLElement).click(); await sleep(15); });
+  expect(tdlg.open).toBe(false);
+
+  discardDraft();
   render(null, root);
 });

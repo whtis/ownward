@@ -1,9 +1,9 @@
-# Ownward for Android 4.7.0
+# Ownward for Android 4.8.0
 
-Build 202612061.
+Build 202612071.
 
-- Adds `pi` engine support and live CLI-discovered model catalogs across all five engines in the engine switcher and dispatch views.
-- Aligns signoff and delivery release card option display with `answer`/`deny` submissions, and keeps successful scheduled Shift runs in routine sessions so only failures and alerts surface into Main Assistant cards.
-- Adds float-compatible timestamp decoding for vault `mtime` values and aligns remaining Main Assistant avatars in the work list to the Shiba shopkeeper avatar.
+- Adds non-intrusive silent auto-updates: 12-hour throttled background checks, unmetered Wi-Fi APK pre-download with SHA-256 verification, a one-time 5s idle bottom pill per build, More-tab indicator/card, and an update detail sheet with per-build dismiss.
+- Adds nested collaborative subtask hierarchy in the work list and a direct collaboration jump bar in task detail views.
+- Replaces generic default reasoning-effort labels with real per-engine effort identifiers.
 
 Check for updates in Settings or install the signed APK from the release page.

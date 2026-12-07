@@ -61,7 +61,9 @@ class HandoffTest {
     }
 
     @Test fun modelChangesChooseSupportedDefaultAndLegacyPairsCannotSubmit() {
-        assertEquals("medium", workProviderDefaultEffort("codex", "gpt-5.3-codex-spark"))
+        assertEquals("high", workProviderDefaultEffort("codex", "gpt-5.3-codex-spark"))
+        assertEquals("low", workProviderDefaultEffort("codex", "gpt-5.6-sol"))
+        assertEquals("", workProviderDefaultEffort("claude", "sonnet"))
         assertEquals(true, workProviderSelectionIsValid("codex", "gpt-5.6-sol", "ultra"))
         assertEquals(false, workProviderSelectionIsValid("codex", "gpt-5.6-luna", "ultra"))
         assertEquals(false, workProviderSelectionIsValid("codex", "gpt-5.5-pro", "xhigh"))
@@ -95,6 +97,8 @@ class HandoffTest {
         assertEquals("codex", agentProvider(state))
         assertEquals("gpt-5.6-sol", state.model)
         assertEquals("xhigh", state.effort)
+        assertEquals("codex · gpt-5.6-sol · xhigh", sessionIdentityLabel(state))
         assertEquals("claude", agentProvider(AgentState(backend = "claude")))
+        assertEquals("claude · 默认模型", sessionIdentityLabel(AgentState(backend = "claude")))
     }
 }

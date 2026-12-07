@@ -4,7 +4,10 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.security.KeyStore
@@ -89,10 +92,21 @@ private object TokenCrypto {
     }
 }
 
+data class UpdatePrefs(
+    val lastCheckAtMs: Long = 0L,
+    val dismissedCode: Int = 0,
+    val promptedCode: Int = 0,
+    val autoDownloadWifi: Boolean = true,
+)
+
 class Settings(private val context: Context) {
     private val keyBaseUrl = stringPreferencesKey("base_url")
     private val keyToken = stringPreferencesKey("token")
     private val keyTopLevelRoot = stringPreferencesKey("top_level_root")
+    private val keyLastUpdateCheck = longPreferencesKey("last_update_check_at")
+    private val keyDismissedUpdateCode = intPreferencesKey("dismissed_update_code")
+    private val keyPromptedUpdateCode = intPreferencesKey("prompted_update_code")
+    private val keyAutoDownloadWifi = booleanPreferencesKey("auto_download_wifi")
 
     val config: Flow<ServerConfig> = context.dataStore.data.map { p ->
         ServerConfig(
@@ -103,6 +117,17 @@ class Settings(private val context: Context) {
 
     val topLevelRoot: Flow<String> = context.dataStore.data
         .map { p -> normalizeTopLevelRoot(p[keyTopLevelRoot]) }
+        .distinctUntilChanged()
+
+    val updatePrefs: Flow<UpdatePrefs> = context.dataStore.data
+        .map { p ->
+            UpdatePrefs(
+                lastCheckAtMs = p[keyLastUpdateCheck] ?: 0L,
+                dismissedCode = p[keyDismissedUpdateCode] ?: 0,
+                promptedCode = p[keyPromptedUpdateCode] ?: 0,
+                autoDownloadWifi = p[keyAutoDownloadWifi] ?: true,
+            )
+        }
         .distinctUntilChanged()
 
     suspend fun save(baseUrl: String, token: String) {
@@ -117,5 +142,21 @@ class Settings(private val context: Context) {
         context.dataStore.edit { p ->
             if (p[keyTopLevelRoot] != normalized) p[keyTopLevelRoot] = normalized
         }
+    }
+
+    suspend fun saveLastUpdateCheck(ms: Long) {
+        context.dataStore.edit { p -> p[keyLastUpdateCheck] = ms }
+    }
+
+    suspend fun saveDismissedUpdateCode(code: Int) {
+        context.dataStore.edit { p -> p[keyDismissedUpdateCode] = code }
+    }
+
+    suspend fun savePromptedUpdateCode(code: Int) {
+        context.dataStore.edit { p -> p[keyPromptedUpdateCode] = code }
+    }
+
+    suspend fun saveAutoDownloadWifi(enabled: Boolean) {
+        context.dataStore.edit { p -> p[keyAutoDownloadWifi] = enabled }
     }
 }

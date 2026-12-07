@@ -2,6 +2,7 @@ package ai.ownward.app
 
 import ai.ownward.app.data.DEFAULT_TOP_LEVEL_ROOT
 import ai.ownward.app.data.ServerConfig
+import ai.ownward.app.data.UpdatePolicy
 import ai.ownward.app.data.normalizeTopLevelRoot
 import ai.ownward.app.ui.ApprovalBar
 import ai.ownward.app.ui.ApprovalBottomSheet
@@ -24,11 +25,14 @@ import ai.ownward.app.ui.SetupScreen
 import ai.ownward.app.ui.SourcesScreen
 import ai.ownward.app.ui.TaskDetailScreen
 import ai.ownward.app.ui.TodayScreen
+import ai.ownward.app.ui.UpdateBottomPill
+import ai.ownward.app.ui.UpdateBottomSheet
 import ai.ownward.app.ui.WorkScreen
 import ai.ownward.app.ui.glassBar
 import ai.ownward.app.ui.needsYouBadgeCount
 import ai.ownward.app.ui.signoffActionIds
 import ai.ownward.app.ui.theme.OwnwardTheme
+import ai.ownward.app.ui.theme.ownwardColors
 import ai.ownward.app.ui.tr
 import android.net.Uri
 import android.os.Bundle
@@ -40,7 +44,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Apps
@@ -163,6 +179,7 @@ private fun MainShell(
     }
     val totalNeeds = maxOf(workBadgeCount, pendingSessionIds.filter { it.isNotEmpty() }.toSet().size)
 
+    val updateState by app.updater.state.collectAsState()
     val tabs = listOf(
         Tab("assistant", tr("主对话", "Assistant")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
         Tab("work", tr("事项", "Work")) {
@@ -171,7 +188,17 @@ private fun MainShell(
             }
         },
         Tab("today", tr("今日", "Today")) { Icon(Icons.Filled.Today, null) },
-        Tab("more", tr("更多", "More")) { Icon(Icons.Filled.Apps, null) },
+        Tab("more", tr("更多", "More")) {
+            BadgedBox(
+                badge = {
+                    if (updateState.showMoreBadge) {
+                        Box(Modifier.size(7.dp).background(ownwardColors.Accent, CircleShape))
+                    }
+                },
+            ) {
+                Icon(Icons.Filled.Apps, null)
+            }
+        },
     ).also { check(it.map(Tab::route) == TAB_ROUTES) }
 
     var pendingDraftKey by remember { mutableStateOf<String?>(null) }
@@ -214,6 +241,37 @@ private fun MainShell(
     val suppressedTaskId = if (currentRoute == TASK_ROUTE) backStack?.arguments?.getString("id") else null
     val visibleApprovals = remember(approvalCenter.pending, suppressedTaskId) {
         approvalCenter.pending.filter { it.taskId != suppressedTaskId && it.sessionId != suppressedTaskId }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(client) {
+        kotlinx.coroutines.delay(3_000L)
+        app.updater.checkSilentlyIfDue(client)
+    }
+    DisposableEffect(lifecycleOwner, client) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) app.updater.checkSilentlyIfDue(client)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    var pillVisible by remember { mutableStateOf(false) }
+    val canShowPill = UpdatePolicy.shouldShowBottomPill(
+        release = updateState.release,
+        localCode = updateState.localCode,
+        dismissedCode = updateState.dismissedCode,
+        promptedCode = updateState.promptedCode,
+        isTopLevelTab = showBottomBar,
+        hasVisibleApprovals = visibleApprovals.isNotEmpty(),
+        hasOpenModal = showApprovalSheet || showNewSheet || updateState.sheetOpen,
+    )
+    LaunchedEffect(canShowPill, updateState.release?.versionCode) {
+        val code = updateState.release?.versionCode ?: return@LaunchedEffect
+        if (canShowPill) {
+            pillVisible = true
+            app.updater.markPrompted(code)
+            kotlinx.coroutines.delay(5_000L)
+            pillVisible = false
+        }
     }
     val currentSuppressed by androidx.compose.runtime.rememberUpdatedState(suppressedTaskId)
     LaunchedEffect(client) {
@@ -412,10 +470,12 @@ private fun MainShell(
                                 },
                             ) { entry ->
                                 androidx.compose.runtime.key(entry.arguments?.getString("id"), entry.arguments?.getString("view"), entry.arguments?.getString("focus")) {
+                                    val curTaskId = entry.arguments?.getString("id") ?: ""
                                     TaskDetailScreen(
                                         client = client,
-                                        taskId = entry.arguments?.getString("id") ?: "",
+                                        taskId = curTaskId,
                                         onBack = { nav.popBackStack() },
+                                        onOpenTask = { nextId -> if (nextId.isNotEmpty() && nextId != curTaskId) nav.navigate(taskRoute(nextId)) },
                                         threadIndex = entry.arguments?.getString("thread")?.toIntOrNull(),
                                         initialView = entry.arguments?.getString("view"),
                                         focusRequestId = entry.arguments?.getString("focus"),
@@ -461,8 +521,28 @@ private fun MainShell(
                                 SettingsScreen(app = app, config = config, onBack = { nav.popBackStack() })
                             }
                         }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = pillVisible && showBottomBar && updateState.hasUpdate,
+                            enter = fadeIn() + slideInVertically { it / 2 },
+                            exit = fadeOut() + slideOutVertically { it / 2 },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = padding.calculateBottomPadding() + 12.dp),
+                        ) {
+                            UpdateBottomPill(
+                                state = updateState,
+                                onAction = {
+                                    pillVisible = false
+                                    app.updater.openSheet()
+                                },
+                                onDismiss = { pillVisible = false },
+                            )
+                        }
                     }
                 }
+            }
+            if (updateState.sheetOpen && updateState.hasUpdate) {
+                UpdateBottomSheet(state = updateState, updater = app.updater, client = client)
             }
             if (showApprovalSheet) {
                 ApprovalBottomSheet(

@@ -6,7 +6,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkOptions, WorkTask } from "../dispatch.ts";
-import { useDeliveryDepsForTest } from "../delivery-actions.ts";
+import { openDeliveryCard, useDeliveryDepsForTest } from "../delivery-actions.ts";
+import { cfg } from "../util.ts";
 import type { Role } from "../roles.ts";
 import {
   handleRoomDecisionChoice,
@@ -15,6 +16,7 @@ import {
   openRoom,
   postRoleUpdate,
   requestRoomDecision,
+  sweepRoomTurns,
   updateRoomSettings,
   upgradeTaskToRoom,
   useRoomEngineDepsForTest,
@@ -53,7 +55,10 @@ describe("Room 协作室引擎与黑板", () => {
   let stageSpawns: any[];
   let roles: Role[];
 
+  let prevLabs: any;
   beforeEach(() => {
+    prevLabs = cfg.labs;
+    cfg.labs = { rooms: true };
     root = mkdtempSync(join(tmpdir(), "ownward-rooms-test-"));
     repoDir = join(root, "repo-internal");
     mkdirSync(join(repoDir, ".git"), { recursive: true });
@@ -166,6 +171,7 @@ describe("Room 协作室引擎与黑板", () => {
   });
 
   afterEach(() => {
+    cfg.labs = prevLabs;
     useRoomEngineDepsForTest(null);
     useDeliveryDepsForTest(null);
     rmSync(root, { recursive: true, force: true });
@@ -356,20 +362,208 @@ describe("Room 协作室引擎与黑板", () => {
     expect(getRoom(upgraded.id, root)!.status).toBe("done");
   });
 
-  test("MCP 工具集按会话 kind 严格隔离注册且通过 Gemini Schema 校验", async () => {
+  test("MCP 工具集按会话 kind 与实验室开关严格隔离注册且通过 Gemini Schema 校验", async () => {
     const { agentToolNamesFor } = await import("../agent-tool-registry.ts");
+    const { cfg } = await import("../util.ts");
     const { registerRoomAgentTools } = await import("./tools.ts");
     registerRoomAgentTools();
-    const orgTools = agentToolNamesFor("org-main");
-    const memberTools = agentToolNamesFor("room-member");
-    const taskTools = agentToolNamesFor("task");
-    expect(orgTools).toContain("open_room");
-    expect(orgTools).toContain("list_rooms");
-    expect(orgTools).toContain("upgrade_task_to_room");
-    expect(orgTools).not.toContain("room_handoff");
-    expect(memberTools).toEqual(expect.arrayContaining(["room_read_board", "room_post", "room_handoff", "room_request_decision", "request_delivery"]));
-    expect(memberTools).not.toContain("open_room");
-    expect(taskTools).toContain("request_delivery");
-    expect(taskTools).not.toContain("room_handoff");
+    const prevLabs = cfg.labs;
+    try {
+      // 默认关闭：主助手不暴露协作室工具，但常规单任务交付工具保持可用
+      cfg.labs = { rooms: false };
+      const orgToolsOff = agentToolNamesFor("org-main");
+      expect(orgToolsOff).not.toContain("open_room");
+      expect(orgToolsOff).not.toContain("list_rooms");
+      expect(orgToolsOff).not.toContain("upgrade_task_to_room");
+      expect(agentToolNamesFor("task")).toContain("request_delivery");
+
+      // 开启实验室「协作室」后：主助手恢复协作室工具，仍按 kind 严格隔离
+      cfg.labs = { rooms: true };
+      const orgTools = agentToolNamesFor("org-main");
+      const memberTools = agentToolNamesFor("room-member");
+      const taskTools = agentToolNamesFor("task");
+      expect(orgTools).toContain("open_room");
+      expect(orgTools).toContain("list_rooms");
+      expect(orgTools).toContain("upgrade_task_to_room");
+      expect(orgTools).not.toContain("room_handoff");
+      expect(memberTools).toEqual(expect.arrayContaining(["room_read_board", "room_post", "room_handoff", "room_request_decision", "request_delivery"]));
+      expect(memberTools).not.toContain("open_room");
+      expect(taskTools).toContain("request_delivery");
+      expect(taskTools).not.toContain("room_handoff");
+    } finally {
+      cfg.labs = prevLabs;
+    }
+  });
+
+  test("回归：dev 调 request_delivery 提前置 ready_to_deliver 后，sweepRoomTurns 仍收口席位、补写最终答复并保留交付状态", async () => {
+    let cmdTerminal = false;
+    useRoomEngineDepsForTest({
+      dataRoot: root,
+      roles: () => roles,
+      tasks: () => tasks,
+      startWork: async (dir, prompt, opts) => {
+        const id = "20261206-1juk";
+        const t: WorkTask = {
+          id,
+          project: "internal",
+          projectDir: dir,
+          cwd: join(root, `wt-${id}`),
+          branch: `ownward/${id}`,
+          startHead: "0000base0000",
+          task: prompt,
+          mode: "agy-bg",
+          startedAt: new Date().toISOString(),
+          status: "running",
+          roleId: opts.role,
+          roleScope: "private",
+          commandId: "cmd-1juk",
+          roomId: opts.roomId,
+          roomSeat: opts.roomSeat,
+        };
+        mkdirSync(t.cwd, { recursive: true });
+        tasks.push(t);
+        return t;
+      },
+      sessionOf: (taskId) => ({ id: taskId }),
+      commands: () => [{
+        commandId: "cmd-1juk",
+        runId: "run-1juk",
+        taskId: "20261206-1juk",
+        sessionId: "20261206-1juk",
+        providerId: "agy",
+        kind: "start-run",
+        inputHash: "h1",
+        cursor: 10,
+        terminal: cmdTerminal,
+        createdAt: new Date().toISOString(),
+      } as any],
+      commandReport: async () => ({ ok: true, report: "### 核对结论\n已完成 40 个文件改造并通过验证。" }),
+      gitHead: async (_cwd, baseSha) => ({
+        branch: "ownward/20261206-1juk",
+        sha: "150f0852abcd",
+        baseSha,
+        aheadCount: 1,
+        dirty: 0,
+        diffStat: "40 files changed, 603 insertions(+)",
+        changedFiles: ["src/provider-catalog.ts"],
+      }),
+      recordNotice: (n: any) => { notices.push(n); return null; },
+      log: () => {},
+    });
+
+    const room = await openRoom({
+      title: "核对改动并移除默认档位",
+      goal: "核对 worktree 并改造引擎档位",
+      repoDir,
+      includeQa: false,
+    });
+    const devTaskId = room.participants[0]!.taskId!;
+
+    // 1. 运行中调用 request_delivery → room 进入 deliver / ready_to_deliver，此时 dev 仍在 running
+    const card = await openDeliveryCard(devTaskId, { roomId: room.id, summary: "已通过验证" });
+    expect(card.ok).toBe(true);
+    const mid = getRoom(room.id, root)!;
+    expect(mid.stage).toBe("deliver");
+    expect(mid.status).toBe("ready_to_deliver");
+    expect(mid.participants[0]!.status).toBe("running");
+
+    // 2. 底层任务真正到达终态 → sweepRoomTurns 仍必须同步最终答复、黑板 dev-handoff、收口席位且保留 ready_to_deliver
+    cmdTerminal = true;
+    const touched = await sweepRoomTurns();
+    expect(touched).toBe(1);
+
+    const after = getRoom(room.id, root)!;
+    expect(after.stage).toBe("deliver");
+    expect(after.status).toBe("ready_to_deliver");
+    expect(after.activeSeat).toBeNull();
+    expect(after.participants[0]!.status).toBe("done");
+    expect(after.participants[0]!.commitSha).toBe("150f0852abcd");
+
+    const tl = readTimeline(room.id, { dataRoot: root });
+    expect(tl.some((e) => e.type === "role_reply" && e.text.includes("核对结论"))).toBe(true);
+    const bb = readBlackboard(room.id, root);
+    expect(bb.devHandoff?.aheadCount).toBe(1);
+    expect(bb.devHandoff?.changedFiles).toEqual(["src/provider-catalog.ts"]);
+  });
+
+  test("回归：缺 QA 角色时建房写提示且强制关闭 autoShipAfterQa；零提交时 devHandoff 不误报无关文件", async () => {
+    roles = roles.filter((r) => r.id !== "qa-verifier-private");
+    let capturedBaseSha: string | undefined;
+    useRoomEngineDepsForTest({
+      dataRoot: root,
+      roles: () => roles,
+      tasks: () => tasks,
+      startWork: async (dir, prompt, opts) => {
+        const id = "20261206-lj1h";
+        const t: WorkTask = {
+          id,
+          project: "internal",
+          projectDir: dir,
+          cwd: join(root, `wt-${id}`),
+          branch: `ownward/${id}`,
+          startHead: "0dfe0899base",
+          task: prompt,
+          mode: "agy-bg",
+          startedAt: new Date().toISOString(),
+          status: "running",
+          roleId: opts.role,
+          roleScope: "private",
+          commandId: "cmd-lj1h",
+          roomId: opts.roomId,
+          roomSeat: opts.roomSeat,
+        };
+        mkdirSync(t.cwd, { recursive: true });
+        tasks.push(t);
+        return t;
+      },
+      sessionOf: (taskId) => ({ id: taskId }),
+      commands: () => [{
+        commandId: "cmd-lj1h",
+        runId: "run-lj1h",
+        taskId: "20261206-lj1h",
+        sessionId: "20261206-lj1h",
+        providerId: "agy",
+        kind: "start-run",
+        inputHash: "h2",
+        cursor: 5,
+        terminal: true,
+        createdAt: new Date().toISOString(),
+      } as any],
+      commandReport: async () => ({ ok: true, report: "已输出设计方案 docs/auto-update-design.md" }),
+      gitHead: async (_cwd, baseSha) => {
+        capturedBaseSha = baseSha;
+        return { branch: "ownward/20261206-lj1h", sha: "0dfe0899base", baseSha, aheadCount: 0, dirty: 1, diffStat: "", changedFiles: [] };
+      },
+      recordNotice: (n: any) => { notices.push(n); return null; },
+      log: () => {},
+    });
+
+    const room = await openRoom({
+      title: "ownward主动提示更新",
+      goal: "设计三端自动更新方案",
+      repoDir,
+      includeQa: true,
+      autoShipAfterQa: true,
+    });
+    expect(room.participants.map((p) => p.seat)).toEqual(["dev"]);
+    expect(room.autoShipAfterQa).toBe(false);
+    expect(readTimeline(room.id, { dataRoot: root }).some((e) => e.type === "status_change" && e.text.includes("独立只读 QA"))).toBe(true);
+    expect(() => updateRoomSettings(room.id, { autoShipAfterQa: true })).toThrow("尚未装配独立 QA");
+
+    // 本轮结束：传入任务 startHead 基线，零提交不误写 changedFiles
+    await sweepRoomTurns();
+    expect(capturedBaseSha).toBe("0dfe0899base");
+    const bb = readBlackboard(room.id, root);
+    expect(bb.devHandoff?.aheadCount).toBe(0);
+    expect(bb.devHandoff?.changedFiles).toEqual([]);
+    expect(bb.devHandoff?.dirtyCount).toBe(1);
+
+    // 标记完成与重新打开
+    const doneRoom = updateRoomSettings(room.id, { status: "done" });
+    expect(doneRoom.stage).toBe("done");
+    expect(doneRoom.status).toBe("done");
+    const reopened = updateRoomSettings(room.id, { status: "waiting_human" });
+    expect(reopened.stage).toBe("dev");
+    expect(reopened.status).toBe("waiting_human");
   });
 });

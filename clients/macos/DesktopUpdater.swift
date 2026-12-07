@@ -1,7 +1,9 @@
-// Native macOS update checker & DMG downloader (zero third-party dependencies).
-// Fetches site/macos.json from GitHub Pages (or override feed), compares build
-// numbers, verifies SHA-256 on download, and opens the DMG so DesktopSetup +
-// bootstrap.sh handle the seamless backend upgrade on next launch.
+// Native macOS silent auto-updater & atomic app swapper (zero third-party dependencies).
+// Fetches site/macos.json from GitHub Pages (or override feed), silently pre-downloads
+// and verifies the signed .zip bundle (SHA-256 + Info.plist + codesign + Team ID),
+// surfaces a non-intrusive ready state to the Web shell / menu bar, and atomically
+// swaps Ownward.app on user-confirmed restart or app quit so DesktopSetup + bootstrap.sh
+// upgrade the bundled daemon & runner cleanly on next launch.
 import Cocoa
 import CryptoKit
 
@@ -12,9 +14,24 @@ struct DesktopRelease: Equatable {
     let downloadUrl: String
     let releaseUrl: String
     let sha256: String
+    let updateUrl: String
+    let updateSha256: String
+    let updateSizeBytes: Int
+    let publishedAt: String
     let arch: String
     let minMacOS: String
     let forceUpdate: Bool
+    let minRequiredBuild: Int
+
+    func isMandatory(localBuild: Int) -> Bool {
+        if forceUpdate { return true }
+        return minRequiredBuild > 0 && localBuild > 0 && localBuild < minRequiredBuild
+    }
+
+    func supportsSilentZipUpdate(feedURL: URL) -> Bool {
+        guard !updateUrl.isEmpty, !updateSha256.isEmpty, let url = URL(string: updateUrl) else { return false }
+        return DesktopUpdateLogic.isTrustedDownloadURL(url, feedURL: feedURL)
+    }
 
     static func parse(from data: Data) -> DesktopRelease? {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
@@ -23,23 +40,26 @@ struct DesktopRelease: Equatable {
               !versionName.isEmpty,
               let downloadUrl = (obj["downloadUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !downloadUrl.isEmpty else { return nil }
-        let build: Int
-        if let n = obj["build"] as? Int {
-            build = n
-        } else if let n = obj["versionCode"] as? Int {
-            build = n
-        } else if let s = obj["build"] as? String, let n = Int(s) {
-            build = n
-        } else {
-            build = 0
+        func intField(_ keys: [String]) -> Int {
+            for k in keys {
+                if let n = obj[k] as? Int { return n }
+                if let s = obj[k] as? String, let n = Int(s) { return n }
+            }
+            return 0
         }
+        let build = intField(["build", "versionCode"])
         let notes = (obj["notes"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let releaseUrl = (obj["releaseUrl"] as? String ?? "https://github.com/whtis/ownward/releases")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let sha256 = (obj["sha256"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let updateUrl = (obj["updateUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let updateSha256 = (obj["updateSha256"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let updateSizeBytes = max(0, intField(["updateSizeBytes", "sizeBytes"]))
+        let publishedAt = (obj["publishedAt"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let arch = (obj["arch"] as? String ?? "arm64").trimmingCharacters(in: .whitespacesAndNewlines)
         let minMacOS = (obj["minMacOS"] as? String ?? "14.0").trimmingCharacters(in: .whitespacesAndNewlines)
         let forceUpdate = (obj["forceUpdate"] as? Bool) ?? (obj["force_update"] as? Bool) ?? false
+        let minRequiredBuild = max(0, intField(["minRequiredBuild", "min_required_build"]))
         return DesktopRelease(
             versionName: versionName,
             build: build,
@@ -47,14 +67,19 @@ struct DesktopRelease: Equatable {
             downloadUrl: downloadUrl,
             releaseUrl: releaseUrl,
             sha256: sha256,
+            updateUrl: updateUrl,
+            updateSha256: updateSha256,
+            updateSizeBytes: updateSizeBytes,
+            publishedAt: publishedAt,
             arch: arch,
             minMacOS: minMacOS,
-            forceUpdate: forceUpdate
+            forceUpdate: forceUpdate,
+            minRequiredBuild: minRequiredBuild
         )
     }
 
     func toDict() -> [String: Any] {
-        [
+        var d: [String: Any] = [
             "versionName": versionName,
             "build": build,
             "notes": notes,
@@ -65,6 +90,12 @@ struct DesktopRelease: Equatable {
             "minMacOS": minMacOS,
             "forceUpdate": forceUpdate,
         ]
+        if !updateUrl.isEmpty { d["updateUrl"] = updateUrl }
+        if !updateSha256.isEmpty { d["updateSha256"] = updateSha256 }
+        if updateSizeBytes > 0 { d["updateSizeBytes"] = updateSizeBytes }
+        if !publishedAt.isEmpty { d["publishedAt"] = publishedAt }
+        if minRequiredBuild > 0 { d["minRequiredBuild"] = minRequiredBuild }
+        return d
     }
 }
 
@@ -138,6 +169,141 @@ enum DesktopUpdateLogic {
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
+
+    /// Only allow atomic self-replacement when running from a writable local .app
+    /// (not a mounted DMG /Volumes/... and not Gatekeeper App Translocation).
+    static func canAutoSwapBundle(bundleURL: URL) -> Bool {
+        let path = bundleURL.standardizedFileURL.path
+        guard path.hasSuffix(".app") else { return false }
+        if path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/") { return false }
+        let parent = bundleURL.deletingLastPathComponent().standardizedFileURL
+        return FileManager.default.isWritableFile(atPath: parent.path)
+    }
+
+    static func teamIdentifier(of appURL: URL) -> String? {
+        let p = Process()
+        let pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        p.arguments = ["-dv", "--verbose=4", appURL.path]
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            let text = String(decoding: data, as: UTF8.self)
+            for line in text.split(separator: "\n") {
+                if line.hasPrefix("TeamIdentifier=") {
+                    let v = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (v.isEmpty || v == "not set") ? nil : v
+                }
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    /// Validates an unpacked staged .app before marking it ready to replace the running bundle.
+    /// Returns nil when valid, or a user-readable error string on mismatch.
+    static func validateStagedApp(
+        at appURL: URL,
+        expectedBundleID: String = "ai.ownward.desktop",
+        expectedBuild: Int,
+        localBuild: Int,
+        currentTeamID: String? = nil,
+        verifySignature: Bool = true
+    ) -> String? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: plistURL) as? [String: Any] else {
+            return "更新包缺少 Info.plist"
+        }
+        let bundleID = (dict["CFBundleIdentifier"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard bundleID == expectedBundleID else {
+            return "更新包 Bundle ID 不匹配（\(bundleID)）"
+        }
+        let stagedBuild = Int((dict["CFBundleVersion"] as? String) ?? "") ?? (dict["CFBundleVersion"] as? Int) ?? 0
+        if expectedBuild > 0 && stagedBuild != expectedBuild {
+            return "更新包构建号不匹配（预期 \(expectedBuild)，实际 \(stagedBuild)）"
+        }
+        if localBuild > 0 && stagedBuild > 0 && stagedBuild <= localBuild {
+            return "更新包构建号不高于当前版本"
+        }
+        if verifySignature {
+            let p = Process()
+            let pipe = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            p.arguments = ["--verify", "--deep", "--strict", appURL.path]
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do {
+                try p.run()
+                _ = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                guard p.terminationStatus == 0 else {
+                    return "更新包代码签名校验未通过"
+                }
+            } catch {
+                return "无法执行签名校验：\(error.localizedDescription)"
+            }
+            if let currentTeamID, !currentTeamID.isEmpty {
+                let stagedTeam = teamIdentifier(of: appURL)
+                if stagedTeam != currentTeamID {
+                    return "更新包签名团队与当前应用不一致"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Detached POSIX shell helper for atomic same-volume replacement with rollback.
+    /// Positional args: $1=parent_pid $2=target_app $3=staged_app $4=relaunch(1|0) $5=cleanup_dir
+    static func swapHelperScript() -> String {
+        return """
+        #!/bin/sh
+        set -eu
+        PARENT_PID="$1"
+        TARGET_APP="$2"
+        STAGED_APP="$3"
+        RELAUNCH="$4"
+        CLEANUP_DIR="${5:-}"
+
+        if [ "$PARENT_PID" -gt 0 ] 2>/dev/null; then
+          i=0
+          while kill -0 "$PARENT_PID" 2>/dev/null; do
+            i=$((i + 1))
+            if [ "$i" -ge 150 ]; then
+              exit 1
+            fi
+            sleep 0.1
+          done
+        fi
+
+        [ -d "$TARGET_APP" ] || exit 2
+        [ -d "$STAGED_APP" ] || exit 3
+
+        PARENT_DIR=$(dirname "$TARGET_APP")
+        BACKUP_APP="$PARENT_DIR/.Ownward.app.backup.$$"
+        rm -rf "$BACKUP_APP"
+
+        mv "$TARGET_APP" "$BACKUP_APP"
+        if mv "$STAGED_APP" "$TARGET_APP"; then
+          /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+          rm -rf "$BACKUP_APP"
+          if [ -n "$CLEANUP_DIR" ] && [ -d "$CLEANUP_DIR" ]; then
+            rm -rf "$CLEANUP_DIR"
+          fi
+          if [ "$RELAUNCH" = "1" ]; then
+            /usr/bin/open -n "$TARGET_APP"
+          fi
+          exit 0
+        else
+          mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+          exit 4
+        fi
+        """
+    }
 }
 
 @MainActor
@@ -146,8 +312,12 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     static let stateChanged = Notification.Name("OwnwardDesktopUpdaterStateChanged")
 
     private static let lastCheckKey = "desktopUpdateLastCheckAt"
-    private static let deferredBuildKey = "desktopUpdateDeferredBuild"
-    private static let checkInterval: TimeInterval = 24 * 60 * 60
+    private static let dismissedBuildKey = "desktopUpdateDismissedBuild"
+    private static let legacyDeferredBuildKey = "desktopUpdateDeferredBuild"
+    private static let autoDownloadKey = "desktopUpdateAutoDownload"
+    private static let installOnQuitKey = "desktopUpdateInstallOnQuit"
+    private static let checkInterval: TimeInterval = 4 * 60 * 60
+    private static let failureRetryInterval: TimeInterval = 60 * 60
 
     enum Phase: Equatable {
         case idle
@@ -155,7 +325,8 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         case upToDate
         case available(DesktopRelease)
         case downloading(DesktopRelease, Double?)
-        case ready(DesktopRelease, URL)
+        case ready(DesktopRelease, URL, Bool) // URL = staged .app (autoSwap=true) or .dmg (autoSwap=false)
+        case installing(DesktopRelease)
         case failed(String)
 
         var name: String {
@@ -166,6 +337,7 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             case .available: return "available"
             case .downloading: return "downloading"
             case .ready: return "ready"
+            case .installing: return "installing"
             case .failed: return "failed"
             }
         }
@@ -176,10 +348,55 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     }
     private(set) var availableRelease: DesktopRelease?
     private(set) var lastCheckedAt: Date?
+    private var lastCheckFailedAt: Date?
     private var downloadSession: URLSession?
     private var activeDownloadRelease: DesktopRelease?
+    private var activeDownloadIsZip = false
     private var activeDownloadPresentUI = false
-    private var bgTimer: Timer?
+    private var restartAfterDownloadReady = false
+    private var isLaunchingSwapOnQuit = false
+    private var bgStartupTimer: Timer?
+    private var bgPeriodicTimer: Timer?
+    private var lifecycleObserversRegistered = false
+
+    var autoDownloadUpdates: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.autoDownloadKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Self.autoDownloadKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.autoDownloadKey)
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        }
+    }
+
+    var installOnQuit: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: Self.installOnQuitKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: Self.installOnQuitKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.installOnQuitKey)
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        }
+    }
+
+    var dismissedBuild: Int {
+        get {
+            let v = UserDefaults.standard.integer(forKey: Self.dismissedBuildKey)
+            if v > 0 { return v }
+            return UserDefaults.standard.integer(forKey: Self.legacyDeferredBuildKey)
+        }
+        set {
+            if newValue > 0 {
+                UserDefaults.standard.set(newValue, forKey: Self.dismissedBuildKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.dismissedBuildKey)
+                UserDefaults.standard.removeObject(forKey: Self.legacyDeferredBuildKey)
+            }
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        }
+    }
 
     var feedURL: URL {
         let env = ProcessInfo.processInfo.environment["OWNWARD_UPDATE_FEED_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,6 +407,10 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     }
 
     var localBuild: Int { Int(Config.build) ?? 0 }
+
+    var canAutoSwap: Bool {
+        installKind == .bundled && DesktopUpdateLogic.canAutoSwapBundle(bundleURL: Bundle.main.bundleURL)
+    }
 
     var installKind: DesktopInstallKind {
         let hasBundledRuntime = Bundle.main.url(forResource: "runtime.tar", withExtension: "gz") != nil
@@ -207,25 +428,71 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         return .bundled
     }
 
-    func scheduleBackgroundCheckIfNeeded() {
+    private var cacheRootURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("ai.ownward.desktop/updates", isDirectory: true)
+    }
+
+    func startBackgroundMonitoring() {
+        cleanupObsoleteCache()
         guard !Snapshot.requested, installKind == .bundled else { return }
-        let last = UserDefaults.standard.double(forKey: Self.lastCheckKey)
-        if last > 0 && Date().timeIntervalSince1970 - last < Self.checkInterval { return }
-        bgTimer?.invalidate()
-        bgTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+
+        if !lifecycleObserversRegistered {
+            lifecycleObserversRegistered = true
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self,
+                selector: #selector(handleWakeOrActive),
+                name: NSWorkspace.didWakeNotification,
+                object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWakeOrActive),
+                name: NSApplication.didBecomeActiveNotification,
+                object: nil
+            )
+        }
+
+        bgStartupTimer?.invalidate()
+        bgStartupTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.checkForUpdates(userInitiated: false, presentUI: true)
+                self?.checkIfThrottleElapsed()
+            }
+        }
+        bgPeriodicTimer?.invalidate()
+        bgPeriodicTimer = Timer.scheduledTimer(withTimeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkIfThrottleElapsed()
             }
         }
     }
 
+    @objc private func handleWakeOrActive() {
+        checkIfThrottleElapsed()
+    }
+
+    private func checkIfThrottleElapsed() {
+        guard !Snapshot.requested, installKind == .bundled else { return }
+        if case .ready = phase { return }
+        if case .installing = phase { return }
+        let now = Date().timeIntervalSince1970
+        if let failAt = lastCheckFailedAt, now - failAt.timeIntervalSince1970 < Self.failureRetryInterval {
+            return
+        }
+        let last = UserDefaults.standard.double(forKey: Self.lastCheckKey)
+        if last > 0 && now - last < Self.checkInterval { return }
+        checkForUpdates(userInitiated: false, presentUI: false)
+    }
+
     func checkForUpdates(userInitiated: Bool, presentUI: Bool) {
         switch phase {
-        case .checking, .downloading:
+        case .checking, .downloading, .installing:
             return
         default:
             break
         }
+        if !userInitiated, case .ready = phase { return }
         phase = .checking
         let url = feedURL
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
@@ -243,40 +510,64 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     private func handleCheckResult(data: Data?, resp: URLResponse?, err: Error?, feedURL: URL, userInitiated: Bool, presentUI: Bool) {
         let now = Date()
         lastCheckedAt = now
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
+
+        func fail(_ msg: String) {
+            lastCheckFailedAt = now
+            if userInitiated {
+                phase = .failed(msg)
+                if presentUI { showInfoAlert(title: "检查更新失败", detail: msg) }
+            } else {
+                // Silent background check failures stay invisible and retry after backoff.
+                if case .checking = phase { phase = availableRelease != nil ? .available(availableRelease!) : .idle }
+            }
+        }
 
         if let err {
-            let msg = "无法连接更新源：\(err.localizedDescription)"
-            phase = .failed(msg)
-            if userInitiated && presentUI { showInfoAlert(title: "检查更新失败", detail: msg) }
+            fail("无法连接更新源：\(err.localizedDescription)")
             return
         }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code), let data, let release = DesktopRelease.parse(from: data) else {
             let msg = code > 0 ? "更新源返回异常（HTTP \(code)）" : "更新源数据格式无效"
-            phase = .failed(msg)
-            if userInitiated && presentUI { showInfoAlert(title: "检查更新失败", detail: msg) }
+            fail(msg)
             return
         }
         guard let dlURL = URL(string: release.downloadUrl),
               DesktopUpdateLogic.isTrustedDownloadURL(dlURL, feedURL: feedURL) else {
-            let msg = "更新源中的下载地址未通过安全校验"
-            phase = .failed(msg)
-            if userInitiated && presentUI { showInfoAlert(title: "检查更新失败", detail: msg) }
+            fail("更新源中的下载地址未通过安全校验")
             return
         }
 
+        lastCheckFailedAt = nil
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastCheckKey)
+
         if DesktopUpdateLogic.hasUpdate(localBuild: localBuild, localVersion: Config.version, remote: release) {
             availableRelease = release
+            if let cachedApp = existingValidatedStagedApp(for: release) {
+                phase = .ready(release, cachedApp, true)
+                if userInitiated && presentUI {
+                    presentReadyDialog(release, autoSwap: true)
+                }
+                return
+            }
+
             phase = .available(release)
-            let deferredBuild = UserDefaults.standard.integer(forKey: Self.deferredBuildKey)
-            let shouldPrompt = presentUI && (userInitiated || release.forceUpdate || (release.build > 0 && deferredBuild != release.build))
-            if shouldPrompt {
+            let canSilentZip = canAutoSwap && release.supportsSilentZipUpdate(feedURL: feedURL)
+            if !userInitiated {
+                if autoDownloadUpdates && canSilentZip {
+                    startDownload(release, preferZip: true, presentUI: false, restartOnReady: false)
+                } else if release.isMandatory(localBuild: localBuild) {
+                    presentUpdateDialog(release)
+                }
+                return
+            }
+            if presentUI {
                 presentUpdateDialog(release)
             }
         } else {
             availableRelease = nil
-            UserDefaults.standard.removeObject(forKey: Self.deferredBuildKey)
+            dismissedBuild = 0
+            cleanupObsoleteCache()
             phase = .upToDate
             if userInitiated && presentUI {
                 let buildNote = localBuild > 0 ? "（构建 \(localBuild)）" : ""
@@ -285,20 +576,153 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         }
     }
 
+    func dismissCurrentUpdate() {
+        guard let release = availableRelease, !release.isMandatory(localBuild: localBuild) else { return }
+        if release.build > 0 {
+            dismissedBuild = release.build
+        }
+    }
+
+    func setPreferences(autoDownload: Bool?, installOnQuit: Bool?) {
+        if let autoDownload {
+            autoDownloadUpdates = autoDownload
+            if autoDownload, case .available(let release) = phase,
+               canAutoSwap, release.supportsSilentZipUpdate(feedURL: feedURL) {
+                startDownload(release, preferZip: true, presentUI: false, restartOnReady: false)
+            }
+        }
+        if let installOnQuit {
+            self.installOnQuit = installOnQuit
+        }
+    }
+
     func presentAvailableOrCheck() {
-        if let release = availableRelease {
+        switch phase {
+        case .ready(let release, _, let autoSwap):
+            presentReadyDialog(release, autoSwap: autoSwap)
+        case .available(let release):
             presentUpdateDialog(release)
-        } else {
+        case .downloading:
+            break
+        default:
             checkForUpdates(userInitiated: true, presentUI: true)
         }
     }
 
-    func installAvailableUpdate(presentUI: Bool) {
+    func downloadAvailableUpdate(presentUI: Bool, restartOnReady: Bool = false) {
         guard let release = availableRelease else {
             checkForUpdates(userInitiated: true, presentUI: presentUI)
             return
         }
-        downloadAndOpen(release, presentUI: presentUI)
+        if case .ready(let readyRelease, let url, let autoSwap) = phase, readyRelease == release {
+            if restartOnReady {
+                if autoSwap {
+                    triggerAtomicSwap(release: readyRelease, stagedApp: url, relaunch: true)
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            return
+        }
+        let preferZip = canAutoSwap && release.supportsSilentZipUpdate(feedURL: feedURL)
+        startDownload(release, preferZip: preferZip, presentUI: presentUI, restartOnReady: restartOnReady)
+    }
+
+    func restartAndInstall(presentUI: Bool = false) {
+        switch phase {
+        case .ready(let release, let targetURL, true):
+            triggerAtomicSwap(release: release, stagedApp: targetURL, relaunch: true)
+        case .ready(_, let dmgURL, false):
+            NSWorkspace.shared.open(dmgURL)
+            if presentUI {
+                NSWorkspace.shared.activateFileViewerSelecting([dmgURL])
+            }
+        case .available:
+            downloadAvailableUpdate(presentUI: presentUI, restartOnReady: true)
+        case .downloading:
+            restartAfterDownloadReady = true
+        default:
+            checkForUpdates(userInitiated: true, presentUI: presentUI)
+        }
+    }
+
+    /// Invoked from AppDelegate.applicationWillTerminate: silently applies a staged update on quit.
+    func installOnQuitIfReady() {
+        guard !isLaunchingSwapOnQuit, installOnQuit else { return }
+        guard case .ready(let release, let stagedApp, true) = phase else { return }
+        guard FileManager.default.fileExists(atPath: stagedApp.path) else { return }
+        guard canAutoSwap else { return }
+        _ = launchSwapHelper(release: release, stagedApp: stagedApp, relaunch: false)
+    }
+
+    private func triggerAtomicSwap(release: DesktopRelease, stagedApp: URL, relaunch: Bool) {
+        guard FileManager.default.fileExists(atPath: stagedApp.path), canAutoSwap else {
+            // Fall back to DMG if staged bundle disappeared or app moved to read-only path.
+            startDownload(release, preferZip: false, presentUI: true, restartOnReady: false)
+            return
+        }
+        phase = .installing(release)
+        if launchSwapHelper(release: release, stagedApp: stagedApp, relaunch: relaunch) {
+            isLaunchingSwapOnQuit = true
+            NSApp.terminate(nil)
+        } else {
+            phase = .failed("启动自动替换程序失败，请前往「设置 → 关于与更新」重试或手动下载 DMG。")
+        }
+    }
+
+    @discardableResult
+    private func launchSwapHelper(release: DesktopRelease, stagedApp: URL, relaunch: Bool) -> Bool {
+        let fm = FileManager.default
+        let scriptURL = fm.temporaryDirectory.appendingPathComponent("ownward-swap-\(UUID().uuidString).sh")
+        do {
+            try DesktopUpdateLogic.swapHelperScript().write(to: scriptURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            let cleanupDir = stagedApp.deletingLastPathComponent().deletingLastPathComponent().path
+            p.arguments = [
+                "/bin/sh",
+                scriptURL.path,
+                String(ProcessInfo.processInfo.processIdentifier),
+                Bundle.main.bundleURL.standardizedFileURL.path,
+                stagedApp.standardizedFileURL.path,
+                relaunch ? "1" : "0",
+                cleanupDir,
+            ]
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            return true
+        } catch {
+            try? fm.removeItem(at: scriptURL)
+            return false
+        }
+    }
+
+    private func presentReadyDialog(_ release: DesktopRelease, autoSwap: Bool) {
+        let a = NSAlert()
+        a.alertStyle = .informational
+        let buildText = release.build > 0 ? "（\(release.build)）" : ""
+        let notes = release.notes.isEmpty ? "" : "\n\n更新说明：\n\(release.notes)"
+        a.messageText = "Ownward v\(release.versionName)\(buildText) 已准备就绪"
+        if autoSwap {
+            a.informativeText = "安装包已在后台下载并完成签名与 SHA-256 校验。点击「重启并更新」将自动替换并重新打开；若暂不重启，退出应用时也会自动完成安装。\(notes)"
+            a.addButton(withTitle: "重启并更新")
+            if !release.isMandatory(localBuild: localBuild) {
+                a.addButton(withTitle: "退出时再装")
+            }
+            if runAlert(a) == .alertFirstButtonReturn {
+                restartAndInstall(presentUI: true)
+            }
+        } else {
+            a.informativeText = "安装包已下载完成，点击打开 DMG 后将 Ownward.app 拖入「应用程序」替换并重开。\(notes)"
+            a.addButton(withTitle: "打开安装包")
+            a.addButton(withTitle: "稍后")
+            if runAlert(a) == .alertFirstButtonReturn {
+                restartAndInstall(presentUI: true)
+            }
+        }
     }
 
     private func presentUpdateDialog(_ release: DesktopRelease) {
@@ -318,25 +742,29 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             if res == .alertFirstButtonReturn {
                 openReleasePage(release)
             } else if res == .alertSecondButtonReturn {
-                downloadAndOpen(release, presentUI: true)
+                startDownload(release, preferZip: false, presentUI: true, restartOnReady: false)
             }
             return
         }
 
+        let canSilentZip = canAutoSwap && release.supportsSilentZipUpdate(feedURL: feedURL)
         a.messageText = "发现新版本 Ownward v\(release.versionName)\(buildText)"
-        a.informativeText = "当前版本：v\(Config.version)\(curBuild) → 新版本：v\(release.versionName)\(buildText)\(notes)\n\n点击「立即更新」将下载安装包并校验 SHA-256，完成后自动打开 DMG。"
-        a.addButton(withTitle: "立即更新")
+        let actionHint = canSilentZip
+            ? "点击「下载并更新」将在后台拉取并校验更新包，完成后一键重启替换。"
+            : "点击「立即更新」将下载安装包并校验 SHA-256，完成后打开 DMG。"
+        a.informativeText = "当前版本：v\(Config.version)\(curBuild) → 新版本：v\(release.versionName)\(buildText)\(notes)\n\n\(actionHint)"
+        a.addButton(withTitle: canSilentZip ? "下载并更新" : "立即更新")
         a.addButton(withTitle: "打开发行页")
-        if !release.forceUpdate {
-            a.addButton(withTitle: "以后再说")
+        if !release.isMandatory(localBuild: localBuild) {
+            a.addButton(withTitle: "稍后再说")
         }
         let res = runAlert(a)
         if res == .alertFirstButtonReturn {
-            downloadAndOpen(release, presentUI: true)
+            startDownload(release, preferZip: canSilentZip, presentUI: true, restartOnReady: canSilentZip)
         } else if res == .alertSecondButtonReturn {
             openReleasePage(release)
-        } else if !release.forceUpdate, release.build > 0 {
-            UserDefaults.standard.set(release.build, forKey: Self.deferredBuildKey)
+        } else if !release.isMandatory(localBuild: localBuild), release.build > 0 {
+            dismissedBuild = release.build
         }
     }
 
@@ -347,18 +775,26 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         NSWorkspace.shared.open(target)
     }
 
-    func downloadAndOpen(_ release: DesktopRelease, presentUI: Bool) {
+    private func startDownload(_ release: DesktopRelease, preferZip: Bool, presentUI: Bool, restartOnReady: Bool) {
         if case .downloading = phase { return }
         let currentFeed = feedURL
-        guard let url = URL(string: release.downloadUrl),
+        let useZip = preferZip && release.supportsSilentZipUpdate(feedURL: currentFeed)
+        let rawUrl = useZip ? release.updateUrl : release.downloadUrl
+        guard let url = URL(string: rawUrl),
               DesktopUpdateLogic.isTrustedDownloadURL(url, feedURL: currentFeed) else {
             let msg = "安装包地址未通过安全校验"
-            phase = .failed(msg)
-            if presentUI { showInfoAlert(title: "无法下载更新", detail: msg) }
+            if presentUI {
+                phase = .failed(msg)
+                showInfoAlert(title: "无法下载更新", detail: msg)
+            } else {
+                phase = .available(release)
+            }
             return
         }
         activeDownloadRelease = release
+        activeDownloadIsZip = useZip
         activeDownloadPresentUI = presentUI
+        restartAfterDownloadReady = restartOnReady
         phase = .downloading(release, nil)
 
         downloadSession?.invalidateAndCancel()
@@ -367,6 +803,43 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
         req.setValue("OwnwardDesktop/\(Config.version)", forHTTPHeaderField: "User-Agent")
         session.downloadTask(with: req).resume()
+    }
+
+    // MARK: Cache helpers
+
+    private func stagedAppURL(for build: Int) -> URL {
+        cacheRootURL
+            .appendingPathComponent(String(build), isDirectory: true)
+            .appendingPathComponent("ready", isDirectory: true)
+            .appendingPathComponent("Ownward.app", isDirectory: true)
+    }
+
+    private func existingValidatedStagedApp(for release: DesktopRelease) -> URL? {
+        guard release.build > 0, canAutoSwap else { return nil }
+        let candidate = stagedAppURL(for: release.build)
+        guard FileManager.default.fileExists(atPath: candidate.path) else { return nil }
+        let team = DesktopUpdateLogic.teamIdentifier(of: Bundle.main.bundleURL)
+        if DesktopUpdateLogic.validateStagedApp(
+            at: candidate,
+            expectedBuild: release.build,
+            localBuild: localBuild,
+            currentTeamID: team,
+            verifySignature: true
+        ) == nil {
+            return candidate
+        }
+        try? FileManager.default.removeItem(at: candidate.deletingLastPathComponent().deletingLastPathComponent())
+        return nil
+    }
+
+    private func cleanupObsoleteCache() {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: cacheRootURL, includingPropertiesForKeys: nil) else { return }
+        for item in items {
+            if let b = Int(item.lastPathComponent), localBuild > 0, b <= localBuild {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     // MARK: URLSessionDownloadDelegate
@@ -386,7 +859,7 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         let fm = FileManager.default
-        let tempCopy = fm.temporaryDirectory.appendingPathComponent("ownward-update-\(UUID().uuidString).dmg")
+        let tempCopy = fm.temporaryDirectory.appendingPathComponent("ownward-update-\(UUID().uuidString).bin")
         do {
             guard (200..<300).contains(statusCode) else {
                 throw NSError(domain: "OwnwardUpdater", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "下载失败（HTTP \(statusCode)）"])
@@ -428,14 +901,94 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             try? FileManager.default.removeItem(at: tempFile)
             return
         }
+        let isZip = activeDownloadIsZip
         let presentUI = activeDownloadPresentUI
+        let autoRestart = restartAfterDownloadReady
         activeDownloadRelease = nil
+        restartAfterDownloadReady = false
 
+        if isZip {
+            finishZipDownload(tempFile, release: release, actualSha: actualSha, presentUI: presentUI, autoRestart: autoRestart)
+        } else {
+            finishDmgDownload(tempFile, release: release, actualSha: actualSha, presentUI: presentUI)
+        }
+    }
+
+    private func finishZipDownload(_ tempFile: URL, release: DesktopRelease, actualSha: String, presentUI: Bool, autoRestart: Bool) {
+        let fm = FileManager.default
+        guard !release.updateSha256.isEmpty && release.updateSha256 == actualSha.lowercased() else {
+            try? fm.removeItem(at: tempFile)
+            failDownload("更新包 SHA-256 校验未通过，已拒绝安装。", presentUI: presentUI, fallbackRelease: release)
+            return
+        }
+        let buildDir = cacheRootURL.appendingPathComponent(String(release.build), isDirectory: true)
+        let unpackDir = buildDir.appendingPathComponent("unpack-\(UUID().uuidString)", isDirectory: true)
+        let readyDir = buildDir.appendingPathComponent("ready", isDirectory: true)
+        let finalApp = readyDir.appendingPathComponent("Ownward.app", isDirectory: true)
+        let currentTeam = DesktopUpdateLogic.teamIdentifier(of: Bundle.main.bundleURL)
+        let localBuildCopy = localBuild
+
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            var errorMsg: String?
+            do {
+                try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                p.arguments = ["-x", "-k", tempFile.path, unpackDir.path]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try p.run()
+                p.waitUntilExit()
+                try? fm.removeItem(at: tempFile)
+                guard p.terminationStatus == 0 else {
+                    throw NSError(domain: "OwnwardUpdater", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: "解压更新包失败"])
+                }
+                let unpackedApp = unpackDir.appendingPathComponent("Ownward.app", isDirectory: true)
+                guard fm.fileExists(atPath: unpackedApp.path) else {
+                    throw NSError(domain: "OwnwardUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "更新包中未找到 Ownward.app"])
+                }
+                if let validationErr = DesktopUpdateLogic.validateStagedApp(
+                    at: unpackedApp,
+                    expectedBuild: release.build,
+                    localBuild: localBuildCopy,
+                    currentTeamID: currentTeam,
+                    verifySignature: true
+                ) {
+                    throw NSError(domain: "OwnwardUpdater", code: 3, userInfo: [NSLocalizedDescriptionKey: validationErr])
+                }
+                try? fm.removeItem(at: readyDir)
+                try fm.createDirectory(at: readyDir, withIntermediateDirectories: true)
+                try fm.moveItem(at: unpackedApp, to: finalApp)
+                try? fm.removeItem(at: unpackDir)
+            } catch {
+                try? fm.removeItem(at: tempFile)
+                try? fm.removeItem(at: unpackDir)
+                errorMsg = error.localizedDescription
+            }
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let errorMsg {
+                        self.failDownload(errorMsg, presentUI: presentUI, fallbackRelease: release)
+                    } else {
+                        self.cleanupObsoleteCache()
+                        self.phase = .ready(release, finalApp, true)
+                        if autoRestart {
+                            self.triggerAtomicSwap(release: release, stagedApp: finalApp, relaunch: true)
+                        } else if presentUI {
+                            self.presentReadyDialog(release, autoSwap: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishDmgDownload(_ tempFile: URL, release: DesktopRelease, actualSha: String, presentUI: Bool) {
         if !release.sha256.isEmpty && release.sha256 != actualSha.lowercased() {
             try? FileManager.default.removeItem(at: tempFile)
-            let msg = "安装包 SHA-256 校验未通过，已拒绝打开（预期 \(release.sha256.prefix(12))…，实际 \(actualSha.prefix(12))…）。"
-            phase = .failed(msg)
-            if presentUI { showInfoAlert(title: "校验失败", detail: msg) }
+            failDownload("安装包 SHA-256 校验未通过，已拒绝打开。", presentUI: presentUI, fallbackRelease: release)
             return
         }
 
@@ -453,13 +1006,11 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             try FileManager.default.moveItem(at: tempFile, to: dest)
         } catch {
             try? FileManager.default.removeItem(at: tempFile)
-            let msg = "保存安装包失败：\(error.localizedDescription)"
-            phase = .failed(msg)
-            if presentUI { showInfoAlert(title: "保存失败", detail: msg) }
+            failDownload("保存安装包失败：\(error.localizedDescription)", presentUI: presentUI, fallbackRelease: release)
             return
         }
 
-        phase = .ready(release, dest)
+        phase = .ready(release, dest, false)
         NSWorkspace.shared.open(dest)
         if presentUI {
             let a = NSAlert()
@@ -474,13 +1025,22 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    private func failDownload(_ msg: String) {
-        let presentUI = activeDownloadPresentUI
+    private func failDownload(_ msg: String, presentUI: Bool? = nil, fallbackRelease: DesktopRelease? = nil) {
+        let shouldShow = presentUI ?? activeDownloadPresentUI
+        let rel = fallbackRelease ?? activeDownloadRelease
         activeDownloadRelease = nil
+        restartAfterDownloadReady = false
         downloadSession?.invalidateAndCancel()
         downloadSession = nil
-        phase = .failed(msg)
-        if presentUI { showInfoAlert(title: "下载更新失败", detail: msg) }
+        if shouldShow {
+            phase = .failed(msg)
+            showInfoAlert(title: "下载更新失败", detail: msg)
+        } else if let rel {
+            // Silent background pre-download failed: fall back gracefully to available.
+            phase = .available(rel)
+        } else {
+            phase = .idle
+        }
     }
 
     private func showInfoAlert(title: String, detail: String) {
@@ -506,17 +1066,23 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             "build": localBuild,
             "installKind": installKind.rawValue,
             "phase": phase.name,
+            "canAutoSwap": canAutoSwap,
+            "autoDownload": autoDownloadUpdates,
+            "installOnQuit": installOnQuit,
+            "dismissedBuild": dismissedBuild,
         ]
         if let lastCheckedAt {
             dict["checkedAt"] = ISO8601DateFormatter().string(from: lastCheckedAt)
         }
         if let release = availableRelease {
             dict["available"] = release.toDict()
+            dict["mandatory"] = release.isMandatory(localBuild: localBuild)
         }
         switch phase {
         case .downloading(_, let progress):
             if let progress { dict["progress"] = progress }
-        case .ready(_, let fileURL):
+        case .ready(_, let fileURL, let autoSwap):
+            dict["autoSwapReady"] = autoSwap
             dict["downloadedPath"] = fileURL.lastPathComponent
         case .failed(let msg):
             dict["error"] = msg

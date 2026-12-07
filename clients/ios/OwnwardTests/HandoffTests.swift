@@ -65,7 +65,9 @@ struct HandoffTests {
     }
 
     @Test func 模型变化选择受支持默认值_旧非法组合不能提交() {
-        #expect(workProviderDefaultEffort("codex", model: "gpt-5.3-codex-spark") == "medium")
+        #expect(workProviderDefaultEffort("codex", model: "gpt-5.3-codex-spark") == "high")
+        #expect(workProviderDefaultEffort("codex", model: "gpt-5.6-sol") == "low")
+        #expect(workProviderDefaultEffort("claude", model: "sonnet") == "")
         #expect(workProviderSelectionIsValid("codex", model: "gpt-5.6-sol", effort: "ultra"))
         #expect(!workProviderSelectionIsValid("codex", model: "gpt-5.6-luna", effort: "ultra"))
         #expect(!workProviderSelectionIsValid("codex", model: "gpt-5.5-pro", effort: "xhigh"))
@@ -111,7 +113,10 @@ struct HandoffTests {
         #expect(agentProvider(decoded) == "codex")
         #expect(decoded.model == "gpt-5.6-sol")
         #expect(decoded.effort == "xhigh")
-        #expect(agentProvider(try state(#"{"backend":"claude"}"#)) == "claude")
+        #expect(sessionIdentityLabel(decoded) == "codex · gpt-5.6-sol · xhigh")
+        let legacy = try state(#"{"backend":"claude"}"#)
+        #expect(agentProvider(legacy) == "claude")
+        #expect(sessionIdentityLabel(legacy) == "claude · 默认模型")
     }
 }
 

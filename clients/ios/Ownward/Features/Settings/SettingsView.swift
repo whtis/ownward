@@ -19,17 +19,13 @@ private let homepageURL = URL(string: "https://whtis.github.io/ownward/")!
 
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(UpdateManager.self) private var updater
     @Environment(\.openURL) private var openURL
     @State private var url = ""
     @State private var token = ""
     @State private var saving = false
     @State private var message: String?
     @State private var messageIsError = false
-    @State private var checking = false
-    @State private var aboutMessage: String?
-    @State private var aboutIsError = false
-    @State private var release: AppRelease?      // 正在弹窗展示的新版本
-    @State private var pending: AppRelease?      // 发现了但按了「以后再说」：行上留提示 + 设置入口红点
     @State private var didLoad = false
     @State private var serverTZ: String?         // /api/state.timezone：今日 / 工作 / 来源的时间都按它
     @State private var langChoice = UILang.choice()
@@ -79,11 +75,11 @@ struct SettingsView: View {
                             Text(updateSubtitle).caption()
                         }
                         Spacer()
-                        if checking { ProgressView().controlSize(.small) }
-                        else if pending != nil { Circle().fill(OW.danger).frame(width: 8, height: 8) }
+                        if updater.phase == .checking { ProgressView().controlSize(.small) }
+                        else if updater.hasUpdate { Circle().fill(OW.accent).frame(width: 8, height: 8) }
                     }
                 }
-                .disabled(checking)
+                .disabled(updater.phase == .checking)
                 aboutLink(tr("源代码", "Source Code"), subtitle: "github.com/whtis/ownward · Apache-2.0", url: repoURL)
                 aboutLink(tr("项目主页", "Homepage"), subtitle: "whtis.github.io/ownward", url: homepageURL)
             } header: {
@@ -119,23 +115,26 @@ struct SettingsView: View {
         .task {
             if let c = settings.client, let s = try? await c.state(), let tz = s.timezone, !tz.isEmpty { serverTZ = tz }
         }
-        .alert(tr("发现新版本", "New Version Available"), isPresented: Binding(get: { release != nil }, set: { if !$0 { dismissRelease() } })) {
-            Button(tr("以后再说", "Later"), role: .cancel) { dismissRelease() }
-            Button(tr("立即更新", "Update Now")) {
-                if let s = release?.url, let u = URL(string: s) { openURL(u) }
-                else { aboutMessage = tr("请通过 TestFlight / Xcode 安装新版本", "Install the new version via TestFlight / Xcode"); aboutIsError = false }
-                release = nil
-            }
-        } message: {
-            if let r = release {
-                Text("\(AppVersion.name) (\(String(AppVersion.build))) → \(r.versionName) (\(String(r.versionCode)))" + (r.notes.isEmpty ? "" : "\n\n\(r.notes)"))
-            }
+    }
+
+    private var aboutMessage: String? {
+        switch updater.phase {
+        case .upToDate: return tr("当前已是最新版本", "You're on the latest version")
+        case .failed(let msg): return msg
+        default: return nil
         }
     }
 
+    private var aboutIsError: Bool {
+        if case .failed = updater.phase { return true }
+        return false
+    }
+
     private var updateSubtitle: String {
-        if checking { return tr("检查中…", "Checking…") }
-        if let p = pending { return tr("可更新至 \(p.versionName) (\(String(p.versionCode)))", "Update available: \(p.versionName) (\(String(p.versionCode)))") }
+        if updater.phase == .checking { return tr("检查中…", "Checking…") }
+        if let rel = updater.release, updater.hasUpdate {
+            return tr("可更新至 \(rel.versionName) (\(String(rel.versionCode)))", "Update available: \(rel.versionName) (\(String(rel.versionCode)))")
+        }
         return tr("检查当前安装的版本是否有更新", "Check whether a newer version is available")
     }
 
@@ -151,12 +150,6 @@ struct SettingsView: View {
                 Image(systemName: "arrow.up.right.square").font(.owBodyS).foregroundStyle(OW.textDim)
             }
         }
-    }
-
-    /// 「以后再说」/ 划掉弹窗：行上保留可更新提示，设置入口亮红点，直到装上新版或再查确认已是最新
-    private func dismissRelease() {
-        if let r = release { pending = r; settings.updateAvailable = true }
-        release = nil
     }
 
     private func save() async {
@@ -175,17 +168,13 @@ struct SettingsView: View {
     }
 
     private func checkUpdate() async {
-        // 已经发现过新版本：直接再弹一次，不用重新联网
-        if let p = pending { release = p; return }
-        guard let client = settings.client else { aboutMessage = tr("请先配置服务器", "Configure the server first"); aboutIsError = false; return }
-        checking = true; aboutMessage = nil
-        defer { checking = false }
-        do {
-            let r = try await client.appRelease()
-            if r.versionCode > AppVersion.build { release = r; Haptics.success() }
-            else { aboutMessage = tr("当前已是最新版本", "You're on the latest version"); aboutIsError = false; pending = nil; settings.updateAvailable = false }
-        } catch {
-            aboutMessage = tr("检查失败：\(error.userMessage)", "Check failed: \(error.userMessage)"); aboutIsError = true
+        if updater.hasUpdate {
+            updater.openSheet()
+            return
         }
+        guard let client = settings.client else { return }
+        await updater.checkManually(client: client)
+        settings.updateAvailable = updater.showMoreBadge
+        if updater.hasUpdate { Haptics.success() }
     }
 }

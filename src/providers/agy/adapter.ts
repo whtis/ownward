@@ -762,7 +762,10 @@ export class AgyRunnerProvider implements RunnerProvider {
     const patch = parseAgySetOptions(input), session = this.sessions.get(command.sessionId);
     if (!session) { withAgyOptions({ access: "standard", extraDirs: [] }, patch); yield this.event(command, "started"); yield this.event(command, "completed"); return; }
     const next = withAgyOptions(session.options, patch);
-    yield* this.reconfigure(command, "set-options", async (target) => { target.options = next; }, false);
+    yield* this.reconfigure(command, "set-options", async (target) => {
+      target.options = next;
+      if (next.effort === undefined) target.appliedEffort = undefined;
+    }, false);
   }
 
   private async *newSession(command: RunnerCommandRecord, input: string): AsyncIterable<EventInput> {

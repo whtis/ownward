@@ -10,12 +10,13 @@ import { postResult } from "./api.ts";
 import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
 import { daemonState, live, loadError } from "./state.ts";
 import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
+import { visibleWorkItems } from "./state/labs.ts";
 import { t } from "./i18n.ts";
 import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
 import { needsYouCount, type WorkItemX } from "./work/list-model.ts";
 import { QuotaBars, startUsage } from "./work/meters.tsx";
 import { toast, toastNow } from "./state/toast.ts";
-import { TextDialog } from "./work/TextDialog.tsx";
+import { textDialog } from "./work/text-state.ts";
 import { MoreMenu } from "./MoreMenu.tsx";
 import { closePicker, openPicker, pickerOpen } from "./new/picker-state.ts";
 import { paneKind } from "./new/route-kinds.ts";
@@ -33,7 +34,9 @@ import { closeDrawer, panelOpen } from "./state/drawer.ts";
 import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
 
 const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
+const UpdatePill = lazyPage<{ slim?: boolean }>(() => import("./UpdatePill.tsx").then((m) => m.UpdatePill), { quiet: true });
 const ImportProgress = lazyPage(() => import("./onboarding/ImportProgress.tsx").then((m) => m.ImportProgress), { quiet: true });
+const TextDialog = lazyPage(() => import("./work/TextDialog.tsx").then((m) => m.TextDialog), { quiet: true });
 
 const WorkPage = lazyPage(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
 const SidebarMatters = lazyPage<{ onNavigate?: () => void }>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
@@ -72,7 +75,7 @@ const SHORT_LABEL: Record<Tab, string> = {
 const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "plugins"];
 const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", notes: "4", plugins: "5", settings: "6" };
 
-const needsYou = () => needsYouCount((workItems.value?.items || []) as WorkItemX[], pendingDecisions.value);
+const needsYou = () => needsYouCount(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value);
 
 function goTab(tab: Tab, after?: () => void) {
   after?.();
@@ -265,6 +268,7 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
       <ImportProgress />
       <SidebarMattersSlot onNavigate={onClose} />
       <div class="nx-sb-foot">
+        <UpdatePill />
         <div class="nx-sb-btm">
           <WideNavRow tab="settings" onNavigate={onClose} />
           <div class="nx-sb-meta">
@@ -318,6 +322,7 @@ function SlimRail({ onExpand }: { onExpand: () => void }) {
         <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" /></svg><span>{t("新建")}</span>
       </button>
       <ActiveEnginePill slim />
+      <UpdatePill slim />
       {slimBtn("settings")}
       <QuotaBars />
       <LiveDot slim />
@@ -431,7 +436,7 @@ export function App() {
       {paletteOpen.value && <LazyPage name="palette" />}
       <NotifyHost />
       <ToastHost />
-      <TextDialog />
+      {textDialog.value && <TextDialog />}
       {pickerOpen.value && <NewPicker />}
       {shortcutsOpen.value && <ShortcutsDialog />}
     </div>

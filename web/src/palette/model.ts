@@ -24,6 +24,7 @@ export function localItems(p: { sections: readonly { id: string; label: string; 
   for (const [tab, name] of PAGES) out.push({ key: `page:${tab}`, group: "page", label: t("去 · {0}", t(name)), hint: t("页面"), target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}) } } });
   out.push({ key: "page:calendar", group: "page", label: t("去 · {0}", t("日历")), hint: t("今日"), target: { route: { ...TODAY_CALENDAR, item: null } } });
   out.push({ key: "page:portfolio", group: "page", label: t("去 · {0}", t("资产总览")), hint: t("插件"), target: { route: { tab: "plugins", item: "portfolio" } } });
+  out.push({ key: "page:insights", group: "page", label: t("去 · {0}", t("运行洞察")), hint: t("插件"), target: { route: { tab: "plugins", item: "insights" } } });
   out.push({ key: "page:sources", group: "page", label: t("去 · {0}", t("消息与外部会话")), hint: t("插件"), target: { route: { tab: "plugins", item: "sources" } } });
   for (const s of p.sections) out.push({ key: `set:${s.id}`, group: "page", label: t("设置 · {0}", t(s.label)), hint: t(s.desc), target: { route: { tab: "settings", item: s.id } } });
   for (const [a, name] of ACTIONS) out.push({ key: `act:${a}`, group: "action", label: t(name), hint: t("动作"), target: { action: a } });

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
+import { labsReady, roomsLabEnabled } from "../state/labs.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
 import { formatTime } from "../time.ts";
@@ -195,8 +196,22 @@ function BlackboardDrawer({ detail, onClose, onOpenTask }: { detail: RoomDetailR
   );
 }
 
+function formatElapsed(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((nowMs - ms) / 1000));
+  if (sec < 60) return t("已运行 {0} 秒", sec);
+  const min = Math.floor(sec / 60);
+  if (min < 60) return t("已运行 {0} 分钟", min);
+  const hr = Math.floor(min / 60);
+  const rem = min % 60;
+  return rem > 0 ? t("已运行 {0} 小时 {1} 分钟", hr, rem) : t("已运行 {0} 小时", hr);
+}
+
 function TimelineItem({ ev, onOpenTask }: { ev: RoomTimelineEventView; onOpenTask: (taskId: string) => void }) {
   const prUrl = safeUrl(ev.meta?.prUrl || "");
+  const renderMarkdown = ev.actor.kind !== "human";
   return (
     <article class="nx-rm-ev" data-kind={ev.type}>
       <RoomAvatar kind={ev.actor.kind} name={ev.actor.name} color={ev.actor.color} />
@@ -207,15 +222,19 @@ function TimelineItem({ ev, onOpenTask }: { ev: RoomTimelineEventView; onOpenTas
           {ev.meta?.toRoleName && <span class="nx-dim">→ @{ev.meta.toRoleName}</span>}
           <span class="mono nx-dim">{formatTime(ev.ts, "short")}</span>
         </div>
-        <div class="nx-rm-ev-text">{ev.text}</div>
-        {(ev.meta?.taskId || ev.meta?.branch || prUrl || ev.meta?.diffStat) && (
+        {renderMarkdown
+          ? <Md text={ev.text} class="nx-doc nx-rm-ev-md" />
+          : <div class="nx-rm-ev-text">{ev.text}</div>}
+        {(ev.meta?.taskId || ev.meta?.branch || prUrl || ev.meta?.diffStat || ev.meta?.truncated) && (
           <div class="nx-rm-ev-meta mono">
             {ev.meta?.branch && <span>{ev.meta.branch}</span>}
             {ev.meta?.commitSha && <span>{ev.meta.commitSha.slice(0, 8)}</span>}
             {ev.meta?.diffStat && <span>{ev.meta.diffStat}</span>}
             {prUrl && <a class="nx-link" href={safeUrl(ev.meta?.prUrl || "")} target="_blank" rel="noopener">{t("打开 PR")}</a>}
             {ev.meta?.taskId && (
-              <button type="button" class="nx-link" onClick={() => onOpenTask(ev.meta!.taskId!)}>{t("看底层会话")}</button>
+              <button type="button" class="nx-link" onClick={() => onOpenTask(ev.meta!.taskId!)}>
+                {ev.meta?.truncated ? t("查看完整答复 →") : t("看底层会话")}
+              </button>
             )}
           </div>
         )}
@@ -229,10 +248,13 @@ function RoomView({ roomId }: { roomId: string }) {
   const [err, setErr] = useState("");
   const [boardOpen, setBoardOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [addRoleId, setAddRoleId] = useState("");
   const [text, setText] = useState("");
   const [targetSeat, setTargetSeat] = useState<RoomSeat | "">("");
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const load = async () => {
     try {
@@ -248,11 +270,15 @@ function RoomView({ roomId }: { roomId: string }) {
   // 借助 workItems SSE 帧实时联动刷新（不新增 SSE 事件名，零破坏移动端契约）
   const boardTick = workItems.value?.generatedAt || "";
   useEffect(() => { if (boardTick) void load(); }, [boardTick]);
+  const anySeatRunning = Boolean(data?.room.status === "running" || data?.room.participants.some((p) => p.status === "running"));
   useEffect(() => {
-    if (data?.room.status !== "running") return;
-    const timer = setInterval(() => void load(), 3000);
+    if (!anySeatRunning) return;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+      void load();
+    }, 3000);
     return () => clearInterval(timer);
-  }, [data?.room.status, roomId]);
+  }, [anySeatRunning, roomId]);
 
   const send = async () => {
     const trimmed = text.trim();
@@ -295,6 +321,39 @@ function RoomView({ roomId }: { roomId: string }) {
     await load();
   };
 
+  const ensureQaSeat = async () => {
+    setBusy(true);
+    const res = await updateRoomSettingsApi(roomId, { ensureQa: true });
+    setBusy(false);
+    if (!res.ok) { toast(res.msg, "bad"); return; }
+    toast(t("已补齐独立 QA 验收席位"), "info");
+    await load();
+    void refreshWork();
+  };
+
+  const addCollaborator = async () => {
+    if (!addRoleId || busy) return;
+    const role = (data?.availableRoles || []).find((r) => r.id === addRoleId);
+    setBusy(true);
+    const res = await updateRoomSettingsApi(roomId, { addRoleId, addSeat: role?.seatHint || "guest" });
+    setBusy(false);
+    if (!res.ok) { toast(res.msg, "bad"); return; }
+    toast(t("已添加协作成员"), "info");
+    setAddRoleId("");
+    await load();
+    void refreshWork();
+  };
+
+  const toggleDoneStatus = async (nextDone: boolean) => {
+    setBusy(true);
+    const res = await updateRoomSettingsApi(roomId, { status: nextDone ? "done" : "waiting_human" });
+    setBusy(false);
+    if (!res.ok) { toast(res.msg, "bad"); return; }
+    toast(nextDone ? t("已标记协作室完成") : t("已重新打开协作室"), "info");
+    await load();
+    void refreshWork();
+  };
+
   if (err && !data) {
     return (
       <section class="nx-item nx-empty">
@@ -309,13 +368,28 @@ function RoomView({ roomId }: { roomId: string }) {
     return <section class="nx-item nx-empty"><div class="nx-empty-inner"><div class="nx-state" data-state="loading">{t("正在载入…")}</div></div></section>;
   }
 
-  const { room, timeline, decisions, capability } = data;
+  const { room, timeline, decisions, capability, blackboard, devGit, availableRoles = [] } = data;
   const stageIdx = room.stage === "done" ? 4 : Math.max(0, STAGES.findIndex((s) => s.key === room.stage));
   const hasSpec = room.participants.some((p) => p.seat === "spec");
   const hasQa = room.participants.some((p) => p.seat === "qa");
   const devSeat = room.participants.find((p) => p.seat === "dev");
-  const canDeliver = !!devSeat?.taskId && capability.isGit && room.status !== "running";
+  const activeParticipant = room.participants.find((p) => p.seat === room.activeSeat)
+    || room.participants.find((p) => p.status === "running");
   const hasPendingDock = decisions.length > 0;
+  const dirtyCount = devGit ? devGit.dirty : (blackboard.devHandoff?.dirtyCount ?? 0);
+  const aheadCount = devGit
+    ? devGit.ahead
+    : (blackboard.devHandoff?.aheadCount !== undefined
+      ? blackboard.devHandoff.aheadCount
+      : (room.stage === "deliver" || room.status === "ready_to_deliver" || Boolean(blackboard.devHandoff?.commitSha && blackboard.devHandoff.commitSha !== blackboard.devHandoff.baseSha) ? 1 : 0));
+  const hasDeliverableCommits = aheadCount > 0 || room.stage === "deliver" || room.status === "ready_to_deliver";
+  const canDeliver = !!devSeat?.taskId && capability.isGit && room.status !== "running" && room.status !== "done";
+  const canStageDeliver = canDeliver && capability.hasStageShip && hasDeliverableCommits && dirtyCount === 0;
+  const canPrDeliver = canDeliver && (hasDeliverableCommits || dirtyCount > 0);
+  const primaryInSubbar = !hasPendingDock && (
+    (canStageDeliver && (room.stage === "deliver" || room.status === "ready_to_deliver"))
+    || (!capability.hasStageShip && canPrDeliver && (room.stage === "deliver" || room.status === "ready_to_deliver"))
+  );
 
   return (
     <section class="nx-rm-wrap" data-room-id={room.id}>
@@ -328,7 +402,7 @@ function RoomView({ roomId }: { roomId: string }) {
             if ((st.key === "spec" && !hasSpec) || (st.key === "verify" && !hasQa)) return null;
             const state = idx < stageIdx ? "done"
               : idx === stageIdx
-                ? (room.status === "running" ? "running" : room.status === "halted" ? "halted" : (hasPendingDock || room.status === "ready_to_deliver") ? "wait" : "pending")
+                ? (room.status === "running" ? "running" : room.status === "halted" ? "halted" : (hasPendingDock || room.status === "ready_to_deliver" || room.status === "waiting_human") ? "wait" : "pending")
                 : "pending";
             return (
               <span key={st.key} class="nx-rm-stage" data-st={state}>
@@ -363,24 +437,60 @@ function RoomView({ roomId }: { roomId: string }) {
             <span class="nx-rm-seat-tag">{seatName(p.seat)}</span>
           </button>
         ))}
+        {!hasQa && room.status !== "done" && (
+          <button type="button" class="nx-btn sm ghost" disabled={busy} data-act="room-ensure-qa" onClick={() => void ensureQaSeat()}>
+            {t("+ 补齐 QA 验收")}
+          </button>
+        )}
         <span class="nx-spacer" />
-        {devSeat?.taskId && hasQa && room.status !== "running" && room.stage === "dev" && (
-          <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void triggerHandoff("qa", t("请对研发当前提交进行只读验收"))}>
+        {devGit && devGit.dirty > 0 && (
+          <span class="nx-chip mono" title={t("研发工作区仍有未提交文件，需先提交后再预发布")}>
+            {t("{0} 未提交", devGit.dirty)}
+          </span>
+        )}
+        {devSeat?.taskId && hasQa && room.status !== "running" && room.status !== "done" && room.stage === "dev" && (
+          <button
+            type="button"
+            class="nx-btn sm"
+            disabled={busy || dirtyCount > 0}
+            title={dirtyCount > 0 ? t("工作区有未提交改动，请先让研发提交后再交独立 QA 验收") : undefined}
+            onClick={() => void triggerHandoff("qa", t("请对研发当前提交进行只读验收"))}
+          >
             {t("转独立 QA 验收")}
           </button>
         )}
-        {canDeliver && capability.hasStageShip && !hasPendingDock && (
-          <button type="button" class="nx-btn sm primary" disabled={busy} data-act="room-ship" onClick={() => void triggerDeliver("stage-ship")}>
+        {canDeliver && capability.hasStageShip && !hasPendingDock && (hasDeliverableCommits || dirtyCount === 0) && (
+          <button
+            type="button"
+            class={`nx-btn sm${primaryInSubbar ? " primary" : ""}`}
+            disabled={busy || !canStageDeliver}
+            data-act="room-ship"
+            title={dirtyCount > 0 ? t("工作区有 {0} 个未提交改动，无法直接预发布", dirtyCount) : !hasDeliverableCommits ? t("当前分支还没有新提交，暂不可预发布") : undefined}
+            onClick={() => void triggerDeliver("stage-ship")}
+          >
             {t("一键预发布上线")}
           </button>
         )}
-        {canDeliver && capability.hasStageShip && (
-          <button type="button" class="nx-btn sm" disabled={busy} data-act="room-stage" onClick={() => void triggerDeliver("stage")}>
+        {canDeliver && capability.hasStageShip && hasDeliverableCommits && (
+          <button
+            type="button"
+            class="nx-btn sm"
+            disabled={busy || !canStageDeliver}
+            data-act="room-stage"
+            title={dirtyCount > 0 ? t("工作区有 {0} 个未提交改动，请先提交", dirtyCount) : undefined}
+            onClick={() => void triggerDeliver("stage")}
+          >
             {t("仅放预发布")}
           </button>
         )}
-        {canDeliver && (
-          <button type="button" class={`nx-btn sm${!capability.hasStageShip && !hasPendingDock ? " primary" : ""}`} disabled={busy} data-act="room-pr" onClick={() => void triggerDeliver("pr")}>
+        {canPrDeliver && (
+          <button
+            type="button"
+            class={`nx-btn sm${!capability.hasStageShip && primaryInSubbar ? " primary" : ""}`}
+            disabled={busy}
+            data-act="room-pr"
+            onClick={() => void triggerDeliver("pr")}
+          >
             {t("提交并开 PR")}
           </button>
         )}
@@ -395,14 +505,50 @@ function RoomView({ roomId }: { roomId: string }) {
             <button type="button" class="nx-btn sm ghost" onClick={() => setSettingsOpen(false)}>{t("收起")}</button>
           </div>
           {capability.hasStageShip && (
-            <label class="nx-rm-toggle">
-              <input type="checkbox" checked={room.autoShipAfterQa} onChange={(e) => void toggleAutoShip((e.target as HTMLInputElement).checked)} />
-              <span>{t("QA 验收全绿后自动执行预发布并上线（默认关闭，改由人工点放行卡）")}</span>
+            <label class="nx-rm-toggle" data-disabled={!hasQa ? "true" : undefined}>
+              <input
+                type="checkbox"
+                checked={room.autoShipAfterQa}
+                disabled={!hasQa}
+                onChange={(e) => void toggleAutoShip((e.target as HTMLInputElement).checked)}
+              />
+              <span>
+                {hasQa
+                  ? t("QA 验收全绿后自动执行预发布并上线（默认关闭，改由人工点放行卡）")
+                  : t("QA 验收全绿后自动执行预发布并上线（需先补齐独立 QA 席位）")}
+              </span>
             </label>
+          )}
+          {availableRoles.length > 0 && (
+            <div class="nx-rm-row">
+              <select
+                class="nx-rm-select nx-rm-select-inline"
+                value={addRoleId}
+                onChange={(e) => setAddRoleId((e.target as HTMLSelectElement).value)}
+                aria-label={t("添加同范围协作者")}
+              >
+                <option value="">{t("添加同范围协作者…")}</option>
+                {availableRoles.map((r) => (
+                  <option key={r.id} value={r.id}>{r.name}（{seatName(r.seatHint)}）</option>
+                ))}
+              </select>
+              <button type="button" class="nx-btn sm" disabled={busy || !addRoleId} data-act="room-add-role" onClick={() => void addCollaborator()}>
+                {t("加入协作室")}
+              </button>
+            </div>
           )}
           <div class="nx-rm-row">
             <span class="nx-dim">{t("自动流转上限 {0} 跳 · QA 打回上限 {1} 轮", room.budget.maxAutoHops, room.budget.maxRejectLoops)}</span>
             <span class="nx-spacer" />
+            <button
+              type="button"
+              class="nx-btn sm"
+              disabled={busy}
+              data-act="room-toggle-done"
+              onClick={() => void toggleDoneStatus(room.status !== "done")}
+            >
+              {room.status === "done" ? t("重新打开") : t("标记已完成")}
+            </button>
             <button
               type="button"
               class="nx-btn sm ghost"
@@ -421,7 +567,7 @@ function RoomView({ roomId }: { roomId: string }) {
         <div class="nx-rm-main">
           <div class="nx-rm-scroll" ref={scrollRef}>
             <div class="nx-rm-inner">
-              {room.status === "halted" && room.lastError && (
+              {(room.status === "halted" || room.status === "waiting_human") && room.lastError && (
                 <div class="nx-rm-banner" data-tone="danger" role="alert">{room.lastError}</div>
               )}
               {room.status === "ready_to_deliver" && !hasPendingDock && (
@@ -429,12 +575,66 @@ function RoomView({ roomId }: { roomId: string }) {
                   <span>{t("研发与验收已就绪，可直接在顶栏一键交付，无需再进底层会话。")}</span>
                 </div>
               )}
+              {room.status === "waiting_human" && !hasPendingDock && (
+                <div class="nx-rm-banner" data-role="guidance">
+                  <span>
+                    {dirtyCount > 0 && aheadCount === 0
+                      ? t("本轮已结束（工作区有 {0} 个未提交改动，尚未形成代码提交）。在下方回复确认方案/继续开发，或标记协作室完成。", dirtyCount)
+                      : hasDeliverableCommits
+                        ? t("本轮已结束并有新提交。你可以在下方继续追问、{0}，或在顶栏执行交付。", hasQa ? t("点击顶栏「转独立 QA 验收」") : t("补齐 QA 验收席位"))
+                        : t("本轮已结束，正在等你下一步指示：可在下方输入框继续对话推进，或标记该协作室完成。")}
+                  </span>
+                  <span class="nx-spacer" />
+                  <button
+                    type="button"
+                    class="nx-btn sm"
+                    onClick={() => textareaRef.current?.focus()}
+                  >
+                    {t("继续指示")}
+                  </button>
+                  {!hasQa && (
+                    <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void ensureQaSeat()}>
+                      {t("补齐 QA 席位")}
+                    </button>
+                  )}
+                  <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void toggleDoneStatus(true)}>
+                    {t("标记完成")}
+                  </button>
+                </div>
+              )}
+              {room.status === "done" && (
+                <div class="nx-rm-banner">
+                  <span>{t("该协作室已收口完成。如需继续推进，可重新打开或直接发送新消息。")}</span>
+                  <span class="nx-spacer" />
+                  <button type="button" class="nx-btn sm ghost" disabled={busy} onClick={() => void toggleDoneStatus(false)}>
+                    {t("重新打开")}
+                  </button>
+                </div>
+              )}
               {timeline.map((ev) => (
                 <TimelineItem key={ev.id} ev={ev} onOpenTask={(tid) => navigate({ item: tid, turn: null })} />
               ))}
-              {room.status === "running" && (
+              {anySeatRunning && (
                 <div class="nx-live-line" data-state="run">
-                  <span class="nx-live-row"><span class="nx-live-dot" aria-hidden="true" /><b>{t("席位执行中")}</b><span class="nx-live-now">{room.participants.find((p) => p.seat === room.activeSeat)?.roleName || ""}</span></span>
+                  <span class="nx-live-row">
+                    <span class="nx-live-dot" aria-hidden="true" />
+                    <b>{t("席位执行中")}</b>
+                    <span class="nx-live-now">{activeParticipant?.roleName || ""}</span>
+                    {activeParticipant?.lastTurnAt && (
+                      <span class="mono nx-dim">{formatElapsed(activeParticipant.lastTurnAt, nowMs)}</span>
+                    )}
+                    <span class="nx-spacer" />
+                    {activeParticipant?.taskId && (
+                      <button
+                        type="button"
+                        class="nx-link"
+                        data-act="open-live-task"
+                        onClick={() => navigate({ item: activeParticipant.taskId!, turn: null })}
+                      >
+                        {t("看实时过程 →")}
+                      </button>
+                    )}
+                  </span>
                 </div>
               )}
             </div>
@@ -462,10 +662,11 @@ function RoomView({ roomId }: { roomId: string }) {
                 ))}
               </div>
               <textarea
+                ref={textareaRef}
                 class="nx-rm-textarea"
                 value={text}
                 disabled={busy}
-                placeholder={t("输入指令或直接 @角色名（Enter 发送，Shift+Enter 换行）")}
+                placeholder={t("输入下一步指令或直接 @角色名（Enter 发送，Shift+Enter 换行）")}
                 onInput={(e) => setText((e.target as HTMLTextAreaElement).value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -477,7 +678,7 @@ function RoomView({ roomId }: { roomId: string }) {
               <div class="nx-rm-composer-ft">
                 <span>{t("支持直接写 @研发 / @验收 / @产品 或按需 @同范围角色名")}</span>
                 <span class="nx-spacer" />
-                <button type="button" class={`nx-btn sm${!hasPendingDock && !canDeliver ? " primary" : ""}`} disabled={busy || !text.trim()} onClick={() => void send()}>
+                <button type="button" class={`nx-btn sm${!hasPendingDock && !primaryInSubbar ? " primary" : ""}`} disabled={busy || !text.trim()} onClick={() => void send()}>
                   {t("发送")}
                 </button>
               </div>
@@ -521,6 +722,13 @@ function NewRoomForm() {
 
   const selectedDev = presets?.devOwners.find((d) => d.id === devRoleId) || null;
   const missingQaScopes = (presets?.qaRoles || []).filter((q) => !q.active).map((q) => q.scope);
+  const selectedScopeHasQa = selectedDev
+    ? (presets?.qaRoles || []).some((q) => q.scope === selectedDev.scope && q.active)
+    : false;
+  const selectedScopeHasSpec = selectedDev
+    ? (presets?.specRoles || []).some((s) => s.scope === selectedDev.scope)
+    : false;
+  const canAutoShipAfterQa = Boolean(selectedDev?.hasStageShip && includeQa && selectedScopeHasQa);
 
   const submit = async (e: Event) => {
     e.preventDefault();
@@ -534,7 +742,7 @@ function NewRoomForm() {
       scope: selectedDev?.scope,
       includeSpec,
       includeQa,
-      autoShipAfterQa: Boolean(selectedDev?.hasStageShip && autoShipAfterQa),
+      autoShipAfterQa: Boolean(canAutoShipAfterQa && autoShipAfterQa),
     });
     setBusy(false);
     if (!res.ok) { toast(res.msg, "bad"); return; }
@@ -588,10 +796,29 @@ function NewRoomForm() {
                 <span>{t("启用独立只读 QA 验收席位")}</span>
               </label>
             </div>
+            {selectedDev && includeQa && !selectedScopeHasQa && (
+              <div class="nx-dim">
+                {t("提示：当前范围尚未初始化独立 QA 验收角色，创建后将先按单研发席位启动；可先点击下方「一键补齐只读 QA 验收角色」。")}
+              </div>
+            )}
+            {selectedDev && includeSpec && !selectedScopeHasSpec && (
+              <div class="nx-dim">
+                {t("提示：当前范围未找到产品/需求角色，将跳过需求席位直接从研发起步。")}
+              </div>
+            )}
             {selectedDev?.hasStageShip && (
-              <label class="nx-rm-toggle">
-                <input type="checkbox" checked={autoShipAfterQa} onChange={(e) => setAutoShipAfterQa((e.target as HTMLInputElement).checked)} />
-                <span>{t("可选：QA 全绿后自动执行预发布并上线（默认关闭，改由人工点放行卡）")}</span>
+              <label class="nx-rm-toggle" data-disabled={!canAutoShipAfterQa ? "true" : undefined}>
+                <input
+                  type="checkbox"
+                  checked={canAutoShipAfterQa && autoShipAfterQa}
+                  disabled={!canAutoShipAfterQa}
+                  onChange={(e) => setAutoShipAfterQa((e.target as HTMLInputElement).checked)}
+                />
+                <span>
+                  {canAutoShipAfterQa
+                    ? t("可选：QA 全绿后自动执行预发布并上线（默认关闭，改由人工点放行卡）")
+                    : t("可选：QA 全绿后自动执行预发布并上线（需先启用并补齐独立 QA 席位）")}
+                </span>
               </label>
             )}
             <div class="nx-rm-row">
@@ -673,7 +900,58 @@ function NewRoomForm() {
   );
 }
 
+function RoomsLabDisabled() {
+  return (
+    <section class="nx-rm" data-lab-disabled="rooms">
+      <header class="nx-rm-hd">
+        <BackButton />
+        <h1 class="nx-rm-title">{t("协作室")}</h1>
+      </header>
+      <div class="nx-rm-body">
+        <div class="nx-rm-col">
+          <div class="nx-rm-form">
+            <b>{t("协作室当前未开启")}</b>
+            <div class="nx-dim">
+              {t("「协作室」属于实验室功能，默认关闭。已有协作室记录仍完整保留，在「设置 → 实验室」开启后即可恢复入口并继续。")}
+            </div>
+            <div class="nx-rm-row">
+              <button
+                type="button"
+                class="nx-btn primary"
+                data-act="goto-labs"
+                onClick={() => navigate({ tab: "settings", item: "labs", field: "/labs/rooms" })}
+              >
+                {t("前往实验室开启")}
+              </button>
+              <button
+                type="button"
+                class="nx-btn"
+                data-act="back-to-work"
+                onClick={() => navigate({ tab: "work", item: "assistant", turn: null })}
+              >
+                {t("返回工作台")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function RoomPane({ itemId }: { itemId: string }) {
+  if (!labsReady()) {
+    return (
+      <section class="nx-rm">
+        <div class="nx-rm-body">
+          <div class="nx-rm-col">
+            <div class="nx-state" data-state="loading">{t("正在读取状态…")}</div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+  if (!roomsLabEnabled()) return <RoomsLabDisabled />;
   if (itemId === "new:room") return <NewRoomForm />;
   const roomId = itemId.startsWith("room:") ? itemId.slice("room:".length) : itemId;
   return <RoomView roomId={roomId} />;

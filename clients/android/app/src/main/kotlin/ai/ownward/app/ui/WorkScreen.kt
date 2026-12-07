@@ -65,6 +65,7 @@ fun WorkScreen(
     var roleFilter by rememberSaveable { mutableStateOf("") }
     var roleMenuOpen by remember { mutableStateOf(false) }
     var expandedSeen by remember { mutableStateOf(setOf<String>()) }
+    var expandedSubtasks by remember { mutableStateOf(mapOf<String, Boolean>()) }
     var askItem by remember { mutableStateOf<ai.ownward.app.data.WorkItem?>(null) }
     var recent by remember { mutableStateOf<List<RecentSession>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
@@ -197,6 +198,8 @@ fun WorkScreen(
                 onMarkSeen = { ids -> scope.launch { work.markSeen(ids) } },
                 highlightId = highlightId?.takeIf { it.isNotEmpty() },
                 searching = q.isNotEmpty(),
+                expandedSubtasks = expandedSubtasks,
+                onToggleSubtasks = { id, open -> expandedSubtasks = expandedSubtasks + (id to open) },
             )
             if (work.payload != null && groups.isEmpty() && work.error == null) item {
                 val emptyMsg = when {

@@ -2,6 +2,7 @@
 // 选完不弹新窗口：中间栏进「草稿态」（地址 item=new:<对象>），输入框就是工作页那个 Composer，发出去才有会话（同旧 web/newsession.js）。
 // ↑↓ 在候选里移动，Enter 选中，Esc 关。
 import { useEffect, useRef, useState } from "preact/hooks";
+import { DialogCloseButton } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { workItems } from "../state/work.ts";
@@ -55,7 +56,7 @@ export function NewPicker() {
     <div class="nx-overlay" onClick={(e) => { if (e.target === e.currentTarget) closePicker(); }}>
       <div class="nx-picker" role="dialog" aria-modal="true" aria-label={t("新建")}>
         <div class="nx-picker-h"><b>{t("新建")}</b><span class="nx-dim">{t("跟谁说")}</span><span class="nx-spacer" />
-          <button type="button" class="nx-icon-btn" aria-label={t("关闭")} onClick={closePicker}>✕</button></div>
+          <DialogCloseButton onClick={closePicker} /></div>
         <input ref={input} class="nx-search" type="search" value={q} placeholder={t("找角色：名字 / 项目")} aria-label={t("搜索联系人")} spellcheck={false} autocomplete="off"
           onInput={(e) => { setQ((e.target as HTMLInputElement).value); setSel(0); }} onKeyDown={onKey} />
         <div class="nx-picker-list" role="listbox" aria-label={t("联系人")}>

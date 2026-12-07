@@ -368,8 +368,8 @@ struct SessionDrawerSheet: View {
                         ForEach(s.lineage) { entry in
                             ForEach(Array(lineageRows(entry).enumerated()), id: \.offset) { _, row in
                                 let mLabel = entry.model?.isEmpty == false ? entry.model! : tr("默认", "default")
-                                let eLabel = entry.effort?.isEmpty == false ? entry.effort! : tr("默认", "default")
-                                Text(tr("\(entry.providerId) · \(row.label) · 模型 \(mLabel) · 深度 \(eLabel)", "\(entry.providerId) · \(row.label) · model \(mLabel) · depth \(eLabel)"))
+                                let effortSuffix = entry.effort?.isEmpty == false ? tr(" · 深度 \(entry.effort!)", " · depth \(entry.effort!)") : ""
+                                Text(tr("\(entry.providerId) · \(row.label) · 模型 \(mLabel)\(effortSuffix)", "\(entry.providerId) · \(row.label) · model \(mLabel)\(effortSuffix)"))
                                     .font(.owLabelS).foregroundStyle(OW.textDim).padding(.top, 8).padding(.bottom, 4)
                                 if let cmd = row.cmd, !cmd.isEmpty {
                                     HStack(spacing: 8) {

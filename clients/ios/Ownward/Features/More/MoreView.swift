@@ -5,9 +5,20 @@ struct MoreView: View {
     let client: OwnwardClient
     let openRoute: (Route) -> Void
     @Environment(AppSettings.self) private var settings
+    @Environment(UpdateManager.self) private var updater
 
     var body: some View {
         List {
+            if updater.showMoreBadge, let rel = updater.release {
+                Section {
+                    UpdateMoreRow(
+                        release: rel,
+                        mandatory: updater.mandatory,
+                        onOpen: { updater.openSheet() },
+                        onDismiss: { updater.dismissCurrent() }
+                    )
+                }
+            }
             Section {
                 moreRow(
                     icon: "person.2",
@@ -42,7 +53,7 @@ struct MoreView: View {
                             HStack(spacing: 6) {
                                 Text(tr("系统设置", "Settings")).font(.owBodyM).foregroundStyle(OW.text)
                                 if settings.updateAvailable {
-                                    Circle().fill(OW.danger).frame(width: 7, height: 7)
+                                    Circle().fill(OW.accent).frame(width: 7, height: 7)
                                 }
                             }
                             Text(tr("服务器连接、语言与版本检查", "Server connection, language & updates"))

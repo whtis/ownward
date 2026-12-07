@@ -8,15 +8,57 @@ SOURCE_ROOT="$(pwd)"; ROOT="${OWNWARD_RELEASE_ROOT:-$SOURCE_ROOT}"; LABEL="${OWN
 FORCE=0; REPAIR=0; [ "${1:-}" = "--force" ] && FORCE=1; if [ "${1:-}" = "--repair" ] && [ "${2:-}" = "CONFIRM_NO_ACTIVE_RUNNER" ]; then REPAIR=1; fi
 [ -n "$BUN" ] && [ -x "$BUN" ] || { msg "❌ No executable bun found (install it: curl -fsSL https://bun.sh/install | bash)" "❌ 找不到可执行 bun"; exit 69; }
 
-AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/${LABEL}.plist"; LOCK="$AGENT_DIR/.${LABEL}.install.lock"
-ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
-DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
-BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
-mkdir -p "$DATA_ROOT/logs" "$AGENT_DIR"; chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs"; touch "$DATA_ROOT/logs/runner-v4.log"; chmod 600 "$DATA_ROOT/logs/runner-v4.log"
-if ! mkdir "$LOCK" 2>/dev/null; then old_pid="$(sed -n 's/^pid=//p' "$LOCK/owner" 2>/dev/null || true)"; [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { msg "❌ Install lock has an invalid owner; refusing to clean it up automatically" "❌ 安装锁 owner 非法，拒绝自动清理" >&2; exit 75; }; if kill -0 "$old_pid" 2>/dev/null; then msg "❌ Another Runner installer is already running (pid=$old_pid)" "❌ Runner 安装器已有实例在运行(pid=${old_pid})" >&2; exit 75; fi; [ "$(find "$LOCK" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" = "$LOCK/owner" ] || { msg "❌ Install lock has unexpected contents; refusing to clean it up automatically" "❌ 安装锁内容异常，拒绝自动清理" >&2; exit 75; }; stale="$AGENT_DIR/.${LABEL}.install.stale.$$.$RANDOM"; mv "$LOCK" "$stale" 2>/dev/null || { msg "❌ The stale install lock was claimed by another installer; please retry" "❌ stale 安装锁已被其他安装器认领，请重试" >&2; exit 75; }; if ! mkdir "$LOCK" 2>/dev/null; then rm -f "$stale/owner"; rmdir "$stale" 2>/dev/null || true; msg "❌ Lost the race for the install lock; please retry" "❌ 安装锁竞争失败，请重试" >&2; exit 75; fi; rm -f "$stale/owner"; rmdir "$stale" 2>/dev/null || { msg "❌ Failed to clean up the stale install lock" "❌ stale 安装锁清理失败" >&2; exit 75; }; fi
-echo "pid=$$" > "$LOCK/owner"; chmod 700 "$LOCK"; chmod 600 "$LOCK/owner"
-TMP_PLIST="$(mktemp "$AGENT_DIR/.${LABEL}.tmp.XXXXXX")"; BACKUP=""; TRANSACTION=0; COMMITTED=0; RESTORING=0; QUIESCED=0; OLD_PID=0; STRICT_EXPECT=0
-REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))' 2>/dev/null||printf 'claude codex')"
+AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/${LABEL}.plist"; LOCK="$AGENT_DIR/.${LABEL}.install.lock"; LOCK_GUARD="$AGENT_DIR/.${LABEL}.install.guard"
+mkdir -p "$AGENT_DIR"
+TMP_PLIST=""; BACKUP=""; TRANSACTION=0; COMMITTED=0; RESTORING=0; QUIESCED=0; OLD_PID=0; STRICT_EXPECT=0; LOCK_HELD=0
+
+# 用内核级 lockf 串行化安装锁的获取、stale 恢复与释放，消除多实例并发恢复时的 ABA 窃锁竞态
+# （此前 A/B 可同时通过 old_pid/find 校验，A 重建新锁后 B 的 mv 按路径把 A 的活锁移走并删掉）。
+acquire_install_lock() {
+  [ ! -L "$LOCK_GUARD" ] || { msg "❌ Install lock guard is a symlink; refusing to continue" "❌ 安装锁守护文件是符号链接，拒绝继续" >&2; exit 75; }
+  local rc=0
+  (umask 077; lockf -k -t 5 "$LOCK_GUARD" /bin/bash -euo pipefail -c '
+    lock="$1" agent_dir="$2" label="$3" my_pid="$4" lang="$5"
+    lmsg() { if [ "$lang" = zh ]; then printf "%s\n" "$2"; else printf "%s\n" "$1"; fi; }
+    if ! mkdir "$lock" 2>/dev/null; then
+      old_pid="$(sed -n "s/^pid=//p" "$lock/owner" 2>/dev/null || true)"
+      [[ "$old_pid" =~ ^[1-9][0-9]*$ ]] || { lmsg "❌ Install lock has an invalid owner; refusing to clean it up automatically" "❌ 安装锁 owner 非法，拒绝自动清理" >&2; exit 75; }
+      if kill -0 "$old_pid" 2>/dev/null; then
+        lmsg "❌ Another Runner installer is already running (pid=$old_pid)" "❌ Runner 安装器已有实例在运行(pid=${old_pid})" >&2
+        exit 75
+      fi
+      [ "$(find "$lock" -mindepth 1 -maxdepth 1 -print 2>/dev/null)" = "$lock/owner" ] || { lmsg "❌ Install lock has unexpected contents; refusing to clean it up automatically" "❌ 安装锁内容异常，拒绝自动清理" >&2; exit 75; }
+      stale="$agent_dir/.${label}.install.stale.${my_pid}.$RANDOM"
+      mv "$lock" "$stale" 2>/dev/null || { lmsg "❌ The stale install lock was claimed by another installer; please retry" "❌ stale 安装锁已被其他安装器认领，请重试" >&2; exit 75; }
+      rm -f "$stale/owner"
+      rmdir "$stale" 2>/dev/null || { lmsg "❌ Failed to clean up the stale install lock" "❌ stale 安装锁清理失败" >&2; exit 75; }
+      mkdir "$lock" 2>/dev/null || { lmsg "❌ Lost the race for the install lock; please retry" "❌ 安装锁竞争失败，请重试" >&2; exit 75; }
+    fi
+    printf "pid=%s\n" "$my_pid" > "$lock/owner"
+    chmod 700 "$lock"
+    chmod 600 "$lock/owner"
+  ' _ "$LOCK" "$AGENT_DIR" "$LABEL" "$$" "$OWNWARD_MSG_LANG") || rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+  LOCK_HELD=1
+}
+release_install_lock() {
+  local owner_pid
+  owner_pid="$(sed -n 's/^pid=//p' "$LOCK/owner" 2>/dev/null || true)"
+  if [ "$LOCK_HELD" = 0 ] && [ "$owner_pid" != "$$" ]; then return 0; fi
+  LOCK_HELD=0
+  if [ ! -L "$LOCK_GUARD" ] && command -v lockf >/dev/null 2>&1; then
+    (umask 077; lockf -k -s -t 5 "$LOCK_GUARD" /bin/bash -c '
+      lock="$1" my_pid="$2"
+      if [ "$(sed -n "s/^pid=//p" "$lock/owner" 2>/dev/null || true)" = "$my_pid" ]; then
+        rm -f "$lock/owner" 2>/dev/null || true
+        rmdir "$lock" 2>/dev/null || true
+      fi
+    ' _ "$LOCK" "$$") 2>/dev/null || true
+  elif [ "$owner_pid" = "$$" ]; then
+    rm -f "$LOCK/owner" 2>/dev/null || true
+    rmdir "$LOCK" 2>/dev/null || true
+  fi
+}
 
 parse_health() { "$BUN" -e 'const x=JSON.parse(process.argv[1]);if(x.ok!==true||!Number.isSafeInteger(x.pid)||x.pid<0||typeof x.draining!=="boolean"||!Array.isArray(x.activeRuns)||x.activeRuns.some(v=>typeof v!=="string")||(x.runnerApiVersion!==undefined&&!Number.isSafeInteger(x.runnerApiVersion))||(x.capabilities!==undefined&&(!Array.isArray(x.capabilities)||x.capabilities.some(v=>typeof v!=="string"))))process.exit(65);console.log(x.activeRuns.length)' "$1"; }
 # REQUIRED_PROVIDERS 来自【新】配置，只能用来验证【重启后】的新 Runner。
@@ -38,13 +80,21 @@ restore_previous() {
   if [ -n "$BACKUP" ] && [ -f "$BACKUP" ]; then mv -f "$BACKUP" "$PLIST"; chmod 600 "$PLIST"; launchctl enable "$DOMAIN/$LABEL" && bootstrap_retry && health_deadline
   else rm -f "$PLIST"; fi
 }
-cleanup() { rm -f "$TMP_PLIST"; [ -z "$BACKUP" ] || rm -f "$BACKUP"; rm -f "$LOCK/owner" 2>/dev/null || true; rmdir "$LOCK" 2>/dev/null || true; }
+cleanup() { [ -z "$TMP_PLIST" ] || rm -f "$TMP_PLIST"; [ -z "$BACKUP" ] || rm -f "$BACKUP"; release_install_lock; }
 on_exit() { local rc=$?; trap - EXIT ERR; trap '' INT TERM; if [ "$rc" -ne 0 ] && [ "$TRANSACTION" = 1 ] && [ "$COMMITTED" = 0 ]; then echo "Runner install failed; restoring previous launchd definition" >&2; if ! restore_previous; then cleanup; echo "❌ previous Runner restore/health failed" >&2; exit 70; fi; fi; if [ "$rc" -ne 0 ] && [ "$QUIESCED" = 1 ]; then resume_existing || { cleanup; echo "❌ failed to resume previous Runner" >&2; exit 70; }; fi; cleanup; exit "$rc"; }
 on_error() { local rc=$?; trap - ERR; exit "$rc"; }
 trap on_exit EXIT
 trap on_error ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+acquire_install_lock
+ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
+DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
+BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
+mkdir -p "$DATA_ROOT/logs"; chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs"; touch "$DATA_ROOT/logs/runner-v4.log"; chmod 600 "$DATA_ROOT/logs/runner-v4.log"
+TMP_PLIST="$(mktemp "$AGENT_DIR/.${LABEL}.tmp.XXXXXX")"
+REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))' 2>/dev/null||printf 'claude codex')"
 
 cp "$ROOT/launchd/ownward-runner.plist.template" "$TMP_PLIST"
 PROGRAM_ARGUMENTS_JSON="$("$BUN" -e 'console.log(JSON.stringify([process.argv[1], "src/runner/entry.ts"]))' "$BUN")"

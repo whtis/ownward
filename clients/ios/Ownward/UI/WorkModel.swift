@@ -58,6 +58,7 @@ struct WorkGroup: Equatable, Sendable, Identifiable {
     let label: String
     let items: [WorkItem]
     let seen: [WorkItem]
+    var childrenByRoot: [String: [WorkItem]] = [:]
     var id: String { key }
 }
 
@@ -77,8 +78,87 @@ func groupWorkItems(_ items: [WorkItem], query: String = "", role: String = "") 
     }
 }
 
-/// 可以「全部标为看过」的：有结论组里没看过的，不含失败（失败一条条看过再标，W8 评审 M4）
-func unseenDone(_ g: WorkGroup) -> [String] { g.items.filter { canQuickMarkSeen($0) }.map(\.id) }
+/// 可以「全部标为看过」的：有结论组里没看过的（含挂在未读父行下的未读子任务），不含失败（失败一条条看过再标，W8 评审 M4）
+func unseenDone(_ g: WorkGroup) -> [String] {
+    let mounted: [WorkItem] = g.key == "done" ? g.items.flatMap { g.childrenByRoot[$0.id] ?? [] } : []
+    return (g.items + mounted).filter { canQuickMarkSeen($0) }.map(\.id)
+}
+
+private func childUrgency(_ it: WorkItem) -> Int {
+    switch groupKey(it) {
+    case "needs-you": return it.seen ? 4 : 0
+    case "running": return 1
+    case "done": return it.seen ? 4 : 2
+    case "pr": return it.seen ? 4 : 3
+    default: return 4
+    }
+}
+
+/// 判断父事项的子任务里是否有活跃/未读/待处理项或当前高亮项（有则列表默认展开子行）
+func hasActiveSubtask(_ children: [WorkItem], selectedId: String? = nil) -> Bool {
+    children.contains { c in
+        if let selectedId, !selectedId.isEmpty, c.id == selectedId { return true }
+        switch groupKey(c) {
+        case "running": return true
+        case "needs-you", "done": return !c.seen
+        default: return false
+        }
+    }
+}
+
+let collabAttentionStates: Set<String> = ["waiting", "failed", "unknown", "missing"]
+
+func collabStateLabel(_ state: String) -> String {
+    switch state {
+    case "running": tr("正在处理", "Running")
+    case "waiting": tr("等待处理", "Waiting")
+    case "reported": tr("已有回报", "Reported")
+    case "ended": tr("本轮已结束", "Turn ended")
+    case "failed": tr("未办成", "Failed")
+    case "unknown": tr("结果待确认", "Status unknown")
+    case "missing": tr("派工待确认", "Dispatch pending")
+    default: state
+    }
+}
+
+func collabPurposeLabel(_ purpose: String) -> String {
+    switch purpose {
+    case "review": tr("独立评审", "Review")
+    case "research": tr("核查", "Research")
+    default: tr("协作", "Work")
+    }
+}
+
+func collabSummaryText(_ view: CollaborationView) -> String {
+    let children = view.nodes.filter { $0.depth > 0 }
+    if children.isEmpty {
+        return [
+            tr("\(String(view.running)) 项在办", "\(String(view.running)) running"),
+            tr("\(String(view.needsAttention)) 项需处理", "\(String(view.needsAttention)) need attention"),
+        ].joined(separator: " · ")
+    }
+    let att = children.filter { collabAttentionStates.contains($0.state) }.count
+    let run = children.filter { $0.state == "running" }.count
+    let rep = children.filter { $0.state == "reported" }.count
+    let ended = children.filter { $0.state == "ended" }.count
+    var parts: [String] = []
+    if att > 0 { parts.append(tr("\(String(att)) 项需处理", "\(String(att)) need attention")) }
+    if run > 0 { parts.append(tr("\(String(run)) 项在办", "\(String(run)) running")) }
+    if rep > 0 { parts.append(tr("\(String(rep)) 项已回报", "\(String(rep)) reported")) }
+    if parts.isEmpty && ended > 0 { parts.append(tr("\(String(ended)) 项已结束", "\(String(ended)) ended")) }
+    return parts.joined(separator: " · ")
+}
+
+func collabQuickNodes(_ view: CollaborationView, selectedTaskId: String) -> [CollaborationNode] {
+    view.nodes.filter { node in
+        guard let tid = node.taskId, !tid.isEmpty else { return false }
+        return tid != selectedTaskId
+    }
+}
+
+func isSafeGithubPrUrl(_ url: String) -> Bool {
+    url.hasPrefix("https://github.com/")
+}
 
 /// 列表行与详情页顶栏的一键「标为已读」判定：有结论且未看过、非失败
 func canQuickMarkSeen(_ it: WorkItem) -> Bool {
@@ -152,36 +232,75 @@ func v4WorkSections(
         case .hand: it.automated != true
         }
     }
-    func foldCollab(_ pool: [WorkItem]) -> [WorkItem] {
-        let ids = Set(pool.map(\.id))
-        return pool.filter { it in
+    let nonNeeds = merged.filter { !isNeedsYou($0) && passQueryRole($0) && passSource($0) }
+    var poolChildren: [String: [WorkItem]] = [:]
+    for it in nonNeeds {
+        guard let rootId = it.collaboration?.rootTaskId, !rootId.isEmpty, rootId != it.id else { continue }
+        poolChildren[rootId, default: []].append(it)
+    }
+    for (rootId, list) in poolChildren {
+        poolChildren[rootId] = list.sorted { a, b in
+            let ua = childUrgency(a), ub = childUrgency(b)
+            if ua != ub { return ua < ub }
+            return a.lastAt > b.lastAt
+        }
+    }
+
+    var placed = Set<String>()
+    func attach(
+        _ parents: [WorkItem],
+        allowChild: (WorkItem) -> Bool = { _ in true },
+        into: inout [String: [WorkItem]]
+    ) {
+        for p in parents {
+            guard let raw = poolChildren[p.id], !raw.isEmpty else { continue }
+            let picked = raw.filter { !placed.contains($0.id) && allowChild($0) }
+            guard !picked.isEmpty else { continue }
+            for c in picked { placed.insert(c.id) }
+            into[p.id] = picked
+        }
+    }
+    func topLevel(_ list: [WorkItem]) -> [WorkItem] {
+        let ids = Set(list.map(\.id))
+        return list.filter { it in
             guard let root = it.collaboration?.rootTaskId else { return true }
             return root == it.id || !ids.contains(root)
         }
     }
 
     var out: [WorkGroup] = []
-    let needs = foldCollab(merged.filter { isNeedsYou($0) && passQueryRole($0) })
+    let needs = merged.filter { isNeedsYou($0) && passQueryRole($0) }
     if !needs.isEmpty {
-        out.append(WorkGroup(key: "needs-you", label: tr("等你", "Waiting for you"), items: needs, seen: []))
+        for it in needs { placed.insert(it.id) }
+        var childrenByRoot: [String: [WorkItem]] = [:]
+        attach(needs, into: &childrenByRoot)
+        out.append(WorkGroup(key: "needs-you", label: tr("等你", "Waiting for you"), items: needs, seen: [], childrenByRoot: childrenByRoot))
     }
 
-    let restPool = foldCollab(merged.filter { !isNeedsYou($0) && passQueryRole($0) && passSource($0) })
     let defs: [(key: String, label: String)] = [
         ("running", tr("在跑", "Running")),
         ("done", tr("有结论", "Concluded")),
         ("pr", "PR"),
     ]
     for d in defs {
-        let list = restPool.filter { it in
+        let bucket = nonNeeds.filter { it in
+            if placed.contains(it.id) { return false }
             let gk = groupKey(it)
             if gk == "needs-you" { return d.key == "done" }
             return gk == d.key
         }
-        let unseen = list.filter { !$0.seen }
-        let seen = list.filter { $0.seen }
-        if !unseen.isEmpty || !seen.isEmpty {
-            out.append(WorkGroup(key: d.key, label: d.label, items: unseen, seen: seen))
+        let unseenTop = topLevel(bucket.filter { !$0.seen })
+        for it in unseenTop { placed.insert(it.id) }
+        var childrenByRoot: [String: [WorkItem]] = [:]
+        attach(unseenTop, into: &childrenByRoot)
+
+        let seenAvail = bucket.filter { $0.seen && !placed.contains($0.id) }
+        let seenTop = topLevel(seenAvail)
+        for it in seenTop { placed.insert(it.id) }
+        attach(seenTop, allowChild: { $0.seen }, into: &childrenByRoot)
+
+        if !unseenTop.isEmpty || !seenTop.isEmpty {
+            out.append(WorkGroup(key: d.key, label: d.label, items: unseenTop, seen: seenTop, childrenByRoot: childrenByRoot))
         }
     }
     return out

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  askText, buildAssistantOriginContext, classifyTaskAssistantOrigin, createThrottle, loadSeenStore, markSeen, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
+  askText, buildAssistantOriginContext, classifyTaskAssistantOrigin, createThrottle, loadSeenStore, markSeen, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
   type ConvoMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
@@ -626,5 +626,44 @@ describe("家族归并（withFamilies）", () => {
     expect(pById["t-adopted"]?.fromAssistant).toBeUndefined();
     expect(pById["t-auto"]?.fromAssistant).toBeUndefined();
     expect(pById["pr:o/r#1"]?.fromAssistant).toBeUndefined();
+  });
+
+  test("协作室投影：waiting_human 未读进 needs-you 且阶段节点为 waiting，标已读后收进 done", () => {
+    const baseRoom = {
+      id: "rm-20261206-fbc818",
+      title: "ownward主动提示更新",
+      goal: "出自动更新方案",
+      scope: "private" as const,
+      project: "internal",
+      repoDir: "/tmp/internal",
+      stage: "dev" as const,
+      status: "waiting_human" as const,
+      deliveryPolicy: "gated" as const,
+      autoShipAfterQa: false,
+      participants: [{ seat: "dev" as const, roleId: "owner-internal", roleName: "ownward Owner", mode: "rw" as const, taskId: "20261206-lj1h", status: "done" as const }],
+      activeSeat: null,
+      budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+      channels: [{ kind: "ownward-web" as const }],
+      createdAt: "2026-12-06T10:03:33.827Z",
+      updatedAt: "2026-12-06T10:08:11.860Z",
+      createdBy: "human" as const,
+      summary: "已输出设计方案",
+    };
+
+    const unread = projectRoomCard(baseRoom, [], 0);
+    expect(unread.column).toBe("needs-you");
+    expect(unread.seen).toBe(false);
+    expect(unread.reason).toBe("等待你继续指示");
+    expect(unread.nodes.find((n) => n.stage === "dev")?.state).toBe("waiting");
+
+    const read = projectRoomCard(baseRoom, [], Date.parse("2026-12-06T10:09:00.000Z"));
+    expect(read.column).toBe("done");
+    expect(read.seen).toBe(true);
+
+    // ready_to_deliver 即使 seenAt 更新也保持 needs-you（待放行不可仅靠已读消掉）
+    const deliver = projectRoomCard({ ...baseRoom, stage: "deliver", status: "ready_to_deliver" }, [], Date.parse("2026-12-06T12:00:00.000Z"));
+    expect(deliver.column).toBe("needs-you");
+    expect(deliver.seen).toBe(false);
+    expect(deliver.nodes.find((n) => n.stage === "deliver")?.state).toBe("waiting");
   });
 });

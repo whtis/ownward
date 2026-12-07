@@ -121,6 +121,11 @@ test("派发草稿单独选模型，派出后回到侧栏的活跃模型", async
   expect([provider.value, model.value, effort.value]).toEqual(["claude", "opus", "high"]);
 
   await act(() => setVal(provider, "codex"));
+  // 切到 codex 自动落到目录声明的真实档位 low，且不含笼统「默认」项
+  expect(effort.value).toBe("low");
+  expect([...effort.options].map((o) => [o.value, o.textContent])).toEqual([
+    ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"], ["ultra", "ultra"],
+  ]);
   await act(() => setVal(model, "gpt-5.6-sol"));
   await act(() => setVal(effort, "medium"));
   calls.length = 0;

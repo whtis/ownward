@@ -25,8 +25,17 @@ const DETAIL = {
   ],
   projectCandidatesMsg: "", autoDecisions: [{ id: "a1", text: "用 bun test", source: "2026-11-03 日报", addedAt: new Date().toISOString() }],
 };
+const CATALOG = {
+  claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+  codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+  codebuddy: { label: "CodeBuddy", source: "cli-help", models: ["hy4std"], efforts: ["minimal", "low", "medium", "high", "xhigh", "max"] },
+  agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" } } },
+  pi: { label: "pi", source: "cli-models", models: ["demo/model"], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: true },
+};
 const reply = (url: string): unknown => {
   const p = url.split("?")[0];
+  if (p === "/api/providers/catalog") return CATALOG;
   if (p === "/api/roles") return { ok: true, roles: url.includes("archived=1") ? [...ROLES, { id: "gone", name: "旧角色", status: "archived", type: "lead", scope: "" }] : ROLES, projectTargets: ["README", "decisions", "operations"], targets: ["principles", "decisions", "backlog"] };
   if (p === "/api/roles/erp") return DETAIL;
   if (p === "/api/roles/arch") return { ...DETAIL, role: { ...ROLES[2], icon: "star", color: "#5b8def", instructions: "跨项目", updatedAt: new Date().toISOString() }, projectCandidates: [], autoDecisions: [] };
@@ -132,13 +141,15 @@ test("编辑表单：引擎 / 模型 / 思考深度三个控件在；换引擎�
   expect([!!engine, !!model, !!effort]).toEqual([true, true, true]);
   // 引擎下拉 = 默认 + 五家（能力表关掉的除外；BUILTIN 默认全开）
   expect([...engine.options].map((o) => o.value)).toEqual(["", "claude", "codex", "codebuddy", "agy", "pi"]);
-  // 未配引擎时档位按 claude 的档位给
+  // 未配引擎时档位按 claude 的档位给（仅空态占位「未指定」，不提供笼统「默认」）
   expect([...effort.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh", "max"]);
-  // 先按 claude 填一个型号，再切到 codex：型号必须被清掉（否则 codex 继承 sonnet 必炸），档位换成 codex 的
+  expect(effort.options[0]?.textContent).toBe("未指定");
+  // 先按 claude 填一个型号，再切到 codex：型号必须被清掉（否则 codex 继承 sonnet 必炸），档位换成 codex 的真实档位（且不保留「默认」）
   await act(async () => { model.value = "sonnet"; model.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
   await act(async () => { engine.value = "codex"; engine.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });
   expect(model.value).toBe("");
-  expect([...effort.options].map((o) => o.value)).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra"]);
+  expect(effort.value).toBe("low");
+  expect([...effort.options].map((o) => o.value)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
   // 选型号 + 档位后保存：POST body 带中性三字段，不带任何 CLI 参数名
   await act(async () => { model.value = "gpt-5.6-sol"; model.dispatchEvent(new Event("input", { bubbles: true })); effort.value = "high"; effort.dispatchEvent(new Event("change", { bubbles: true })); await sleep(10); });
   calls.length = 0;

@@ -323,3 +323,52 @@ test("SSE decision：是当前会话的就立刻拉会话（不等轮询）并�
   expect(calls.some((c) => c.url === "/api/decisions?state=pending")).toBe(true);
   watchSession("");
 });
+
+test("窄屏侧栏 SidebarGroups：展示父事项 ↳ N 切换角标与缩进协作子行，支持展开收起并直达子会话", async () => {
+  const { workItems } = await import("../state/work.ts");
+  const { SidebarGroups } = await import("./SidebarGroups.tsx");
+  const collab = { rootTaskId: "p-live", total: 2, running: 0, needsAttention: 0, reported: 1 };
+  const histCollab = { rootTaskId: "p-hist", total: 2, running: 0, needsAttention: 0, reported: 1 };
+  workItems.value = {
+    items: [
+      item("p-live", "done", { seen: false, headline: "调研多角色协作方案", collaboration: collab }),
+      item("c-live", "done", { seen: false, headline: "设计运行洞察看板方案", who: { roleName: "public Owner", project: "public" }, collaboration: collab }),
+      item("p-hist", "done", { seen: true, headline: "历史主事项", collaboration: histCollab }),
+      item("c-hist", "done", { seen: true, headline: "历史子事项", collaboration: histCollab }),
+    ] as any,
+    columns: { "needs-you": 0, running: 0, done: 4 },
+    generatedAt: "",
+  };
+  const opened: string[] = [];
+  const root = document.createElement("div"); document.body.appendChild(root);
+  await act(() => render(h(SidebarGroups, { item: null, selected: null, onItem: (it: any) => opened.push(it.id) }), root));
+
+  // 待看组里父子均未读：默认展开缩进子行
+  const toggle = root.querySelector<HTMLButtonElement>('.nx-row[data-id="p-live"] [data-act="sub-toggle"]')!;
+  expect(toggle).not.toBeNull();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(toggle.textContent).toContain("1");
+  const childRow = root.querySelector<HTMLElement>('.nx-row-children .nx-row[data-id="c-live"][data-sub="true"]')!;
+  expect(childRow).not.toBeNull();
+
+  // 点击子行触发 onItem；点击 ↳ 1 只收起子行不打开父事项
+  await act(() => childRow.click());
+  expect(opened).toEqual(["c-live"]);
+  await act(() => toggle.click());
+  expect(root.querySelector('.nx-row[data-id="c-live"]')).toBeNull();
+  expect(opened).toEqual(["c-live"]);
+  await act(() => toggle.click());
+  expect(root.querySelector('.nx-row-children .nx-row[data-id="c-live"]')).not.toBeNull();
+
+  // 展开已完成组：历史全已读子任务默认收起，点 ↳ 1 后露出
+  const doneToggle = root.querySelector<HTMLButtonElement>('.nx-grp[data-key="done"] .nx-grp-toggle')!;
+  await act(() => doneToggle.click());
+  expect(root.querySelector('.nx-row[data-id="c-hist"]')).toBeNull();
+  const histSubToggle = root.querySelector<HTMLButtonElement>('.nx-row[data-id="p-hist"] [data-act="sub-toggle"]')!;
+  expect(histSubToggle.getAttribute("aria-expanded")).toBe("false");
+  await act(() => histSubToggle.click());
+  expect(root.querySelector('.nx-row-children .nx-row[data-id="c-hist"]')).not.toBeNull();
+
+  await act(() => render(null, root));
+  root.remove();
+});

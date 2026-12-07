@@ -21,15 +21,15 @@ const official = (now: string) => JSON.stringify({
 const NOW = Date.parse("2026-09-05T12:00:00Z");
 
 describe("codex catalog", () => {
-  test("官方缓存按 priority 排序，隐藏/退役/非法条目剔除，未知深度档位丢弃、默认档回落到首个已知档", () => {
+  test("官方缓存按 priority 排序，隐藏/退役/非法条目剔除，未知深度档位丢弃、默认档不猜测", () => {
     const catalog = parseCodexCatalog(official("2026-09-05T11:00:00Z"), "/x/models_cache.json", NOW);
     expect(catalog.source).toBe("official-cache");
     expect(catalog.fetchedAt).toBe("2026-09-05T11:00:00Z");
     expect(catalog.models.map((m) => m.slug)).toEqual(["gpt-6-astra", "gpt-5.6-sol", "gpt-5.3-codex-spark"]);
     expect(catalog.models[0]).toMatchObject({ displayName: "GPT-6-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "medium", fast: { id: "priority", name: "Fast", description: "2x speed, increased usage" }, contextWindow: 272000 });
     expect(catalog.models[1]).toMatchObject({ defaultEffort: "low", fast: { name: "Fast" } });
-    // 官方新增了 Ownward 白名单不认识的档位：不画进下拉框（Runner protocol 会拒），默认档也不能指向它
-    expect(catalog.models[2]).toMatchObject({ efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "low", fast: null, contextWindow: 128000 });
+    // 官方新增了 Ownward 白名单不认识的档位：不画进下拉框（Runner protocol 会拒），默认档置空而不猜测
+    expect(catalog.models[2]).toMatchObject({ efforts: ["low", "medium", "high", "xhigh"], defaultEffort: undefined, fast: null, contextWindow: 128000 });
   });
 
   test("退役日期未到的型号仍列出", () => {

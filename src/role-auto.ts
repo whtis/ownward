@@ -697,7 +697,7 @@ export async function pickRoleForDispatch(choice: string | undefined, dir: strin
 export const OUTPUT_DELIVERABLE_POLICY = [
   "=== 产出物存放与格式规范 ===",
   "- 与具体代码仓库/项目直接相关的设计、方案、调研或文档：仍按原方式写入对应项目目录（或项目知识库）内的 `.md` 文件。",
-  "- 非项目类产出（通用调研报告、数据对比、复盘简报、专题分析、可视化展示等）：不要丢进 `/tmp` 或仅输出裸 Markdown 文件；默认产出为**自包含的精美 HTML**（内联 CSS/JS、适配手机与桌面端），并调用 Ownward 工具 `publish_share` 落盘到 share 目录获取外部可访问链接，在最终回复中直接附上该分享链接。",
+  "- 非项目类产出（通用调研报告、数据对比、复盘简报、专题分析、可视化展示等）：不要丢进 `/tmp` 或仅输出裸 Markdown 文件；默认产出为**自包含的精美 HTML**（内联 CSS/JS、适配手机与桌面端），并调用 Ownward 工具 `publish_share` 落盘到 share 目录获取分享链接（免登 `/share/link/<token>`，敏感内容设 `visibility: \"auth\"` 生成 `/share/auth/<token>`），在最终回复中直接附上该分享链接并注明可见性（「免登」或「需令牌」）。",
 ].join("\n");
 
 /** 任务首条消息前面的那段角色记忆（信封格式见 role-context.ts） */

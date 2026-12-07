@@ -170,3 +170,28 @@ test("读失败（500 / 不是统计形状）说原因；全 0 说「这 N 天�
   expect(root.querySelector(".nx-use-svg")).toBeNull();
   render(null, root);
 });
+
+test("V4 无了解情况数据时隐藏 0 牌；系统状态分节支持在「运行状态」与「用量统计」间切换并直达运行洞察", async () => {
+  reply = (url) => {
+    if (url.startsWith("/api/stats")) return { status: 200, body: { ...STATS, totals: { ...STATS.totals, consults: 0 } } };
+    if (url.startsWith("/api/schedules")) return { status: 200, body: [] };
+    if (url.startsWith("/api/logs")) return { status: 200, body: { lines: [] } };
+    return { status: 200, body: {} };
+  };
+  const { StatusSection } = await import("./StatusSection.tsx");
+  const { statusSubTab } = await import("./status-tab.ts");
+  statusSubTab.value = "runtime";
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(async () => { render(h(StatusSection, {}), root); await sleep(20); });
+  expect(root.querySelector('[data-status-tab="runtime"]')?.getAttribute("aria-selected")).toBe("true");
+  await click(root.querySelector('[data-status-tab="usage"]'));
+  expect(root.querySelector('[data-status-tab="usage"]')?.getAttribute("aria-selected")).toBe("true");
+  const tileKeys = [...root.querySelectorAll(".nx-use-tile-k")].map(text);
+  expect(tileKeys).not.toContain("了解情况");
+  expect(tileKeys).toContain("token 合计");
+  await click(root.querySelector('[data-act="open-insights"]'));
+  const { route } = await import("../router.ts");
+  expect([route.value.tab, route.value.item]).toEqual(["plugins", "insights"]);
+  render(null, root);
+});

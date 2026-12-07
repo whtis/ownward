@@ -64,7 +64,7 @@ function normalizeModel(raw: unknown, now: number): CodexCatalogModel | null {
   if (Number.isFinite(retirement) && retirement <= now) return null; // 已过退役日：官方已把它换成 upgrade.model
   const levels = Array.isArray(raw.supported_reasoning_levels) ? raw.supported_reasoning_levels : [];
   const efforts = levels.map((l: unknown) => (plain(l) ? l.effort : undefined)).filter(isCodexEffort);
-  const defaultEffort = isCodexEffort(raw.default_reasoning_level) && efforts.includes(raw.default_reasoning_level) ? raw.default_reasoning_level : efforts[0];
+  const defaultEffort = isCodexEffort(raw.default_reasoning_level) && efforts.includes(raw.default_reasoning_level) ? raw.default_reasoning_level : undefined;
   const tiers = Array.isArray(raw.service_tiers) ? raw.service_tiers : [];
   const priority = tiers.find((t: unknown) => plain(t) && t.id === "priority");
   const fast: CodexFastTier | null = plain(priority)

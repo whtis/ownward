@@ -1,5 +1,7 @@
 package ai.ownward.app.ui
 
+import ai.ownward.app.data.CollaborationNode
+import ai.ownward.app.data.CollaborationView
 import ai.ownward.app.data.WorkItem
 
 // 「工作」页的纯逻辑：分组、每行一句状态、角色色、点行去哪、时间。不碰 Compose（WorkModelTest 直接测）。
@@ -55,7 +57,13 @@ fun matchesQuery(it: WorkItem, query: String): Boolean {
     return words.all { w -> hay.contains(w) }
 }
 
-data class WorkGroup(val key: String, val label: String, val items: List<WorkItem>, val seen: List<WorkItem>) {
+data class WorkGroup(
+    val key: String,
+    val label: String,
+    val items: List<WorkItem>,
+    val seen: List<WorkItem>,
+    val childrenByRoot: Map<String, List<WorkItem>> = emptyMap(),
+) {
     val unseen: Int get() = items.size
 }
 
@@ -77,8 +85,74 @@ fun groupWorkItems(items: List<WorkItem>, query: String = "", role: String = "")
 /** 列表行与详情页顶栏的一键「标为已读」判定：有结论且未看过、非失败 */
 fun canQuickMarkSeen(it: WorkItem): Boolean = it.column == "done" && !it.seen && !it.failed && groupKey(it) == "done"
 
-/** 可以「全部标为看过」的：有结论组里没看过的，不含失败（失败一条条看过再标，W8 评审 M4） */
-fun unseenDone(g: WorkGroup): List<String> = g.items.filter { canQuickMarkSeen(it) }.map { it.id }
+/** 可以「全部标为看过」的：有结论组里没看过的（含挂在未读父行下的未读子任务），不含失败（失败一条条看过再标，W8 评审 M4） */
+fun unseenDone(g: WorkGroup): List<String> {
+    val mounted = if (g.key == "done") g.items.flatMap { g.childrenByRoot[it.id].orEmpty() } else emptyList()
+    return (g.items + mounted).filter { canQuickMarkSeen(it) }.map { it.id }
+}
+
+private fun childUrgency(it: WorkItem): Int = when (val gk = groupKey(it)) {
+    "needs-you" -> if (!it.seen) 0 else 4
+    "running" -> 1
+    "done" -> if (!it.seen) 2 else 4
+    "pr" -> if (!it.seen) 3 else 4
+    else -> 4
+}
+
+/** 判断父事项的子任务里是否有活跃/未读/待处理项或当前高亮项（有则列表默认展开子行） */
+fun hasActiveSubtask(children: List<WorkItem>, selectedId: String? = null): Boolean =
+    children.any { c ->
+        if (!selectedId.isNullOrEmpty() && c.id == selectedId) return@any true
+        when (groupKey(c)) {
+            "running" -> true
+            "needs-you", "done" -> !c.seen
+            else -> false
+        }
+    }
+
+val COLLAB_ATTENTION_STATES = setOf("waiting", "failed", "unknown", "missing")
+
+fun collabStateLabel(state: String): String = when (state) {
+    "running" -> tr("正在处理", "Running")
+    "waiting" -> tr("等待处理", "Waiting")
+    "reported" -> tr("已有回报", "Reported")
+    "ended" -> tr("本轮已结束", "Turn ended")
+    "failed" -> tr("未办成", "Failed")
+    "unknown" -> tr("结果待确认", "Status unknown")
+    "missing" -> tr("派工待确认", "Dispatch pending")
+    else -> state
+}
+
+fun collabPurposeLabel(purpose: String): String = when (purpose) {
+    "review" -> tr("独立评审", "Review")
+    "research" -> tr("核查", "Research")
+    else -> tr("协作", "Work")
+}
+
+fun collabSummaryText(view: CollaborationView): String {
+    val children = view.nodes.filter { it.depth > 0 }
+    if (children.isEmpty()) {
+        return listOf(
+            tr("${view.running} 项在办", "${view.running} running"),
+            tr("${view.needsAttention} 项需处理", "${view.needsAttention} need attention"),
+        ).joinToString(" · ")
+    }
+    val att = children.count { it.state in COLLAB_ATTENTION_STATES }
+    val run = children.count { it.state == "running" }
+    val rep = children.count { it.state == "reported" }
+    val ended = children.count { it.state == "ended" }
+    val parts = mutableListOf<String>()
+    if (att > 0) parts += tr("$att 项需处理", "$att need attention")
+    if (run > 0) parts += tr("$run 项在办", "$run running")
+    if (rep > 0) parts += tr("$rep 项已回报", "$rep reported")
+    if (parts.isEmpty() && ended > 0) parts += tr("$ended 项已结束", "$ended ended")
+    return parts.joinToString(" · ")
+}
+
+fun collabQuickNodes(view: CollaborationView, selectedTaskId: String): List<CollaborationNode> =
+    view.nodes.filter { !it.taskId.isNullOrEmpty() && it.taskId != selectedTaskId }
+
+fun isSafeGithubPrUrl(url: String): Boolean = url.startsWith("https://github.com/")
 
 /* ---------------- V4 移动端「事项」合一页规则（与 web/src/work/mobile-model.ts、ios UI/WorkModel.swift 同一张表） ---------------- */
 
@@ -140,32 +214,66 @@ fun v4WorkSections(
         WorkSourceFilter.AUTO -> it.automated
         WorkSourceFilter.HAND -> !it.automated
     }
-    fun foldCollab(pool: List<WorkItem>): List<WorkItem> {
-        val ids = pool.map { it.id }.toSet()
-        return pool.filter { x -> x.collaboration?.rootTaskId.let { root -> root == null || root == x.id || root !in ids } }
+    val nonNeeds = merged.filter { !isNeedsYou(it) && passQueryRole(it) && passSource(it) }
+    val poolChildren = mutableMapOf<String, MutableList<WorkItem>>()
+    for (it in nonNeeds) {
+        val rootId = it.collaboration?.rootTaskId
+        if (rootId.isNullOrEmpty() || rootId == it.id) continue
+        poolChildren.getOrPut(rootId) { mutableListOf() }.add(it)
+    }
+    val byUrgency = compareBy<WorkItem>({ childUrgency(it) }, { -it.lastAt })
+    for (list in poolChildren.values) list.sortWith(byUrgency)
+
+    val placed = HashSet<String>()
+    fun attach(
+        parents: List<WorkItem>,
+        allowChild: (WorkItem) -> Boolean = { true },
+        into: MutableMap<String, List<WorkItem>> = linkedMapOf(),
+    ): MutableMap<String, List<WorkItem>> {
+        for (p in parents) {
+            val raw = poolChildren[p.id] ?: continue
+            val picked = raw.filter { it.id !in placed && allowChild(it) }
+            if (picked.isEmpty()) continue
+            picked.forEach { placed += it.id }
+            into[p.id] = picked
+        }
+        return into
+    }
+    fun topLevel(list: List<WorkItem>): List<WorkItem> {
+        val ids = list.map { it.id }.toSet()
+        return list.filter { x -> x.collaboration?.rootTaskId.let { root -> root == null || root == x.id || root !in ids } }
     }
 
     val out = mutableListOf<WorkGroup>()
-    val needs = foldCollab(merged.filter { isNeedsYou(it) && passQueryRole(it) })
+    val needs = merged.filter { isNeedsYou(it) && passQueryRole(it) }
     if (needs.isNotEmpty()) {
-        out += WorkGroup("needs-you", tr("等你", "Needs you"), needs, emptyList())
+        needs.forEach { placed += it.id }
+        val childrenByRoot = attach(needs)
+        out += WorkGroup("needs-you", tr("等你", "Needs you"), needs, emptyList(), childrenByRoot)
     }
 
-    val restPool = foldCollab(merged.filter { !isNeedsYou(it) && passQueryRole(it) && passSource(it) })
     val defs = listOf(
         "running" to tr("在跑", "Running"),
         "done" to tr("有结论", "Has result"),
         "pr" to "PR",
     )
     for ((key, label) in defs) {
-        val list = restPool.filter {
+        val bucket = nonNeeds.filter {
+            if (it.id in placed) return@filter false
             val gk = groupKey(it)
             if (gk == "needs-you") key == "done" else gk == key
         }
-        val unseen = list.filter { !it.seen }
-        val seen = list.filter { it.seen }
-        if (unseen.isNotEmpty() || seen.isNotEmpty()) {
-            out += WorkGroup(key, label, unseen, seen)
+        val unseenTop = topLevel(bucket.filter { !it.seen })
+        unseenTop.forEach { placed += it.id }
+        val childrenByRoot = attach(unseenTop)
+
+        val seenAvail = bucket.filter { it.seen && it.id !in placed }
+        val seenTop = topLevel(seenAvail)
+        seenTop.forEach { placed += it.id }
+        attach(seenTop, allowChild = { it.seen }, into = childrenByRoot)
+
+        if (unseenTop.isNotEmpty() || seenTop.isNotEmpty()) {
+            out += WorkGroup(key, label, unseenTop, seenTop, childrenByRoot)
         }
     }
     return out

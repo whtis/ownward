@@ -226,7 +226,7 @@ class RunnerEventProjector {
     sessionRepo.bind({ taskId, providerId: session.providerId, nativeRef, ...(session.providerHome ? { providerHome: session.providerHome } : {}), cwd: session.cwd, control: session.control }); bridge.markSessionEvent(session.id, event.at, event.eventId);
     return;
   }
-  if (event.type === "completed" && command && (kind === "add-dir" || kind === "set-access" || kind === "set-options")) { const acceptance = new SessionRunnerBridgeStore(this.dataRoot).list(session.id).find((c) => c.commandId === command.commandId && c.runId === command.runId && c.kind === kind && c.providerId === session.providerId); if (!acceptance) throw new KernelSessionPolicyError("CONTROL_ACCEPTED_MISSING", "Control grant 缺少 Kernel acceptance"); const raw = this.commandJournal.readInput(command), body = raw ? JSON.parse(raw) : {}; if (kind === "add-dir") { if (typeof body.dir !== "string" || !acceptance.authorizedRoots) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "add-dir acceptance 非法"); const actual = validateDirectoryGrant(body.dir, acceptance.authorizedRoots); sessionRepo.updateGrants(session.id, { addDirectory: actual }); } if (kind === "set-access") { const granted = acceptance.authorizedAccess, expected = granted === "workspace" ? (session.providerId !== "codex" ? "standard" : "workspace-write") : session.providerId !== "codex" ? "bypass" : "full-access"; if (!granted || body.access !== expected) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "set-access acceptance 漂移"); sessionRepo.updateGrants(session.id, { access: granted }); } if (kind === "set-options") { const patch = { ...(typeof body.model === "string" ? { model: body.model } : {}), ...(typeof body.effort === "string" ? { effort: body.effort } : {}) }; if (!Object.keys(patch).length) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "set-options acceptance 非法"); try { assertProviderOptions(session.providerId, patch.model ?? session.model, patch.effort ?? session.effort); } catch (error) { throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", `set-options 非法：${error instanceof Error ? error.message : String(error)}`); } sessionRepo.updateOptions(session.id, patch); } }
+  if (event.type === "completed" && command && (kind === "add-dir" || kind === "set-access" || kind === "set-options")) { const acceptance = new SessionRunnerBridgeStore(this.dataRoot).list(session.id).find((c) => c.commandId === command.commandId && c.runId === command.runId && c.kind === kind && c.providerId === session.providerId); if (!acceptance) throw new KernelSessionPolicyError("CONTROL_ACCEPTED_MISSING", "Control grant 缺少 Kernel acceptance"); const raw = this.commandJournal.readInput(command), body = raw ? JSON.parse(raw) : {}; if (kind === "add-dir") { if (typeof body.dir !== "string" || !acceptance.authorizedRoots) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "add-dir acceptance 非法"); const actual = validateDirectoryGrant(body.dir, acceptance.authorizedRoots); sessionRepo.updateGrants(session.id, { addDirectory: actual }); } if (kind === "set-access") { const granted = acceptance.authorizedAccess, expected = granted === "workspace" ? (session.providerId !== "codex" ? "standard" : "workspace-write") : session.providerId !== "codex" ? "bypass" : "full-access"; if (!granted || body.access !== expected) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "set-access acceptance 漂移"); sessionRepo.updateGrants(session.id, { access: granted }); } if (kind === "set-options") { const patch: { model?: string; effort?: string | null } = { ...(typeof body.model === "string" ? { model: body.model } : {}), ...(body.effort === null ? { effort: null } : typeof body.effort === "string" ? { effort: body.effort } : {}) }; if (!Object.keys(patch).length) throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", "set-options acceptance 非法"); const nextEffort = patch.effort === null ? undefined : (patch.effort ?? session.effort); try { assertProviderOptions(session.providerId, patch.model ?? session.model, nextEffort); } catch (error) { throw new KernelSessionPolicyError("CONTROL_GRANT_INVALID", `set-options 非法：${error instanceof Error ? error.message : String(error)}`); } sessionRepo.updateOptions(session.id, patch); } }
   if (!this.accepted.has(event.commandId)) return;
   const common = { schemaVersion: 1 as const, eventId: `runner:${event.eventId}`, at: event.at, commandId: event.commandId, runId: event.runId, taskId, sessionId: event.sessionId, providerId: event.providerId };
   let projected: RunEvent | null = event.type === "dispatching" ? { ...common, type: "run-dispatching" }
@@ -278,8 +278,20 @@ function pendingView(requestId: string | undefined, body: any, at: string): Reco
 /** usage payload 里进 kernel 会话状态 tokens 的键（claude 的 scope/input/output/context/contextWindow + codex 的缓存与推理输出）：其余新字段只进统计台账 */
 const LEGACY_USAGE_KEYS = ["scope", "inputTokens", "outputTokens", "contextTokens", "contextWindow", "cachedInputTokens", "reasoningOutputTokens"] as const;
 export const DEFAULT_MESSAGE_TEXT_LIMIT = 64_000;
+/** 已正常 completed 的轮次里遗留的普通 stderr（如历史 journal 中 Codex 工具路由被策略拒单的 Rust tracing 行）：
+ *  降级为温和 warning 并提炼人可读原因，不再挂大红失败框、带重试按钮或把主助手汇报翻盘成「没办成」。 */
+function formatCompletedStderrWarning(detail: string): string {
+  if (/codex_core::tools::router:/i.test(detail)) {
+    const rejected = detail.match(/rejected:\s*([^"`\\]+)/i)?.[1]?.trim();
+    return rejected
+      ? `⚠️ Codex 工具执行提示（本轮已完成）：部分命令被安全策略拒绝（${rejected}），模型已改用其他方式继续`
+      : "⚠️ Codex 工具执行提示（本轮已完成）：中途有命令被策略拒绝或执行失败，模型已改用其他方式继续";
+  }
+  return `⚠️ stderr 诊断（本轮已完成）：${detail.slice(0, 500)}`;
+}
+
 export class RunnerAgentStateProjector {
-  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
+  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly turnStderr = new Map<string, { msg: DevMsg; detail: string }[]>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
   private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
   constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
     this.messages.push(...structuredClone(initial));
@@ -353,6 +365,16 @@ export class RunnerAgentStateProjector {
           : `⚠️ ${this.progressed.has(event.commandId) ? "这一轮中途退出" : "这一轮没跑起来"}${reason ? `：${reason}` : ""}${exit}`;
         this.messages.push({ role: "system", name: "error", text, ts: event.at });
       }
+      if (event.type === "completed") {
+        const stderrs = this.turnStderr.get(event.commandId);
+        if (stderrs) {
+          for (const entry of stderrs) {
+            entry.msg.name = "warning";
+            entry.msg.text = formatCompletedStderrWarning(entry.detail);
+          }
+        }
+      }
+      this.turnStderr.delete(event.commandId);
       this.progressed.delete(event.commandId);
     }
     else if (["completed", "failed"].includes(event.type) && command?.kind === "approval-response") this.pending = this.pending.filter((p: any) => p.requestId !== command.approvalRequestId);
@@ -492,7 +514,8 @@ export class RunnerAgentStateProjector {
    *  「用户对着死寂的会话不知道撞了限流」是 SELF.md 点名的血泪，投影层不许再吞。 */
   private applyNotice(body: any, at: string, commandId?: string): void {
     if (!body || typeof body !== "object" || typeof body.category !== "string") return;
-    const detail = String(body.message ?? body.error ?? body.result ?? body.tail ?? "").replace(/\s+/g, " ").slice(0, 500);
+    const rawDetail = String(body.message ?? body.error ?? body.result ?? body.tail ?? "").replace(/\s+/g, " ");
+    const detail = rawDetail.slice(0, 500);
     // 空详情的 api_error 是旧 adapter 把未知 status 帧误标出来的（历史 journal 里还躺着一批）——
     // 没有任何可给用户看的内容，渲染出来只会让人以为坏了。真错误（限流/掉登录/带信息的
     // api_error）都有 detail，照常透出
@@ -542,7 +565,13 @@ export class RunnerAgentStateProjector {
         return;
       }
     }
-    this.messages.push({ role: "system", ...(informational ? {} : { name: bgCurrent ? "background" : warning ? "warning" : "error" }), text, ts: at });
+    const msg: DevMsg = { role: "system", ...(informational ? {} : { name: bgCurrent ? "background" : warning ? "warning" : "error" }), text, ts: at };
+    this.messages.push(msg);
+    if (body.category === "stderr" && commandId) {
+      const list = this.turnStderr.get(commandId) ?? [];
+      list.push({ msg, detail: rawDetail.slice(0, 4000) });
+      this.turnStderr.set(commandId, list);
+    }
   }
   state() { return { messages: structuredClone(this.messages), turnEnds: structuredClone(this.turnEnds), turn: this.turn, alive: this.turn === "running", partial: this.partial, pending: structuredClone(this.pending), resume: null, backend: this.session.providerId, providerId: this.session.providerId, control: this.session.control, queued: [], plan: structuredClone(this.plan), tokens: structuredClone(this.tokens), lastActivityAt: this.lastActivityAt, ...(this.turn === "running" && this.turnStartedAt ? { turnStartedAt: this.turnStartedAt } : {}), ...(this.awaitingBackground ? { awaitingBackground: true } : {}), ...(this.commands ? { commands: [...this.commands] } : {}), ...(this.model ? { model: this.model } : {}), ...(this.ctxTokens ? { ctxTokens: this.ctxTokens } : {}), ...(this.ctxWindow ? { ctxWindow: this.ctxWindow } : {}) }; }
 }

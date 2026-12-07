@@ -6,7 +6,7 @@ import { t } from "../i18n.ts";
 import { toast } from "../state/toast.ts";
 import { api, fullRoles, loadFullRoles, loadProjects, roleIcons, scopes } from "./data.ts";
 import { formFromRole, parentOptions, ROLE_COLORS, ROLE_ICON_LABEL, ROLE_ICON_PATHS, ROLE_TEMPLATES, rolePayload, safeColor, scopeLabel, type RoleForm as Form } from "./page-model.ts";
-import { caps, capOf, providerEfforts, providerEnabled, PROVIDERS, refreshCatalog } from "../new/catalog.ts";
+import { caps, capOf, knownDefaultEffort, providerEfforts, providerEnabled, PROVIDERS, refreshCatalog } from "../new/catalog.ts";
 import type { RoleFull } from "./types.ts";
 import { RoleIcon } from "./ui.tsx";
 
@@ -152,18 +152,28 @@ export function RoleForm({ role, initialName, onDone, onCancel }: { role: RoleFu
           <div class="nx-f-label">{t("运行时")}<span class="nx-dim">{t("引擎 / 模型 / 思考深度")}</span></div>
           <div class="nx-f-row">
             <select id="nx-rf-engine" class="nx-select" aria-label={t("引擎")} value={f.engine} onChange={(e) => {
-              // 换引擎 = 换一整套型号与档位，旧的型号留着必然非法：一起清空回到默认
+              // 换引擎 = 换一整套型号与档位，旧的型号留着必然非法：一起清空并切到目标引擎已声明的真实档位
               const v = (e.target as HTMLSelectElement).value;
-              set({ engine: v, model: "", effort: "" });
+              set({ engine: v, model: "", effort: v ? knownDefaultEffort(caps.value, v, "") : "" });
             }}>
               <option value="">{t("默认引擎")}</option>
               {engineOptions.map((id) => <option key={id} value={id}>{capOf(caps.value, id).label}</option>)}
             </select>
             <input id="nx-rf-model" class="nx-search mono" list="nx-rf-models" value={f.model} spellcheck={false} autocomplete="off"
-              aria-label={t("模型")} placeholder={t("模型（留空用该引擎的默认）")} onInput={(e) => set({ model: (e.target as HTMLInputElement).value })} />
+              aria-label={t("模型")} placeholder={t("模型（留空用该引擎的默认）")} onInput={(e) => {
+                const nextModel = (e.target as HTMLInputElement).value;
+                const activeEng = f.engine || "claude";
+                const nextEffs = providerEfforts(caps.value, activeEng, nextModel);
+                const nextEffort = nextEffs.length > 0
+                  ? (f.effort && nextEffs.includes(f.effort) ? f.effort : (f.engine || f.effort ? knownDefaultEffort(caps.value, activeEng, nextModel) : ""))
+                  : f.effort;
+                set({ model: nextModel, effort: nextEffort });
+              }} />
             <datalist id="nx-rf-models">{modelsFor.map((m) => <option key={m} value={m} />)}</datalist>
-            <select id="nx-rf-effort" class="nx-select" aria-label={t("思考深度")} value={f.effort} onChange={(e) => set({ effort: (e.target as HTMLSelectElement).value })}>
-              <option value="">{t("默认")}</option>
+            <select id="nx-rf-effort" class="nx-select" aria-label={t("思考深度")} disabled={!effortsFor.length} value={f.effort} onChange={(e) => set({ effort: (e.target as HTMLSelectElement).value })}>
+              {!effortsFor.length ? <option value="">{t("无档位")}</option>
+                : (!f.engine || !f.effort) ? <option value="" disabled={!!f.engine}>{t("未指定")}</option> : null}
+              {f.effort && !effortsFor.includes(f.effort) && <option value={f.effort}>{f.effort}</option>}
               {effortsFor.map((x) => <option key={x} value={x}>{x}</option>)}
             </select>
           </div>

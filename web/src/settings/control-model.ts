@@ -48,7 +48,7 @@ const GROUP_NAMES: Record<string, string> = {
   staging: "预制回复草稿", support: "排查助手", proactive: "主动建议", watchdog: "卡住巡检", roles: "角色",
   autoApprove: "自动放行", release: "上线", prerelease: "预发布", connectors: "连接器", targets: "仓位目标", rules: "风控规则", layers: "分层", monitor: "盘中监控",
   "claude-code": "Claude Code", codex: "Codex", codebuddy: "CodeBuddy", agy: "Antigravity", pi: "pi", activeEngine: "当前活跃引擎",
-  share: "外部分享", gitHygiene: "Git 清理提醒",
+  share: "外部分享", gitHygiene: "Git 清理提醒", labs: "实验室",
 };
 /** 按整段 key 的分组名：同一个末段在不同父节点下意思不同（chat/providers 是对话可选的模型，不是 Provider 开关） */
 const GROUP_KEY_NAMES: Record<string, string> = { "chat/providers": "对话可选模型", "assistant/lark": "飞书私聊转给主助手" };
@@ -132,7 +132,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/vault/autoSync": "自动 git 同步",
   "/vault/projectRoutes": "项目口径（哪类工作归哪个项目）",
   "/share/root": "外部分享 HTML 目录",
-  "/share/defaultVisibility": "分享链接默认访问方式（link 免登 / auth 需登录）",
+  "/share/defaultVisibility": "分享链接默认访问方式（免登 / 需令牌）",
   "/share/defaultExpireDays": "分享链接默认有效天数（0 永久）",
   "/gitHygiene/enabled": "启用 Git 清理提醒",
   "/gitHygiene/schedule": "Git 清理提醒时间（HH:MM）",
@@ -226,6 +226,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/strategy/positionsCmd": "持仓命令",
   "/strategy/scanTimes": "扫描时点",
   "/strategy/monitor/dropPct": "盘中跌幅提醒（%）",
+  "/labs/rooms": "启用协作室（实验室）",
 };
 export const groupLabel = (key: string) => { const seg = key.split("/").pop()!; return GROUP_KEY_NAMES[key] || GROUP_NAMES[seg] || seg; };
 /** 扩展开关的 pointer 里带扩展 id（/verticals/<id>/enabled），表里写不全：按 id 现拼「启用扩展 <id>」，多装几个扩展也不重名 */
@@ -319,6 +320,7 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"]],
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
+  defaultVisibility: [["link", "免登（/share/link/…）"], ["auth", "需令牌（/share/auth/…）"]],
 };
 /** 只能从固定几项里多选的数组字段：一项一个勾选框（按完整 pointer） */
 export const MULTI_OPTIONS: Record<string, [string, string][]> = {};
@@ -331,5 +333,23 @@ export function toggleMulti(pointer: string, list: readonly unknown[], value: st
 }
 export const TZ_LIST = ["Asia/Shanghai", "Asia/Hong_Kong", "Asia/Tokyo", "Asia/Singapore", "America/New_York", "America/Los_Angeles", "Europe/London", "UTC"];
 
+const CONFIRMATION_LABELS: Record<string, string> = {
+  "dashboard-origin-change": "修改工作台监听范围或端口（需重启服务生效）",
+  "command-execution": "修改外部命令或启动参数（影响引擎执行）",
+  "full-access": "允许完整访问权限（放开工作区目录限制）",
+};
+export function confirmationLabel(code: string, tr: (k: string) => string): string {
+  return CONFIRMATION_LABELS[code] ? tr(CONFIRMATION_LABELS[code]!) : code;
+}
+
+/** 审阅变更对比值：空串 / undefined / null 显式标出，避免出现裸「→ 新值」；布尔值与设置控件一致。 */
+export function diffValue(v: unknown, tr: (k: string) => string): { text: string; empty?: boolean } {
+  if (v === undefined || v === null || v === "") return { text: tr("（空）"), empty: true };
+  if (typeof v === "boolean") return { text: v ? tr("已开启") : tr("已关闭") };
+  if (typeof v === "string") return { text: v };
+  if (Array.isArray(v) && v.length === 0) return { text: "[]", empty: true };
+  return { text: JSON.stringify(v) };
+}
+
 /** 显示用：值转成一行字 */
-export const jsonText = (v: unknown) => (typeof v === "string" ? v : v === undefined ? "（无）" : JSON.stringify(v));
+export const jsonText = (v: unknown) => (typeof v === "string" ? (v === "" ? "（空）" : v) : v === undefined || v === null ? "（空）" : JSON.stringify(v));

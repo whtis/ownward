@@ -53,12 +53,12 @@
 | `approval.precheck` | 关 / `codex` / `45` | Codex 预审：`{enabled, engine, timeoutSec}`，请求到人之前先让 Codex 判一次风险，结果进坞的「为什么问你」。引擎目前只认 `codex`，超时 1–600 秒 |
 | `approval.mobileQuickAllow` | `true` | 手机胶囊「允许一次」：只对策略判「问」且非高危（`rememberLimit = any`）的请求开放；`false` 时胶囊只给「看」。网页端 `capsuleFor()`（`web/src/work/list-model.ts`）读 `/api/state.approval` |
 | `approval.oneAtATime` | `true` | 请求坞同一件事同时只显示一个待处理请求，其余排队；`false` 时同一件事的请求一起列出 |
-| `share` | `~/.ownward/share` / `link` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，生成不可猜测的高熵链接 `https://<workbenchUrl>/share/<token>`；HTML 强制加无 `allow-same-origin` 的沙箱 CSP 隔离同源 Cookie；`defaultVisibility` 可选 `link`（免登随机链接）或 `auth`（需登录令牌）；`defaultExpireDays` 为 0 表示永久，支持工作台 `DELETE /api/shares/:token` 手动撤销 |
+| `share` | `~/.ownward/share` / `link` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，按可见性生成不可猜测的高熵链接——免登为 `https://<workbenchUrl>/share/link/<token>`，需令牌为 `https://<workbenchUrl>/share/auth/<token>`（向下兼容既有旧链接 `/share/<token>` 及其子路径）；严格按记录真实 `visibility` 鉴权（`auth` 分享即使手工拼成 `/share/link/<token>` 也强制返回 401 受限提示，鉴权通过后或 `link` 误拼 `/share/auth/` 时 302 规范化跳转）；目录型静态站点自动补末尾斜杠重定向并保留无 `allow-same-origin` 的沙箱 CSP 隔离同源 Cookie；`defaultVisibility` 可选 `link`（免登）或 `auth`（需令牌）；`defaultExpireDays` 为 0 表示永久，支持 `GET /api/shares` 查询与工作台 `DELETE /api/shares/:token` 手动撤销 |
 | `gitHygiene` | 开 / 每日 `23:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；按状态指纹去重冷却（默认 3 天），含 P1 时自动生成 Share HTML 清单并经飞书卡片（`quietExempt` 不受 23:00 静默时段误吞）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
 | `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
 | `activeEngine` | 跟随默认 | Web 侧栏底部选择全局默认引擎、模型及思考深度。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
-| `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「AI 引擎 → 派发默认值」可编辑，描述留空=开「待命会话」进会话再说。model/effort 留空 = 跟随各 CLI 自己的配置（Claude 读 `~/.claude/settings.json`，Codex 读 `~/.codex/config.toml` 顶层 `model`），弹窗「默认」会标出落到哪个 |
+| `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「AI 引擎 → 派发默认值」可编辑，描述留空=开「待命会话」进会话再说。思考深度不再提供笼统的「默认」档位，各入口直接展示与保存引擎/模型声明的真实档位标识（兼容旧配置中留空的 `effort`，未声明时不猜测） |
 | `chat.codexEffort` | `""` | 对话 tab 的 Codex 默认思考深度；留空跟随引擎，合法值由所选模型决定 |
 | `engine.autoCompact` | `true` | 引擎会话上下文超阈值自动 /compact |
 | `staging.*` | off | 行动项预处理（草稿/Review 简报）：静置后单任务调度、日预算硬限、人工终审 |
@@ -201,7 +201,7 @@ GitHub 侧是 repo secrets `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD 
 - 状态与队列都在 `data/`（gitignored，或通过 `OWNWARD_DATA_ROOT` 指向外部数据根）：`state.json`、`queue.jsonl`、`events/`、`tasks/`、`runner/`
 - 自演进：`own evolve "<需求>"` 派 agent 在隔离 worktree 改 Ownward 自己 → verify → 人工审阅后上线
 
-预发布通过后，`promote` 会等待生产 Runner 空闲。若由生产 Runner 中的任务发起，系统把升级移交给独立的 `ai.ownward.staging.promote` launchd 任务，避免在原进程中等待自身退出。安装完成后自动停止 `:4519`。
+预发布通过后，`promote` 会等待生产 Runner 空闲。若由生产 Runner 或生产 daemon 进程树内直接发起，系统把升级移交给独立的 `ai.ownward.staging.promote` launchd 任务，避免等待自身退出或被 `bootout` 误杀。工作台交付卡触发的 `stage` / `stage --ship` 在 macOS 上会通过独立 `ai.ownward.delivery.*` launchd 一次性任务执行，退出码原子落盘并由重启后的 daemon 自动回写状态与协作室时间线。安装完成后自动停止 `:4519`。
 
 ## 多分支并发发布
 

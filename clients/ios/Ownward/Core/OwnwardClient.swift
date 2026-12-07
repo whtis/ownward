@@ -531,9 +531,49 @@ final class OwnwardClient: Sendable {
     }
     func fsDirs(path: String? = nil) async throws -> FsDirListing { try await get(Self.fsDirsPath(path)) }
 
-    // MARK: - 应用自更新
+    // MARK: - 应用自更新（并发查公开 Pages 与 daemon /api/app/ios，按更高 versionCode 择优）
 
-    func appRelease() async throws -> AppRelease { try await get("/api/app/ios") }
+    private static let publicIOSReleaseURL = URL(string: "https://whtis.github.io/ownward/ios.json")!
+
+    func appRelease() async throws -> AppRelease {
+        async let daemonTask: Result<AppRelease, Error> = {
+            do { return .success(try await self.get("/api/app/ios")) }
+            catch { return .failure(error) }
+        }()
+        async let publicTask: AppRelease? = {
+            var req = URLRequest(url: Self.publicIOSReleaseURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await self.session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let parsed = try? JSONDecoder().decode(AppRelease.self, from: data),
+                  parsed.ok, parsed.versionCode > 0, !parsed.versionName.isEmpty else {
+                return nil
+            }
+            return parsed
+        }()
+
+        let (daemonRes, pub) = await (daemonTask, publicTask)
+        let srv = try? daemonRes.get()
+        let validSrv = (srv?.ok == true && (srv?.versionCode ?? 0) > 0 && !(srv?.versionName.isEmpty ?? true)) ? srv : nil
+
+        if let pub, let validSrv {
+            if validSrv.versionCode > pub.versionCode { return validSrv }
+            if pub.versionCode > validSrv.versionCode { return pub }
+            return AppRelease(
+                ok: true,
+                versionName: pub.versionName,
+                versionCode: pub.versionCode,
+                notes: pub.notes.isEmpty ? validSrv.notes : pub.notes,
+                url: (pub.url?.isEmpty == false) ? pub.url : validSrv.url,
+                forceUpdate: pub.forceUpdate || validSrv.forceUpdate,
+                force_update: pub.force_update || validSrv.force_update,
+                minRequiredBuild: max(pub.minRequiredBuild, validSrv.minRequiredBuild)
+            )
+        }
+        if let validSrv { return validSrv }
+        if let pub { return pub }
+        return try daemonRes.get()
+    }
 
     // MARK: - 带鉴权的图片
 

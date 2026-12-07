@@ -4,7 +4,7 @@ import { ApiError, connectEvents, getJSON, postJSON, type LiveStatus } from "./a
 import { lang, locale } from "./i18n.ts";
 import { configureTime } from "./time.ts";
 import { refreshWork, setWorkItems } from "./state/work.ts";
-import { onDecisionEvent } from "./state/decisions.ts";
+import { onDecisionEvent, refreshPending } from "./state/decisions.ts";
 import type { OnboardingJob } from "./onboarding/OnboardingCard.tsx";
 import { approvalPolicy, type ApprovalPolicyState } from "./state/approval-policy.ts";
 import { setAssistantName } from "./state/assistant-name.ts";
@@ -23,6 +23,8 @@ export type DaemonState = {
   /** 主助手的显示名（config assistant.name）。老 daemon 没有 → Ownward */
   assistantName?: string;
   activeEngine?: { provider: string; model: string; effort: string };
+  /** 实验室功能开关（config.labs，默认关闭）。老 daemon 没有 → 全关 */
+  labs?: Record<string, boolean>;
   [k: string]: unknown;
 };
 export type Task = { id: string; status?: string; title?: string; task?: string; ccSessionId?: string; [k: string]: unknown };
@@ -51,10 +53,17 @@ export const loadError = signal<ApiError | null>(null);
 configureTime({ locale });
 
 function setState(s: DaemonState) {
+  const prevLabs = JSON.stringify(daemonState.value?.labs ?? null);
+  const nextLabs = JSON.stringify(s.labs ?? null);
+  const hadPrev = daemonState.value !== null;
   daemonState.value = s;
   configureTime({ timeZone: s.timezone ?? null });
   approvalPolicy.value = s.approval ?? null;
   setAssistantName(s.assistantName);
+  if (hadPrev && prevLabs !== nextLabs) {
+    void refreshWork();
+    void refreshPending();
+  }
 }
 
 let started = false;

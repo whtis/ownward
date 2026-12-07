@@ -4,6 +4,7 @@
 // 只压 Ownward 持有输入权、空闲（没在跑、没排队、没审批）的。
 import { cfg, log } from "./util.ts";
 import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
+import { appendCompactEvent } from "./insights/mcp-log.ts";
 
 export interface CompactConf { enabled: boolean; atTokens: number }
 export function compactConfig(raw: any): CompactConf {
@@ -65,6 +66,7 @@ export async function sweepCompaction(io?: { state(t: WorkTask): Promise<Compact
       try {
         await real.compact(t, `compact:${t.id}:${now}`);
         updateTask(t.id, { lastCompactCtx: s.ctxTokens });
+        appendCompactEvent({ at: new Date(now).toISOString(), taskId: t.id, ctxTokens: s.ctxTokens ?? 0, source: "auto" });
         n++;
         log(`compact [${t.id}] 上下文 ${s.ctxTokens} ≥ ${conf.atTokens}，已发 /compact`);
       }

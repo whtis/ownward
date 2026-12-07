@@ -3,6 +3,7 @@ import { useEffect } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { route } from "../router.ts";
 import { groupMode, listFilter, recent, setFilter, setGroupMode, refreshRecent, workError, workItems, workStale } from "../state/work.ts";
+import { visibleWorkItems } from "../state/labs.ts";
 import { pendingDecisions } from "../state/decisions.ts";
 import { ExtraSections } from "../observe/AllList.tsx";
 import { Entries } from "../MoreMenu.tsx";
@@ -14,7 +15,7 @@ import { refreshAllExtras } from "../observe/store.ts";
 
 export function List() {
   const data = workItems.value, f = listFilter.value, sel = route.value.item, mode = groupMode.value === "project" ? "project" : "status";
-  const board = (data?.items || []) as WorkItemX[];
+  const board = visibleWorkItems(data?.items as WorkItemX[] | undefined);
   // 含更早的：看板只收最近 3 天，打开「含更早」（或有搜索词）就把没上看板的会话也并进来，同一套分组
   const searching = !!f.query.trim();
   const history = f.mode === "all" || searching;

@@ -11,6 +11,7 @@ import { paneKind } from "../new/route-kinds.ts";
 import { isArchivedNow } from "../role-workspace/store.ts";
 import { navigate, route, WORK_SIDEBAR } from "../router.ts";
 import { firstPendingFor } from "../state/decisions.ts";
+import { roomsLabEnabled, visibleWorkItems } from "../state/labs.ts";
 import { selectedItem } from "../state/selected.ts";
 import {
   closePeek,
@@ -73,12 +74,14 @@ function shortAge(lastAt: number | undefined): string {
 export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
   const mode = groupMode.value;
-  const board = (workItems.value?.items || []) as WorkItemX[];
+  const roomsOn = roomsLabEnabled();
+  const board = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined);
   useEffect(() => {
     if (r.tab === "work" && r.item?.startsWith("cc:")) setGroupMode("observe");
   }, [r.tab, r.item]);
-  const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:") || r.item.startsWith("room:")) ? r.item : null;
-  const selected = currentId ? (selectedItem.value as WorkItemX | null) : null;
+  const currentId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:") || (roomsOn && r.item.startsWith("room:"))) ? r.item : null;
+  const rawSelected = currentId ? (selectedItem.value as WorkItemX | null) : null;
+  const selected = rawSelected && !roomsOn && rawSelected.room ? null : rawSelected;
 
   const [limits, setLimits] = useState<Record<string, number>>({});
   const [subOpen, setSubOpen] = useState<Record<string, boolean>>({});

@@ -86,21 +86,22 @@ test("搜「卡住」：跨分节找出 /watchdog/enabled，按分节分组，�
   render(null, root);
 });
 
-test("搜不到：写「没有匹配的设置项」；Esc 清空回到原分节；命中分节名（审批）给跳转入口", async () => {
+test("搜不到：写「没有匹配的设置项」；Esc 清空回到原分节；旧 item=usage 落到「系统状态」且搜 usage 命中该节", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const { navigate } = await import("../router.ts");
   navigate({ tab: "settings", item: "usage" });
   const root = await mount(h(SettingsPage, {}));
   await until(() => root.querySelector(".nx-set-search-in"));
+  await until(() => location.search === "?tab=settings&item=status");
   const i = await search(root, "zzzz没有这一项");
   await until(() => root.querySelector('.nx-state[data-state="empty"]'));
   expect(root.querySelector('.nx-state[data-state="empty"]')?.textContent).toBe("没有匹配的设置项");
   await act(async () => { i.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(10); });
   expect(i.value).toBe("");
-  expect(root.querySelector("#nx-set-title")?.textContent).toBe("用量");
-  await search(root, "usage");
-  await until(() => root.querySelector('.nx-set-hit[data-section="usage"]'));
-  expect(root.querySelector('.nx-set-hit[data-section="usage"]')?.getAttribute("data-only-name")).toBe("true");
+  expect(root.querySelector("#nx-set-title")?.textContent).toBe("系统状态");
+  await search(root, "用量");
+  await until(() => root.querySelector('.nx-set-hit[data-section="status"]'));
+  expect(root.querySelector('.nx-set-hit[data-section="status"]')?.getAttribute("data-only-name")).toBe("true");
   // 审批策略由「审批」节自己画：搜得到，给定位链接（不就地改）
   await search(root, "高危命令");
   await until(() => root.querySelector('.nx-set-hit[data-section="approvals"] .nx-set-hit-jump'));

@@ -24,6 +24,7 @@ _STAGE_DEV_OVERRIDE="${OWNWARD_STAGE_DEV_ROOT:-}"
 _STAGE_PORT_OVERRIDE="${OWNWARD_STAGE_PORT:-}"
 _STAGE_LOCK_WAIT_OVERRIDE="${OWNWARD_STAGE_LOCK_WAIT_SEC:-}"
 _STAGE_BUN_OVERRIDE="${OWNWARD_BUN:-}"
+_STAGE_DAEMON_LABEL_OVERRIDE="${OWNWARD_DAEMON_LABEL:-}"
 # 清空继承自生产 daemon/Runner 的 OWNWARD_* 环境变量，防止 dev 进程误读生产目录与配置
 for stage_var in ${!OWNWARD_@}; do unset "$stage_var"; done
 
@@ -36,6 +37,7 @@ STAGE_LOCK_WAIT_SEC="${_STAGE_LOCK_WAIT_OVERRIDE:-900}"
 PORT="${_STAGE_PORT_OVERRIDE:-4519}"
 URL="http://127.0.0.1:$PORT"
 BUN="${_STAGE_BUN_OVERRIDE:-$(command -v bun || echo /opt/homebrew/bin/bun)}"
+PROD_DAEMON_LABEL="${_STAGE_DAEMON_LABEL_OVERRIDE:-ai.ownward.v4.daemon}"
 STAGE_BUILD_IDENTITY=""
 
 say()  { printf "\n== %s\n" "$1"; }
@@ -115,8 +117,21 @@ acquire_stage_lock() {
 # 同步 dev 分支并按策略合入目标 ref：
 # - 若传了 reset_dev=1，或当前 dev 已全部合入生产 master（无未发布残留），先将 dev 对齐到最新 master；
 # - 否则保留 dev 上的待发布改动（集成列车），先同步最新 master，再合并新 ref。
+conflict_files_hint() {
+  local files count shown
+  files="$(git -C "$DEV" diff --name-only --diff-filter=U 2>/dev/null | sed '/^$/d')"
+  [ -n "$files" ] || return 0
+  count="$(printf '%s\n' "$files" | wc -l | tr -d ' ')"
+  shown="$(printf '%s\n' "$files" | head -n 5 | paste -sd ', ' -)"
+  if [ "$count" -gt 5 ]; then
+    printf '（冲突文件：%s 等 %s 个）' "$shown" "$count"
+  else
+    printf '（冲突文件：%s）' "$shown"
+  fi
+}
+
 sync_dev_branch() {
-  local ref="${1:-}" reset_dev="${2:-0}" master_sha ref_sha="" has_unpromoted=0 ahead
+  local ref="${1:-}" reset_dev="${2:-0}" master_sha ref_sha="" has_unpromoted=0 ahead conflict_hint=""
   dev_clean || fail "$DEV 有未提交的源码改动：预发布只认提交过的代码（先提交或清掉）"
   master_sha="$(git -C "$PROD" rev-parse master 2>/dev/null)" || fail "无法解析生产仓库 master 分支"
   if [ -n "$ref" ]; then
@@ -136,8 +151,9 @@ sync_dev_branch() {
         git -C "$DEV" merge --ff-only "$ref_sha" >/dev/null || fail "dev 快进到 $ref 失败"
       else
         git -C "$DEV" merge --no-edit -m "chore(stage): merge ${ref} onto master" "$ref_sha" >/dev/null 2>&1 || {
+          conflict_hint="$(conflict_files_hint)"
           git -C "$DEV" merge --abort 2>/dev/null || true
-          fail "$ref 与最新 master 存在代码冲突：请在该分支 worktree 执行 git rebase master 解决冲突后重跑"
+          fail "$ref 与最新 master 存在代码冲突${conflict_hint}：请在该分支 worktree 执行 git rebase master 解决冲突后重跑"
         }
         echo "   · $ref 与最新 master 并行演进，已自动合入 dev 进行联合验证"
       fi
@@ -145,8 +161,9 @@ sync_dev_branch() {
   else
     if ! git -C "$DEV" merge-base --is-ancestor "$master_sha" HEAD; then
       git -C "$DEV" merge --no-edit -m "chore(stage): sync latest master into dev" "$master_sha" >/dev/null 2>&1 || {
+        conflict_hint="$(conflict_files_hint)"
         git -C "$DEV" merge --abort 2>/dev/null || true
-        fail "dev 上的待发布改动与最新 master 冲突；若只想独立验证/发布本次分支，请加 --reset --ref ${ref:-<分支>}"
+        fail "dev 上的待发布改动与最新 master 冲突${conflict_hint}；若只想独立验证/发布本次分支，请加 --reset --ref ${ref:-<分支>}"
       }
     fi
     if [ -n "$ref_sha" ] && ! git -C "$DEV" merge-base --is-ancestor "$ref_sha" HEAD; then
@@ -154,8 +171,9 @@ sync_dev_branch() {
         git -C "$DEV" merge --ff-only "$ref_sha" >/dev/null || fail "dev 快进到 $ref 失败"
       else
         git -C "$DEV" merge --no-edit -m "chore(stage): integrate ${ref} into staging train" "$ref_sha" >/dev/null 2>&1 || {
+          conflict_hint="$(conflict_files_hint)"
           git -C "$DEV" merge --abort 2>/dev/null || true
-          fail "$ref 与当前 dev 预发布队列冲突；若要跳过未发布队列独立验证/发布本分支，请加 --reset --ref $ref"
+          fail "$ref 与当前 dev 预发布队列冲突${conflict_hint}；若要跳过未发布队列独立验证/发布本分支，请加 --reset --ref $ref"
         }
       fi
     fi
@@ -287,6 +305,28 @@ inside_prod_runner() {
   return 1
 }
 
+# 检测当前进程是否正跑在生产 ai.ownward.v4.daemon 进程树里（如旧版交付卡直接 spawn）：
+# 若在里面同步执行 install.sh → launchctl bootout ai.ownward.v4.daemon，launchd 会向整棵子进程树发 SIGTERM 导致升级自杀并触发回滚。
+inside_prod_daemon() {
+  local prod_dpid="" prod_real p="$$" cmd cwd
+  if [ "${XPC_SERVICE_NAME:-}" = "$PROD_DAEMON_LABEL" ]; then return 0; fi
+  prod_real="$(cd "$PROD" 2>/dev/null && pwd -P || printf '%s' "$PROD")"
+  if launchd_stage; then
+    prod_dpid="$(launchctl print "gui/$(id -u)/$PROD_DAEMON_LABEL" 2>/dev/null | awk '/^[[:space:]]*pid = [0-9]+/{print $3; exit}')"
+  fi
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+    if [[ "$prod_dpid" =~ ^[1-9][0-9]*$ ]] && [ "$p" = "$prod_dpid" ]; then return 0; fi
+    cmd="$(ps -p "$p" -o command= 2>/dev/null || true)"
+    if printf '%s' "$cmd" | grep -qF "$PROD/src/daemon.ts" || printf '%s' "$cmd" | grep -qF "$prod_real/src/daemon.ts"; then return 0; fi
+    if printf '%s' "$cmd" | grep -Eq '(^|[[:space:]])src/daemon\.ts([[:space:]]|$)'; then
+      cwd="$(lsof -a -p "$p" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)"
+      if [ -n "$cwd" ] && { [ "$cwd" = "$PROD" ] || [ "$cwd" = "$prod_real" ]; }; then return 0; fi
+    fi
+    p="$(ps -p "$p" -o ppid= 2>/dev/null | tr -d ' ' || true)"
+  done
+  return 1
+}
+
 schedule_deferred_install() {
   local install_args="$1" keep_staging="$2" log="$3" script="$STATE/deferred-promote.sh" plist="$STATE/promote.plist"
   local domain="gui/$(id -u)" label="ai.ownward.staging.promote" launch_path
@@ -384,10 +424,18 @@ promote_locked() {
   fi
 
   local log="$STATE/install-$(date +%Y%m%d-%H%M%S).log"
-  if [ "$repair" = 0 ] && inside_prod_runner; then
-    say "2/3 检测到当前处于生产 Runner 会话内（免死锁移交）"
+  local deferred_from=""
+  if [ "$repair" = 0 ]; then
+    if inside_prod_runner; then
+      deferred_from="Runner"
+    elif inside_prod_daemon; then
+      deferred_from="daemon"
+    fi
+  fi
+  if [ -n "$deferred_from" ]; then
+    say "2/3 检测到当前处于生产 ${deferred_from} 进程树内（免死锁/免自杀移交）"
     schedule_deferred_install "$install_args" "$keep_staging" "$log"
-    ok "已移交独立 launchd 任务 ai.ownward.staging.promote：本轮会话一结束即自动排空升级生产服务并回收预发布"
+    ok "已移交独立 launchd 任务 ai.ownward.staging.promote：待生产 Runner 空闲后自动排空升级生产服务并回收预发布"
     echo "   · 升级日志：$log"
     return 0
   fi

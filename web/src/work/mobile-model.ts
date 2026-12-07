@@ -12,12 +12,38 @@ export type MobileWorkSection = {
   label: string;
   items: WorkItemX[];
   seen: WorkItemX[];
+  /** 挂载在组内父事项下方的协作子任务（key = 父事项 id，按紧急度与最近活跃排序） */
+  childrenByRoot?: Record<string, WorkItemX[]>;
 };
 
 const groupKeyOf = (it: WorkItemX): "needs-you" | "running" | "done" | "pr" =>
   it.aged === "pr" && !it.seen ? "pr" : (it.column as "needs-you" | "running" | "done");
 
 const sessionKeyOf = (it: Pick<WorkItem, "id" | "links">): string => it.links?.sessionId || it.id;
+
+const childUrgency = (it: WorkItemX): number => {
+  const gk = groupKeyOf(it);
+  if (gk === "needs-you" && !it.seen) return 0;
+  if (gk === "running") return 1;
+  if (gk === "done" && !it.seen) return 2;
+  if (gk === "pr" && !it.seen) return 3;
+  return 4;
+};
+
+const byChildUrgency = (a: WorkItemX, b: WorkItemX) =>
+  childUrgency(a) - childUrgency(b) || (b.lastAt || 0) - (a.lastAt || 0);
+
+/** 判断父事项的子任务里是否有活跃/未读/待处理项或当前高亮项（有则列表默认展开子行） */
+export function hasActiveSubtask(children: readonly WorkItemX[], selectedId?: string | null): boolean {
+  return children.some((c) => {
+    if (selectedId && c.id === selectedId) return true;
+    const gk = groupKeyOf(c);
+    if (gk === "running") return true;
+    if (gk === "needs-you") return !c.seen;
+    if (gk === "done") return !c.seen;
+    return false;
+  });
+}
 
 export function needsYouBadgeCount(items: readonly WorkItemX[], pendingSessionIds: readonly string[] = []): number {
   const seen = new Set<string>();
@@ -53,36 +79,84 @@ export function v4WorkSections(
   const passSource = (it: WorkItemX) =>
     source === "all" ? true : source === "auto" ? !!it.automated : !it.automated;
 
-  // 协作折叠：先在各自候选池内算
-  const foldCollab = (pool: WorkItemX[]) => {
-    const ids = new Set(pool.map((x) => x.id));
-    return pool.filter((x) => !x.collaboration?.rootTaskId || x.collaboration.rootTaskId === x.id || !ids.has(x.collaboration.rootTaskId));
+  const nonNeeds = merged.filter((it) => !isNeedsYou(it) && passRoleAndQuery(it) && passSource(it));
+  // 收集全池中属于各父事项的非待处理协作子任务（needs-you 子任务始终独立置顶，绝不折入父行下）
+  const poolChildren = new Map<string, WorkItemX[]>();
+  for (const it of nonNeeds) {
+    const rootId = it.collaboration?.rootTaskId;
+    if (!rootId || rootId === it.id) continue;
+    let list = poolChildren.get(rootId);
+    if (!list) { list = []; poolChildren.set(rootId, list); }
+    list.push(it);
+  }
+  for (const list of poolChildren.values()) list.sort(byChildUrgency);
+
+  const placed = new Set<string>();
+  const attach = (
+    parents: readonly WorkItemX[],
+    allowChild: (child: WorkItemX) => boolean = () => true,
+    into: Record<string, WorkItemX[]> = {},
+  ): Record<string, WorkItemX[]> => {
+    for (const p of parents) {
+      const raw = poolChildren.get(p.id);
+      if (!raw?.length) continue;
+      const picked = raw.filter((c) => !placed.has(c.id) && allowChild(c));
+      if (!picked.length) continue;
+      for (const c of picked) placed.add(c.id);
+      into[p.id] = picked;
+    }
+    return into;
+  };
+  const topLevel = (list: readonly WorkItemX[]): WorkItemX[] => {
+    const ids = new Set(list.map((x) => x.id));
+    return list.filter((x) => !x.collaboration?.rootTaskId || x.collaboration.rootTaskId === x.id || !ids.has(x.collaboration.rootTaskId));
   };
 
-  // 1. 置顶「需要你」：跨来源无条件保留（仅受搜索词与角色筛选约束），0 件时整段不画
-  const needsCandidates = foldCollab(merged.filter((it) => isNeedsYou(it) && passRoleAndQuery(it)));
+  // 1. 置顶「需要你」：跨来源无条件保留（每条待批独立成行不折叠，仅受搜索词与角色筛选约束），0 件时整段不画
+  const needsCandidates = merged.filter((it) => isNeedsYou(it) && passRoleAndQuery(it));
   const out: MobileWorkSection[] = [];
   if (needsCandidates.length > 0) {
-    out.push({ key: "needs-you", label: "等你", items: needsCandidates, seen: [] });
+    for (const it of needsCandidates) placed.add(it.id);
+    const childrenByRoot = attach(needsCandidates);
+    out.push({
+      key: "needs-you",
+      label: "等你",
+      items: needsCandidates,
+      seen: [],
+      ...(Object.keys(childrenByRoot).length > 0 ? { childrenByRoot } : {}),
+    });
   }
 
-  // 2. 其余分组（在跑 / 有结论 / PR）：按来源筛选 + 零空桶；已看过的 needs-you（如已确认的失败）归入 done.seen
-  const restPool = foldCollab(merged.filter((it) => !isNeedsYou(it) && passRoleAndQuery(it) && passSource(it)));
+  // 2. 其余分组（在跑 / 有结论 / PR）：按来源筛选 + 零空桶；活跃/未读子任务挂载在可见父行下，绝不吸进默认折叠的「看过」组
   const defs: { key: "running" | "done" | "pr"; label: string }[] = [
     { key: "running", label: "在跑" },
     { key: "done", label: "有结论" },
     { key: "pr", label: "PR" },
   ];
   for (const d of defs) {
-    const list = restPool.filter((it) => {
+    const bucket = nonNeeds.filter((it) => {
+      if (placed.has(it.id)) return false;
       const gk = groupKeyOf(it);
       if (gk === "needs-you") return d.key === "done"; // it.seen === true 的历史失败归入有结论已读
       return gk === d.key;
     });
-    const unseen = list.filter((it) => !it.seen);
-    const seen = list.filter((it) => it.seen);
-    if (unseen.length > 0 || seen.length > 0) {
-      out.push({ key: d.key, label: d.label, items: unseen, seen });
+    const unseenTop = topLevel(bucket.filter((it) => !it.seen));
+    for (const it of unseenTop) placed.add(it.id);
+    const childrenByRoot = attach(unseenTop);
+
+    const seenAvail = bucket.filter((it) => it.seen && !placed.has(it.id));
+    const seenTop = topLevel(seenAvail);
+    for (const it of seenTop) placed.add(it.id);
+    attach(seenTop, (c) => !!c.seen, childrenByRoot);
+
+    if (unseenTop.length > 0 || seenTop.length > 0) {
+      out.push({
+        key: d.key,
+        label: d.label,
+        items: unseenTop,
+        seen: seenTop,
+        ...(Object.keys(childrenByRoot).length > 0 ? { childrenByRoot } : {}),
+      });
     }
   }
   return out;

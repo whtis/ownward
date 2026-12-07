@@ -21,6 +21,7 @@ import { fieldLabel } from "./control-model.ts";
 import { draft, fields, guardUnload, loadControl, loadErr, schema } from "./control-store.ts";
 import { searchSettings } from "./search-model.ts";
 import { SETTINGS_GROUPS, SETTINGS_SECTIONS, sectionOf, type SettingsSection } from "./sections.ts";
+import { statusSubTab } from "./status-tab.ts";
 
 const section = (load: () => Promise<FunctionComponent>) => lazyPage(load, { inline: true });
 /** 只有控制面字段的节：Blocks 就在本块里，不必再拆 chunk */
@@ -32,12 +33,12 @@ const BODY: Record<SettingsSection, LazyComp<object>> = {
   models: plain("models"),
   assistant: plain("assistant"),
   dispatch: section(() => import("./DispatchSection.tsx").then((m) => m.DispatchSection)),
+  labs: section(() => import("./LabsSection.tsx").then((m) => m.LabsSection)),
   connectors: section(() => import("./ConnectorsSection.tsx").then((m) => m.ConnectorsSection)),
   vault: plain("vault"),
   skills: section(() => import("./SkillsSection.tsx").then((m) => m.SkillsSection)),
   system: section(() => import("./SystemSection.tsx").then((m) => m.SystemSection)),
   status: section(() => import("./StatusSection.tsx").then((m) => m.StatusSection)),
-  usage: section(() => import("./UsageSection.tsx").then((m) => m.UsageSection)),
 };
 
 /** 地址里的 field：等那一节（chunk、schema）画出来，展开它所在的「高级」，滚过去、聚焦它的控件、短暂高亮。
@@ -115,8 +116,12 @@ export function SettingsPage() {
   const Body = BODY[sec];
   const [q, setQ] = useState(""), box = useRef<HTMLInputElement>(null), nav = useRef<HTMLElement>(null), searching = q.trim() !== "";
   useEffect(() => { void loadControl(); guardUnload(); }, []);
-  // 旧节 id（应用里别处还写着 item=run 之类；首屏的旧地址 legacy-route.ts 已经换过）/ 认不得的 id：地址就地换成实际显示的那一节，不新增历史
-  useEffect(() => { if (item && item !== sec) navigate({ item: sec, field }, { replace: true }); }, [item, sec]);
+  // 旧节 id（应用里别处还写着 item=run / usage 之类；首屏的旧地址 legacy-route.ts 已经换过）/ 认不得的 id：地址就地换成实际显示的那一节，不新增历史
+  useEffect(() => {
+    if (item === "usage") statusSubTab.value = "usage";
+    else if (item === "run") statusSubTab.value = "runtime";
+    if (item && item !== sec) navigate({ item: sec, field }, { replace: true });
+  }, [item, sec]);
   // 带着 field 进来（⌘K、「在『模型』里改」）：搜索框里有字也先清掉，不然正文被搜索结果挡着
   useEffect(() => { if (field) setQ(""); }, [field]);
   useLocate(sec, field, searching);

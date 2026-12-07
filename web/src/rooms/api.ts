@@ -92,12 +92,15 @@ export interface RoomTimelineEventView {
     prUrl?: string;
     stage?: RoomStage;
     status?: RoomStatus;
+    truncated?: boolean;
   };
 }
 
 export interface DevHandoffView {
   branch: string;
   commitSha: string;
+  baseSha?: string;
+  aheadCount?: number;
   summary: string;
   changedFiles: string[];
   diffStat?: string;
@@ -148,6 +151,21 @@ export interface RepoDeliveryCapabilityView {
   hasStageShip: boolean;
 }
 
+export interface RoomDevGitView {
+  branch: string;
+  ahead: number;
+  dirty: number;
+  gitOk: boolean;
+  diffStat?: string;
+}
+
+export interface RoomAvailableRoleView {
+  id: string;
+  name: string;
+  seatHint: RoomSeat;
+  description?: string;
+}
+
 export interface RoomDetailResponse {
   ok: boolean;
   room: RoomViewModel;
@@ -156,6 +174,9 @@ export interface RoomDetailResponse {
   decisions: DecisionView[];
   capability: RepoDeliveryCapabilityView;
   deliveryJobs: DeliveryJobView[];
+  devGit?: RoomDevGitView | null;
+  missingSeats?: { qa: boolean; spec: boolean; qaRoleExists?: boolean };
+  availableRoles?: RoomAvailableRoleView[];
 }
 
 export interface RoomPresetsResponse {
@@ -207,7 +228,7 @@ export const sendRoomMessageApi = (roomId: string, body: { text: string; targetS
 export const handoffRoomApi = (roomId: string, body: { to: string; summary: string; intent?: string }) =>
   postResult<{ room: RoomViewModel; msg: string; halted?: boolean; delivered?: boolean }>(`/api/rooms/${encodeURIComponent(roomId)}/handoff`, body);
 
-export const updateRoomSettingsApi = (roomId: string, body: { autoShipAfterQa?: boolean; archived?: boolean; status?: RoomStatus; addRoleId?: string; addSeat?: RoomSeat }) =>
+export const updateRoomSettingsApi = (roomId: string, body: { autoShipAfterQa?: boolean; archived?: boolean; status?: RoomStatus; addRoleId?: string; addSeat?: RoomSeat; ensureQa?: boolean }) =>
   postResult<{ room: RoomViewModel }>(`/api/rooms/${encodeURIComponent(roomId)}/settings`, body);
 
 export const deliverRoomApi = (roomId: string, action: DeliveryActionKind | "card", commitMessage?: string) =>

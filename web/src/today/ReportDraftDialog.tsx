@@ -5,6 +5,7 @@ import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { mdHtml, safeUrl } from "../conversation/md.ts";
+import { closeModalDialog, DialogCloseButton, openModalDialog, useBackdropClose } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
@@ -48,6 +49,7 @@ export function ReportDraftDialog() {
   const [savedText, setSavedText] = useState("");
   const [stamp, setStamp] = useState<{ text: string; bad?: boolean }>({ text: "" });
   const [busy, setBusy] = useState(false);
+  const backdrop = useBackdropClose(ref, closeReportDraft, busy);
 
   useEffect(() => {
     const d = ref.current;
@@ -57,13 +59,12 @@ export function ReportDraftDialog() {
       setText(c.draft.content || "");
       setSavedText(c.draft.content || "");
       setStamp({ text: "" });
-      if (!d.open) {
-        try { d.showModal(); } catch { d.setAttribute("open", ""); }
-      }
-    } else if (d.open) {
-      d.close();
+      openModalDialog(d);
+    } else {
+      closeModalDialog(d);
     }
   }, [c]);
+  useEffect(() => { const d = ref.current; return () => { if (d) closeModalDialog(d); }; }, []);
 
   const dirty = text !== savedText;
 
@@ -132,10 +133,11 @@ export function ReportDraftDialog() {
   return (
     <dialog
       ref={ref}
+      tabIndex={-1}
       class="nx-dialog nx-td-draft"
       aria-labelledby="nx-td-draft-title"
-      onCancel={(e) => { e.preventDefault(); closeReportDraft(); }}
-      onClick={(e) => { if (e.target === ref.current) closeReportDraft(); }}
+      {...backdrop}
+      onCancel={(e) => { e.preventDefault(); if (!busy) closeReportDraft(); }}
     >
       {c && (
         <>
@@ -146,7 +148,7 @@ export function ReportDraftDialog() {
                 <button type="button" data-on={mode === "preview" ? "true" : undefined} aria-pressed={mode === "preview"} onClick={() => setMode("preview")}>{t("预览")}</button>
                 <button type="button" data-on={mode === "edit" ? "true" : undefined} aria-pressed={mode === "edit"} onClick={() => setMode("edit")}>{t("编辑")}</button>
               </div>
-              <button type="button" class="nx-btn sm ghost" onClick={closeReportDraft}>{t("关闭")}</button>
+              <DialogCloseButton disabled={busy} onClick={closeReportDraft} />
             </div>
           </div>
           <div class="nx-td-draft-body">
@@ -166,6 +168,8 @@ export function ReportDraftDialog() {
                 }}
               />
             )}
+          </div>
+          <div class="nx-dialog-foot nx-td-draft-foot">
             <div class="nx-td-acts">
               {stamp.text && <span class="nx-dim" data-bad={stamp.bad ? "true" : undefined} role="status">{stamp.text}</span>}
               {docUrl && <a class="nx-btn sm ghost" href={safeUrl(c.draft.docUrl)} target="_blank" rel="noopener">{t("打开原文档")}</a>}
@@ -175,17 +179,17 @@ export function ReportDraftDialog() {
                 </button>
               )}
               <span class="nx-spacer" />
-              <ConfirmButton cls="nx-btn sm ghost" disabled={busy} label={t("跳过本次")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
+              <ConfirmButton cls="nx-btn ghost" disabled={busy} label={t("跳过本次")} ask={t("已手动填过或本期不写了？")} onConfirm={skip} />
               {dirty && (
-                <button type="button" class="nx-btn sm" disabled={busy} onClick={() => void save()}>{t("保存草稿")}</button>
+                <button type="button" class="nx-btn" disabled={busy} onClick={() => void save()}>{t("保存草稿")}</button>
               )}
               {c.draft.status === "writing" && c.draft.writeTaskId ? (
-                <button type="button" class="nx-btn sm primary" onClick={() => { closeReportDraft(); navigate({ tab: "work", item: c.draft.writeTaskId! }); }}>
+                <button type="button" class="nx-btn primary" onClick={() => { closeReportDraft(); navigate({ tab: "work", item: c.draft.writeTaskId! }); }}>
                   {t("查看写入任务")}
                 </button>
               ) : (
                 <ConfirmButton
-                  cls="nx-btn sm primary"
+                  cls="nx-btn primary"
                   disabled={busy}
                   label={t("确认写入飞书文档")}
                   ask={t("将派发任务把这份已审阅草稿局部写入飞书文档并回读核验，确定？")}

@@ -18,7 +18,9 @@ export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", 
   { label: "next-work-library", path: "/?tab=work&item=work-library" },
   { label: "next-today", path: "/?tab=today" }, { label: "next-calendar", path: "/?tab=today&todayView=calendar" }, { label: "next-calendar-month", path: "/?tab=today&todayView=calendar&calendarView=month" }, { label: "next-settings", path: "/?tab=settings" },
   { label: "next-settings-general", path: "/?tab=settings&item=general" },
-  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
+  { label: "next-settings-labs", path: "/?tab=settings&item=labs" },
+  { label: "next-settings-status", path: "/?tab=settings&item=status" },
+  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-insights", path: "/?tab=plugins&item=insights" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
 
 /** 「一件事」页要一个真实存在的 id：取被测 daemon 看板上的第一张卡（任务 / 线程优先，它们有会话可拉）；看板空着就不测这一页 */
 export async function smokeItemPage(base: string): Promise<{ label: string; path: string } | null> {

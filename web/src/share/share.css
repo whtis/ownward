@@ -1,6 +1,11 @@
 /* 分享图浮层（share/ShareSheet.tsx）。.nx-overlay 来自 new/new.css */
 .nx-share-ov { place-items: center; padding: 4vh 16px; }
-.nx-share { width: min(1120px, 100%); max-height: 92vh; display: flex; flex-direction: column; border-radius: 14px; background: var(--surface-1, var(--bg)); border: 1px solid var(--border-subtle); box-shadow: 0 20px 60px #0004; overflow: hidden; }
+.nx-share { width: min(1120px, 100%); max-height: 92vh; display: flex; flex-direction: column; border-radius: var(--radius-modal); background: var(--surface-popover); color: var(--text-primary); border: 1px solid var(--border-default); box-shadow: var(--shadow-popover); overflow: hidden; }
+[data-theme="light"] .nx-share { background: var(--sf-1); }
+.nx-share:focus, .nx-share:focus-visible { outline: none; }
+.nx-share-side .nx-search { flex: none; height: 30px; padding: 0 9px; border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--sf-1); color: var(--text-primary); font-size: 13px; }
+[data-theme="light"] .nx-share-side .nx-search { background: var(--sf-2); }
+.nx-share-side .nx-search:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -1px; border-color: transparent; }
 .nx-share .nx-picker-h { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border-subtle); }
 .nx-share-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 280px minmax(0, 1fr) 260px; }
 .nx-share-pick { overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--border-subtle); }

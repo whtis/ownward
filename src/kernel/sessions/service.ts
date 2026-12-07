@@ -317,7 +317,17 @@ export class KernelSessionService implements SessionService {
   private validateAccessGrant(access: KernelGrantedAccess): void { if ((access === "full-access" || access === "bypass") && cfg.architecture?.allowFullAccess !== true) throw new KernelSessionPolicyError("SESSION_ACCESS_NOT_GRANTED", "Kernel 配置未授予 full access"); }
   private providerHome(providerId:SessionProviderId,value:string|undefined,roots:string[]):string|undefined { if(value===undefined)return undefined;if(providerId!=="codex")throw new KernelSessionPolicyError("SESSION_PROVIDER_HOME_INVALID","仅 Codex 支持 providerHome");return validateDirectoryGrant(expandCodexHome(value),roots); }
   private providerOptions(providerId:SessionProviderId,model?:string,effort?:string):void{try{assertProviderOptions(providerId,model,effort);}catch(error){throw new KernelSessionPolicyError("PROVIDER_INPUT_INVALID",error instanceof Error?error.message:"options 非法");}}
-  private effectiveOptions(providerId:SessionProviderId,model?:string,effort?:string,previous?:SessionRecord):{model?:string;effort?:string}{const same=previous?.providerId===providerId,effectiveModel=model??(same?previous.model:undefined)??(providerId==="codex"?defaultCodexModel(cfg.llm?.codexModel):undefined),effectiveEffort=effort??(same?previous.effort:undefined);this.providerOptions(providerId,effectiveModel,effectiveEffort);return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};}
+  private effectiveOptions(providerId:SessionProviderId,model?:string,effort?:string,previous?:SessionRecord):{model?:string;effort?:string}{
+    const same=previous?.providerId===providerId;
+    const effectiveModel=model??(same?previous.model:undefined)??(providerId==="codex"?defaultCodexModel(cfg.llm?.codexModel):undefined);
+    let effectiveEffort=effort??(same?previous.effort:undefined);
+    // 同引擎切换型号时，若未显式传入新档位且旧档位不被新型号支持（如 agy 无档位模型或未声明默认档的型号），清除旧档位而不误报冲突
+    if(same&&model!==undefined&&model!==previous?.model&&effort===undefined&&effectiveEffort!==undefined){
+      try{assertProviderOptions(providerId,effectiveModel,effectiveEffort);}catch{effectiveEffort=undefined;}
+    }
+    this.providerOptions(providerId,effectiveModel,effectiveEffort);
+    return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};
+  }
   private async ensureInitialHistory(s: SessionRecord,force=false): Promise<void> {
     const prior=readInitialHistorySnapshot(this.dataRoot,s.id);if(!s.nativeRef||(prior?.status==="ok"&&prior.nativeRef===s.nativeRef)||s.source==="native")return;if(!force&&prior?.nextRetryAt&&prior.nativeRef===s.nativeRef&&Date.now()<Date.parse(prior.nextRetryAt)){this.historyMarkers.set(s.id,{role:"system",text:"历史会话暂时无法读取；稍后自动重试。",ts:new Date().toISOString()});return;}
     let messages: import("./types.ts").DevMsg[] = [];
@@ -807,7 +817,8 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话就地改配置只支持 Runner Session");
     const s=this.writableSession(id);this.assertOperable(s);const taskId=this.taskId(s,id),options=this.effectiveOptions(s.providerId,input.model,input.effort,s);
     if(s.control!=="ownward")throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED","未持有输入权，不能改配置");
-    const patch={...(options.model!==undefined&&options.model!==s.model?{model:options.model}:{}),...(options.effort!==undefined&&options.effort!==s.effort?{effort:options.effort}:{})};
+    const effortCleared=s.effort!==undefined&&options.effort===undefined;
+    const patch:{model?:string;effort?:string|null}={...(options.model!==undefined&&options.model!==s.model?{model:options.model}:{}),...(effortCleared?{effort:null}:options.effort!==undefined&&options.effort!==s.effort?{effort:options.effort}:{})};
     if(!Object.keys(patch).length)throw new KernelSessionPolicyError("SESSION_RECONFIGURE_NOOP","模型和思考深度均未变化");
     this.runner.require(s.providerId,"set-options");await this.reconcile(s);
     if(await this.busy(s))throw new KernelSessionPolicyError("SESSION_RECONFIGURE_RUNNING","当前轮仍在运行，等结束或中断后再改");

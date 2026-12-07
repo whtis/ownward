@@ -191,7 +191,16 @@ export async function workItemNote(id: string, body: { text?: unknown; source?: 
   const text = typeof body.text === "string" ? body.text.trim() : "";
   if (!text) return { status: 400, body: { ok: false, msg: "text 不能为空" } };
   if (text.length > 2000) return { status: 400, body: { ok: false, msg: "text 超过 2000 字" } };
-  const m = /^(.+)#(\d+)$/.exec(id), taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id;
+  const m = /^(.+)#(\d+)$/.exec(id);
+  let taskId = id.startsWith("pr:") || id.startsWith("as:") ? "" : m ? m[1] : id;
+  if (id.startsWith("room:")) {
+    const { isRoomsLabEnabled, labDisabledMessage } = await import("./labs.ts");
+    if (!isRoomsLabEnabled()) return { status: 403, body: { ok: false, msg: labDisabledMessage("rooms") } };
+    const { getRoom } = await import("./rooms/store.ts");
+    const room = getRoom(id.slice("room:".length), DATA);
+    const devP = room?.participants.find((p) => p.seat === "dev");
+    taskId = devP?.taskId || room?.activeTaskId || room?.participants.find((p) => p.taskId)?.taskId || "";
+  }
   if (!taskId) return { status: 409, body: { ok: false, errorCode: "WORK_ITEM_NO_TASK", msg: "这件事还没有交给 agent，补的话没处告诉" } };
   if (!loadTasks().some((t) => t.id === taskId)) return { status: 404, body: { ok: false, msg: "没有这件事" } };
   const notice = noticeService().record({ taskId, kind: "note", source: noticeSource(body.source), text: `用户在 ${noticeTime(Date.now())} 补充：${text}` });
@@ -905,8 +914,15 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     try {
       const { isArchived } = await import("./archived-sessions.ts"), W = await import("./work-items.ts");
       const { approvalService } = await import("./kernel/approval/service.ts");
-      const result = queryRoleSessions({ rows: await recentSessionRows({ includeEmpty: true }), tasks: loadTasks(), params: url.searchParams, isArchived,
-        decisions: approvalService().list() });
+      const { isRoomsLabEnabled } = await import("./labs.ts");
+      const { hiddenRoomTaskIds, isHiddenRoomDecision } = await import("./rooms/store.ts");
+      const roomsOn = isRoomsLabEnabled();
+      const hiddenTasks = hiddenRoomTaskIds(DATA, roomsOn);
+      const visibleRows = (await recentSessionRows({ includeEmpty: true })).filter((r) => !hiddenTasks.has(r.id));
+      const visibleTasks = loadTasks().filter((t) => !hiddenTasks.has(t.id));
+      const visibleDecisions = approvalService().list().filter((d) => !isHiddenRoomDecision(d, hiddenTasks, roomsOn));
+      const result = queryRoleSessions({ rows: visibleRows, tasks: visibleTasks, params: url.searchParams, isArchived,
+        decisions: visibleDecisions });
       return json({ ...result, items: W.withRowRoleColors(result.items, await W.roleColors()) });
     } catch (error) {
       if (error instanceof RoleSessionsQueryError) return json({ ok: false, msg: error.message, errorCode: error.errorCode }, 400);
@@ -917,7 +933,10 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     // archived=1 取已归档的那半边。切分放在 3s 快照之外：两个视图共用同一份计算，切来切去不重算。
     const wantArchived = url.searchParams.get("archived") === "1";
     const { isArchived } = await import("./archived-sessions.ts");
-    const all = await recentSessionRows();
+    const { isRoomsLabEnabled } = await import("./labs.ts");
+    const { hiddenRoomTaskIds } = await import("./rooms/store.ts");
+    const hiddenTasks = hiddenRoomTaskIds(DATA, isRoomsLabEnabled());
+    const all = (await recentSessionRows()).filter((s) => !hiddenTasks.has(s.id));
     // 归档判据带 lastAt：归档后又有新活动的会话自动回到「最近」，不需要用户去恢复
     const rows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100).map(({ ik, task, modelInput, nonAssistant, ...s }) => s);
     // 角色色与看板 who.color 同一算法（work-items.ts roleColorLookup），移动端 / 旧 web 不改也能用
@@ -930,9 +949,15 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const q = (url.searchParams.get("q") || "").trim(), limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 30));
     if (!q) return json({ ok: true, q, hits: [] });
     const { sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
+    const { isRoomsLabEnabled } = await import("./labs.ts");
+    const { hiddenRoomTaskIds } = await import("./rooms/store.ts");
     await sweepSessionIndex({ maxAgeMs: 5_000, roots: cfg.architecture?.allowedRoots ?? [] });
+    const hiddenTasks = hiddenRoomTaskIds(DATA, isRoomsLabEnabled());
     const tasks = new Map(loadTasks().map((t) => [t.id, t]));
-    const hits = sessionIndex().search(q, limit).map((h) => { const t = tasks.get(h.taskId); return { ...h, project: t?.project ?? "", title: t?.title || String(t?.task || "").slice(0, 80), mode: t?.mode ?? "", archived: !t }; });
+    const hits = sessionIndex().search(q, limit + hiddenTasks.size)
+      .filter((h) => !hiddenTasks.has(h.taskId))
+      .slice(0, limit)
+      .map((h) => { const t = tasks.get(h.taskId); return { ...h, project: t?.project ?? "", title: t?.title || String(t?.task || "").slice(0, 80), mode: t?.mode ?? "", archived: !t }; });
     return json({ ok: true, q, hits });
   }
   if (p === "/api/index/status") {
@@ -1222,14 +1247,23 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   // ---- 审批（kernel/approval：一条审批一个 Decision，唯一的人工入口是 POST /api/decisions/:id） ----
   if (req.method === "GET" && p === "/api/decisions") {
     const { approvalService, parseDecisionsLimit, DECISIONS_LIMIT_MAX } = await import("./kernel/approval/service.ts");
+    const { isRoomsLabEnabled } = await import("./labs.ts");
+    const { hiddenRoomTaskIds, isHiddenRoomDecision } = await import("./rooms/store.ts");
     const raw = url.searchParams.get("state"), taskId = url.searchParams.get("taskId");
     const state = raw === "pending" || raw === "decided" || raw === "expired" ? raw : null;
     if (raw && !state) return json({ ok: false, msg: "state 只能是 pending / decided / expired", errorCode: "DECISION_STATE_INVALID" }, 400);
     const limit = parseDecisionsLimit(url.searchParams.get("limit"));
     if (limit === null) return json({ ok: false, msg: `limit 只能是 1–${DECISIONS_LIMIT_MAX} 的整数`, errorCode: "DECISION_LIMIT_INVALID" }, 400);
-    const page = approvalService().listPage({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}), limit });
-    // 截断要可观测（守则 9）：总条数放响应头，响应体仍是数组，旧客户端不受影响
-    const res = json(page.items); res.headers.set("X-Total-Count", String(page.total)); return res;
+    const roomsOn = isRoomsLabEnabled();
+    if (roomsOn) {
+      const page = approvalService().listPage({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}), limit });
+      // 截断要可观测（守则 9）：总条数放响应头，响应体仍是数组，旧客户端不受影响
+      const res = json(page.items); res.headers.set("X-Total-Count", String(page.total)); return res;
+    }
+    const hiddenTasks = hiddenRoomTaskIds(DATA, false);
+    const visible = approvalService().list({ ...(state ? { state } : {}), ...(taskId ? { taskId } : {}) })
+      .filter((d) => !isHiddenRoomDecision(d, hiddenTasks, false));
+    const res = json(visible.slice(0, limit)); res.headers.set("X-Total-Count", String(visible.length)); return res;
   }
   if (p.startsWith("/api/decisions/")) {
     const { approvalService } = await import("./kernel/approval/service.ts");
@@ -1255,12 +1289,23 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     } catch (e) { return decisionError(e); }
   }
 
-  // ---- 用量统计（设置页「用量」）：台账 src/usage-stats.ts，从 runner journal 的 turn 级 usage 增量投影 ----
+  // ---- 用量统计（设置页「系统状态 → 用量统计」）：台账 src/usage-stats.ts，从 runner journal 的 turn 级 usage 增量投影 ----
   if (req.method === "GET" && p === "/api/stats") {
     const { parseStatsDays, STATS_SWEEP_MAX_AGE_MS, sweepUsage, usageStats } = await import("./usage-stats.ts");
     await sweepUsage({ maxAgeMs: STATS_SWEEP_MAX_AGE_MS });   // 自己兜错（删库重建 + 日志），不抛
     try { return json(await usageStats({ days: parseStatsDays(url.searchParams.get("days")) })); }
     catch (e) { log(`usage stats: 统计失败（${e instanceof Error ? e.message : e}）`); return json({ ok: false, msg: "用量统计暂时算不出来，稍后再试", errorCode: "USAGE_STATS_FAILED" }, 500); }
+  }
+  // ---- 运行洞察（插件中心「运行洞察」声明式种子视图）：src/insights/，增量 SQLite 投影 + 异步 Worktree 快照 ----
+  if (req.method === "GET" && p === "/api/insights") {
+    const { parseInsightsDays, INSIGHTS_SWEEP_MAX_AGE_MS, sweepInsights, computeInsights } = await import("./insights/index.ts");
+    const { STATS_SWEEP_MAX_AGE_MS, sweepUsage } = await import("./usage-stats.ts");
+    const refresh = url.searchParams.get("refresh") === "1";
+    const days = parseInsightsDays(url.searchParams.get("days"));
+    await sweepUsage({ maxAgeMs: refresh ? 0 : STATS_SWEEP_MAX_AGE_MS });
+    const sweepReport = await sweepInsights({ maxAgeMs: refresh ? 0 : INSIGHTS_SWEEP_MAX_AGE_MS });
+    try { return json(await computeInsights({ days, refresh, sweepReport })); }
+    catch (e) { log(`insights: 统计失败（${e instanceof Error ? e.message : e}）`); return json({ ok: false, msg: "运行洞察暂时算不出来，稍后再试", errorCode: "INSIGHTS_FAILED" }, 500); }
   }
   // ---- 主助手（大总管）：你说一句话，它派给合适的角色（src/assistant.ts） ----
   if (req.method === "GET" && p === "/api/assistant") {

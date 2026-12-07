@@ -109,6 +109,15 @@ internal val WORK_CODEX_MODEL_EFFORTS = linkedMapOf(
     "gpt-5.3-codex-spark" to listOf("low", "medium", "high", "xhigh"),
 )
 
+internal val WORK_CODEX_MODEL_DEFAULT_EFFORTS = mapOf(
+    "gpt-6-astra" to "medium",
+    "gpt-5.6-sol" to "low",
+    "gpt-5.6-terra" to "medium",
+    "gpt-5.6-luna" to "medium",
+    "gpt-5.5" to "medium",
+    "gpt-5.3-codex-spark" to "high",
+)
+
 internal fun workProviderDefaultModel(provider: String): String =
     if (provider == "codex") "gpt-5.6-sol" else ""
 
@@ -128,8 +137,17 @@ internal fun workProviderEfforts(provider: String, model: String): List<String> 
     if (provider == "codex") WORK_CODEX_MODEL_EFFORTS[model.ifBlank { workProviderDefaultModel(provider) }].orEmpty()
     else WORK_PROVIDER_EFFORTS[provider].orEmpty()
 
-internal fun workProviderDefaultEffort(provider: String, model: String): String =
-    workProviderEfforts(provider, model).let { if ("medium" in it) "medium" else it.firstOrNull().orEmpty() }
+/** 仅返回离线目录明确声明的真实默认思考深度，未声明时返回空串，绝不猜测 medium。 */
+internal fun workProviderDefaultEffort(provider: String, model: String): String {
+    val allowed = workProviderEfforts(provider, model)
+    if (allowed.isEmpty()) return ""
+    if (provider == "codex") {
+        val m = model.ifBlank { workProviderDefaultModel(provider) }
+        val declared = WORK_CODEX_MODEL_DEFAULT_EFFORTS[m].orEmpty()
+        if (declared in allowed) return declared
+    }
+    return if (allowed.size == 1) allowed.first() else ""
+}
 
 internal fun workProviderSelectionIsValid(
     provider: String,
@@ -575,23 +593,24 @@ fun DispatchScreen(
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.fillMaxWidth().clickable { effortMenu = true },
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = efforts.isNotEmpty()) { effortMenu = true },
                 ) {
                     Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("思考深度", style = MaterialTheme.typography.bodyMedium)
                         Spacer(Modifier.weight(1f))
                         Text(
-                            effort.ifBlank { "默认" },
+                            if (efforts.isEmpty()) tr("无档位", "No tiers") else effort.ifBlank { tr("未指定", "Not set") },
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (efforts.isEmpty()) ownwardColors.TextDim else MaterialTheme.colorScheme.primary,
                         )
                         Icon(Icons.Filled.ArrowDropDown, null, tint = ownwardColors.TextDim, modifier = Modifier.size(20.dp))
                     }
                 }
-                DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
-                    DropdownMenuItem(text = { Text("默认") }, onClick = { effort = ""; effortMenu = false })
-                    efforts.forEach { item ->
-                        DropdownMenuItem(text = { Text(item) }, onClick = { effort = item; effortMenu = false })
+                if (efforts.isNotEmpty()) {
+                    DropdownMenu(expanded = effortMenu, onDismissRequest = { effortMenu = false }) {
+                        efforts.forEach { item ->
+                            DropdownMenuItem(text = { Text(item) }, onClick = { effort = item; effortMenu = false })
+                        }
                     }
                 }
             }

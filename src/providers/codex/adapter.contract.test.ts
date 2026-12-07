@@ -317,4 +317,27 @@ describe("Codex Runner Provider contract", () => {
   test("crash 遗留的图片物化副本进入 runner audit temporary", () => { const data = mkdtempSync(join(tmpdir(), "ownward-codex-audit-")); roots.push(data); const dir = join(data, "runner", "tmp", "codex-crashed"); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "0.png"), "secret"); expect(auditRunnerBlobs(data).temporary).toEqual(expect.arrayContaining(["tmp/codex-crashed", "tmp/codex-crashed/0.png"])); });
   test("已有 Session 的 resume/recovery 三元组任一漂移都 fail closed", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("identity", "one", "identity-session")); await terminal(client, "identity"); for (const [id, kind, input] of [["bad-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: OTHER_NATIVE }], ["bad-options", "send-input", { text: "x", images: [], cwd: tmpdir(), options: { ...opts, access: "full-access" }, nativeRef: NATIVE }], ["flag-ref", "resume-run", { text: "x", images: [], cwd: tmpdir(), options: opts, nativeRef: "--last" }]] as const) { await client.request("submit", { commandId: id, kind, runId: `r-${id}`, sessionId: "identity-session", providerId: "codex", input: JSON.stringify(input) }); expect((await terminal(client, id)).at(-1)?.reason).toBe("provider_input_invalid"); } await client.request("submit", { commandId: "still-valid", kind: "send-input", runId: "r-still-valid", sessionId: "identity-session", providerId: "codex", input: JSON.stringify({ text: "still here", images: [] }) }); expect((await terminal(client, "still-valid")).at(-1)?.type).toBe("completed"); } finally { client.close(); server.stop(); } });
   test("Runner ping 暴露结构化 Provider metrics", async () => { const { server, client } = await fixture(); try { await client.request("submit", body("metrics", "one")); await terminal(client, "metrics"); const pong = await client.request("ping", {}); expect((pong.body.providerMetrics as any).codex).toMatchObject({ invalidLines: 0, activeSessions: 0 }); } finally { client.close(); server.stop(); } });
+  // 2026-12-06 20261206-ijqt 实撞：Codex 中途命令被安全规则拒单后往 stderr 打 Rust tracing，最终 turn.completed 不应发成 stderr 报错
+  test("Codex turn.completed 吞掉纯 tools::router 拒单 stderr 噪声，其余普通 stderr 降级为 provider_warning；真正失败时完整保留 stderr", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      await client.request("submit", body("tool-rej-ok", "TOOL_REJECTED_STDERR_COMPLETED"));
+      const ok = await terminal(client, "tool-rej-ok");
+      expect(ok.at(-1)?.type).toBe("completed");
+      expect(ok.filter((e) => e.type === "provider-notice")).toHaveLength(0);
+
+      await client.request("submit", body("misc-stderr-ok", "MISC_STDERR_COMPLETED"));
+      const misc = await terminal(client, "misc-stderr-ok");
+      expect(misc.at(-1)?.type).toBe("completed");
+      const miscNotices = payloads(data, misc.filter((e) => e.type === "provider-notice"));
+      expect(miscNotices).toEqual([expect.objectContaining({ category: "provider_warning", source: "stderr", message: "custom diagnostic warning from codex" })]);
+
+      await client.request("submit", body("tool-rej-fail", "TOOL_REJECTED_STDERR_FAILED"));
+      const fail = await terminal(client, "tool-rej-fail");
+      expect(fail.at(-1)?.type).toBe("failed");
+      const failNotices = payloads(data, fail.filter((e) => e.type === "provider-notice"));
+      expect(failNotices).toContainEqual(expect.objectContaining({ category: "stderr", source: "stderr" }));
+      expect(JSON.stringify(failNotices)).toContain("codex_core::tools::router");
+    } finally { client.close(); server.stop(); }
+  });
 });

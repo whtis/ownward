@@ -3,7 +3,7 @@ import { t } from "../i18n.ts";
 import { workError, workItems, workStale } from "../state/work.ts";
 import type { WorkItem } from "../types.ts";
 import { GroupBlock } from "./ListRows.tsx";
-import { sidebarGroups } from "./list-model.ts";
+import { sidebarGroups } from "./sidebar-groups-model.ts";
 import { isArchivedNow } from "../role-workspace/store.ts";
 
 export function SidebarGroups({ item, selected, onItem }: {

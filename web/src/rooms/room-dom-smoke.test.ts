@@ -6,8 +6,10 @@ import { paneKind } from "../new/route-kinds.ts";
 
 let win: Window;
 let origFetch: typeof fetch;
+let daemonStateSig: { value: any } | null = null;
+let prevState: any;
 
-beforeEach(() => {
+beforeEach(async () => {
   win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=room:rm-20261205-abc123" });
   Object.assign(globalThis, {
     window: win,
@@ -27,9 +29,14 @@ beforeEach(() => {
     cancelAnimationFrame: clearTimeout,
   });
   origFetch = globalThis.fetch;
+  const { daemonState } = await import("../state.ts");
+  daemonStateSig = daemonState;
+  prevState = daemonState.value;
+  daemonState.value = { now: "2026-12-06T00:00:00Z", pid: 1, queue: 0, labs: { rooms: true } };
 });
 
 afterEach(() => {
+  if (daemonStateSig) daemonStateSig.value = prevState;
   globalThis.fetch = origFetch;
   win.close();
 });
@@ -227,6 +234,134 @@ describe("RoomPane 协作室视图与新建页冒烟", () => {
     optBtn.click();
     await tick();
     expect(decidedBodies[0]).toMatchObject({ choice: "answer", answer: "仅放预发布", via: "web" });
+    render(null, root);
+  });
+
+  test("waiting_human 零提交脏工作区：展示下一步引导、Markdown 渲染、补齐 QA 入口并禁用预发布按钮", async () => {
+    const settingsBodies: unknown[] = [];
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/rooms/rm-20261206-fbc818/settings") && init?.method === "POST") {
+        settingsBodies.push(JSON.parse(String(init.body || "{}")));
+        return new Response(JSON.stringify({ ok: true, room: { id: "rm-20261206-fbc818" } }), { status: 200 });
+      }
+      if (u.includes("/api/rooms/rm-20261206-fbc818")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          room: {
+            id: "rm-20261206-fbc818",
+            title: "ownward主动提示更新",
+            goal: "输出自动更新方案",
+            scope: "private",
+            project: "internal",
+            repoDir: "/tmp/internal",
+            stage: "dev",
+            status: "waiting_human",
+            deliveryPolicy: "gated",
+            autoShipAfterQa: false,
+            participants: [
+              { seat: "dev", roleId: "owner-internal", roleName: "ownward Owner", mode: "rw", taskId: "20261206-lj1h", status: "done" },
+            ],
+            activeSeat: null,
+            budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+            createdAt: "2026-12-06T10:03:33.000Z",
+            updatedAt: "2026-12-06T10:08:11.000Z",
+          },
+          timeline: [
+            {
+              id: "e2",
+              ts: "2026-12-06T10:08:11.000Z",
+              roomId: "rm-20261206-fbc818",
+              type: "role_reply",
+              actor: { kind: "role", name: "ownward Owner", seat: "dev" },
+              text: "### 方案概览\n已完成三端静默更新设计。",
+              meta: { taskId: "20261206-lj1h", truncated: true },
+            },
+          ],
+          blackboard: { brief: "# ownward主动提示更新", spec: "", devHandoff: null, qaReport: null },
+          decisions: [],
+          capability: { isGit: true, hasStageShip: true },
+          deliveryJobs: [],
+          devGit: { branch: "ownward/20261206-lj1h", ahead: 0, dirty: 1, gitOk: true },
+          missingSeats: { qa: true, spec: true, qaRoleExists: false },
+          availableRoles: [{ id: "domain-toolchain", name: "本机与工具链", seatHint: "guest" }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "room:rm-20261206-fbc818" }), root);
+    await tick();
+
+    // 引导条 + 脏文件提示 + 禁用预发布按钮（未提交不能直接预发布）
+    expect(root.querySelector('[data-role="guidance"]')?.textContent).toContain("未提交改动");
+    expect(root.textContent).toContain("1 未提交");
+    expect(root.querySelector('[data-act="room-ship"]')).toBeNull();
+    expect(root.querySelector('[data-act="room-pr"]')).not.toBeNull();
+    // 时间线 Markdown 渲染 + 截断查看全文入口
+    expect(root.querySelector(".nx-rm-ev-md .md-h3")?.textContent).toContain("方案概览");
+    expect(root.textContent).toContain("查看完整答复 →");
+
+    // 房间内直接补齐 QA 验收席位
+    const qaBtn = root.querySelector<HTMLButtonElement>('[data-act="room-ensure-qa"]')!;
+    expect(qaBtn).not.toBeNull();
+    qaBtn.click();
+    await tick();
+    expect(settingsBodies[0]).toEqual({ ensureQa: true });
+    render(null, root);
+  });
+
+  test("waiting_human 态若携带交付失败 lastError，页面必须渲染 danger 横幅展示失败原因", async () => {
+    globalThis.fetch = mock(async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes("/api/rooms/rm-20261206-fail01")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          room: {
+            id: "rm-20261206-fail01",
+            title: "ownward主动提示更新",
+            goal: "自动更新",
+            scope: "private",
+            project: "internal",
+            repoDir: "/tmp/internal",
+            stage: "deliver",
+            status: "waiting_human",
+            lastError: "预发布并上线 (stage --ship) 失败：ownward/20261206-lj1h 与最新 master 存在代码冲突（冲突文件：web/public/i18n-en.js）",
+            deliveryPolicy: "gated",
+            autoShipAfterQa: false,
+            participants: [
+              { seat: "dev", roleId: "owner-internal", roleName: "ownward Owner", mode: "rw", taskId: "20261206-lj1h", branch: "ownward/20261206-lj1h", status: "done" },
+            ],
+            activeSeat: null,
+            budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+            createdAt: "2026-12-06T10:03:33.827Z",
+            updatedAt: "2026-12-06T14:51:57.901Z",
+          },
+          timeline: [],
+          blackboard: { brief: "", spec: "", devHandoff: null, qaReport: null },
+          decisions: [],
+          capability: { isGit: true, hasStageShip: true },
+          deliveryJobs: [],
+          devGit: { branch: "ownward/20261206-lj1h", ahead: 1, dirty: 0, gitOk: true },
+          missingSeats: { qa: true, spec: true, qaRoleExists: false },
+          availableRoles: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "room:rm-20261206-fail01" }), root);
+    await tick();
+
+    const alert = root.querySelector('.nx-rm-banner[role="alert"][data-tone="danger"]');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain("冲突文件：web/public/i18n-en.js");
     render(null, root);
   });
 });

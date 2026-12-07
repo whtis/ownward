@@ -60,13 +60,31 @@ elif bun test --timeout 30000 "${TEST_FILES[@]}" >"$VERIFY_TMP/test.log" 2>&1 \
   && { [ "${#WEB_DOM_TEST_FILES[@]}" -eq 0 ] || web_dom_tests; }; then
   ok "$(grep -oE '[0-9]+ pass' "$VERIFY_TMP/test.log" | paste -sd+ -) bun test"
 else
-  awk '/^[^ #].*\.test\.tsx?:$/ { f = substr($0, 1, length($0) - 1); next }
+  awk '/^(::group::)?[^ #].*\.test\.tsx?:$/ { f = $0; sub(/^::group::/, "", f); sub(/:$/, "", f); next }
        /^[0-9]+ tests? (failed|skipped):$/ { f = ""; next }
        f && (/^\(fail\) |^# Unhandled error/) { print f "  " $0 }' "$VERIFY_TMP/test.log" >"$VERIFY_TMP/test-failures.txt"
   echo "   失败用例（$(wc -l <"$VERIFY_TMP/test-failures.txt" | tr -d ' ') 条）："
   sed 's/^/   /' "$VERIFY_TMP/test-failures.txt"
-  echo "   ---- test.log 尾 80 行 ----"
-  tail -80 "$VERIFY_TMP/test.log"
+  echo "   ---- 失败详情 ----"
+  awk '
+    /^(::group::)?[^ #].*\.test\.tsx?:$/ {
+      if (had_fail && buf != "") printf "%s\n", buf
+      buf = $0; sub(/^::group::/, "", buf); had_fail = 0; next
+    }
+    /^[0-9]+ tests? (failed|skipped):$/ {
+      if (had_fail && buf != "") printf "%s\n", buf
+      buf = ""; had_fail = 0; next
+    }
+    buf != "" {
+      if ($0 == "::endgroup::") next
+      if (/^\(pass\) / || /^\(skip\) /) next
+      buf = buf "\n" $0
+      if (/^\(fail\) |^# Unhandled error/) had_fail = 1
+    }
+    END { if (had_fail && buf != "") printf "%s\n", buf }
+  ' "$VERIFY_TMP/test.log" | head -120
+  echo "   ---- test.log 尾 40 行 ----"
+  tail -40 "$VERIFY_TMP/test.log"
   echo "   完整 test.log：$VERIFY_TMP/test.log"
   bad "bun test 失败"
 fi

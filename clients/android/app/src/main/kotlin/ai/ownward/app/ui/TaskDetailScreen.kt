@@ -116,6 +116,7 @@ fun TaskDetailScreen(
     client: OwnwardClient,
     taskId: String,
     onBack: () -> Unit,
+    onOpenTask: (String) -> Unit = {},
     threadIndex: Int? = null,
     initialView: String? = null,
     focusRequestId: String? = null,
@@ -290,7 +291,7 @@ fun TaskDetailScreen(
                         val card = runCatching { ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.WorkItemsPayload>(data) }
                             .getOrNull()?.items?.firstOrNull { it.id == cardId }
                         val cur = detail?.card
-                        if (card != null && (cur == null || card.lastAt != cur.lastAt || card.column != cur.column || card.pending != cur.pending)) {
+                        if (card != null && (cur == null || card.lastAt != cur.lastAt || card.column != cur.column || card.pending != cur.pending || card.collaboration != cur.collaboration)) {
                             refreshDetail()
                         }
                     }
@@ -648,6 +649,13 @@ fun TaskDetailScreen(
                 }
                 if (running && state?.plan?.isNotEmpty() == true) {
                     PlanStrip(state!!.plan)
+                }
+                detail?.collaboration?.let { collab ->
+                    CollaborationBar(
+                        view = collab,
+                        currentTaskId = taskId,
+                        onOpenTask = onOpenTask,
+                    )
                 }
                 if (state?.stale == true) {
                     Text(
@@ -1196,12 +1204,14 @@ fun handoffBlockReason(state: AgentState): String? = when {
 fun agentProvider(state: AgentState): String =
     state.providerId?.takeIf { it.isNotBlank() } ?: state.backend.ifBlank { "claude" }
 
-/** 标题栏副标题：引擎 · 模型 · 深度（空值写「默认」，别把三段里的某一段悄悄省掉） */
-fun sessionIdentityLabel(state: AgentState): String =
-    tr(
-        "${agentProvider(state)} · ${state.model?.takeIf { it.isNotBlank() } ?: "默认模型"} · ${state.effort?.takeIf { it.isNotBlank() } ?: "默认深度"}",
-        "${agentProvider(state)} · ${state.model?.takeIf { it.isNotBlank() } ?: "default model"} · ${state.effort?.takeIf { it.isNotBlank() } ?: "default depth"}",
+/** 标题栏副标题：引擎 · 模型（及真实思考深度，未指定时不伪造「默认深度」） */
+fun sessionIdentityLabel(state: AgentState): String {
+    val effortSuffix = state.effort?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+    return tr(
+        "${agentProvider(state)} · ${state.model?.takeIf { it.isNotBlank() } ?: "默认模型"}$effortSuffix",
+        "${agentProvider(state)} · ${state.model?.takeIf { it.isNotBlank() } ?: "default model"}$effortSuffix",
     )
+}
 
 /** 额度一行：按会话引擎取对应家的窗口，写法对齐 web 头部 / statusline 的「5h 46%(3h10m)」 */
 fun usageLabel(usage: ProviderUsage?, now: Long = System.currentTimeMillis()): String? {

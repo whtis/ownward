@@ -10,8 +10,9 @@ import { t } from "../i18n.ts";
 import { deliverTaskApi, fetchTaskDeliveryInfo, upgradeTaskToRoomApi, type DeliveryActionKind, type TaskDeliveryInfo } from "../rooms/api.ts";
 import { navigate } from "../router.ts";
 import { openDrawer } from "../state/drawer.ts";
+import { roomsLabEnabled } from "../state/labs.ts";
 import { toast } from "../state/toast.ts";
-import { markSeen, refreshWork } from "../state/work.ts";
+import { markSeen, refreshWork, workItems } from "../state/work.ts";
 import { durationText } from "../time.ts";
 import type { WorkItem, WorkItemDetail, WorkItemDetailResponse } from "../types.ts";
 import { Md } from "./bits.tsx";
@@ -34,13 +35,15 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
   const task: WorkItemDetail | null = data?.item || null;
   const [deliverInfo, setDeliverInfo] = useState<TaskDeliveryInfo | null>(null);
   const [deliverBusy, setDeliverBusy] = useState(false);
+  const roomsOn = roomsLabEnabled();
   useEffect(() => { if (sessionId) void loadRepo(sessionId); }, [sessionId, task?.endedAt]);
+  const workTick = workItems.value?.generatedAt || "";
   useEffect(() => {
     if (!sessionId || !task?.branch) { setDeliverInfo(null); return; }
     let live = true;
     void fetchTaskDeliveryInfo(sessionId).then((r) => { if (live && r?.ok && r.capability) setDeliverInfo(r); }).catch(() => {});
     return () => { live = false; };
-  }, [sessionId, task?.branch, task?.endedAt]);
+  }, [sessionId, task?.branch, task?.endedAt, roomsOn, workTick]);
   const runDeliver = async (action: DeliveryActionKind) => {
     if (!sessionId || deliverBusy) return;
     setDeliverBusy(true);
@@ -48,6 +51,7 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
     setDeliverBusy(false);
     if (!res.ok) { toast(res.msg, "bad"); return; }
     toast(res.msg || t("已启动交付"), "info");
+    void fetchTaskDeliveryInfo(sessionId).then((r) => { if (r?.ok && r.capability) setDeliverInfo(r); }).catch(() => {});
     void loadRepo(sessionId, true);
     void refreshWork();
   };
@@ -79,6 +83,7 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
   const metrics = [files, testMetric(vs, t), prMetric(repo?.pr, item.links?.prUrl, t)].filter((m): m is Metric => !!m);
   const prUrl = safeUrl(repo?.pr?.url || item.links?.prUrl || "");
   const canSeen = item.acts.includes("seen") && !item.seen;
+  const latestDelivery = deliverInfo?.jobs?.[0] ?? null;
   return (
     <article class="nx-report" aria-label={t("汇报")} data-outcome={outcome.glyph}>
       <div class="nx-report-head">
@@ -100,6 +105,16 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
           ))}
         </div>
       )}
+      {latestDelivery && (latestDelivery.status === "running" || latestDelivery.status === "failed") && (
+        <div
+          class="nx-report-delivery"
+          data-st={latestDelivery.status}
+          role={latestDelivery.status === "failed" ? "alert" : "status"}
+        >
+          {latestDelivery.status === "failed" ? "✕ " : "● "}
+          {latestDelivery.summary}
+        </div>
+      )}
       <div class="nx-report-acts">
         <button type="button" class="nx-act" onClick={() => openDrawer("changes")}>{t("看改动")}</button>
         {prUrl && <a class="nx-act" href={safeUrl(prUrl)} target="_blank" rel="noopener">{t("打开 PR")}</a>}
@@ -109,7 +124,7 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
         {task?.branch && !prUrl && deliverInfo?.capability?.isGit && (
           <button type="button" class="nx-act" disabled={deliverBusy} data-act="deliver-pr" onClick={() => void runDeliver("pr")}>{t("开 PR")}</button>
         )}
-        {task?.branch && (
+        {task?.branch && roomsOn && (
           <button type="button" class="nx-act" disabled={deliverBusy} data-act="upgrade-room" onClick={() => void upgradeRoom()}>
             {deliverInfo?.roomId ? t("打开协作室") : t("升为协作室")}
           </button>

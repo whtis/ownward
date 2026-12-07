@@ -17,7 +17,9 @@ import { askConfirm } from "./Confirm.tsx";
 import { Dot, Failed, KV, Loading, Panel } from "./bits.tsx";
 import { rawGet, rawPost } from "./net.ts";
 import { SCHED_DOT, scheduleSummary, sourceHealth, SOURCE_NAMES, specFromForm, specText, usageTone, WEEKDAYS, type SpecForm } from "./run-model.ts";
+import { statusSubTab } from "./status-tab.ts";
 import type { EvolveReply, RestartReply, ScheduleSpecView, ScheduleView } from "./types.ts";
+import { UsageSection } from "./UsageSection.tsx";
 
 const tr = (k: string, ...a: (string | number)[]) => t(k, ...a);
 
@@ -251,17 +253,57 @@ function Evolve() {
 }
 
 export function StatusSection() {
+  const tab = statusSubTab.value;
   return <>
-    <div class="nx-set-cols">
-      <Panel title="事件源" desc="最近一次心跳；启停在「连接器」"><Sources /></Panel>
-      <Panel title="节奏"><Rhythm /></Panel>
+    <div class="nx-set-subbar">
+      <div class="nx-segctl" role="tablist" aria-label={t("系统状态视图")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "runtime"}
+          data-on={tab === "runtime" ? "true" : undefined}
+          data-status-tab="runtime"
+          onClick={() => { statusSubTab.value = "runtime"; }}
+        >
+          {t("运行状态")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "usage"}
+          data-on={tab === "usage" ? "true" : undefined}
+          data-status-tab="usage"
+          onClick={() => { statusSubTab.value = "usage"; }}
+        >
+          {t("用量统计")}
+        </button>
+      </div>
+      <span class="nx-set-flex" />
+      <button
+        type="button"
+        class="nx-btn sm ghost"
+        data-act="open-insights"
+        onClick={() => navigate({ tab: "plugins", item: "insights" })}
+      >
+        {t("运行洞察")} ›
+      </button>
     </div>
-    <div class="nx-set-cols">
-      <Panel title="订阅额度"><Usage /></Panel>
-      <Panel title="快捷动作"><QuickActions /></Panel>
-    </div>
-    <Panel title="运行状态" desc="ownward 自己管理的后台组件"><Schedules /><AllSchedules /></Panel>
-    <Panel title="派发演进任务" desc="让 agent 改 Ownward 自己；上线仍要你审批"><Evolve /></Panel>
-    <Logs />
+    {tab === "usage" ? (
+      <UsageSection />
+    ) : (
+      <>
+        <div class="nx-set-cols">
+          <Panel title="事件源" desc="最近一次心跳；启停在「连接器」"><Sources /></Panel>
+          <Panel title="节奏"><Rhythm /></Panel>
+        </div>
+        <div class="nx-set-cols">
+          <Panel title="订阅额度"><Usage /></Panel>
+          <Panel title="快捷动作"><QuickActions /></Panel>
+        </div>
+        <Panel title="运行状态" desc="ownward 自己管理的后台组件"><Schedules /><AllSchedules /></Panel>
+        <Panel title="派发演进任务" desc="让 agent 改 Ownward 自己；上线仍要你审批"><Evolve /></Panel>
+        <Logs />
+      </>
+    )}
   </>;
 }

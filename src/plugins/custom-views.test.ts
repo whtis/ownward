@@ -12,13 +12,18 @@ import {
 import { resetPluginsForTest, routePlugins } from "./loader.ts";
 
 describe("Custom Views 自定义功能视图注册表与 REST 路由", () => {
-  test("默认内置资产总览（声明式）与消息外部会话种子视图，且默认不占用左侧栏", () => {
+  test("默认内置资产总览、运行洞察（声明式）与消息外部会话种子视图，且默认不占用左侧栏", () => {
     const dir = mkdtempSync(join(tmpdir(), "ownward-cv-"));
     try {
       const { views, pinned } = listCustomViews([], dir);
-      expect(views.map((v) => v.id)).toEqual(["portfolio", "sources"]);
+      expect(views.map((v) => v.id)).toEqual(["portfolio", "insights", "sources"]);
       expect(views[0]?.kind).toBe("declarative");
       expect(views[0]?.dataSource?.path).toBe("/api/portfolio");
+      expect(views[1]?.kind).toBe("declarative");
+      expect(views[1]?.dataSource?.path).toBe("/api/insights");
+      expect(views[1]?.controls?.[0]).toMatchObject({ param: "days", defaultValue: "7" });
+      expect(views[1]?.sections?.some((s) => s.type === "trend-bars")).toBe(true);
+      expect(views[1]?.sections?.some((s) => s.type === "bar-list")).toBe(true);
       const holdingsSection = views[0]?.sections?.find((s) => s.id === "holdings");
       expect(holdingsSection?.filters?.find((f) => f.key === "options")).toEqual({
         key: "options",
@@ -98,6 +103,20 @@ describe("Custom Views 自定义功能视图注册表与 REST 路由", () => {
       });
       const res = await routePlugins(badMcpReq, new URL(badMcpReq.url), { root: pRoot, dataRoot: dir });
       expect(res?.status).toBe(403);
+
+      // 声明式 actions 严格过滤站内 ?tab=... 路由，外部或 javascript: 地址必须被剔除
+      const saved = upsertCustomView({
+        id: "safe-links-check",
+        name: "Safe Links",
+        kind: "declarative",
+        dataSource: { type: "http", path: "/api/insights" },
+        actions: [
+          { label: "恶意", route: "javascript:alert(1)" },
+          { label: "外链", route: "https://evil.example.com" },
+          { label: "合法", route: "?tab=settings&item=status" },
+        ],
+      }, [], dir);
+      expect(saved.saved.actions).toEqual([{ label: "合法", route: "?tab=settings&item=status" }]);
     } finally {
       resetPluginsForTest();
       rmSync(dir, { recursive: true, force: true });

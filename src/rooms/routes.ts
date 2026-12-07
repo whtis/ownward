@@ -12,8 +12,10 @@
 //   POST /api/dev/deliver                 普通单任务一键交付（pr / push / stage / stage-ship，严格 HUMAN_VIA）
 //   POST /api/tasks/:id/upgrade-room      普通单任务一键升级为协作室
 import { listDeliveryJobs, openDeliveryCard, runDeliveryAction } from "../delivery-actions.ts";
+import { isRoomsLabEnabled, labDisabledMessage } from "../labs.ts";
 import { noticeSource } from "../kernel/approval/notices.ts";
-import { activeVault } from "../roles.ts";
+import { repoStatus } from "../repo-panel.ts";
+import { activeVault, listRoles } from "../roles.ts";
 import { DATA } from "../util.ts";
 import {
   handoffRole,
@@ -22,7 +24,7 @@ import {
   updateRoomSettings,
   upgradeTaskToRoom,
 } from "./engine.ts";
-import { applyRoomRolePresetSetup, detectRepoDeliveryCapability, roomPresetsSnapshot } from "./presets.ts";
+import { applyRoomRolePresetSetup, detectRepoDeliveryCapability, qaVerifierRoleId, roomPresetsSnapshot } from "./presets.ts";
 import { getRoom, isValidRoomId, listRoomSummaries, readBlackboard, readTimeline } from "./store.ts";
 import type { DeliveryActionKind, RoomSeat } from "./types.ts";
 
@@ -45,7 +47,7 @@ async function notifyWork(reason: string): Promise<void> {
   } catch { /* 容错 */ }
 }
 
-export async function handleRoomRoutes(req: Request, url: URL): Promise<Response | null> {
+export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA): Promise<Response | null> {
   const p = url.pathname;
 
   // 普通单任务一键交付（ReportCard / Bento 卡片墙直接调）
@@ -77,14 +79,17 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
     const t = loadTasks().find((x) => x.id === taskId);
     if (!t) return json({ ok: false, msg: `找不到任务 ${taskId}` }, 404);
     const capability = detectRepoDeliveryCapability(t.projectDir);
-    const jobs = listDeliveryJobs({ taskId, dataRoot: DATA });
-    const room = (await import("./store.ts")).findRoomByTaskId(taskId, DATA);
+    const jobs = listDeliveryJobs({ taskId, dataRoot });
+    const room = isRoomsLabEnabled() ? (await import("./store.ts")).findRoomByTaskId(taskId, dataRoot) : null;
     return json({ ok: true, taskId, branch: t.branch || "", capability, jobs, roomId: room?.id || null });
   }
+
+  const labDisabled = () => json({ ok: false, errorCode: "LAB_DISABLED", lab: "rooms", msg: labDisabledMessage("rooms") }, 403);
 
   // 普通单任务一键升级为协作室
   const upgradeMatch = p.match(/^\/api\/tasks\/([^/]+)\/upgrade-room$/);
   if (req.method === "POST" && upgradeMatch) {
+    if (!isRoomsLabEnabled()) return labDisabled();
     const taskId = decodeURIComponent(upgradeMatch[1]!);
     const body = await readBody(req);
     try {
@@ -103,6 +108,7 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
   }
 
   if (p !== "/api/rooms" && !p.startsWith("/api/rooms/")) return null;
+  if (!isRoomsLabEnabled()) return labDisabled();
 
   // 预设状态查询
   if (req.method === "GET" && p === "/api/rooms/presets") {
@@ -129,7 +135,7 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
   // 协作室列表
   if (req.method === "GET" && p === "/api/rooms") {
     const includeArchived = url.searchParams.get("includeArchived") === "1" || url.searchParams.get("includeArchived") === "true";
-    return json({ ok: true, rooms: listRoomSummaries({ includeArchived, dataRoot: DATA }) });
+    return json({ ok: true, rooms: listRoomSummaries({ includeArchived, dataRoot }) });
   }
 
   // 新建协作室
@@ -164,7 +170,7 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
 
   // 协作室详情
   if (req.method === "GET" && !tail) {
-    const room = getRoom(roomId, DATA);
+    const room = getRoom(roomId, dataRoot);
     if (!room) return json({ ok: false, msg: `找不到协作室 ${roomId}` }, 404);
     const taskIds = new Set(room.participants.map((x) => x.taskId).filter((x): x is string => !!x));
     taskIds.add(room.id);
@@ -172,14 +178,48 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
     const decisions = approvalService()
       .list({ state: "pending" })
       .filter((d) => taskIds.has(d.taskId) || d.actionId?.endsWith(`:${room.id}`));
+    const devP = room.participants.find((x) => x.seat === "dev");
+    let devGit: { branch: string; ahead: number; dirty: number; gitOk: boolean; diffStat?: string } | null = null;
+    if (devP?.taskId) {
+      try {
+        const rs = await repoStatus(devP.taskId);
+        devGit = {
+          branch: rs.branch,
+          ahead: rs.upstream ? rs.ahead : (rs.localAhead ?? rs.ahead),
+          dirty: rs.dirty,
+          gitOk: rs.gitOk,
+          ...(rs.diffStat ? { diffStat: rs.diffStat } : {}),
+        };
+      } catch { /* 只读容错 */ }
+    }
+    const existingIds = new Set(room.participants.map((p) => p.roleId));
+    const sameScopeActive = listRoles().filter((r) => r.status === "active" && r.scope === room.scope);
+    const qaId = qaVerifierRoleId(room.scope);
+    const hasQaSeat = room.participants.some((p) => p.seat === "qa");
+    const hasSpecSeat = room.participants.some((p) => p.seat === "spec");
+    const qaRoleExists = sameScopeActive.some((r) => r.id === qaId || /\bqa\b|验收员|独立验收|测试验收/i.test(`${r.id} ${r.name} ${r.description}`));
+    const availableRoles = sameScopeActive
+      .filter((r) => !existingIds.has(r.id))
+      .map((r) => {
+        const text = `${r.id} ${r.name} ${r.description}`.toLowerCase();
+        const seatHint: RoomSeat = r.id.startsWith("qa-verifier") || /\bqa\b|验收员|独立验收|测试验收/.test(text)
+          ? "qa"
+          : /产品经理|product|spec|交互设计|需求设计/.test(text)
+            ? "spec"
+            : "guest";
+        return { id: r.id, name: r.name, seatHint, ...(r.description ? { description: r.description } : {}) };
+      });
     return json({
       ok: true,
       room,
-      timeline: readTimeline(roomId, { dataRoot: DATA }),
-      blackboard: readBlackboard(roomId, DATA),
+      timeline: readTimeline(roomId, { dataRoot }),
+      blackboard: readBlackboard(roomId, dataRoot),
       decisions,
       capability: detectRepoDeliveryCapability(room.repoDir),
-      deliveryJobs: listDeliveryJobs({ roomId, dataRoot: DATA }),
+      deliveryJobs: listDeliveryJobs({ roomId, dataRoot }),
+      devGit,
+      missingSeats: { qa: !hasQaSeat, spec: !hasSpecSeat, qaRoleExists },
+      availableRoles,
     });
   }
 
@@ -231,6 +271,7 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
         ...(typeof body.status === "string" ? { status: body.status as any } : {}),
         ...(typeof body.addRoleId === "string" && body.addRoleId.trim() ? { addRoleId: body.addRoleId.trim() } : {}),
         ...(typeof body.addSeat === "string" ? { addSeat: body.addSeat as RoomSeat } : {}),
+        ...(body.ensureQa === true ? { ensureQa: true } : {}),
       });
       await notifyWork("room-settings");
       return json({ ok: true, room });
@@ -241,7 +282,7 @@ export async function handleRoomRoutes(req: Request, url: URL): Promise<Response
 
   // 协作室内一键交付或主动挂交付卡
   if (req.method === "POST" && tail === "deliver") {
-    const room = getRoom(roomId, DATA);
+    const room = getRoom(roomId, dataRoot);
     if (!room) return json({ ok: false, msg: `找不到协作室 ${roomId}` }, 404);
     const devP = room.participants.find((x) => x.seat === "dev");
     if (!devP?.taskId) return json({ ok: false, msg: "协作室尚未产生研发分支，无法执行交付" }, 400);

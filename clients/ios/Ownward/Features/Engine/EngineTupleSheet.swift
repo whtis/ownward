@@ -14,7 +14,12 @@ struct DraftEnginePicker: View {
         Button {
             presented = true
         } label: {
-            Label(selection.map { $0.model.isEmpty ? $0.provider : $0.model } ?? tr("默认模型", "Default model"), systemImage: "cpu")
+            Label(
+                selection.map {
+                    [$0.model.isEmpty ? $0.provider : $0.model, $0.effort].filter { !$0.isEmpty }.joined(separator: " · ")
+                } ?? tr("默认模型", "Default model"),
+                systemImage: "cpu"
+            )
                 .font(.owLabelS).lineLimit(1)
         }
         .buttonStyle(.borderless)
@@ -37,11 +42,17 @@ struct EngineTupleSheet: View {
     @State private var catalogModels: [String: [String]] = [:]
     @State private var catalogEfforts: [String: [String]] = [:]
     @State private var catalogHandoffModels: [String: String] = [:]
+    @State private var catalogDefaultModels: [String: String] = [:]
+    @State private var catalogCliDefaultModels: [String: String] = [:]
+    @State private var catalogCliDefaultEfforts: [String: String] = [:]
     @State private var catalogDisplayNames: [String: [String: String]] = [:]
+    @State private var modelDefaultEffortsByProvider: [String: [String: String]] = [:]
     @State private var codexEffortsByModel: [String: [String]] = [:]
     @State private var modelEffortsByProvider: [String: [String: [String]]] = [:]
     @State private var enabledProviders: [String: Bool] = [:]
     @State private var saving = false
+    @State private var effortTouched = false
+    @State private var providerSwitched = false
     @State private var confirmUnknown = false
     @State private var errorMsg: String?
 
@@ -101,7 +112,7 @@ struct EngineTupleSheet: View {
     private func effortsFor(_ p: String, model m: String) -> [String] {
         guard !p.isEmpty else { return [] }
         if p == "codex" {
-            let effModel = m.isEmpty ? (catalogModels["codex"]?.first ?? workProviderDefaultModel("codex")) : m
+            let effModel = m.isEmpty ? (catalogDefaultModels["codex"] ?? catalogModels["codex"]?.first ?? workProviderDefaultModel("codex")) : m
             if let dyn = codexEffortsByModel[effModel] { return dyn }
             return catalogLoaded ? [] : workProviderEfforts("codex", model: effModel)
         }
@@ -110,6 +121,29 @@ struct EngineTupleSheet: View {
         }
         if let dyn = catalogEfforts[p], !dyn.isEmpty { return dyn }
         return workProviderEfforts(p, model: m)
+    }
+
+    /// 仅返回引擎 / 模型明确声明的真实默认思考深度，未声明时返回空串，绝不猜测。
+    private func knownDefaultEffortFor(_ p: String, model m: String) -> String {
+        guard !p.isEmpty else { return "" }
+        let allowed = effortsFor(p, model: m)
+        guard !allowed.isEmpty else { return "" }
+        let cliModel = catalogCliDefaultModels[p] ?? ""
+        let cliEff = catalogCliDefaultEfforts[p] ?? ""
+        let cliMatches = p != "agy" || m.isEmpty || cliModel.isEmpty || cliModel == m
+        if cliMatches, !cliEff.isEmpty, allowed.contains(cliEff) { return cliEff }
+        let effModel = m.isEmpty
+            ? (p == "codex" ? (catalogDefaultModels["codex"] ?? catalogModels["codex"]?.first ?? "") : cliModel)
+            : m
+        if let modelDef = modelDefaultEffortsByProvider[p]?[effModel], !modelDef.isEmpty, allowed.contains(modelDef) {
+            return modelDef
+        }
+        if !catalogLoaded {
+            let offlineDef = workProviderDefaultEffort(p, model: effModel)
+            if !offlineDef.isEmpty, allowed.contains(offlineDef) { return offlineDef }
+        }
+        if allowed.count == 1, let only = allowed.first { return only }
+        return ""
     }
 
     private var allowEmptyModelEffort: Bool {
@@ -190,15 +224,13 @@ struct EngineTupleSheet: View {
                         }
 
                         // 3. Effort 选择
-                        let efforts = effortsFor(provider, model: model)
+                        let rawEfforts = effortsFor(provider, model: model)
+                        let efforts = (!effort.isEmpty && !rawEfforts.contains(effort)) ? ([effort] + rawEfforts) : rawEfforts
                         if !efforts.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(tr("3. 思考深度 (Effort)", "3. Thinking depth")).font(.owLabel).foregroundStyle(OW.textDim)
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
-                                        if allowEmptyModelEffort {
-                                            effortChip(value: "", label: tr("默认", "Default"))
-                                        }
                                         ForEach(efforts, id: \.self) { ef in
                                             effortChip(value: ef, label: ef)
                                         }
@@ -266,8 +298,8 @@ struct EngineTupleSheet: View {
             errorMsg = nil
             model = value
             let allowed = effortsFor(provider, model: value)
-            if !effort.isEmpty && !allowed.contains(effort) {
-                effort = allowEmptyModelEffort ? "" : (allowed.contains("medium") ? "medium" : (allowed.first ?? ""))
+            if effort.isEmpty || !allowed.contains(effort) {
+                effort = knownDefaultEffortFor(provider, model: value)
             }
         } label: {
             HStack {
@@ -290,6 +322,7 @@ struct EngineTupleSheet: View {
             Haptics.selection()
             confirmUnknown = false
             errorMsg = nil
+            effortTouched = true
             effort = value
         } label: {
             Text(label)
@@ -304,6 +337,8 @@ struct EngineTupleSheet: View {
     private func selectProvider(_ next: String) {
         confirmUnknown = false
         errorMsg = nil
+        providerSwitched = true
+        effortTouched = false
         provider = next
         if next.isEmpty {
             model = ""
@@ -312,7 +347,7 @@ struct EngineTupleSheet: View {
         }
         if isDraft {
             model = ""
-            effort = ""
+            effort = knownDefaultEffortFor(next, model: "")
         } else if next == currentSessionProvider, let s = sessionState {
             model = s.model ?? ""
             effort = s.effort ?? ""
@@ -320,8 +355,7 @@ struct EngineTupleSheet: View {
             let mList = modelsFor(next)
             let defM = catalogHandoffModels[next] ?? workProviderHandoffModel(next)
             model = mList.contains(defM) ? defM : (mList.first ?? defM)
-            let eList = effortsFor(next, model: model)
-            effort = eList.contains("medium") ? "medium" : (eList.first ?? "medium")
+            effort = knownDefaultEffortFor(next, model: model)
         }
     }
 
@@ -354,6 +388,13 @@ struct EngineTupleSheet: View {
                 if let hm = sec["handoffModel"]?.stringValue, !hm.isEmpty {
                     catalogHandoffModels[p] = hm
                 }
+                if let dm = sec["defaultModel"]?.stringValue, !dm.isEmpty {
+                    catalogDefaultModels[p] = dm
+                }
+                if case .object(let cd) = sec["cliDefault"] {
+                    if let cm = cd["model"]?.stringValue, !cm.isEmpty { catalogCliDefaultModels[p] = cm }
+                    if let ce = cd["effort"]?.stringValue, !ce.isEmpty { catalogCliDefaultEfforts[p] = ce }
+                }
                 if case .object(let me) = sec["modelEfforts"] {
                     var map: [String: [String]] = [:]
                     for (mKey, val) in me {
@@ -365,32 +406,48 @@ struct EngineTupleSheet: View {
                 }
                 if case .object(let mi) = sec["modelInfo"] {
                     var names: [String: String] = [:]
+                    var defs: [String: String] = [:]
                     for (mKey, val) in mi {
-                        if case .object(let infoObj) = val, let dn = infoObj["displayName"]?.stringValue, !dn.isEmpty {
-                            names[mKey] = dn
+                        if case .object(let infoObj) = val {
+                            if let dn = infoObj["displayName"]?.stringValue, !dn.isEmpty { names[mKey] = dn }
+                            if let de = infoObj["defaultEffort"]?.stringValue, !de.isEmpty { defs[mKey] = de }
                         }
                     }
                     catalogDisplayNames[p] = names
+                    if !defs.isEmpty { modelDefaultEffortsByProvider[p] = defs }
                 }
             }
             if case .object(let cdx) = root["codex"], case .array(let arr) = cdx["models"] {
                 var slugs: [String] = []
                 var names: [String: String] = [:]
+                var defs: [String: String] = [:]
                 for item in arr {
                     guard case .object(let mObj) = item, let slug = mObj["slug"]?.stringValue, !slug.isEmpty else { continue }
                     slugs.append(slug)
                     if let dn = mObj["displayName"]?.stringValue, !dn.isEmpty { names[slug] = dn }
+                    if let de = mObj["defaultEffort"]?.stringValue, !de.isEmpty { defs[slug] = de }
                     if case .array(let eArr) = mObj["efforts"] {
                         codexEffortsByModel[slug] = eArr.compactMap { $0.stringValue }
                     }
                 }
                 catalogModels["codex"] = slugs
                 catalogDisplayNames["codex"] = names
+                if !defs.isEmpty { modelDefaultEffortsByProvider["codex"] = defs }
+                if let dm = cdx["defaultModel"]?.stringValue, !dm.isEmpty {
+                    catalogDefaultModels["codex"] = dm
+                }
                 if let hm = cdx["handoffModel"]?.stringValue, !hm.isEmpty {
                     catalogHandoffModels["codex"] = hm
                 }
+                if case .object(let cd) = cdx["cliDefault"] {
+                    if let cm = cd["model"]?.stringValue, !cm.isEmpty { catalogCliDefaultModels["codex"] = cm }
+                    if let ce = cd["effort"]?.stringValue, !ce.isEmpty { catalogCliDefaultEfforts["codex"] = ce }
+                }
             }
             catalogLoaded = true
+            if !effortTouched && providerSwitched && !provider.isEmpty && effort.isEmpty {
+                effort = knownDefaultEffortFor(provider, model: model)
+            }
         }
     }
 
@@ -408,11 +465,11 @@ struct EngineTupleSheet: View {
         case .session(let s, let store):
             let curProv = agentProvider(s)
             let effModel = (!allowEmptyModelEffort && model.isEmpty) ? workProviderHandoffModel(provider) : model
-            let effDepth = (!allowEmptyModelEffort && effort.isEmpty) ? workProviderDefaultEffort(provider, model: effModel) : effort
+            // 按界面当前选中值原样提交，不背着界面静默替换未展示的档位
             let outcome = await store.handoff(
                 to: provider,
                 model: effModel,
-                effort: effDepth,
+                effort: effort,
                 reason: provider == curProv ? "manual-reconfigure" : "manual-handoff",
                 confirmUnknownOutcome: confirmUnknown
             )

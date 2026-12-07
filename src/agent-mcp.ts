@@ -5,9 +5,11 @@ import { timingSafeEqual } from "crypto";
 import { DATA, cfg, ensureDir, expandHome, log, run } from "./util.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { agentToolsFile, toolNamesOf, type AgentToolsFile } from "./agent-tools.ts";
-import { agentToolListFor, agentToolNamesFor, findAgentTool, loadAgentTools, type AgentSessionKind, type ToolCaller } from "./agent-tool-registry.ts";
+import { agentToolListFor, agentToolNamesFor, disabledLabForTool, findAgentTool, loadAgentTools, type AgentSessionKind, type ToolCaller } from "./agent-tool-registry.ts";
+import { labDisabledMessage } from "./labs.ts";
 export type { ToolCaller } from "./agent-tool-registry.ts";
 import { LOST_AFTER_MS, judgeCommand, realCommandDeps, type CommandDeps, type CommandOutcome } from "./command-report.ts";
+import { appendMcpCall } from "./insights/mcp-log.ts";
 
 export { reportFromCommand, type TurnMsg } from "./command-report.ts";
 
@@ -123,20 +125,23 @@ export const taskStatus = (t: WorkTask, s: any): string =>
     : t.uncertain ? "结果未知"
     : t.exitCode && t.exitCode !== 0 ? `上一轮没成功（退出码 ${t.exitCode}）` : "空闲";
 
-/** 签发 /mcp/agent 工具授权文件（跨引擎通用：claude / agy / codex 均可按 sessionId 读取注入）。 */
-export function grantAgentTools(sessionId: string, root = DATA, noShell = false, opts: { kind?: AgentSessionKind; toolTimeoutMs?: number } = {}): void {
+/** 签发 /mcp/agent 工具授权文件（跨引擎通用：claude / agy / codex 均可按 sessionId 读取注入）。
+ *  返回 true 表示既有会话的工具清单发生了变化（如热切换实验室开关），调用方可据此轮转常驻进程重新握手。 */
+export function grantAgentTools(sessionId: string, root = DATA, noShell = false, opts: { kind?: AgentSessionKind; toolTimeoutMs?: number } = {}): boolean {
   const f = agentToolsFile(root, sessionId), kind = opts.kind ?? "org-main";
   const tools = agentToolNamesFor(kind);
   const toolTimeoutMs = opts.toolTimeoutMs && opts.toolTimeoutMs >= 1000 ? Math.floor(opts.toolTimeoutMs) : undefined;
   let existing: Partial<AgentToolsFile> | null = null;
   try { existing = JSON.parse(readFileSync(f, "utf8")); } catch { /* 新建 */ }
   const token = typeof existing?.token === "string" && existing.token ? existing.token : "";
+  const prevTools = JSON.stringify([...toolNamesOf(existing?.tools)].sort());
+  const nextTools = JSON.stringify([...toolNamesOf(tools)].sort());
   const same = token
     && (existing?.noShell === true) === noShell
     && (existing?.kind ?? "org-main") === kind
-    && JSON.stringify([...toolNamesOf(existing?.tools)].sort()) === JSON.stringify([...toolNamesOf(tools)].sort())
+    && prevTools === nextTools
     && (existing?.toolTimeoutMs ?? undefined) === toolTimeoutMs;
-  if (same) return;
+  if (same) return false;
   ensureDir(join(root, "agent-tools"));
   chmodSync(join(root, "agent-tools"), 0o700);
   const body: AgentToolsFile = {
@@ -150,6 +155,7 @@ export function grantAgentTools(sessionId: string, root = DATA, noShell = false,
   const tmp = `${f}.${process.pid}.${crypto.randomUUID()}.tmp`;
   writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
   renameSync(tmp, f);
+  return !!token && prevTools !== nextTools;
 }
 
 export async function guardCallerLive(c: ToolCaller): Promise<void> {
@@ -324,11 +330,35 @@ export async function handleAgentMcp(req: Request): Promise<Response> {
   if (method === "tools/list") return rpc(id, { tools: agentToolListFor(caller.kind) });
   if (method !== "tools/call") return rpcError(id, -32601, "method not found");
   const tool = findAgentTool(params?.name, caller.kind);
-  if (!tool) return rpcError(id, -32602, `没有这个工具: ${params?.name}`);
+  if (!tool) {
+    const disabledLab = disabledLabForTool(params?.name, caller.kind);
+    if (disabledLab) {
+      return rpc(id, { content: [{ type: "text", text: labDisabledMessage(disabledLab) }], isError: true });
+    }
+    return rpcError(id, -32602, `没有这个工具: ${params?.name}`);
+  }
   const args = params?.arguments && typeof params.arguments === "object" ? params.arguments as Record<string, unknown> : {};
+  const startedAt = Date.now();
   try {
-    return rpc(id, { content: [{ type: "text", text: JSON.stringify(await tool.handler(caller, args)) }] });
+    const result = await tool.handler(caller, args);
+    appendMcpCall({
+      tool: tool.name,
+      callerKind: caller.kind,
+      taskId: caller.mainTask.id,
+      roleId: caller.mainTask.roleId || "",
+      ok: true,
+      durationMs: Date.now() - startedAt,
+    });
+    return rpc(id, { content: [{ type: "text", text: JSON.stringify(result) }] });
   } catch (e: any) {
+    appendMcpCall({
+      tool: tool.name,
+      callerKind: caller.kind,
+      taskId: caller.mainTask.id,
+      roleId: caller.mainTask.roleId || "",
+      ok: false,
+      durationMs: Date.now() - startedAt,
+    });
     log(`agent tool ${tool.name} [${caller.kind} ${caller.mainTask.id}]: ${e?.message || e}`);
     return rpc(id, { content: [{ type: "text", text: String(e?.message || e).slice(0, 800) }], isError: true });
   }

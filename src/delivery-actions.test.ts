@@ -1,19 +1,32 @@
 // 统一交付动作卡（单任务 + 协作室）与 HUMAN_VIA 红线 4 守门测试。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { Action } from "./actions.ts";
 import { builtinChoiceHandlers, type ChoiceDeps } from "./choice-handlers.ts";
 import type { WorkTask } from "./dispatch.ts";
 import {
+  buildDeliveryLaunchdPlist,
+  buildDeliveryWrapperScript,
   DELIVER_OPTS_GIT,
   DELIVER_OPTS_STAGE,
+  DELIVERY_LAUNCHD_PREFIX,
+  deliveryArtifactPaths,
+  extractDeliveryFailureHint,
   listDeliveryJobs,
+  onDeliveryRoomEvent,
   openDeliveryCard,
+  openRoomHaltCard,
+  openRoomPlanCard,
+  openRoomQaCard,
+  parseLaunchdPrintState,
+  reconcileDeliveryJobs,
   runDeliveryAction,
   useDeliveryDepsForTest,
 } from "./delivery-actions.ts";
+import { getRoom, readTimeline, saveRoom } from "./rooms/store.ts";
+import type { Room, RoomOutboundEvent } from "./rooms/types.ts";
 
 describe("交付动作卡与一键发布执行器", () => {
   let root: string;
@@ -180,5 +193,725 @@ describe("交付动作卡与一键发布执行器", () => {
     expect(prRes.ok).toBe(true);
     expect(repoActs.map((x) => x.action)).toEqual(["commit", "pr"]);
     expect(listDeliveryJobs({ taskId: "t-git", dataRoot: root })[0]?.url).toBe("https://github.com/org/repo/pull/42");
+  });
+
+  test("独立包装脚本可原子落盘退出码与日志，plist 剔除 OWNWARD_* 环境变量", () => {
+    const okStage = join(stageRepo, "scripts", "stage-ok.sh");
+    const failStage = join(stageRepo, "scripts", "stage-fail.sh");
+    writeFileSync(okStage, "#!/bin/bash\necho \"args:$*\"\nexit 0\n", { mode: 0o755 });
+    writeFileSync(failStage, "#!/bin/bash\necho \"boom\" >&2\nexit 7\n", { mode: 0o755 });
+
+    const okPaths = deliveryArtifactPaths("dlv-wrap-ok", root);
+    mkdirSync(okPaths.dir, { recursive: true });
+    mkdirSync(join(root, "logs"), { recursive: true });
+    const okLog = join(root, "logs", "dlv-wrap-ok.log");
+    writeFileSync(okPaths.wrapperPath, buildDeliveryWrapperScript({
+      jobId: "dlv-wrap-ok",
+      projectDir: stageRepo,
+      stageScriptPath: okStage,
+      branch: "ownward/t-stage",
+      ship: true,
+      resultPath: okPaths.resultPath,
+      logPath: okLog,
+      appendLog: true,
+    }), { mode: 0o700 });
+    const okRun = Bun.spawnSync(["/bin/bash", okPaths.wrapperPath]);
+    expect(okRun.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(okPaths.resultPath, "utf8"))).toMatchObject({
+      jobId: "dlv-wrap-ok",
+      exitCode: 0,
+    });
+    expect(readFileSync(okLog, "utf8")).toContain("args:--ship --ref ownward/t-stage");
+
+    const failPaths = deliveryArtifactPaths("dlv-wrap-fail", root);
+    const failLog = join(root, "logs", "dlv-wrap-fail.log");
+    writeFileSync(failPaths.wrapperPath, buildDeliveryWrapperScript({
+      jobId: "dlv-wrap-fail",
+      projectDir: stageRepo,
+      stageScriptPath: failStage,
+      branch: "ownward/t-stage",
+      ship: false,
+      resultPath: failPaths.resultPath,
+      logPath: failLog,
+      appendLog: true,
+    }), { mode: 0o700 });
+    const failRun = Bun.spawnSync(["/bin/bash", failPaths.wrapperPath]);
+    expect(failRun.exitCode).toBe(7);
+    expect(JSON.parse(readFileSync(failPaths.resultPath, "utf8"))).toMatchObject({
+      jobId: "dlv-wrap-fail",
+      exitCode: 7,
+    });
+    expect(readFileSync(failLog, "utf8")).toContain("boom");
+
+    const plist = buildDeliveryLaunchdPlist({
+      label: `${DELIVERY_LAUNCHD_PREFIX}dlv-wrap-ok`,
+      wrapperPath: okPaths.wrapperPath,
+      projectDir: stageRepo,
+      logPath: okLog,
+    });
+    expect(plist).toContain(`<string>${DELIVERY_LAUNCHD_PREFIX}dlv-wrap-ok</string>`);
+    expect(plist).toContain("<key>KeepAlive</key>\n  <false/>");
+    expect(plist).not.toContain("OWNWARD_DATA_ROOT");
+    expect(plist).not.toContain("OWNWARD_BUILD_IDENTITY");
+
+    expect(parseLaunchdPrintState("  state = running\n  pid = 4242\n")).toEqual({ state: "running" });
+    expect(parseLaunchdPrintState("  state = spawn scheduled\n  runs = 0\n  last exit code = (never exited)\n")).toEqual({ state: "pending" });
+    expect(parseLaunchdPrintState("  state = waiting\n  last exit code = (never exited)\n")).toEqual({ state: "pending" });
+    expect(parseLaunchdPrintState("  state = not running\n  runs = 0\n")).toEqual({ state: "pending" });
+    expect(parseLaunchdPrintState("  state = not running\n  last exit code = 0\n")).toEqual({ state: "exited", exitCode: 0 });
+    expect(parseLaunchdPrintState("  state = not running\n  last exit code = 137\n")).toEqual({ state: "exited", exitCode: 137 });
+  });
+
+  test("daemon 重启后可按结果文件幂等收口独立 launchd 交付任务、更新协作室并清理临时产物", async () => {
+    const roomId = "rm-20261206-abc123";
+    const room: Room = {
+      id: roomId,
+      title: "交付测试室",
+      goal: "测试独立交付收口",
+      scope: "private",
+      project: "internal",
+      repoDir: stageRepo,
+      stage: "deliver",
+      status: "ready_to_deliver",
+      deliveryPolicy: "gated",
+      autoShipAfterQa: false,
+      participants: [{
+        seat: "dev",
+        roleId: "owner-internal",
+        roleName: "ownward Owner",
+        mode: "rw",
+        status: "done",
+        taskId: "t-stage",
+        branch: "ownward/t-stage",
+      }],
+      activeSeat: null,
+      budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+      channels: [{ kind: "ownward-web" }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      createdBy: "human",
+    };
+    saveRoom(room, root);
+
+    const cleaned: string[] = [];
+    const emitted: RoomOutboundEvent[] = [];
+    const off = onDeliveryRoomEvent((ev) => emitted.push(ev));
+    try {
+      let launchState: { state: "running" } | { state: "pending" } | { state: "exited"; exitCode?: number } | { state: "missing" } = { state: "pending" };
+      useDeliveryDepsForTest({
+        dataRoot: root,
+        task: (id) => tasks.find((t) => t.id === id),
+        repoStatus: async (id) => {
+          const t = tasks.find((x) => x.id === id)!;
+          return {
+            branch: t.branch || "main",
+            dirty: 0,
+            ahead: 1,
+            behind: 0,
+            statusShort: "",
+            diffStat: "1 file changed",
+            recentLog: "abc1234 feat",
+            isWorktree: true,
+            gitOk: true,
+            upstream: false,
+            pr: null,
+          };
+        },
+        detachMode: "launchd",
+        inspectLaunchdJob: () => launchState,
+        cleanupLaunchdJob: (label) => cleaned.push(label),
+        spawnStage: ({ jobId, dataRoot: dRoot }) => {
+          const p = deliveryArtifactPaths(jobId, dRoot);
+          mkdirSync(p.dir, { recursive: true });
+          writeFileSync(p.wrapperPath, "#!/bin/bash\n");
+          writeFileSync(p.plistPath, "<plist/>\n");
+          // 模拟进程由独立 launchd 托管，不走进程内 onExit
+        },
+        openAction: (a: any) => { actions.push(a); },
+        recordNotice: () => null,
+        log: () => {},
+      });
+
+      const started = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage-ship", via: "web" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      const job = started.job;
+      expect(job.launchdLabel).toBe(`${DELIVERY_LAUNCHD_PREFIX}${job.id}`);
+      expect(job.resultPath).toBeTruthy();
+
+      // 刚 bootstrap 处于 pending (spawn scheduled) 宽限期内，以及进入 running 后均不得误杀
+      expect(reconcileDeliveryJobs(root)).toBe(0);
+      expect(listDeliveryJobs({ roomId, dataRoot: root })[0]?.status).toBe("running");
+      launchState = { state: "running" };
+      expect(reconcileDeliveryJobs(root)).toBe(0);
+      expect(listDeliveryJobs({ roomId, dataRoot: root })[0]?.status).toBe("running");
+
+      // 模拟生产 daemon 已重启，独立 launchd 任务完成后写入结果文件
+      launchState = { state: "exited", exitCode: 0 };
+      writeFileSync(job.resultPath!, JSON.stringify({
+        jobId: job.id,
+        exitCode: 0,
+        endedAt: "2026-12-06T15:00:00Z",
+      }));
+
+      expect(reconcileDeliveryJobs(root, { startup: true })).toBe(1);
+      // 再次巡检严格幂等
+      expect(reconcileDeliveryJobs(root)).toBe(0);
+
+      const settledJob = listDeliveryJobs({ roomId, dataRoot: root })[0]!;
+      expect(settledJob.status).toBe("succeeded");
+      expect(settledJob.endedAt).toBe("2026-12-06T15:00:00Z");
+      expect(cleaned).toEqual([`${DELIVERY_LAUNCHD_PREFIX}${job.id}`]);
+
+      const artifacts = deliveryArtifactPaths(job.id, root);
+      expect(existsSync(artifacts.resultPath)).toBe(false);
+      expect(existsSync(artifacts.wrapperPath)).toBe(false);
+      expect(existsSync(artifacts.plistPath)).toBe(false);
+
+      const finalRoom = getRoom(roomId, root)!;
+      expect(finalRoom.stage).toBe("done");
+      expect(finalRoom.status).toBe("done");
+      const receipts = readTimeline(roomId, { dataRoot: root }).filter((e) => e.type === "verify_receipt");
+      expect(receipts.length).toBe(1);
+      expect(receipts[0]?.meta?.verdict).toBe("pass");
+      expect(emitted.some((e) => e.type === "timeline" && e.status === "done")).toBe(true);
+    } finally {
+      off();
+    }
+  });
+
+  test("同步 bootstrap 失败返回 500；仅预发布成功回 ready_to_deliver；旧任务与非 deliver 房间不被误覆盖；越界路径与非法 label 不执行清理", async () => {
+    const roomId = "rm-20261206-ghi789";
+    const mkRoom = (stage: Room["stage"], status: Room["status"]): Room => ({
+      id: roomId,
+      title: "边界测试室",
+      goal: "测试边界条件",
+      scope: "private",
+      project: "internal",
+      repoDir: stageRepo,
+      stage,
+      status,
+      deliveryPolicy: "gated",
+      autoShipAfterQa: false,
+      participants: [{
+        seat: "dev",
+        roleId: "owner-internal",
+        roleName: "ownward Owner",
+        mode: "rw",
+        status: "done",
+        taskId: "t-stage",
+        branch: "ownward/t-stage",
+      }],
+      activeSeat: null,
+      budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+      channels: [{ kind: "ownward-web" }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      createdBy: "human",
+    });
+
+    // 1. 同步 bootstrap 失败必须返回 ok: false (500)
+    saveRoom(mkRoom("deliver", "ready_to_deliver"), root);
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => tasks.find((t) => t.id === id),
+      repoStatus: async (id) => ({
+        branch: tasks.find((x) => x.id === id)!.branch || "main",
+        dirty: 0,
+        ahead: 1,
+        behind: 0,
+        statusShort: "",
+        diffStat: "1 file changed",
+        recentLog: "abc",
+        isWorktree: true,
+        gitOk: true,
+        upstream: false,
+        pr: null,
+      }),
+      spawnStage: ({ onExit }) => { onExit(1, "启动独立预发布任务失败（launchctl bootstrap 退出码 1）"); },
+      openAction: (a: any) => { actions.push(a); },
+      recordNotice: () => null,
+      log: () => {},
+    });
+    const failedLaunch = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage-ship", via: "web" });
+    expect(failedLaunch.ok).toBe(false);
+    if (!failedLaunch.ok) expect((failedLaunch as { ok: false; status?: number }).status).toBe(500);
+
+    // 2. 仅预发布 (stage) 成功回到 ready_to_deliver
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => tasks.find((t) => t.id === id),
+      repoStatus: async (id) => ({
+        branch: tasks.find((x) => x.id === id)!.branch || "main",
+        dirty: 0,
+        ahead: 1,
+        behind: 0,
+        statusShort: "",
+        diffStat: "1 file changed",
+        recentLog: "abc",
+        isWorktree: true,
+        gitOk: true,
+        upstream: false,
+        pr: null,
+      }),
+      spawnStage: ({ onExit }) => { onExit(0); },
+      openAction: (a: any) => { actions.push(a); },
+      recordNotice: () => null,
+      log: () => {},
+    });
+    const stageOnly = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage", via: "web" });
+    expect(stageOnly.ok).toBe(true);
+    expect(getRoom(roomId, root)?.stage).toBe("deliver");
+    expect(getRoom(roomId, root)?.status).toBe("ready_to_deliver");
+
+    // 3. 退回 dev + waiting_human 的房间不得被滞后的旧交付任务覆盖；越界 resultPath 与非法 label 被安全忽略
+    saveRoom(mkRoom("dev", "waiting_human"), root);
+    const outsideFile = join(root, "keep-me.json");
+    writeFileSync(outsideFile, JSON.stringify({ exitCode: 0 }));
+    const cleanedLabels: string[] = [];
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      detachMode: "launchd",
+      inspectLaunchdJob: () => ({ state: "exited", exitCode: 1 }),
+      cleanupLaunchdJob: (l) => cleanedLabels.push(l),
+      log: () => {},
+    });
+    const olderPaths = deliveryArtifactPaths("dlv-older-1", root);
+    mkdirSync(olderPaths.dir, { recursive: true });
+    writeFileSync(olderPaths.resultPath, JSON.stringify({ jobId: "dlv-older-1", exitCode: 0 }));
+    writeFileSync(join(root, "rooms", "delivery-jobs.json"), JSON.stringify([
+      {
+        id: "dlv-older-1",
+        taskId: "t-stage",
+        roomId,
+        action: "stage-ship",
+        branch: "ownward/t-stage",
+        status: "running",
+        startedAt: "2026-12-06T12:00:00.000Z",
+        summary: "old",
+        logPath: join(root, "logs", "dlv-older-1.log"),
+        resultPath: olderPaths.resultPath,
+        launchdLabel: "com.apple.not-ownward",
+        via: "web",
+      },
+      {
+        id: "dlv-evil-path",
+        taskId: "t-stage",
+        action: "stage-ship",
+        branch: "ownward/t-stage",
+        status: "running",
+        startedAt: "2026-12-06T12:00:00.000Z",
+        summary: "evil",
+        logPath: join(root, "logs", "dlv-evil-path.log"),
+        resultPath: outsideFile,
+        launchdLabel: "com.apple.Finder",
+        via: "web",
+      },
+    ], null, 2));
+
+    expect(reconcileDeliveryJobs(root, { startup: true })).toBe(2);
+    expect(getRoom(roomId, root)?.stage).toBe("dev");
+    expect(getRoom(roomId, root)?.status).toBe("waiting_human");
+    expect(cleanedLabels).toEqual([]);
+    expect(existsSync(outsideFile)).toBe(true);
+  });
+
+  test("daemon 启动时清理旧版孤儿 running 交付任务，且不覆盖已切回研发运行中的协作室状态", () => {
+    const roomId = "rm-20261206-def456";
+    const room: Room = {
+      id: roomId,
+      title: "活跃研发室",
+      goal: "测试孤儿清理保护",
+      scope: "private",
+      project: "internal",
+      repoDir: stageRepo,
+      stage: "dev",
+      status: "running",
+      deliveryPolicy: "gated",
+      autoShipAfterQa: false,
+      participants: [{
+        seat: "dev",
+        roleId: "owner-internal",
+        roleName: "ownward Owner",
+        mode: "rw",
+        status: "running",
+        taskId: "t-stage",
+        branch: "ownward/t-stage",
+      }],
+      activeSeat: "dev",
+      budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+      channels: [{ kind: "ownward-web" }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      createdBy: "human",
+    };
+    saveRoom(room, root);
+
+    // 写入旧版 daemon 遗留的无 launchdLabel、无 resultPath 的 running 交付任务
+    writeFileSync(join(root, "rooms", "delivery-jobs.json"), JSON.stringify([
+      {
+        id: "dlv-legacy-orphan",
+        taskId: "t-stage",
+        roomId,
+        action: "stage-ship",
+        branch: "ownward/t-stage",
+        status: "running",
+        startedAt: "2026-12-06T13:40:52.014Z",
+        summary: "已启动 预发布并上线 (stage --ship)",
+        logPath: join(root, "logs", "dlv-legacy-orphan.log"),
+        via: "web",
+      },
+    ], null, 2));
+
+    expect(reconcileDeliveryJobs(root, { startup: true })).toBe(1);
+    const settled = listDeliveryJobs({ dataRoot: root })[0]!;
+    expect(settled.status).toBe("failed");
+    expect(settled.summary).toContain("daemon 重启中断");
+
+    // 不得覆盖当前正在运行的 dev 阶段
+    const afterRoom = getRoom(roomId, root)!;
+    expect(afterRoom.stage).toBe("dev");
+    expect(afterRoom.status).toBe("running");
+  });
+
+  test("独立 launchd 任务无结果文件异常退出时按失败收口；缺失状态受宽限期保护", () => {
+    const cleaned: string[] = [];
+    let probe: { state: "running" } | { state: "exited"; exitCode?: number } | { state: "missing" } = { state: "missing" };
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      detachMode: "launchd",
+      inspectLaunchdJob: () => probe,
+      cleanupLaunchdJob: (label) => cleaned.push(label),
+      log: () => {},
+    });
+
+    const startedAt = "2026-12-06T14:00:00.000Z";
+    mkdirSync(join(root, "rooms"), { recursive: true });
+    writeFileSync(join(root, "rooms", "delivery-jobs.json"), JSON.stringify([
+      {
+        id: "dlv-crash-1",
+        taskId: "t-stage",
+        action: "stage-ship",
+        branch: "ownward/t-stage",
+        status: "running",
+        startedAt,
+        summary: "running",
+        logPath: join(root, "logs", "dlv-crash-1.log"),
+        resultPath: deliveryArtifactPaths("dlv-crash-1", root).resultPath,
+        launchdLabel: `${DELIVERY_LAUNCHD_PREFIX}dlv-crash-1`,
+        via: "web",
+      },
+    ], null, 2));
+
+    // 15 秒宽限期内非 startup 巡检不误杀
+    expect(reconcileDeliveryJobs(root, { nowMs: Date.parse(startedAt) + 5_000 })).toBe(0);
+
+    // 进程异常退出且未写结果文件 → 立即按失败收口
+    probe = { state: "exited", exitCode: 137 };
+    expect(reconcileDeliveryJobs(root, { nowMs: Date.parse(startedAt) + 6_000 })).toBe(1);
+    const settled = listDeliveryJobs({ dataRoot: root })[0]!;
+    expect(settled.status).toBe("failed");
+    expect(settled.summary).toContain("未写入结果文件");
+    expect(cleaned).toEqual([`${DELIVERY_LAUNCHD_PREFIX}dlv-crash-1`]);
+  });
+
+  test("stage.sh 语法有效、inside_prod_daemon 准确识别且 schedule_deferred_install 无未绑定变量", () => {
+    const scriptPath = join(import.meta.dir, "..", "scripts", "stage.sh");
+    const syntax = Bun.spawnSync(["bash", "-n", scriptPath]);
+    expect(syntax.exitCode).toBe(0);
+
+    // 外部普通 shell 不应命中 inside_prod_daemon
+    const outside = Bun.spawnSync(["bash", "-c", `
+      OWNWARD_STAGE_PROD_ROOT="$1" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "$2"
+      if inside_prod_daemon; then exit 10; else exit 0; fi
+    `, "_", stageRepo, scriptPath]);
+    expect(outside.exitCode).toBe(0);
+
+    // XPC_SERVICE_NAME 匹配时直接命中 inside_prod_daemon（覆盖 double-fork / reparented 进程）
+    const byXpc = Bun.spawnSync(["bash", "-c", `
+      export XPC_SERVICE_NAME="ai.ownward.test.daemon.xpc"
+      OWNWARD_STAGE_PROD_ROOT="$1" OWNWARD_DAEMON_LABEL="ai.ownward.test.daemon.xpc" source "$2"
+      if inside_prod_daemon; then exit 0; else exit 12; fi
+    `, "_", stageRepo, scriptPath]);
+    expect(byXpc.exitCode).toBe(0);
+
+    // 祖先命令包含 $PROD/src/daemon.ts 时必须命中 inside_prod_daemon
+    mkdirSync(join(stageRepo, "src"), { recursive: true });
+    const fakeDaemon = join(stageRepo, "src", "daemon.ts");
+    writeFileSync(fakeDaemon, `#!/bin/bash
+      OWNWARD_STAGE_PROD_ROOT="${stageRepo}" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "${scriptPath}"
+      if inside_prod_daemon; then exit 0; else exit 11; fi
+    `, { mode: 0o755 });
+    const inside = Bun.spawnSync(["/bin/bash", fakeDaemon]);
+    expect(inside.exitCode).toBe(0);
+
+    // 相对路径 src/daemon.ts 且 cwd == $PROD 时命中；位于 $DEV/src/daemon.ts 时不误判
+    const devRepo = join(root, "dev");
+    mkdirSync(join(devRepo, "src"), { recursive: true });
+    const fakeDevDaemon = join(devRepo, "src", "daemon.ts");
+    writeFileSync(fakeDevDaemon, `#!/bin/bash
+      OWNWARD_STAGE_PROD_ROOT="${stageRepo}" OWNWARD_STAGE_DEV_ROOT="${devRepo}" OWNWARD_DAEMON_LABEL="ai.ownward.test.nonexistent.daemon" XPC_SERVICE_NAME="" source "${scriptPath}"
+      if inside_prod_daemon; then exit 13; else exit 0; fi
+    `, { mode: 0o755 });
+    const insideDev = Bun.spawnSync(["/bin/bash", fakeDevDaemon], { cwd: devRepo });
+    expect(insideDev.exitCode).toBe(0);
+
+    const relProd = Bun.spawnSync(["/bin/bash", "src/daemon.ts"], { cwd: stageRepo });
+    expect(relProd.exitCode).toBe(0);
+
+    // schedule_deferred_install 实际生成脚本与 plist（mock launchctl），严防 set -u unbound variable
+    const mockBin = join(root, "mock-bin");
+    mkdirSync(mockBin, { recursive: true });
+    writeFileSync(join(mockBin, "launchctl"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+    const deferredLog = join(root, "deferred.log");
+    const deferredRun = Bun.spawnSync(["bash", "-c", `
+      export PATH="$3:$PATH"
+      OWNWARD_STAGE_PROD_ROOT="$1" OWNWARD_STAGE_DEV_ROOT="$2" source "$4"
+      mkdir -p "$STATE"
+      schedule_deferred_install "" 0 "$5"
+      bash -n "$STATE/deferred-promote.sh"
+      test -f "$STATE/promote.plist"
+    `, "_", stageRepo, devRepo, mockBin, scriptPath, deferredLog]);
+    expect(deferredRun.exitCode).toBe(0);
+    expect(readFileSync(join(devRepo, "data", "staging", "deferred-promote.sh"), "utf8")).toContain("bash install.sh");
+  });
+
+  test("重复挂交付卡与协作室决策卡一律传 revive: true，已 resolved 的同 taskId 卡片可真实复活并重新推送待拍板 Decision", async () => {
+    const calls: { id: string; revive?: boolean }[] = [];
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => tasks.find((t) => t.id === id),
+      repoStatus: async (id) => ({
+        branch: tasks.find((x) => x.id === id)!.branch || "main",
+        dirty: 0,
+        ahead: 1,
+        behind: 0,
+        statusShort: "",
+        diffStat: "1 file changed",
+        recentLog: "abc",
+        isWorktree: true,
+        gitOk: true,
+        upstream: false,
+        pr: null,
+      }),
+      openAction: (a: any, opts?: { revive?: boolean }) => { calls.push({ id: a.id, revive: opts?.revive }); },
+      log: () => {},
+    });
+
+    await openDeliveryCard("t-stage", { summary: "第二轮迭代完成" });
+    openRoomPlanCard("rm-20261206-abc123", "t-stage", "第二轮方案");
+    openRoomQaCard("rm-20261206-abc123", "t-stage", "第二轮验收");
+    openRoomHaltCard("rm-20261206-abc123", "t-stage", "再次熔断");
+    expect(calls).toEqual([
+      { id: "deliver:t-stage", revive: true },
+      { id: "room-plan:rm-20261206-abc123", revive: true },
+      { id: "room-qa:rm-20261206-abc123", revive: true },
+      { id: "room-halt:rm-20261206-abc123", revive: true },
+    ]);
+
+    // 真实隔离数据目录端到端验证：actions.ts openAction(revive: true) + ApprovalService 拍板桥同毫秒复活
+    const isoData = mkdtempSync(join(tmpdir(), "ownward-delivery-revive-"));
+    const actionsMod = JSON.stringify(join(import.meta.dir, "actions.ts"));
+    const approvalMod = JSON.stringify(join(import.meta.dir, "kernel", "approval", "service.ts"));
+    const script = `
+      import { listActions, openAction, resolveActionExact } from ${actionsMod};
+      import { ApprovalService } from ${approvalMod};
+      const id = "deliver:20261206-q4st";
+      const svc = new ApprovalService(process.env.OWNWARD_DATA_ROOT, {
+        actions: {
+          list: async () => listActions(true),
+          choose: async () => ({ status: 200, body: { ok: true, msg: "ok" } }),
+          shelve: () => true,
+        },
+        sessionOfTask: async (tid) => tid,
+        notifier: { send: async () => ({ ok: true }) },
+      });
+      const base = {
+        id,
+        kind: "decide",
+        source: "delivery",
+        title: "可交付放行：第一轮",
+        reason: "第一轮摘要",
+        ref: { task_id: "20261206-q4st" },
+        options: ["预发布并上线", "暂不发布"],
+      };
+      openAction(base, { revive: true });
+      await svc.syncAction(listActions(true).find((x) => x.id === id));
+      resolveActionExact(id, "option:预发布并上线");
+      await svc.syncAction(listActions(true).find((x) => x.id === id));
+      const settled = svc.list({ taskId: "20261206-q4st" })[0];
+      // 同一任务第二轮再次调用 openAction(..., { revive: true })
+      openAction({ ...base, title: "可交付放行：第二轮", reason: "第二轮实验室开关摘要" }, { revive: true });
+      const revivedAction = listActions(true).find((x) => x.id === id);
+      await svc.syncAction(revivedAction);
+      const revivedDecision = svc.list({ taskId: "20261206-q4st" })[0];
+      console.log(JSON.stringify({
+        settledState: settled?.state,
+        revivedActionState: revivedAction?.state,
+        revivedActionReason: revivedAction?.reason,
+        revivedActionUpdatedLater: revivedAction.updatedAt > (settled.outcome?.at || settled.requestedAt),
+        revivedDecisionState: revivedDecision?.state,
+        revivedDecisionQuestion: revivedDecision?.subject?.question,
+      }));
+    `;
+    try {
+      const runRes = Bun.spawnSync([process.execPath, "-e", script], {
+        env: { ...process.env, OWNWARD_DATA_ROOT: isoData, OWNWARD_CONFIG_ROOT: isoData },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(runRes.exitCode).toBe(0);
+      const out = JSON.parse(Buffer.from(runRes.stdout).toString("utf8").trim().split("\n").pop()!);
+      expect(out).toEqual({
+        settledState: "decided",
+        revivedActionState: "open",
+        revivedActionReason: "第二轮实验室开关摘要",
+        revivedActionUpdatedLater: true,
+        revivedDecisionState: "pending",
+        revivedDecisionQuestion: "第二轮实验室开关摘要",
+      });
+    } finally {
+      rmSync(isoData, { recursive: true, force: true });
+    }
+  });
+
+  test("异步发布失败自动提取日志错误行、写任务 Notice、发失败提醒、支持防重并在重启/成功后清除 lastError", async () => {
+    const notices: string[] = [];
+    const failureAlerts: { taskId: string; summary: string; branch: string }[] = [];
+    const workSignals: string[] = [];
+    let pendingExit: ((code: number) => void) | null = null;
+    let lastLogPath = "";
+
+    const roomId = "rm-20261206-fbc999";
+    saveRoom({
+      id: roomId,
+      title: "冲突回执验证室",
+      goal: "验证失败提示与清理",
+      scope: "private",
+      project: "internal",
+      repoDir: stageRepo,
+      stage: "deliver",
+      status: "ready_to_deliver",
+      deliveryPolicy: "gated",
+      autoShipAfterQa: false,
+      participants: [{
+        seat: "dev",
+        roleId: "owner-internal",
+        roleName: "ownward Owner",
+        mode: "rw",
+        status: "done",
+        taskId: "t-stage",
+        branch: "ownward/t-stage",
+      }],
+      activeSeat: null,
+      budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+      channels: [{ kind: "ownward-web" }],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      createdBy: "human",
+    }, root);
+
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => tasks.find((t) => t.id === id),
+      repoStatus: async (id) => ({
+        branch: tasks.find((x) => x.id === id)!.branch || "main",
+        dirty: 0,
+        ahead: 1,
+        behind: 0,
+        statusShort: "",
+        diffStat: "1 file changed",
+        recentLog: "abc",
+        isWorktree: true,
+        gitOk: true,
+        upstream: false,
+        pr: null,
+      }),
+      spawnStage: (input) => {
+        lastLogPath = input.logPath;
+        pendingExit = (code) => input.onExit(code);
+      },
+      recordNotice: (input: any) => { notices.push(input.text); return null; },
+      notifyFailure: (input) => { failureAlerts.push({ taskId: input.taskId, summary: input.summary, branch: input.branch }); },
+      notifyWorkChanged: (reason) => { workSignals.push(reason); },
+      log: () => {},
+    });
+
+    // 1. 启动中防重：同一任务重复触发返回 409
+    const r1 = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage-ship", via: "web" });
+    expect(r1.ok).toBe(true);
+    const dup = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage-ship", via: "web" });
+    expect(dup.ok).toBe(false);
+    if (!dup.ok) expect((dup as { ok: false; status?: number }).status).toBe(409);
+
+    // 2. 写入含 ❌ 冲突文件的日志并触发退出码 1
+    mkdirSync(join(root, "logs"), { recursive: true });
+    writeFileSync(
+      lastLogPath,
+      "\n== 1/6 同步 dev 分支\n   ❌ ownward/t-stage 与最新 master 存在代码冲突（冲突文件：web/public/i18n-en.js）：请在该分支 worktree 执行 git rebase master 解决冲突后重跑\n",
+    );
+    expect(extractDeliveryFailureHint(lastLogPath)).toContain("冲突文件：web/public/i18n-en.js");
+    pendingExit!(1);
+
+    const failedJob = listDeliveryJobs({ taskId: "t-stage", dataRoot: root })[0]!;
+    expect(failedJob.status).toBe("failed");
+    expect(failedJob.summary).toContain("冲突文件：web/public/i18n-en.js");
+    expect(getRoom(roomId, root)?.lastError).toContain("冲突文件：web/public/i18n-en.js");
+    expect(failureAlerts.length).toBe(1);
+    expect(failureAlerts[0]!.summary).toContain("web/public/i18n-en.js");
+    expect(notices.some((n) => n.includes("冲突文件：web/public/i18n-en.js"))).toBe(true);
+    expect(workSignals).toContain("delivery-settled");
+
+    // 3. 重新启动预发布立即清除旧 lastError，成功收口保持无 lastError
+    const r2 = await runDeliveryAction({ taskId: "t-stage", roomId, action: "stage-ship", via: "web" });
+    expect(r2.ok).toBe(true);
+    expect(getRoom(roomId, root)?.lastError).toBeUndefined();
+    pendingExit!(0);
+    expect(getRoom(roomId, root)?.status).toBe("done");
+    expect(getRoom(roomId, root)?.lastError).toBeUndefined();
+  });
+
+  test("stage.sh sync_dev_branch 遇到代码冲突时报错包含具体冲突文件名并自动 abort 保持 dev 干净", () => {
+    const scriptPath = join(import.meta.dir, "..", "scripts", "stage.sh");
+    const prodRepo = join(root, "prod-conflict");
+    const devRepo = join(root, "dev-conflict");
+    mkdirSync(prodRepo, { recursive: true });
+    const git = (cwd: string, args: string[]) => {
+      const r = Bun.spawnSync(["git", "-C", cwd, ...args], {
+        env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@e.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@e.com" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${Buffer.from(r.stderr).toString("utf8")}`);
+    };
+    git(prodRepo, ["init", "-b", "master"]);
+    writeFileSync(join(prodRepo, "i18n-en.js"), "a\n");
+    git(prodRepo, ["add", "i18n-en.js"]);
+    git(prodRepo, ["commit", "-m", "base"]);
+    git(prodRepo, ["branch", "dev"]);
+    git(prodRepo, ["worktree", "add", devRepo, "dev"]);
+
+    // 特性分支改同一行
+    git(prodRepo, ["checkout", "-b", "ownward/feat-conflict"]);
+    writeFileSync(join(prodRepo, "i18n-en.js"), "feat\n");
+    git(prodRepo, ["commit", "-am", "feat"]);
+
+    // master 改同一行制造冲突
+    git(prodRepo, ["checkout", "master"]);
+    writeFileSync(join(prodRepo, "i18n-en.js"), "master\n");
+    git(prodRepo, ["commit", "-am", "master"]);
+
+    const runRes = Bun.spawnSync(["bash", "-c", `
+      OWNWARD_STAGE_PROD_ROOT="$1" OWNWARD_STAGE_DEV_ROOT="$2" source "$3"
+      sync_dev_branch "ownward/feat-conflict" 0
+    `, "_", prodRepo, devRepo, scriptPath], { stdout: "pipe", stderr: "pipe" });
+
+    expect(runRes.exitCode).not.toBe(0);
+    const stderr = Buffer.from(runRes.stderr).toString("utf8");
+    expect(stderr).toContain("存在代码冲突");
+    expect(stderr).toContain("冲突文件：i18n-en.js");
+    // abort 后 dev 工作区必须干净（不留未合并冲突态）
+    const status = Bun.spawnSync(["git", "-C", devRepo, "status", "--short"], { stdout: "pipe" });
+    expect(Buffer.from(status.stdout).toString("utf8").trim()).toBe("");
   });
 });

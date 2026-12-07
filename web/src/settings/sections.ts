@@ -18,19 +18,19 @@ export const SETTINGS_SECTIONS = [
   { id: "models", group: "common", label: "模型", desc: "当前活跃引擎、各处默认模型与思考深度" },
   { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色记忆、心跳与事件分流" },
   { id: "dispatch", group: "work", label: "派发", desc: "派发默认值、Worktree、卡住巡检与上下文压缩" },
+  { id: "labs", group: "work", label: "实验室", desc: "按需开启实验性功能；默认关闭，可随时开关" },
   { id: "connectors", group: "outside", label: "连接器", desc: "飞书、GitHub 的开关与凭据" },
   { id: "vault", group: "outside", label: "知识库", desc: "知识库目录、工作仓库识别与同步" },
   { id: "skills", group: "outside", label: "Skills", desc: "跨引擎符号链接同步与纳管" },
   { id: "system", group: "system", label: "引擎与安全", desc: "整节都是高风险项：Provider、命令路径、架构权限与工作台网络" },
-  { id: "status", group: "status", label: "运行状态", desc: "运行状态与日志；这里的按钮会立即执行" },
-  { id: "usage", group: "status", label: "用量", desc: "会话、token 与折算费用" },
+  { id: "status", group: "status", label: "系统状态", desc: "运行状态、用量统计与日志；这里的按钮会立即执行" },
 ] as const satisfies readonly { id: string; group: SettingsGroup; label: string; desc: string }[];
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]["id"];
 export const DEFAULT_SECTION: SettingsSection = "general";
 
-/** 重排前的节 id → 新节（书签、飞书卡片、cli 打印过的 ?tab=settings&item=run 这类地址不能落空）；其余旧 id 与新 id 同名 */
-// run 落到 status 不落 general（评审 L3）：旧「运行」节是原来的默认落点，书签多半冲着日志 / 事件源去的
-export const OLD_SECTION_IDS: Readonly<Record<string, SettingsSection>> = { run: "status", engines: "models", ui: "general", worktrees: "dispatch" };
+/** 重排前的节 id → 新节（书签、飞书卡片、cli 打印过的 ?tab=settings&item=run / usage 这类地址不能落空）；其余旧 id 与新 id 同名 */
+// run / usage 均落到 status（系统状态）：运行状态与用量统计已合并至同一分节
+export const OLD_SECTION_IDS: Readonly<Record<string, SettingsSection>> = { run: "status", usage: "status", engines: "models", ui: "general", worktrees: "dispatch" };
 
 /** 地址里的 item → 分节：新 id 原样、旧 id 转新、认不得回默认节 */
 export function sectionOf(item: string | null | undefined): SettingsSection {

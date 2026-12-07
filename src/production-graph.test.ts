@@ -22,6 +22,7 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
       "./plugins/mcp-gateway-tools.ts",
       "./portfolio/index.ts",
       "./rooms/tools.ts",
+      "./insights/mcp-tool.ts",
     ]);
     expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master", "room-member"]);
   });

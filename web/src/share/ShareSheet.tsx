@@ -5,6 +5,7 @@
 import { render } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Msg } from "../conversation/fold.ts";
+import { DialogCloseButton } from "../dialog.tsx";
 import { lang, t } from "../i18n.ts";
 import { toast } from "../state/toast.ts";
 import { cardKey, defaultPicks, fileName, pickables, rangeFragments, toCard } from "./model.ts";
@@ -32,7 +33,7 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   const [format, setFormat] = useState(() => (FORMATS[store.get("ownward-share-format")] ? store.get("ownward-share-format") : guessFormat()));
   const [redactOn, setRedact] = useState(true);
   const [preview, setImg] = useState<{ key: string; blob: Blob; url: string } | null>(null), [err, setErr] = useState(""), [canShare, setCanShare] = useState(false);
-  const seq = useRef(0);
+  const seq = useRef(0), dlg = useRef<HTMLDivElement>(null);
 
   const messages: CardMsg[] = usePreset && preset ? preset.map(({ role, text }) => ({ role, text })) : toCard(list, picked);
   const key = JSON.stringify([cardKey(messages), title, theme, format, redactOn, usePreset, picked]);
@@ -58,6 +59,7 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
   }, [key]);
   useEffect(() => () => { setImg((old) => { if (old) URL.revokeObjectURL(old.url); return null; }); }, []);
   useEffect(() => {
+    dlg.current?.focus({ preventScroll: true });
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };
     addEventListener("keydown", esc);
     return () => removeEventListener("keydown", esc);
@@ -81,9 +83,9 @@ export function ShareSheet({ ctx, onClose }: { ctx: ShareCtx; onClose: () => voi
 
   return (
     <div class="nx-overlay nx-share-ov" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="nx-share" role="dialog" aria-modal="true" aria-label={t("分享图片")}>
+      <div ref={dlg} tabIndex={-1} class="nx-share" role="dialog" aria-modal="true" aria-label={t("分享图片")}>
         <div class="nx-picker-h"><b>{t("分享图片")}</b><span class="nx-dim">{t("图片只在本机生成，不会上传")}</span><span class="nx-spacer" />
-          <button type="button" class="nx-icon-btn" aria-label={t("关闭")} onClick={onClose}>✕</button></div>
+          <DialogCloseButton onClick={onClose} /></div>
         <div class="nx-share-body">
           <div class="nx-share-pick" aria-label={t("选择消息")}>
             {usePreset && preset ? (

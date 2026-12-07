@@ -1,5 +1,6 @@
 // 自定义功能视图新建/编辑弹窗：支持「声明式数据看板（API / MCP 工具数据源）」与「插件/本地 Web 页面嵌入」。
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { DialogCloseButton } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 import { rawPost } from "../settings/net.ts";
 import { applyPinnedViews, viewIconPath, type PinnedViewItem, type ViewIconName } from "../state/pinned-views.ts";
@@ -61,6 +62,8 @@ export function ViewEditorDialog({
   const [layoutJson, setLayoutJson] = useState(() =>
     JSON.stringify(
       {
+        ...(initial?.controls?.length ? { controls: initial.controls } : {}),
+        ...(initial?.actions?.length ? { actions: initial.actions } : {}),
         metrics: initial?.metrics ?? DEFAULT_DECLARATIVE_LAYOUT.metrics,
         sections: initial?.sections ?? DEFAULT_DECLARATIVE_LAYOUT.sections,
       },
@@ -69,8 +72,10 @@ export function ViewEditorDialog({
     ),
   );
   const [busy, setBusy] = useState(false);
+  const dlg = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    dlg.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -134,7 +139,7 @@ export function ViewEditorDialog({
 
   const submit = async (e: Event) => {
     e.preventDefault();
-    let parsedLayout: { metrics?: unknown[]; sections?: unknown[] } = {};
+    let parsedLayout: { controls?: unknown[]; actions?: unknown[]; metrics?: unknown[]; sections?: unknown[] } = {};
     if (kind === "declarative") {
       try {
         parsedLayout = JSON.parse(layoutJson);
@@ -160,6 +165,8 @@ export function ViewEditorDialog({
       body.dataSource = dsType === "mcp"
         ? { type: "mcp", appId: mcpAppId.trim(), toolName: mcpToolName.trim() }
         : { type: "http", path: httpPath.trim() };
+      if (Array.isArray(parsedLayout.controls)) body.controls = parsedLayout.controls;
+      if (Array.isArray(parsedLayout.actions)) body.actions = parsedLayout.actions;
       body.metrics = Array.isArray(parsedLayout.metrics) ? parsedLayout.metrics : [];
       body.sections = Array.isArray(parsedLayout.sections) ? parsedLayout.sections : [];
     }
@@ -178,22 +185,23 @@ export function ViewEditorDialog({
 
   return (
     <div class="nx-overlay" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="nx-picker nx-plg-modal" role="dialog" aria-modal="true" aria-labelledby="nx-ve-title">
+      <div ref={dlg} tabIndex={-1} class="nx-picker nx-plg-modal" role="dialog" aria-modal="true" aria-labelledby="nx-ve-title">
         <div class="nx-picker-h nx-plg-modal-h">
           <b id="nx-ve-title">{isEdit ? t("编辑自定义功能") : t("新建自定义功能")}</b>
-          {!isEdit && (
-            <div class="nx-plg-presets">
-              <span class="nx-dim">{t("快速模板：")}</span>
-              <button type="button" class="nx-btn sm ghost" onClick={() => applyPreset("signals")}>{t("盘中异动雷达")}</button>
-              <button type="button" class="nx-btn sm ghost" onClick={() => applyPreset("strategies")}>{t("量化策略库")}</button>
-            </div>
-          )}
           <span class="nx-spacer" />
-          <button type="button" class="nx-icon-btn" aria-label={t("关闭")} onClick={onClose}>✕</button>
+          <DialogCloseButton onClick={onClose} />
         </div>
 
         <form class="nx-plg-form" onSubmit={(e) => void submit(e)}>
-          <div class="nx-plg-form-grid">
+          <div class="nx-plg-form-body">
+            {!isEdit && (
+              <div class="nx-plg-presets">
+                <span class="nx-dim">{t("快速模板：")}</span>
+                <button type="button" class="nx-btn sm" onClick={() => applyPreset("signals")}>{t("盘中异动雷达")}</button>
+                <button type="button" class="nx-btn sm" onClick={() => applyPreset("strategies")}>{t("量化策略库")}</button>
+              </div>
+            )}
+            <div class="nx-plg-form-grid">
             <label>
               <span>{t("功能 ID（英文/连字符）")}</span>
               <input type="text" class="nx-plg-input mono" required disabled={isEdit} placeholder="例如 option-radar" value={id} onInput={(e) => setId((e.currentTarget as HTMLInputElement).value)} />
@@ -294,7 +302,9 @@ export function ViewEditorDialog({
             </>
           )}
 
-          <div class="nx-plg-form-foot">
+          </div>
+
+          <div class="nx-dialog-foot nx-plg-form-foot">
             <button type="button" class="nx-btn ghost" onClick={onClose}>{t("取消")}</button>
             <button type="submit" class="nx-btn primary" disabled={busy}>{busy ? t("保存中…") : t("保存功能")}</button>
           </div>

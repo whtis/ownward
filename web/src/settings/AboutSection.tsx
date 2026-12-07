@@ -16,7 +16,11 @@ export interface MacosReleaseInfo {
   downloadUrl: string;
   releaseUrl?: string;
   sha256?: string;
+  updateUrl?: string;
+  updateSha256?: string;
+  updateSizeBytes?: number;
   forceUpdate?: boolean;
+  minRequiredBuild?: number;
 }
 
 export interface DesktopUpdateBridgeState {
@@ -24,10 +28,17 @@ export interface DesktopUpdateBridgeState {
   version?: string;
   build?: number;
   installKind?: "bundled" | "source";
-  phase?: "idle" | "checking" | "upToDate" | "available" | "downloading" | "ready" | "failed";
+  phase?: "idle" | "checking" | "upToDate" | "available" | "downloading" | "ready" | "installing" | "failed";
   progress?: number;
   error?: string;
   downloadedPath?: string;
+  autoSwapReady?: boolean;
+  canAutoSwap?: boolean;
+  autoDownload?: boolean;
+  installOnQuit?: boolean;
+  dismissedBuild?: number;
+  mandatory?: boolean;
+  checkedAt?: string;
   available?: MacosReleaseInfo | null;
 }
 
@@ -35,7 +46,7 @@ interface DesktopBridgeGlobal {
   isDesktop?: boolean;
   version?: string;
   build?: number;
-  post?: (action: "getState" | "checkUpdate" | "installUpdate") => void;
+  post?: (action: "getState" | "checkUpdate" | "downloadUpdate" | "installUpdate" | "restartAndInstall" | "dismissUpdate" | "setPreferences", payload?: Record<string, unknown>) => void;
 }
 
 const RELEASES_URL = "https://github.com/whtis/ownward/releases";
@@ -140,7 +151,11 @@ export function AboutSection() {
 
   const installUpdate = () => {
     if (isDesktop) {
-      bridge?.post?.("installUpdate");
+      if (phase === "ready" && nativeState?.autoSwapReady) {
+        bridge?.post?.("restartAndInstall");
+      } else {
+        bridge?.post?.("installUpdate");
+      }
       return;
     }
     if (available && isValidMacosDownloadUrl(available.downloadUrl)) {
@@ -150,14 +165,26 @@ export function AboutSection() {
     }
   };
 
+  const togglePref = (key: "autoDownload" | "installOnQuit", next: boolean) => {
+    setNativeState((prev) => ({ ...(prev || { isDesktop: true }), [key]: next }));
+    bridge?.post?.("setPreferences", { [key]: next });
+  };
+
+  const autoSwapReady = phase === "ready" && nativeState?.autoSwapReady === true;
+
   const subtitle = (() => {
     if (phase === "checking") return t("检查中…");
     if (phase === "downloading") {
       const pct = typeof nativeState?.progress === "number" ? Math.round(nativeState.progress * 100) : null;
-      return pct !== null ? t("正在下载安装包（{0}%）…", pct) : t("正在下载安装包…");
+      return pct !== null ? t("正在后台下载更新（{0}%）…", pct) : t("正在后台下载更新…");
+    }
+    if (phase === "installing") {
+      return t("正在替换应用并重启…");
     }
     if (phase === "ready") {
-      return t("安装包已通过校验并打开，请拖入「应用程序」替换后重启");
+      return autoSwapReady
+        ? t("v{0} 已在后台校验就绪，可重启更新或退出时自动安装", available?.versionName || "")
+        : t("安装包已通过校验并打开，请拖入「应用程序」替换后重启");
     }
     if (phase === "available" && available) {
       return available.build > 0
@@ -169,7 +196,10 @@ export function AboutSection() {
     return t("检查最新 macOS 桌面版本");
   })();
 
-  const busy = phase === "checking" || phase === "downloading";
+  const busy = phase === "checking" || phase === "downloading" || phase === "installing";
+  const primaryLabel = isDesktop
+    ? (autoSwapReady ? t("重启并更新") : t("立即更新"))
+    : t("下载安装包");
 
   return (
     <Panel title="关于与更新" id="nx-set-about">
@@ -179,15 +209,20 @@ export function AboutSection() {
             <div class="nx-set-about-title">
               <b>{t("检查更新")}</b>
               {available && (phase === "available" || phase === "ready") && (
-                <span class="nx-tag" data-tone="ask">{t("有新版本")}</span>
+                <span class="nx-tag" data-tone="accent">{autoSwapReady ? t("已就绪") : t("有新版本")}</span>
               )}
             </div>
             <span class="nx-dim" data-update-status={phase}>{subtitle}</span>
+            {phase === "downloading" && typeof nativeState?.progress === "number" && (
+              <div class="nx-upd-bar" style={{ marginTop: "6px", maxWidth: "240px" }}>
+                <i style={{ width: `${Math.round(nativeState.progress * 100)}%` }} />
+              </div>
+            )}
           </div>
           <div class="nx-set-about-acts">
             {available && (phase === "available" || phase === "ready") && (
               <button type="button" class="nx-btn sm primary" data-act="install-update" disabled={busy} onClick={installUpdate}>
-                {isDesktop ? t("立即更新") : t("下载安装包")}
+                {primaryLabel}
               </button>
             )}
             <button type="button" class="nx-btn sm" data-act="check-update" disabled={busy} onClick={() => void checkUpdate()}>
@@ -195,6 +230,29 @@ export function AboutSection() {
             </button>
           </div>
         </div>
+
+        {isDesktop && !isSource && (
+          <div class="nx-set-about-prefs" data-update-prefs="true">
+            <label class="nx-set-check">
+              <input
+                type="checkbox"
+                data-pref="autoDownload"
+                checked={nativeState?.autoDownload !== false}
+                onChange={(e) => togglePref("autoDownload", (e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t("自动检查并在后台静默下载新版本")}</span>
+            </label>
+            <label class="nx-set-check">
+              <input
+                type="checkbox"
+                data-pref="installOnQuit"
+                checked={nativeState?.installOnQuit !== false}
+                onChange={(e) => togglePref("installOnQuit", (e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t("退出应用时自动安装已就绪的更新")}</span>
+            </label>
+          </div>
+        )}
 
         {errorText && <div class="nx-set-issue" role="alert">{errorText}</div>}
 

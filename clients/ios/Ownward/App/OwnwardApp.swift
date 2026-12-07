@@ -7,12 +7,14 @@ import SwiftUI
 struct OwnwardApp: App {
     @State private var settings = AppSettings()
     @State private var links = LinkInbox()
+    @State private var updater = UpdateManager()
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(settings)
                 .environment(links)
+                .environment(updater)
                 .tint(OW.accent)
                 .onOpenURL { url in
                     if let route = parseAppLink(url) { links.pending = route }

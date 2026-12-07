@@ -8,9 +8,9 @@ import { isolatedEnv, prepareRoot } from "../test/daemon-fixture.ts";
 const REPO_ROOT = join(import.meta.dir, "..");
 
 describe("Android 更新分发链路（工作流 + 发布脚本 + 服务端路由）", () => {
-  test("android-release.yml 在轻量 tag 或默认提交标题下回退提取 CHANGELOG.md 并写入 sha256", () => {
+  test("android-release.yml 在轻量 tag 或默认提交标题下回退提取 CHANGELOG.md 并写入 sha256 与 sizeBytes", () => {
     const releaseYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "android-release.yml"), "utf8");
-    const pyMatch = releaseYml.match(/python3 - "\$NAME" "\$CODE" "\$NOTES" "\$APK_SHA" > dist\/android\.json <<'PY'\n([\s\S]*?)\n\s*PY/);
+    const pyMatch = releaseYml.match(/python3 - "\$NAME" "\$CODE" "\$NOTES" "\$APK_SHA" "\$APK_SIZE" > dist\/android\.json <<'PY'\n([\s\S]*?)\n\s*PY/);
     expect(pyMatch).not.toBeNull();
     const pyScript = pyMatch![1]
       .split("\n")
@@ -24,7 +24,7 @@ describe("Android 更新分发链路（工作流 + 发布脚本 + 服务端路�
         "# Changelog\n\n## [4.3.0] — 2026-12-02\n\n- 新增双源构建号比对与直链回退\n\n## [4.2.1] — 2026-12-01\n\n- 旧说明\n",
       );
       const sha = "c".repeat(64);
-      const fallbackProc = Bun.spawnSync(["python3", "-c", pyScript, "4.3.0", "202612021", "release: Ownward 4.3.0", sha], { cwd: work });
+      const fallbackProc = Bun.spawnSync(["python3", "-c", pyScript, "4.3.0", "202612021", "release: Ownward 4.3.0", sha, "18874368"], { cwd: work });
       expect(fallbackProc.exitCode, fallbackProc.stderr.toString()).toBe(0);
       expect(JSON.parse(fallbackProc.stdout.toString().trim())).toEqual({
         ok: true,
@@ -32,9 +32,10 @@ describe("Android 更新分发链路（工作流 + 发布脚本 + 服务端路�
         versionCode: 202612021,
         notes: "- 新增双源构建号比对与直链回退",
         sha256: sha,
+        sizeBytes: 18874368,
       });
 
-      const customProc = Bun.spawnSync(["python3", "-c", pyScript, "4.3.0", "202612021", "显式附注 tag 说明", sha], { cwd: work });
+      const customProc = Bun.spawnSync(["python3", "-c", pyScript, "4.3.0", "202612021", "显式附注 tag 说明", sha, "0"], { cwd: work });
       expect(customProc.exitCode, customProc.stderr.toString()).toBe(0);
       expect(JSON.parse(customProc.stdout.toString().trim()).notes).toBe("显式附注 tag 说明");
     } finally {
@@ -283,9 +284,9 @@ exit 2
 });
 
 describe("macOS 桌面端更新分发链路（工作流 + Pages 元数据 + 服务端 /api/app/macos）", () => {
-  test("macos-release.yml 生成 macos.json 并在默认 tag 说明时回退提取 CHANGELOG.md", () => {
+  test("macos-release.yml 生成 macos.json 含 zip 自更新字段并在默认 tag 说明时回退提取 CHANGELOG.md", () => {
     const yml = readFileSync(join(REPO_ROOT, ".github", "workflows", "macos-release.yml"), "utf8");
-    const pyMatch = yml.match(/python3 - "\$NAME" "\$BUILD" "\$ARCH" "\$NOTES" "\$DMG_SHA" > dist\/macos\.json <<'MACOS_META_PY'\n([\s\S]*?)\n\s*MACOS_META_PY/);
+    const pyMatch = yml.match(/python3 - "\$NAME" "\$BUILD" "\$ARCH" "\$NOTES" "\$DMG_SHA" "\$ZIP_SHA" "\$ZIP_SIZE" > dist\/macos\.json <<'MACOS_META_PY'\n([\s\S]*?)\n\s*MACOS_META_PY/);
     expect(pyMatch).not.toBeNull();
     const pyScript = pyMatch![1]
       .split("\n")
@@ -299,7 +300,8 @@ describe("macOS 桌面端更新分发链路（工作流 + Pages 元数据 + 服�
         "# Changelog\n\n## [4.5.0] — 2026-12-03\n\n- 新增桌面端检查更新与一键外发\n\n## [4.4.0] — 2026-12-02\n\n- 旧说明\n",
       );
       const sha = "d".repeat(64);
-      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.5.0", "202612031", "arm64", "Ownward 4.5.0", sha], { cwd: work });
+      const zipSha = "e".repeat(64);
+      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.5.0", "202612031", "arm64", "Ownward 4.5.0", sha, zipSha, "48234496"], { cwd: work });
       expect(proc.exitCode, proc.stderr.toString()).toBe(0);
       expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
         ok: true,
@@ -309,6 +311,8 @@ describe("macOS 桌面端更新分发链路（工作流 + Pages 元数据 + 服�
         minMacOS: "14.0",
         notes: "- 新增桌面端检查更新与一键外发",
         sha256: sha,
+        updateSha256: zipSha,
+        updateSizeBytes: 48234496,
       });
     } finally {
       rmSync(work, { recursive: true, force: true });
@@ -365,6 +369,7 @@ if url == "repos/whtis/ownward/releases?per_page=50":
       "body": "raw body",
       "assets": [
         {"name": "Ownward-macOS-arm64.dmg", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg"},
+        {"name": "Ownward-macOS-arm64.zip", "size": 48234496, "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.zip"},
         {"name": "macos.json", "url": "https://api.github.com/assets/macos-meta"}
       ]
     }
@@ -372,7 +377,7 @@ if url == "repos/whtis/ownward/releases?per_page=50":
 elif url == "https://api.github.com/assets/sha-old":
   print("${shaOld}  Ownward-macOS-arm64.dmg")
 elif url == "https://api.github.com/assets/macos-meta":
-  print(json.dumps({"ok": True, "versionName": "4.5.0", "build": 202612031, "arch": "arm64", "minMacOS": "14.0", "notes": "桌面端检查更新上线", "sha256": "${shaNew}"}))
+  print(json.dumps({"ok": True, "versionName": "4.5.0", "build": 202612031, "arch": "arm64", "minMacOS": "14.0", "notes": "桌面端检查更新上线", "sha256": "${shaNew}", "updateSha256": "${shaOld}", "updateSizeBytes": 48234496}))
 else:
   sys.exit(2)
 `,
@@ -393,6 +398,10 @@ else:
         minMacOS: "14.0",
         notes: "桌面端检查更新上线",
         downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+        updateUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.zip",
+        updateSha256: shaOld,
+        updateSizeBytes: 48234496,
+        publishedAt: "2026-12-03T11:00:00Z",
         releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.5.0",
         sha256: shaNew,
       });
@@ -414,12 +423,38 @@ else:
       versionName: "4.5.0",
       build: 202612031,
       downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+      updateUrl: "https://evil.example.com/Ownward.zip",
       sha256: "ABCDEF",
     })).toMatchObject({
       ok: true,
       versionName: "4.5.0",
       build: 202612031,
       sha256: "abcdef",
+    });
+    expect(parseMacosReleaseMeta({
+      ok: true,
+      versionName: "4.5.0",
+      build: 202612031,
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+      updateUrl: "https://evil.example.com/Ownward.zip",
+      sha256: "ABCDEF",
+    })?.updateUrl).toBeUndefined();
+    expect(parseMacosReleaseMeta({
+      ok: true,
+      versionName: "4.5.0",
+      build: 202612031,
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
+      updateUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.zip",
+      updateSha256: "0123456789ABCDEF",
+      updateSizeBytes: 123456,
+      minRequiredBuild: 202612000,
+      sha256: "ABCDEF",
+    })).toMatchObject({
+      ok: true,
+      updateUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.zip",
+      updateSha256: "0123456789abcdef",
+      updateSizeBytes: 123456,
+      minRequiredBuild: 202612000,
     });
 
     const dataRoot = mkdtempSync(join(tmpdir(), "ownward-macos-route-"));

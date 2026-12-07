@@ -21,6 +21,8 @@ import { registerAgentTool, loadAgentTools, type ToolCaller } from "./agent-tool
 import { wrapRoleContext } from "./role-context.ts";
 import { DEDUPE_MS, MainError, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
 import { assistantName } from "./assistant-name.ts";
+import { isRoomsLabEnabled } from "./labs.ts";
+import { hiddenRoomTaskIds } from "./rooms/store.ts";
 import { SessionRepository } from "./sessions/repository.ts";
 import { probeInstalledClis } from "./config/cli-probe.ts";
 import { resolveEngineSpec, type DetectedClisInput } from "./engine-router.ts";
@@ -64,7 +66,7 @@ export interface OrgMainDeps {
   sessionOf: (taskId: string) => { id: string; nativeRef: string | null } | null;
   /** providerId 可选：没给就按引擎缺省回退（生产 realDeps 恒取 roleEngineOf 的结果，注入测试可忽略） */
   createSession: (input: { taskId: string; cwd: string; model?: string; effort?: string; providerId?: "claude" | "codex" | "codebuddy" | "agy" | "pi" }) => Promise<{ id: string }>;
-  grant: (sessionId: string) => Promise<void>;
+  grant: (sessionId: string) => Promise<boolean | void>;
   /** 在岗、无冲突的角色（字段同 assistant.ts roleBriefs） */
   roles: () => Promise<RoleBrief[]>;
   /** 能不能 consult_role：有 git 仓库才有主会话（role-main.ts roleRepoDir，和 ensureRoleMain 同一判法） */
@@ -94,7 +96,7 @@ const realDeps: OrgMainDeps = {
     // providerId 由 ensureOrgMain 经 roleEngineOf 解析后传入；注入的测试 deps 不带就回退到旧缺省值
     return createNewSessionService([cwd]).create({ taskId, providerId: providerId ?? "claude", cwd, control: "ownward", extraDirs: [], model, ...(effort ? { effort } : {}) }, { roots: [cwd], access });
   },
-  grant: async (sessionId) => { await loadAgentTools(); grantAgentTools(sessionId, DATA, true, { kind: "org-main", toolTimeoutMs: orgMainToolTimeoutMs() }); },
+  grant: async (sessionId) => { await loadAgentTools(); return grantAgentTools(sessionId, DATA, true, { kind: "org-main", toolTimeoutMs: orgMainToolTimeoutMs() }); },
   roles: async () => (await import("./assistant.ts")).roleBriefs(),
   consultable: async () => false,
   commands: (sessionId) => new SessionRunnerBridgeStore(DATA).list(sessionId),
@@ -155,14 +157,22 @@ export function ensureOrgMain(user?: OrgTurn): Promise<WorkTask> {
       const startedDay = Number.isFinite(startedMs) ? fmt(new Date(startedMs), "date") : today;
       const busyNow = s ? deps.commands(s.id).some((c) => !c.terminal && TURN_KINDS.has(c.kind)) : false;
       if (cardKey || startedDay === today || busyNow) {
-        if (s) { await deps.grant(s.id); return existing; }
-        const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : existing.mode === "pi-bg" ? "pi" : "claude";
-        const session = await deps.createSession({ taskId: existing.id, cwd: existing.cwd, model: existing.model, effort: existing.effort, providerId });
-        await deps.grant(session.id);
-        return existing;
+        if (s) {
+          const toolsChanged = (await deps.grant(s.id)) === true;
+          // 既有常驻主会话空闲且授权工具清单变更（如热开关实验室功能）：轮转新会话，确保 AGY ACP / Claude 进程重新握手拉取新 MCP 工具表
+          if (!toolsChanged || busyNow || !s.nativeRef) return existing;
+          deps.updateTask(existing.id, { orgRetired: true });
+          log(`org main rotated for toolset change: retired [${existing.id}]`);
+        } else {
+          const providerId = existing.mode === "codex-bg" ? "codex" : existing.mode === "codebuddy-bg" ? "codebuddy" : existing.mode === "agy-bg" ? "agy" : existing.mode === "pi-bg" ? "pi" : "claude";
+          const session = await deps.createSession({ taskId: existing.id, cwd: existing.cwd, model: existing.model, effort: existing.effort, providerId });
+          await deps.grant(session.id);
+          return existing;
+        }
+      } else {
+        deps.updateTask(existing.id, { orgRetired: true });
+        log(`org main rotated for ${today}: retired [${existing.id}] (${startedDay})`);
       }
-      deps.updateTask(existing.id, { orgRetired: true });
-      log(`org main rotated for ${today}: retired [${existing.id}] (${startedDay})`);
     }
     if (user?.engine?.provider === "pi") {
       throw new Error("pi 暂不支持 Ownward 主会话 MCP 编排工具，请改选 Claude / Codex / Antigravity，或在「指定目录派任务」中使用 pi");
@@ -233,7 +243,9 @@ const caller = (c: ToolCaller) => { if (c.kind !== "org-main" || c.mainTask.kind
 
 export async function listRolesTool(c: ToolCaller): Promise<unknown> {
   caller(c);
-  const now = Date.now(), tasks = deps.tasks().filter((t) => isActivity(t) && recent(t, now));
+  const now = Date.now();
+  const hiddenTasks = hiddenRoomTaskIds(deps.root, isRoomsLabEnabled());
+  const tasks = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && !hiddenTasks.has(t.id));
   const roles = await deps.roles();
   return { roles: await Promise.all(roles.map(async (r) => ({
     ...r,
@@ -246,7 +258,8 @@ export async function listTasksTool(c: ToolCaller, role?: unknown): Promise<unkn
   caller(c);
   const r = role === undefined || role === null || role === "" ? null : await roleOf(role);
   const now = Date.now();
-  const list = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && (!r || t.roleId === r.id) && !deps.archived(t)).slice(-25).reverse();
+  const hiddenTasks = hiddenRoomTaskIds(deps.root, isRoomsLabEnabled());
+  const list = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && !hiddenTasks.has(t.id) && (!r || t.roleId === r.id) && !deps.archived(t)).slice(-25).reverse();
   return { tasks: await Promise.all(list.map(async (t) => ({
     task_id: t.id, title: oneLine(t.title || t.task, 80), role: t.roleId || "", role_name: t.roleName || "", project: t.project, branch: t.branch || "", status: await statusOf(t), started_at: t.startedAt,
   }))) };
@@ -403,11 +416,24 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
 }
 
 // ---- 发话：信封 + 未读结论 ----
-/** 指令：prompts/assistant.md 全文 + 界面上的名字。读不到就抛：没有指令的主会话不该收话（调用方降级到老路径） */
-export function orgMainInstructions(name = assistantName(), read: () => string = () => readFileSync(join(ROOT, "prompts", "assistant.md"), "utf8")): string {
+const ROOMS_LAB_ON_GUIDE = [
+  "## 实验室能力（已开启：协作室）",
+  "- 你可以使用站内多角色协作室工具（`open_room` / `list_rooms` / `upgrade_task_to_room`）：当事项需要多阶段对齐（产品 UI/交互/AC → 项目研发 → 独立 QA 验收 → 一键交付）或跨角色接力时，可调 `open_room` 开协作室，或在用户想给已有单任务补充产品/独立验收时调 `upgrade_task_to_room`。",
+  "- 简单单步任务仍直接使用 `dispatch_task` / `follow_task`。",
+].join("\n");
+
+const ROOMS_LAB_OFF_GUIDE = "当前未开启「设置 → 实验室 → 协作室」：不要新建或升级协作室，所有任务统一使用常规任务工具（`dispatch_task` / `follow_task`）办理。";
+
+/** 指令：prompts/assistant.md 全文 + 实验室状态指引 + 界面上的名字。读不到就抛：没有指令的主会话不该收话（调用方降级到老路径） */
+export function orgMainInstructions(
+  name = assistantName(),
+  read: () => string = () => readFileSync(join(ROOT, "prompts", "assistant.md"), "utf8"),
+  roomsEnabled = isRoomsLabEnabled(),
+): string {
   const body = read().trim();
   if (!body) throw new MainError("prompts/assistant.md 是空的");
-  return `${body}\n\n你在界面上的名字是「${name}」（用户可能这样称呼你）。`;
+  const labNote = roomsEnabled ? ROOMS_LAB_ON_GUIDE : ROOMS_LAB_OFF_GUIDE;
+  return `${body}\n\n${labNote}\n\n你在界面上的名字是「${name}」（用户可能这样称呼你）。`;
 }
 /** 主会话的话发出去之前：第一轮 / 指令或名字变了带指令信封；有未读结论就带上，commit 时标已读。
  *  在忙就不带：排队的话会合并成一帧，信封只能在开头；未读留到下一句 */

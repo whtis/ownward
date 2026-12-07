@@ -197,13 +197,16 @@ describe("git hygiene scanner & notifier", () => {
       now: () => Date.parse("2026-12-04T23:00:00+08:00"),
     });
     expect(at2300?.notified).toBe(true);
-    expect(at2300?.shareUrl).toContain("/share/");
+    expect(at2300?.shareUrl).toContain("/share/link/");
+    expect(at2300?.shareVisibility).toBe("link");
     expect(notifiedCalls).toHaveLength(1);
     expect(notifiedCalls[0]!.opts.level).toBe("act");
     expect(notifiedCalls[0]!.opts.quietExempt).toBe(true);
     expect(notifiedCalls[0]!.opts.actions[0].url).toBe(at2300?.shareUrl);
+    expect(notifiedCalls[0]!.opts.actions[0].text).toContain("免登");
     expect(assistantCalls).toHaveLength(1);
     expect(assistantCalls[0]).toContain(at2300?.shareUrl);
+    expect(assistantCalls[0]).toContain("免登");
 
     // 同日 23:10 不重复触发
     const sameDay = await sweepGitHygieneSchedule({

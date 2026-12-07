@@ -413,7 +413,7 @@ struct TodayView: View {
                 Button { openSettings() } label: {
                     Image(systemName: "gearshape")
                         .overlay(alignment: .topTrailing) {
-                            if settings.updateAvailable { Circle().fill(OW.danger).frame(width: 7, height: 7).offset(x: 3, y: -3) }
+                            if settings.updateAvailable { Circle().fill(OW.accent).frame(width: 7, height: 7).offset(x: 3, y: -3) }
                         }
                 }
                 .accessibilityLabel(tr("设置", "Settings"))

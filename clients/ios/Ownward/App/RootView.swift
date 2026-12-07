@@ -74,6 +74,17 @@ struct MainShell: View {
     }
 
     var body: some View {
+        tabShell
+            .modifier(UpdateShellOverlay(
+                client: client,
+                isAtTopLevel: isAtTopLevel,
+                hasVisibleApprovals: !visibleApprovals.isEmpty,
+                hasOpenModal: showApprovalSheet || showNew
+            ))
+    }
+
+    @ViewBuilder
+    private var tabShell: some View {
         let totalNeeds = max(workBadgeCount, Set(pendingSessionIds.filter { !$0.isEmpty }).count)
         TabView(selection: $tab) {
             Tab(AppTab.assistant.title, systemImage: AppTab.assistant.systemImage, value: .assistant) {
@@ -223,6 +234,15 @@ struct MainShell: View {
         }
     }
 
+    private var isAtTopLevel: Bool {
+        switch tab {
+        case .assistant: return assistantPath.isEmpty
+        case .work: return workPath.isEmpty
+        case .today: return todayPath.isEmpty
+        case .more: return morePath.isEmpty
+        }
+    }
+
     private var visibleApprovals: [PendingDecision] {
         let suppressed = suppressedTaskId
         return approvalCenter.pending.filter { $0.taskId != suppressed && $0.decision.sessionId != suppressed }
@@ -231,13 +251,28 @@ struct MainShell: View {
     @ViewBuilder
     private func destination(_ route: Route, path: Binding<[Route]>) -> some View {
         switch route {
-        case .task(let id): TaskDetailView(client: client, taskId: id)
-        case .taskThread(let id, let n): TaskDetailView(client: client, taskId: id, threadIndex: n)
+        case .task(let id):
+            TaskDetailView(client: client, taskId: id) { nextId in
+                if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+            }
+        case .taskThread(let id, let n):
+            TaskDetailView(client: client, taskId: id, threadIndex: n) { nextId in
+                if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+            }
         case .item(let id, let view):
-            if let t = threadParts(id) { TaskDetailView(client: client, taskId: t.taskId, threadIndex: t.index, initialView: view) }
-            else { TaskDetailView(client: client, taskId: id, initialView: view) }
+            if let t = threadParts(id) {
+                TaskDetailView(client: client, taskId: t.taskId, threadIndex: t.index, initialView: view) { nextId in
+                    if !nextId.isEmpty && nextId != t.taskId { path.wrappedValue.append(.task(nextId)) }
+                }
+            } else {
+                TaskDetailView(client: client, taskId: id, initialView: view) { nextId in
+                    if !nextId.isEmpty && nextId != id { path.wrappedValue.append(.task(nextId)) }
+                }
+            }
         case .decision(let taskId, let requestId):
-            TaskDetailView(client: client, taskId: taskId, initialView: .chat, focusRequestId: requestId)
+            TaskDetailView(client: client, taskId: taskId, initialView: .chat, focusRequestId: requestId) { nextId in
+                if !nextId.isEmpty && nextId != taskId { path.wrappedValue.append(.task(nextId)) }
+            }
         case .today, .todayDraft:
             EmptyHint(text: tr("今日", "Today"))
         case .sources:

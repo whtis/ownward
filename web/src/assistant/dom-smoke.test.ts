@@ -571,6 +571,9 @@ test("新卡和专注卡内选模型只随本轮发送，下一份草稿跟随�
       if (!threadId) await click(root.querySelector('[data-act="new-card"]'));
       await click(root.querySelector(".nx-etp-trigger"));
       await click([...root.querySelectorAll('[role="tab"]')].find(el => el.textContent === "Claude")!);
+      // 档位栏不渲染笼统的「默认」，直接展示真实标识
+      const effLabels = [...root.querySelectorAll(".nx-etp-eff")].map((el) => el.textContent);
+      expect(effLabels).toEqual(["low", "medium", "high", "xhigh", "max"]);
       await click(root.querySelector('.nx-etp-eff[title="low"]'));
       await click([...root.querySelectorAll('[role="option"]')].find(el => el.textContent?.includes("sonnet"))!);
       expect(root.querySelector(".nx-etp-trigger")?.textContent).toContain("sonnet");

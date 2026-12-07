@@ -11,6 +11,7 @@
 // 和 agent-tools.ts 的分工：那边是 Runner 进程也要用的零依赖文件（授权文件格式、CLI 参数拼接）；
 // 这边只在 daemon 进程里跑，可以引任务表等重依赖。
 import type { WorkTask } from "./dispatch.ts";
+import { isLabEnabled, type LabFeatureId } from "./labs.ts";
 
 /** 带工具的会话种类：role-main = 角色主会话（kind: "role-main" 的任务）；org-main = Ownward 主会话（全局一条）；room-member = 协作室成员 */
 export type AgentSessionKind = "role-main" | "org-main" | "task" | "topic-master" | "room-member";
@@ -27,6 +28,8 @@ export interface AgentToolDef {
   annotations?: Record<string, unknown>;
   /** 哪些会话种类能看到、能调这个工具 */
   kinds: readonly AgentSessionKind[];
+  /** 可选：挂靠实验室开关；对应实验未开启时不会暴露给模型、调用也会被拒绝 */
+  lab?: LabFeatureId;
   /** 抛 Error 即 isError 回给模型（message 截 800 字）；返回值 JSON 化放进 content[0].text */
   handler: (caller: ToolCaller, args: Record<string, unknown>) => Promise<unknown>;
 }
@@ -106,12 +109,21 @@ export function registerAgentTool(def: AgentToolDef): void {
   registry.set(def.name, def);
 }
 
-export function agentToolsFor(kind: AgentSessionKind): AgentToolDef[] { return [...registry.values()].filter((d) => d.kinds.includes(kind)); }
+function isToolEnabled(def: AgentToolDef): boolean {
+  return !def.lab || isLabEnabled(def.lab);
+}
+
+export function agentToolsFor(kind: AgentSessionKind): AgentToolDef[] { return [...registry.values()].filter((d) => d.kinds.includes(kind) && isToolEnabled(d)); }
 export function agentToolNamesFor(kind: AgentSessionKind): string[] { return agentToolsFor(kind).map((d) => d.name); }
 export function findAgentTool(name: unknown, kind: AgentSessionKind): AgentToolDef | undefined {
   if (typeof name !== "string") return undefined;
   const d = registry.get(name);
-  return d && d.kinds.includes(kind) ? d : undefined;
+  return d && d.kinds.includes(kind) && isToolEnabled(d) ? d : undefined;
+}
+export function disabledLabForTool(name: unknown, kind: AgentSessionKind): LabFeatureId | null {
+  if (typeof name !== "string") return null;
+  const d = registry.get(name);
+  return d && d.kinds.includes(kind) && d.lab && !isLabEnabled(d.lab) ? d.lab : null;
 }
 /** 给 tools/list 的形状（不带 handler / kinds） */
 export function agentToolListFor(kind: AgentSessionKind): { name: string; description: string; inputSchema: Record<string, unknown>; annotations?: Record<string, unknown> }[] {
@@ -130,6 +142,7 @@ export const AGENT_TOOL_MODULES: readonly string[] = [
   "./plugins/mcp-gateway-tools.ts",
   "./portfolio/index.ts",
   "./rooms/tools.ts",
+  "./insights/mcp-tool.ts",
 ];
 let loaded: Promise<void> | null = null;
 /** 处理 /mcp/agent 请求、给会话发授权文件之前调一次；之后是空操作（同时加载 ~/.ownward/plugins 工具） */

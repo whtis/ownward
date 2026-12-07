@@ -96,7 +96,7 @@ function UsageBody({ s }: { s: UsageStats }) {
         <Tile label="轮次" value={fmtCount(tt.turns)} />
         <Tile label="会话" value={fmtCount(tt.sessions)} />
         <Tile label="任务" value={fmtCount(tt.tasks)} />
-        <Tile label="了解情况" value={fmtCount(tt.consults)} sub={t("主助手问角色")} />
+        {tt.consults > 0 && <Tile label="了解情况" value={fmtCount(tt.consults)} sub={t("主助手问角色")} />}
         <Tile label="派发" value={fmtCount(tt.dispatches)} sub={t("主会话开任务")} />
       </div>
       <DayChart days={s.byDay} />

@@ -108,7 +108,7 @@ export function bindShortcuts(h: ShortcutHooks, doc: Document = document) {
     const el = doc.activeElement as HTMLElement | null;
     const inField = !!el?.closest?.('input,textarea,select,[contenteditable=""],[contenteditable="true"]');
     // pickerOpen：＋ 选择器第一次打开、chunk 还在路上时也算弹层开着（lazy.tsx 那段载入框之外再兜一层）
-    const overlay = !!doc.querySelector('[aria-modal="true"]') || shortcutsOpen.value || pickerOpen.value;
+    const overlay = !!doc.querySelector('[aria-modal="true"],dialog[open]') || shortcutsOpen.value || pickerOpen.value;
     const card = el?.closest?.(".nx-dock") as HTMLElement | null;
     const row = el?.closest?.(".nx-row,.nx-sb-matter") as HTMLElement | null;
     // 行本身是 role=button（Space 是 peek）；行里 / 别处的真按钮、链接上 Space 归它们自己

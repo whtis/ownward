@@ -509,7 +509,7 @@ export class ApprovalService {
       }
       return;
     }
-    if (d) { const settled = settleFromAction(d, a, new Date(this.now()).toISOString()); if (settled) this.commit(settled); }
+    if (d) { const settled = settleFromAction(d, a, a.updatedAt || new Date(this.now()).toISOString()); if (settled) this.commit(settled); }
   }
   /** sweep 对账：daemon 重启、别的进程改了 actions.json、监听器没挂上时漏掉的，都在这里补齐 */
   private async reconcileSignoffs(): Promise<void> {

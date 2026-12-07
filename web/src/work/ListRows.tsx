@@ -1,6 +1,6 @@
 // 工作库和工作侧栏共用的事项行、状态字形和分组头。
 import { Fragment, type JSX } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { expandedFamilies, groupOpen, markSeen, peekItem, setFilter, sidebarPeek, toggleFamily, toggleGroup, togglePeek } from "../state/work.ts";
 import { formatTime } from "../time.ts";
@@ -39,9 +39,19 @@ function isoTime(ms: number | undefined): string | undefined {
 
 const Sep = () => <i class="nx-sep" aria-hidden="true">·</i>;
 
-type RowProps = { it: WorkItemX; on: boolean; sub?: boolean; noProject?: boolean; searching?: boolean; onOpen?: (it: WorkItem) => void };
+type RowProps = {
+  it: WorkItemX;
+  on: boolean;
+  sub?: boolean;
+  noProject?: boolean;
+  searching?: boolean;
+  onOpen?: (it: WorkItem) => void;
+  subtasksCount?: number;
+  subExpanded?: boolean;
+  onToggleSub?: () => void;
+};
 
-function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compact }: RowProps & { peek: boolean; compact: boolean }) {
+function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
   const b = bucketOf(it);
   // 需要你那一行按第一条 pending Decision 的类别说（「需要你批准 Bash: git push …」「等你回答：…」）
   const d = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id) : null;
@@ -81,7 +91,11 @@ function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compa
           {sid && isPinned("task", sid) && <PinMark />}
           <span class="nx-row-title" title={it.title}>{headlineOf(it)}</span>
           {n > 0 && <button type="button" class="nx-fam" aria-expanded={expanded} title={t("同一件事派了 {0} 次，点开看各次", n)} onClick={(e) => { e.stopPropagation(); toggleFamily(fam); }}>×{n}</button>}
-          {!sub && it.collaboration && it.collaboration.rootTaskId === it.id && it.collaboration.total > 1 && <span class="nx-fam" title={t("{0} 个子任务", it.collaboration.total - 1)}>↳{it.collaboration.total - 1}</span>}
+          {!sub && subtasksCount > 0 && onToggleSub ? (
+            <button type="button" class="nx-fam nx-sub-toggle" data-act="sub-toggle" aria-expanded={subExpanded} aria-label={t("{0} 个子任务", subtasksCount)} title={t("{0} 个子任务，点击展开或收起", subtasksCount)} onClick={(e) => { e.stopPropagation(); onToggleSub(); }}>↳ {subtasksCount}</button>
+          ) : !sub && it.collaboration && it.collaboration.rootTaskId === it.id && it.collaboration.total > 1 ? (
+            <span class="nx-fam" title={t("{0} 个子任务", it.collaboration.total - 1)}>↳{it.collaboration.total - 1}</span>
+          ) : null}
           {compact && timeText && <time class="nx-row-time" title={timeFull || undefined} dateTime={timeIso}>{timeText}</time>}
         </span>
         <span class="nx-row-me">{me.map((el, i) => <Fragment key={i}>{i > 0 && <Sep />}{el}</Fragment>)}</span>
@@ -110,14 +124,28 @@ function RowWrap(p: RowProps) {
 
 const EMPTY: Record<Bucket, string> = { "needs-you": "没有需要你的事", running: "现在没有在跑的", review: "没有待看的结论", pr: "", done: "最近 3 天没有收口的" };
 
+function hasActiveChildren(children: readonly WorkItemX[], sel: string | null): boolean {
+  return children.some((c) => {
+    if (sel && c.id === sel) return true;
+    const b = bucketOf(c);
+    return b === "needs-you" || b === "running" || b === "review";
+  });
+}
+
 export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false }: {
   g: Group; all?: WorkItemX[]; sel: string | null; searching?: boolean;
   disclosure?: { open: boolean; toggle: () => void }; onOpen?: RowProps["onOpen"];
 }) {
+  const [subOpen, setSubOpen] = useState<Record<string, boolean>>({});
   const open = disclosure?.open ?? groupOpen(g.key);
   const toMark = !onOpen && g.bucket === "review" ? unseenDone(g) : [];
   const rows = all ? (open ? rowsOf(g, all, searching ? [] : expandedFamilies.value) : [])
-    : g.items.filter((it) => open || it.id === sel).map((it) => ({ it, sub: false }));
+    : g.items.filter((it) => open || it.id === sel || Boolean(g.childrenByRoot?.[it.id]?.some((c) => c.id === sel))).map((it) => ({ it, sub: false }));
+  const isSubOpen = (parentId: string, children: WorkItemX[]) => {
+    if (searching || children.some((c) => c.id === sel)) return true;
+    if (Object.prototype.hasOwnProperty.call(subOpen, parentId)) return !!subOpen[parentId];
+    return hasActiveChildren(children, sel);
+  };
   return (
     <section class="nx-grp" data-key={g.key} data-bucket={g.bucket} data-project={g.project || undefined}>
       <header class="nx-grp-head">
@@ -133,7 +161,30 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
       </header>
       {(open || rows.length > 0) && (
         <div class="nx-grp-body">
-          {rows.map(({ it, sub }) => <RowWrap key={it.id} it={it} on={it.id === sel} sub={sub} noProject={!!g.project} onOpen={onOpen} searching={searching} />)}
+          {rows.map(({ it, sub }) => {
+            const children = !sub ? g.childrenByRoot?.[it.id] || [] : [];
+            const subExpanded = children.length > 0 && isSubOpen(it.id, children);
+            return (
+              <Fragment key={it.id}>
+                <RowWrap
+                  it={it}
+                  on={it.id === sel}
+                  sub={sub}
+                  noProject={!!g.project}
+                  onOpen={onOpen}
+                  searching={searching}
+                  subtasksCount={children.length}
+                  subExpanded={subExpanded}
+                  onToggleSub={children.length > 0 ? () => setSubOpen((prev) => ({ ...prev, [it.id]: !subExpanded })) : undefined}
+                />
+                {subExpanded && (
+                  <div class="nx-row-children" role="group" aria-label={t("子任务")}>
+                    {children.map((c) => <RowWrap key={c.id} it={c} on={c.id === sel} sub noProject={!!g.project} onOpen={onOpen} searching={searching} />)}
+                  </div>
+                )}
+              </Fragment>
+            );
+          })}
           {!rows.length && g.bucket && <div class="nx-grp-empty">{t(EMPTY[g.bucket])}</div>}
           {open && g.hidden > 0 && <div class="nx-grp-empty">{t("还有 {0} 条更早的，搜索能找到", g.hidden)}</div>}
         </div>

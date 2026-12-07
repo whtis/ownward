@@ -21,6 +21,8 @@ export interface RepoStatus {
   gitOk: boolean;
   /** 当前分支有没有上游：false = 还没推送过，ahead 那个 0 不能读成「没有未推送的提交」 */
   upstream: boolean;
+  /** 相对任务比较基线（base..HEAD）的本地提交数；未配置 upstream 时可用于判断分支是否已有可交付提交 */
+  localAhead?: number;
   /** 当前分支的 PR（gh pr view）；没装 gh / 没登录 / 没有 PR 都是 null——不算错误，汇报卡就不画 PR 那一行 */
   pr: { number: number; state: string; url: string; isDraft: boolean; title: string } | null;
 }
@@ -47,12 +49,13 @@ export async function repoStatus(id: string): Promise<RepoStatus> {
   const { cwd, projectDir } = taskCwd(id);
   const g = (args: string[]) => run(["git", "-C", cwd, ...args], { timeoutMs: 15_000 });
   const base = await diffBase(cwd, id);
-  const [branch, status, diffStat, logR, count, prR] = await Promise.all([
+  const [branch, status, diffStat, logR, count, localCount, prR] = await Promise.all([
     g(["branch", "--show-current"]),
     g(["status", "--short"]),
     g(["diff", "--stat", base]),
     g(["log", "--oneline", "-5"]),
     g(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+    base !== "HEAD" ? g(["rev-list", "--count", `${base}..HEAD`]) : Promise.resolve({ code: 0, stdout: "0", stderr: "" }),
     run(["gh", "pr", "view", "--json", "number,state,url,isDraft,title"], { timeoutMs: 10_000, cwd }).catch(() => null),
   ]);
   let pr: RepoStatus["pr"] = null;
@@ -63,6 +66,7 @@ export async function repoStatus(id: string): Promise<RepoStatus> {
   const [behind, ahead] = count.code === 0
     ? count.stdout.trim().split(/\s+/).map((n) => parseInt(n, 10) || 0)
     : [0, 0];
+  const localAhead = localCount.code === 0 ? (parseInt(localCount.stdout.trim(), 10) || 0) : 0;
   return {
     branch: branch.stdout.trim() || "(detached)",
     dirty: status.stdout.split("\n").filter(Boolean).length,
@@ -73,6 +77,7 @@ export async function repoStatus(id: string): Promise<RepoStatus> {
     isWorktree: cwd !== projectDir,
     gitOk: status.code === 0,
     upstream: count.code === 0,
+    localAhead,
     pr,
   };
 }

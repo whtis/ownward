@@ -566,6 +566,31 @@ struct WorkCollaboration: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var running: Int
     @Defaulted var needsAttention: Int
     @Defaulted var reported: Int
+    var ownColumn: String? = nil
+    var ownFailed: Bool? = nil
+}
+
+struct CollaborationNode: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    @Defaulted var id: String
+    var taskId: String?
+    var parentTaskId: String?
+    @Defaulted var depth: Int
+    @Defaulted var title: String
+    @Defaulted var roleName: String
+    @Defaulted var purpose: String      // work | review | research
+    @Defaulted var state: String        // running | waiting | reported | ended | failed | unknown | missing
+    @Defaulted var summary: String
+    @Defaulted var prUrl: String
+}
+
+struct CollaborationView: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var rootTaskId: String
+    @Defaulted var nodes: [CollaborationNode]
+    @Defaulted var truncated: Bool
+    @EpochMs var lastAt: Int64
+    @Defaulted var running: Int
+    @Defaulted var needsAttention: Int
+    @Defaulted var reported: Int
 }
 
 struct WorkItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
@@ -718,6 +743,7 @@ struct WorkItemDetailResponse: Decodable, Sendable, Equatable {
     @Defaulted var ask: String
     @Defaulted var report: String
     var thread: WorkThreadSlice?
+    var collaboration: CollaborationView? = nil
 }
 
 // MARK: - 主助手（src/assistant.ts threadState；GET /api/assistant）
@@ -1100,13 +1126,21 @@ struct OkMsg: Decodable, Sendable {
     }
 }
 
-/// GET /api/app/ios：daemon 端 data/app/ios.json（由 scripts/ios-release.sh 写入）
-struct AppRelease: Decodable, Sendable {
+/// GET /api/app/ios 或公开 site/ios.json（由 scripts/ios-release.sh 或发布流写入）
+struct AppRelease: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var versionName: String
     @Defaulted var versionCode: Int
     @Defaulted var notes: String
     var url: String?                 // TestFlight / 自托管安装页，"立即更新" 打开它
+    @Defaulted var forceUpdate: Bool
+    @Defaulted var force_update: Bool
+    @Defaulted var minRequiredBuild: Int
+
+    func isMandatory(localBuild: Int) -> Bool {
+        if forceUpdate || force_update { return true }
+        return minRequiredBuild > 0 && localBuild < minRequiredBuild
+    }
 }
 
 // MARK: - 今日（web today/ 同一批接口：/api/actions /api/attention /api/routines /api/goals /api/roles/stewards）

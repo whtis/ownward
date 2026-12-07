@@ -33,6 +33,7 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/gitHygiene": ["dispatch", "gitHygiene"],
   "/heartbeat": ["assistant", "rhythm"],
   "/triage": ["assistant", "triage"],
+  "/labs": ["labs", "experiments"],
   // 接到外面
   "/connectors": ["connectors", "main"],
   "/vault": ["vault", "main"],
@@ -89,6 +90,9 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
     autoApprove: { title: "自动放行", desc: "任务在自己工作区里的读改测、提交、开 PR 由策略自动放行；推 / 合进受保护分支仍要问你", adv: true },
     gitHygiene: { title: "Git 清理提醒", desc: "每天定时扫描多项目仓库与 Worktree 的未提交改动、未推送提交与可清理分支", adv: true },
     more: { title: "Worktree 根目录与其它", adv: true },
+  },
+  labs: {
+    experiments: { title: "实验功能", desc: "实验性功能默认关闭；开启后恢复入口与流程，关闭后保留已有记录，可随时重新开启", custom: true },
   },
   connectors: {
     creds: { title: "凭据与状态", custom: true },

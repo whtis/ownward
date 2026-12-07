@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { DevRecentItem } from "../types.ts";
 import type { WorkItemX } from "./list-model.ts";
-import { needsYouBadgeCount, routineReports, v4WorkSections } from "./mobile-model.ts";
+import { hasActiveSubtask, needsYouBadgeCount, routineReports, v4WorkSections } from "./mobile-model.ts";
 
 function item(id: string, column: WorkItemX["column"], over: Partial<WorkItemX> = {}): WorkItemX {
   return {
@@ -61,5 +61,64 @@ describe("mobile V4 work sections (SELF.md rule 12 shared table)", () => {
     const blocked = item("a4", "needs-you", { title: "[定时] 异常告警", automated: true, lastAt: 3000, who: { roleId: "ops", roleName: "运维", project: "ops" } });
     const rows = routineReports([r1Old, r1New, r2, blocked]);
     expect(rows.map((r) => [r.item.id, r.count])).toEqual([["a2", 2], ["a3", 1]]);
+  });
+
+  test("6. 协作子任务挂载在父事项下：未读/在跑默认展开，已读历史折叠，待批子任务独立置顶，已读父不吸走未读子，筛选只中子项时独立成行", () => {
+    // 场景 A：父子均「有结论」未读（典型协作完成态）
+    const cDone = { rootTaskId: "p-done-unread", total: 2, running: 0, needsAttention: 0, reported: 1 };
+    const pDoneUnread = item("p-done-unread", "done", { seen: false, lastAt: 9000, collaboration: cDone });
+    const subDoneUnread = item("c-done-unread", "done", { seen: false, lastAt: 8500, who: { roleName: "public Owner", project: "public" }, collaboration: cDone });
+
+    // 场景 B：父在跑、挂一个未读子 + 一个已读子（已读子不再重复进 done.seen）
+    const cRun = { rootTaskId: "p-run", total: 3, running: 1, needsAttention: 0, reported: 2 };
+    const pRun = item("p-run", "running", { lastAt: 8000, collaboration: cRun });
+    const subRunUnread = item("c-run-unread", "done", { seen: false, lastAt: 7500, collaboration: cRun });
+    const subRunSeen = item("c-run-seen", "done", { seen: true, lastAt: 7000, collaboration: cRun });
+
+    // 场景 C：父已读、子仍未读 → 子留在有结论顶层，不吸进默认折叠的 seen
+    const cOrphan = { rootTaskId: "p-seen", total: 2, running: 0, needsAttention: 0, reported: 1 };
+    const pSeen = item("p-seen", "done", { seen: true, lastAt: 5000, collaboration: cOrphan });
+    const subStillUnread = item("c-still-unread", "done", { seen: false, lastAt: 5500, collaboration: cOrphan });
+
+    // 场景 D：父子都已读 → 挂在 seen 父行下，默认折叠
+    const cHist = { rootTaskId: "p-hist", total: 2, running: 0, needsAttention: 0, reported: 1 };
+    const pHist = item("p-hist", "done", { seen: true, lastAt: 4000, collaboration: cHist });
+    const subHist = item("c-hist", "done", { seen: true, lastAt: 3500, collaboration: cHist });
+
+    // 场景 E：父子均 needs-you → 每条待批独立置顶，互不折叠
+    const cWait = { rootTaskId: "p-wait", total: 2, running: 0, needsAttention: 2, reported: 0 };
+    const pWait = item("p-wait", "needs-you", { pending: 1, reason: "待批准", lastAt: 9500, collaboration: cWait });
+    const subWait = item("c-wait", "needs-you", { pending: 1, reason: "待批准", lastAt: 9400, collaboration: cWait });
+
+    const sections = v4WorkSections([
+      pDoneUnread, subDoneUnread,
+      pRun, subRunUnread, subRunSeen,
+      pSeen, subStillUnread,
+      pHist, subHist,
+      pWait, subWait,
+    ], [], [], "hand");
+
+    const needs = sections.find((s) => s.key === "needs-you")!;
+    expect(needs.items.map((x) => x.id)).toEqual(["p-wait", "c-wait"]);
+
+    const running = sections.find((s) => s.key === "running")!;
+    expect(running.items.map((x) => x.id)).toEqual(["p-run"]);
+    expect(running.childrenByRoot?.["p-run"]?.map((x) => x.id)).toEqual(["c-run-unread", "c-run-seen"]);
+    expect(hasActiveSubtask(running.childrenByRoot!["p-run"]!)).toBe(true);
+
+    const done = sections.find((s) => s.key === "done")!;
+    expect(done.items.map((x) => x.id)).toEqual(["p-done-unread", "c-still-unread"]);
+    expect(done.childrenByRoot?.["p-done-unread"]?.map((x) => x.id)).toEqual(["c-done-unread"]);
+    expect(done.seen.map((x) => x.id)).toEqual(["p-seen", "p-hist"]);
+    expect(done.childrenByRoot?.["p-seen"]).toBeUndefined();
+    expect(done.childrenByRoot?.["p-hist"]?.map((x) => x.id)).toEqual(["c-hist"]);
+    expect(hasActiveSubtask(done.childrenByRoot!["p-done-unread"]!)).toBe(true);
+    expect(hasActiveSubtask(done.childrenByRoot!["p-hist"]!)).toBe(false);
+    expect(hasActiveSubtask(done.childrenByRoot!["p-hist"]!, "c-hist")).toBe(true);
+
+    // 角色筛选只命中子任务时，子任务保留为顶层独立行
+    const filtered = v4WorkSections([pDoneUnread, subDoneUnread], [], [], "hand", "", "public Owner");
+    expect(filtered.flatMap((s) => s.items).map((x) => x.id)).toEqual(["c-done-unread"]);
+    expect(filtered[0]?.childrenByRoot).toBeUndefined();
   });
 });

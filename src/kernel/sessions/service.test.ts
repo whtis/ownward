@@ -1020,4 +1020,45 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     expect(s3.bySession.get("cow-b")?.map((e) => e.eventId)).toEqual(["eb-1"]);
     clearStableRunnerSnapshotCache(root);
   });
+
+  test("同引擎就地切模型时，若新模型不支持旧思考深度且未显式给新档位，自动清除旧档位而不误报冲突（含 runner-consumer 重放）", async () => {
+    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
+    const repo = new SessionRepository(root);
+    repo.reserve({ taskId: "codex-reconf", providerId: "codex", cwd, model: "gpt-6-astra", effort: "ultra" });
+    const submitted: { kind: string; input: any; cmd: any }[] = [];
+    const runner: any = {
+      require: () => {},
+      syncCommand: async () => [],
+      waitTerminal: async () => [],
+      submit: async (_taskId: string, _s: any, kind: string, input: any, cmd: any) => {
+        submitted.push({ kind, input, cmd });
+        return { commandId: cmd.commandId, runId: cmd.runId };
+      },
+    };
+    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const res = await service.reconfigure("codex-reconf", { model: "gpt-5.5" });
+    expect(res).toMatchObject({ model: "gpt-5.5" });
+    expect(res.effort).toBeUndefined();
+    expect(submitted.map(({ kind, input }) => ({ kind, input }))).toEqual([{ kind: "set-options", input: { model: "gpt-5.5", effort: null } }]);
+    const saved = repo.getByTaskId("codex-reconf");
+    expect(saved?.model).toBe("gpt-5.5");
+    expect(saved?.effort).toBeUndefined();
+
+    // 真实 Runner 完成事件回放（runner-consumer.ts）：即便从旧状态（gpt-6-astra/ultra）重放 set-options(effort: null) 也不得报 CONTROL_GRANT_INVALID
+    const replayRoot = fresh(), replayCwd = join(replayRoot, "repo"); mkdirSync(replayCwd);
+    const replayRepo = new SessionRepository(replayRoot);
+    replayRepo.reserve({ taskId: "codex-replay", providerId: "codex", cwd: replayCwd, model: "gpt-6-astra", effort: "ultra" });
+    const commands = new RunnerCommandJournal(replayRoot), events = new RunnerEventJournal(replayRoot);
+    new SessionRunnerBridgeStore(replayRoot).reserve({
+      taskId: "codex-replay", sessionId: "codex-replay", providerId: "codex", kind: "set-options",
+      serializedInput: JSON.stringify({ model: "gpt-5.5", effort: null }),
+      identity: { commandId: "opt-clear", runId: "opt-run" },
+    });
+    commands.accept({ commandId: "opt-clear", kind: "set-options", runId: "opt-run", sessionId: "codex-replay", providerId: "codex", input: JSON.stringify({ model: "gpt-5.5", effort: null }) });
+    events.append({ eventId: "opt-s", type: "started", at: "2026-12-06T00:00:01.000Z", commandId: "opt-clear", runId: "opt-run", sessionId: "codex-replay", providerId: "codex" });
+    const done = events.append({ eventId: "opt-c", type: "completed", at: "2026-12-06T00:00:02.000Z", commandId: "opt-clear", runId: "opt-run", sessionId: "codex-replay", providerId: "codex" }).record;
+    projectRunnerEvent(replayRoot, "codex-replay", done);
+    expect(replayRepo.getByTaskId("codex-replay")?.model).toBe("gpt-5.5");
+    expect(replayRepo.getByTaskId("codex-replay")?.effort).toBeUndefined();
+  });
 });

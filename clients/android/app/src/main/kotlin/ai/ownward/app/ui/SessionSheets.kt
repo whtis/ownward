@@ -816,10 +816,11 @@ private fun TaskInfoSheetBody(
                     entry.previousRefs.map { Triple(tr("已被 /new 换掉", "Replaced by /new"), it.nativeRef, it.resume?.cmd) } +
                         listOf(Triple(if (entry.current) tr("当前", "Current") else tr("已接力${entry.reason?.let { "：$it" } ?: ""}", "Handed off${entry.reason?.let { ": $it" } ?: ""}"), entry.nativeRef, entry.resume?.cmd))
                 rows.forEach { (label, ref, cmd) ->
+                    val effortSuffix = entry.effort?.takeIf { it.isNotBlank() }?.let { tr(" · 深度 $it", " · depth $it") } ?: ""
                     Text(
                         tr(
-                            "${entry.providerId} · $label · 模型 ${entry.model?.takeIf { it.isNotBlank() } ?: "默认"} · 深度 ${entry.effort?.takeIf { it.isNotBlank() } ?: "默认"}",
-                            "${entry.providerId} · $label · model ${entry.model?.takeIf { it.isNotBlank() } ?: "default"} · depth ${entry.effort?.takeIf { it.isNotBlank() } ?: "default"}",
+                            "${entry.providerId} · $label · 模型 ${entry.model?.takeIf { it.isNotBlank() } ?: "默认"}$effortSuffix",
+                            "${entry.providerId} · $label · model ${entry.model?.takeIf { it.isNotBlank() } ?: "default"}$effortSuffix",
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

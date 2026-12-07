@@ -8,6 +8,7 @@ import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { SETTINGS_SECTIONS } from "../settings/sections.ts";
 import { daemonState } from "../state.ts";
+import { roomsLabEnabled, visibleWorkItems } from "../state/labs.ts";
 import { toast } from "../state/toast.ts";
 import { workItems } from "../state/work.ts";
 import type { SearchHit } from "../types.ts";
@@ -42,7 +43,8 @@ export function Palette() {
   const input = useRef<HTMLInputElement>(null), list = useRef<HTMLDivElement>(null), prev = useRef<Element | null>(null);
   useEffect(() => { prev.current = document.activeElement; input.current?.focus(); return () => (prev.current as HTMLElement | null)?.focus?.(); }, []);
 
-  const local = useMemo(() => localItems({ sections: SETTINGS_SECTIONS, work: workItems.value?.items || [], verticals: [], settings }, t), [workItems.value, settings]);
+  const roomsOn = roomsLabEnabled();
+  const local = useMemo(() => localItems({ sections: SETTINGS_SECTIONS, work: visibleWorkItems(workItems.value?.items), verticals: [], settings }, t), [workItems.value, settings, roomsOn]);
   const shown = mixResults(filterLocal(local, q), remote, q);
 
   // 全文：≥2 字查派生索引（读库不开会话）+ 笔记，200ms 防抖；回包对不上当前查询就丢（打字快时旧回包别混进来）

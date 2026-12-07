@@ -2,7 +2,7 @@
 // 草稿只在本页内存里：切分节不丢，离开设置页（组件卸载）也不丢，整页刷新才丢——和旧 web 一样，beforeunload 时有草稿就拦一下。
 import { computed, signal } from "@preact/signals";
 import { toast } from "../state/toast.ts";
-import { capOf, caps, defaultEffort, refreshCatalog } from "../new/catalog.ts";
+import { capOf, caps, knownDefaultEffort, providerEfforts, refreshCatalog } from "../new/catalog.ts";
 import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withValue, type Draft, type Field } from "./control-model.ts";
 import { randomKey, rawGet, rawPost } from "./net.ts";
 import type { SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
@@ -23,7 +23,10 @@ export const review = signal<{ open: boolean; busy: "" | "approving" | "applying
 
 let loaded = false, loading: Promise<void> | null = null;
 export function loadControl(force = false): Promise<void> {
-  if (loading) return loading;
+  if (loading) {
+    if (!force) return loading;
+    return loading.then(() => loadControl(true));
+  }
   if (loaded && !force) return Promise.resolve();
   loading = (async () => {
     const [s, e, cur] = await Promise.all([rawGet<SettingsSchema>("/api/settings/schema"), rawGet<SettingsSnapshot>("/api/settings/effective"), rawGet<{ operation: SettingsOperation | null }>("/api/settings/operations/current")]);
@@ -35,6 +38,13 @@ export function loadControl(force = false): Promise<void> {
     if (draft.value.size) scheduleValidate();
   })().finally(() => { loading = null; });
   return loading;
+}
+
+/** 直接消费写接口（如实验室即时开关）返回的最新快照，避免二次 GET 竞态与开关短暂回弹，同时刷新其他分节草稿校验。 */
+export function applyControlSnapshot(next: SettingsSnapshot): void {
+  snap.value = next;
+  loadErr.value = "";
+  if (draft.value.size) scheduleValidate();
 }
 
 let vTimer: ReturnType<typeof setTimeout> | undefined;
@@ -54,12 +64,18 @@ async function validateNow() {
 export function setField(pointer: string, value: unknown) {
   let d = withValue(draft.value, pointer, value, snap.value);
   if (pointer === "/dispatch/defaults/provider") {
-    const cap = capOf(caps.value, String(value || "claude")), model = value ? cap.defaultModel || "" : "";
+    const p = String(value || "");
+    const cap = capOf(caps.value, p || "claude");
+    const model = p ? (cap.cliDefault?.model || cap.defaultModel || "") : "";
     d = withValue(d, "/dispatch/defaults/model", model, snap.value);
-    d = withValue(d, "/dispatch/defaults/effort", model ? defaultEffort(caps.value, String(value), model) : "", snap.value);
+    d = withValue(d, "/dispatch/defaults/effort", p ? knownDefaultEffort(caps.value, p, model) : "", snap.value);
   } else if (pointer === "/dispatch/defaults/model") {
-    const p = String(shown("/dispatch/defaults/provider", d) || "claude");
-    d = withValue(d, "/dispatch/defaults/effort", value ? defaultEffort(caps.value, p, String(value)) : "", snap.value);
+    const p = String(shown("/dispatch/defaults/provider", d) || "");
+    const nextModel = String(value || "");
+    const curEffort = String(shown("/dispatch/defaults/effort", d) || "");
+    const allowed = p ? providerEfforts(caps.value, p, nextModel) : [];
+    const nextEffort = p ? (curEffort && allowed.includes(curEffort) ? curEffort : knownDefaultEffort(caps.value, p, nextModel)) : "";
+    d = withValue(d, "/dispatch/defaults/effort", nextEffort, snap.value);
   }
   draft.value = d; scheduleValidate();
 }

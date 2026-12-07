@@ -3,6 +3,7 @@
 import { signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef } from "preact/hooks";
+import { closeModalDialog, DialogCloseButton, openModalDialog, useBackdropClose } from "../dialog.tsx";
 import { t } from "../i18n.ts";
 
 type Ask = { title: string; body?: ComponentChildren; ok: string; danger?: boolean; resolve: (v: boolean) => void };
@@ -16,19 +17,24 @@ function settle(v: boolean) { const a = cur.value; cur.value = null; a?.resolve(
 
 export function ConfirmHost() {
   const ref = useRef<HTMLDialogElement>(null), a = cur.value;
+  const backdrop = useBackdropClose(ref, () => settle(false));
   useEffect(() => {
     const d = ref.current; if (!d) return;
-    if (a && !d.open) { try { d.showModal(); } catch { d.setAttribute("open", ""); } }
-    if (!a && d.open) { try { d.close(); } catch { d.removeAttribute("open"); } }
+    if (a) openModalDialog(d);
+    else closeModalDialog(d);
   }, [a]);
+  useEffect(() => { const d = ref.current; return () => { if (d) closeModalDialog(d); }; }, []);
   return (
-    <dialog ref={ref} class="nx-dialog nx-set-confirm" onClose={() => { if (cur.value) settle(false); }} aria-labelledby="nx-set-confirm-title">
+    <dialog ref={ref} tabIndex={-1} class="nx-dialog nx-set-confirm" {...backdrop} onClose={() => { if (cur.value) settle(false); }} aria-labelledby="nx-set-confirm-title">
       {a && <>
-        <div class="nx-dialog-head"><b id="nx-set-confirm-title">{a.title}</b></div>
+        <div class="nx-dialog-head">
+          <b id="nx-set-confirm-title">{a.title}</b>
+          <DialogCloseButton onClick={() => settle(false)} />
+        </div>
         {a.body && <div class="nx-set-confirm-body">{a.body}</div>}
-        <div class="nx-set-confirm-acts">
-          <button type="button" class="nx-btn sm ghost" onClick={() => settle(false)}>{t("取消")}</button>
-          <button type="button" class={`nx-btn sm ${a.danger ? "danger" : "primary"}`} onClick={() => settle(true)}>{a.ok}</button>
+        <div class="nx-dialog-foot nx-set-confirm-acts">
+          <button type="button" class="nx-btn ghost" onClick={() => settle(false)}>{t("取消")}</button>
+          <button type="button" class={`nx-btn ${a.danger ? "danger" : "primary"}`} onClick={() => settle(true)}>{a.ok}</button>
         </div>
       </>}
     </dialog>

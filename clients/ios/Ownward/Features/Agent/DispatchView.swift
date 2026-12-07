@@ -41,6 +41,15 @@ let workCodexModelEfforts: [String: [String]] = [
     "gpt-5.3-codex-spark": ["low", "medium", "high", "xhigh"],
 ]
 
+let workCodexModelDefaultEfforts: [String: String] = [
+    "gpt-6-astra": "medium",
+    "gpt-5.6-sol": "low",
+    "gpt-5.6-terra": "medium",
+    "gpt-5.6-luna": "medium",
+    "gpt-5.5": "medium",
+    "gpt-5.3-codex-spark": "high",
+]
+
 func workProviderDefaultModel(_ provider: String) -> String {
     provider == "codex" ? "gpt-5.6-sol" : ""
 }
@@ -69,9 +78,15 @@ func workProviderEfforts(_ provider: String, model: String) -> [String] {
         : (workProviderEffortsByProvider[provider] ?? [])
 }
 
+/// 仅返回离线目录明确声明的真实默认思考深度，未声明时返回空串，绝不猜测 medium。
 func workProviderDefaultEffort(_ provider: String, model: String) -> String {
     let efforts = workProviderEfforts(provider, model: model)
-    return efforts.contains("medium") ? "medium" : (efforts.first ?? "")
+    guard !efforts.isEmpty else { return "" }
+    if provider == "codex" {
+        let m = model.isEmpty ? workProviderDefaultModel(provider) : model
+        if let declared = workCodexModelDefaultEfforts[m], efforts.contains(declared) { return declared }
+    }
+    return efforts.count == 1 ? (efforts.first ?? "") : ""
 }
 
 func workProviderSelectionIsValid(
@@ -242,7 +257,7 @@ struct DispatchView: View {
                     ForEach(models, id: \.self) { Text($0).tag($0) }
                 }
                 Picker("思考深度", selection: $effort) {
-                    Text("默认").tag("")
+                    if effort.isEmpty { Text(tr("未指定", "Not set")).tag("") }
                     ForEach(workProviderEfforts(provider, model: model), id: \.self) { Text($0).tag($0) }
                 }
             }

@@ -5,8 +5,9 @@ import type { DecisionView, DevRecentItem, WorkItem } from "../types.ts";
 import {
   availableViews, bucketOf, capsuleFor, needsYouWork, clipTitle, composeTarget, defaultSelection, defaultView, diffstatOf, DONE_SHOWN, familyMembers, glyphOf, groupByProject,
   groupByStatus, groupItems, headlineOf, itemStatus, matchesQuery, mergeAll, needsYouCount, NO_PROJECT, recentAsItem, recentClosed, relAge, roleColor, ROLE_PALETTE,
-  rowsOf, rowStatus, unseenDone, listReps, sidebarGroups, type WorkItemX,
+  rowsOf, rowStatus, unseenDone, listReps, type WorkItemX,
 } from "./list-model.ts";
+import { sidebarGroups } from "./sidebar-groups-model.ts";
 
 const item = (id: string, column: WorkItem["column"], o: Partial<WorkItemX> = {}): WorkItemX => ({
   id, kind: "task", title: `标题 ${id}`, who: { roleName: "api-gateway Owner", project: "api-gateway" }, column, reason: "", pending: 0, nodes: [],
@@ -289,15 +290,18 @@ describe("Work sidebar", () => {
     expect(sidebarGroups(items, null).find((g) => g.key === "needs-you")?.items.map((it) => it.id)).toEqual(family.ids.toReversed());
     expect(groupByStatus(items, { ...F, query: older.id })[0]?.items.map((it) => it.id)).toEqual([older.id]);
   });
-  test("keeps a collaborator needing input separate from a running parent", () => {
+  test("keeps a collaborator needing input separate from a running parent and mounts non-waiting children under root", () => {
     const root = item("root", "running");
     const collaboration = { rootTaskId: root.id, total: 2, running: 1, needsAttention: 1, reported: 0 };
     const child = item("waiting#1", "needs-you", { collaboration });
     const running = item("working#1", "running", { collaboration });
     const groups = sidebarGroups([root, child, running], null);
     expect(groups[0]?.items.map((it) => it.id)).toEqual([root.id]);
+    expect(groups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([running.id]);
     expect(groups[1]?.items.map((it) => it.id)).toEqual([child.id]);
-    expect(sidebarGroups([root, child, running], running)[0]?.items.map((it) => it.id)).toEqual([root.id, running.id]);
+    const selectedGroups = sidebarGroups([root, child, running], running);
+    expect(selectedGroups[0]?.items.map((it) => it.id)).toEqual([root.id]);
+    expect(selectedGroups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([running.id]);
   });
   test("reveals an exact selected family member beyond the completed display cap", () => {
     const latest = item("main", "done", { seen: true, family: { key: "history", latest: true, count: 2, ids: ["main", "main#1"] } });

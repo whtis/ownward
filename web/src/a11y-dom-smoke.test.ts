@@ -45,7 +45,8 @@ test("? 打开快捷键表；Tab 在表里循环；Esc 关掉后焦点回到触�
   expect(dlg.textContent).toContain("去「设置」");
   expect(dlg.textContent).toContain("批准坞里的请求");
   expect(dlg.textContent).toContain("坞里");                        // 坞里 Enter / Esc 两行
-  expect(dlg.contains(document.activeElement)).toBe(true);       // 焦点进了表
+  expect(dlg.contains(document.activeElement)).toBe(true);       // 焦点进了表（落在容器本身，不给关闭键套粗蓝框）
+  expect(document.activeElement).toBe(dlg);
   await key("Tab");
   expect(dlg.contains(document.activeElement)).toBe(true);       // 只有一个可聚焦元素：Tab 还在里面
   await key("j");                                                // 弹层开着：列表快捷键不动
@@ -53,6 +54,14 @@ test("? 打开快捷键表；Tab 在表里循环；Esc 关掉后焦点回到触�
   await act(async () => { await sleep(20); });
   expect(document.querySelector('[aria-modal="true"]')).toBeNull();
   expect(document.activeElement?.id).toBe("trigger");
+  // 原生 <dialog open> 打开时同样屏蔽页面单键快捷键
+  const nativeDlg = document.createElement("dialog");
+  nativeDlg.setAttribute("open", "");
+  root.appendChild(nativeDlg);
+  trigger.focus();
+  await key("2");
+  expect(location.search).toBe("?tab=work");
+  nativeDlg.remove();
   render(null, root);
 });
 

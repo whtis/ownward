@@ -53,7 +53,8 @@ fun MoreScreen(
     onOpenSettings: () -> Unit,
 ) {
     val app = LocalContext.current.applicationContext as App
-    val updateDot by app.updateAvailable.collectAsState()
+    val updateState by app.updater.state.collectAsState()
+    val updateDot = updateState.showMoreBadge
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -73,6 +74,15 @@ fun MoreScreen(
                 bottom = LocalBottomBarPadding.current + 24.dp,
             ),
         ) {
+            if (updateDot) {
+                item(key = "update-card") {
+                    UpdateMoreCard(
+                        state = updateState,
+                        onOpen = { app.updater.openSheet() },
+                        onDismiss = { app.updater.dismissCurrent() },
+                    )
+                }
+            }
             item(key = "roles") {
                 MoreEntryRow(
                     icon = Icons.Outlined.Groups,
@@ -128,7 +138,7 @@ private fun MoreEntryRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                if (dot) Box(Modifier.size(7.dp).background(ownwardColors.Danger, CircleShape))
+                if (dot) Box(Modifier.size(7.dp).background(ownwardColors.Accent, CircleShape))
             }
             Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }

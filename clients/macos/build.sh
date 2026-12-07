@@ -99,9 +99,20 @@ codesign "${sign_args[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 
 if [ "$DMG" = 1 ]; then
-  image="$OUT/Ownward-macOS-$(uname -m).dmg"
+  arch="$(uname -m)"
+  zip_out="$OUT/Ownward-macOS-${arch}.zip"
+  image="$OUT/Ownward-macOS-${arch}.dmg"
   image_stage="$(mktemp -d)"
   trap 'rm -rf "$image_stage"' EXIT
+  if [ -n "$NOTARY_PROFILE" ]; then
+    ditto -c -k --sequesterRsrc --keepParent "$APP" "$image_stage/Ownward-notary.zip"
+    xcrun notarytool submit "$image_stage/Ownward-notary.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+  fi
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$image_stage/Ownward.zip"
+  mv -f "$image_stage/Ownward.zip" "$zip_out"
+  (cd "$OUT" && shasum -a 256 "$(basename "$zip_out")" > "$(basename "$zip_out").sha256")
   mkdir "$image_stage/volume"
   ditto "$APP" "$image_stage/volume/Ownward.app"
   ln -s /Applications "$image_stage/volume/Applications"
@@ -114,6 +125,7 @@ if [ "$DMG" = 1 ]; then
   fi
   mv -f "$image_stage/Ownward.dmg" "$image"
   (cd "$OUT" && shasum -a 256 "$(basename "$image")" > "$(basename "$image").sha256")
+  echo "== $zip_out"
   echo "== $image"
 fi
 echo "== 构建完成：${APP}"

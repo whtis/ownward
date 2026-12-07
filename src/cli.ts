@@ -45,7 +45,7 @@ switch (cmd) {
       const res = await gh.runGitHygieneCheck({ force });
       if (asJson) { console.log(JSON.stringify(res, null, 2)); break; }
       console.log(`git-hygiene: ${res.reason}（扫描 ${res.report.scannedRepoCount} 仓 / ${res.report.scannedWorktreeCount} worktree；P1=${res.report.p1Count} P2=${res.report.p2Count}）`);
-      if (res.shareUrl) console.log(`完整清单: ${res.shareUrl}`);
+      if (res.shareUrl) console.log(`完整清单（${res.shareVisibility === "auth" ? "需令牌" : "免登"}）: ${res.shareUrl}`);
       break;
     }
     const report = await gh.scanGitHygiene();

@@ -13,6 +13,7 @@ import { navigate, route, TODAY_CALENDAR } from "../router.ts";
 import { lazyPage } from "../lazy.tsx";
 import { daemonState, inboxRev } from "../state.ts";
 import { pendingDecisions } from "../state/decisions.ts";
+import { visibleWorkItems } from "../state/labs.ts";
 import { toast } from "../state/toast.ts";
 import { setGroupMode, setSidebarGroupOpen, workError, workItems } from "../state/work.ts";
 import { ageText, currentTimeZone, durationText, formatTime } from "../time.ts";
@@ -247,7 +248,7 @@ function openProject(r: ProjectRow) { setGroupMode("project"); setSidebarGroupOp
 
 export function Projects() {
   const [open, setOpen] = useState(false);
-  const { rows, total } = projectRows(workItems.value?.items as WorkItemX[] | undefined, today.value.stewards);
+  const { rows, total } = projectRows(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), today.value.stewards);
   if (!rows.length) return null;
   const shown = open ? rows : rows.slice(0, PROJECTS_SHOW), rest = rows.length - PROJECTS_SHOW;
   return (
@@ -341,7 +342,7 @@ const DONE_SHOW = 5;
 
 export function DoneToday() {
   const [open, setOpen] = useState(false);
-  const humanItems = ((workItems.value?.items || []) as WorkItemX[]).filter((it) => !it.automated);
+  const humanItems = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => !it.automated);
   const rows = doneToday(humanItems, Date.now(), (ms) => formatTime(ms, "date"));
   const shown = open ? rows : rows.slice(0, DONE_SHOW), rest = rows.length - DONE_SHOW;
   return (
@@ -373,7 +374,7 @@ export function useTodayData() {
   // 行动项 / 货架变了服务端推 inbox（broadcastInbox）：跟着刷，不等 60s
   const rev = inboxRev.value;
   useEffect(() => { if (rev) void loadToday({ quiet: true }); }, [rev]);
-  const summary = d.loading ? EMPTY_NEEDS : needsSummary(workItems.value?.items as WorkItemX[] | undefined, pendingDecisions.value, d.actions, Date.now());
+  const summary = d.loading ? EMPTY_NEEDS : needsSummary(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value, d.actions, Date.now());
 
   return { data: d, summary };
 }
@@ -434,7 +435,7 @@ function Todos() {
   const { data: d, summary } = useTodayData();
   const [inlineWork, setInlineWork] = useState(false);
   const shownSummary = inlineWork ? summary : personalNeeds(summary);
-  const runningCount = (workItems.value?.items || []).filter((it) => it.column === "running" && (!it.family || it.family.latest === true)).length;
+  const runningCount = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => it.column === "running" && (!it.family || it.family.latest === true)).length;
   return (
     <>
       <OverviewStrip workNeeds={summary.work} workRunning={runningCount} inlineOpen={inlineWork} onToggleInline={() => setInlineWork((v) => !v)} />

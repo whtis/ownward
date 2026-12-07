@@ -51,6 +51,7 @@ jobs:
             echo "arch=$ARCH"
             echo "prerelease=$PRE"
             echo "dmg=Ownward-macOS-${ARCH}.dmg"
+            echo "zip=Ownward-macOS-${ARCH}.zip"
           } >> "$GITHUB_OUTPUT"
           echo "macOS desktop $NAME ($BUILD) arch=$ARCH ref=$GITHUB_REF_NAME release=$RELEASE"
 
@@ -96,31 +97,40 @@ jobs:
       - name: Package release metadata
         env:
           DMG_NAME: ${{ steps.ver.outputs.dmg }}
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
           NAME: ${{ steps.ver.outputs.name }}
           BUILD: ${{ steps.ver.outputs.build }}
           ARCH: ${{ steps.ver.outputs.arch }}
         run: |
           set -euo pipefail
           SRC="clients/macos/build/$DMG_NAME"
+          ZIP_SRC="clients/macos/build/$ZIP_NAME"
           [ -f "$SRC" ] || { echo "::error::Missing built DMG: $SRC"; exit 1; }
+          [ -f "$ZIP_SRC" ] || { echo "::error::Missing built ZIP: $ZIP_SRC"; exit 1; }
           mkdir -p dist
           cp "$SRC" "dist/$DMG_NAME"
           cp "${SRC}.sha256" "dist/${DMG_NAME}.sha256"
+          cp "$ZIP_SRC" "dist/$ZIP_NAME"
+          cp "${ZIP_SRC}.sha256" "dist/${ZIP_NAME}.sha256"
           DMG_SHA=$(awk '{print $1}' "dist/${DMG_NAME}.sha256")
+          ZIP_SHA=$(awk '{print $1}' "dist/${ZIP_NAME}.sha256")
+          ZIP_SIZE=$(stat -f%z "dist/$ZIP_NAME" 2>/dev/null || stat -c%s "dist/$ZIP_NAME")
           NOTES=""
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | python3 -c 'import sys; print(sys.stdin.read().strip())')
           fi
-          python3 - "$NAME" "$BUILD" "$ARCH" "$NOTES" "$DMG_SHA" > dist/macos.json <<'MACOS_META_PY'
+          python3 - "$NAME" "$BUILD" "$ARCH" "$NOTES" "$DMG_SHA" "$ZIP_SHA" "$ZIP_SIZE" > dist/macos.json <<'MACOS_META_PY'
           import json, pathlib, re, sys
           name, build, arch, notes, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4].strip(), sys.argv[5].strip()
+          update_sha = sys.argv[6].strip() if len(sys.argv) > 6 else ""
+          update_size = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7].isdigit() else 0
           generic = {f"release: Ownward {name}", f"Ownward {name}", f"Ownward {name} ({build})"}
           if (not notes or notes in generic) and pathlib.Path("CHANGELOG.md").is_file():
             txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
             m = re.search(rf"^##\s+\[{re.escape(name)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", txt, flags=re.M | re.S)
             if m and m.group(1).strip():
               notes = m.group(1).strip()
-          print(json.dumps({
+          meta = {
             "ok": True,
             "versionName": name,
             "build": build,
@@ -128,7 +138,12 @@ jobs:
             "minMacOS": "14.0",
             "notes": notes,
             "sha256": sha,
-          }, ensure_ascii=False))
+          }
+          if update_sha:
+            meta["updateSha256"] = update_sha
+          if update_size > 0:
+            meta["updateSizeBytes"] = update_size
+          print(json.dumps(meta, ensure_ascii=False))
           MACOS_META_PY
           {
             echo "## Ownward $NAME ($BUILD)"
@@ -138,9 +153,10 @@ jobs:
             echo
             echo '```'
             cat "dist/${DMG_NAME}.sha256"
+            cat "dist/${ZIP_NAME}.sha256"
             echo '```'
             echo
-            echo "- 安装与升级：下载 \`$DMG_NAME\` 并将 \`Ownward.app\` 拖入「应用程序」覆盖原应用，重新打开后后台将自动平滑升级并保留原有数据。"
+            echo "- 安装与升级：已安装用户会在应用内自动静默预下载并一键重启更新；首次安装可下载 \`$DMG_NAME\` 并将 \`Ownward.app\` 拖入「应用程序」。"
             echo "- 若系统拦截未经公证的版本，核对上方 SHA-256 后前往「系统设置 → 隐私与安全性」点击「仍要打开」。"
           } > dist/RELEASE_NOTES.md
 
@@ -150,6 +166,8 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.dmg.sha256
+            dist/*.zip
+            dist/*.zip.sha256
             dist/macos.json
             dist/RELEASE_NOTES.md
           if-no-files-found: error
@@ -190,11 +208,16 @@ jobs:
           [ -n "$DMG" ] || { echo "::error::artifact missing DMG"; exit 1; }
           SHA_FILE="${DMG}.sha256"
           [ -f "$SHA_FILE" ] || { echo "::error::artifact missing DMG sha256"; exit 1; }
+          ZIP=$(find dist -maxdepth 1 -type f -name '*.zip' -print -quit)
+          ZIP_SHA_FILE="${ZIP}.sha256"
+          ASSETS=("$DMG" "$SHA_FILE" dist/macos.json)
+          [ -n "$ZIP" ] && [ -f "$ZIP" ] && ASSETS+=("$ZIP")
+          [ -n "$ZIP" ] && [ -f "$ZIP_SHA_FILE" ] && ASSETS+=("$ZIP_SHA_FILE")
           NAME=$(python3 -c 'import json; print(json.load(open("dist/macos.json"))["versionName"])')
           PRE=false; case "$NAME" in *-*) PRE=true;; esac
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release already exists; updating assets"
-            gh release upload "$TAG" "$DMG" "$SHA_FILE" dist/macos.json --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
             if [ "$PRE" = "false" ]; then gh release edit "$TAG" --latest; fi
           else
             ARGS=(--verify-tag --title "Ownward $NAME" --notes-file dist/RELEASE_NOTES.md)
@@ -203,6 +226,6 @@ jobs:
             else
               ARGS+=(--latest)
             fi
-            gh release create "$TAG" "$DMG" "$SHA_FILE" dist/macos.json "${ARGS[@]}"
+            gh release create "$TAG" "${ASSETS[@]}" "${ARGS[@]}"
           fi
           gh release view "$TAG" --json url -q .url
