@@ -151,3 +151,54 @@ test("通知流：筛选 chip；滚下去时新事件先计数，点「N 条新�
   expect(root.querySelector(".nx-feed-newbtn")).toBeNull();
   render(null, root);
 });
+
+test("通知流点击站内任务或主助手事卡通知时直接 SPA 跳转（不新开窗口）", async () => {
+  const { feed } = await import("../state.ts");
+  const { navigate, route } = await import("../router.ts");
+  const { FeedTab } = await import("./FeedTab.tsx");
+  navigate({ tab: "plugins", item: "sources" });
+  feed.value = [
+    {
+      id: "f-card",
+      ts: "2026-12-07T10:02:00Z",
+      kind: "notify",
+      source: "assistant",
+      text: "❓ Ownward 需要你确认\n发布范围",
+      threadId: "u-feed-1",
+      route: "/?tab=work&item=as%3Au-feed-1",
+      channels: ["macos"],
+    },
+    {
+      id: "f-task",
+      ts: "2026-12-07T10:01:00Z",
+      kind: "notify",
+      source: "dispatch",
+      text: "✅ 编码任务结束 [ownward] 修复通知",
+      taskId: "20261207-feed1",
+      link: "http://localhost:4517/?tab=work&item=20261207-feed1&view=chat",
+      channels: ["macos"],
+    },
+  ];
+  const root = await mount(h(FeedTab, {}));
+  await settle();
+  const links = [...root.querySelectorAll<HTMLAnchorElement>(".nx-feed-text a")];
+  const cardLink = links.find((a) => a.getAttribute("href") === "?tab=work&item=as%3Au-feed-1")!;
+  const taskAnchor = links.find((a) => a.getAttribute("href") === "?tab=work&item=20261207-feed1")!;
+  expect(cardLink).toBeTruthy();
+  expect(cardLink.getAttribute("target")).toBeNull();
+  expect(taskAnchor).toBeTruthy();
+  expect(taskAnchor.getAttribute("target")).toBeNull();
+
+  await act(async () => {
+    cardLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    await sleep(5);
+  });
+  expect(route.value).toMatchObject({ tab: "work", item: "as:u-feed-1" });
+
+  await act(async () => {
+    taskAnchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    await sleep(5);
+  });
+  expect(route.value).toMatchObject({ tab: "work", item: "20261207-feed1" });
+  render(null, root);
+});

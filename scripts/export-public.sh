@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: OWNWARD_PUBLIC_DENYLIST=/secure/path/denylist.txt \
-  bash scripts/export-public.sh --target <public-repo-path> [--allow-same-version] [--check | --apply [--push]] [--message <message>]
+  bash scripts/export-public.sh --target <public-repo-path> [--allow-same-version] [--check | --apply [--push]] [--message <message>] [--co-author "Name <email>"]...
 
 Archives tracked source files from HEAD, scans every exported file against the
 private denylist, verifies V4 release version parity across server + iOS +
@@ -18,10 +18,45 @@ EOF
 
 TARGET=""
 MESSAGE=""
+CO_AUTHORS=()
 APPLY=0
 PUSH=0
 ALLOW_SAME_VERSION=0
 SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+CO_AUTHOR_RE='^[^<>[:space:][:cntrl:]]([^<>[:cntrl:]]*[^<>[:space:][:cntrl:]])?[[:space:]]+<[^<>[:space:][:cntrl:]@]+@[^<>[:space:][:cntrl:]@]+>$'
+
+add_co_author() {
+  local entry=${1:-} existing
+  if [ -z "$entry" ] || [[ "$entry" == *$'\n'* ]] || [[ "$entry" == *$'\r'* ]] || [[ ! "$entry" =~ $CO_AUTHOR_RE ]]; then
+    echo "Invalid --co-author (expected single-line 'Name <email>'): $entry" >&2
+    return 64
+  fi
+  if [ "${#CO_AUTHORS[@]}" -gt 0 ]; then
+    for existing in "${CO_AUTHORS[@]}"; do
+      [ "$existing" = "$entry" ] && return 0
+    done
+  fi
+  CO_AUTHORS+=("$entry")
+}
+
+check_public_metadata() {
+  local public_text lower_txt marker
+  for public_text in "$@"; do
+    [ -n "$public_text" ] || continue
+    lower_txt=$(printf '%s' "$public_text" | tr '[:upper:]' '[:lower:]')
+    if [[ "$lower_txt" == *"$SOURCE_SHA"* || "$lower_txt" == *"$SOURCE_SHA_SHORT"* ]]; then
+      echo "Public commit metadata must not include a private source SHA." >&2
+      exit 66
+    fi
+    while IFS= read -r marker || [ -n "$marker" ]; do
+      case "$marker" in ""|'#'*) continue ;; esac
+      if printf '%s' "$public_text" | grep -q -i -F -- "$marker"; then
+        echo "Public commit metadata is blocked by the private denylist." >&2
+        exit 66
+      fi
+    done < "$DENYLIST"
+  done
+}
 
 read_package_version() {
   local file=$1 value
@@ -84,8 +119,9 @@ version_gt() {
 
 while (($#)); do
   case "$1" in
-    --target) TARGET=${2:-}; shift 2 ;;
-    --message) MESSAGE=${2:-}; shift 2 ;;
+    --target) [ $# -ge 2 ] || { echo "--target requires a value." >&2; usage >&2; exit 64; }; TARGET=$2; shift 2 ;;
+    --message) [ $# -ge 2 ] || { echo "--message requires a value." >&2; usage >&2; exit 64; }; MESSAGE=$2; shift 2 ;;
+    --co-author) [ $# -ge 2 ] || { echo "--co-author requires a value." >&2; usage >&2; exit 64; }; add_co_author "$2" || exit $?; shift 2 ;;
     --check) APPLY=0; PUSH=0; shift ;;
     --apply) APPLY=1; shift ;;
     --push) PUSH=1; shift ;;
@@ -115,6 +151,14 @@ fi
 [ "$(git -C "$TARGET" branch --show-current)" = "main" ] || { echo "Public target must be on main." >&2; exit 65; }
 
 SOURCE_SHA=$(git -C "$SOURCE" rev-parse --verify 'HEAD^{commit}')
+SOURCE_SHA_SHORT=$(git -C "$SOURCE" rev-parse --short "$SOURCE_SHA")
+PUBLIC_AUTHOR_NAME=${OWNWARD_PUBLIC_AUTHOR_NAME:-"Ownward contributors"}
+PUBLIC_AUTHOR_EMAIL=${OWNWARD_PUBLIC_AUTHOR_EMAIL:-"ownward@users.noreply.github.com"}
+if [ "${#CO_AUTHORS[@]}" -gt 0 ]; then
+  check_public_metadata "$MESSAGE" "$PUBLIC_AUTHOR_NAME" "$PUBLIC_AUTHOR_EMAIL" "${CO_AUTHORS[@]}"
+else
+  check_public_metadata "$MESSAGE" "$PUBLIC_AUTHOR_NAME" "$PUBLIC_AUTHOR_EMAIL"
+fi
 REMOTE=$(git -C "$TARGET" remote get-url origin 2>/dev/null || true)
 case "$REMOTE" in
   git@github.com:whtis/ownward.git|https://github.com/whtis/ownward.git) ;;
@@ -219,25 +263,15 @@ if git -C "$PUBLISH_WORKTREE" diff --cached --quiet; then
 fi
 
 if [ -z "$MESSAGE" ]; then MESSAGE="release: Ownward $SOURCE_VERSION"; fi
-PUBLIC_AUTHOR_NAME=${OWNWARD_PUBLIC_AUTHOR_NAME:-"Ownward contributors"}
-PUBLIC_AUTHOR_EMAIL=${OWNWARD_PUBLIC_AUTHOR_EMAIL:-"ownward@users.noreply.github.com"}
-SOURCE_SHA_SHORT=$(git -C "$SOURCE" rev-parse --short "$SOURCE_SHA")
-for public_text in "$MESSAGE" "$PUBLIC_AUTHOR_NAME" "$PUBLIC_AUTHOR_EMAIL"; do
-  lower_txt=$(printf '%s' "$public_text" | tr '[:upper:]' '[:lower:]')
-  if [[ "$lower_txt" == *"$SOURCE_SHA"* || "$lower_txt" == *"$SOURCE_SHA_SHORT"* ]]; then
-    echo "Public commit metadata must not include a private source SHA." >&2
-    exit 66
-  fi
-  while IFS= read -r marker || [ -n "$marker" ]; do
-    case "$marker" in ""|'#'*) continue ;; esac
-    if printf '%s' "$public_text" | grep -q -i -F -- "$marker"; then
-      echo "Public commit metadata is blocked by the private denylist." >&2
-      exit 66
-    fi
-  done < "$DENYLIST"
-done
+check_public_metadata "$MESSAGE"
 
-git -C "$PUBLISH_WORKTREE" -c user.name="$PUBLIC_AUTHOR_NAME" -c user.email="$PUBLIC_AUTHOR_EMAIL" commit -m "$MESSAGE"
+COMMIT_ARGS=(-m "$MESSAGE")
+if [ "${#CO_AUTHORS[@]}" -gt 0 ]; then
+  for co_author in "${CO_AUTHORS[@]}"; do
+    COMMIT_ARGS+=(--trailer "Co-authored-by: $co_author")
+  done
+fi
+git -C "$PUBLISH_WORKTREE" -c user.name="$PUBLIC_AUTHOR_NAME" -c user.email="$PUBLIC_AUTHOR_EMAIL" commit "${COMMIT_ARGS[@]}"
 CANDIDATE=$(git -C "$PUBLISH_WORKTREE" rev-parse HEAD)
 if [ "$PUSH" -eq 1 ]; then
   git -C "$PUBLISH_WORKTREE" push origin HEAD:main

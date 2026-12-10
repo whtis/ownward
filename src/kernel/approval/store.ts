@@ -103,7 +103,7 @@ export class DecisionStore {
     let size = 0; try { size = statSync(this.file).size; } catch { return false; }
     if (size < minBytes) return false;
     this.refresh();
-    const keep = [...this.map.values()].filter((d) => d.state === "pending" || stillWaiting.has(`${d.sessionId}\0${d.requestId}`) || now - (Date.parse(d.outcome?.at ?? d.requestedAt) || 0) < KEEP_SETTLED_MS);
+    const keep = [...this.map.values()].filter((d) => d.state === "pending" || d.kind === "signoff" || stillWaiting.has(`${d.sessionId}\0${d.requestId}`) || now - (Date.parse(d.outcome?.at ?? d.requestedAt) || 0) < KEEP_SETTLED_MS);
     const tmp = `${this.file}.${process.pid}.tmp`;
     writeFileSync(tmp, keep.map((d) => JSON.stringify(d)).join("\n") + (keep.length ? "\n" : ""), { mode: 0o600 });
     renameSync(tmp, this.file);

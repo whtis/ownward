@@ -42,10 +42,23 @@ enum InlineCache {
     }
 }
 
+@MainActor
+enum MarkdownBlockCache {
+    private static var cache: [String: [MdBlock]] = [:]
+
+    static func blocks(_ text: String) -> [MdBlock] {
+        if let hit = cache[text] { return hit }
+        let built = MarkdownParser.blocks(text)
+        if cache.count > 400 { cache.removeAll(keepingCapacity: true) }
+        cache[text] = built
+        return built
+    }
+}
+
 struct MarkdownText: View {
     let text: String
     var body: some View {
-        MarkdownBlocks(blocks: MarkdownParser.blocks(text))
+        MarkdownBlocks(blocks: MarkdownBlockCache.blocks(text))
     }
 }
 

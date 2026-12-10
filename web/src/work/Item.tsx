@@ -1,17 +1,24 @@
 // 一件事（DESIGN.md §7 主区结构）：会话页为单行顶栏（角色面包屑 › 标题 · 项目 | 过程与改动 · 会话 · …）
 // → 汇报卡 / 进行中卡 → 对话 → 请求坞 → 输入框，主区单一滚动；右侧面板三页（过程 / 改动 / 任务，Drawer.tsx）。
 // 面板开合：地址 drawer= 说了算，没说按默认规则（≥ 1440 开过程页）；⌘J 开合（WorkPage）、⌘⇧1/2/3 切页（这里）。
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { topLayer } from "../a11y.ts";
-import { conversationModel, latestErrors } from "../conversation/view-model.ts";
+import { matchSegmentTurnEnd, segmentAlert } from "../conversation/split.ts";
+import { conversationModel } from "../conversation/view-model.ts";
+import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { DRAWERS } from "../route.ts";
 import { route } from "../router.ts";
 import { WorkspaceChromeContext } from "../role-workspace/chrome-context.ts";
-import { closeDrawer, openDrawer, panelTab } from "../state/drawer.ts";
+import { archiveMatters, canArchiveItem, isArchivedNow, loadArchivedIndex, reloadRoleViews } from "../role-workspace/store.ts";
+import { closeDrawer, openDrawer, panelTab, wide } from "../state/drawer.ts";
+import { effectivePaneWidth } from "../state/panes.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { isPhone } from "../viewport.ts";
 import { detail } from "../state/selected.ts";
 import { session } from "../state/session.ts";
-import { markSeen } from "../state/work.ts";
+import { toast } from "../state/toast.ts";
+import { markSeen, refreshRecent, refreshWork } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { WorkItem, WorkItemDetail } from "../types.ts";
 import { headlineOf, steps, STEP_MARK } from "./card-model.ts";
@@ -59,10 +66,13 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   const sv = sessionId && session.value?.id === sessionId ? session.value : null;
   const dev = sv?.dev || null;
   const isThread = item.kind === "thread";
-  // 输入框上方的角色上下文条只在「真角色的一件事」里出现（主助手 / 旁观 / 无角色卡不塞无效入口）
+  // 输入框上方的上下文条：角色会话显示「快捷切换」，任意已归档会话（含无角色历史任务）必须露出「已归档 · 恢复会话」提示条
   const roleId = item.who?.roleId || task?.roleId || "";
   const chrome = useContext(WorkspaceChromeContext);
-  const matterBar = target.kind === "session" && item.kind === "task" && !!roleId;
+  const archived = target.kind === "session" && !!sessionId && isArchivedNow(sessionId, item.lastAt);
+  const matterBar = target.kind === "session" && (item.kind === "task" || item.kind === "thread") && (!!roleId || archived);
+  const [archBusy, setArchBusy] = useState(false);
+  useEffect(() => { if (target.kind === "session") afterFirstScreen(() => void loadArchivedIndex()); }, [target.kind, sessionId]);
   const model = useMemo(() => (dev && (!isThread || thread) ? conversationModel({
     messages: dev.messages || [], omitted: dev.omitted, turn: dev.turn, pendingCount: (dev.pending || []).length,
     thread: thread ? { fromOrd: thread.fromOrd, toOrd: thread.toOrd } : null,
@@ -70,8 +80,11 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
 
   const panel = target.kind === "session" ? (drawerOverlay && !r.drawer ? null : panelTab.value) : null;
   const drawerOpen = !!panel;
+  const phone = isPhone();
+  const isOverlay = chrome?.drawerDocked !== undefined ? !chrome.drawerDocked : (drawerOverlay || !wide.value);
+  const stageW = chrome?.stageWidth || (typeof window !== "undefined" ? window.innerWidth : 1440);
+  const drawerW = effectivePaneWidth("drawer", stageW, isOverlay);
   const livePending = model?.live && dev ? dev.pending || [] : [];
-  const errs = model ? latestErrors(model) : 0;
   const agent = item.who?.roleName || item.who?.project || "agent";
   const head = headlineOf(item);
   const own = item.who?.color && /^#[0-9a-f]{6}$/i.test(item.who.color) ? item.who.color : roleColor(item.who?.roleName, item.who?.project);
@@ -154,18 +167,39 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
   // 主区一律从最新消息开始（W8-F2）；头卡在滚动区开头，Home / 上翻回到它
   const running = !!model && !!dev && (model.running || livePending.length > 0);
   const failed = item.failed || (task?.status === "exited" && task.exitCode != null && task.exitCode !== 0);
+  const lastSeg = model?.segs.length ? model.segs[model.segs.length - 1] : null;
+  const latestTurnEnd = model && lastSeg ? matchSegmentTurnEnd(model.msgs, model.segs, model.segs.length - 1, dev?.turnEnds) : null;
+  const headerAlert = model && lastSeg ? segmentAlert({ seg: lastSeg, msgs: model.msgs, turnEnd: latestTurnEnd, taskFailed: failed }) : null;
   const hasReport = !!(d?.data?.report || task?.final || item.conclusion || thread || failed ||
     (item.column === "done" && !item.unjudged && model?.msgs.some((msg) => msg.role === "assistant" && msg.text?.trim())));
   const headCard = !model || !dev ? null
     : running ? <RunningCard item={item} task={task} model={model} dev={dev} pending={livePending} />
     : hasReport ? <><ReportCard item={item} data={d?.data || null} model={model} sessionId={sessionId} /><StepsLine item={item} /></> : null;
   const canMarkHeadSeen = !running && !failed && item.acts.includes("seen") && !item.seen;
+  const archivable = target.kind === "session" && !!sessionId && !archived && !running && canArchiveItem(item);
+  const toggleArchive = async (restore: boolean) => {
+    if (!sessionId || archBusy) return;
+    setArchBusy(true);
+    const r = await archiveMatters([sessionId], restore);
+    setArchBusy(false);
+    if (!r.ok) { toast(t(r.msg || (restore ? "没恢复成" : "没归档成")), "bad"); return; }
+    reloadRoleViews();
+    void Promise.all([refreshWork(), refreshRecent(true)]);
+    if (restore) {
+      toast(t("已恢复到工作中"));
+    } else {
+      toast(t("已归档「{0}」", (head.title || item.id).slice(0, 16)), "info", {
+        label: t("撤销"),
+        run: () => void archiveMatters([sessionId], true).then(() => { reloadRoleViews(); void Promise.all([refreshWork(), refreshRecent(true)]); }),
+      });
+    }
+  };
 
   const metaHint = [item.who?.project, engine, task?.branch, started ? t("{0} 起", formatTime(started, "short")) : ""].filter(Boolean).join(" · ");
   const titleHint = head.sub ? `${head.title}\n${t("原话：")}${head.sub}` : item.title;
 
   return (
-    <div ref={wrapRef} class="nx-item-wrap" data-drawer-overlay={drawerOverlay ? "true" : undefined} data-drawer={drawerOpen ? "true" : undefined} data-panel={drawerOpen ? "true" : undefined}>
+    <div ref={wrapRef} class="nx-item-wrap" style={drawerOpen ? `--nx-drawer-w:${drawerW}px` : undefined} data-drawer-overlay={isOverlay ? "true" : undefined} data-drawer-mode={isOverlay ? "overlay" : "column"} data-drawer={drawerOpen ? "true" : undefined} data-panel={drawerOpen ? "true" : undefined}>
       <section class="nx-item" aria-labelledby="nx-item-title">
         {target.kind === "session" ? (
           <header class="nx-head nx-head-bar">
@@ -208,11 +242,34 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
                   type="button"
                   class="nx-btn sm nx-head-done"
                   data-act="head-seen"
-                  title={t("标为已读：收进已完成·更早")}
+                  title={t("标为已读")}
                   onClick={() => void markSeen([item.id])}
                 >
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
                   <span>{t("标为已读")}</span>
+                </button>
+              )}
+              {archived ? (
+                <button
+                  type="button"
+                  class="nx-btn sm primary nx-head-archive"
+                  data-act="head-restore"
+                  disabled={archBusy}
+                  onClick={() => void toggleArchive(true)}
+                >
+                  <span>{t("恢复到工作中")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  class="nx-btn sm ghost nx-head-archive"
+                  data-act="head-archive"
+                  disabled={archBusy || !archivable}
+                  title={archivable ? t("归档此会话，移出工作中（仍可搜回）") : t("进行中或有待处理请求时不可归档")}
+                  onClick={() => void toggleArchive(false)}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="2.6" rx="0.8" /><path d="M3.2 5.4v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.4M6.3 8.6h3.4" /></svg>
+                  <span>{t("归档")}</span>
                 </button>
               )}
               <button
@@ -229,8 +286,8 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
                   <path d="M12.5 4v12" />
                 </svg>
                 <span class="nx-head-inspect-lbl">{t("过程与改动")}</span>
-                {errs > 0 && (
-                  <span class="nx-err-dot" role="status" title={t("最近一轮 {0} 处出错", errs)} aria-label={t("最近一轮 {0} 处出错", errs)}>{errs}</span>
+                {headerAlert && (
+                  <span class="nx-head-st" data-tone={headerAlert.tone} role="status" title={t(headerAlert.label)}>{t(headerAlert.label)}</span>
                 )}
               </button>
               {chrome?.mattersControl}
@@ -258,7 +315,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
                   type="button"
                   class="nx-btn sm nx-head-done"
                   data-act="head-seen"
-                  title={t("标为已读：收进已完成·更早")}
+                  title={t("标为已读")}
                   onClick={() => void markSeen([item.id])}
                 >
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 12.8 4.8" /></svg>
@@ -278,8 +335,20 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
         <Composer key={item.id} item={item} target={target} dev={dev} task={task}
           above={matterBar ? <div class="nx-rw-quick-slot"><MatterBar item={item} task={task} /></div> : undefined} />
       </section>
-      {drawerOpen && drawerOverlay && <button type="button" class="nx-rw-drawer-backdrop" aria-label={t("关闭面板")} onClick={closeDrawer} />}
-      {drawerOpen && <Drawer forceOverlay={drawerOverlay} item={item} model={model} dev={dev} task={task} roleSkill={d?.data?.roleSkill} sessionId={sessionId} tab={panel!} />}
+      {drawerOpen && isOverlay && <button type="button" class="nx-rw-drawer-backdrop" aria-label={t("关闭面板")} onClick={closeDrawer} />}
+      {drawerOpen && !phone && (
+        <SplitHandle
+          pane="drawer"
+          side="right"
+          label={t("调整过程与改动面板宽度")}
+          value={drawerW}
+          cssVar="--nx-drawer-w"
+          targetRef={wrapRef}
+          containerWidth={() => wrapRef.current?.getBoundingClientRect().width || stageW}
+          overlay={isOverlay}
+        />
+      )}
+      {drawerOpen && <Drawer overlay={isOverlay} item={item} model={model} dev={dev} task={task} roleSkill={d?.data?.roleSkill} sessionId={sessionId} tab={panel!} />}
     </div>
   );
 }

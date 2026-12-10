@@ -132,7 +132,7 @@ const POINTER_LABELS: Record<string, string> = {
   "/vault/autoSync": "自动 git 同步",
   "/vault/projectRoutes": "项目口径（哪类工作归哪个项目）",
   "/share/root": "外部分享 HTML 目录",
-  "/share/defaultVisibility": "分享链接默认访问方式（免登 / 需令牌）",
+  "/share/defaultVisibility": "分享链接默认访问方式（凭码 / 免登 / 私密）",
   "/share/defaultExpireDays": "分享链接默认有效天数（0 永久）",
   "/gitHygiene/enabled": "启用 Git 清理提醒",
   "/gitHygiene/schedule": "Git 清理提醒时间（HH:MM）",
@@ -320,7 +320,7 @@ export const SELECT_OPTIONS: Record<string, [string, string][]> = {
   provider: [["", "跟随系统默认"], ["claude", "Claude Code"], ["codex", "Codex"], ["codebuddy", "CodeBuddy"], ["agy", "Antigravity"], ["pi", "pi"]],
   permission: [["", "全部放行（默认）"], ["bypass", "全部放行（bypass）"], ["safe", "需要审批（safe）"]],
   identity: [["user", "用户身份"], ["bot", "机器人身份"]],
-  defaultVisibility: [["link", "免登（/share/link/…）"], ["auth", "需令牌（/share/auth/…）"]],
+  defaultVisibility: [["passcode", "凭码访问（/share/code/…）"], ["link", "持链免登（/share/link/…）"], ["private", "私密 · 仅本人（/share/private/…）"]],
 };
 /** 只能从固定几项里多选的数组字段：一项一个勾选框（按完整 pointer） */
 export const MULTI_OPTIONS: Record<string, [string, string][]> = {};

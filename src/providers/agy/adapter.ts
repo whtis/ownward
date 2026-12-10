@@ -23,9 +23,14 @@ function noShellCliSettings(dataRoot: string, cliRoot: string): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   const permissions = base.permissions ?? {};
   const guarded = ["command(*)", "write_file(*)"];
+  // Ownward 自身受鉴权且按 kind 过滤的 /mcp/agent 工具在审批策略里恒放行；
+  // 即使本机 settings.json 未配置 permissions.allow，也在 noShell 隔离配置里预放行 mcp(ownward/*)，
+  // 避免 list_roles / dispatch_task 等编排工具每次多走一轮 1s 级审批往返；原生命令、写文件与第三方 MCP 保持严拦。
+  const allow: string[] = (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule) && (!rule.startsWith("mcp(") || rule.startsWith("mcp(ownward/")));
+  if (!allow.includes("mcp(ownward/*)")) allow.push("mcp(ownward/*)");
   const settings = { ...base, toolPermission: "strict", permissions: {
     ...permissions,
-    allow: (permissions.allow ?? []).filter((rule: string) => !/^(command|write_file)\(/.test(rule) && (!rule.startsWith("mcp(") || rule.startsWith("mcp(ownward/"))),
+    allow,
     ask: [...(permissions.ask ?? []), ...guarded],
   } };
   const parent = join(dataRoot, "runner", "tmp");
@@ -53,6 +58,36 @@ function mergePromptUsage(prev: unknown, next: unknown): unknown {
   };
 }
 
+/** 从已完成的 AGY 编辑类工具（Edit / Write / agy-fast apply_edits）提取真实落盘路径；
+ *  失败时不把未写入路径计入；bestEffort 部分成功时只提 Applied 段里的实际成功路径。 */
+export function extractAgyEditedPaths(toolName: string, input: Record<string, unknown>, outText: string, isError: boolean): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: unknown) => {
+    const s = typeof p === "string" ? p.trim() : "";
+    if (s && !s.startsWith("{") && !seen.has(s)) { seen.add(s); out.push(s.slice(0, 300)); }
+  };
+  if (toolName === "Edit" || toolName === "Write") {
+    if (!isError) add(input.file_path ?? input.Path ?? input.TargetFile ?? input.AbsolutePath ?? input.path);
+    return out;
+  }
+  if (/apply_edits$/i.test(toolName)) {
+    if (input.dryRun === true) return out;
+    const appliedSection = /(?:^|\n)Applied:\n([\s\S]*?)(?:\n\n|$)/.exec(outText)?.[1];
+    if (appliedSection) {
+      for (const line of appliedSection.split("\n")) {
+        const m = /^\s*-\s+([^:\n]+?)(?::|\s*$)/.exec(line);
+        if (m) add(m[1]);
+      }
+      if (out.length) return out;
+    }
+    if (!isError && Array.isArray(input.edits)) {
+      for (const entry of input.edits) if (plain(entry)) add(entry.path);
+    }
+  }
+  return out;
+}
+
 type EventInput = ProviderEventInput;
 type RpcWaiter = { method: string; resolve: (value: any) => void; reject: (error: Error) => void; timer?: ReturnType<typeof setTimeout> };
 type PendingApproval = { requestId: string; rpcId: string | number; runId: string; options: unknown[]; reserved: boolean };
@@ -75,6 +110,7 @@ type Turn = {
   seenTools: Set<string>;
   completedTools: Set<string>;
   toolNames: Map<string, string>;
+  toolInputs: Map<string, Record<string, unknown>>;
   verifyCmds: Map<string, string>;
   /** noShell 模式下被 adapter 主动 reject_once 拦截的工具名；真实 agy acp 收到拒绝会直接结束本轮，用于触发有界纠偏或透出真实原因 */
   noShellDeniedTools: string[];
@@ -443,7 +479,7 @@ export class AgyRunnerProvider implements RunnerProvider {
     const turn: Turn = {
       command, queue, interruptRequested: false, terminal: false, started: false, sessionUpdateEmitted: false,
       killOnSettle: false, textBuf: "", deltaBuf: "", deltaBytes: 0, thinkingBuf: "", seenTools: new Set(), completedTools: new Set(),
-      toolNames: new Map(), verifyCmds: new Map(), noShellDeniedTools: [], recoveredAfterNoShellDeny: false, completion, complete,
+      toolNames: new Map(), toolInputs: new Map(), verifyCmds: new Map(), noShellDeniedTools: [], recoveredAfterNoShellDeny: false, completion, complete,
     };
     await session.mutex.run(() => {
       if (session.turn || session.operation) throw providerError("PROVIDER_SESSION_BUSY", "Antigravity session 正在执行或变更配置");
@@ -985,7 +1021,9 @@ export class AgyRunnerProvider implements RunnerProvider {
     }
     const requestId = agyApprovalRequestId(turn.command.runId, rpcId);
     const tc = plain(params.toolCall) ? params.toolCall : {};
-    const normalized = normalizeAgyToolCall(tc.name, tc.args ?? tc.rawInput, tc.kind);
+    const tcId = typeof tc.toolCallId === "string" ? tc.toolCallId : "";
+    const tcName = (typeof tc.name === "string" && tc.name.trim()) ? tc.name : (tcId ? turn.toolNames.get(tcId) : undefined);
+    const normalized = normalizeAgyToolCall(tcName, tc.args ?? tc.rawInput, tc.kind);
     // 受限主会话只把读工具、用户提问和 Ownward MCP 交给正常审批。未知原生工具与外部 MCP 不能成为旁路。
     if (session.noShell && !normalized.toolName.startsWith("mcp__ownward__") &&
         !["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "AskUserQuestion"].includes(normalized.toolName)) {
@@ -1066,6 +1104,7 @@ export class AgyRunnerProvider implements RunnerProvider {
       if (!turn.seenTools.has(toolCallId)) {
         turn.seenTools.add(toolCallId);
         turn.toolNames.set(toolCallId, normalized.toolName);
+        turn.toolInputs.set(toolCallId, normalized.input);
         const seenInPriorTurn = session.seenToolIds.has(toolCallId);
         if (!seenInPriorTurn) {
           if (session.seenToolIds.size >= 2000) session.seenToolIds.clear();
@@ -1088,21 +1127,48 @@ export class AgyRunnerProvider implements RunnerProvider {
       const status = typeof update.status === "string" ? update.status : "";
       if ((status === "completed" || status === "failed") && !turn.completedTools.has(toolCallId)) {
         turn.completedTools.add(toolCallId);
+        const resolvedToolName = turn.toolNames.get(toolCallId) ?? normalized.toolName;
+        const savedInput = turn.toolInputs.get(toolCallId) ?? normalized.input;
+        turn.toolInputs.delete(toolCallId);
         const outText = extractToolOutputText(update).trim();
         const rawOut = plain(update.rawOutput) ? update.rawOutput : {};
         const exitCode = typeof rawOut.exit_code === "number" && Number.isInteger(rawOut.exit_code) ? rawOut.exit_code : undefined;
-        const isError = status === "failed" || Boolean(rawOut.error) || (exitCode !== undefined && exitCode !== 0 && normalized.toolName === "Bash");
+        const isError = status === "failed" || Boolean(rawOut.error) || (exitCode !== undefined && exitCode !== 0 && resolvedToolName === "Bash");
+        const editedPaths = extractAgyEditedPaths(resolvedToolName, savedInput, outText, isError);
 
         if (isError) {
+          const outcome = /Partial edit applied/i.test(outText)
+            ? "partial"
+            : /permission check failed|rejected|denied|用户拒绝|Blocked by approval policy/i.test(outText)
+              ? "denied"
+              : "error";
           turn.queue.push(this.event(turn.command, "message-completed", {
-            payload: JSON.stringify({ role: "tool", error: true, content: [outText || `exit ${exitCode ?? 1}`] }),
+            payload: JSON.stringify({
+              role: "tool",
+              error: true,
+              callId: toolCallId,
+              toolName: resolvedToolName,
+              outcome,
+              ...(exitCode !== undefined ? { exitCode } : {}),
+              ...(editedPaths.length ? { editedPaths } : {}),
+              content: [outText || (exitCode !== undefined ? `exit ${exitCode}` : "工具失败，未返回详情")],
+            }),
           }));
         } else {
-          const resolvedToolName = turn.toolNames.get(toolCallId) ?? normalized.toolName;
           if (resolvedToolName.startsWith("mcp__ownward__")) turn.recoveredAfterNoShellDeny = true;
-          if (outText) {
+          if (outText || editedPaths.length) {
             turn.queue.push(this.event(turn.command, "message-completed", {
-              payload: JSON.stringify({ role: "tool-result", results: [{ name: resolvedToolName, content: outText.slice(0, 2000) }] }),
+              payload: JSON.stringify({
+                role: "tool-result",
+                results: [{
+                  callId: toolCallId,
+                  name: resolvedToolName,
+                  outcome: "ok",
+                  ...(exitCode !== undefined ? { exitCode } : {}),
+                  ...(editedPaths.length ? { editedPaths } : {}),
+                  content: outText ? outText.slice(0, 2000) : editedPaths.join("\n").slice(0, 2000),
+                }],
+              }),
             }));
           }
         }
@@ -1115,7 +1181,7 @@ export class AgyRunnerProvider implements RunnerProvider {
             turn.queue.push(this.event(turn.command, "message-completed", {
               payload: JSON.stringify({
                 role: "verification",
-                results: [{ label: v.label, scope: v.scope, command: verifyCmd.replace(/\s+/g, " ").slice(0, 200), trust: v.trust, ok: verifyOutcome(v.trust, exitCode === 0) }],
+                results: [{ callId: toolCallId, label: v.label, scope: v.scope, command: verifyCmd.replace(/\s+/g, " ").slice(0, 200), trust: v.trust, ok: verifyOutcome(v.trust, exitCode === 0) }],
               }),
             }));
           }

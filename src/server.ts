@@ -5,12 +5,14 @@ import { assistantName } from "./assistant-name.ts";
 import { BRAND_FAVICON_LINK_TAG, PUBLIC_BRAND_ICON_PATHS } from "./brand-icon.ts";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, watch } from "fs";
 import { createHmac, randomBytes } from "crypto";
+import { hostname } from "os";
 import { join, resolve, sep } from "path";
 import { isIP } from "net";
 import { loadTasks } from "./dispatch.ts";
 import { FEED_FILE, readFeed } from "./feed.ts";
 import { runHeartbeat } from "./heartbeat.ts";
 import { notify } from "./notify.ts";
+import { registerDesktopNotifier } from "./presence.ts";
 import { queueSize } from "./spool.ts";
 import { isDevDomainRoute, routeDevDomain } from "./dev-routes.ts";
 import { runTriage } from "./triage.ts";
@@ -35,6 +37,12 @@ export const WEB_DIST = join(ROOT, "web", "dist");
 export const WEB_PUBLIC = join(ROOT, "web", "public");
 const UI_SESSION_COOKIE = "ownward_ui_session";
 const sseClients = new Set<ReadableStreamDefaultController>();
+const sseCleanups = new Map<ReadableStreamDefaultController, () => void>();
+function dropSseClient(c: ReadableStreamDefaultController) {
+  sseClients.delete(c);
+  const cleanup = sseCleanups.get(c);
+  if (cleanup) { sseCleanups.delete(c); cleanup(); }
+}
 export const CORE_API_PATHS = ["/api/state", "/api/feed", "/api/tasks", "/api/events"] as const;
 export const SSE_EVENT_NAMES = ["state", "feed", "tasks", "inbox", "work", "decision", "onboarding"] as const;
 
@@ -92,7 +100,7 @@ export type WebStaticHit =
  *  单段文件名正则本身排除 / 和 ..；两个目录内再各做一次「解析后必须落在目录内」。dist 没建出来时 `/` 回 missing-dist，不假装有页面。 */
 export function webStaticRoute(pathname: string, opts: { distRoot?: string; publicRoot?: string; exists?: (f: string) => boolean } = {}): WebStaticHit | null {
   const dist = opts.distRoot ?? WEB_DIST, pub = opts.publicRoot ?? WEB_PUBLIC, exists = opts.exists ?? existsSync;
-  if (pathname === "/" || pathname === "/index.html") {
+  if (pathname === "/" || pathname === "/index.html" || pathname === "/library" || pathname === "/library/") {
     const file = join(dist, "index.html");
     return exists(file) ? { kind: "file", file, mime: STATIC_MIME.html, shell: true } : { kind: "missing-dist" };
   }
@@ -243,6 +251,7 @@ function stateSnapshot() {
   return {
     now: new Date().toISOString(),
     pid: process.pid,
+    hostName: hostname().replace(/\.local$/i, ""),
     ...(releaseIdentityCache ??= releaseIdentity()),
     queue: queueSize(),
     lang: langSetting(),   // 界面语言：zh | en | auto（config.lang；auto 才看浏览器）。壳 HTML 的 <html lang> 也按它改写
@@ -282,7 +291,7 @@ export function approvalPolicySnapshot(c: { approval?: any } = cfg): { highRisk:
 function broadcast(event: typeof SSE_EVENT_NAMES[number], data: unknown) {
   const msg = formatSseEvent(event, data);
   for (const c of sseClients) {
-    try { c.enqueue(msg); } catch { sseClients.delete(c); }
+    try { c.enqueue(msg); } catch { dropSseClient(c); }
   }
 }
 
@@ -419,57 +428,108 @@ export function humanWriteDenial(req: Request, opts: { tokenAuthed: boolean }): 
   return null;
 }
 
-const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:460px;margin:14vh auto;padding:0 20px;color:#333;text-align:center}h1{font-size:18px;margin-bottom:8px}p{color:#666;font-size:14px;line-height:1.6}</style><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台重新生成或联系分享者。</p>`;
+const SHARE_EXPIRED_HTML = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享已过期 · Ownward</title>${BRAND_FAVICON_LINK_TAG}<style>:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F}@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E}}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif}main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:17px;font-weight:600}p{margin:0;color:var(--muted);font-size:13.5px}</style><main><h1>该分享链接已过期</h1><p>如需继续查看，请在 Ownward 工作台「资料库 → 分享」续期或联系分享者。</p></main>`;
 
-function renderShareAuthRequiredHtml(text: string, opts: { invalidToken?: boolean } = {}): string {
-  const errNote = opts.invalidToken
-    ? `<p class="err">访问令牌无效，请核对后重试。</p>`
+const SHARE_GATE_BASE_CSS = `:root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F;--faint:#75716A;--accent:#176FC1;--pill:#F1EFEA;--err:#C73342;--err-bg:#FADFE3;--in-bg:#FBFAF7}
+@media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E;--faint:#8C8981;--accent:#6EA3F0;--pill:#202329;--err:#F0717E;--err-bg:#351B22;--in-bg:#141518}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif}
+main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--pill);color:var(--muted);font-size:12px;font-weight:600;margin-bottom:12px}
+h1{margin:0 0 8px;font-size:17px;line-height:1.4;font-weight:600}
+p{margin:0 0 14px;color:var(--muted);font-size:13.5px}
+.err{padding:8px 10px;border-radius:8px;background:var(--err-bg);color:var(--err);font-size:13px;margin:0 0 12px}
+input{width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:var(--in-bg);color:var(--ink);font:14px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em}
+button{margin-top:10px;width:100%;padding:9px 16px;border-radius:8px;border:0;background:var(--accent);color:#fff;font-size:13.5px;font-weight:500;cursor:pointer}
+.foot{margin:14px 0 0;font-size:12px;color:var(--faint)}`;
+
+const SHARE_GATE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+function escGateAttr(s: string): string {
+  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function renderSharePrivateDeniedHtml(text: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>私密分享 · Ownward</title>
+  ${BRAND_FAVICON_LINK_TAG}
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <style>${SHARE_GATE_BASE_CSS}</style>
+</head>
+<body>
+  <main>
+    <div class="badge">私密分享 · 仅本人</div>
+    <h1>${escGateAttr(text)}</h1>
+    <p>此链接仅限已登录工作台的本人查看，不提供对外访问凭证入口。如需分享给他人，请在工作台「资料库 → 分享」将其切换为「凭码」或「免登」。</p>
+  </main>
+</body>
+</html>`;
+}
+
+function renderSharePasscodeUnlockHtml(
+  actionPath: string,
+  opts: { error?: string; nextSubPath?: string; locked?: boolean } = {},
+): string {
+  const errNote = opts.error ? `<p class="err" role="alert">${escGateAttr(opts.error)}</p>` : "";
+  const nextInput = opts.nextSubPath !== undefined
+    ? `<input type="hidden" name="next" value="${escGateAttr(opts.nextSubPath)}">`
     : "";
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>受限分享 · Ownward</title>
+  <title>凭码查看 · Ownward</title>
   ${BRAND_FAVICON_LINK_TAG}
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-  <style>
-    :root{color-scheme:light dark;--bg:#F5F3EE;--card:#FFFFFF;--border:#D6D1C7;--ink:#1B1A17;--muted:#5A574F;--faint:#75716A;--accent:#176FC1;--warn-bg:#FBEFE2;--warn-ink:#B5621F;--err:#C73342;--in-bg:#FBFAF7}
-    @media(prefers-color-scheme:dark){:root{--bg:#0F1012;--card:#1A1C20;--border:#30343A;--ink:#E6E4DF;--muted:#A8A59E;--faint:#8C8981;--accent:#6EA3F0;--warn-bg:#2E2416;--warn-ink:#E8AE62;--err:#F0717E;--in-bg:#141518}}
-    *{box-sizing:border-box}
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif}
-    main{width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px}
-    .badge{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--warn-bg);color:var(--warn-ink);font-size:12px;font-weight:600;margin-bottom:12px}
-    h1{margin:0 0 8px;font-size:17px;line-height:1.4;font-weight:600}
-    p{margin:0 0 14px;color:var(--muted);font-size:13.5px}
-    .err{color:var(--err);font-size:13px;margin:0 0 12px}
-    input{width:100%;padding:9px 12px;border-radius:8px;border:1px solid var(--border);background:var(--in-bg);color:var(--ink);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
-    button{margin-top:10px;width:100%;padding:9px 16px;border-radius:8px;border:0;background:var(--accent);color:#fff;font-size:13.5px;font-weight:500;cursor:pointer}
-    .foot{margin:14px 0 0;font-size:12px;color:var(--faint)}
-  </style>
+  <style>${SHARE_GATE_BASE_CSS}</style>
 </head>
 <body>
   <main>
-    <div class="badge">受限分享 · 需令牌</div>
-    <h1>${text}</h1>
-    <p>此链接未开启免登访问。若你是 Ownward 拥有者或已获授权，请在下方输入访问令牌后继续查看；如需对外免登分享，请联系分享者生成免登链接（<code>/share/link/…</code>）。</p>
+    <div class="badge">凭码访问 · 单页隔离</div>
+    <h1>请输入访问码查看此页面</h1>
+    <p>验证仅对当前分享页生效，不会暴露工作台其他内容。</p>
     ${errNote}
-    <form onsubmit="var v=document.getElementById('t').value.trim();if(!v)return false;var u=new URL(location.href);u.searchParams.set('token',v);location.href=u.toString();return false">
-      <input id="t" type="password" autofocus autocomplete="off" placeholder="输入 Ownward 访问令牌">
-      <button type="submit">验证并查看</button>
+    <form method="POST" action="${escGateAttr(actionPath)}" autocomplete="off">
+      ${nextInput}
+      <input id="passcode" name="passcode" type="password" inputmode="text" autofocus autocomplete="one-time-code" required minlength="4" maxlength="32" placeholder="输入访问码"${opts.locked ? " disabled" : ""}>
+      <button type="submit"${opts.locked ? " disabled" : ""}>验证并查看</button>
     </form>
-    <p class="foot">访问令牌位于主机的 <code>data/secrets/api-token.txt</code>，验证通过后本浏览器将记住登录态。</p>
+    <p class="foot">访问码由分享者提供；通过后本浏览器将在 24 小时内免重复输入（若分享者重置访问码则立即失效）。</p>
   </main>
 </body>
 </html>`;
 }
 
-function requestPublicOrigin(req: Request, url: URL): string {
-  const host = (req.headers.get("host") || "").trim();
-  const xfProto = (req.headers.get("x-forwarded-proto") || "").split(",")[0]?.trim();
+function effectiveRequestHost(req: Request, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xfHost = (req.headers.get("x-forwarded-host") || "").split(",")[0]?.trim();
+    if (xfHost) return xfHost;
+  }
+  return (req.headers.get("host") || "").trim();
+}
+
+function requestPublicOrigin(req: Request, url: URL, trustProxy = false): string {
+  const host = effectiveRequestHost(req, trustProxy);
+  const xfProto = trustProxy ? (req.headers.get("x-forwarded-proto") || "").split(",")[0]?.trim() : "";
   if (host && (xfProto === "https" || xfProto === "http")) return `${xfProto}://${host}`;
   if (host) return `${url.protocol}//${host}`;
   return url.origin;
+}
+
+function sanitizeShareRedirectSearch(search: URLSearchParams): string {
+  const clean = new URLSearchParams();
+  for (const [k, v] of search) {
+    const kl = k.toLowerCase();
+    if (kl === "token" || kl === "code" || kl === "passcode" || kl === "password") continue;
+    clean.append(k, v);
+  }
+  const s = clean.toString();
+  return s ? `?${s}` : "";
 }
 
 async function tryServeShareRoute(
@@ -478,59 +538,187 @@ async function tryServeShareRoute(
   opts: {
     authed: boolean;
     isLocal: boolean;
-    authKey?: string;
-    apiToken?: string;
+    trustProxy?: boolean;
+    clientIp?: string;
     secureCookie?: string;
-    bearer?: string;
-    cookieTok?: string;
     onNotFound?: () => void;
-    onAuthFail?: () => void;
     onAuthOk?: () => void;
   },
 ): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "POST") return null;
   if (!url.pathname.startsWith("/share/")) return null;
-  const { parseShareRoutePath, resolveShareRequest, SHARE_AUTH_REQUIRED_TEXT } = await import("./share.ts");
+  const {
+    checkPasscodeRateLimit,
+    normalizeSafeNextSubPath,
+    parseShareRoutePath,
+    resolveShareRequest,
+    SHARE_PASSCODE_COOKIE,
+    SHARE_PASSCODE_REQUIRED_TEXT,
+    SHARE_PRIVATE_DENIED_TEXT,
+    sharePathFor,
+    verifyShareUnlock,
+  } = await import("./share.ts");
   const parsed = parseShareRoutePath(url.pathname);
   if (!parsed) return null;
-  const resolved = resolveShareRequest(parsed.token, parsed.subPath, {
-    authed: opts.authed,
-    routeMode: parsed.mode,
-    hasTrailingSlash: parsed.hasTrailingSlash,
-    requestOrigin: requestPublicOrigin(req, url),
-  });
-  if (resolved.kind === "auth-required") {
-    const qt = url.searchParams.get("token") || "";
-    if (opts.apiToken && tokenEq(qt, opts.apiToken)) {
-      opts.onAuthOk?.();
-      const clean = new URL(url.toString());
-      clean.searchParams.delete("token");
-      const nextPath = resolved.canonicalPath || url.pathname;
-      return new Response(null, {
-        status: 302,
-        headers: {
-          "Location": nextPath + clean.search,
-          "Set-Cookie": `ownward_token=${opts.apiToken}; Path=/; HttpOnly; SameSite=Strict${opts.secureCookie || ""}; Max-Age=31536000`,
-          "Cache-Control": "no-store",
-          "X-Robots-Tag": "noindex, nofollow",
-        },
+
+  const clientIp = opts.clientIp || "local";
+  const wantsHtml = (req.headers.get("accept") || "").includes("text/html");
+
+  // 凭码解锁提交：严格只接受 POST，绝不从 URL Query 读取访问码
+  if (req.method === "POST") {
+    if (parsed.assetGrant) return new Response("not found", { status: 404, headers: { "X-Robots-Tag": "noindex, nofollow" } });
+    const origin = req.headers.get("origin");
+    if (origin) {
+      let oh = "";
+      try { oh = new URL(origin).host; } catch {}
+      const expectedHost = effectiveRequestHost(req, Boolean(opts.trustProxy));
+      if (!oh || oh !== expectedHost) return new Response("csrf blocked", { status: 403 });
+    }
+    const cl = Number(req.headers.get("content-length") || 0);
+    if (cl > 4096) return new Response("payload too large", { status: 413 });
+    const rawBody = await req.text();
+    if (Buffer.byteLength(rawBody) > 4096) return new Response("payload too large", { status: 413 });
+    let passcode = "";
+    let nextRaw = "";
+    const ct = (req.headers.get("content-type") || "").toLowerCase();
+    if (ct.includes("application/json")) {
+      try {
+        const j = JSON.parse(rawBody) as { passcode?: unknown; next?: unknown };
+        passcode = typeof j?.passcode === "string" ? j.passcode : "";
+        nextRaw = typeof j?.next === "string" ? j.next : "";
+      } catch {
+        return new Response("invalid json", { status: 400 });
+      }
+    } else {
+      const form = new URLSearchParams(rawBody);
+      passcode = form.get("passcode") || "";
+      nextRaw = form.get("next") || "";
+    }
+
+    const canonicalBase = sharePathFor("passcode", parsed.token);
+    const safeNext = normalizeSafeNextSubPath(nextRaw || undefined, nextRaw === "");
+    const unlock = verifyShareUnlock(parsed.token, passcode, { ip: clientIp });
+
+    if (unlock.kind === "rate-limited") {
+      const msg = `尝试次数过多，请 ${unlock.retryAfterSec} 秒后再试`;
+      const headers: Record<string, string> = {
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Retry-After": String(unlock.retryAfterSec),
+      };
+      if (wantsHtml) {
+        return new Response(renderSharePasscodeUnlockHtml(canonicalBase, { error: msg, nextSubPath: safeNext, locked: true }), {
+          status: 429,
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_GATE_CSP, "Referrer-Policy": "same-origin" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: false, msg, retryAfterSec: unlock.retryAfterSec }), {
+        status: 429,
+        headers: { ...headers, "Content-Type": "application/json" },
       });
     }
-    const hadBadCred = Boolean(qt || opts.bearer || opts.cookieTok);
-    if (hadBadCred) opts.onAuthFail?.();
-    if ((req.headers.get("accept") || "").includes("text/html")) {
-      return new Response(req.method === "HEAD" ? null : renderShareAuthRequiredHtml(SHARE_AUTH_REQUIRED_TEXT, { invalidToken: hadBadCred }), {
+    if (unlock.kind === "invalid") {
+      const msg = "访问码错误，请核对后重试";
+      const headers: Record<string, string> = { "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" };
+      if (wantsHtml) {
+        return new Response(renderSharePasscodeUnlockHtml(canonicalBase, { error: msg, nextSubPath: safeNext }), {
+          status: 401,
+          headers: { ...headers, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": SHARE_GATE_CSP, "Referrer-Policy": "same-origin" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: false, msg }), {
+        status: 401,
+        headers: { ...headers, "Content-Type": "application/json" },
+      });
+    }
+    if (unlock.kind === "expired") {
+      return new Response(SHARE_EXPIRED_HTML, {
+        status: 410,
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Content-Security-Policy": SHARE_GATE_CSP },
+      });
+    }
+    if (unlock.kind === "not-found") {
+      opts.onNotFound?.();
+      return new Response("not found", { status: 404, headers: { "X-Robots-Tag": "noindex, nofollow" } });
+    }
+
+    const nextLoc = safeNext
+      ? `${canonicalBase}/${safeNext}`
+      : unlock.isDir
+        ? `${canonicalBase}/`
+        : canonicalBase;
+    const cookie = `${SHARE_PASSCODE_COOKIE}=${unlock.cookieValue}; Path=${canonicalBase}; HttpOnly; SameSite=Lax${opts.secureCookie || ""}; Max-Age=${unlock.maxAgeSec}`;
+    return new Response(null, {
+      status: 303,
+      headers: {
+        "Location": nextLoc,
+        "Set-Cookie": cookie,
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+
+  const cookieHeader = req.headers.get("cookie") || "";
+  const passcodeCookie = cookieHeader.match(new RegExp(`(?:^|;\\s*)${SHARE_PASSCODE_COOKIE}=([A-Za-z0-9_.-]+)`))?.[1];
+  const previewMode = url.searchParams.get("preview") === "1";
+
+  const resolved = resolveShareRequest(parsed.token, parsed.subPath, {
+    ownerAuthed: opts.authed,
+    passcodeCookie,
+    previewMode,
+    assetGrant: parsed.assetGrant,
+    routeMode: parsed.mode,
+    hasTrailingSlash: parsed.hasTrailingSlash,
+    requestOrigin: requestPublicOrigin(req, url, Boolean(opts.trustProxy)),
+  });
+
+  if (resolved.kind === "private-denied") {
+    if (wantsHtml) {
+      return new Response(req.method === "HEAD" ? null : renderSharePrivateDeniedHtml(SHARE_PRIVATE_DENIED_TEXT), {
         status: 401,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": SHARE_GATE_CSP,
           "Cache-Control": "no-store",
           "X-Robots-Tag": "noindex, nofollow",
         },
       });
     }
-    return new Response(req.method === "HEAD" ? null : SHARE_AUTH_REQUIRED_TEXT, {
+    return new Response(req.method === "HEAD" ? null : SHARE_PRIVATE_DENIED_TEXT, {
       status: 401,
       headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+  if (resolved.kind === "passcode-required") {
+    const rl = checkPasscodeRateLimit(clientIp, parsed.token);
+    const errMsg = rl.blocked ? `尝试次数过多，请 ${rl.retryAfterSec} 秒后再试` : undefined;
+    const status = rl.blocked ? 429 : 401;
+    const extra: Record<string, string> = rl.blocked ? { "Retry-After": String(rl.retryAfterSec) } : {};
+    if (wantsHtml) {
+      return new Response(
+        req.method === "HEAD" ? null : renderSharePasscodeUnlockHtml(resolved.canonicalPath, { error: errMsg, nextSubPath: resolved.nextSubPath, locked: rl.blocked }),
+        {
+          status,
+          headers: {
+            ...extra,
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": SHARE_GATE_CSP,
+            "Referrer-Policy": "same-origin",
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+          },
+        },
+      );
+    }
+    return new Response(req.method === "HEAD" ? null : (errMsg || SHARE_PASSCODE_REQUIRED_TEXT), {
+      status,
+      headers: {
+        ...extra,
         "Content-Type": "text/plain; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Robots-Tag": "noindex, nofollow",
@@ -542,7 +730,7 @@ async function tryServeShareRoute(
     return new Response(null, {
       status: 302,
       headers: {
-        "Location": resolved.location + url.search,
+        "Location": resolved.location + sanitizeShareRedirectSearch(url.searchParams),
         "Cache-Control": "private, no-cache",
         "X-Robots-Tag": "noindex, nofollow",
       },
@@ -554,6 +742,7 @@ async function tryServeShareRoute(
       status: 410,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": SHARE_GATE_CSP,
         "Cache-Control": "no-store",
         "X-Robots-Tag": "noindex, nofollow",
       },
@@ -567,13 +756,32 @@ async function tryServeShareRoute(
     });
   }
   if (opts.authed) opts.onAuthOk?.();
+  const cacheControl = resolved.noStore ? "private, no-store" : "private, no-cache, must-revalidate";
+  if (!resolved.noStore && resolved.etag) {
+    const inm = req.headers.get("if-none-match");
+    if (inm) {
+      const matched = inm === "*" || inm.split(",").some((part) => part.trim().replace(/^W\//i, "") === resolved.etag);
+      if (matched) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            "ETag": resolved.etag,
+            "Cache-Control": cacheControl,
+            "X-Robots-Tag": "noindex, nofollow",
+          },
+        });
+      }
+    }
+  }
   const headers: Record<string, string> = {
     "Content-Type": resolved.mime,
-    "Cache-Control": "private, no-cache",
+    "Cache-Control": cacheControl,
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": resolved.allowFrame ? "SAMEORIGIN" : "DENY",
   };
+  if (resolved.etag) headers["ETag"] = resolved.etag;
   if (resolved.csp) headers["Content-Security-Policy"] = resolved.csp;
   return new Response(req.method === "HEAD" ? null : resolved.bin, { headers });
 }
@@ -641,23 +849,24 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             return new Response("csrf blocked", { status: 403 });
           }
         }
-        const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true });
+        const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true, clientIp: server.requestIP(req)?.address || "127.0.0.1" });
         if (shareResp) return shareResp;
       }
 
-      let tokenAuthed = false;   // 远程模式下带对了 token：人工写接口认它（移动端走 Bearer）
+      let tokenAuthed = false;   // 远程模式下带对了 token：人工写接口认它（移动端 / 远端桌面端走 Bearer）
+      let isLocal = !listenAll;  // 仅真正的宿主机回环直连为 true（用于区分本机 vs 远端桌面通知端）
       if (listenAll) {
         const ip = server.requestIP(req)?.address || "";
         // 本机直连免鉴权，但带了正确的 Bearer（本机跑的移动端模拟器等）也记作 token 客户端
         if (apiToken && tokenEq((req.headers.get("authorization") || "").replace(/^Bearer /, ""), apiToken)) tokenAuthed = true;
         // 本地反代会让远程流量看起来像回环连接；只有回环 socket + 本机 Host + 无代理头才免鉴权。
         // Host 不能单独信任，否则 DNS rebinding 可借本机 socket 绕过 token。
-        const isLocal = isTrustedLocalDirectRequest(req, ip, port);
+        isLocal = isTrustedLocalDirectRequest(req, ip, port);
         if (isLocal && req.method !== "GET" && req.method !== "HEAD" && !isAllowedLocalOrigin(req.headers.get("origin"), port)) {
           return new Response("csrf blocked", { status: 403 });
         }
         if (isLocal) {
-          const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true });
+          const shareResp = await tryServeShareRoute(req, url, { authed: true, isLocal: true, clientIp: ip || "127.0.0.1" });
           if (shareResp) return shareResp;
         }
         if (!isLocal) {
@@ -667,27 +876,36 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
           const secure = (req.headers.get("x-forwarded-proto") || "").includes("https") ? "; Secure" : "";
           // 登出：清 cookie 回令牌页（不需要已登录，幂等）
           if (p === "/logout") {
-            return new Response(null, { status: 302, headers: {
-              "Location": "/",
-              "Set-Cookie": `ownward_token=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`,
-            } });
+            const headers = new Headers({ Location: "/" });
+            headers.append("Set-Cookie", `ownward_token=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`);
+            headers.append("Set-Cookie", `${UI_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`);
+            return new Response(null, { status: 302, headers });
+          }
+          if (req.method === "POST" && p === "/api/auth/logout") {
+            const origin = req.headers.get("origin");
+            if (origin) {
+              let oh = "";
+              try { oh = new URL(origin).host; } catch {}
+              if (oh !== (req.headers.get("host") || "")) return new Response("csrf blocked", { status: 403 });
+            }
+            const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });
+            headers.append("Set-Cookie", `ownward_token=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`);
+            headers.append("Set-Cookie", `${UI_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`);
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
           }
           const cookieTok = (req.headers.get("cookie") || "").match(/(?:^|;\s*)ownward_token=([A-Za-z0-9]+)/)?.[1] || "";
           const bearer = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
           const authed = tokenEq(bearer, apiToken) || tokenEq(cookieTok, apiToken);
-          // /share/link/<token>、/share/auth/<token> 及旧 /share/<token>：按记录真实 visibility 执行鉴权；
-          // auth 分享即使拼成 /share/link/ 也严格拦截返回受限提示；404 与错令牌记入限速防爆破
-          if ((req.method === "GET" || req.method === "HEAD") && p.startsWith("/share/")) {
+          // /share/{private,code,link}/<token> 及兼容 /share/auth/<token>、/share/<token>：
+          // 严格按记录实时 visibility 鉴权；凭码仅接受解锁页 POST（独立按 IP + token 退避限速），与 Ownward 主 Token 彻底解耦。
+          if ((req.method === "GET" || req.method === "HEAD" || req.method === "POST") && p.startsWith("/share/")) {
             const shareResp = await tryServeShareRoute(req, url, {
               authed,
               isLocal: false,
-              authKey,
-              apiToken,
+              trustProxy: isLoopbackIp(ip),
+              clientIp: authKey,
               secureCookie: secure,
-              bearer,
-              cookieTok,
               onNotFound: () => authFail(authKey),
-              onAuthFail: () => authFail(authKey),
               onAuthOk: () => authFails.delete(authKey),
             });
             if (shareResp) return shareResp;
@@ -715,6 +933,16 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             }
             if (qt || bearer || cookieTok) authFail(authKey);  // 带了凭证但错了才计数
             if ((req.headers.get("accept") || "").includes("text/html")) {
+              // 券商跨站跳回时 Strict cookie 尚未随请求发送。同源再导航一次，之后仍走正常鉴权。
+              if (req.method === "GET" && p === "/api/plugins/oauth/callback" && url.searchParams.has("state")
+                && !url.searchParams.has("ownward_resume")) {
+                return new Response(`<!doctype html><meta charset="utf-8"><title>Ownward</title>
+<p>正在返回工作台完成授权…</p><script>
+const next = new URL(location.href);
+next.searchParams.set("ownward_resume", "1");
+location.replace(next.href);
+</script>`, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+              }
               return new Response(TOKEN_PAGE, { status: 401, headers: { "Content-Type": "text/html; charset=utf-8" } });
             }
             return new Response("unauthorized", { status: 401 });
@@ -727,7 +955,7 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             if (origin) {
               let oh = "";
               try { oh = new URL(origin).host; } catch {}
-              if (oh !== (req.headers.get("host") || "")) return new Response("csrf blocked", { status: 403 });
+              if (oh !== effectiveRequestHost(req, isLoopbackIp(ip))) return new Response("csrf blocked", { status: 403 });
             }
           }
         }
@@ -749,6 +977,12 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         }
         return new Response(body, { headers });
       };
+      // /notes 永久兼容重定向到 /library?tab=notes（保留原有 path/item 等查询参数，确保老书签与深链不失效）
+      if ((req.method === "GET" || req.method === "HEAD") && (p === "/notes" || p === "/notes/")) {
+        const nextQuery = new URLSearchParams(url.searchParams);
+        nextQuery.set("tab", "notes");
+        return new Response(null, { status: 302, headers: { Location: `/library?${nextQuery.toString()}`, "Cache-Control": "no-cache" } });
+      }
       // / = 前端（web/dist），根上单段文件 dist → web/public。路由表在 webStaticRoute（有单测）。
       // 鉴权与上面的 Host/Origin 校验对它们同样生效
       if (req.method === "GET" || req.method === "HEAD") {
@@ -832,6 +1066,33 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         });
       }
       if (p === "/api/state") return json(stateSnapshot());
+      // 远端桌面端 / 客户端统一会话换取：凭证通过 Authorization: Bearer（或已有 cookie）校验后，
+      // 通过 Set-Cookie 写入 HttpOnly ownward_token + ownward_ui_session，避免把令牌放进 URL 查询串。
+      if (req.method === "POST" && p === "/api/auth/session") {
+        const secureCookie = (req.headers.get("x-forwarded-proto") || "").includes("https") || url.protocol === "https:" ? "; Secure" : "";
+        const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });
+        const snap = stateSnapshot();
+        if (listenAll && apiToken && tokenAuthed) {
+          headers.append("Set-Cookie", `ownward_token=${apiToken}; Path=/; HttpOnly; SameSite=Strict${secureCookie}; Max-Age=31536000`);
+          headers.append("Set-Cookie", `${UI_SESSION_COOKIE}=${issueBrowserSession()}; Path=/; HttpOnly; SameSite=Strict${secureCookie}; Max-Age=${browserSessionTTL / 1000}`);
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          authRequired: listenAll,
+          authenticated: !listenAll || tokenAuthed || isLocal,
+          hostName: snap.hostName,
+          version: snap.version,
+          build: snap.build,
+          assistantName: snap.assistantName,
+        }), { status: 200, headers });
+      }
+      if (req.method === "POST" && p === "/api/auth/logout") {
+        const secureCookie = (req.headers.get("x-forwarded-proto") || "").includes("https") || url.protocol === "https:" ? "; Secure" : "";
+        const headers = new Headers({ "Content-Type": "application/json", "Cache-Control": "no-store" });
+        headers.append("Set-Cookie", `ownward_token=; Path=/; HttpOnly; SameSite=Strict${secureCookie}; Max-Age=0`);
+        headers.append("Set-Cookie", `${UI_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict${secureCookie}; Max-Age=0`);
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+      }
       const configResponse = await routeConfig(req, url, undefined, {
         humanWriteDenial: () => humanWriteDenial(req, { tokenAuthed }),
         onApplied: () => {
@@ -854,17 +1115,114 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         onChanged: () => broadcastInbox("report-drafts"),
       });
       if (reportDraftsResponse) return reportDraftsResponse;
+      const isSandboxedOrigin = (r: Request) => r.headers.get("origin") === "null" || r.headers.get("sec-fetch-site") === "cross-site";
       if (req.method === "GET" && p === "/api/shares") {
-        const { listShares } = await import("./share.ts");
-        return json({ ok: true, shares: listShares({ includeExpired: url.searchParams.get("all") === "1" }) });
+        if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
+        const { listAdminShares } = await import("./share.ts");
+        const inc = url.searchParams.get("includeExpired") || url.searchParams.get("all");
+        const includeExpired = inc === "1" || inc === "true";
+        const { shares, counts } = listAdminShares({
+          q: url.searchParams.get("q") || undefined,
+          visibility: url.searchParams.get("visibility") || undefined,
+          includeExpired,
+        });
+        return new Response(JSON.stringify({ ok: true, shares, counts }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
       }
-      const shareDelM = req.method === "DELETE" ? p.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,64})$/) : null;
-      if (shareDelM) {
+      if (req.method === "POST" && p === "/api/shares/batch-delete") {
+        if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
         const why = humanWriteDenial(req, { tokenAuthed });
         if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+        let body: { ids?: unknown };
+        try { body = await req.json() as { ids?: unknown }; } catch { return json({ ok: false, msg: "请求体不是合法 JSON" }, 400); }
+        if (!Array.isArray(body?.ids) || body.ids.length === 0 || body.ids.length > 200) {
+          return json({ ok: false, msg: "请提供 1–200 条待删除的分享 ID" }, 400);
+        }
+        const ids = body.ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        if (!ids.length) return json({ ok: false, msg: "缺少有效的分享 ID" }, 400);
+        const { deleteShares } = await import("./share.ts");
+        const res = deleteShares(ids);
+        return new Response(JSON.stringify({
+          ok: true,
+          deletedIds: res.deletedIds,
+          notFoundIds: res.notFoundIds,
+          freedBytes: res.freedBytes,
+          msg: res.deletedIds.length ? `已删除 ${res.deletedIds.length} 份分享` : "未找到可删除的分享",
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      const shareActionM = req.method === "POST" ? p.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,64})\/(rollback|content)$/) : null;
+      if (shareActionM) {
+        if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
+        const why = humanWriteDenial(req, { tokenAuthed });
+        if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+        const id = shareActionM[1]!;
+        const action = shareActionM[2]!;
+        let body: Record<string, unknown>;
+        try { body = await req.json() as Record<string, unknown>; } catch { return json({ ok: false, msg: "请求体不是合法 JSON" }, 400); }
+        if (action === "rollback") {
+          const rev = typeof body.revision === "number" ? body.revision : Number(body.revision);
+          const { rollbackShare } = await import("./share.ts");
+          const res = rollbackShare(id, rev);
+          if (res.ok === false) return json({ ok: false, msg: res.msg }, res.status);
+          return new Response(JSON.stringify(res), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
+        try {
+          const { listAdminShares, publishShare } = await import("./share.ts");
+          const pub = publishShare({
+            shareId: id,
+            ...(typeof body.title === "string" ? { title: body.title } : {}),
+            ...(typeof body.html === "string" ? { html: body.html } : {}),
+            ...(typeof body.sourcePath === "string" ? { sourcePath: body.sourcePath } : {}),
+            ...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+            ...(typeof body.changeNote === "string" ? { changeNote: body.changeNote } : {}),
+            ...(typeof body.entry === "string" ? { entry: body.entry } : {}),
+          });
+          const share = listAdminShares({ includeExpired: true }).shares.find((x) => x.token === id) ?? null;
+          return new Response(JSON.stringify({
+            ok: true,
+            action: pub.action,
+            revision: pub.revision,
+            previousRevision: pub.previousRevision,
+            url: pub.url,
+            share,
+          }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = msg.includes("未找到分享") ? 404 : 400;
+          return json({ ok: false, msg }, status);
+        }
+      }
+      const shareIdM = (req.method === "PATCH" || req.method === "DELETE") ? p.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,64})$/) : null;
+      if (shareIdM) {
+        if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
+        const why = humanWriteDenial(req, { tokenAuthed });
+        if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
+        const id = shareIdM[1]!;
+        if (req.method === "PATCH") {
+          let body: Record<string, unknown>;
+          try { body = await req.json() as Record<string, unknown>; } catch { return json({ ok: false, msg: "请求体不是合法 JSON" }, 400); }
+          const { updateShare } = await import("./share.ts");
+          const res = updateShare(id, body as Parameters<typeof updateShare>[1]);
+          if (res.ok === false) return json({ ok: false, msg: res.msg }, res.status);
+          return new Response(JSON.stringify(res), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        }
         const { deleteShare } = await import("./share.ts");
-        const ok = deleteShare(shareDelM[1]!);
-        return json(ok ? { ok: true, msg: "分享已撤销" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
+        const ok = deleteShare(id);
+        return json(ok ? { ok: true, msg: "分享已删除" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
       }
       if (req.method === "GET" && p === "/api/git-hygiene") {
         const { scanGitHygiene } = await import("./git-hygiene.ts");
@@ -892,10 +1250,18 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
 
       if (p === "/api/events") {
         let ctrl: ReadableStreamDefaultController;
+        const desktopNativeNotify = url.searchParams.get("client") === "macos-desktop" && url.searchParams.get("nativeNotify") === "1";
+        const sseClientId = (url.searchParams.get("clientId") || "").trim().slice(0, 80);
+        const sseLabel = (url.searchParams.get("label") || "").trim().slice(0, 80);
+        const sseMode = (url.searchParams.get("mode") || "").trim();
+        const sseIsLocal = isLocal && sseMode !== "remote";
         const stream = new ReadableStream({
           start(c) {
             ctrl = c;
             sseClients.add(c);
+            if (desktopNativeNotify) {
+              sseCleanups.set(c, registerDesktopNotifier({ clientId: sseClientId, isLocal: sseIsLocal, label: sseLabel }));
+            }
             c.enqueue(formatSseEvent("state", stateSnapshot()));
             const job = onboardingProgress().job;
             if (job.id) c.enqueue(formatSseEvent("onboarding", job));
@@ -904,7 +1270,7 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
             // 那一趟若开始于某次变化之前，变化本身会触发 publish（单飞，算完补算），新结果照样推到这条连接上
             void workItemsSnapshot({ maxAgeMs: 1_000 }).then((w) => { try { c.enqueue(formatSseEvent("work", { ...w, since: null })); } catch { /* 已断开 */ } }).catch(() => {});
           },
-          cancel() { sseClients.delete(ctrl); },
+          cancel() { dropSseClient(ctrl); },
         });
         return new Response(stream, {
           headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
@@ -935,7 +1301,12 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
         }
         if (action === "test-notify") {
           // force：自测就是要验通道，前台/静默/冷却都不该把它吞掉；结果如实回报，别报「已发送」骗人
-          const pushed = await notify("✅ dashboard 测试通知", { source: "system", level: "act", force: true });
+          const pushed = await notify("✅ dashboard 测试通知", {
+            source: "system",
+            level: "act",
+            force: true,
+            route: "/?tab=work&item=assistant",
+          });
           return json({ ok: true, msg: pushed ? "已发送" : "通道都没发出去，看设置里的通知开关" });
         }
         if (action === "open-vault") {

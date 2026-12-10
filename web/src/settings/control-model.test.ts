@@ -76,10 +76,11 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
     expect(leafLabel("/assistant/model")).toBe("主助手模型");
     expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
     expect(leafLabel("/strategy/monitor/intervalMin")).toBe("盘中监控间隔（分钟）");
-    expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（免登 / 需令牌）");
+    expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（凭码 / 免登 / 私密）");
     expect(SELECT_OPTIONS.defaultVisibility).toEqual([
-      ["link", "免登（/share/link/…）"],
-      ["auth", "需令牌（/share/auth/…）"],
+      ["passcode", "凭码访问（/share/code/…）"],
+      ["link", "持链免登（/share/link/…）"],
+      ["private", "私密 · 仅本人（/share/private/…）"],
     ]);
     expect(groupLabel("chat/providers")).toBe("对话可选模型");
     expect(groupLabel("providers")).toBe("Provider");

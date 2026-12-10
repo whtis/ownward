@@ -15,9 +15,11 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const route = (p: string) => webStaticRoute(p, { distRoot: dist, publicRoot: pub });
 
 describe("webStaticRoute：/ 是前端", () => {
-  test("/ 与 /index.html 回 dist/index.html（壳）", () => {
+  test("/、/index.html 与 /library 回 dist/index.html（壳）", () => {
     expect(route("/")).toEqual({ kind: "file", file: join(dist, "index.html"), mime: "text/html; charset=utf-8", shell: true });
     expect(route("/index.html")).toMatchObject({ file: join(dist, "index.html"), shell: true });
+    expect(route("/library")).toMatchObject({ file: join(dist, "index.html"), shell: true });
+    expect(route("/library/")).toMatchObject({ file: join(dist, "index.html"), shell: true });
   });
   test("根上的 main.js / boot.js / main.css / chunk-*.js 从 dist 出", () => {
     for (const f of ["main.js", "boot.js", "main.css", "chunk-abc123.js"]) expect(route(`/${f}`)).toMatchObject({ kind: "file", file: join(dist, f) });

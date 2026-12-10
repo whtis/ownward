@@ -6,6 +6,7 @@
 // 论证「带约束派发」结案时会把目录与完善后的描述预填进来（vets/prefill.ts），派出去了才把那条论证结案。
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { daemonState } from "../state.ts";
@@ -27,6 +28,7 @@ const say = (m: [string, ...Array<string | number>] | []) => (m.length ? t(...(m
 export function DispatchForm() {
   const d = (daemonState.value?.dispatchDefaults || {}) as { dir?: string; provider?: string; codex?: boolean; model?: string; effort?: string; permission?: string };
   const full = daemonState.value?.allowFullAccess === true;
+  const remote = isRemoteSession();
   const c = caps.value;
   const [dir, setDir] = useState(d.dir || ""), [extra, setExtra] = useState<string[]>([]), [task, setTask] = useState("");
   const [bg, setBg] = useState(true), [worktree, setWorktree] = useState(true);
@@ -111,6 +113,7 @@ export function DispatchForm() {
 
   const submit = async () => {
     setFail("");
+    if (up.uploading.value > 0) { toast(t("文件还在上传，请稍候"), "bad"); return; }
     const activeEffortDiffers = !!active && !!ch.effort && ch.effort !== (active.effort || "");
     const explicit = provider && (selection || !active || activeEffortDiffers);
     const fields = {
@@ -134,7 +137,7 @@ export function DispatchForm() {
     void refreshWork();
   };
 
-  const opts = roleOptions(rl), files = up.files.value;
+  const opts = roleOptions(rl), files = up.files.value, uploading = up.uploading.value;
   const recentDirs = projects.slice(0, 12);
   return (
     <section class="nx-item nx-dispatch" aria-labelledby="nx-item-title">
@@ -181,10 +184,11 @@ export function DispatchForm() {
           <textarea id="nx-w-task" class="nx-textarea" rows={5} value={task} placeholder={t("修复登录页闪退…（可粘贴 / 拖入图片或文件，仅后台任务）")}
             onInput={(e) => setTask((e.target as HTMLTextAreaElement).value)}
             onPaste={(e) => { const fs = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter((f): f is File => !!f); if (fs.length) { e.preventDefault(); takeFiles(fs); } }} />
-          {(images.length > 0 || files.length > 0) && (
+          {(images.length > 0 || files.length > 0 || uploading > 0) && (
             <div class="nx-thumbs nx-f-att">
               {images.map((im, i) => <span class="nx-thumb" key={`i${i}`}><img src={`data:${im.media_type};base64,${im.data}`} alt="" /><button type="button" aria-label={t("移除")} onClick={() => setImages(images.filter((_, j) => j !== i))}>✕</button></span>)}
-              {files.map((f) => <span key={f.name} class="nx-chip nx-chip-x" title={f.name}>{f.name} <span class="nx-dim">{kb(f.bytes)}</span><button type="button" aria-label={t("移除 {0}", f.name)} onClick={() => void removeUpload(up, f.name)}>✕</button></span>)}
+              {files.map((f) => <span key={f.name} class="nx-chip nx-chip-x nx-file-chip" title={f.name}><span class="nx-file-name">{f.name}</span> <span class="nx-dim">{kb(f.bytes)}</span><button type="button" aria-label={t("移除 {0}", f.name)} onClick={() => void removeUpload(up, f.name)}>✕</button></span>)}
+              {uploading > 0 && <span class="nx-chip nx-dim">{t("正在上传 {0} 个文件…", uploading)}</span>}
             </div>
           )}
           <div class="nx-f-row nx-dim">
@@ -196,7 +200,7 @@ export function DispatchForm() {
           <input ref={fileInput} type="file" multiple hidden onChange={(e) => { const el = e.target as HTMLInputElement; void addUploads(up, [...(el.files || [])]); el.value = ""; }} />
 
           <div class="nx-f-grid">
-            <label class="nx-check-l"><input type="checkbox" checked={bg} onChange={(e) => { const v = (e.target as HTMLInputElement).checked; setBg(v); if (!v && extra.length) { setExtra([]); toast(t("terminal 模式已清除附加目录")); } }} /> {t("后台运行")}</label>
+            <label class="nx-check-l"><input type="checkbox" checked={remote ? true : bg} disabled={remote} onChange={(e) => { const v = (e.target as HTMLInputElement).checked; setBg(v); if (!v && extra.length) { setExtra([]); toast(t("terminal 模式已清除附加目录")); } }} /> {t("后台运行")}</label>
             <label class="nx-check-l"><input type="checkbox" checked={worktree} onChange={(e) => setWorktree((e.target as HTMLInputElement).checked)} /> {t("worktree 隔离")}</label>
             <label class="nx-field">{t("引擎")}<select class="nx-select" value={provider} onChange={(e) => { const provider = e.currentTarget.value; setSelection(provider ? { provider } : null); }}>
               <option value="">{t("跟随全局默认")}</option>{PROVIDERS.filter((p) => providerEnabled(c, p)).map((p) => <option key={p} value={p}>{p}</option>)}</select></label>
@@ -214,11 +218,11 @@ export function DispatchForm() {
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>
               <option value="">{t(full && d.permission !== "safe" ? "默认（全部放行）" : "默认（要审批）")}</option>{full && <option value="bypass">{t("全部放行（bypass）")}</option>}<option value="safe">{t("需要审批（safe）")}</option></select></label>
           </div>
-          <div class="nx-dim">{t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起 Terminal 窗口")}</div>
+          <div class="nx-dim">{remote ? t("远程客户端仅支持后台运行（默认 worktree 隔离）") : t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起 Terminal 窗口")}</div>
           {fail && <div class="nx-alert" data-kind="error" role="alert">{t("没派出去：{0}", fail)}</div>}
           <div class="nx-f-acts">
             <button type="button" class="nx-btn ghost" onClick={() => navigate({ item: null })}>{t("取消")}</button>
-            <button type="submit" class="nx-btn primary" disabled={busy}>{t(busy ? "派发中…" : "派发")}</button>
+            <button type="submit" class="nx-btn primary" disabled={busy || uploading > 0}>{t(busy ? "派发中…" : "派发")}</button>
           </div>
           {preview.p?.auto?.by === "task" && preview.task !== task.trim() && <div class="nx-dim">{t(MATCHING_MSG)}</div>}
         </form>

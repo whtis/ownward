@@ -19,9 +19,10 @@ import org.junit.Test
 private fun item(id: String, column: String, kind: String = "task", reason: String = "", pending: Int = 0, seen: Boolean = false,
                  who: WorkWho = WorkWho(roleName = "api-gateway Owner", project = "api-gateway"), title: String = "标题 $id",
                  nodes: List<WorkNode> = emptyList(), conclusion: String = "", links: WorkLinks = WorkLinks(sessionId = id), lastAt: Long = 1000,
-                 failed: Boolean = false, aged: String? = null, automated: Boolean = false) =
+                 failed: Boolean = false, aged: String? = null, automated: Boolean = false, manualUnread: Boolean = false, unreadCount: Int? = null) =
     WorkItem(id = id, kind = kind, title = title, who = who, column = column, reason = reason, pending = pending, nodes = nodes,
-        conclusion = conclusion, lastAt = lastAt, links = links, seen = seen, failed = failed, aged = aged, automated = automated)
+        conclusion = conclusion, lastAt = lastAt, links = links, seen = seen, failed = failed, aged = aged, automated = automated,
+        manualUnread = manualUnread, unreadCount = unreadCount)
 
 class WorkModelTest {
     @Test fun `协作聚合只显示父事项，筛选只命中子事项时保留子事项`() {
@@ -234,7 +235,8 @@ class WorkModelTest {
         )
 
         val needs = sections.single { it.key == "needs-you" }
-        assertEquals(listOf("p-wait", "c-wait"), needs.items.map { it.id })
+        assertEquals(listOf("p-wait"), needs.items.map { it.id })
+        assertEquals(listOf("c-wait"), needs.childrenByRoot["p-wait"]?.map { it.id })
 
         val running = sections.single { it.key == "running" }
         assertEquals(listOf("p-run"), running.items.map { it.id })
@@ -270,5 +272,118 @@ class WorkModelTest {
         assertEquals(listOf("root"), collabQuickNodes(view, "sub-1").map { it.taskId })
         assertTrue(isSafeGithubPrUrl("https://github.com/whtis/ownward/pull/1"))
         assertEquals(false, isSafeGithubPrUrl("javascript:alert(1)"))
+    }
+
+    @Test fun `7 顶部置顶区去重与快照兜底、需要你两级排序、协作父子去双占、徽标去重与失败PR快捷忽略`() {
+        val pinNeed = item("pin-need", "needs-you", pending = 1, reason = "待批准", lastAt = 9000)
+        val waitOld = item("wait-old", "needs-you", pending = 1, reason = "待批准", lastAt = 4000)
+        val failNew = item("fail-new", "needs-you", failed = true, reason = "失败", lastAt = 9500)
+        val prRed = item("pr:o/r#8", "needs-you", kind = "pr", reason = "我的 PR：CI 没过", lastAt = 9800)
+
+        val collab = WorkCollaboration("p-del", total = 2, needsAttention = 1, ownColumn = "done", ownFailed = false)
+        val pDel = item("p-del", "needs-you", pending = 0, reason = "协作有 1 项需关注", seen = false, lastAt = 7000).copy(collaboration = collab)
+        val cDel = item("c-del", "needs-you", pending = 1, reason = "待批准", lastAt = 6000).copy(collaboration = collab)
+
+        val pins = listOf(
+            ai.ownward.app.data.PinnedSession(kind = "task", ref = "pin-need", title = "置顶审批", pinnedAt = 200),
+            ai.ownward.app.data.PinnedSession(kind = "task", ref = "old-pin", title = "3天前置顶", project = "internal", pinnedAt = 100),
+        )
+        val all = listOf(pinNeed, waitOld, failNew, prRed, pDel, cDel)
+        val sections = v4WorkSections(all, source = WorkSourceFilter.HAND, pinned = pins)
+
+        assertEquals(listOf("pinned", "needs-you"), sections.map { it.key })
+        assertEquals(listOf("pin-need", "old-pin"), sections[0].items.map { it.id })
+        assertEquals(listOf("wait-old", "p-del", "fail-new"), sections[1].items.map { it.id })
+        assertEquals(listOf("c-del"), sections[1].childrenByRoot["p-del"]?.map { it.id })
+
+        assertEquals(4, needsYouBadgeCount(all))
+        assertEquals(listOf("pr:o/r#8"), quietPrItems(all).map { it.id })
+        assertTrue(canQuickDismiss(failNew))
+        assertTrue(canQuickDismiss(prRed))
+        assertEquals(false, canQuickDismiss(waitOld))
+        assertTrue(canArchiveMobileItem(failNew))
+        assertEquals(false, canArchiveMobileItem(waitOld))
+        assertEquals(false, canArchiveMobileItem(prRed))
+        assertEquals("t", mobileArchiveTargetId(item("t#2", "done", kind = "thread", links = WorkLinks("t", threadIndex = 2))))
+        assertEquals("as:u1", mobileArchiveTargetId(item("as:u1", "done", kind = "ask", links = WorkLinks(""))))
+    }
+
+    @Test fun `8 四态未读层级、置顶父子折叠聚合、未读筛选、安全全部已读与手动未读（三端共享表）`() {
+        val running = item("run-1", "running", lastAt = 9900)
+        val askReply = item("as:q1", "needs-you", kind = "ask", reason = "等你回答", lastAt = 9800)
+        val waitConfirm = item("w-1", "needs-you", pending = 1, reason = "待批准", lastAt = 9700)
+        val waitDeliver = item("w-deliv", "needs-you", pending = 1, reason = "可交付放行", lastAt = 9680)
+        val waitDecide = item("w-decide", "needs-you", reason = "待你拍板方案", lastAt = 9660)
+        val failed = item("f-1", "done", failed = true, aged = "failure", reason = "失败", lastAt = 9600)
+        val unreadCounted = item("u-1", "done", seen = false, lastAt = 9500, unreadCount = 3)
+        val manual = item("u-2", "done", seen = false, lastAt = 9400, manualUnread = true)
+        val readDone = item("r-1", "done", seen = true, lastAt = 9300)
+        val autoUnread = item("a-1", "done", seen = false, lastAt = 9200, automated = true)
+
+        assertEquals(MobileRowSignal(MobileSignalKind.RUNNING), mobileRowSignal(running))
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.REPLY), mobileRowSignal(askReply))
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.CONFIRM), mobileRowSignal(waitConfirm))
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.DELIVER), mobileRowSignal(waitDeliver))
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.DECIDE), mobileRowSignal(waitDecide))
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.ERROR), mobileRowSignal(failed))
+        assertEquals(MobileRowSignal(MobileSignalKind.UNREAD, unreadCount = 3), mobileRowSignal(unreadCounted))
+        assertEquals(MobileRowSignal(MobileSignalKind.UNREAD, manualUnread = true), mobileRowSignal(manual))
+        assertEquals(MobileRowSignal(MobileSignalKind.READ), mobileRowSignal(readDone))
+        assertEquals(ItemStatus("done", ""), itemStatus(readDone))
+
+        val runningParentSig = MobileRowSignal(MobileSignalKind.RUNNING)
+        val childActionAgg = MobileSubtasksAggregate("action", 1, MobileActionTag.CONFIRM, 0, 0, 0)
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.CONFIRM), effectiveMobileParentSignal(runningParentSig, childActionAgg, false))
+        assertEquals(MobileRowSignal(MobileSignalKind.RUNNING), effectiveMobileParentSignal(runningParentSig, childActionAgg, true))
+
+        assertTrue(canAutoMarkSeen(unreadCounted))
+        assertTrue(canAutoMarkSeen(manual))
+        assertEquals(false, canAutoMarkSeen(waitConfirm))
+        assertEquals(false, canAutoMarkSeen(failed))
+        assertTrue(canMarkUnread(readDone))
+        assertEquals(false, canMarkUnread(unreadCounted))
+        assertEquals(false, canMarkUnread(failed))
+
+        val pinCollab = WorkCollaboration("pin-root", total = 4, running = 0, needsAttention = 1, reported = 2, ownColumn = "done", ownFailed = false, ownSeen = true)
+        val pinRoot = item("pin-root", "needs-you", pending = 0, seen = false, reason = "协作有 1 项需关注", lastAt = 9100).copy(collaboration = pinCollab)
+        val pinChildWait = item("pin-c-wait", "needs-you", pending = 1, reason = "待批准", lastAt = 9050).copy(collaboration = pinCollab)
+        val pinChildUnread = item("pin-c-u", "done", seen = false, lastAt = 9040, unreadCount = 2).copy(collaboration = pinCollab)
+        val pinChildRead = item("pin-c-r", "done", seen = true, lastAt = 9030).copy(collaboration = pinCollab)
+
+        val pins = listOf(
+            ai.ownward.app.data.PinnedSession(kind = "task", ref = "pin-root", title = "置顶协作", pinnedAt = 500),
+            ai.ownward.app.data.PinnedSession(kind = "task", ref = "old-read-pin", title = "旧置顶", pinnedAt = 100),
+        )
+        val pool = listOf(running, askReply, waitConfirm, failed, unreadCounted, manual, readDone, autoUnread, pinRoot, pinChildWait, pinChildUnread, pinChildRead)
+
+        val ownPinSig = mobileRowSignal(pinRoot, delegatedParents = setOf("pin-root"), hasVisibleChildren = true)
+        assertEquals(MobileRowSignal(MobileSignalKind.READ), ownPinSig)
+        val aggWithWait = aggregateMobileSubtasksSignal(listOf(pinChildWait, pinChildUnread, pinChildRead))
+        assertEquals(MobileSubtasksAggregate("action", 1, MobileActionTag.CONFIRM, 2, 1, 0), aggWithWait)
+        assertEquals(MobileRowSignal(MobileSignalKind.ACTION, MobileActionTag.CONFIRM), effectiveMobileParentSignal(ownPinSig, aggWithWait, false))
+        assertEquals(MobileRowSignal(MobileSignalKind.READ), effectiveMobileParentSignal(ownPinSig, aggWithWait, true))
+        val aggOnlyUnread = aggregateMobileSubtasksSignal(listOf(pinChildUnread, pinChildRead))
+        assertEquals(MobileRowSignal(MobileSignalKind.UNREAD, unreadCount = 2), effectiveMobileParentSignal(ownPinSig, aggOnlyUnread, false))
+
+        assertEquals(4, countMobilePendingAttention(pool))
+        assertEquals(3, countMobilePlainUnread(pool, source = WorkSourceFilter.HAND))
+        assertEquals(4, countMobilePlainUnread(pool, source = WorkSourceFilter.ALL))
+        assertEquals(7, countMobileUnreadAttention(pool, source = WorkSourceFilter.HAND))
+        assertEquals(8, countMobileUnreadAttention(pool, source = WorkSourceFilter.ALL))
+        assertEquals(listOf("u-1", "u-2", "pin-c-u"), mobilePlainUnreadIds(pool, source = WorkSourceFilter.HAND))
+
+        val pendingSections = v4WorkSections(pool, source = WorkSourceFilter.HAND, pinned = pins, attentionFilter = WorkAttentionFilter.PENDING)
+        assertEquals(listOf("pinned", "needs-you", "done"), pendingSections.map { it.key })
+        assertEquals(listOf("pin-root"), pendingSections[0].items.map { it.id })
+        assertEquals(listOf("pin-c-wait"), pendingSections[0].childrenByRoot["pin-root"]?.map { it.id })
+        assertEquals(listOf("w-1", "as:q1"), pendingSections[1].items.map { it.id })
+        assertEquals(listOf("f-1"), pendingSections[2].items.map { it.id })
+
+        val unreadSections = v4WorkSections(pool, source = WorkSourceFilter.HAND, pinned = pins, attentionFilter = WorkAttentionFilter.UNREAD)
+        assertEquals(listOf("pinned", "done"), unreadSections.map { it.key })
+        assertEquals(listOf("pin-root"), unreadSections[0].items.map { it.id })
+        assertEquals(listOf("pin-c-u"), unreadSections[0].childrenByRoot["pin-root"]?.map { it.id })
+        assertEquals(listOf("u-1", "u-2"), unreadSections[1].items.map { it.id })
+        assertTrue(unreadSections[1].seen.isEmpty())
     }
 }

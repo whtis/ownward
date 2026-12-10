@@ -36,12 +36,17 @@ struct SessionDrawerSheet: View {
     @State private var turnDiffErr: String?
 
     var body: some View {
+        let selectedErrs: Int = {
+            guard let state = store.state, !store.segs.isEmpty else { return 0 }
+            let idx = pickSegment(store.segs, base: state.omitted, turnStart: turnStart)
+            return idx >= 0 && idx < store.segs.count ? store.segs[idx].errors : 0
+        }()
         NavigationStack {
             VStack(spacing: 0) {
                 Picker(tr("面板", "Drawer"), selection: $tab) {
                     ForEach(SessionSheetTab.allCases, id: \.self) { t in
-                        if t == .process, store.recentErrors > 0 {
-                            Text("\(t.label) (\(String(store.recentErrors)))").tag(t)
+                        if t == .process, selectedErrs > 0 {
+                            Text("\(t.label) (\(String(selectedErrs)))").tag(t)
                         } else {
                             Text(t.label).tag(t)
                         }
@@ -132,9 +137,13 @@ struct SessionDrawerSheet: View {
                                     .font(.owMonoS).foregroundStyle(OW.text)
                                 HStack(spacing: 6) {
                                     let dur = durationText(ms: sum.durationMs)
-                                    let meta = [seg.running ? tr("进行中", "In progress") : segmentStatus(seg), dur]
-                                        .filter { !$0.isEmpty }.joined(separator: " · ")
-                                    Text(meta).font(.owLabelS).foregroundStyle(seg.running ? OW.success : OW.textDim)
+                                    let te = matchSegmentTurnEnd(msgs, segs: segs, k: k, turnEnds: state.turnEnds)
+                                    let alert = segmentAlert(seg, msgs: msgs, turnEnd: te)
+                                    let stText = seg.running ? tr("进行中", "In progress") : (alert?.label ?? segmentStatus(seg))
+                                    let meta = [stText, dur].filter { !$0.isEmpty }.joined(separator: " · ")
+                                    Text(meta).font(.owLabelS).foregroundStyle(
+                                        seg.running ? OW.success : (alert?.tone == "bad" ? OW.danger : (alert?.tone == "warn" ? OW.warn : OW.textDim))
+                                    )
                                     if seg.errors > 0 {
                                         Text(tr("⚠ \(String(seg.errors)) 出错", "⚠ \(String(seg.errors)) errors"))
                                             .font(.owLabelS).foregroundStyle(OW.danger)
@@ -173,7 +182,7 @@ struct SessionDrawerSheet: View {
                                     )
                                 case .one(_, let m):
                                     if m.role == "tool" {
-                                        ToolRow(name: m.toolLabel, text: m.text, initiallyOpen: m.isToolError, isError: m.isToolError)
+                                        ToolRow(name: m.toolDisplayName, text: m.text, initiallyOpen: m.isToolError, isError: m.isToolError)
                                     } else if m.role == "thinking" {
                                         ThinkingProcessRow(text: m.text)
                                     } else {
@@ -185,7 +194,7 @@ struct SessionDrawerSheet: View {
                     }
                     Spacer(minLength: 24)
                 }
-                .id(k)
+                .id(k < 0 ? -1 : segs[k].start + state.omitted)
             }
         } else {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)

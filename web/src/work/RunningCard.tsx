@@ -16,7 +16,8 @@ export function RunningCard({ item, task, model, dev, pending }: { item: WorkIte
   const state = waiting ? "ask" : model.bgWaiting ? "wait" : "run";
   const head = waiting ? t(pending.every((p) => pendingKind(p) === "question") ? "已暂停，等你回答" : "已暂停，等你批准")
     : model.bgWaiting ? t("等后台任务汇报") : t("在跑");
-  const n = segs.length, m = last?.tools || 0;
+  const n = segs.length, m = last ? (last.hasCallIds ? last.toolCalls : last.tools) : 0;
+  const stepText = m ? (last?.hasCallIds ? t("第 {0} 次调用", m) : t("工具记录 {0} 条", m)) : "";
   const elapsed = last ? durationText(segmentDurationMs(last, model.msgs), t) : "";
   const prog = steps(item.nodes);
   // 上一轮交付：上一段最后一条进主对话的回复；这一轮在做：计划里进行中的 > 正在跑的工具 > 思考 > 流式尾巴
@@ -29,7 +30,7 @@ export function RunningCard({ item, task, model, dev, pending }: { item: WorkIte
       <div class="nx-report-head">
         <span class="nx-run-state"><span class="nx-run-dot" aria-hidden="true" />{head}</span>
         <span class="nx-sep">·</span>
-        <span>{[n ? t("第 {0} 轮", n) : "", m ? t("第 {0} 步", m) : "", elapsed ? t("已用 {0}", elapsed) : ""].filter(Boolean).join(" · ")}</span>
+        <span>{[n ? t("第 {0} 轮", n) : "", stepText, elapsed ? t("已用 {0}", elapsed) : ""].filter(Boolean).join(" · ")}</span>
         {last?.errors ? <><span class="nx-sep">·</span><span class="nx-err">⚠ {t("{0} 出错", last.errors)}</span></> : null}
         <span class="nx-spacer" />
         {task?.branch && <span class="mono nx-report-branch">{task.branch}</span>}

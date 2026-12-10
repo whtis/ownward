@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, elapsedText, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, splitBentoThreads, threadPrimaryRole, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, dispatchCardStatus, elapsedText, isRealErrorMsg, isShiftAlertMsg, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, shiftMessageBody, splitBentoThreads, stabilizeBentoOrder, threadBriefTitle, threadPrimaryRole, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -325,21 +325,110 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(threadSummaryText(g4)).toBe("改日报编号");
   });
 
-  test("Shift 定时异常/告警卡按 bad 置顶展开、提供原会话跳转 ID 且不混入未读新结论", () => {
+  test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时告警）区分状态、去重标题正文且置顶可收口", () => {
     const shiftErr = m("sh-err-1", "assistant", NOW - 0.1 * H, {
       error: true,
       text: "⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时",
       shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error" },
     });
-    const st: AssistantState = { ...ST, messages: [...ST.messages, shiftErr] };
+    const shiftAlertLegacy = m("sh-alert-1", "assistant", NOW - 0.05 * H, {
+      error: true, // 兼容历史带 error: true 的 status="alert" 记录
+      text: "⚠️ 定时告警 · 记忆整理员（工作）｜每日归档与日会周表草稿\n飞书授权已过期，无法拉取昨日会议纪要。",
+      shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）｜每日归档与日会周表草稿", taskId: "20261208-jaew", status: "alert" },
+    });
+    const shiftAlertNew = m("sh-alert-2", "assistant", NOW - 0.02 * H, {
+      text: "盘后监控发现持仓触发阈值。",
+      shift: { jobId: "ownup-scan", jobName: "Ownup 尾盘扫描", taskId: "20261208-up1", status: "alert" },
+    });
+    const st: AssistantState = { ...ST, messages: [...ST.messages, shiftErr, shiftAlertLegacy, shiftAlertNew] };
     const th = asThreads(st);
-    const card = th.find((g) => g.key === "sh-err-1")!;
-    expect(card.user).toBeNull();
-    expect(asThreadState(card, st)).toEqual({ key: "bad", label: "出错了" });
-    expect(threadShiftTaskId(card)).toBe("20261205-sh9");
-    expect(threadTaskIds(card)).toEqual([]);
-    const split = splitBentoThreads(th, st, iso(NOW - H), (id) => (id === "run1" ? "running" : ""), new Set(["20261205-sh9"]));
-    expect(split.active.slice(0, 2).map((g) => g.key)).toEqual(["u4", "sh-err-1"]);
-    expect(asIsUnreadNew(card, iso(NOW - H), new Set(["20261205-sh9"]), st)).toBe(false);
+    const errCard = th.find((g) => g.key === "sh-err-1")!;
+    const alertLegacyCard = th.find((g) => g.key === "sh-alert-1")!;
+    const alertNewCard = th.find((g) => g.key === "sh-alert-2")!;
+
+    expect(errCard.user).toBeNull();
+    expect(isRealErrorMsg(shiftErr)).toBe(true);
+    expect(isShiftAlertMsg(shiftErr)).toBe(false);
+    expect(asThreadState(errCard, st)).toEqual({ key: "bad", label: "出错了" });
+    expect(threadBriefTitle(errCard)).toBe("记忆整理员（工作）");
+    expect(shiftMessageBody(shiftErr)).toBe("CLI 连接超时");
+    expect(threadSummaryText(errCard)).toBe("CLI 连接超时");
+    expect(threadShiftTaskId(errCard)).toBe("20261205-sh9");
+    expect(threadTaskIds(errCard)).toEqual([]);
+
+    expect(isShiftAlertMsg(shiftAlertLegacy)).toBe(true);
+    expect(isRealErrorMsg(shiftAlertLegacy)).toBe(false);
+    expect(asThreadState(alertLegacyCard, st)).toEqual({ key: "warn", label: "定时告警" });
+    expect(threadBriefTitle(alertLegacyCard)).toBe("记忆整理员（工作）｜每日归档与日会周表草稿");
+    expect(shiftMessageBody(shiftAlertLegacy)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
+    expect(threadSummaryText(alertLegacyCard)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
+    expect(threadShiftTaskId(alertLegacyCard)).toBe("20261208-jaew");
+
+    expect(isShiftAlertMsg(shiftAlertNew)).toBe(true);
+    expect(isRealErrorMsg(shiftAlertNew)).toBe(false);
+    expect(asThreadState(alertNewCard, st)).toEqual({ key: "warn", label: "定时告警" });
+    expect(threadBriefTitle(alertNewCard)).toBe("Ownup 尾盘扫描");
+    expect(threadSummaryText(alertNewCard)).toBe("盘后监控发现持仓触发阈值。");
+
+    // 待拍板(u4) > 异常/告警按最新活跃倒序(sh-alert-2, sh-alert-1, sh-err-1) > 进行中
+    const split = splitBentoThreads(th, st, iso(NOW - H), (id) => (id === "run1" ? "running" : ""), new Set(["20261205-sh9", "20261208-jaew"]));
+    expect(split.active.slice(0, 4).map((g) => g.key)).toEqual(["u4", "sh-alert-2", "sh-alert-1", "sh-err-1"]);
+    expect(asIsUnreadNew(errCard, iso(NOW - H), new Set(["20261205-sh9"]), st)).toBe(false);
+    expect(asIsUnreadNew(alertLegacyCard, iso(NOW - H), new Set(["20261208-jaew"]), st)).toBe(false);
+    // 手动收口告警卡后落入 settled
+    const stArch: AssistantState = { ...st, archivedThreads: { "sh-alert-1": iso(NOW) } };
+    const splitArch = splitBentoThreads(th, stArch, iso(NOW - H), (id) => (id === "run1" ? "running" : ""));
+    expect(splitArch.settled.some((g) => g.key === "sh-alert-1")).toBe(true);
+  });
+
+  // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
+  // 停留期间卡片顺序锁定（stabilizeBentoOrder）——避免标已读、状态变更、后台轮询把正在阅读/点击的卡片原地踢走
+  test("stabilizeBentoOrder：首次按最新排；标已读或状态漂移原地不动并标 orderDrifted；新卡置顶；归档/复活正常迁移", () => {
+    const t = (key: string, min: number) => ({
+      key,
+      user: m(key, "user", NOW + min * 60_000),
+      items: [],
+      turns: [{ key, user: m(key, "user", NOW + min * 60_000), items: [], lastTs: iso(NOW + min * 60_000) }],
+      lastTs: iso(NOW + min * 60_000),
+    });
+    const a = t("a", 1), b = t("b", 2), c = t("c", 3), d = t("d", 4), s1 = t("s1", -10);
+
+    // 1. 首次进入（prev 为空）：完全采用 fresh 顺序，不算漂移
+    const r0 = stabilizeBentoOrder({ active: [a, b, c], settled: [s1] }, [], []);
+    expect(r0.activeOrder).toEqual(["a", "b", "c"]);
+    expect(r0.settledOrder).toEqual(["s1"]);
+    expect(r0.orderDrifted).toBe(false);
+
+    // 2. 仍在活跃区的卡片因「标已读」或后台状态变化在 fresh 中重排（a 降到末尾、c 升到首位）→ 原地保持 [a, b, c] 并提示 orderDrifted
+    const r1 = stabilizeBentoOrder({ active: [c, b, a], settled: [s1] }, r0.activeOrder, r0.settledOrder);
+    expect(r1.active.map((x) => x.key)).toEqual(["a", "b", "c"]);
+    expect(r1.orderDrifted).toBe(true);
+
+    // 3. 真正的新卡 d 出现 → 排在既有卡片之前（[d, a, b, c]），既有顺序不被打散
+    const r2 = stabilizeBentoOrder({ active: [d, c, b, a], settled: [s1] }, r1.activeOrder, r1.settledOrder);
+    expect(r2.active.map((x) => x.key)).toEqual(["d", "a", "b", "c"]);
+    expect(r2.orderDrifted).toBe(true);
+
+    // 4. 用户显式把 b 归档（从 active 迁入 settled）→ b 离开活跃区进入 settled 头部，剩余活跃卡仍保持 [d, a, c]
+    const r3 = stabilizeBentoOrder({ active: [d, c, a], settled: [b, s1] }, r2.activeOrder, r2.settledOrder);
+    expect(r3.active.map((x) => x.key)).toEqual(["d", "a", "c"]);
+    expect(r3.settled.map((x) => x.key)).toEqual(["b", "s1"]);
+
+    // 5. 已收口的 s1 收到新回复复活回 active → 按新进入活跃区放到头部，原活跃卡 [d, a, c] 相对顺序不变
+    const r4 = stabilizeBentoOrder({ active: [s1, d, a, c], settled: [b] }, r3.activeOrder, r3.settledOrder);
+    expect(r4.active.map((x) => x.key)).toEqual(["s1", "d", "a", "c"]);
+    expect(r4.settled.map((x) => x.key)).toEqual(["b"]);
+    expect(r4.orderDrifted).toBe(false);
+  });
+
+  test("dispatchCardStatus：返回简短状态标签，绝不把长 conclusion 正文塞进状态位导致竖排折行", () => {
+    expect(dispatchCardStatus({ column: "done", pending: 0, failed: false, seen: false, reason: "", kind: "task" })).toEqual({ tone: "done", text: "有结论" });
+    expect(dispatchCardStatus({ column: "done", pending: 0, failed: false, seen: true, unjudged: true, reason: "", kind: "task" })).toEqual({ tone: "done", text: "—" });
+    expect(dispatchCardStatus({ column: "running", pending: 0, failed: false, seen: false, reason: "正在跑单测", kind: "task" })).toEqual({ tone: "run", text: "进行中" });
+    expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "待答复", kind: "task" })).toEqual({ tone: "wait", text: "待回复" });
+    expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "可交付放行", kind: "task" })).toEqual({ tone: "wait", text: "待放行" });
+    expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "等你拍板", kind: "ask" })).toEqual({ tone: "wait", text: "待拍板" });
+    expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "待批准", kind: "task" })).toEqual({ tone: "wait", text: "待确认" });
+    expect(dispatchCardStatus({ column: "done", pending: 0, failed: true, seen: false, reason: "执行出错", kind: "task" })).toEqual({ tone: "bad", text: "出错" });
   });
 });

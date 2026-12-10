@@ -42,23 +42,19 @@ enum Config {
         return 4517
     }()
 
-    static let base: URL = {
-        let raw = arg("--url") ?? UserDefaults.standard.string(forKey: "url") ?? "http://127.0.0.1:\(servicePort)"
-        return URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw) ?? URL(string: "http://127.0.0.1:4517")!
-    }()
+    static var base: URL { ConnectionEndpointBox.shared.current().baseURL }
+    static var isRemote: Bool { ConnectionEndpointBox.shared.current().isRemote }
 
-    static func url(_ path: String) -> URL { URL(string: base.absoluteString + (path.hasPrefix("/") ? path : "/" + path)) ?? base }
+    static func url(_ path: String) -> URL {
+        ConnectionEndpointBox.shared.current().url(path)
+    }
 
     static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
 
-    /// 同源 = 协议 + 端口相同，主机相同或都是本机回环（127.0.0.1 / localhost / ::1 互认：daemon 只听本机）
+    /// 同源 = 协议 + 端口相同，主机相同或都是本机回环（127.0.0.1 / localhost / ::1 互认）
     static func sameOrigin(_ u: URL) -> Bool {
-        let loop: Set<String> = ["127.0.0.1", "localhost", "::1"]   // URL.host 会去掉 IPv6 的方括号
-        func port(_ x: URL) -> Int { x.port ?? (x.scheme == "https" ? 443 : 80) }
-        guard u.scheme?.lowercased() == base.scheme?.lowercased(), port(u) == port(base) else { return false }
-        let a = (u.host ?? "").lowercased(), b = (base.host ?? "").lowercased()
-        return a == b || (loop.contains(a) && loop.contains(b))
+        ConnectionLogic.sameOrigin(u, base)
     }
 }
 
@@ -66,10 +62,11 @@ enum Config {
 
 @MainActor
 enum Web {
-    /// 新窗口（主窗口、⌘N、页面里 target=_blank 的站内链接）都从这里拿配置：同一份持久化数据（ui_session cookie、localStorage）
+    /// 新窗口（主窗口、⌘N、页面里 target=_blank 的站内链接）都从这里拿配置：按当前连接模式 / 远程 Profile 隔离持久化数据
     static func configuration(logger: WKScriptMessageHandler?) -> WKWebViewConfiguration {
         let c = WKWebViewConfiguration()
-        c.websiteDataStore = .default()
+        let cm = ConnectionManager.shared
+        c.websiteDataStore = cm.currentWebsiteDataStore()
         c.applicationNameForUserAgent = "OwnwardDesktop/\(Config.version)"
         c.preferences.isElementFullscreenEnabled = true
         c.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -77,6 +74,12 @@ enum Web {
         (() => {
           window.__ownwardDesktop = {
             isDesktop: true,
+            mode: \(jsonLiteral(cm.mode.rawValue)),
+            isRemote: \(cm.isRemote ? "true" : "false"),
+            serverOrigin: \(jsonLiteral(cm.baseURL.absoluteString)),
+            serverLabel: \(jsonLiteral(cm.serverLabel)),
+            clientId: \(jsonLiteral(cm.clientId)),
+            localNotificationsEnabled: \(cm.localNotificationsEnabled ? "true" : "false"),
             version: \(jsonLiteral(Config.version)),
             build: \(Int(Config.build) ?? 0),
             post: (action, payload) => {
@@ -124,6 +127,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     private var retryTimer: Timer?
     /// 这个窗口要去的地址：daemon 连不上时，重试成功后回到这里（新窗口由 createWebViewWith 填）
     var pendingURL: URL?
+    /// 主框架是否已载入同源工作台页面：未就绪或处于离线占位页时，route() 直接走 load() 而非 evaluateJavaScript
+    private(set) var isPageReady = false
     private var downloads: [ObjectIdentifier: URL] = [:]
     var onClose: ((BrowserWindowController) -> Void)?
     var onFirstLoad: ((BrowserWindowController) -> Void)?
@@ -135,6 +140,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "Ownward"
+        if ConnectionManager.shared.isRemote {
+            window.subtitle = "远程 · \(ConnectionManager.shared.serverLabel)"
+        }
         window.minSize = NSSize(width: 375, height: 520)
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(srgbRed: 0x0c / 255, green: 0x11 / 255, blue: 0x18 / 255, alpha: 1)
@@ -152,6 +160,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 
         NotificationCenter.default.addObserver(self, selector: #selector(setupProgress), name: DesktopSetup.updated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pushUpdaterState), name: DesktopUpdater.stateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleNetworkRecovered), name: ConnectionManager.networkRecovered, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAuthStateChanged), name: ConnectionManager.authStateChanged, object: nil)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "ownwardDesktop")
         webView.configuration.userContentController.add(self, name: "ownwardDesktop")
         webView.navigationDelegate = self
@@ -180,12 +190,53 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     func load(_ url: URL) {
         pendingURL = url
+        isPageReady = false
+        let cm = ConnectionManager.shared
         let setup = DesktopSetup.shared
         if DesktopSetup.isLocal && (setup.holdsWorkbench || (setup.needsUpgrade && !setup.attemptedUpgrade)) {
             startRetry()
             setup.start()
             setupProgress()
             return
+        }
+        if cm.isRemote {
+            switch cm.authState {
+            case .expired(let msg):
+                stopRetry()
+                showOffline("需要重新验证远程令牌", detail: msg, retry: false, connectAction: true)
+                return
+            case .rateLimited(let msg):
+                stopRetry()
+                showOffline("远程主机已限流保护", detail: msg, retry: false, connectAction: true)
+                return
+            case .ok:
+                break
+            }
+            if cm.needsCookieSyncForCurrentOrigin {
+                showOffline("正在连接远程主机", detail: "\(cm.serverLabel) · \(cm.baseURL.absoluteString)", progress: true, connectAction: true)
+                cm.ensureWebSessionSynced(into: webView.configuration.websiteDataStore) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.webView.load(URLRequest(url: url))
+                    case .failure(let err):
+                        if err.isAuthOrRateLimit {
+                            self.stopRetry()
+                            self.showOffline("远程验证未通过", detail: err.localizedDescription, retry: false, connectAction: true)
+                        } else if case .atsRequiresHTTPS = err {
+                            self.stopRetry()
+                            self.showOffline("需要 HTTPS 连接", detail: err.localizedDescription, retry: false, connectAction: true)
+                        } else if case .incompatibleServer = err {
+                            self.stopRetry()
+                            self.showOffline("远端主机版本过旧", detail: err.localizedDescription, retry: true, connectAction: true)
+                        } else {
+                            self.showOffline("无法连接远程主机 \(cm.serverLabel)", detail: err.localizedDescription, retry: true, connectAction: true)
+                            self.startRetry()
+                        }
+                    }
+                }
+                return
+            }
         }
         webView.load(URLRequest(url: url))
     }
@@ -201,7 +252,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     // MARK: 菜单动作（经响应链落到当前窗口）
 
     @objc func reloadPage(_ sender: Any?) {
-        if retryTimer != nil, let u = pendingURL { DesktopSetup.shared.retry(); load(u) } else { webView.reload() }
+        if retryTimer != nil, let u = pendingURL {
+            if DesktopSetup.isLocal { DesktopSetup.shared.retry() }
+            load(u)
+        } else if !isPageReady, let u = pendingURL {
+            load(u)
+        } else {
+            webView.reload()
+        }
     }
     @objc func goBackPage(_ sender: Any?) { webView.goBack() }
     @objc func goForwardPage(_ sender: Any?) { webView.goForward() }
@@ -213,14 +271,32 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         webView.pageZoom = v
         UserDefaults.standard.set(Double(v), forKey: "zoom")
     }
-    /// 站内跳转不整页刷新：前端路由认 pushState + popstate（web/src/router.ts）
+    /// 站内跳转不整页刷新：优先调前端 window.__ownwardNavigate（支持同路由重聚焦刷新），回退 pushState + popstate；页面未就绪时直接 load
     @objc func openSettings(_ sender: Any?) { route("/?tab=settings") }
     func route(_ path: String) {
+        let targetURL = Config.url(path)
+        pendingURL = targetURL
+        guard isPageReady, let curURL = webView.url, Config.sameOrigin(curURL) else {
+            load(targetURL)
+            return
+        }
         // 地址按 JSON 字符串字面量写进脚本（引号、反斜杠、换行都转义好）
-        guard let data = try? JSONSerialization.data(withJSONObject: [path]), let arr = String(data: data, encoding: .utf8) else { load(Config.url(path)); return }
+        guard let data = try? JSONSerialization.data(withJSONObject: [path]), let arr = String(data: data, encoding: .utf8) else { load(targetURL); return }
         let lit = String(arr.dropFirst().dropLast())
-        webView.evaluateJavaScript("history.pushState(null, \"\", \(lit)); dispatchEvent(new PopStateEvent(\"popstate\"));") { [weak self] _, err in
-            if err != nil { MainActor.assumeIsolated { self?.load(Config.url(path)) } }
+        let js = """
+        (() => {
+          const p = \(lit);
+          if (typeof window.__ownwardNavigate === "function") return Boolean(window.__ownwardNavigate(p));
+          history.pushState(null, "", p);
+          dispatchEvent(new PopStateEvent("popstate"));
+          return true;
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, err in
+            let ok = (result as? Bool) ?? (result as? NSNumber)?.boolValue ?? false
+            if err != nil || !ok {
+                MainActor.assumeIsolated { self?.load(targetURL) }
+            }
         }
     }
     @objc func openInBrowser(_ sender: Any?) {
@@ -274,6 +350,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
                 autoDownload: body["autoDownload"] as? Bool,
                 installOnQuit: body["installOnQuit"] as? Bool
             )
+        case "openConnectionSettings":
+            AppDelegate.shared.openConnectionSettings(nil)
+        case "setLocalNotifications":
+            if let enabled = body["enabled"] as? Bool {
+                ConnectionManager.shared.localNotificationsEnabled = enabled
+                pushUpdaterState()
+            }
+        case "authExpired":
+            ConnectionManager.shared.reportAuthFailure(statusCode: 401)
         default:
             break
         }
@@ -292,7 +377,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         guard let url = action.request.url, let scheme = url.scheme?.lowercased() else { decisionHandler(.allow); return }
         if scheme == "ownward-setup" {
             decisionHandler(.cancel)
-            if webView.url?.scheme == "about" && retryTimer != nil { reloadPage(nil) }
+            let cmd = ((url as NSURL).resourceSpecifier ?? "").lowercased()
+            if cmd == "connect" {
+                AppDelegate.shared.openConnectionSettings(nil)
+            } else if webView.url?.scheme == "about" {
+                if ConnectionManager.shared.isRemote {
+                    ConnectionManager.shared.clearAuthError()
+                }
+                reloadPage(nil)
+            }
             return
         }
         if scheme == "about" || Config.sameOrigin(url) { decisionHandler(.allow); return }
@@ -308,6 +401,22 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame,
+           ConnectionManager.shared.isRemote,
+           let http = response.response as? HTTPURLResponse,
+           let url = http.url,
+           Config.sameOrigin(url),
+           http.statusCode == 401 || http.statusCode == 429 {
+            decisionHandler(.cancel)
+            stopRetry()
+            ConnectionManager.shared.reportAuthFailure(statusCode: http.statusCode)
+            let title = http.statusCode == 429 ? "远程主机已限流保护" : "需要重新验证远程令牌"
+            let detail = http.statusCode == 429
+                ? "验证失败次数过多，主机已暂停该设备请求（约 10 分钟），请稍后再试。"
+                : "远程主机的访问令牌已失效或已更换，请重新输入访问令牌。"
+            showOffline(title, detail: detail, retry: false, connectAction: true)
+            return
+        }
         decisionHandler(response.canShowMIMEType ? .allow : .download)
     }
 
@@ -317,10 +426,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url, Config.sameOrigin(url) else { return }
         if DesktopSetup.isLocal && DesktopSetup.shared.holdsWorkbench {
+            isPageReady = false
             startRetry()
             setupProgress()
             return
         }
+        isPageReady = true
         stopRetry()
         DesktopSetup.shared.connected()
         pushUpdaterState()
@@ -331,11 +442,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { handleLoadError(error) }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { handleLoadError(error) }
 
-    /// daemon 没在跑（还没起来 / 正在 promote 重启）：画一页说明，每 2 秒探一次 /api/state，通了就回到原来那页
+    /// daemon 没在跑（还没起来 / 正在 promote 重启 / 远端主机不可达）：画一页说明，按模式决定是否引导本机安装或探测重连
     private func handleLoadError(_ error: Error) {
         let e = error as NSError
         if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
         if e.domain == "WebKitErrorDomain" && e.code == 102 { return }   // 帧加载被打断（转成下载等），不是连不上
+        if e.domain == NSURLErrorDomain && e.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
+            stopRetry()
+            let err = ConnectionError.atsRequiresHTTPS(isTailscaleCGNAT: ConnectionLogic.isTailscaleCGNATIPv4(Config.base.host ?? ""))
+            showOffline("需要 HTTPS 连接", detail: err.localizedDescription, retry: false, connectAction: true)
+            return
+        }
         let unreachable = e.domain == NSURLErrorDomain && [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorNotConnectedToInternet].contains(e.code)
         if unreachable && DesktopSetup.isLocal {
             startRetry()
@@ -343,35 +460,80 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
             setupProgress()
             return
         }
-        showOffline(unreachable ? "Ownward 没在运行，或正在重启" : "页面没载进来：\(e.localizedDescription)", detail: Config.base.absoluteString)
+        if ConnectionManager.shared.isRemote {
+            let label = ConnectionManager.shared.serverLabel
+            showOffline(
+                unreachable ? "无法连接远程主机 \(label)" : "远程页面加载失败：\(e.localizedDescription)",
+                detail: "\(Config.base.absoluteString) · 正在等待网络恢复",
+                retry: true,
+                connectAction: true
+            )
+            startRetry()
+            return
+        }
+        showOffline(
+            unreachable ? "Ownward 没在运行，或正在重启" : "页面没载进来：\(e.localizedDescription)",
+            detail: Config.base.absoluteString,
+            connectAction: ConnectionManager.shared.canConnectRemote
+        )
         startRetry()
+    }
+
+    @objc private func handleNetworkRecovered() {
+        guard ConnectionManager.shared.isRemote else { return }
+        guard case .ok = ConnectionManager.shared.authState else { return }
+        if retryTimer != nil || !isPageReady {
+            probe()
+        }
+    }
+
+    @objc private func handleAuthStateChanged() {
+        guard ConnectionManager.shared.isRemote else { return }
+        switch ConnectionManager.shared.authState {
+        case .ok:
+            break
+        case .expired(let msg):
+            stopRetry()
+            showOffline("需要重新验证远程令牌", detail: msg, retry: false, connectAction: true)
+        case .rateLimited(let msg):
+            stopRetry()
+            showOffline("远程主机已限流保护", detail: msg, retry: false, connectAction: true)
+        }
     }
 
     @objc private func setupProgress() {
         guard retryTimer != nil && DesktopSetup.isLocal else { return }
+        let title = ConnectionManager.shared.hasLocalInstallation ? "正在启动本机 Ownward" : "正在初始化 Ownward"
         switch DesktopSetup.shared.phase {
         case .idle: break
-        case .running(let step): showOffline("正在初始化 Ownward", detail: step, progress: true)
+        case .running(let step): showOffline(title, detail: step, progress: true)
         case .finished: showOffline("服务已启动", detail: "正在连接本机工作台…", progress: true)
-        case .failed(let detail): showOffline("本机服务启动失败", detail: detail, retry: true)
+        case .failed(let detail): showOffline("本机服务启动失败", detail: detail, retry: true, connectAction: ConnectionManager.shared.canConnectRemote)
         }
     }
 
-    private func showOffline(_ title: String, detail: String, progress: Bool = false, retry: Bool = false) {
+    private func showOffline(_ title: String, detail: String, progress: Bool = false, retry: Bool = false, connectAction: Bool = false) {
+        isPageReady = false
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;") }
+        var actions: [String] = []
+        if retry { actions.append("<a class='btn' href='ownward-setup:retry'>重试</a>") }
+        if connectAction { actions.append("<a class='btn' href='ownward-setup:connect'>连接与服务器…</a>") }
+        let actionHTML = actions.isEmpty ? "" : "<p class='actions'>\(actions.joined(separator: " "))</p>"
         let html = """
         <!doctype html><meta charset="utf-8"><title>Ownward</title>
         <style>
-          :root { color-scheme: light dark; --bg: #f5f3ee; --fg: #1d232b; --dim: #6b7380; }
-          @media (prefers-color-scheme: dark) { :root { --bg: #0c1118; --fg: #e6e9ee; --dim: #8a93a0; } }
+          :root { color-scheme: light dark; --bg: #f5f3ee; --fg: #1d232b; --dim: #6b7380; --bd: #d6d1c7; --btn: #ffffff; }
+          @media (prefers-color-scheme: dark) { :root { --bg: #0c1118; --fg: #e6e9ee; --dim: #8a93a0; --bd: #30343a; --btn: #1a1c20; } }
           html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; }
-          main { height: 100%; display: grid; place-content: center; text-align: center; gap: 6px; padding: 0 24px; }
+          main { height: 100%; display: grid; place-content: center; text-align: center; gap: 8px; padding: 0 28px; max-width: 460px; margin: 0 auto; }
           h1 { font-size: 17px; font-weight: 600; margin: 0; } p { margin: 0; color: var(--dim); }
           code { font: 12px ui-monospace, Menlo, monospace; }
+          .actions { margin-top: 8px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+          .btn { display: inline-block; padding: 5px 14px; border-radius: 7px; border: 1px solid var(--bd); background: var(--btn); color: var(--fg); text-decoration: none; font-size: 13px; }
         </style>
         <main><h1>\(esc(title))</h1><p>\(esc(detail))</p>
         \(progress ? "<p><progress aria-label='初始化进度'></progress></p>" : "")
-        \(retry ? "<p><a href='ownward-setup:retry'>重试</a></p>" : "")
+        \(actionHTML)
         </main>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -386,18 +548,29 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
     private func stopRetry() { retryTimer?.invalidate(); retryTimer = nil }
 
     private var mayReconnect: Bool {
-        retryTimer != nil && !(DesktopSetup.isLocal && DesktopSetup.shared.holdsWorkbench)
+        if DesktopSetup.isLocal && DesktopSetup.shared.holdsWorkbench { return false }
+        if ConnectionManager.shared.isRemote, case .ok = ConnectionManager.shared.authState { return retryTimer != nil || !isPageReady }
+        return retryTimer != nil
     }
 
     private func probe() {
         guard mayReconnect else { return }
-        var req = URLRequest(url: Config.url("/api/state"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        let snap = ConnectionEndpointBox.shared.current()
+        var req = URLRequest(url: snap.url("/api/state"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         req.httpMethod = "GET"
+        if let tok = snap.token, !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
         URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
-            guard let code = (resp as? HTTPURLResponse)?.statusCode, code < 500, let self else { return }
+            guard let code = (resp as? HTTPURLResponse)?.statusCode, let self else { return }
             DispatchQueue.main.async { [self] in
                 MainActor.assumeIsolated {
-                    guard self.mayReconnect else { return }
+                    if code == 401 || code == 429 {
+                        self.stopRetry()
+                        ConnectionManager.shared.reportAuthFailure(statusCode: code)
+                        return
+                    }
+                    guard (200..<400).contains(code), self.mayReconnect else { return }
                     self.stopRetry()
                     self.load(self.pendingURL ?? Config.base)
                 }
@@ -477,28 +650,115 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
 // MARK: - 应用
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     static var shared: AppDelegate!
     private var windows: [BrowserWindowController] = []
     private var petManager: OwnwardPetManager?
+    private var notificationManager: DesktopNotificationManager?
     private var petMenuItem: NSMenuItem?
     private var updateMenuItem: NSMenuItem?
+    private var connectionMenuItem: NSMenuItem?
+    private var runtimeStarted = false
+    private var activeConnectionKey = ""
+
+    private func currentConnectionKey() -> String {
+        let cm = ConnectionManager.shared
+        return "\(cm.mode.rawValue)|\(cm.baseURL.absoluteString)|\(cm.activeProfile?.id ?? "")"
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = ConnectionManager.shared   // 尽早初始化全局端点快照（兼容 --url / 迁移旧配置）
         NSApp.mainMenu = buildMenu()
         if Snapshot.requested { Snapshot.run(self); return }
+        ConnectionManager.shared.startNetworkMonitoring()
         NotificationCenter.default.addObserver(self, selector: #selector(syncUpdateMenu), name: DesktopUpdater.stateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleConnectionStateChanged), name: ConnectionManager.stateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(syncConnectionAccessUI), name: DesktopSetup.updated, object: nil)
+
+        // 尽早挂上 UNUserNotificationCenterDelegate，确保冷启动或窗口全关时点击系统通知不丢 didReceive 回调
+        let nm = DesktopNotificationManager()
+        nm.onOpenTarget = { [weak self] target in self?.openTarget(target) }
+        nm.onAuthorizationChanged = { [weak self] granted in self?.petManager?.setNativeNotifyReady(granted) }
+        notificationManager = nm
+        nm.start()
+
+        startWorkbenchRuntime()
+    }
+
+    private func startWorkbenchRuntime() {
+        guard !runtimeStarted else { return }
+        runtimeStarted = true
+        activeConnectionKey = currentConnectionKey()
+
         openMainWindow()
         let pm = OwnwardPetManager()
         pm.onOpenRoute = { [weak self] path in self?.openRoute(path) }
+        pm.onFeedData = { [weak self] data in self?.notificationManager?.handleFeedEvent(data) }
         pm.onEnabledChanged = { [weak self] on in self?.petMenuItem?.state = on ? .on : .off }
         pm.onCheckUpdate = { [weak self] in self?.handleMenuUpdateAction() }
+        pm.onOpenConnectionSettings = { [weak self] in self?.openConnectionSettings(nil) }
         pm.start()
         petManager = pm
+        notificationManager?.refreshAuthorization()
+        notificationManager?.flushPendingTargetIfAny()
         petMenuItem?.state = pm.isPetEnabled ? .on : .off
         syncUpdateMenu()
+        syncConnectionAccessUI()
         DesktopUpdater.shared.startBackgroundMonitoring()
         NSApp.activate()
+    }
+
+    @objc func openConnectionSettings(_ sender: Any?) {
+        guard ConnectionManager.shared.canConnectRemote else { return }
+        ConnectPanelController.shared.presentSettings()
+    }
+
+    @objc private func syncConnectionAccessUI() {
+        connectionMenuItem?.isEnabled = ConnectionManager.shared.canConnectRemote
+        petManager?.refreshConnectionMenu()
+        ConnectPanelController.shared.refreshLocalInstallGate()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(openConnectionSettings(_:)) {
+            return ConnectionManager.shared.canConnectRemote
+        }
+        if menuItem.action == #selector(checkForUpdates(_:)) {
+            switch DesktopUpdater.shared.phase {
+            case .checking, .installing: return false
+            default: return true
+            }
+        }
+        return true
+    }
+
+    @objc private func handleConnectionStateChanged() {
+        notificationManager?.syncEffectiveAuthorization()
+        guard runtimeStarted else { return }
+        let nextKey = currentConnectionKey()
+        if nextKey != activeConnectionKey {
+            activeConnectionKey = nextKey
+            let previousFrame = windows.first?.window?.frame
+            let oldWindows = windows
+            windows.removeAll()
+            for wc in oldWindows {
+                wc.onClose = nil
+                wc.close()
+            }
+            let fresh = openMainWindow()
+            if let previousFrame {
+                fresh.window?.setFrame(previousFrame, display: true)
+            }
+            petManager?.reconnectForConnectionChange()
+        } else {
+            // 仅通知开关等轻量配置变更，通知前端刷新桌面状态并更新托盘菜单
+            petManager?.refreshConnectionMenu()
+            NotificationCenter.default.post(name: DesktopUpdater.stateChanged, object: DesktopUpdater.shared)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        notificationManager?.refreshAuthorization()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -506,35 +766,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petManager?.stop()
     }
 
-    /// 支持 ownward:// 深链落地到主窗口
+    /// 支持 ownward:// 深链落地到主窗口（统一走 NotificationRouteResolver，覆盖 item / decision / assistant / room / today / 各 tab）
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let u = urls.first else { return }
-        if u.scheme?.lowercased() == "ownward" {
-            let comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
-            if let path = comps?.queryItems?.first(where: { $0.name == "path" })?.value, !path.isEmpty {
-                openRoute(path)
-                return
-            }
-            let host = u.host ?? "work"
-            let query = comps?.percentEncodedQuery.map { "?\($0)" } ?? ""
-            if host == "work" || host == "today" || host == "roles" || host == "notes" || host == "settings" {
-                let extra = comps?.queryItems?.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&") ?? ""
-                openRoute("/?tab=\(host)" + (extra.isEmpty ? "" : "&\(extra)"))
-            } else {
-                openRoute("/\(query)")
-            }
+        if let route = NotificationRouteResolver.routeFromAppLink(u) {
+            openRoute(route)
         }
     }
 
-    /// 站内跳转落地：有已开窗口则直接 SPA 路由切过去并前置，窗口都关了则新开并直达该地址
+    func openTarget(_ target: NotificationNavigationTarget) {
+        switch target {
+        case .route(let path):
+            openRoute(path)
+        case .external(let url):
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// 站内跳转落地：覆盖应用在前台、后台、隐藏、最小化或所有窗口已关闭需重建的场景，拉起窗口并精准切到具体会话/事卡
     func openRoute(_ path: String) {
+        NSApp.unhide(nil)
         if let wc = windows.first {
+            if wc.window?.isMiniaturized == true {
+                wc.window?.deminiaturize(nil)
+            }
             wc.showWindow(nil)
-            wc.window?.deminiaturize(nil)
+            wc.window?.makeKeyAndOrderFront(nil)
             wc.route(path)
         } else {
-            _ = openWindow(configuration: Web.configuration(logger: nil), url: Config.url(path), autosave: true)
+            let wc = openWindow(configuration: Web.configuration(logger: nil), url: Config.url(path), autosave: true)
+            wc.window?.makeKeyAndOrderFront(nil)
         }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate()
     }
 
@@ -630,11 +893,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func showAbout(_ sender: Any?) {
+        let cm = ConnectionManager.shared
+        let connLine = cm.isRemote
+            ? "模式：远程客户端（\(cm.serverLabel)）\n连接 \(Config.base.absoluteString)"
+            : "模式：本机模式\n连接 \(Config.base.absoluteString)"
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Ownward",
             .applicationVersion: Config.version,
             .version: Config.build,
-            .credits: NSAttributedString(string: "连接 \(Config.base.absoluteString)\n© \(Calendar.current.component(.year, from: Date())) Tis Wu. All rights reserved.",
+            .credits: NSAttributedString(string: "\(connLine)\n© \(Calendar.current.component(.year, from: Date())) Tis Wu. All rights reserved.",
                                          attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]),
         ])
     }
@@ -653,10 +920,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let updateItem = item("检查更新…", #selector(checkForUpdates(_:)), target: self)
         updateMenuItem = updateItem
+        let connItem = item("连接与服务器…", #selector(openConnectionSettings(_:)), ",", [.command, .shift], target: self)
+        connItem.isEnabled = ConnectionManager.shared.canConnectRemote
+        connectionMenuItem = connItem
         let app = sub("Ownward", [
             item("关于 Ownward", #selector(showAbout(_:)), target: self),
             updateItem,
             .separator(),
+            connItem,
             item("设置…", #selector(BrowserWindowController.openSettings(_:)), ","),
             .separator(),
             item("隐藏 Ownward", #selector(NSApplication.hide(_:)), "h"),

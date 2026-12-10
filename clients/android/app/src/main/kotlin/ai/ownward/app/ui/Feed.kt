@@ -54,11 +54,77 @@ fun foldToolRuns(msgs: List<DevMsg>, minRun: Int = 3): List<FeedItem> {
  *  它不是过程也不是工具行：不进折叠组，单独画成一条分隔线（web 的 handoff-divider 同款） */
 fun DevMsg.isRoleNotice() = role == "system" && name == "role"
 
-/** ⚠️ 出错 / ⛔ 已拒绝：服务端用这两个前缀标失败的工具行（agent-session.ts、runner-consumer.ts） */
-fun DevMsg.isToolError() = name?.let { it.startsWith("⚠️") || it.startsWith("⛔") } == true
+/** 失败工具组展开时的原序分区：所有错误行直接原位露出，周围 ≥ minFoldRun 条非错误记录折成可点展开的段（规则 12） */
+sealed interface ErrorGroupChunk {
+    val offset: Int
+    data class Item(override val offset: Int, val msg: DevMsg) : ErrorGroupChunk
+    data class Collapsed(override val offset: Int, val msgs: List<DevMsg>, val position: String) : ErrorGroupChunk
+}
 
-/** 显示用的工具名：空名一律当 "tool"，口径必须和 web/feed.js 的 `m.name || "tool"` 一字不差 */
+data class ToolGroupCount(val count: Int, val hasCallIds: Boolean)
+
+/** 失败的工具行：优先认结构化 outcome（error / partial / denied），无 outcome 的旧日志退回 ⚠️ / ⛔ 前缀 */
+fun DevMsg.isToolError(): Boolean =
+    outcome == "error" || outcome == "partial" || outcome == "denied" ||
+        (outcome.isNullOrEmpty() && name?.let { it.startsWith("⚠️") || it.startsWith("⛔") } == true)
+
+/** 显示用的工具名：空名一律当 "tool"，口径必须和 web/src/conversation/fold.ts 一致 */
 fun DevMsg.toolLabel() = name?.takeIf { it.isNotBlank() } ?: "tool"
+
+/** 展示用规范工具名：优先 toolName，否则去掉 ⚠️ / ⛔ 前缀，空名退回 "tool" */
+fun DevMsg.toolDisplayName(): String {
+    val tn = toolName?.trim().orEmpty()
+    if (tn.isNotEmpty()) return tn
+    val cleaned = name.orEmpty().replace(Regex("^(⚠️|⛔)\\s*"), "").trim()
+    return cleaned.ifEmpty { toolLabel() }
+}
+
+/** 统计一组工具消息的调用数：有 callId 时按 callId 去重，无 callId 时按记录数计 */
+fun countToolGroup(msgs: List<DevMsg>): ToolGroupCount {
+    var hasCallIds = false
+    val seen = LinkedHashSet<String>()
+    var unkeyed = 0
+    for (m in msgs) {
+        val id = m.callId?.trim().orEmpty()
+        if (id.isNotEmpty()) {
+            hasCallIds = true
+            seen.add(id)
+        } else {
+            unkeyed++
+        }
+    }
+    return ToolGroupCount(if (hasCallIds) seen.size + unkeyed else msgs.size, hasCallIds)
+}
+
+fun partitionErrorGroup(msgs: List<DevMsg>, minFoldRun: Int = 3): List<ErrorGroupChunk> {
+    val errIndices = msgs.indices.filter { msgs[it].isToolError() }
+    if (errIndices.isEmpty()) return msgs.mapIndexed { idx, m -> ErrorGroupChunk.Item(idx, m) }
+    val firstErr = errIndices.first()
+    val lastErr = errIndices.last()
+    val out = ArrayList<ErrorGroupChunk>()
+    var i = 0
+    while (i < msgs.size) {
+        if (msgs[i].isToolError()) {
+            out.add(ErrorGroupChunk.Item(i, msgs[i]))
+            i++
+            continue
+        }
+        var j = i + 1
+        while (j < msgs.size && !msgs[j].isToolError()) j++
+        if (j - i >= minFoldRun) {
+            val pos = when {
+                j <= firstErr -> "before"
+                i > lastErr -> "after"
+                else -> "between"
+            }
+            out.add(ErrorGroupChunk.Collapsed(i, msgs.subList(i, j).toList(), pos))
+        } else {
+            for (k in i until j) out.add(ErrorGroupChunk.Item(k, msgs[k]))
+        }
+        i = j
+    }
+    return out
+}
 
 /**
  * 折叠组收起时的副标题。
@@ -70,9 +136,16 @@ fun toolRunSubtitle(msgs: List<DevMsg>, live: Boolean): String {
         val last = msgs.last()
         return "${last.toolLabel()} ${last.text.lineSequence().firstOrNull().orEmpty()}".trim()
     }
-    // 次数降序；并列时保持首次出现的顺序（sortedByDescending 是稳定排序，JS 的 Array#sort 同样稳定）
-    val kinds = msgs.filterNot { it.isToolError() }.groupingBy { it.toolLabel() }.eachCount()
-        .entries.sortedByDescending { it.value }
+    val counts = LinkedHashMap<String, Int>()
+    val seenCallIds = HashSet<String>()
+    for (m in msgs) {
+        if (m.isToolError()) continue
+        val cid = m.callId?.trim().orEmpty()
+        if (cid.isNotEmpty() && !seenCallIds.add(cid)) continue
+        val label = m.toolName?.trim()?.takeIf { it.isNotEmpty() } ?: m.toolLabel()
+        counts[label] = (counts[label] ?: 0) + 1
+    }
+    val kinds = counts.entries.sortedByDescending { it.value }
     return kinds.take(3).joinToString(" · ") { if (it.value > 1) "${it.key} ×${it.value}" else it.key } +
         if (kinds.size > 3) " …" else ""
 }

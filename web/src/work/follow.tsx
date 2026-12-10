@@ -20,17 +20,23 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
   const key = useRef(resetKey); key.current = resetKey;
   /** 程序自己滚到的位置：浏览器随后补发的 scroll 事件不算「人选的位置」，不写 memory */
   const programmatic = useRef<number | null>(null);
+  /** 手指触摸 / 指针拖拽中绝不程序抢滚底（移动端流式输出期间防跟手对抗） */
+  const interacting = useRef(false);
+  /** 记录上一次视口高度：软键盘或请求坞收起导致 clientHeight 变大时，不能把原本上翻阅读的状态误判回「在底部」 */
+  const lastClientH = useRef(0);
+  const recentResize = useRef(0);
   const place = (el: HTMLDivElement, top: number) => { el.scrollTop = top; programmatic.current = el.scrollTop; };
   const [away, setAway] = useState(false);
-  const measure = () => {
+  const measure = (allowRearm = true) => {
     const el = ref.current; if (!el) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    atBottom.current = gap < NEAR;
+    const near = gap < NEAR;
+    if (allowRearm || !near) atBottom.current = near;
     const far = gap > Math.max(el.clientHeight, NEAR);
     setAway((a) => (a === far ? a : far));
   };
-  const toBottom = () => { const el = ref.current; atBottom.current = true; setAway(false); if (el) { el.scrollTop = el.scrollHeight; programmatic.current = null; memory?.set(key.current, el.scrollTop); } };
-  const toTop = () => { const el = ref.current; if (el) { el.scrollTop = 0; programmatic.current = null; memory?.set(key.current, 0); measure(); } };
+  const toBottom = () => { const el = ref.current; atBottom.current = true; setAway(false); if (el) { el.scrollTop = el.scrollHeight; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, el.scrollTop); } };
+  const toTop = () => { const el = ref.current; if (el) { el.scrollTop = 0; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, 0); measure(); } };
   useLayoutEffect(() => {
     const el = ref.current;
     if (seen.current !== resetKey) {
@@ -38,25 +44,66 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
       const saved = memory?.get(resetKey);
       if (saved !== null && saved !== undefined && el) {
         // 回到人上次读到的地方：这是明确位置，不再被首开 anchor（最后一条答复 / 汇报卡）盖掉
-        place(el, saved); anchored.current = true; measure();
+        place(el, saved); anchored.current = true; lastClientH.current = el.clientHeight; measure();
       } else if (el) {
         // 首开（没有记住的位置）直接贴底；不写 memory——那不是人选的阅读位置，别让下次误当成它
+        atBottom.current = true;
         place(el, el.scrollHeight);
+        lastClientH.current = el.clientHeight;
       }
     }
     if (!el) return;
     if (anchor && !anchored.current) {
       const target = anchor(el);
-      if (target) { anchored.current = true; target.scrollIntoView?.({ block }); measure(); return; }
+      if (target) {
+        anchored.current = true;
+        target.scrollIntoView?.({ block });
+        programmatic.current = el.scrollTop;
+        lastClientH.current = el.clientHeight;
+        measure();
+        return;
+      }
     }
-    if (atBottom.current) place(el, el.scrollHeight);
+    if (atBottom.current && !interacting.current) place(el, el.scrollHeight);
+    lastClientH.current = el.clientHeight;
   }, [dep, resetKey]);
-  // 内容在渲染之后还会长（汇报卡的仓库行、图片载入）：人在底部时跟着贴底，不然最后一行被输入框挡住
+  // 触摸 / 指针拖拽跟踪：手指按住上滑期间绝不触发自动滚底
+  useEffect(() => {
+    const el = ref.current; if (!el) return;
+    const start = () => { interacting.current = true; recentResize.current = 0; };
+    const clearGuard = () => { recentResize.current = 0; };
+    const end = () => { if (!interacting.current) return; interacting.current = false; measure(); };
+    el.addEventListener("touchstart", start, { passive: true });
+    el.addEventListener("pointerdown", start, { passive: true });
+    el.addEventListener("wheel", clearGuard, { passive: true });
+    addEventListener("touchend", end, { passive: true });
+    addEventListener("touchcancel", end, { passive: true });
+    addEventListener("pointerup", end, { passive: true });
+    addEventListener("pointercancel", end, { passive: true });
+    return () => {
+      el.removeEventListener("touchstart", start);
+      el.removeEventListener("pointerdown", start);
+      el.removeEventListener("wheel", clearGuard);
+      removeEventListener("touchend", end);
+      removeEventListener("touchcancel", end);
+      removeEventListener("pointerup", end);
+      removeEventListener("pointercancel", end);
+    };
+  }, []);
+  // 内容在渲染之后还会长（汇报卡的仓库行、图片载入）：人在底部且未按住拖动时跟着贴底，不然最后一行被输入框挡住
   useEffect(() => {
     const el = ref.current, col = el?.firstElementChild;
     if (!el || !col || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => { if (atBottom.current) el.scrollTop = el.scrollHeight; });
+    const ro = new ResizeObserver(() => {
+      const resized = lastClientH.current > 0 && Math.abs(el.clientHeight - lastClientH.current) > 1;
+      if (resized) {
+        lastClientH.current = el.clientHeight;
+        if (!atBottom.current && !interacting.current) recentResize.current = Date.now() + 300;
+      }
+      if (atBottom.current && !interacting.current) place(el, el.scrollHeight);
+    });
     ro.observe(col);
+    ro.observe(el);
     return () => ro.disconnect();
   }, []);
   // End / Home（shortcuts.ts）
@@ -67,11 +114,24 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
     return () => el.removeEventListener(JUMP_EVENT, on);
   }, []);
   const onScroll = () => {
-    measure();
     const el = ref.current; if (!el) return;
     const at = programmatic.current;
     programmatic.current = null;
-    if (at !== null && Math.abs(el.scrollTop - at) < 1) return;   // 这是上面 place() 自己滚出来的，不是人选的
+    if (at !== null && Math.abs(el.scrollTop - at) < 1) {
+      // 这是上面 place() 自己滚出来的，不是人选的
+      lastClientH.current = el.clientHeight;
+      measure(false);
+      return;
+    }
+    // 软键盘/请求坞开合引发容器高度变化且非用户手势：不把原本上翻阅读态误重设为贴底
+    const resized = (lastClientH.current > 0 && Math.abs(el.clientHeight - lastClientH.current) > 1)
+      || Date.now() < recentResize.current;
+    lastClientH.current = el.clientHeight;
+    if (resized && !interacting.current && !atBottom.current) {
+      measure(false);
+      return;
+    }
+    measure();
     memory?.set(key.current, el.scrollTop);
   };
   return { ref, onScroll, away, toBottom };

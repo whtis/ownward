@@ -103,22 +103,39 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
   const askAbortLoop = text.includes("ASK_PERM_ABORT_LOOP") || (abortLoopSession === sessionId && text.includes("【系统提示】"));
   const askAbortCmd = text.includes("ASK_PERM_ABORT_CMD");
   const askAbortExtMcp = text.includes("ASK_PERM_ABORT_EXT_MCP");
-  const askPerm = text.includes("ASK_PERM_CMD") || text.includes("ASK_PERM_EXT_MCP") || askAbortCmd || askAbortExtMcp || askAbortLoop;
+  const askLazyOwnwardMcp = text.includes("ASK_PERM_LAZY_OWNWARD_MCP");
+  const askLazyUnnamedMcp = text.includes("ASK_PERM_LAZY_OWNWARD_UNNAMED");
+  const askLazyExtMcp = text.includes("ASK_PERM_LAZY_EXT_MCP");
+  const askPerm = text.includes("ASK_PERM_CMD") || text.includes("ASK_PERM_EXT_MCP") || askAbortCmd || askAbortExtMcp || askAbortLoop || askLazyOwnwardMcp || askLazyUnnamedMcp || askLazyExtMcp;
   if (text.includes("ASK_PERM_ABORT_LOOP")) abortLoopSession = sessionId;
 
   if (askPerm && !skipPerms) {
     const extMcp = text.includes("ASK_PERM_EXT_MCP") || askAbortExtMcp;
     const abortOnDeny = askAbortCmd || askAbortExtMcp || askAbortLoop;
     const cmd = text.includes("VERIFY_PASS") ? "bun test src/a.test.ts" : "git push origin main";
-    const toolName = extMcp ? "mcp_agy-fast_fast_batch_search" : "run_command";
-    const toolKind = extMcp ? "other" : "execute";
-    const toolArgs = extMcp ? { queries: [{ type: "glob", pattern: "*" }], toolSummary: "Search" } : { CommandLine: cmd };
+    const toolName = askLazyUnnamedMcp
+      ? undefined
+      : (askLazyOwnwardMcp || askLazyExtMcp)
+        ? "call_mcp_tool"
+        : extMcp ? "mcp_agy-fast_fast_batch_search" : "run_command";
+    // 真实 agy ACP 在懒加载 call_mcp_tool 时会携带 kind="execute"
+    const toolKind = (askLazyOwnwardMcp || askLazyUnnamedMcp || askLazyExtMcp) ? "execute" : extMcp ? "other" : "execute";
+    const toolArgs = (askLazyOwnwardMcp || askLazyUnnamedMcp)
+      ? { ServerName: "ownward", ToolName: "dispatch_task", Arguments: { role: "owner-internal", instruction: "检查远程客户端方案" } }
+      : askLazyExtMcp
+        ? { ServerName: "agy-fast_fast", ToolName: "batch_search", Arguments: { queries: [{ type: "glob", pattern: "*" }] } }
+        : extMcp ? { queries: [{ type: "glob", pattern: "*" }], toolSummary: "Search" } : { CommandLine: cmd };
     const seq = ++permCounter;
     const rpcId = String(seq);
     const callId = `call_${seq}`;
     send({
       jsonrpc: "2.0", method: "session/update",
-      params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: callId, name: toolName, kind: toolKind, status: "pending", args: toolArgs } },
+      params: {
+        sessionId,
+        update: askLazyUnnamedMcp
+          ? { sessionUpdate: "tool_call", toolCallId: callId, kind: toolKind, status: "pending", rawInput: toolArgs }
+          : { sessionUpdate: "tool_call", toolCallId: callId, name: toolName, kind: toolKind, status: "pending", args: toolArgs },
+      },
     });
     // 复刻真 agy acp：Server -> Client 请求的 id 为字符串 "1"、"2"...
     const decision = await new Promise<string>((resolve) => {
@@ -127,7 +144,9 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
         jsonrpc: "2.0", id: rpcId, method: "session/request_permission",
         params: {
           sessionId,
-          toolCall: { toolCallId: callId, name: toolName, kind: toolKind, args: toolArgs },
+          toolCall: askLazyUnnamedMcp
+            ? { toolCallId: callId, kind: toolKind }
+            : { toolCallId: callId, name: toolName, kind: toolKind, args: toolArgs },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "deny", name: "Deny", kind: "reject_once" },

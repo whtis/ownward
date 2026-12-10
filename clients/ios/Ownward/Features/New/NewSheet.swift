@@ -2,6 +2,8 @@
 // 工作页右上 ＋ 和侧边栏「派任务」进的是同一个 sheet。分组 / 排序 / 搜索在 UI/NewModel.swift（与 web new/contacts.ts 同一张表）。
 // 选主助手 / 角色 → 草稿态的一件事页（DraftView）；指定目录 → 现有派任务表单（RootView 分流）。
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 struct NewSheet: View {
     let client: OwnwardClient
@@ -93,6 +95,12 @@ struct DraftView: View {
     var openAssistant: () -> Void = {}
     let onSent: (WorkFocus) -> Void
     @State private var text = ""
+    @State private var pendingImages: [PendingImage] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var uploadScope: String?
+    @State private var pendingUploads: [AssistantUpload] = []
+    @State private var uploadingCount = 0
+    @State private var fileImporterPresented = false
     @State private var sending = false
     @State private var error: String?
     @State private var cid = mutationId()
@@ -113,7 +121,44 @@ struct DraftView: View {
         }
         .background(OW.bg)
         .safeAreaBar(edge: .bottom) {
-            PlainComposer(text: $text, placeholder: placeholder, busy: sending, focused: $focused) { Task { await send() } }
+            ComposerBar(
+                text: $text,
+                pendingImages: $pendingImages,
+                pickerItems: $pickerItems,
+                canSend: !sending,
+                busy: sending,
+                placeholder: placeholder,
+                onSend: { Task { await send() } },
+                pendingUploads: pendingUploads,
+                uploadingCount: uploadingCount,
+                onRemoveUpload: { name in removeUpload(name) },
+                onPickFiles: { fileImporterPresented = true },
+                focused: $focused
+            )
+        }
+        .onChange(of: pickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                let (imgs, failed) = await PendingImage.load(items)
+                withOWAnimation(.snappy) {
+                    pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
+                }
+                if failed > 0 {
+                    error = tr("部分图片读取失败或超过 5MB", "Some images failed to load or exceeded 5MB")
+                    Haptics.error()
+                }
+                pickerItems = []
+            }
+        }
+        .fileImporter(
+            isPresented: $fileImporterPresented,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): handlePickedFiles(urls)
+            case .failure(let err): error = err.localizedDescription; Haptics.error()
+            }
         }
         .toolbar(.hidden, for: .tabBar)
         .navigationTitle(tr("新的一件事", "New item")).navigationBarTitleDisplayMode(.inline)
@@ -133,9 +178,70 @@ struct DraftView: View {
         }
     }
 
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let sc = uploadScope ?? UploadLimits.newDraftScope()
+        uploadScope = sc
+        uploadingCount += urls.count
+        Task {
+            for url in urls {
+                if pendingUploads.count >= UploadLimits.maxFiles {
+                    error = tr("一次最多附带 \(String(UploadLimits.maxFiles)) 个文件", "Up to \(String(UploadLimits.maxFiles)) files per message")
+                    Haptics.error()
+                    uploadingCount = max(0, uploadingCount - 1)
+                    continue
+                }
+                let existingBytes = pendingUploads.reduce(Int64(0)) { $0 + $1.bytes }
+                switch await readFileForUpload(url: url, existingTotalBytes: existingBytes) {
+                case .fail(let msg):
+                    error = msg; Haptics.error()
+                case .ok(let name, let data):
+                    do {
+                        let res = try await client.uploadFile(scope: sc, name: name, data: data)
+                        withOWAnimation(.snappy) {
+                            pendingUploads.removeAll { $0.name == res.name }
+                            pendingUploads.append(AssistantUpload(name: res.name, bytes: res.bytes))
+                        }
+                    } catch {
+                        self.error = error.userMessage; Haptics.error()
+                    }
+                }
+                withOWAnimation(.snappy) {
+                    uploadingCount = max(0, uploadingCount - 1)
+                }
+            }
+        }
+    }
+
+    private func removeUpload(_ name: String) {
+        guard let sc = uploadScope else { return }
+        Task {
+            do {
+                let r = try await client.removeUpload(scope: sc, name: name)
+                if !r.ok {
+                    error = r.msg.isEmpty ? tr("移除失败", "Failed to remove") : r.msg
+                    Haptics.error()
+                    return
+                }
+                withOWAnimation(.snappy) { pendingUploads.removeAll { $0.name == name } }
+            } catch {
+                self.error = error.userMessage; Haptics.error()
+            }
+        }
+    }
+
     private func send() async {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !sending else { return }
+        let imgs = pendingImages.map(\.payload)
+        let sc = pendingUploads.isEmpty ? nil : uploadScope
+        guard (!t.isEmpty || !imgs.isEmpty || sc != nil), !sending, uploadingCount == 0 else { return }
+        if t.isEmpty {
+            error = sc != nil
+                ? tr("光有附件不知道要办什么：说一句话再发", "Add a short note with the files before sending")
+                : tr("光有图不知道要办什么：说一句话再发", "Add a short note with the image before sending")
+            Haptics.warning()
+            return
+        }
         sending = true; error = nil
         defer { sending = false }
         let sentAt = Int64(Date().timeIntervalSince1970 * 1000)
@@ -143,16 +249,16 @@ struct DraftView: View {
             let cardId: String?
             switch target {
             case .assistant:
-                let r = try await client.assistantSend(text: t, clientMutationId: cid)
+                let r = try await client.assistantSend(text: t, clientMutationId: cid, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
                 cardId = draftCardId(target, sendId: r.id, taskId: nil)
             case .role(let id, _, _, _):
-                let r = try await client.assistantDispatchRole(roleId: id, text: t)
+                let r = try await client.assistantDispatchRole(roleId: id, text: t, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没派出去", "Not dispatched") : r.msg) }
                 cardId = draftCardId(target, sendId: nil, taskId: r.taskId)
             }
             Haptics.success()
-            text = ""; cid = mutationId()
+            text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; cid = mutationId()
             onSent(cardId.map { .id($0) } ?? .newSince(sentAt))
         } catch {
             self.error = error.userMessage; Haptics.error()

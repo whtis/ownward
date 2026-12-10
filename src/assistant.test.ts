@@ -665,18 +665,32 @@ describe("一件事一张卡：线程根归一与续接协议", () => {
         "u-1", "a-1", "sh-routine-1", "sh-draft-1", "sh-old-err", "sh-main-1", "git-1", newAlert.id,
       ]);
 
-      // assistantState 投影自动隐藏两条历史常规定时播报，保留其余所有事卡与异常卡
+      // assistantState 投影自动隐藏两条历史常规定时播报，保留其余所有事卡与异常卡，并对历史 shift.status="alert" 剥离误标 error 与重复首行标题
       const st = assistantState(200, root);
       expect(st.messages.map((m) => m.id)).toEqual(["u-1", "a-1", "sh-old-err", "sh-main-1", "git-1", newAlert.id]);
       expect(st.messages.at(-1)).toMatchObject({
         id: newAlert.id,
+        text: "错误率突破 5%",
+        shift: { jobId: "probe", jobName: "线上探针", taskId: "20261205-err1", status: "alert" },
+      });
+      expect(st.messages.at(-1)?.error).toBeUndefined();
+
+      // 真正的 shift.status="error" 保留 error: true，同样剥离重复前缀标题行
+      const realErr = appendAssistantNotice("⚠️ 定时异常 · 线上探针\nCLI 连接超时", root, {
         error: true,
-        shift: { jobId: "probe", taskId: "20261205-err1", status: "alert" },
+        shift: { jobId: "probe", jobName: "线上探针", taskId: "20261205-err2", status: "error" },
+      });
+      const st2 = assistantState(200, root);
+      expect(st2.messages.at(-1)).toMatchObject({
+        id: realErr.id,
+        error: true,
+        text: "CLI 连接超时",
+        shift: { jobId: "probe", jobName: "线上探针", taskId: "20261205-err2", status: "error" },
       });
 
       // 过滤发生在 limit 裁剪之前：常规播报不挤占最近窗口名额
       expect(filterRoutineShiftNotices(lines).map((m) => m.id)).toEqual(["u-1", "a-1", "sh-old-err", "sh-main-1", "git-1"]);
-      expect(assistantState(4, root).messages.map((m) => m.id)).toEqual(["sh-old-err", "sh-main-1", "git-1", newAlert.id]);
+      expect(assistantState(4, root).messages.map((m) => m.id)).toEqual(["sh-main-1", "git-1", newAlert.id, realErr.id]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

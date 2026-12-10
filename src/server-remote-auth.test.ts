@@ -39,7 +39,10 @@ describe("listen=all remote authentication", () => {
       import { readFileSync } from "fs";
       import { join } from "path";
       import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
-      const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
+      // 显式在 IPv4 127.0.0.1 预占端口：macOS 下默认 Bun.serve({ port: 0 }) 绑定 IPv6 ::，
+      // 可能分配到已被其它本机进程占用的 IPv4 127.0.0.1 端口；随后 listen="all" 绑定 0.0.0.0:<port>
+      // 在 SO_REUSEADDR 下静默成功，fetch("http://127.0.0.1:<port>") 却被更具体的 127.0.0.1 监听者劫走。
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
       const port = reservation.port;
       reservation.stop(true);
       cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
@@ -64,8 +67,16 @@ describe("listen=all remote authentication", () => {
       ];
       const forcedAuth = [];
       for (const headers of proxyHeaders) forcedAuth.push(await call(headers));
+      const callback = "/api/plugins/oauth/callback?state=test-state&code=test-code";
+      const html = { host: "remote.example", accept: "text/html" };
+      const landing = await fetch(base + callback, { headers: html });
+      const landingBody = await landing.text();
       for (let i = 0; i < 40; i++) await call({ "x-forwarded-for": "malformed, 198.51.100.1", authorization: "Bearer wrong" });
       const result = {
+        callbackLanding: [landing.status, landing.headers.get("cache-control"), landing.headers.get("referrer-policy")],
+        staticLanding: landingBody.includes("location.replace(next.href)") && !landingBody.includes("test-code"),
+        callbackWithoutSession: await call(html, callback + "&ownward_resume=1"),
+        callbackWithSession: await call({ ...html, cookie: "ownward_token=" + token }, callback + "&ownward_resume=1"),
         local: await call(),
         localBadOrigin: await call({ origin: "https://attacker.example" }, "/api/config/validate", "POST"),
         localGoodOrigin: await call({ origin: "http://127.0.0.1:" + server.port }, "/api/config/validate", "POST"),
@@ -84,7 +95,7 @@ describe("listen=all remote authentication", () => {
       process.exit(0);
     `;
     const proc = Bun.spawn([process.execPath, "-e", script], {
-      env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot }, stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot, OWNWARD_CONFIG_ROOT: dataRoot }, stdout: "pipe", stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
@@ -92,6 +103,10 @@ describe("listen=all remote authentication", () => {
     try {
       expect(exitCode, stderr).toBe(0);
       expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
+        callbackLanding: [200, "no-store", "no-referrer"],
+        staticLanding: true,
+        callbackWithoutSession: 401,
+        callbackWithSession: 400, // 测试 state 不存在，已到达受保护的 OAuth 回调处理器
         local: 200,
         localBadOrigin: 403,
         localGoodOrigin: 400,
@@ -180,7 +195,7 @@ describe("listen=all remote authentication", () => {
       import { mkdirSync, readFileSync, writeFileSync } from "fs";
       import { join } from "path";
       import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
-      const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
       const port = reservation.port;
       reservation.stop(true);
       cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
@@ -253,5 +268,113 @@ describe("listen=all remote authentication", () => {
         stale: "409", preserved: true, bearerReset: "200", curlAssistantControl: "403:HUMAN_ONLY",
       });
     } finally { rmSync(dataRoot, { recursive: true, force: true }); }
+  });
+
+  test("POST /api/auth/session 与 /api/auth/logout：Bearer 换双 HttpOnly cookie、尊重 X-Forwarded-Proto、不泄本机令牌", async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), "ownward-auth-session-"));
+    const script = `
+      import { readFileSync } from "fs";
+      import { join } from "path";
+      import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = reservation.port;
+      reservation.stop(true);
+      cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
+      cfg.verticals = { ...(cfg.verticals || {}), dev: { enabled: false }, strategy: { enabled: false }, externalPaths: [] };
+      const { startServer } = await import(${JSON.stringify(join(import.meta.dir, "server.ts"))});
+      const server = startServer(), base = "http://127.0.0.1:" + server.port;
+      const token = readFileSync(join(process.env.OWNWARD_DATA_ROOT, "secrets/api-token.txt"), "utf8").trim();
+      const post = (path, headers = {}) => fetch(base + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: "{}",
+      });
+      try {
+        const remoteNoAuth = await post("/api/auth/session", { "x-forwarded-for": "203.0.113.10" });
+        const remoteWrong = await post("/api/auth/session", { "x-forwarded-for": "203.0.113.10", authorization: "Bearer wrong" });
+        const remoteOkHttp = await post("/api/auth/session", { "x-forwarded-for": "203.0.113.10", authorization: "Bearer " + token });
+        const httpCookies = remoteOkHttp.headers.getSetCookie();
+        const httpBody = await remoteOkHttp.json();
+
+        const remoteOkHttps = await post("/api/auth/session", {
+          "x-forwarded-for": "203.0.113.10",
+          "x-forwarded-proto": "https",
+          authorization: "Bearer " + token,
+        });
+        const httpsCookies = remoteOkHttps.headers.getSetCookie();
+
+        // 拿到的 cookie 直接访问远端受保护 API（不再带 Bearer）
+        const cookieHeader = httpCookies.map((c) => c.split(";")[0]).join("; ");
+        const stateWithCookie = await fetch(base + "/api/state", {
+          headers: { "x-forwarded-for": "203.0.113.10", cookie: cookieHeader },
+        });
+        const stateBody = await stateWithCookie.json();
+
+        // 本机直连未带 Bearer 不应下发 ownward_token cookie
+        const localNoBearer = await post("/api/auth/session");
+        const localCookies = localNoBearer.headers.getSetCookie();
+
+        // 登出：跨源 Origin 被拒；合法请求清双 cookie
+        const logoutCrossOrigin = await post("/api/auth/logout", {
+          "x-forwarded-for": "203.0.113.10",
+          origin: "https://evil.example",
+        });
+        const logoutOk = await post("/api/auth/logout", {
+          "x-forwarded-for": "203.0.113.10",
+          "x-forwarded-proto": "https",
+        });
+        const logoutCookies = logoutOk.headers.getSetCookie();
+
+        console.log(JSON.stringify({
+          remoteNoAuth: remoteNoAuth.status,
+          remoteWrong: remoteWrong.status,
+          remoteOkHttp: remoteOkHttp.status,
+          httpHasTokenCookie: httpCookies.some((c) => c.startsWith("ownward_token=" + token + ";") && c.includes("HttpOnly") && c.includes("SameSite=Strict") && !c.includes("Secure")),
+          httpHasUiCookie: httpCookies.some((c) => c.startsWith("ownward_ui_session=") && c.includes("HttpOnly") && c.includes("SameSite=Strict") && !c.includes("Secure")),
+          httpsAllSecure: httpsCookies.length === 2 && httpsCookies.every((c) => c.includes("Secure")),
+          httpBodyOk: httpBody.ok === true && httpBody.authRequired === true && httpBody.authenticated === true && typeof httpBody.hostName === "string" && httpBody.hostName.length > 0,
+          stateWithCookie: stateWithCookie.status,
+          stateHasHostName: typeof stateBody.hostName === "string" && stateBody.hostName.length > 0,
+          localNoTokenLeak: localNoBearer.status === 200 && localCookies.length === 0,
+          logoutCrossOrigin: logoutCrossOrigin.status,
+          logoutOk: logoutOk.status,
+          logoutClearsBoth: logoutCookies.some((c) => c.startsWith("ownward_token=;") && c.includes("Max-Age=0") && c.includes("Secure"))
+            && logoutCookies.some((c) => c.startsWith("ownward_ui_session=;") && c.includes("Max-Age=0") && c.includes("Secure")),
+        }));
+      } finally {
+        server.stop(true);
+      }
+      process.exit(0);
+    `;
+    const proc = Bun.spawn([process.execPath, "-e", script], {
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot, OWNWARD_CONFIG_ROOT: dataRoot },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    try {
+      expect(exitCode, stderr).toBe(0);
+      expect(JSON.parse(stdout.trim().split("\n").at(-1)!)).toEqual({
+        remoteNoAuth: 401,
+        remoteWrong: 401,
+        remoteOkHttp: 200,
+        httpHasTokenCookie: true,
+        httpHasUiCookie: true,
+        httpsAllSecure: true,
+        httpBodyOk: true,
+        stateWithCookie: 200,
+        stateHasHostName: true,
+        localNoTokenLeak: true,
+        logoutCrossOrigin: 403,
+        logoutOk: 200,
+        logoutClearsBoth: true,
+      });
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
   });
 });

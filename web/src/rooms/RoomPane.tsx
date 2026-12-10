@@ -2,18 +2,25 @@
 // 严格遵循 web/DESIGN.md：单行顶栏、Linear 式评论流（无气泡）、右侧黑板抽屉、底部暖色请求坞与 @角色 输入框。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
+import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { labsReady, roomsLabEnabled } from "../state/labs.ts";
+import { effectivePaneWidth } from "../state/panes.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { toast } from "../state/toast.ts";
-import { refreshWork, workItems } from "../state/work.ts";
+import { refreshRecent, refreshWork, workItems } from "../state/work.ts";
+import { archivedRecentLoaded, archiveMatters, loadArchivedIndex, refreshArchivedRecent } from "../role-workspace/store.ts";
 import { formatTime } from "../time.ts";
 import type { DecisionView } from "../types.ts";
 import { BackButton } from "../work/BackButton.tsx";
 import { DecisionKeys } from "../work/DecisionKeys.tsx";
 import { dockTitle } from "../work/decision-model.ts";
 import { Md } from "../work/bits.tsx";
+import { PinIcon } from "../work/gaps.tsx";
 import { roleColor } from "../work/list-model.ts";
+import { isPinned, loadListAux, togglePin } from "../work/task-actions.ts";
+import { formatRoomProgress, roomStatusLabel } from "./progress.ts";
 import {
   createRoomApi,
   deliverRoomApi,
@@ -48,13 +55,7 @@ function seatName(seat: RoomSeat): string {
 }
 
 function statusLabel(status: string): string {
-  if (status === "running") return t("进行中");
-  if (status === "ready_to_deliver") return t("待交付放行");
-  if (status === "waiting_human") return t("等你指示");
-  if (status === "halted") return t("已熔断");
-  if (status === "done") return t("已完成");
-  if (status === "paused") return t("已暂停");
-  return t("就绪");
+  return roomStatusLabel(status, t);
 }
 
 function stageGlyph(st: string): string {
@@ -254,6 +255,7 @@ function RoomView({ roomId }: { roomId: string }) {
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const load = async () => {
@@ -270,7 +272,7 @@ function RoomView({ roomId }: { roomId: string }) {
   // 借助 workItems SSE 帧实时联动刷新（不新增 SSE 事件名，零破坏移动端契约）
   const boardTick = workItems.value?.generatedAt || "";
   useEffect(() => { if (boardTick) void load(); }, [boardTick]);
-  const anySeatRunning = Boolean(data?.room.status === "running" || data?.room.participants.some((p) => p.status === "running"));
+  const anySeatRunning = Boolean(data?.room?.status === "running" || data?.room?.participants?.some((p) => p.status === "running"));
   useEffect(() => {
     if (!anySeatRunning) return;
     const timer = setInterval(() => {
@@ -289,6 +291,11 @@ function RoomView({ roomId }: { roomId: string }) {
     if (!res.ok) { toast(res.msg, "bad"); return; }
     setText("");
     setTargetSeat("");
+    void import("../work/unread-actions.ts").then((m) => m.clearManualUnreadGuard([`room:${roomId}`]), () => {});
+    if (data?.room.archived) {
+      void loadArchivedIndex(true);
+      if (archivedRecentLoaded.value) void refreshArchivedRecent(true);
+    }
     await load();
     void refreshWork();
     scrollRef.current?.scrollTo?.({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
@@ -354,6 +361,32 @@ function RoomView({ roomId }: { roomId: string }) {
     void refreshWork();
   };
 
+  const toggleRoomArchive = async (restore: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    const res = await archiveMatters([`room:${roomId}`], restore);
+    setBusy(false);
+    if (!res.ok) { toast(t(res.msg || (restore ? "没恢复成" : "没归档成")), "bad"); return; }
+    setSettingsOpen(false);
+    await load();
+    void Promise.all([refreshWork(), refreshRecent(true)]);
+    if (restore) {
+      toast(t("已恢复到工作中"));
+    } else {
+      const label = (data?.room.title || roomId).slice(0, 16);
+      toast(t("已归档「{0}」", label), "info", {
+        label: t("撤销"),
+        run: () => void archiveMatters([`room:${roomId}`], true).then(() => {
+          void load();
+          void Promise.all([refreshWork(), refreshRecent(true)]);
+          toast(t("已恢复到工作中"));
+        }),
+      });
+    }
+  };
+
+  useEffect(() => { afterFirstScreen(() => void loadListAux()); }, [roomId]);
+
   if (err && !data) {
     return (
       <section class="nx-item nx-empty">
@@ -386,10 +419,33 @@ function RoomView({ roomId }: { roomId: string }) {
   const canDeliver = !!devSeat?.taskId && capability.isGit && room.status !== "running" && room.status !== "done";
   const canStageDeliver = canDeliver && capability.hasStageShip && hasDeliverableCommits && dirtyCount === 0;
   const canPrDeliver = canDeliver && (hasDeliverableCommits || dirtyCount > 0);
-  const primaryInSubbar = !hasPendingDock && (
+  const primaryInSubbar = !room.archived && !hasPendingDock && (
     (canStageDeliver && (room.stage === "deliver" || room.status === "ready_to_deliver"))
     || (!capability.hasStageShip && canPrDeliver && (room.stage === "deliver" || room.status === "ready_to_deliver"))
   );
+  const roomArchivable = !room.archived
+    && !anySeatRunning
+    && decisions.length === 0
+    && room.status !== "running"
+    && room.status !== "ready_to_deliver"
+    && room.status !== "halted";
+  const roomArchiveWhy = roomArchivable
+    ? t("归档此会话，移出工作中（仍可搜回）")
+    : (anySeatRunning || room.status === "running"
+      ? t("进行中不可归档")
+      : room.status === "ready_to_deliver"
+        ? t("待交付放行，请先处理或标记完成")
+        : room.status === "halted"
+          ? t("协作室已熔断，请先处理或标记完成")
+          : t("有待处理请求，请先处理"));
+  const progress = formatRoomProgress({
+    status: room.status,
+    participantCount: room.participants.length,
+    autoHops: room.budget.autoHops,
+    maxAutoHops: room.budget.maxAutoHops,
+  }, t);
+
+  const roomPinned = isPinned("room", room.id);
 
   return (
     <section class="nx-rm-wrap" data-room-id={room.id}>
@@ -413,7 +469,46 @@ function RoomView({ roomId }: { roomId: string }) {
           })}
         </span>
         <span class="nx-spacer" />
-        <span class="mono nx-dim">{statusLabel(room.status)} · {room.budget.autoHops}/{room.budget.maxAutoHops}</span>
+        <span class="nx-rm-meta">{progress.summaryText}</span>
+        {progress.autoHopBadge && (
+          <span class="nx-chip mono nx-rm-hops" data-warn={progress.autoHopBadge.warn ? "true" : undefined} title={progress.autoHopBadge.title}>
+            {progress.autoHopBadge.text}
+          </span>
+        )}
+        <button
+          type="button"
+          class="nx-btn sm ghost nx-pin-btn"
+          data-act="room-pin"
+          data-pinned={roomPinned ? "true" : undefined}
+          aria-pressed={roomPinned}
+          onClick={() => void togglePin({ kind: "room", ref: room.id, project: room.project, title: room.title })}
+        >
+          <PinIcon class="nx-pin-btn-ic" filled={roomPinned} />
+          <span>{t(roomPinned ? "取消置顶" : "置顶")}</span>
+        </button>
+        {room.archived ? (
+          <button
+            type="button"
+            class="nx-btn sm primary nx-head-archive"
+            data-act="room-restore"
+            disabled={busy}
+            onClick={() => void toggleRoomArchive(true)}
+          >
+            <span>{t("恢复到工作中")}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            class="nx-btn sm ghost nx-head-archive"
+            data-act="room-archive"
+            disabled={busy || !roomArchivable}
+            title={roomArchiveWhy}
+            onClick={() => void toggleRoomArchive(false)}
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="2.6" rx="0.8" /><path d="M3.2 5.4v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.4M6.3 8.6h3.4" /></svg>
+            <span>{t("归档")}</span>
+          </button>
+        )}
         <button type="button" class="nx-btn sm ghost" data-act="toggle-board" aria-expanded={boardOpen} onClick={() => setBoardOpen((v) => !v)}>
           {t("黑板")}
         </button>
@@ -538,7 +633,9 @@ function RoomView({ roomId }: { roomId: string }) {
             </div>
           )}
           <div class="nx-rm-row">
-            <span class="nx-dim">{t("自动流转上限 {0} 跳 · QA 打回上限 {1} 轮", room.budget.maxAutoHops, room.budget.maxRejectLoops)}</span>
+            <span class="nx-dim">
+              {t("自动接力已用 {0}/{1} 次（仅计 Agent 自动交棒） · QA 打回 {2}/{3} 轮", room.budget.autoHops, room.budget.maxAutoHops, room.budget.rejectLoops, room.budget.maxRejectLoops)}
+            </span>
             <span class="nx-spacer" />
             <button
               type="button"
@@ -552,10 +649,9 @@ function RoomView({ roomId }: { roomId: string }) {
             <button
               type="button"
               class="nx-btn sm ghost"
-              onClick={async () => {
-                const res = await updateRoomSettingsApi(room.id, { archived: !room.archived });
-                if (res.ok) { toast(room.archived ? t("已恢复协作室") : t("已归档协作室"), "info"); void refreshWork(); navigate({ item: "assistant" }); }
-              }}
+              data-act="room-settings-archive"
+              disabled={busy || (!room.archived && (anySeatRunning || room.status === "running"))}
+              onClick={() => void toggleRoomArchive(Boolean(room.archived))}
             >
               {room.archived ? t("恢复协作室") : t("归档协作室")}
             </button>
@@ -563,7 +659,7 @@ function RoomView({ roomId }: { roomId: string }) {
         </div>
       )}
 
-      <div class="nx-rm-body">
+      <div ref={bodyRef} class="nx-rm-body" style={`--nx-room-board-w:${effectivePaneWidth("roomBoard")}px`}>
         <div class="nx-rm-main">
           <div class="nx-rm-scroll" ref={scrollRef}>
             <div class="nx-rm-inner">
@@ -643,6 +739,14 @@ function RoomView({ roomId }: { roomId: string }) {
           <RoomDecisionDock decisions={decisions} onDone={() => { void load(); void refreshWork(); }} />
 
           <div class="nx-rm-composer-wrap">
+            {room.archived && (
+              <div class="nx-rw-archived nx-rm-archived" role="status">
+                <span>{t("这个会话已归档：对话保留，有新活动会自动回到工作中")}</span>
+                <button type="button" class="nx-btn sm" data-act="room-banner-restore" disabled={busy} onClick={() => void toggleRoomArchive(true)}>
+                  {t("恢复到工作中")}
+                </button>
+              </div>
+            )}
             <div class="nx-rm-composer">
               <div class="nx-rm-mentions">
                 <span>{t("指定席位：")}</span>
@@ -678,7 +782,7 @@ function RoomView({ roomId }: { roomId: string }) {
               <div class="nx-rm-composer-ft">
                 <span>{t("支持直接写 @研发 / @验收 / @产品 或按需 @同范围角色名")}</span>
                 <span class="nx-spacer" />
-                <button type="button" class={`nx-btn sm${!hasPendingDock && !primaryInSubbar ? " primary" : ""}`} disabled={busy || !text.trim()} onClick={() => void send()}>
+                <button type="button" class={`nx-btn sm${!room.archived && !hasPendingDock && !primaryInSubbar ? " primary" : ""}`} disabled={busy || !text.trim()} onClick={() => void send()}>
                   {t("发送")}
                 </button>
               </div>
@@ -687,7 +791,18 @@ function RoomView({ roomId }: { roomId: string }) {
         </div>
 
         {boardOpen && (
-          <BlackboardDrawer detail={data} onClose={() => setBoardOpen(false)} onOpenTask={(tid) => navigate({ item: tid, turn: null })} />
+          <>
+            <SplitHandle
+              pane="roomBoard"
+              side="right"
+              label={t("调整协作黑板宽度")}
+              value={effectivePaneWidth("roomBoard")}
+              cssVar="--nx-room-board-w"
+              targetRef={bodyRef}
+              className="nx-split-hide-960"
+            />
+            <BlackboardDrawer detail={data} onClose={() => setBoardOpen(false)} onOpenTask={(tid) => navigate({ item: tid, turn: null })} />
+          </>
         )}
       </div>
     </section>

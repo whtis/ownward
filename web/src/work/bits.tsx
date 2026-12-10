@@ -1,7 +1,7 @@
 // 「工作」页几个处处用到的小件：头像、markdown 块、状态一句话、节点条、会话图片。
 // 放一起是因为它们没有自己的状态，拆成一堆文件反而难找。
 import { Fragment, type ComponentChildren } from "preact";
-import { mdHtml, safeTaskImageUrl, splitUserText } from "../conversation/md.ts";
+import { fileMeta, mdHtml, safeTaskImageUrl, splitUserText, type UserFileAttachment, type UserFileKind } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
 import type { WorkItem, WorkNode } from "../types.ts";
 import { avatarChar, roleColor, whoName, type StatusTone } from "./list-model.ts";
@@ -36,9 +36,63 @@ export function Md({ text, class: cls = "", dataClamp }: { text: string; class?:
   return <div class={`nx-md ${cls}`.trim()} data-clamp={dataClamp ? "true" : undefined} dangerouslySetInnerHTML={{ __html: mdHtml(text) }} />;
 }
 
-/** 用户 / 派发指令正文：拆出开头附件计数独立展示，正文按安全 Markdown 渲染；单句短消息保持紧凑无额外留白 */
+/** 克制的文件类型线框 SVG（1.5px 描边，不用 emoji，对齐 DESIGN.md §4 / §13） */
+function FileTypeIcon({ kind }: { kind: UserFileKind }) {
+  switch (kind) {
+    case "doc":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2.75h5.5L15.25 6.5v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3.75a1 1 0 0 1 1-1Z" /><path d="M11.5 2.75V6.5h3.75M7.5 10.5h5M7.5 13.5h3.5" /></svg>;
+    case "sheet":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.25" y="4.25" width="13.5" height="11.5" rx="1.5" /><path d="M3.25 8.25h13.5M8.25 8.25v7.5" /></svg>;
+    case "slide":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="9.5" rx="1.5" /><path d="M10 13.5v3M7 16.5h6" /></svg>;
+    case "code":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.25 6.5 3.75 10l3.5 3.5M12.75 6.5 16.25 10l-3.5 3.5M11.25 5.25 8.75 14.75" /></svg>;
+    case "archive":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4.5h12a1 1 0 0 1 1 1v2H3v-2a1 1 0 0 1 1-1ZM4.5 7.5h11v7.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V7.5ZM8.5 10.75h3" /></svg>;
+    case "image":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.25" y="4.25" width="13.5" height="11.5" rx="1.5" /><path d="M3.5 13.5 7.5 9.75l3 2.75 2-1.75 4 3.25" /><circle cx="7.25" cy="7.5" r=".75" fill="currentColor" stroke="none" /></svg>;
+    case "media":
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.25" y="4.25" width="13.5" height="11.5" rx="1.5" /><path d="M8.5 7.75 13.25 10 8.5 12.25V7.75Z" /></svg>;
+    default:
+      return <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 2.75h5.5L15.25 6.5v10a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V3.75a1 1 0 0 1 1-1Z" /><path d="M11.5 2.75V6.5h3.75" /></svg>;
+  }
+}
+
+export type FileCardItem = Pick<UserFileAttachment, "name" | "size" | "ext" | "kind"> & { path?: string };
+
+/** 结构化文件附件卡片列表：只展文件名、类型图标与弱化格式/大小，完整路径收在 hover tooltip */
+export function FileAttachmentCards({ files, containerClass = "nx-file-cards", itemClass = "nx-file-card", afterBody = false }: {
+  files: readonly FileCardItem[];
+  containerClass?: string;
+  itemClass?: string;
+  afterBody?: boolean;
+}) {
+  if (!files.length) return null;
+  return (
+    <div class={containerClass} data-after-body={afterBody ? "true" : undefined} aria-label={t("附件")}>
+      {files.map((f, i) => (
+        <div key={`${f.path || f.name}-${i}`} class={itemClass} data-kind={f.kind} title={f.path || f.name}>
+          <span class="nx-file-card-ico" aria-hidden="true"><FileTypeIcon kind={f.kind} /></span>
+          <span class="nx-file-card-meta">
+            <span class="nx-file-card-name">{f.name}</span>
+            <span class="nx-file-card-sub mono">{f.ext ? `${f.ext} · ${f.size}` : f.size}</span>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function uploadFileCards(uploads: readonly { name: string; bytes: number }[], formatSize: (bytes: number) => string): FileCardItem[] {
+  return uploads.map((f) => {
+    const { ext, kind } = fileMeta(f.name);
+    return { name: f.name, size: formatSize(f.bytes), ext, kind };
+  });
+}
+
+/** 用户 / 派发指令正文：拆出开头图片附件计数与末尾文件附件卡片独立展示，正文按安全 Markdown 渲染 */
 export function UserText({ text, clamp }: { text?: string; clamp?: boolean }) {
-  const { attachments, body } = splitUserText(text);
+  const { attachments, body, files } = splitUserText(text);
   const hasBody = body.trim().length > 0;
   return (
     <>
@@ -49,6 +103,7 @@ export function UserText({ text, clamp }: { text?: string; clamp?: boolean }) {
         </div>
       )}
       {hasBody ? <Md text={body} class="nx-doc nx-user-md" dataClamp={clamp} /> : null}
+      {files.length > 0 ? <FileAttachmentCards files={files} afterBody={hasBody} /> : null}
     </>
   );
 }

@@ -14,9 +14,9 @@ import { workItems } from "../state/work.ts";
 import type { SearchHit } from "../types.ts";
 import { paletteHooks, paletteOpen } from "./hotkey.ts";
 import { shortcutsOpen } from "../shortcuts.ts";
-import { filterLocal, highlight, localItems, mixResults, moveSel, noteItems, sessionItems, type PalItem } from "./model.ts";
+import { filterLocal, highlight, localItems, mixResults, moveSel, noteItems, sessionItems, shareItems, type PalItem } from "./model.ts";
 
-const GROUP: Record<PalItem["group"], string> = { page: "页面", setting: "设置项", action: "动作", item: "一件事", session: "会话", note: "笔记" };
+const GROUP: Record<PalItem["group"], string> = { page: "页面", setting: "设置项", action: "动作", item: "一件事", session: "会话", note: "笔记", share: "分享" };
 
 async function runAction(a: string) {
   if (a === "new") { paletteHooks.openNew(); return; }
@@ -47,17 +47,18 @@ export function Palette() {
   const local = useMemo(() => localItems({ sections: SETTINGS_SECTIONS, work: visibleWorkItems(workItems.value?.items), verticals: [], settings }, t), [workItems.value, settings, roomsOn]);
   const shown = mixResults(filterLocal(local, q), remote, q);
 
-  // 全文：≥2 字查派生索引（读库不开会话）+ 笔记，200ms 防抖；回包对不上当前查询就丢（打字快时旧回包别混进来）
+  // 全文：≥2 字查派生索引（读库不开会话）+ 笔记 + 分享，200ms 防抖；回包对不上当前查询就丢（打字快时旧回包别混进来）
   useEffect(() => {
     const s = q.trim().toLowerCase();
     if (s.length < 2 || remote.q === s) return;
     const timer = setTimeout(async () => {
-      const [ses, notes] = await Promise.all([
+      const [ses, notes, shares] = await Promise.all([
         getJSON<{ hits?: SearchHit[] }>(`/api/search?q=${encodeURIComponent(s)}&limit=30`).catch(() => null),
         getJSON<{ hits?: { path: string; name?: string; dir?: string }[] }>(`/api/vault/search?q=${encodeURIComponent(s)}&limit=20`).catch(() => null),
+        getJSON<{ shares?: { token: string; title: string; visibilityLabel?: string; summary?: string; source?: { roleName?: string } | null; expired?: boolean }[] }>(`/api/shares?q=${encodeURIComponent(s)}&includeExpired=1`).catch(() => null),
       ]);
       const root = String(daemonState.value?.vaultRoot || "");
-      setRemote({ q: s, items: [...sessionItems(ses?.hits || [], t), ...noteItems(notes?.hits || [], root)] });
+      setRemote({ q: s, items: [...sessionItems(ses?.hits || [], t), ...noteItems(notes?.hits || [], root), ...shareItems(shares?.shares || [], t)] });
     }, 200);
     return () => clearTimeout(timer);
   }, [q]);
@@ -77,7 +78,7 @@ export function Palette() {
     <div class="nx-pal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) paletteOpen.value = false; }}>
       <div class="nx-pal" role="dialog" aria-modal="true" aria-label={t("搜索与命令")}>
         <input ref={input} class="nx-pal-input" role="combobox" aria-expanded="true" aria-controls="nx-pal-list" aria-activedescendant={shown[cur] ? `nx-pal-${cur}` : undefined}
-          placeholder={t("搜页面、一件事、会话、笔记，或输入动作…")} value={q} spellcheck={false}
+          placeholder={t("搜页面、一件事、会话、笔记、分享，或输入动作…")} value={q} spellcheck={false}
           onInput={(e) => { setQ((e.currentTarget as HTMLInputElement).value); setSel(0); }} onKeyDown={onKey} />
         <div class="nx-pal-list" id="nx-pal-list" role="listbox" ref={list}>
           {shown.map((x, i) => (
@@ -89,7 +90,7 @@ export function Palette() {
             </button>
           ))}
           {!shown.length && <div class="nx-pal-empty">{searching ? t("正在搜索…") : t("没有匹配项")}</div>}
-          {shown.length > 0 && searching && <div class="nx-pal-empty">{t("正在搜会话与笔记…")}</div>}
+          {shown.length > 0 && searching && <div class="nx-pal-empty">{t("正在搜会话、笔记与分享…")}</div>}
         </div>
         <div class="nx-pal-foot nx-dim">↑↓ {t("选择")} · Enter {t("打开")} · Esc {t("关闭")}</div>
       </div>

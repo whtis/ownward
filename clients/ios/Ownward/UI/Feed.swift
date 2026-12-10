@@ -54,15 +54,86 @@ func foldToolRuns(_ msgs: [DevMsg], minRun: Int = 3) -> [FeedItem] {
     return out
 }
 
+enum ErrorGroupChunk: Equatable, Sendable {
+    case item(offset: Int, msg: DevMsg)
+    case collapsed(offset: Int, msgs: [DevMsg], position: String)
+
+    var offset: Int {
+        switch self {
+        case .item(let o, _): o
+        case .collapsed(let o, _, _): o
+        }
+    }
+}
+
+struct ToolGroupCount: Equatable, Sendable {
+    var count: Int
+    var hasCallIds: Bool
+}
+
 extension DevMsg {
-    /// ⚠️ 出错 / ⛔ 已拒绝：服务端用这两个前缀标失败的工具行（agent-session.ts、runner-consumer.ts）
-    var isToolError: Bool { name.map { $0.hasPrefix("⚠️") || $0.hasPrefix("⛔") } ?? false }
+    /// 失败的工具行：优先认结构化 outcome（error / partial / denied），无 outcome 的旧日志退回 ⚠️ / ⛔ 前缀
+    var isToolError: Bool {
+        if outcome == "error" || outcome == "partial" || outcome == "denied" { return true }
+        if let o = outcome, !o.isEmpty { return false }
+        return name.map { $0.hasPrefix("⚠️") || $0.hasPrefix("⛔") } ?? false
+    }
     /// 角色记忆提示：服务端把任务首条消息里的角色信封拆掉，换成这一条 system(name=role)（src/role-context.ts）。
     /// 它不是过程也不是工具行：不进折叠组，单独画成一条分隔线（web 的 handoff-divider 同款，android isRoleNotice 同口径）
     var isRoleNotice: Bool { role == "system" && name == "role" }
 
-    /// 显示用的工具名：空名一律当 "tool"，口径必须和 web/feed.js 的 `m.name || "tool"` 一字不差
+    /// 显示用的工具名：空名一律当 "tool"，口径必须和 web/src/conversation/fold.ts 一致
     var toolLabel: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? "tool" }
+
+    /// 展示用规范工具名：优先 toolName，否则去掉 ⚠️ / ⛔ 前缀，空名退回 "tool"
+    var toolDisplayName: String {
+        if let tn = toolName?.trimmingCharacters(in: .whitespacesAndNewlines), !tn.isEmpty { return tn }
+        let raw = name ?? ""
+        let cleaned = raw.replacingOccurrences(of: #"^(⚠️|⛔)\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? toolLabel : cleaned
+    }
+}
+
+func countToolGroup(_ msgs: [DevMsg]) -> ToolGroupCount {
+    var hasCallIds = false
+    var seen: Set<String> = []
+    var unkeyed = 0
+    for m in msgs {
+        let id = (m.callId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !id.isEmpty {
+            hasCallIds = true
+            seen.insert(id)
+        } else {
+            unkeyed += 1
+        }
+    }
+    return ToolGroupCount(count: hasCallIds ? seen.count + unkeyed : msgs.count, hasCallIds: hasCallIds)
+}
+
+func partitionErrorGroup(_ msgs: [DevMsg], minFoldRun: Int = 3) -> [ErrorGroupChunk] {
+    let errIndices = msgs.indices.filter { msgs[$0].isToolError }
+    guard let firstErr = errIndices.first, let lastErr = errIndices.last else {
+        return msgs.enumerated().map { .item(offset: $0.offset, msg: $0.element) }
+    }
+    var out: [ErrorGroupChunk] = []
+    var i = 0
+    while i < msgs.count {
+        if msgs[i].isToolError {
+            out.append(.item(offset: i, msg: msgs[i]))
+            i += 1
+            continue
+        }
+        var j = i + 1
+        while j < msgs.count, !msgs[j].isToolError { j += 1 }
+        if j - i >= minFoldRun {
+            let pos = j <= firstErr ? "before" : (i > lastErr ? "after" : "between")
+            out.append(.collapsed(offset: i, msgs: Array(msgs[i..<j]), position: pos))
+        } else {
+            for k in i..<j { out.append(.item(offset: k, msg: msgs[k])) }
+        }
+        i = j
+    }
+    return out
 }
 
 /// 折叠组收起时的副标题。
@@ -77,8 +148,12 @@ func toolRunSubtitle(_ msgs: [DevMsg], live: Bool) -> String {
     // 显式写进比较键——不写就会在并列时随机漂，和 Kotlin/JS 那两端对不上
     var order: [String] = []
     var counts: [String: Int] = [:]
+    var seenCallIds: Set<String> = []
     for m in msgs where !m.isToolError {
-        let k = m.toolLabel
+        let cid = (m.callId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cid.isEmpty, !seenCallIds.insert(cid).inserted { continue }
+        let tn = m.toolName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = (tn?.isEmpty == false ? tn! : m.toolLabel)
         if counts[k] == nil { order.append(k) }
         counts[k, default: 0] += 1
     }

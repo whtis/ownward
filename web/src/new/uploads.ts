@@ -7,13 +7,16 @@ import { t } from "../i18n.ts";
 import { toast } from "../state/toast.ts";
 
 export type Upload = { name: string; bytes: number };
-export type Uploads = { key: string; scope: string; files: Signal<Upload[]> };
+export type Uploads = { key: string; scope: string; files: Signal<Upload[]>; uploading: Signal<number> };
 const lsKey = (k: string) => `ownward-upload-scope:next-${k}`;
+
+export const isImageFile = (f: { type?: string; name?: string }) =>
+  (f.type || "").startsWith("image/") || /\.hei[cf]$/i.test(f.name || "");
 
 export function uploadsFor(key: string): Uploads {
   let scope = "";
   try { scope = localStorage.getItem(lsKey(key)) || ""; } catch { /* 隐私模式：只在本页有效 */ }
-  const u: Uploads = { key, scope, files: signal<Upload[]>([]) };
+  const u: Uploads = { key, scope, files: signal<Upload[]>([]), uploading: signal(0) };
   if (scope) getJSON<{ ok?: boolean; files?: Upload[] }>(`/api/uploads?scope=${encodeURIComponent(scope)}`).then((r) => { if (r?.ok && Array.isArray(r.files)) u.files.value = r.files; }, () => { /* 认领不回来就当没有 */ });
   return u;
 }
@@ -21,6 +24,7 @@ export function uploadsFor(key: string): Uploads {
 export async function addUploads(u: Uploads, list: File[]) {
   if (!list.length) return;
   if (!u.scope) { u.scope = `draft-${mutationId()}`; try { localStorage.setItem(lsKey(u.key), u.scope); } catch { /* */ } }
+  u.uploading.value += list.length;
   for (const f of list) {
     // 逐个传：一个失败不影响其余，且每个都能说出自己的原因
     try {
@@ -29,6 +33,7 @@ export async function addUploads(u: Uploads, list: File[]) {
       if (!r.ok || !b?.ok) { toast(b?.msg || t("「{0}」上传失败", f.name), "bad"); continue; }
       u.files.value = [...u.files.value.filter((x) => x.name !== b.name), { name: b.name!, bytes: b.bytes || 0 }];
     } catch { toast(t("「{0}」上传失败", f.name), "bad"); }
+    finally { u.uploading.value = Math.max(0, u.uploading.value - 1); }
   }
 }
 export async function removeUpload(u: Uploads, name: string) {

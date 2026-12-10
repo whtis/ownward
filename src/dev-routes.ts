@@ -69,7 +69,7 @@ export function canonicalTaskExtraDirs(input: string[] | undefined, primary: str
 export function scopedTasks(
   roots: string[],
   capabilities: readonly string[] = [],
-  internal: Pick<WorkOptions, "isolateNonGit" | "confirmedScope" | "ordinary"> = {},
+  internal: Pick<WorkOptions, "isolateNonGit" | "confirmedScope" | "ordinary" | "shiftJobId"> = {},
 ): ScopedTasks {
   const allowed = [...new Set(roots.flatMap((r) => {
     try {
@@ -125,11 +125,14 @@ export function scopedTasks(
         const U = await import("./session-uploads.ts");
         const { scope, files } = U.sealUploadScope(input.uploadScope);
         if (files.length) {
-          const uploadDir = U.uploadScopeDir(scope);
-          if (!task.includes(uploadDir)) task += U.uploadTrailer(files);
+          const rawUploadDir = U.uploadScopeDir(scope);
+          const uploadDir = realpathSync(rawUploadDir);
+          if (!task.includes(rawUploadDir) && !task.includes(uploadDir)) task += U.uploadTrailer(files);
           if (input.bg !== false) {
-            try { extraDirs = canonicalTaskExtraDirs([...(extraDirs ?? []), uploadDir], dir, grant); }
-            catch { throw new Error("VERTICAL_TASK_INPUT_INVALID: 附件目录不在 architecture.allowedRoots 内，agent 读不到——把 Ownward 的 data 目录纳入授权根再试"); }
+            // 只额外放行经 session-uploads 严格校验落定后的 uploads/<scope>/ 目录，不放宽 architecture.allowedRoots
+            const merged = [...new Set([...(extraDirs ?? []), uploadDir])].filter((candidate) => candidate !== dir);
+            if (merged.length > 32) throw new Error("VERTICAL_TASK_INPUT_INVALID: 附加目录最多 32 个");
+            extraDirs = merged;
           }
         }
       }

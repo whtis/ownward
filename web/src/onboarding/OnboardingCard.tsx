@@ -15,6 +15,7 @@ export type OnboardingDepth = "roles-only" | "distill" | "full";
 export interface OnboardingCli {
   id: "agy" | "claude" | "codex" | "codebuddy" | "pi";
   label: string;
+  enabled?: boolean;
   installed: boolean;
   bin: string | null;
   canAutoInstall: boolean;
@@ -182,7 +183,7 @@ export function OnboardingCard({
   const projects = data?.projects || [];
   const activeProv = daemonState.value?.activeEngine?.provider ?? data?.activeEngine?.provider ?? "";
   const job = onboardingJob.value ?? data?.job;
-  const anyCliInstalled = clis.some((c) => c.installed);
+  const anyCliInstalled = clis.some((c) => c.installed && c.enabled !== false);
   const depthMeta = DEPTH_OPTS.find((d) => d.id === depth) || DEPTH_OPTS[1]!;
 
   return (
@@ -223,7 +224,7 @@ export function OnboardingCard({
                         <span class="nx-ob-dot" data-ok={c.installed ? "true" : undefined} aria-hidden="true" />
                         <b>{c.label}</b>
                       </span>
-                      <span class="nx-ob-cli-st">{c.installed ? (isPrimary ? t("当前主力") : t("已就绪")) : t("未安装")}</span>
+                      <span class="nx-ob-cli-st">{c.installed ? (isPrimary ? t("当前主力") : c.enabled === false ? t("已安装 · 未启用") : t("已就绪")) : t("未安装")}</span>
                     </div>
                     <div class="nx-ob-cli-acts">
                       {c.installed ? (

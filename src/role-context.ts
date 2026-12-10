@@ -12,6 +12,7 @@
 // 本文件零依赖：kernel 投影器、会话扫描、派发三处都要用，不能把角色层的重依赖带进去。
 // （notice-envelope.ts 同样零依赖：首条消息前面可能叠着两层信封——角色记忆、用户的决定，顺序不定）
 import { splitDecisions } from "./kernel/approval/notice-envelope.ts";
+import { stripShareContextEnvelope } from "./share-envelope.ts";
 import { stripRoleSkillEnvelope } from "./skills/role-envelope.ts";
 
 export const ROLE_CONTEXT_TAG = "ownward-role-context";
@@ -88,6 +89,8 @@ export function splitEnvelopes(text: string): { role?: RoleContextMeta; decision
     if (r) { out.role = r.meta; out.rest = r.rest; continue; }
     const skill = stripRoleSkillEnvelope(out.rest);
     if (skill !== undefined) { out.rest = skill; continue; }
+    const shareCtx = stripShareContextEnvelope(out.rest);
+    if (shareCtx !== undefined) { out.rest = shareCtx; continue; }
     const c = out.consult ? null : splitConsult(out.rest);
     if (c) { out.consult = c.meta; out.rest = c.rest; continue; }
     const w = out.wakeup ? null : splitWorkerWakeup(out.rest);

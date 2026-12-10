@@ -95,7 +95,8 @@ test("有结论：标题用 headline、原话作副标题、芯片行；汇报�
   expect(chat.firstElementChild?.firstElementChild?.classList.contains("nx-report")).toBe(true);   // 主区第一块就是汇报卡
   expect(root.querySelectorAll(".nx-decision").length).toBe(0);   // 对话里不再渲染审批卡
   expect(root.querySelector(".nx-msg[data-role='user'] .nx-cv-av.me")?.textContent).toBe("我");
-  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("2 步");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("工具记录 2 条");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("✓ verify");
   expect(root.querySelector(".nx-composer-bar .nx-ctx")?.textContent).toBe("上下文 40k · 4%");
   expect(root.querySelector(".nx-composer-bar")?.textContent).not.toContain("额度");
   // 看改动 → 面板改动页
@@ -160,7 +161,7 @@ test("在跑 + 等你：进行中卡（◐ 已暂停等你批准 · 进度行 ·
   expect(anchored).toBe(0);   // W18：在跑 / 等你的照旧贴底，不定位到答复
   expect(root.querySelector(".nx-running .nx-run-state")?.textContent).toBe("已暂停，等你批准");
   expect(root.querySelector(".nx-running")?.getAttribute("data-state")).toBe("ask");
-  expect(root.querySelector(".nx-report-head")?.textContent).toContain("第 2 轮 · 第 2 步");
+  expect(root.querySelector(".nx-report-head")?.textContent).toContain("第 2 轮 · 工具记录 2 条");
   expect([...root.querySelectorAll(".nx-steps .nx-step")].map((x) => x.textContent)).toEqual(["✓ 计划", "● 实现", "○ 测试"]);
   expect(root.querySelector(".nx-running-text")?.textContent).toBe("上一轮交付：第一轮交付了 A 这一轮在做：补测试");
   expect(root.querySelector(".nx-report-outcome")).toBeNull();   // 不是汇报卡
@@ -351,12 +352,12 @@ test("头部「…」菜单的「过程与改动」打开当前会话面板：�
     { role: "assistant", text: "测试没过，我再看看。", ts: ts(2) },
   ];
   const root = await open("t9", item("t9", "done", { conclusion: "测试没过" }), taskOf("t9"), devOf(msgs, { cwd: "/ws/p" }), { drawer: "off" });
-  // 单行顶栏右侧直接提供「过程与改动」按钮，最近一轮出错数常驻其上；低频项收在「…」菜单
+  // 单行顶栏右侧提供「过程与改动」按钮：普通工具报错不在顶栏挂实心红点（规则 12：出错计数留在过程入口与抽屉页签），低频项收在「…」菜单
   const inspectBtn = root.querySelector(".nx-head-tools [data-act='toggle-drawer']") as HTMLButtonElement | null;
   expect(inspectBtn).not.toBeNull();
-  const badge = root.querySelector(".nx-head-tools .nx-err-dot");
-  expect(badge?.textContent).toBe("1");
-  expect(badge?.getAttribute("aria-label")).toContain("1");
+  expect(root.querySelector(".nx-head-tools .nx-err-dot")).toBeNull();
+  expect(root.querySelector(".nx-head-tools .nx-head-st")).toBeNull();
+  expect(root.querySelector(".nx-proc-entry .nx-err")?.textContent).toContain("1 出错");
   expect(root.querySelector(".nx-more-menu")).toBeNull();
   // 草稿：开面板不换事项、不发业务请求
   const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
@@ -375,7 +376,7 @@ test("头部「…」菜单的「过程与改动」打开当前会话面板：�
   expect(calls.filter((c) => /\/api\/dev\/send|\/api\/decisions|\/api\/work/.test(c.url))).toEqual([]);
   expect((root.querySelector("textarea.nx-input") as HTMLTextAreaElement).value).toBe("这段草稿不能丢");
   expect(root.querySelector(".nx-more-menu")).toBeNull();
-  expect(root.querySelector(".nx-head-tools .nx-err-dot")?.textContent).toBe("1");   // 错误计数仍在
+  expect(root.querySelector(".nx-ptab[data-tab='process'] .nx-err-badge")?.textContent).toBe("⚠ 1");   // 过程页签保留红字计数
   // 焦点进面板；原对话里的「过程 ›」入口还在
   await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
   expect(root.querySelector(".nx-drawer")?.contains(document.activeElement)).toBe(true);
@@ -451,11 +452,11 @@ test("会话内 AGY ask_question：长方案正文保留在主对话、多题问
   const root = await open("t-agy", it, taskOf("t-agy", { final: proposal }), devOf(baseMsgs, { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }), { drawer: "off" });
   for (let i = 0; i < 60 && !root.querySelector(".nx-as-q"); i++) await act(flush);
 
-  // 1) 提问前的完整方案正文留在主对话，早先旁白与 Read 进过程（1 步）
+  // 1) 提问前的完整方案正文留在主对话，早先旁白与 Read 进过程（1 条工具记录）
   const assistantBubbles = [...root.querySelectorAll('.nx-chat .nx-msg[data-role="assistant"]')];
   expect(assistantBubbles).toHaveLength(1);
   expect(assistantBubbles[0]!.textContent).toContain("第 2 段：扫描历史对话分层沉淀到角色记忆");
-  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("1 步");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("工具记录 1 条");
 
   // 2) 问题卡紧贴在正文下方（data-cont=true），推荐项默认预选、带「推荐」徽标、无空说明节点，底部输入框仍可自由打字
   const askWrap = root.querySelector('.nx-chat .nx-msg[data-role="ask"]')!;
@@ -661,5 +662,177 @@ test("派任务与追问用户气泡：含附件前缀 + Markdown 多级列表/�
 
   render(null, root);
   const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+test("自动压缩系统提示（system name=compact）：渲染为轻量分隔线，不画成用户 /compact 气泡且不拉长业务轮用时", async () => {
+  const msgs = [
+    { role: "user", text: "盘点置顶与需要我", ts: ts(0) },
+    { role: "tool", name: "Read", text: "web/src/work/SidebarMatters.tsx", ts: ts(1) },
+    { role: "assistant", text: "盘点完毕，建议采用方案 A。", ts: ts(8) },
+    { role: "system", name: "compact", text: "系统已自动压缩上下文", ts: ts(120) },
+  ];
+  const root = await open("t-compact", item("t-compact", "done", { headline: "盘点置顶与需要我", conclusion: "盘点完毕", acts: ["seen"] }), taskOf("t-compact", { final: "盘点完毕" }), devOf(msgs), { drawer: "off" });
+  expect(root.querySelectorAll(".nx-msg[data-role='user']")).toHaveLength(1);
+  const div = root.querySelector('.nx-divider[data-kind="compact"]');
+  expect(div).not.toBeNull();
+  expect(div?.textContent).toBe("系统已自动压缩上下文");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).toContain("8 秒");
+  expect(root.querySelector(".nx-proc-entry")?.textContent).not.toContain("2 分钟");
+
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+test("主区对话：用户消息 [附件] 渲染为结构化文件卡片（隐藏绝对路径、支持纯附件与图文混排、不误伤普通 [附件] 文本）", async () => {
+  const imgUrl = "/api/session-image/t-att/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const singlePath = "/Users/dev/workspace/ownward/data/uploads/20261207-5puz/安全事件时间线报告.docx";
+  const msgs = [
+    {
+      role: "user",
+      text: `看看这个文件\n\n[附件]\n- ${singlePath} (434KB)`,
+      ts: ts(0),
+    },
+    { role: "assistant", text: "收到，已阅读报告。", ts: ts(2) },
+    {
+      role: "user",
+      text: "\n\n[附件]\n- /Users/dev/data/uploads/t-att/Q4 方案 (2).pdf (1.4MB)\n- /Users/dev/data/uploads/t-att/数据明细.xlsx (86KB)",
+      ts: ts(4),
+    },
+    {
+      role: "user",
+      text: `📎×1 图文一起看\n\n[附件]\n- /Users/dev/data/uploads/t-att/script.ts (12KB)`,
+      images: [imgUrl],
+      ts: ts(6),
+    },
+    {
+      role: "user",
+      text: "邮件模板里要保留：\n\n[附件]\n- 产品方案.docx\n- 报价单.xlsx",
+      ts: ts(8),
+    },
+  ];
+  const it = item("t-att", "done", { headline: "检查附件卡片渲染", conclusion: "收到，已阅读报告。" });
+  const root = await open("t-att", it, taskOf("t-att", { final: "收到，已阅读报告。" }), devOf(msgs), { drawer: "off" });
+
+  const userMines = [...root.querySelectorAll(".nx-chat .nx-msg[data-role='user'] .nx-cv-mine")];
+  expect(userMines).toHaveLength(4);
+
+  // 1) 正文 + 单个中文文件名附件：不裸露绝对路径与 [附件] 标记，卡片显示图标、文件名、格式与大小，title 保留完整路径
+  const m1 = userMines[0]!;
+  expect(m1.querySelector(".nx-user-md")?.textContent).toBe("看看这个文件");
+  expect(m1.textContent).not.toContain("/Users/dev/");
+  expect(m1.textContent).not.toContain("[附件]");
+  const c1 = m1.querySelectorAll(".nx-file-cards .nx-file-card");
+  expect(c1).toHaveLength(1);
+  expect(c1[0]!.getAttribute("title")).toBe(singlePath);
+  expect(c1[0]!.getAttribute("data-kind")).toBe("doc");
+  expect(c1[0]!.querySelector(".nx-file-card-ico svg")).not.toBeNull();
+  expect(c1[0]!.querySelector(".nx-file-card-name")?.textContent).toBe("安全事件时间线报告.docx");
+  expect(c1[0]!.querySelector(".nx-file-card-sub")?.textContent).toBe("DOCX · 434 KB");
+
+  // 2) 纯附件多文件（无正文）：不渲染正文节点，两张卡片各自带类型归类
+  const m2 = userMines[1]!;
+  expect(m2.querySelector(".nx-user-md")).toBeNull();
+  const c2 = [...m2.querySelectorAll(".nx-file-cards .nx-file-card")];
+  expect(c2).toHaveLength(2);
+  expect(c2.map((el) => [
+    el.getAttribute("data-kind"),
+    el.querySelector(".nx-file-card-name")?.textContent,
+    el.querySelector(".nx-file-card-sub")?.textContent,
+  ])).toEqual([
+    ["doc", "Q4 方案 (2).pdf", "PDF · 1.4 MB"],
+    ["sheet", "数据明细.xlsx", "XLSX · 86 KB"],
+  ]);
+
+  // 3) 图片 + 普通文件混排：图片计数、正文、文件卡、图片缩略图均正常渲染
+  const m3 = userMines[2]!;
+  expect(m3.querySelector(".nx-msg-att")?.textContent).toBe("附件 ×1");
+  expect(m3.querySelector(".nx-user-md")?.textContent).toBe("图文一起看");
+  expect(m3.querySelector(".nx-file-card")?.getAttribute("data-kind")).toBe("code");
+  expect(m3.querySelector(".nx-file-card-name")?.textContent).toBe("script.ts");
+  expect(m3.querySelector(".nx-imgs img")?.getAttribute("src")).toBe(imgUrl);
+
+  // 4) 普通手写 [附件]（相对路径）：不误拆成文件卡片，原文保留在正文
+  const m4 = userMines[3]!;
+  expect(m4.querySelector(".nx-file-cards")).toBeNull();
+  expect(m4.querySelector(".nx-user-md")?.textContent).toContain("[附件]");
+  expect(m4.querySelector(".nx-user-md")?.textContent).toContain("产品方案.docx");
+
+  render(null, root);
+  const { navigate } = await import("../router.ts");
+  navigate({ item: null, drawer: null, turn: null });
+});
+
+test("过程错误治理全链路：顶栏安静/真失败状态、无假绿勾、失败组原序折叠非错行、抽屉页签跟随选中轮次", async () => {
+  const { navigate } = await import("../router.ts");
+  const msgs = [
+    // 第 1 轮：无错误
+    { role: "user", text: "第一轮", ts: ts(0) },
+    { role: "tool", name: "Read", toolName: "Read", callId: "r1", text: "README.md", ts: ts(1) },
+    { role: "assistant", text: "第一轮答完", ts: ts(2) },
+    // 第 2 轮：4 条前置成功 + 1 条工具报错（带工具名）+ 3 条后置成功 + 1 条旧 Codex (exit 1) + 最终 verify 通过
+    { role: "user", text: "第二轮修 bug", ts: ts(10) },
+    { role: "tool", name: "Read", toolName: "Read", callId: "c1", text: "a.ts", ts: ts(11) },
+    { role: "tool", name: "Read", toolName: "Read", callId: "c2", text: "b.ts", ts: ts(12) },
+    { role: "tool", name: "Read", toolName: "Read", callId: "c3", text: "c.ts", ts: ts(13) },
+    { role: "tool", name: "Read", toolName: "Read", callId: "c4", text: "d.ts", ts: ts(14) },
+    { role: "tool", name: "⚠️ Read", toolName: "Read", callId: "c5", outcome: "error" as const, text: "file does not exist", ts: ts(15) },
+    { role: "tool", name: "$", text: "false\n(exit 1)", ts: ts(16) },
+    { role: "tool", name: "↳ apply_edits", toolName: "mcp_agy-fast_fast_apply_edits", callId: "c6", outcome: "ok" as const, editedPaths: ["src/a.ts", "src/b.ts"], text: "updated 2 files", ts: ts(17) },
+    { role: "tool", name: "验证", callId: "c7", text: "./verify.sh", verify: { label: "verify.sh", scope: "./verify.sh", ok: true, trust: "exit" }, ts: ts(18) },
+    { role: "assistant", text: "第二轮修完并验证通过", ts: ts(19) },
+  ];
+  const root = await open(
+    "t-proc",
+    item("t-proc", "done", { conclusion: "修完并验证通过" }),
+    taskOf("t-proc"),
+    devOf(msgs, { turnEnds: [{ type: "completed", at: ts(3), commandId: "cmd-1" }, { type: "completed", at: ts(20), commandId: "cmd-2" }] }),
+    { drawer: "process" },
+  );
+  // 1) 顶栏安静：普通过程错误 + 最终验证通过，绝不挂红点/失败状态
+  expect(root.querySelector(".nx-head-tools .nx-err-dot")).toBeNull();
+  expect(root.querySelector(".nx-head-tools .nx-head-st")).toBeNull();
+  // 2) 过程入口保留红字出错数、真实调用次数（不注水）、真实修改文件数与 verify 绿标
+  const entries = [...root.querySelectorAll(".nx-proc-entry")];
+  expect(entries.at(-1)?.textContent).toContain("8 次调用");
+  expect(entries.at(-1)?.textContent).toContain("改 2 个文件");
+  expect(entries.at(-1)?.textContent).toContain("✓ verify.sh");
+  expect(entries.at(-1)?.querySelector(".nx-err")?.textContent).toContain("1 出错");
+  // 3) 过程抽屉：失败组默认展开，原序折叠前 4 条与后 3 条非错记录，立即露出 Read 报错与原因
+  const gaps = [...root.querySelectorAll(".nx-tool-fold-gap")];
+  expect(gaps).toHaveLength(2);
+  expect(gaps[0]!.textContent).toContain("前 4 条记录 · 展开");
+  expect(gaps[1]!.textContent).toContain("后 3 条记录 · 展开");
+  const errRow = root.querySelector('.nx-tool[data-err="true"]');
+  expect(errRow?.querySelector(".nx-tool-k")?.textContent).toBe("Read");
+  expect(errRow?.textContent).toContain("file does not exist");
+  // 展开前后折叠段后：普通 Read 调用行绝不画绿色 ✓；旧 Codex (exit 1) 行画红色 ✗ 而非绿勾
+  await click(gaps[0]);
+  await click(root.querySelector(".nx-tool-fold-gap"));
+  const rows = [...root.querySelectorAll(".nx-tool-group-body .nx-tool")];
+  const firstRead = rows.find((r) => r.querySelector(".nx-tool-p")?.textContent === "a.ts");
+  expect(firstRead?.querySelector('.nx-tool-r[data-tone="ok"]')).toBeNull();
+  const legacyExit = rows.find((r) => r.querySelector(".nx-tool-p")?.textContent?.includes("false"));
+  expect(legacyExit?.querySelector('.nx-tool-r[data-tone="bad"]')?.textContent).toBe("✗");
+  // 4) 抽屉过程页签跟随选中轮次：第 2 轮显示 ⚠ 1，点「‹ 上一轮」切到无错的第 1 轮后红字消失
+  expect(root.querySelector(".nx-ptab[data-tab='process'] .nx-err-badge")?.textContent).toBe("⚠ 1");
+  await click([...root.querySelectorAll(".nx-turn-nav button")].find((b) => b.textContent?.includes("上一轮")));
+  expect(root.querySelector(".nx-ptab[data-tab='process'] .nx-err-badge")).toBeNull();
+  render(null, root);
+
+  // 5) 认证失效（零工具错误但 system error / turnEnd=failed）→ 顶栏明确显示「本轮失败」
+  const authRoot = await open(
+    "t-auth",
+    item("t-auth", "done", { failed: true }),
+    taskOf("t-auth", { status: "exited", exitCode: 1 }),
+    devOf(
+      [{ role: "user", text: "查一下", ts: ts(0) }, { role: "system", name: "error", text: "⚠️ 登录过期", ts: ts(1) }],
+      { turnEnds: [{ type: "failed", at: ts(1), commandId: "cmd-auth" }] },
+    ),
+    { drawer: "off" },
+  );
+  expect(authRoot.querySelector(".nx-head-tools .nx-head-st")?.textContent).toBe("本轮失败");
+  render(null, authRoot);
   navigate({ item: null, drawer: null, turn: null });
 });

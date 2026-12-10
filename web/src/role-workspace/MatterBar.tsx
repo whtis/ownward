@@ -8,12 +8,13 @@ import { QuickSwitch } from "./QuickSwitch.tsx";
 import { archiveMatter, isArchivedNow, reloadRoleViews } from "./store.ts";
 
 export function MatterBar({ item, task }: { item: WorkItem; task: WorkItemDetail | null }) {
-  const archived = isArchivedNow(item.id, item.lastAt);
+  const sid = item.links?.sessionId || item.id;
+  const archived = isArchivedNow(sid, item.lastAt);
   const [restoring, setRestoring] = useState(false), [err, setErr] = useState("");
   const restore = async () => {
     if (restoring) return;
     setRestoring(true); setErr("");
-    const r = await archiveMatter(item.id, true);
+    const r = await archiveMatter(sid, true);
     setRestoring(false);
     if (!r.ok) { setErr(r.msg || t("没恢复成")); return; }
     reloadRoleViews(); void refreshWork();
@@ -21,7 +22,7 @@ export function MatterBar({ item, task }: { item: WorkItem; task: WorkItemDetail
   return (
     <>
       {archived && <div class="nx-rw-archived" role="status">
-        <span>{t("这个会话已归档：对话保留，有新活动会自动回到未归档")}{err && <span class="nx-rw-archived-err" role="alert"> {err}</span>}</span>
+        <span>{t("这个会话已归档：对话保留，有新活动会自动回到工作中")}{err && <span class="nx-rw-archived-err" role="alert"> {err}</span>}</span>
         <button type="button" class="nx-btn sm" disabled={restoring} onClick={() => void restore()}>{t(restoring ? "正在恢复…" : err ? "重试恢复" : "恢复会话")}</button>
       </div>}
       <QuickSwitch item={item} task={task} />

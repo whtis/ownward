@@ -128,6 +128,8 @@
 .nx-as-st[data-state="run"]::before { background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
 .nx-as-st[data-state="ask"] { color: var(--attention-ink); }
 .nx-as-st[data-state="ask"]::before { background: var(--attention); }
+.nx-as-st[data-state="warn"] { color: var(--attention-ink); }
+.nx-as-st[data-state="warn"]::before { background: var(--attention); }
 .nx-as-st[data-state="done"]::before { background: var(--text-tertiary); }
 .nx-as-st[data-state="bad"] { color: var(--danger); }
 .nx-as-st[data-state="bad"]::before { background: var(--danger); }
@@ -139,9 +141,12 @@
 }
 .nx-as-card:hover { background: var(--surface-hover); }
 .nx-as-card-t { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.nx-as-card-l1 { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
+.nx-as-card-l1 { display: flex; gap: 8px; align-items: baseline; min-width: 0; font-size: 13px; }
+.nx-as-card-l1 > b { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nx-as-card-l1 > .nx-dim { flex: none; white-space: nowrap; }
 .nx-as-card-l2 { display: flex; gap: 8px; align-items: center; min-width: 0; font-size: 12px; }
-.nx-as-card-l2 > .nx-dim { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nx-as-card-l2 > .nx-row-l3 { flex: none; white-space: nowrap; }
+.nx-as-card-l2 > .nx-dim { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .nx-as-ask { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; padding: 10px 12px; border-radius: var(--radius-row); background: var(--attention-soft); }
 .nx-as-ask[data-resolved="true"] { background: var(--surface-2); }
 .nx-as-ask-q { font-size: 13px; color: var(--text-primary); }
@@ -313,6 +318,28 @@ a.nx-link { text-decoration: none; }
 .nx-as-stat-btn[data-tone="new"] b { color: var(--success); }
 .nx-as-stat-btn:disabled b { color: var(--text-tertiary); }
 .nx-as-hero-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none; }
+.nx-scope-seg {
+  display: inline-flex; align-items: center; gap: 1px; padding: 2px;
+  border-radius: var(--radius-control); background: var(--surface-3); border: 1px solid var(--border-subtle);
+}
+.nx-scope-seg button {
+  height: 24px; padding: 0 8px; border: 0; border-radius: 4.5px;
+  background: transparent; color: var(--text-secondary);
+  font: 500 11.5px/1 var(--font-ui); white-space: nowrap; cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.nx-scope-seg button:hover { color: var(--text-primary); }
+.nx-scope-seg button[data-on="true"] {
+  background: var(--surface-2); color: var(--text-primary); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+.nx-bento-role-body {
+  font-size: 13.5px; line-height: 1.6; color: var(--text-primary);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.nx-bento-inline-dock { margin-top: 2px; }
+.nx-bento-inline-dock .nx-dock-wrap { padding: 0; }
+.nx-bento-inline-dock .nx-dock { max-width: none; margin: 0; }
 /* 反色实心主按钮（不与卡内蓝色「提交」撞主按钮，DESIGN §1.7） */
 .nx-btn.nx-as-newcard {
   background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-canvas); font-weight: 600; gap: 5px;
@@ -320,8 +347,9 @@ a.nx-link { text-decoration: none; }
 .nx-btn.nx-as-newcard:hover:not(:disabled) { opacity: .88; background: var(--text-primary); }
 .nx-btn.nx-as-newcard svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 
-.nx-as-notices { display: flex; flex-direction: column; gap: 6px; }
+.nx-as-notices { display: flex; flex-direction: column; gap: 6px; overflow-anchor: none; }
 .nx-as-notices .nx-as-asking { max-width: none; padding: 4px 2px 0; }
+.nx-as-reorder { margin-left: 2px; font-size: 12px; }
 
 .nx-bento-grid {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -332,7 +360,7 @@ a.nx-link { text-decoration: none; }
 .nx-bento-composer {
   border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--border-default));
   border-radius: var(--radius-panel); background: var(--surface-2); padding: 12px 14px 4px;
-  display: flex; flex-direction: column; gap: 6px;
+  display: flex; flex-direction: column; gap: 6px; overflow-anchor: none;
 }
 .nx-bento-composer-hd { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
 .nx-bento-composer .nx-composer { padding: 4px 0 8px; max-width: none; }
@@ -340,8 +368,10 @@ a.nx-link { text-decoration: none; }
 .nx-bento-tile {
   background: var(--surface-2); border: 1px solid var(--border-subtle);
   padding: 13px 15px; display: flex; flex-direction: column; gap: 9px;
+  overflow-anchor: auto;
 }
 .nx-bento-tile[data-state="ask"] { border-color: color-mix(in srgb, var(--attention) 58%, var(--border-default)); }
+.nx-bento-tile[data-state="warn"] { border-color: color-mix(in srgb, var(--attention) 52%, var(--border-default)); }
 .nx-bento-tile[data-state="bad"] { border-color: color-mix(in srgb, var(--danger) 48%, var(--border-default)); }
 .nx-bento-tile[data-expanded="false"]:hover { border-color: var(--border-default); }
 .nx-bento-tile[data-expanded="true"] { border-color: var(--border-default); }
@@ -352,7 +382,9 @@ a.nx-link { text-decoration: none; }
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .nx-bento-tile-title:hover { color: var(--accent); }
+.nx-as-shift-title { font: 600 14.5px/1.38 var(--font-ui); color: var(--text-primary); }
 .nx-bento-tile-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nx-bento-tile-live { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .nx-bento-tile-sum {
   font-size: 13px; line-height: 1.55; color: var(--text-secondary); cursor: pointer;
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
@@ -368,7 +400,7 @@ a.nx-link { text-decoration: none; }
 .nx-bento-settled-toggle {
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 2px;
   border: 0; background: none; color: var(--text-tertiary); font: 600 12px/1.4 var(--font-ui);
-  cursor: pointer; text-align: left;
+  cursor: pointer; text-align: left; overflow-anchor: none;
 }
 .nx-bento-settled-toggle:hover { color: var(--text-primary); }
 .nx-bento-settled-line { flex: 1; height: 1px; background: var(--border-subtle); }

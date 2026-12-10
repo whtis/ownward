@@ -20,7 +20,7 @@
 //
 // 一句话从哪来，回话就回到哪：工作台 / App 来的看对话记录；飞书私聊来的（origin.kind = lark，lark-assistant.ts 收的）
 // 每条回话（派了 / 追加了 / 选角色卡 / 直接回答 / 失败 / 带回的结论）都再发回那个私聊——append 落盘后统一经 deliver 送出。
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { DATA, cfg, ensureDir, log, ROOT } from "./util.ts";
 import { listRoles } from "./roles.ts";
@@ -29,10 +29,12 @@ import { LOST_AFTER_MS, NO_CONCLUSION, judgeCommand, realCommandDeps, type Comma
 import { readLedger, type MainRequest } from "./agent-mcp.ts";
 import { askAnswerText, askFallbackText, asksFile, readAsks, validatePicks, type AskPick, type AskQuestion, type AskRecord } from "./ask-ledger.ts";
 import type { WorkTask } from "./dispatch.ts";
-import { notifyWorkChanged } from "./work-items.ts";
+import { clearManualUnread, invalidateWorkItemsCache, notifyWorkChanged } from "./work-items.ts";
 import { IMAGE_TYPES, validateImageInputs } from "./image-input.ts";
 import { listUploads, sealUploadScope, uploadScopeDir, uploadTrailer, type StagedUpload } from "./session-uploads.ts";
 import { assistantName } from "./assistant-name.ts";
+import { assistantCardRoute } from "./notify-target.ts";
+import type { NotifyOptions } from "./notify.ts";
 import { defaultCodexModel } from "./session-options.ts";
 import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
 import { orgDraftDefault, orgMainTask } from "./org-main.ts";
@@ -40,6 +42,7 @@ import { assistantControlTarget, assistantMessageId, assistantBindingFor, assist
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
 import { getBreakerIncident } from "./heartbeat-breaker.ts";
 import { roleProposal, roleProposalText, sweepRoleProposals, type RoleProposalView } from "./role-proposals.ts";
+import { reconcileArchivedThreads } from "./archive-sync.ts";
 export { assistantName };
 
 export interface AssistantDispatch { taskId: string; roleId?: string; roleName?: string; project?: string; mode: "new" | "follow"; /** 追加那句话的命令身份。新任务固定是 dispatch:<任务 id>，不用记 */ mutationId?: string;
@@ -360,23 +363,15 @@ export function setThreadArchived(threadId: string, archived = true, root = DATA
     }
     archivedAt = maxTs;
     map[id] = archivedAt;
+    try { clearManualUnread([`as:${id}`], root); } catch { /* ignore unread cleanup failure */ }
   } else {
     delete map[id];
-    try {
-      const wf = join(root, "work-items.json");
-      if (existsSync(wf)) {
-        const parsed = JSON.parse(readFileSync(wf, "utf8"));
-        if (parsed && typeof parsed === "object" && parsed.seen && typeof parsed.seen === "object" && `as:${id}` in parsed.seen) {
-          delete parsed.seen[`as:${id}`];
-          writeFileSync(wf, JSON.stringify(parsed, null, 2), { mode: 0o600 });
-        }
-      }
-    } catch { /* ignore seen unarchive sync failure */ }
   }
   ensureDir(join(root, "assistant"));
   writeFileSync(archivedFile(root), JSON.stringify(map, null, 2) + "\n", { mode: 0o600 });
+  invalidateWorkItemsCache();
   notifyWorkChanged("assistant");
-  return { ok: true, threadId: id, archived, ...(archivedAt ? { archivedAt } : {}), msg: archived ? "已收口" : "已放回案头" };
+  return { ok: true, threadId: id, archived, ...(archivedAt ? { archivedAt } : {}), msg: archived ? "已归档" : "已恢复到工作中" };
 }
 export function readThread(root = DATA): AssistantMsg[] {
   const f = threadFile(root);
@@ -432,6 +427,44 @@ export function filterRoutineShiftNotices(all: readonly AssistantMsg[]): Assista
   }
   return all.filter((m) => !isRoutineShiftNotice(m, referenced));
 }
+
+const SHIFT_HEADING_PREFIX_RE = /^(?:#{1,6}\s*)?(?:(?:⚠️|⏱️|🔔)\s*)?(?:定时告警|定时异常|定时失败|定时任务已自动暂停|定时任务连续失败（[^）]*）|定时汇报)\s*·\s*(.+)$/;
+
+/** 归一化 Shift 冒泡通知（只读投影，不改写 thread.jsonl）：
+ *  1. 历史 status="alert" 记录曾写入 error: true，投影侧剥离 error 避免新老客户端误标红点「出错了」；
+ *  2. 若正文首行重复包含「⚠️ 定时告警 · <Shift名>」等前缀标题行，补全缺失的 jobName 并剥离冗余首行。 */
+export function normalizeShiftNoticeMessage(m: AssistantMsg): AssistantMsg {
+  if (m.role !== "assistant" || !m.shift) return m;
+  let next: AssistantMsg | null = null;
+  const ensureCopy = () => {
+    if (!next) next = { ...m, shift: { ...m.shift! } };
+    return next;
+  };
+  if (m.shift.status === "alert" && m.error) {
+    const copy = ensureCopy();
+    delete copy.error;
+  }
+  const raw = String(m.text || "").trim();
+  if (raw) {
+    const lines = raw.split(/\r?\n/);
+    const firstIdx = lines.findIndex((line) => line.trim().length > 0);
+    if (firstIdx >= 0) {
+      const firstLine = lines[firstIdx]!.trim();
+      const match = SHIFT_HEADING_PREFIX_RE.exec(firstLine);
+      if (match) {
+        const extractedName = match[1]?.trim();
+        const rest = lines.slice(firstIdx + 1).join("\n").trim();
+        if (extractedName && !m.shift.jobName) {
+          ensureCopy().shift!.jobName = extractedName;
+        }
+        if (rest) {
+          ensureCopy().text = rest;
+        }
+      }
+    }
+  }
+  return next ?? m;
+}
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const now = () => new Date().toISOString();
 
@@ -441,9 +474,78 @@ const now = () => new Date().toISOString();
 // 起几十个 lark-cli。失败只记日志、不重试、不阻塞处理链：对话记录里这条已经在了，工作台看得到（规则 10：外发是观测通道，
 // 不许为它加重试去和关键路径抢资源）。发什么形状（文字 / 带按钮的卡）由 lark-assistant.ts 决定。
 type Outbound = (origin: AssistantOrigin, m: AssistantMsg) => Promise<boolean>;
+type AssistantNotifyFn = (text: string, opts: NotifyOptions) => Promise<boolean>;
 let outbound: Outbound | null = null;
+let assistantNotifyOverride: AssistantNotifyFn | null = null;
 let outChain: Promise<unknown> = Promise.resolve();
 export function useAssistantOutboundForTest(fn: Outbound | null) { outbound = fn; }
+export function useAssistantNotifyForTest(fn: AssistantNotifyFn | null) { assistantNotifyOverride = fn; }
+
+/** 为主助手卡片回复 / 提问 / 角色提案 / 结论回报生成直达具体事卡（item=as:<threadId>）的 fyi 通知（不刷屏飞书）。 */
+export function buildAssistantCardNotify(m: AssistantMsg, all: readonly AssistantMsg[]): { text: string; opts: NotifyOptions } | null {
+  if (m.role !== "assistant" || m.divider) return null;
+  if (m.delivery === "withdrawn") return null;
+  const { rootOf } = threadParents(all);
+  const rawKey = m.replyTo || m.threadId || m.id;
+  const threadId = rootOf(rawKey) || rawKey;
+  const route = assistantCardRoute(threadId);
+  const name = assistantName();
+  const snippet = String(m.text || "").replace(/\s+/g, " ").trim().slice(0, 140);
+  if (m.askUser) {
+    const q = m.askUser.questions?.[0]?.question?.trim() || snippet;
+    return {
+      text: `❓ ${name} 需要你确认\n${q.slice(0, 140)}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-ask:${m.askUser.id}`, threadId, route },
+    };
+  }
+  if (m.ask) {
+    return {
+      text: `🧭 ${name} 请你选择角色\n${(m.ask.instruction || snippet).slice(0, 140)}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-ask:${m.id}`, threadId, route },
+    };
+  }
+  if (m.roleProposal) {
+    return {
+      text: `🧩 ${name} 建议新建角色：${m.roleProposal.name}\n${(m.roleProposal.description || snippet).slice(0, 120)}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-proposal:${m.roleProposal.id}`, threadId, route },
+    };
+  }
+  if (m.report) {
+    const icon = m.report.outcome === "done" ? "✅" : "⚠️";
+    const who = m.report.roleName || m.report.project || "角色";
+    return {
+      text: `${icon} ${who} 已回报${snippet ? `\n${snippet}` : ""}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-report:${m.reportFor || m.id}`, threadId, taskId: m.report.taskId, route },
+    };
+  }
+  if (m.shift?.status === "alert") {
+    return {
+      text: `⚠️ ${m.shift.jobName || name} 定时告警${snippet ? `\n${snippet}` : ""}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-reply:${m.replyTo || m.id}`, threadId, route },
+    };
+  }
+  if (m.error) {
+    return {
+      text: `⚠️ ${name} 处理异常${snippet ? `\n${snippet}` : ""}`,
+      opts: { source: "assistant", level: "fyi", key: `assistant-reply:${m.replyTo || m.id}`, threadId, route },
+    };
+  }
+  if (m.dispatch) return null;
+  if (!snippet) return null;
+  return {
+    text: `💬 ${name} 已回复\n${snippet}`,
+    opts: { source: "assistant", level: "fyi", key: `assistant-reply:${m.replyTo || m.id}`, threadId, route },
+  };
+}
+
+function emitAssistantCardNotify(m: AssistantMsg, root = DATA): void {
+  if (!assistantNotifyOverride && (root !== DATA || process.env.NODE_ENV === "test")) return;
+  const payload = buildAssistantCardNotify(m, readThread(root));
+  if (!payload) return;
+  const send = assistantNotifyOverride ?? (async (text: string, opts: NotifyOptions) => (await import("./notify.ts")).notify(text, opts));
+  void send(payload.text, payload.opts).catch((e) => log(`assistant notify [${m.id}]: ${errText(e)}`));
+}
+
 /** 排队发出去；resolve 成「发到了没」。链上前一条失败不影响后一条 */
 function sendOut(origin: AssistantOrigin, m: AssistantMsg): Promise<boolean> {
   const p = outChain.then(async () => {
@@ -453,10 +555,11 @@ function sendOut(origin: AssistantOrigin, m: AssistantMsg): Promise<boolean> {
   outChain = p;
   return p;
 }
-/** 落盘一条回话，并送回那句 user 来的地方（没有 origin 就只落盘） */
-function reply(m: AssistantMsg, origin: AssistantOrigin | undefined, root = DATA): AssistantMsg {
+/** 落盘一条回话，并送回那句 user 来的地方（没有 origin 就只落盘），同时推送可点进对应事卡的通知 */
+function reply(m: AssistantMsg, origin: AssistantOrigin | undefined, root = DATA, opts: { silent?: boolean } = {}): AssistantMsg {
   append(m, root);
   if (origin) void sendOut(origin, m);
+  if (!opts.silent) emitAssistantCardNotify(m, root);
   return m;
 }
 
@@ -563,7 +666,8 @@ export function assistantState(limit = 200, root = DATA) {
   const visible = filterRoutineShiftNotices(all);
   const s = threadState(visible.slice(-limit), inFlight(root));
   const undelivered = undeliveredMessages(all);
-  const messages = withAskAnswers(s.messages, all, undelivered).map((m) => {
+  const messages = withAskAnswers(s.messages, all, undelivered).map((rawMsg) => {
+    const m = normalizeShiftNoticeMessage(rawMsg);
     const delivery = m.role === "user" ? undelivered.get(m.id) : undefined;
     if (!m.roleProposal) return clipPayload(delivery ? { ...m, delivery } : m);
     let live: RoleProposalView | undefined;
@@ -571,7 +675,15 @@ export function assistantState(limit = 200, root = DATA) {
     if (live) return clipPayload({ ...m, roleProposal: live, text: roleProposalText(live) });
     return { ...m, roleProposal: undefined, error: true, text: "角色建议暂时读不到，请刷新页面。" };
   });
-  const archivedThreads = readArchivedThreads(root);
+  const archivedThreads = reconcileArchivedThreads({
+    messages: all,
+    rawArchived: readArchivedThreads(root),
+    busy: s.busy,
+    control: (s as any).control,
+    controls: (s as any).controls,
+    resolvedAsks: s.resolvedAsks,
+    root,
+  });
   return {
     ...s, name: assistantName(), messages,
     ...(Object.keys(archivedThreads).length ? { archivedThreads } : {}),
@@ -956,12 +1068,17 @@ async function execute(plan: Plan, replyTo: string, resolves?: string, fallback 
     try {
       const { createSessionService } = await import("./session-service.ts");
       const { SessionRepository } = await import("./sessions/repository.ts");
+      const { PROVIDER_CAPABILITIES } = await import("./kernel/sessions/runner-consumer.ts");
       const roots = cfg.architecture?.allowedRoots ?? [];
       const uploads = loadAssistantUploads(user);
-      const svc = createSessionService(plan.task.id, uploads ? [...roots, uploads.dir] : roots);
-      if (uploads) {
-        const granted = new Set(new SessionRepository(DATA).getByTaskId(plan.task.id)?.extraDirs ?? []);
-        if (!granted.has(uploads.dir)) await svc.addDirectory(plan.task.id, uploads.dir);
+      let uploadRealDir = uploads?.dir;
+      if (uploadRealDir) { try { uploadRealDir = realpathSync(uploadRealDir); } catch { /* 兜底原路径 */ } }
+      const svc = createSessionService(plan.task.id, uploadRealDir ? [...roots, uploadRealDir] : roots);
+      if (uploads && uploadRealDir) {
+        const session = new SessionRepository(DATA).getByTaskId(plan.task.id);
+        const granted = new Set(session?.extraDirs ?? []);
+        const supportsAddDir = !session || PROVIDER_CAPABILITIES[session.providerId].has("add-dir");
+        if (supportsAddDir && !granted.has(uploads.dir) && !granted.has(uploadRealDir)) await svc.addDirectory(plan.task.id, uploadRealDir);
       }
       const outText = uploads && !plan.instruction.includes(uploads.dir) ? plan.instruction + uploadTrailer(uploads.files) : plan.instruction;
       const r = await svc.send(plan.task.id, { text: outText, images: loadAssistantImages(user), clientMutationId: mutationId, solo: true });
@@ -1171,7 +1288,13 @@ export async function sweepOrgMainTurns(deps: CommandDeps, root = DATA, nowMs = 
     asks ??= readAsks(root);
     let proposal: RoleProposalView | undefined;
     try { proposal = roleProposal(id, root); } catch (e) { log(`assistant: 角色建议读不到 ${errText(e)}`); }
-    for (const m of orgTurnReplies(id, r, ledger.filter((q) => q.mainTaskId === org.id), tasks, nowMs, asks.filter((a) => a.orgTaskId === org.id), proposal, all)) { reply(m, u.origin, root); added++; }
+    const turnMsgs = orgTurnReplies(id, r, ledger.filter((q) => q.mainTaskId === org.id), tasks, nowMs, asks.filter((a) => a.orgTaskId === org.id), proposal, all);
+    for (const m of turnMsgs) { reply(m, u.origin, root, { silent: true }); added++; }
+    // 单轮可能同时产生正文与 askUser / 提案卡：只挑优先级最高的一条发通知，避免同一轮连弹两张横幅
+    const pick = turnMsgs.find((m) => m.askUser || m.ask || m.roleProposal)
+      || turnMsgs.find((m) => m.error)
+      || turnMsgs.find((m) => !m.dispatch && m.text?.trim());
+    if (pick) emitAssistantCardNotify(pick, root);
   }
   return added;
 }
@@ -1235,16 +1358,25 @@ async function sweepStrayAsks(getDeps: () => Promise<CommandDeps>, root: string,
 }
 
 /** 角色时间线里「开新任务」：直接派给这个角色（人自己点的，不过模型）。同一道 allowedRoots 闸、权限逐条审批 */
-export async function dispatchToRole(roleId: string, text: string, images?: unknown, engine?: AssistantEngine): Promise<{ ok: boolean; msg: string; taskId?: string }> {
+export async function dispatchToRole(roleId: string, text: string, images?: unknown, engine?: AssistantEngine, rawUploadScope?: string): Promise<{ ok: boolean; msg: string; taskId?: string }> {
   const t = String(text || "").trim();
-  if (!t) return { ok: false, msg: Array.isArray(images) && images.length ? "光有图不知道要办什么：说一句话再发" : "内容为空" };
+  const uploadScope = typeof rawUploadScope === "string" ? rawUploadScope.trim() : "";
+  const hasImages = Array.isArray(images) && images.length > 0;
+  if (!t) {
+    if (hasImages && !uploadScope) return { ok: false, msg: "光有图不知道要办什么：说一句话再发" };
+    if (uploadScope) return { ok: false, msg: "光有附件不知道要办什么：说一句话再发" };
+    return { ok: false, msg: "内容为空" };
+  }
   const v = validateImageInputs(images);
   if ("msg" in v) return { ok: false, msg: v.msg };
+  if (uploadScope) {
+    try { uploadScopeDir(uploadScope); } catch (e) { return { ok: false, msg: errText(e) }; }
+  }
   const role = roleBriefs().find((r) => r.id === roleId);
   if (!role) return { ok: false, msg: "这个角色现在不可用（可能已归档）" };
   try {
     const pics = v.images.map((im) => ({ media_type: im.mediaType, data: im.bin.toString("base64") }));
-    const task = await dispatchTask({ dir: role.dir, prompt: t, role: role.id, ordinary: true, ...dispatchEngine(engine), ...(pics.length ? { images: pics } : {}) });
+    const task = await dispatchTask({ dir: role.dir, prompt: t, role: role.id, ordinary: true, ...dispatchEngine(engine), ...(pics.length ? { images: pics } : {}), ...(uploadScope ? { uploadScope } : {}) });
     return { ok: true, msg: `已派给 ${role.name}`, taskId: task.id };
   } catch (e) { return { ok: false, msg: `没派出去：${errText(e)}` }; }
 }

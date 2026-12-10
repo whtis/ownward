@@ -1,11 +1,11 @@
 // 主助手对话的纯逻辑：一件事一块（旧 web/tasks.js asThreads）、每块的状态（asThreadState）、「新结论」、顶上状态条的计数与筛选。
 // 服务端 src/work-items.ts 有同口径的 assistantGroups / assistantGroupState（看板投影 ask 卡用）；这里是界面那份，两边语义一致。
-import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
+import type { AssistantActivity, AssistantMsg, AssistantState, WorkItem } from "../types.ts";
 
 export type ThreadTurn = { key: string; user: AssistantMsg | null; items: AssistantMsg[]; lastTs: string };
 export type Thread = { key: string; user: AssistantMsg | null; items: AssistantMsg[]; lastTs: string; turns: ThreadTurn[] };
 export type ThreadInput = Omit<Thread, "turns"> & { turns?: ThreadTurn[] };
-export type ThreadKey = "run" | "ask" | "done" | "bad";
+export type ThreadKey = "run" | "ask" | "warn" | "done" | "bad";
 export type AsFilter = "all" | "run" | "ask" | "new";
 /** 派出去的那个任务现在怎样：pending = 等人批准 / 回答；其余照列表的口径 */
 export type TaskLookup = (taskId: string) => "pending" | "running" | "done" | "failed" | "";
@@ -109,8 +109,45 @@ export function visibleTurnControls(state?: AssistantState | null, turnIds?: Rea
   })).filter(c => c.active || c.queued.length || c.stalled);
 }
 
+const SHIFT_HEADING_LINE_RE = /^(?:#{1,6}\s*)?(?:(?:⚠️|⏱️|🔔)\s*)?(?:定时告警|定时异常|定时失败|定时任务已自动暂停|定时任务连续失败（[^）]*）|定时汇报)\s*·\s*(.+)$/;
+
+/** Shift 退出 0 但显式上报业务告警（兼容历史同时携带 error: true 的记录，统一归为暖色告警态而非红点报错） */
+export const isShiftAlertMsg = (m: Pick<AssistantMsg, "shift">): boolean => m.shift?.status === "alert";
+
+/** 真正的执行失败/系统报错（排除 shift.status === "alert" 的业务告警） */
+export const isRealErrorMsg = (m: Pick<AssistantMsg, "error" | "shift">): boolean => Boolean(m.error) && !isShiftAlertMsg(m);
+
+function splitShiftHeading(rawText: string, jobName?: string): { extractedName: string; body: string } {
+  const raw = String(rawText || "").trim();
+  if (!raw) return { extractedName: "", body: "" };
+  const lines = raw.split(/\r?\n/);
+  const firstIdx = lines.findIndex((line) => line.trim().length > 0);
+  if (firstIdx < 0) return { extractedName: "", body: "" };
+  const firstLine = lines[firstIdx]!.trim();
+  const match = SHIFT_HEADING_LINE_RE.exec(firstLine);
+  let extractedName = match?.[1]?.trim() || "";
+  let matched = Boolean(match);
+  const cleanJob = jobName?.trim() || "";
+  if (!matched && cleanJob) {
+    const stripped = firstLine.replace(/^#{1,6}\s*/, "").trim();
+    const dotIdx = stripped.indexOf("·");
+    if (dotIdx >= 0 && stripped.slice(dotIdx + 1).trim() === cleanJob) {
+      extractedName = cleanJob;
+      matched = true;
+    }
+  }
+  if (!matched) return { extractedName: "", body: raw };
+  const rest = lines.slice(firstIdx + 1).join("\n").trim();
+  return { extractedName, body: rest || raw };
+}
+
+/** 剥离 Shift 通知正文首行重复的「⚠️ 定时告警 · <Shift名>」等前缀标题，避免与卡片标题重复展示 */
+export function shiftMessageBody(m: Pick<AssistantMsg, "text" | "shift">): string {
+  return splitShiftHeading(m.text, m.shift?.jobName).body;
+}
+
 const OUTCOME_BAD: Record<string, string> = { interrupted: "被停掉了", cancelled: "没有下发" };
-/** 这一块现在什么状态：run 在跑 / ask 等你 / done 办完 / bad 出了问题 */
+/** 这一块现在什么状态：run 在跑 / ask 等你 / warn 定时告警 / done 办完 / bad 出了问题 */
 export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLookup = () => ""): { key: ThreadKey; label: string } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
   const memberIds = new Set(g.turns?.length ? g.turns.map((t) => t.key) : [g.key]);
@@ -136,10 +173,12 @@ export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLook
   const lastSettled = g.turns?.length ? ([...g.turns].reverse().find((t) => t.items.length > 0) ?? g.turns[g.turns.length - 1]) : { items: g.items };
   const turnReports = lastSettled.items.filter((m) => m.report), turnLast = turnReports[turnReports.length - 1];
   if (turnLast) return turnLast.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: OUTCOME_BAD[turnLast.report!.outcome] || "没办成" };
-  if (lastSettled.items.some((m) => m.error)) return { key: "bad", label: "出错了" };
+  if (lastSettled.items.some(isRealErrorMsg)) return { key: "bad", label: "出错了" };
+  if (lastSettled.items.some(isShiftAlertMsg)) return { key: "warn", label: "定时告警" };
   const reports = g.items.filter((m) => m.report), last = reports[reports.length - 1];
   if (last) return last.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: OUTCOME_BAD[last.report!.outcome] || "没办成" };
-  if (!g.turns?.length && g.items.some((m) => m.error)) return { key: "bad", label: "出错了" };
+  if (!g.turns?.length && g.items.some(isRealErrorMsg)) return { key: "bad", label: "出错了" };
+  if (!g.turns?.length && g.items.some(isShiftAlertMsg)) return { key: "warn", label: "定时告警" };
   return { key: "done", label: "已回复" };
 }
 
@@ -157,13 +196,18 @@ export function turnFoldSummary(turn: ThreadTurn): { prompt: string; status: "�
   return { prompt, status };
 }
 
-/** 续聊引用条显示的卡片短标题（取首问第一行） */
+/** 续聊引用条显示的卡片短标题（取首问第一行；Shift 通知卡优先取 jobName 或剥离状态前缀后的任务名） */
 export function threadBriefTitle(g: Pick<ThreadInput, "user" | "items">): string {
+  if (!g.user) {
+    const shiftMsg = g.items.find((m) => !!m.shift) ?? g.items[0];
+    const jobName = shiftMsg?.shift?.jobName?.trim() || (shiftMsg ? splitShiftHeading(shiftMsg.text).extractedName : "");
+    if (jobName) return jobName.length > 44 ? `${jobName.slice(0, 44)}…` : jobName;
+  }
   const line = String(g.user?.text || g.items[0]?.text || "").split("\n").map((s) => s.trim()).find(Boolean) || "";
   return line.length > 44 ? `${line.slice(0, 44)}…` : line;
 }
 
-/** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回案头） */
+/** 卡片是否已手动收口（若之后有新回复/新结论且 lastTs > archivedAt，则自动复活回主对话） */
 export function isThreadArchived(g: Pick<ThreadInput, "key" | "lastTs">, st?: Pick<AssistantState, "archivedThreads"> | null): boolean {
   const at = st?.archivedThreads?.[g.key];
   return !!at && (!g.lastTs || g.lastTs <= at);
@@ -229,7 +273,8 @@ export function threadSummaryText(g: Pick<ThreadInput, "user" | "items">): strin
     if (m.ask?.instruction?.trim()) return m.ask.instruction.replace(/\s+/g, " ").trim();
     if (m.askUser?.questions?.length) return m.askUser.questions.map((q) => q.question).join(" · ");
     if (m.roleProposal?.description?.trim()) return m.roleProposal.description.replace(/\s+/g, " ").trim();
-    if (m.text?.trim()) return m.text.replace(/\s+/g, " ").trim();
+    const raw = m.shift || !g.user ? shiftMessageBody(m) : String(m.text || "");
+    if (raw.trim()) return raw.replace(/\s+/g, " ").trim();
   }
   return String(g.user?.text || "").replace(/\s+/g, " ").trim();
 }
@@ -281,7 +326,7 @@ export function splitBentoThreads(
     if (k === "ask") return 0;
     if (k === "run") return 2;
     if (isThreadArchived(g, st)) return 5;
-    if (k === "bad") return 1;
+    if (k === "bad" || k === "warn") return 1;
     return asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) ? 3 : 4;
   };
   const byOrder = (a: Thread, b: Thread) => {
@@ -298,6 +343,79 @@ export function splitBentoThreads(
   active.sort(byOrder);
   settled.sort(byOrder);
   return { active, settled };
+}
+
+export type StableBentoResult = {
+  active: Thread[];
+  settled: Thread[];
+  activeOrder: string[];
+  settledOrder: string[];
+  orderDrifted: boolean;
+};
+
+/** 停留浏览与交互期间稳定主助手卡片墙顺序：
+ *  - 首次进入（或切筛选 / 手动重排 / 回到首页）沿用 splitBentoThreads 的 canonical 顺序；
+ *  - 后续后台刷新、状态流转或点击展开标已读时，已有卡片留在原位原地更新，不把正在读/点的卡片踢飞；
+ *  - 手动归档 / 恢复到主对话 / 归档卡收到新回复复活，正常在 active 与 settled 间迁移；
+ *  - 真正新出现的卡片按最新优先级插在活跃区最前。 */
+export function stabilizeBentoOrder(
+  fresh: { active: readonly Thread[]; settled: readonly Thread[] },
+  prevActiveOrder: readonly string[],
+  prevSettledOrder: readonly string[],
+): StableBentoResult {
+  if (!prevActiveOrder.length && !prevSettledOrder.length) {
+    const active = [...fresh.active];
+    const settled = [...fresh.settled];
+    return {
+      active,
+      settled,
+      activeOrder: active.map((g) => g.key),
+      settledOrder: settled.map((g) => g.key),
+      orderDrifted: false,
+    };
+  }
+  const activeByKey = new Map(fresh.active.map((g) => [g.key, g]));
+  const settledByKey = new Map(fresh.settled.map((g) => [g.key, g]));
+  const prevActiveSet = new Set(prevActiveOrder);
+  const prevSettledSet = new Set(prevSettledOrder);
+
+  const keptActive: Thread[] = [];
+  for (const k of prevActiveOrder) {
+    const g = activeByKey.get(k);
+    if (g) keptActive.push(g);
+  }
+  const enteredActive = fresh.active.filter((g) => !prevActiveSet.has(g.key));
+  const active = [...enteredActive, ...keptActive];
+
+  const keptSettled: Thread[] = [];
+  for (const k of prevSettledOrder) {
+    const g = settledByKey.get(k);
+    if (g) keptSettled.push(g);
+  }
+  const enteredSettled = fresh.settled.filter((g) => !prevSettledSet.has(g.key));
+  const settled = [...enteredSettled, ...keptSettled];
+
+  const activeOrder = active.map((g) => g.key);
+  const settledOrder = settled.map((g) => g.key);
+  const orderDrifted = active.length > 1 && activeOrder.some((k, i) => k !== fresh.active[i]?.key);
+  return { active, settled, activeOrder, settledOrder, orderDrifted };
+}
+
+/** 主对话 Bento 卡内联派发条与直派角色卡头用的短状态标签：严禁把整段 conclusion 塞进状态位，避免窄列折成竖排 */
+export function dispatchCardStatus(
+  it: Pick<WorkItem, "column" | "pending" | "failed" | "seen" | "unjudged" | "reason" | "kind" | "room">,
+): { tone: "wait" | "run" | "done" | "bad"; text: string } {
+  if (it.unjudged && !it.pending && it.column !== "running") return { tone: "done", text: "—" };
+  const isFailed = it.failed === true && !it.seen;
+  if (it.column === "needs-you" || isFailed || it.pending > 0) {
+    if (isFailed || it.room?.status === "halted") return { tone: "bad", text: "出错" };
+    if (/待答复|等你回答|待回复/.test(it.reason || "")) return { tone: "wait", text: "待回复" };
+    if (it.room?.status === "ready_to_deliver" || /可交付|放行/.test(it.reason || "")) return { tone: "wait", text: "待放行" };
+    if (it.kind === "ask" || /拍板|选角色|确认角色/.test(it.reason || "")) return { tone: "wait", text: "待拍板" };
+    return { tone: "wait", text: "待确认" };
+  }
+  if (it.column === "running") return { tone: "run", text: "进行中" };
+  return { tone: "done", text: "有结论" };
 }
 
 /** 结论默认只露第一段（≤400 字），点开看全文 */

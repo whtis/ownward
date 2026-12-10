@@ -174,6 +174,14 @@ final class OwnwardClient: Sendable {
         try decode(await exec(makeRequest(path, method: "POST", body: encode(body))))
     }
 
+    func patch<T: Decodable>(_ path: String, _ body: [String: JSONValue]) async throws -> T {
+        try decode(await exec(makeRequest(path, method: "PATCH", body: encode(body))))
+    }
+
+    func delete<T: Decodable>(_ path: String) async throws -> T {
+        try decode(await exec(makeRequest(path, method: "DELETE")))
+    }
+
     static func enc(_ s: String) -> String {
         s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+?#"))) ?? s
     }
@@ -236,7 +244,24 @@ final class OwnwardClient: Sendable {
     // MARK: - 任务 / agent 会话
 
     func tasks() async throws -> [WorkTask] { try await get("/api/tasks") }
-    func recentSessions() async throws -> [RecentSession] { try await get("/api/dev/recent") }
+    func recentSessions(archived: Bool = false) async throws -> [RecentSession] {
+        try await get(archived ? "/api/dev/recent?archived=1" : "/api/dev/recent")
+    }
+    func archivedSessions() async throws -> ArchivedSessionsIndex { try await get("/api/sessions/archived") }
+    static func archiveSessionsBody(ids: [String], restore: Bool = false) -> [String: JSONValue] {
+        var b: [String: JSONValue] = ["ids": .array(ids.map { .string($0) })]
+        if restore { b["restore"] = .bool(true) }
+        return b
+    }
+    func archiveSessions(ids: [String], restore: Bool = false) async throws -> SessionArchiveResult {
+        try await post("/api/sessions/archive", Self.archiveSessionsBody(ids: ids, restore: restore))
+    }
+    static func searchPath(query: String, limit: Int = 30) -> String {
+        "/api/search?q=" + enc(query) + "&limit=\(limit)"
+    }
+    func searchSessions(query: String, limit: Int = 30) async throws -> SearchResponse {
+        try await get(Self.searchPath(query: query, limit: limit))
+    }
     /// tail = 只要最后几条（服务端回 omitted = 前面省掉的条数）；0 = 只要元数据（审批卡之类）；nil = 全量
     func devMessages(id: String, tail: Int? = nil) async throws -> AgentState {
         let data = try await exec(makeRequest("/api/dev/messages?id=" + Self.enc(id) + (tail.map { "&tail=\($0)" } ?? "")))
@@ -339,6 +364,13 @@ final class OwnwardClient: Sendable {
 
     static func approvalModeBody(id: String, mode: String) -> [String: JSONValue] { ["id": .string(id), "mode": .string(mode)] }
     static func workSeenBody(ids: [String]) -> [String: JSONValue] { ["ids": .array(ids.map { .string($0) })] }
+    static func workUnreadBody(ids: [String]) -> [String: JSONValue] { ["ids": .array(ids.map { .string($0) })] }
+    static func workSeenAllBody(ids: [String]? = nil, includeAutomated: Bool = false) -> [String: JSONValue] {
+        var b: [String: JSONValue] = [:]
+        if let ids, !ids.isEmpty { b["ids"] = .array(ids.map { .string($0) }) }
+        if includeAutomated { b["includeAutomated"] = .bool(true) }
+        return b
+    }
 
     /// 会话审批档位：body 以 src/workbench.ts 为准 {id, mode}；mode = ask | never | all-access
     func setApprovalMode(id: String, mode: String) async throws -> ApprovalModeResult {
@@ -356,6 +388,39 @@ final class OwnwardClient: Sendable {
     /// 标看过（多端共享）。一张都没对上服务端回 409 WORK_ITEM_GONE——调用方当「没得标」处理
     func workItemsSeen(ids: [String]) async throws -> OkMsg {
         try await post("/api/work/items/seen", Self.workSeenBody(ids: ids))
+    }
+
+    /// 标为未读（多端共享）。一张都没对上服务端回 409 WORK_ITEM_GONE
+    func workItemsUnread(ids: [String]) async throws -> OkMsg {
+        try await post("/api/work/items/unread", Self.workUnreadBody(ids: ids))
+    }
+
+    /// 安全一键全部已读（仅清除普通未读，严格保留 needs-you / 失败 / PR 动作标）
+    func workItemsSeenAll(ids: [String]? = nil, includeAutomated: Bool = false) async throws -> WorkSeenAllResult {
+        try await post("/api/work/items/seen-all", Self.workSeenAllBody(ids: ids, includeAutomated: includeAutomated))
+    }
+
+    func pinnedSessions() async throws -> PinnedSessionsResponse {
+        try await get("/api/sessions/pinned")
+    }
+
+    func setSessionPinned(
+        kind: String,
+        ref: String,
+        pin: Bool,
+        project: String? = nil,
+        title: String? = nil,
+        cwd: String? = nil
+    ) async throws -> OkMsg {
+        var b: [String: JSONValue] = [
+            "kind": .string(kind),
+            "ref": .string(ref),
+            "pin": .bool(pin),
+        ]
+        if let project, !project.isEmpty { b["project"] = .string(project) }
+        if let title, !title.isEmpty { b["title"] = .string(title) }
+        if let cwd, !cwd.isEmpty { b["cwd"] = .string(cwd) }
+        return try await post("/api/sessions/pin", b)
     }
 
     // MARK: - 主助手（src/assistant.ts；路由 src/workbench.ts）
@@ -419,10 +484,15 @@ final class OwnwardClient: Sendable {
         try await post("/api/uploads/remove", Self.uploadRemoveBody(scope: scope, name: name))
     }
 
-    /// POST /api/assistant/dispatch-role {roleId, text}：直接派给这个角色（失败 409 + msg）
-    static func dispatchRoleBody(roleId: String, text: String) -> [String: JSONValue] { ["roleId": .string(roleId), "text": .string(text)] }
-    func assistantDispatchRole(roleId: String, text: String) async throws -> DispatchRoleResult {
-        try await post("/api/assistant/dispatch-role", Self.dispatchRoleBody(roleId: roleId, text: text))
+    /// POST /api/assistant/dispatch-role {roleId, text, images?, uploadScope?}：直接派给这个角色（失败 409 + msg）
+    static func dispatchRoleBody(roleId: String, text: String, images: [OutImage] = [], uploadScope: String? = nil) -> [String: JSONValue] {
+        var b: [String: JSONValue] = ["roleId": .string(roleId), "text": .string(text)]
+        if !images.isEmpty { b["images"] = imagesJSON(images) }
+        if let uploadScope, !uploadScope.isEmpty { b["uploadScope"] = .string(uploadScope) }
+        return b
+    }
+    func assistantDispatchRole(roleId: String, text: String, images: [OutImage] = [], uploadScope: String? = nil) async throws -> DispatchRoleResult {
+        try await post("/api/assistant/dispatch-role", Self.dispatchRoleBody(roleId: roleId, text: text, images: images, uploadScope: uploadScope))
     }
 
     /// POST /api/assistant/choose {askId, roleId}：选角色卡点了谁（卡已处理 / 角色不可用 409 + msg）
@@ -431,10 +501,38 @@ final class OwnwardClient: Sendable {
         try await post("/api/assistant/choose", Self.assistantChooseBody(askId: askId, roleId: roleId))
     }
 
-    /// POST /api/assistant/archive {threadId, archived}：手动收口或放回案头
+    /// POST /api/assistant/archive {threadId, archived}：手动归档或恢复到工作中
     static func assistantArchiveBody(threadId: String, archived: Bool) -> [String: JSONValue] { ["threadId": .string(threadId), "archived": .bool(archived)] }
-    func assistantArchive(threadId: String, archived: Bool = true) async throws -> OkMsg {
+    func assistantArchive(threadId: String, archived: Bool = true) async throws -> SessionArchiveResult {
         try await post("/api/assistant/archive", Self.assistantArchiveBody(threadId: threadId, archived: archived))
+    }
+
+    /// POST /api/assistant/control {action, target, confirm?}：停止本轮 / 撤回排队 / 结束卡死等待
+    static func assistantControlBody(action: String, target: String, confirm: String? = nil) -> [String: JSONValue] {
+        var b: [String: JSONValue] = ["action": .string(action), "target": .string(target)]
+        if let confirm, !confirm.isEmpty { b["confirm"] = .string(confirm) }
+        return b
+    }
+    func assistantControl(action: String, target: String, confirm: String? = nil) async throws -> OkMsg {
+        try await post("/api/assistant/control", Self.assistantControlBody(action: action, target: target, confirm: confirm))
+    }
+
+    // MARK: - 资料库 · HTML 分享管理（/api/shares）
+
+    func shares(includeExpired: Bool = true) async throws -> SharesListResponse {
+        try await get(includeExpired ? "/api/shares?includeExpired=1" : "/api/shares")
+    }
+    func updateShare(id: String, body: [String: JSONValue]) async throws -> ShareUpdateResponse {
+        try await patch("/api/shares/" + pathSegment(id), body)
+    }
+    func rollbackShare(id: String, revision: Int) async throws -> ShareRollbackResponse {
+        try await post("/api/shares/" + pathSegment(id) + "/rollback", ["revision": .number(Double(revision))])
+    }
+    func deleteShare(id: String) async throws -> OkMsg {
+        try await delete("/api/shares/" + pathSegment(id))
+    }
+    func batchDeleteShares(ids: [String]) async throws -> ShareBatchDeleteResponse {
+        try await post("/api/shares/batch-delete", ["ids": .array(ids.map { .string($0) })])
     }
 
     // MARK: - 外部会话：旁观 + 接管（对齐 web/tasks.js 的 CC 旁观区）
@@ -471,17 +569,17 @@ final class OwnwardClient: Sendable {
     /// 成功体 {ok, msg, task}，task 形状随服务端演进，只取 id（taskId）。
     func dispatchWork(dir: String, task: String, provider: String, worktree: Bool,
                       model: String?, effort: String? = nil, permission: String?, images: [OutImage] = [],
-                      role: String? = nil, extraDirs: [String] = []) async throws -> DispatchResult {
+                      role: String? = nil, extraDirs: [String] = [], uploadScope: String? = nil) async throws -> DispatchResult {
         try await post("/api/work", Self.dispatchBody(dir: dir, task: task, provider: provider, worktree: worktree,
                                                       model: model, effort: effort, permission: permission, images: images,
-                                                      role: role, extraDirs: extraDirs))
+                                                      role: role, extraDirs: extraDirs, uploadScope: uploadScope))
     }
 
     /// /api/work 的请求体（单独成函数好单测）。role 只在点名（角色 id / none）时才发：缺省 = 服务端自动匹配；
     /// 老 daemon 的键白名单不认这个键（见 dispatchRoleParam）
     static func dispatchBody(dir: String, task: String, provider: String, worktree: Bool,
                              model: String?, effort: String?, permission: String?, images: [OutImage],
-                             role: String?, extraDirs: [String]) -> [String: JSONValue] {
+                             role: String?, extraDirs: [String], uploadScope: String? = nil) -> [String: JSONValue] {
         var body: [String: JSONValue] = [
             "dir": .string(dir), "task": .string(task), "bg": .bool(true),
             "provider": .string(provider), "worktree": .bool(worktree),
@@ -492,6 +590,7 @@ final class OwnwardClient: Sendable {
         if !images.isEmpty { body["images"] = imagesJSON(images) }
         if let role, !role.isEmpty { body["role"] = .string(role) }
         if !extraDirs.isEmpty { body["extraDirs"] = .array(extraDirs.map { .string($0) }) }
+        if let uploadScope, !uploadScope.isEmpty { body["uploadScope"] = .string(uploadScope) }
         return body
     }
 

@@ -11,7 +11,7 @@ export type WorkAct = "open" | "prLink" | "assistant" | "choose" | "seen";
 /** 家族（同一项目、同一句原话、24h 内重复派发的 task 卡）：ids 按 lastAt 倒序，latest=true 只标代表条——列表只画代表条（×count），其余折在它下面 */
 export interface WorkFamily { key: string; count: number; ids: string[]; latest: boolean }
 export interface WorkItem {
-  collaboration?: { rootTaskId: string; total: number; running: number; needsAttention: number; reported: number; ownColumn?: WorkColumn; ownFailed?: boolean };
+  collaboration?: { rootTaskId: string; total: number; running: number; needsAttention: number; reported: number; ownColumn?: WorkColumn; ownFailed?: boolean; ownSeen?: boolean };
   id: string;
   kind: "task" | "thread" | "ask" | "pr";
   title: string;
@@ -30,6 +30,10 @@ export interface WorkItem {
   links: { sessionId: string; threadIndex?: number; prUrl?: string; url?: string };
   seen: boolean;
   fresh: boolean;
+  /** 用户主动「标为未读」标记（后端持久同步） */
+  manualUnread?: true;
+  /** 真实可验证的新增未读轮次/条数（缺省时渲染轻量未读点，绝不伪造计数） */
+  unreadCount?: number;
   acts: WorkAct[];
   /** 失败 / 状态待确认 / 主助手没办成，且没看过（服务端 failed）：画 ✕ + 危险色原因（W8 评审 H1，不再拿 reason 文案猜） */
   failed?: true;
@@ -53,11 +57,11 @@ export interface WorkItem {
     devTaskId?: string;
   };
 }
-export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string }
+export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string; pinned?: import("./work/task-types.ts").PinnedView[]; archivedCount?: number }
 
 /** /api/dev/recent 的一行（「全部」模式补上没上看板的会话） */
 export interface DevRecentItem {
-  id: string; project: string; title: string; askTitle: string; roleName?: string; roleId?: string; kind?: "role-main";
+  id: string; project: string; title: string; askTitle: string; roleName?: string; roleId?: string; kind?: "role-main" | "room";
   automated?: true;
   fromAssistant?: true;
   providerId: string; status: string; exitCode?: number; uncertain: boolean;
@@ -141,15 +145,39 @@ export interface BreakerIncident {
 export type AssistantControlRequest =
   | { action: "stop" | "withdraw"; target: string }
   | { action: "resolve"; target: string; confirm: "MARK_UNKNOWN_OUTCOME" };
+export type AssistantTurnPhase = "starting" | "thinking" | "tool" | "responding" | "waiting";
+export interface AssistantTurnStep {
+  tool: string;
+  detail?: string;
+  at: string;
+  error?: boolean;
+}
+export interface AssistantActiveTurn {
+  commandId: string;
+  messageId?: string;
+  sessionId?: string;
+  waiting: boolean;
+  startedAt?: string;
+  lastEventAt?: string;
+  phase?: AssistantTurnPhase;
+  currentTool?: { tool: string; detail?: string };
+  stepCount?: number;
+  errorCount?: number;
+  recentSteps?: AssistantTurnStep[];
+  partial?: string;
+  model?: string;
+  effort?: string;
+  contextTokens?: number;
+}
 export interface AssistantTurnControl {
-  active?: { commandId: string; messageId?: string; sessionId?: string; waiting: boolean };
+  active?: AssistantActiveTurn;
   queued: { queueId: string; messageId: string }[];
   stalled?: { commandId: string; messageId?: string };
 }
 
 /** GET /api/dev/messages（KernelSessionState + workbench 拼的几项） */
 export interface DevMessages {
-  messages: Msg[]; turn: string; alive?: boolean; partial?: string; pending?: PendingItem[]; queued?: QueuedView[];
+  messages: Msg[]; turnEnds?: { type: string; at: string; commandId?: string; reason?: string }[]; turn: string; alive?: boolean; partial?: string; pending?: PendingItem[]; queued?: QueuedView[];
   backend?: string; providerId?: string; control?: string; resume?: { id: string; tool: string; cmd: string } | null;
   plan?: { text: string; status: string }[]; tokens?: { total?: number; input?: number; output?: number }; model?: string; effort?: string; commands?: string[];
   ctxTokens?: number; ctxWindow?: number; fullAccess?: boolean; operability?: string; cwd?: string; extraDirs?: string[];
@@ -195,6 +223,9 @@ export interface AssistantMsg {
   report?: { taskId: string; roleName?: string; project?: string; outcome: string; truncated?: boolean };
   /** 你那句附的图（只有文件名；缩略图走 /api/assistant/image?msg=&i=） */
   images?: { file: string; mediaType: string }[];
+  /** 你那句附的文件（落盘在 data/uploads/<uploadScope>/） */
+  uploadScope?: string;
+  uploads?: { name: string; bytes: number }[];
   /** 这条回话是降级路径（一次性分派）答的；长期会话答的不带 */
   mode?: "simple";
   /** 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补） */

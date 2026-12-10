@@ -232,14 +232,61 @@ data class ToolVerify(
 )
 
 @Serializable
+data class SessionReceipt(
+    val id: String = "",
+    val kind: String = "delivery",     // delivery | signoff
+    val taskId: String = "",
+    val sessionId: String? = null,
+    val decisionId: String? = null,
+    val actionId: String? = null,
+    val jobId: String? = null,
+    val title: String = "",
+    val choiceLabel: String = "",
+    val actedAt: String = "",
+    val via: String? = null,           // web | lark | mobile | api | vertical
+    val reason: String? = null,
+    val action: String? = null,        // stage-ship | stage | pr | push | skip
+    val status: String = "decided",    // running | waiting_idle | shipped | staged | pr_opened | pushed | skipped | shelved | decided | failed
+    val phase: String? = null,
+    val updatedAt: String? = null,
+    val endedAt: String? = null,
+    val branch: String? = null,
+    val targetBranch: String? = null,
+    val commitSha: String? = null,
+    val pushed: Boolean? = null,
+    val deployed: Boolean? = null,
+    val previewUrl: String? = null,
+    val prUrl: String? = null,
+    val failureStage: String? = null,
+    val errorSummary: String? = null,
+    val summary: String? = null,
+) {
+    val isActive: Boolean get() = status == "running" || status == "waiting_idle"
+}
+
+@Serializable
+data class TurnEnd(
+    val type: String = "",
+    val at: String = "",
+    val commandId: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
 data class DevMsg(
     val role: String, // user | assistant | tool | system | thinking
     val text: String = "",
     val name: String? = null, // name="image" 的 tool 消息 = 图片行，内联渲染
     val ts: String = "",
     val images: List<String>? = null, // 服务端落盘出的图片路径（/api/agent-image/...）
+    val callId: String? = null, // 稳定工具调用 ID，用于去重计数与关联结果
+    val toolName: String? = null, // 规范工具名（Bash / Read / apply_edits / $ …）
+    val outcome: String? = null, // ok | error | partial | denied | unknown
+    val exitCode: Int? = null,
+    val editedPaths: List<String>? = null, // 经工具结果证实写入的文件路径
     val askUser: AssistantAskUser? = null, // 会话内 AskUserQuestion / ask_question 结构化提问卡
     val verify: ToolVerify? = null, // 服务端投影的验证结果（✓/✗）
+    val receipt: SessionReceipt? = null, // 会话内交付 / 拍板回执卡
 )
 
 /**
@@ -418,6 +465,7 @@ data class WorkCollaboration(
     val reported: Int = 0,
     val ownColumn: String? = null,
     val ownFailed: Boolean = false,
+    val ownSeen: Boolean? = null,
 )
 
 @Serializable
@@ -447,6 +495,15 @@ data class CollaborationView(
 )
 
 @Serializable
+data class WorkRoomInfo(
+    val id: String = "",
+    val status: String = "",       // running | ready_to_deliver | halted | delivered | closed
+    val roleCount: Int = 0,
+    val memberNames: List<String> = emptyList(),
+    val devTaskId: String? = null,
+)
+
+@Serializable
 data class WorkItem(
     val id: String,
     val kind: String = "task",      // task | thread | ask | pr
@@ -468,6 +525,12 @@ data class WorkItem(
     val aged: String? = null,
     val collaboration: WorkCollaboration? = null,
     val automated: Boolean = false,
+    val manualUnread: Boolean = false,
+    val unreadCount: Int? = null,
+    val headline: String? = null,   // 服务端浓缩短标题
+    val acts: List<String> = emptyList(),
+    val fromAssistant: Boolean? = null,
+    val room: WorkRoomInfo? = null,
 )
 
 @Serializable
@@ -478,10 +541,74 @@ data class WorkColumns(
 )
 
 @Serializable
+data class PinnedSession(
+    val kind: String = "task",      // task | cc | room
+    val ref: String = "",
+    val project: String? = null,
+    val title: String? = null,
+    val cwd: String? = null,
+    @Serializable(with = EpochMsSerializer::class)
+    val pinnedAt: Long = 0,
+)
+
+@Serializable
+data class PinnedSessionsResponse(
+    val ok: Boolean = true,
+    val pinned: List<PinnedSession> = emptyList(),
+)
+
+@Serializable
 data class WorkItemsPayload(
     val items: List<WorkItem> = emptyList(),
     val columns: WorkColumns = WorkColumns(),
     val generatedAt: String = "",
+    val pinned: List<PinnedSession>? = null,
+    val archivedCount: Int? = null,
+)
+
+@Serializable
+data class ArchivedSessionsIndex(
+    val ok: Boolean = true,
+    val archived: Map<String, Long> = emptyMap(),
+    val assistantArchived: Map<String, String> = emptyMap(),
+    val roomsArchived: Map<String, Long> = emptyMap(),
+)
+
+@Serializable
+data class SessionArchiveResult(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val ids: List<String> = emptyList(),
+    val syncedThreadIds: List<String> = emptyList(),
+    val syncedTaskIds: List<String> = emptyList(),
+    val syncedRoomIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class SearchHit(
+    val taskId: String = "",
+    val snippet: String? = null,
+    val project: String = "",
+    val title: String = "",
+    val archived: Boolean = false,
+    @Serializable(with = EpochMsSerializer::class)
+    val lastAt: Long = 0,
+)
+
+@Serializable
+data class SearchResponse(
+    val ok: Boolean = true,
+    val q: String = "",
+    val hits: List<SearchHit> = emptyList(),
+)
+
+/** POST /api/work/items/seen-all 的回包：安全一键全部已读（保留待处理项计数，并返 marked 供撤销） */
+@Serializable
+data class WorkSeenAllResult(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val marked: List<String> = emptyList(),
+    val preservedActionCount: Int = 0,
 )
 
 /** GET /api/work/items/:id 的线程切片（ord = 会话全量消息里的下标；线程卡进会话后定位、结论页只画这一问） */
@@ -541,6 +668,7 @@ data class WorkItemView(
     val roleName: String = "",
     val project: String = "",
     val status: String = "",
+    val exitCode: Int? = null,
     val startedAt: String = "",
     val endedAt: String = "",
     val pending: Int = 0,
@@ -622,6 +750,67 @@ data class AssistantMsg(
     val answers: AskUserAnswers? = null,
     /** 由 Shift 定时任务主动冒泡到主助手的元数据（仅异常/告警/自动暂停或显式 main 模式写入） */
     val shift: AssistantShiftMeta? = null,
+    val roleProposal: AssistantRoleProposalLite? = null,
+)
+
+@Serializable
+data class AssistantRoleProposalLite(
+    val id: String = "",
+    val name: String = "",
+    val status: String = "",
+    val taskId: String? = null,
+)
+
+@Serializable
+data class AssistantTurnStep(
+    val tool: String = "",
+    val detail: String? = null,
+    val at: String = "",
+    val error: Boolean = false,
+)
+
+@Serializable
+data class AssistantCurrentTool(
+    val tool: String = "",
+    val detail: String? = null,
+)
+
+@Serializable
+data class AssistantActiveTurn(
+    val commandId: String = "",
+    val messageId: String? = null,
+    val sessionId: String? = null,
+    val waiting: Boolean = false,
+    val startedAt: String? = null,
+    val lastEventAt: String? = null,
+    val phase: String? = null,     // starting | thinking | tool | responding | waiting
+    val currentTool: AssistantCurrentTool? = null,
+    val stepCount: Int? = null,
+    val errorCount: Int? = null,
+    val recentSteps: List<AssistantTurnStep> = emptyList(),
+    val partial: String? = null,
+    val model: String? = null,
+    val effort: String? = null,
+    val contextTokens: Int? = null,
+)
+
+@Serializable
+data class AssistantQueuedTurn(
+    val queueId: String = "",
+    val messageId: String = "",
+)
+
+@Serializable
+data class AssistantStalledTurn(
+    val commandId: String = "",
+    val messageId: String? = null,
+)
+
+@Serializable
+data class AssistantTurnControl(
+    val active: AssistantActiveTurn? = null,
+    val queued: List<AssistantQueuedTurn> = emptyList(),
+    val stalled: AssistantStalledTurn? = null,
 )
 
 @Serializable
@@ -706,6 +895,14 @@ object LenientActivityList : kotlinx.serialization.KSerializer<List<AssistantAct
 }
 
 @Serializable
+data class BreakerIncident(
+    val status: String = "",
+    val incidentId: String = "",
+    val reason: String = "",
+    val retryAt: String? = null,
+)
+
+@Serializable
 data class AssistantState(
     val messages: List<AssistantMsg> = emptyList(),
     val busy: List<String> = emptyList(),
@@ -719,6 +916,9 @@ data class AssistantState(
     /** 「了解情况」记录，最近 50 条，新的在前；老 daemon 没有 = 没问过谁 */
     @Serializable(with = LenientActivityList::class)
     val activity: List<AssistantActivity> = emptyList(),
+    val breaker: BreakerIncident? = null,
+    val control: AssistantTurnControl? = null,
+    val controls: List<AssistantTurnControl> = emptyList(),
 )
 
 /** POST /api/assistant/send → {ok, id?, msg}；dispatch-role → {ok, msg, taskId?}；choose → {ok, msg} */
@@ -764,6 +964,7 @@ data class QueuedView(
 @Serializable
 data class AgentState(
     val messages: List<DevMsg> = emptyList(),
+    val turnEnds: List<TurnEnd> = emptyList(),
     val turn: String = "idle", // running | idle
     val alive: Boolean = false,
     val partial: String = "",
@@ -794,7 +995,10 @@ data class AgentState(
     val approvalMode: String? = null,
     val fullAccess: Boolean = false,
     val cwd: String = "",
-)
+) {
+    val hasActiveDeliveryReceipt: Boolean
+        get() = messages.any { it.role == "system" && it.name == "delivery-receipt" && it.receipt?.isActive == true }
+}
 
 @Serializable
 data class ResumeInfo(
@@ -914,12 +1118,19 @@ data class TaskCcSession(
 
 @Serializable
 data class FeedEntry(
+    val id: String? = null,
     val ts: String = "",
     val kind: String = "log", // notify | log
     val source: String = "",
     val text: String = "",
     val detail: String? = null,
     val link: String? = null,
+    val route: String? = null,
+    val taskId: String? = null,
+    val sessionId: String? = null,
+    val threadId: String? = null,
+    val roomId: String? = null,
+    val decisionId: String? = null,
     val channels: List<String> = emptyList(), // 通知发到了哪些渠道（macos / lark …）；log 是空
 )
 
@@ -1494,4 +1705,102 @@ data class RepoTurnsResponse(
     val ok: Boolean = false,
     val turns: List<TurnSummary> = emptyList(),
     val msg: String = "",
+)
+
+// ---- 资料库 · HTML 分享管理（src/share.ts；GET/PATCH/DELETE /api/shares） ----
+
+@Serializable
+data class ShareSource(
+    val taskId: String? = null,
+    val sessionId: String? = null,
+    val threadId: String? = null,
+    val roleId: String? = null,
+    val roleName: String? = null,
+)
+
+@Serializable
+data class ShareRevisionItem(
+    val revision: Int = 1,
+    val archivedAt: String = "",
+    val createdAt: String = "",
+    val bytes: Long = 0,
+    val isDir: Boolean = false,
+    val title: String? = null,
+    val summary: String? = null,
+    val changeNote: String? = null,
+    val restoredFromRevision: Int? = null,
+)
+
+@Serializable
+data class ShareAdminItem(
+    val id: String = "",
+    val token: String = "",
+    val title: String = "",
+    val summary: String = "",
+    val slug: String = "",
+    val visibility: String = "private",   // private | passcode | link
+    val visibilityLabel: String = "",
+    val url: String = "",
+    val path: String = "",
+    val previewPath: String = "",
+    val isDir: Boolean = false,
+    val hasPasscode: Boolean = false,
+    val passcode: String? = null,
+    val passcodeVersion: Int = 0,
+    val source: ShareSource? = null,
+    val roleId: String? = null,
+    val taskId: String? = null,
+    val createdAt: String = "",
+    val updatedAt: String? = null,
+    val expiresAt: String? = null,
+    val expired: Boolean = false,
+    val bytes: Long = 0,
+    val storageBytes: Long? = null,
+    val revision: Int? = null,
+    val changeNote: String? = null,
+    val restoredFromRevision: Int? = null,
+    val revisions: List<ShareRevisionItem> = emptyList(),
+)
+
+@Serializable
+data class ShareListCounts(
+    val total: Int = 0,
+    val active: Int = 0,
+    val expired: Int = 0,
+    @kotlinx.serialization.SerialName("private") val privateCount: Int = 0,
+    val passcode: Int = 0,
+    val link: Int = 0,
+)
+
+@Serializable
+data class SharesListResponse(
+    val ok: Boolean = false,
+    val shares: List<ShareAdminItem> = emptyList(),
+    val counts: ShareListCounts? = null,
+)
+
+@Serializable
+data class ShareUpdateResponse(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val share: ShareAdminItem? = null,
+    val generatedPasscode: Boolean? = null,
+)
+
+@Serializable
+data class ShareRollbackResponse(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val share: ShareAdminItem? = null,
+    val rolledBackTo: Int? = null,
+    val revision: Int? = null,
+)
+
+@Serializable
+data class ShareBatchDeleteResponse(
+    val ok: Boolean = false,
+    val msg: String = "",
+    val deletedIds: List<String> = emptyList(),
+    val notFoundIds: List<String> = emptyList(),
+    val freedBytes: Long = 0,
 )

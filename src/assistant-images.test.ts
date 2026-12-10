@@ -84,7 +84,7 @@ describe("缩略图与重发只认线程里登记过的", () => {
   });
 });
 
-describe("dispatchToRole 收图", () => {
+describe("dispatchToRole 收图与附件", () => {
   test("图不合格在派发前就拒，不起任务", async () => {
     const r = await dispatchToRole("owner-whatever", "看图", [{ media_type: "image/png", data: JPEG }]);
     expect(r.ok).toBe(false);
@@ -93,6 +93,13 @@ describe("dispatchToRole 收图", () => {
   test("光有图没有话：说清楚要先说一句", async () => {
     const r = await dispatchToRole("owner-whatever", "  ", [{ media_type: "image/png", data: PNG }]);
     expect(r).toEqual({ ok: false, msg: "光有图不知道要办什么：说一句话再发" });
+  });
+  test("光有附件没有话：说清楚要先说一句；非法 uploadScope 在派发前就拒", async () => {
+    const empty = await dispatchToRole("owner-whatever", "  ", undefined, undefined, "draft-11111111-2222-3333-4444-555555555555");
+    expect(empty).toEqual({ ok: false, msg: "光有附件不知道要办什么：说一句话再发" });
+    const bad = await dispatchToRole("owner-whatever", "按附件改", undefined, undefined, "../escape");
+    expect(bad.ok).toBe(false);
+    expect(bad.msg).toContain("scope");
   });
 });
 

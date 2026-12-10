@@ -1,7 +1,8 @@
 /* 设置与系统合并页。颜色全取 /style.css 的 token，不定义新颜色；暖色（--attention）只给「待应用 / 要你确认」。
  * 宽屏：左分节 220px + 右内容；<760px 分节变成顶部横向滚动条。 */
-.nx-set { display: grid; grid-template-columns: 220px minmax(0, 1fr); height: 100%; min-height: 0; min-width: 0; background: var(--bg-canvas); }
-.nx-set-nav { display: flex; flex-direction: column; gap: 2px; padding: 20px 10px; border-right: 1px solid var(--border-subtle); overflow-y: auto; min-height: 0; }
+.nx-set { position: relative; display: grid; grid-template-columns: var(--nx-set-nav-w, 220px) minmax(0, 1fr); height: 100%; min-height: 0; min-width: 0; background: var(--bg-canvas); }
+html[data-wp] .nx-set, html[data-wp] .nx-set-nav { background: transparent; }
+.nx-set-nav { display: flex; flex-direction: column; gap: 2px; padding: 20px 10px; border-right: 1px solid var(--border-subtle); background: var(--surface-1); overflow-y: auto; min-height: 0; min-width: 0; }
 .nx-set-nav-item {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border: 0; border-radius: var(--radius-control);
   background: transparent; color: var(--text-secondary); font: inherit; text-align: left; cursor: pointer;
@@ -351,7 +352,7 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
   .nx-set-nav-group { display: contents; }
   .nx-set-nav-gh { display: none; }
   /* 横向滚动的分节条里，搜索框钉在最左，滑动分节时不被滚走 */
-  .nx-set-search { flex: none; width: 140px; padding: 0; position: sticky; left: 0; z-index: 1; background: var(--bg-canvas); }
+  .nx-set-search { flex: none; width: 140px; padding: 0; position: sticky; left: 0; z-index: 1; background: var(--surface-1); }
   .nx-set-main { padding: 16px 16px 0; }
   .nx-set-apply { margin: 16px -16px 0; padding: 10px 16px; }
   .nx-set-field { grid-template-columns: minmax(0, 1fr); }

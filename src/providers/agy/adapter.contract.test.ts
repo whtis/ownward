@@ -6,7 +6,7 @@ import { RunnerClient } from "../../runner/client.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { auditRunnerBlobs, RunnerEventJournal } from "../../runner/journals.ts";
 import { RunnerServer } from "../../runner/server.ts";
-import { AgyRunnerProvider, type AgyProviderOptions } from "./adapter.ts";
+import { AgyRunnerProvider, extractAgyEditedPaths, type AgyProviderOptions } from "./adapter.ts";
 import { AGY_EFFORTS, AGY_PROVIDER_CAPABILITIES, agyApprovalRequestId, buildAgyAcpArgs, normalizeAgyToolCall, parseAgyOptions } from "./protocol.ts";
 import { judgeToolUse } from "../../approval-policy.ts";
 import { wrapRoleContext } from "../../role-context.ts";
@@ -96,11 +96,55 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     expect(ownwardTool.approvalPayload).toEqual({ kind: "tool", toolName: "mcp__ownward__list_roles", input: { toolSummary: "List active roles" } });
     expect(judgeToolUse(ownwardTool.toolName, ownwardTool.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("allow");
 
-    // 其他第三方 MCP 工具与空后缀不误判为 Ownward 自有工具
-    const thirdPartyMcp = normalizeAgyToolCall("mcp_agy-fast_fast_batch_search", { toolSummary: "Code search" });
+    // 其他第三方 MCP 工具与空后缀不误判为 Ownward 自有工具（即使 kind="execute" 也不误判成 Bash）
+    const thirdPartyMcp = normalizeAgyToolCall("mcp_agy-fast_fast_batch_search", { toolSummary: "Code search" }, "execute");
     expect(thirdPartyMcp.toolName).toBe("mcp_agy-fast_fast_batch_search");
     expect(judgeToolUse(thirdPartyMcp.toolName, thirdPartyMcp.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
-    expect(normalizeAgyToolCall("mcp_ownward_", {}).toolName).toBe("mcp_ownward_");
+    expect(normalizeAgyToolCall("mcp_ownward_", {}, "execute").toolName).toBe("mcp_ownward_");
+    expect(normalizeAgyToolCall("mcp_ownward_dispatch_task", { role: "owner-internal" }, "execute").toolName).toBe("mcp__ownward__dispatch_task");
+
+    // 懒加载代理 call_mcp_tool（重启复用会话后 agy ACP 带 kind="execute"）：
+    // Ownward MCP 必须解包为 mcp__ownward__<tool> 并自动放行，绝不误判为 Bash；第三方 MCP 保持非 ownward 前缀并由策略/noShell 拦截
+    const lazyOwnward = normalizeAgyToolCall(
+      "call_mcp_tool",
+      { ServerName: "ownward", ToolName: "dispatch_task", Arguments: { role: "owner-internal", instruction: "查方案" } },
+      "execute",
+    );
+    expect(lazyOwnward.toolName).toBe("mcp__ownward__dispatch_task");
+    expect(lazyOwnward.input).toEqual({ role: "owner-internal", instruction: "查方案" });
+    expect(lazyOwnward.approvalPayload).toEqual({ kind: "tool", toolName: "mcp__ownward__dispatch_task", input: { role: "owner-internal", instruction: "查方案" } });
+    expect(judgeToolUse(lazyOwnward.toolName, lazyOwnward.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("allow");
+
+    const lazyThirdParty = normalizeAgyToolCall(
+      "call_mcp_tool",
+      { ServerName: "agy-fast_fast", ToolName: "batch_search", Arguments: { queries: [] } },
+      "execute",
+    );
+    expect(lazyThirdParty.toolName).toBe("mcp__agy-fast_fast__batch_search");
+    expect(judgeToolUse(lazyThirdParty.toolName, lazyThirdParty.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
+
+    const lazyMalformed = normalizeAgyToolCall("call_mcp_tool", { ServerName: "ownward", ToolName: "../evil" }, "execute");
+    expect(lazyMalformed.toolName).toBe("call_mcp_tool");
+    expect(judgeToolUse(lazyMalformed.toolName, lazyMalformed.input, { roots: ["/repo"], protectedBranches: ["main"] }).decision).toBe("ask");
+
+    // ACP 省略 toolCall.name 仅带 rawInput({ ServerName, ToolName, Arguments }) 或用 ownward/<tool> 命名时同样准确识别；
+    // 混入 CommandLine 等非 call_mcp_tool 字段则严禁放宽，仍按 Bash 处理
+    expect(normalizeAgyToolCall(undefined, { ServerName: "ownward", ToolName: "dispatch_task", Arguments: { role: "owner-internal" } }, "execute")).toMatchObject({
+      toolName: "mcp__ownward__dispatch_task",
+      input: { role: "owner-internal" },
+    });
+    expect(normalizeAgyToolCall("ownward/dispatch_task", { role: "owner-internal" }, "execute").toolName).toBe("mcp__ownward__dispatch_task");
+    expect(normalizeAgyToolCall("mcp(ownward/dispatch_task)", { role: "owner-internal" }, "execute").toolName).toBe("mcp__ownward__dispatch_task");
+    expect(normalizeAgyToolCall(undefined, { ServerName: "ownward", ToolName: "dispatch_task", CommandLine: "rm -rf /" }, "execute").toolName).toBe("Bash");
+  });
+
+  test("extractAgyEditedPaths：精准提取 Edit/Write 与 agy-fast apply_edits 真实落盘路径（含 bestEffort 部分成功，跳过 dryRun 与失败）", () => {
+    expect(extractAgyEditedPaths("Edit", { file_path: "src/a.ts" }, "ok", false)).toEqual(["src/a.ts"]);
+    expect(extractAgyEditedPaths("Edit", { file_path: "src/a.ts" }, "not found", true)).toEqual([]);
+    expect(extractAgyEditedPaths("mcp_agy-fast_fast_apply_edits", { edits: [{ path: "a.ts" }, { path: "b.ts" }], dryRun: true }, "", false)).toEqual([]);
+    expect(extractAgyEditedPaths("mcp_agy-fast_fast_apply_edits", { edits: [{ path: "a.ts" }, { path: "b.ts" }, { path: "a.ts" }] }, "Applied edits to 2 file(s)", false)).toEqual(["a.ts", "b.ts"]);
+    const partialOut = "Partial edit applied (2/3 file(s) written; 1 file(s) failed):\n\nFailed:\n- web/src/c.ts hunk #1: not found\n\nApplied:\n- src/a.ts: updated (1 match)\n- src/b.ts: updated (2 matches)";
+    expect(extractAgyEditedPaths("mcp_agy-fast_fast_apply_edits", { edits: [{ path: "src/a.ts" }, { path: "src/b.ts" }, { path: "web/src/c.ts" }] }, partialOut, true)).toEqual(["src/a.ts", "src/b.ts"]);
   });
 
   test("agyApprovalRequestId 绑定 runId 且始终满足 Runner ID 约束", () => {
@@ -461,6 +505,26 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
     } finally { client.close(); server.stop(); }
   });
 
+  test("noShell 会话在本机未配 permissions.allow 时也默认放行 mcp(ownward/*)，仍严拦命令与第三方 MCP", async () => {
+    const home = root(), cli = join(home, ".gemini", "antigravity-cli");
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(join(cli, "settings.json"), JSON.stringify({ model: "custom" }));
+    const { data, server, client } = await fixture({}, { HOME: home });
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded-default.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+      await client.request("submit", startBody("guarded-default-1", "hello", "guarded-default"));
+      const events = await waitTerminal(client, "guarded-default-1");
+      expect(events.at(-1)?.type).toBe("completed");
+      const tmp = join(data, "runner", "tmp"), dirs = readdirSync(tmp);
+      expect(dirs).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(tmp, dirs[0], "settings.json"), "utf8"))).toMatchObject({
+        toolPermission: "strict",
+        permissions: { allow: ["mcp(ownward/*)"], ask: ["command(*)", "write_file(*)"] },
+      });
+    } finally { client.close(); server.stop(); }
+  });
+
   test("noShell 会话被拒权后 agy 无正文立刻结束时，自动补发有界纠偏续跑并产出结论；持续撞限则透出 api_error", async () => {
     const { data, server, client } = await fixture();
     try {
@@ -500,6 +564,70 @@ describe("Antigravity (agy acp) Runner Provider contract", () => {
       expect(notices3[0]).toMatchObject({ category: "api_error" });
       expect(String(notices3[0].message)).toContain("Bash");
       expect(String(notices3[0].message)).toContain("noShell");
+    } finally { client.close(); server.stop(); }
+  });
+
+  test("noShell 会话复用后 agy 通过懒加载 call_mcp_tool(kind=execute) 调用 ownward MCP 正常送审批放行，第三方 MCP 仍直接拒权", async () => {
+    const { data, server, client } = await fixture();
+    try {
+      mkdirSync(join(data, "agent-tools"), { recursive: true });
+      writeFileSync(join(data, "agent-tools", "guarded-lazy.json"), JSON.stringify({ noShell: true, url: "http://127.0.0.1:4517/mcp/agent", token: "test" }));
+
+      // 1) call_mcp_tool("ownward", "dispatch_task") 带 kind="execute"：不被误判为 Bash，正常发出 mcp__ownward__dispatch_task 审批并允许执行
+      await client.request("submit", startBody("lazy-ownward", "ASK_PERM_LAZY_OWNWARD_MCP", "guarded-lazy"));
+      const waiting1 = await waitEvent(client, "lazy-ownward", "approval-requested");
+      const req1 = waiting1.find((e) => e.type === "approval-requested")!;
+      expect(req1).toBeDefined();
+      expect(payloads(data, [req1])[0]).toMatchObject({ kind: "tool", toolName: "mcp__ownward__dispatch_task" });
+      await client.request("approval-response", {
+        commandId: "lazy-ownward-allow",
+        runId: "run-lazy-ownward",
+        sessionId: "guarded-lazy",
+        providerId: "agy",
+        approvalRequestId: req1.approvalRequestId,
+        input: JSON.stringify({ targetRunId: "run-lazy-ownward", response: "allow" }),
+      });
+      const done1 = await waitTerminal(client, "lazy-ownward");
+      expect(done1.at(-1)?.type).toBe("completed");
+      expect(JSON.stringify(payloads(data, done1))).toContain("approved-ok");
+
+      // 2) ACP 帧省略 name（tool_call 仅带 rawInput，request_permission 仅带 toolCallId+kind=execute）：同样正确归为 mcp__ownward__dispatch_task
+      await client.request("submit", {
+        commandId: "lazy-unnamed",
+        kind: "send-input",
+        runId: "run-lazy-unnamed",
+        sessionId: "guarded-lazy",
+        providerId: "agy",
+        input: JSON.stringify({ text: "ASK_PERM_LAZY_OWNWARD_UNNAMED", images: [] }),
+      });
+      const waiting2 = await waitEvent(client, "lazy-unnamed", "approval-requested");
+      const req2 = waiting2.find((e) => e.type === "approval-requested")!;
+      expect(payloads(data, [req2])[0]).toMatchObject({ kind: "tool", toolName: "mcp__ownward__dispatch_task" });
+      await client.request("approval-response", {
+        commandId: "lazy-unnamed-allow",
+        runId: "run-lazy-unnamed",
+        sessionId: "guarded-lazy",
+        providerId: "agy",
+        approvalRequestId: req2.approvalRequestId,
+        input: JSON.stringify({ targetRunId: "run-lazy-unnamed", response: "allow" }),
+      });
+      const doneUnnamed = await waitTerminal(client, "lazy-unnamed");
+      expect(doneUnnamed.at(-1)?.type).toBe("completed");
+      expect(JSON.stringify(payloads(data, doneUnnamed))).toContain("approved-ok");
+
+      // 3) call_mcp_tool("agy-fast_fast", "batch_search") 带 kind="execute"：在 noShell 下仍直接拒绝，绝不放行
+      await client.request("submit", {
+        commandId: "lazy-ext",
+        kind: "send-input",
+        runId: "run-lazy-ext",
+        sessionId: "guarded-lazy",
+        providerId: "agy",
+        input: JSON.stringify({ text: "ASK_PERM_LAZY_EXT_MCP", images: [] }),
+      });
+      const done2 = await waitTerminal(client, "lazy-ext");
+      expect(done2.at(-1)?.type).toBe("completed");
+      expect(done2.some((e) => e.type === "approval-requested")).toBe(false);
+      expect(JSON.stringify(payloads(data, done2))).toContain("denied-handled");
     } finally { client.close(); server.stop(); }
   });
 });

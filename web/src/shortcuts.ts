@@ -11,7 +11,7 @@ import { pickerOpen } from "./new/picker-open.ts";
 export const SHORTCUTS: [keys: string, what: string][] = [
   ["?", "打开快捷键表"],
   ["⌘K / Ctrl+K", "搜索与命令"],
-  ["1-6", "切页：工作 · 今日 · 角色 · 笔记 · 插件 · 设置"],
+  ["1-6", "切页：工作 · 今日 · 角色 · 资料库 · 插件 · 设置"],
   ["j / k", "列表下一项 / 上一项"],
   ["↓ / ↑", "列表下一项 / 上一项（焦点在列表里时）"],
   ["Space", "原地 peek 选中的那件事（需要你的行）"],
@@ -19,8 +19,8 @@ export const SHORTCUTS: [keys: string, what: string][] = [
   ["Esc", "收起 peek / 关面板 / 关闭弹层 / 回到来处；手机上从一件事回列表"],
   ["坞里 Enter", "允许一次"],
   ["坞里 Esc", "拒绝"],
-  ["⌘G / Ctrl+G", "侧栏切换分组视角（状态 / 项目）"],
-  ["⌘1 / Ctrl+1", "窄窗口里开关列表抽屉"],
+  ["⌘G / Ctrl+G", "侧栏切换分组视角（默认分组 / 按项目）"],
+  ["⌘1 / Ctrl+1", "收起或展开左侧导航栏"],
   ["⌘J / Ctrl+J", "开关面板"],
   ["N", "新建"],
   ["c", "新建（同 N）"],
@@ -28,7 +28,7 @@ export const SHORTCUTS: [keys: string, what: string][] = [
   ["g t", "去「今日」"],
   ["g c", "去「日历」"],
   ["g r", "去「角色」"],
-  ["g n", "去「笔记」"],
+  ["g n", "去「资料库」"],
   ["g p", "去「插件」"],
   ["g s", "去「设置」"],
   ["/", "聚焦搜索框"],
@@ -43,7 +43,7 @@ export type KeyAction =
   | { kind: "peek" } | { kind: "group" } | { kind: "list" }
   | { kind: "approve" } | { kind: "deny" } | { kind: "go"; tab: Tab } | { kind: "calendar" } | { kind: "prefix" } | { kind: "jump"; to: "end" | "top" };
 
-const GO: Record<string, Tab> = { w: "work", t: "today", r: "roles", n: "notes", p: "plugins", o: "plugins", s: "settings" };
+const GO: Record<string, Tab> = { w: "work", t: "today", r: "roles", n: "notes", l: "notes", p: "plugins", o: "plugins", s: "settings" };
 
 export type KeyCtx = { inField: boolean; inCard: boolean; overlay: boolean; pendingG: boolean; inButton?: boolean; inList?: boolean };
 /** 一次按键 → 动作（null = 不归快捷键管，放行给浏览器 / 组件） */

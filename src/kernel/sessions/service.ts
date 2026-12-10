@@ -13,6 +13,7 @@ import { clearInitialHistory, initialHistorySignature, readInitialHistory, readI
 import { buildCodexResumeCommand } from "../../sessions/provider-home.ts";
 import { commandSessionImages } from "./session-images.ts";
 import { ROLE_CONTEXT_TAG, roleContextNotice, splitEnvelopes, splitRoleContext, stripRoleContext } from "../../role-context.ts";
+import { hasShareContextEnvelope, wrapShareContext } from "../../share-envelope.ts";
 import { decisionsNotice } from "../approval/notice-envelope.ts";
 import { takeTurnNotices } from "./turn-notices.ts";
 import { preSnapshot, recordTurnSnapshot } from "../../turn-snapshots.ts";
@@ -73,7 +74,7 @@ export const SESSION_STATE_CACHE_LIMIT=256;
 const PROJECTION_CACHE_LIMIT=64,INPUT_CACHE_LIMIT=5000;
 /** 磁盘投影快照：中大会话（>=100 事件）空闲/终态时持久化投影结果，冷读/重启后 signature 一致直接命中，避免同步重放上万个 payload blob。 */
 export const DISK_PROJECTION_MIN_EVENTS = 100;
-const DISK_PROJECTION_VERSION = 1;
+const DISK_PROJECTION_VERSION = 2;
 function diskProjectionFile(dataRoot: string, sessionId: string): string {
   const key = new Bun.CryptoHasher("sha256").update(sessionId).digest("hex");
   return join(dataRoot, "runner", "projection-cache", `${key}.json`);
@@ -241,7 +242,7 @@ export function readStableRunnerSnapshot(dataRoot:string,afterRead?:()=>void):Ru
   return { ...last!, signature: `unstable:${crypto.randomUUID()}:${last!.signature}` };
 }
 class StateLru<K,V> extends Map<K,V>{constructor(private readonly limit:number=SESSION_STATE_CACHE_LIMIT){super();}override get(key:K){const value=super.get(key);if(value!==undefined){super.delete(key);super.set(key,value);}return value;}override set(key:K,value:V){super.delete(key);super.set(key,value);while(this.size>this.limit)super.delete(this.keys().next().value!);return this;}}
-type LiveProjection={projector:RunnerAgentStateProjector;holder:{commands:ReadonlyMap<string,RunnerCommandRecord>};applied:number;lastEventId:string;historyKey:string;archiveKey:string;resetCommandId?:string};
+type LiveProjection={projector:RunnerAgentStateProjector;holder:{commands:ReadonlyMap<string,RunnerCommandRecord>;autoCompactIds:ReadonlySet<string>};applied:number;lastEventId:string;historyKey:string;archiveKey:string;resetCommandId?:string};
 export function shellQuote(value: string): string { return `'${value.replaceAll("'", `'\"'\"'`)}'`; }
 /** 某个原生会话在终端里接着聊的命令：三家 CLI 各自的 resume 语法，cwd 与 CODEX_HOME 一并带上（唯一拼装处，runnerState 与谱系共用） */
 export function resumeFor(s: Pick<SessionRecord, "providerId" | "cwd" | "providerHome">, nativeRef: string): { id: string; tool: string; cmd: string } {
@@ -645,22 +646,33 @@ export class KernelSessionService implements SessionService {
     // 以前每次缓存失效都新建投影器从头重放全部事件（每条 payload blob 读盘 + sha256），活跃会话被网页
     // 2.5s 轮询一次就重放一次。
     const historyKey = this.historyKey(s), archiveKey = archivedSessionEventsSignature(this.dataRoot, s.id);
+    const autoCompactIds = new Set(this.bridge.list(s.id).filter((c) => c.clientMutationId?.startsWith("compact:")).map((c) => c.commandId));
     let live = this.projections.get(s.id);
     const reusable = !!live && live.historyKey === historyKey && live.archiveKey === archiveKey && live.resetCommandId === s.historyResetCommandId && live.applied <= events.length && (live.applied === 0 || events[live.applied - 1].eventId === live.lastEventId);
     if (!reusable) {
-      const holder = { commands }, history = readInitialHistory(this.dataRoot, s.id);
-      const projector = new RunnerAgentStateProjector(s, (event) => { const raw = journal.readPayload(event); return raw ? JSON.parse(raw) : null; }, (id) => holder.commands.get(id), history.length ? history : (this.historyMarkers.has(s.id) ? [this.historyMarkers.get(s.id)!] : []));
+      const holder = { commands, autoCompactIds }, history = readInitialHistory(this.dataRoot, s.id);
+      const projector = new RunnerAgentStateProjector(
+        s,
+        (event) => { const raw = journal.readPayload(event); return raw ? JSON.parse(raw) : null; },
+        (id) => {
+          const cmd = holder.commands.get(id);
+          if (!cmd) return holder.autoCompactIds.has(id) ? { kind: "resume-run", autoCompact: true } : undefined;
+          return holder.autoCompactIds.has(id) ? { ...cmd, autoCompact: true } : cmd;
+        },
+        history.length ? history : (this.historyMarkers.has(s.id) ? [this.historyMarkers.get(s.id)!] : []),
+      );
       live = { projector, holder, applied: 0, lastEventId: "", historyKey, archiveKey, resetCommandId: s.historyResetCommandId };
       this.rebuilds++;
       try { for (const event of this.archivedForRebuild(s)) projector.apply(event); } catch (error) { this.projections.delete(s.id); throw error; }
     }
     live!.holder.commands = commands;
+    live!.holder.autoCompactIds = autoCompactIds;
     try { for (let i = live!.applied; i < events.length; i++) live!.projector.apply(events[i]); }
     catch (error) { this.projections.delete(s.id); throw error; }   // 半截 apply 的投影器不能留：下次从头重建
     live!.applied = events.length; live!.lastEventId = events.at(-1)?.eventId ?? "";
     this.projections.set(s.id, live!);
     const state = { ...live!.projector.state(), ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.archive ? { alive: false, turn: "idle", partial: "", pending: [], operability: "read-only" as const, archiveState: s.archive.state } : { operability: "active" as const }) } as KernelSessionState;
-    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=snapshot?.commandsBySession?(snapshot.commandsBySession.get(s.id)??[]):[...commands.values()].filter((command)=>command.sessionId===s.id),resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&message.name!==EXTERNAL_SYNC_NAME&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||!["start-run","resume-run","send-input"].includes(command.kind))continue;const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
+    const commandJournal=new RunnerCommandJournal(this.dataRoot),orderedCommands=snapshot?.commandsBySession?(snapshot.commandsBySession.get(s.id)??[]):[...commands.values()].filter((command)=>command.sessionId===s.id),resetCommandIndex=s.historyResetCommandId?orderedCommands.findIndex((command)=>command.commandId===s.historyResetCommandId):-1,snapshotHistory=readInitialHistorySnapshot(this.dataRoot,s.id),copiedAt=Date.parse(snapshotHistory?.copiedAt||"")||0,createdAt=Date.parse(s.createdAt)||0,overlap=new Map<string,number>(); if(s.source==="adopted")for(const message of snapshotHistory?.messages??[])if(message.role==="user"&&message.name!==EXTERNAL_SYNC_NAME&&(Date.parse(message.ts||"")||0)>=createdAt)overlap.set(message.text,(overlap.get(message.text)??0)+1);const inputs: import("./types.ts").DevMsg[]=[];for(const [index,command] of orderedCommands.entries()){if(index<=resetCommandIndex||!["start-run","resume-run","send-input"].includes(command.kind))continue;if(autoCompactIds.has(command.commandId)){const status=live!.projector.compactOutcome(command.commandId);const label=status==="running"?"系统正在自动压缩上下文…":status==="failed"?"系统自动压缩上下文未完成":status==="ok"?"系统已自动压缩上下文":"系统自动压缩上下文";inputs.push({role:"system",name:"compact",text:label,ts:command.acceptedAt});continue;}const raw=this.readInputCached(commandJournal,command);if(raw===undefined)continue;let text="";try{text=JSON.parse(raw)?.text;}catch{}const images=commandSessionImages(command.sessionId,raw);if((typeof text!=="string"||!text.trim())&&!images.length)continue;const normalized=typeof text==="string"?text:"",count=overlap.get(normalized)??0;if(s.source==="adopted"&&Date.parse(command.acceptedAt)<=copiedAt&&count>0){overlap.set(normalized,count-1);continue;}
 // 信封（role-context.ts 角色记忆 / notice-envelope.ts 用户的决定）：只给 Provider 看，会话里各换成一行 system 提示——用户说的话保持原样
 const envelope=splitEnvelopes(normalized),said=envelope.rest;if(!said.trim()&&!images.length)continue;if(envelope.decisions?.length)inputs.push({role:"system",name:"decision",text:decisionsNotice(envelope.decisions),ts:command.acceptedAt});if(envelope.role)inputs.push({role:"system",name:"role",text:roleContextNotice(envelope.role),ts:command.acceptedAt});
 const shown=said;
@@ -864,6 +876,20 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     // /compact 维护轮不消费业务通知，避免把决策提示塞进 /compact 破坏指令语义。
     const notices = compactMaintenance ? null : takeTurnNotices(this.dataRoot, { sessionId: s.id, taskIds: s.taskIds }, input.text, { commandId: reserved.command.commandId, runId: reserved.command.runId });
     if (notices) providerInput = { ...normalized, text: notices.text };
+    // 续聊普通任务时自动附带本任务已发布过的 HTML 分享摘要信封，方便模型默认传 share_id 原地更新；
+    // org-main 共享按日会话，改由 orgMainOutgoing 按 threadId 注入，避免跨对话卡片串味。
+    if (!initialDispatch && !compactMaintenance && !s.taskIds.some((tid) => tid.startsWith("org-main"))) {
+      const curText = typeof (providerInput as { text?: unknown }).text === "string" ? (providerInput as { text: string }).text : "";
+      if (curText && !/^\/\S/.test(curText.trim()) && !hasShareContextEnvelope(curText)) {
+        try {
+          const { listSharesForContext } = await import("../../share.ts");
+          const taskShares = listSharesForContext({ taskIds: s.taskIds });
+          if (taskShares.length) {
+            providerInput = { ...(providerInput as Record<string, unknown>), text: wrapShareContext(taskShares) + curText };
+          }
+        } catch { /* 分享索引读取失败不阻塞正常消息发送 */ }
+      }
+    }
     // 学习证据需要 Runner 动手前完成的基线。其余快照保持异步，提交成功才落 start。
     const skillBaseline = initialDispatch ? preSnapshot(this.dataRoot, taskId, undefined, { roleSkillSourceOnly: true }) : null;
     if (skillBaseline) await skillBaseline;

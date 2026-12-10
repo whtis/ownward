@@ -4,6 +4,7 @@ import ai.ownward.app.R
 import ai.ownward.app.data.ApiException
 import ai.ownward.app.data.AppJson
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.PinnedSession
 import ai.ownward.app.data.WorkItem
 import ai.ownward.app.data.WorkItemsPayload
 import ai.ownward.app.ui.theme.ownwardColors
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,9 +30,9 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,18 +65,26 @@ import kotlinx.coroutines.delay
 class WorkListState(private val client: OwnwardClient) {
     var payload by mutableStateOf<WorkItemsPayload?>(null)
         private set
+    var pinned by mutableStateOf<List<PinnedSession>>(emptyList())
+        private set
     var error by mutableStateOf<String?>(null)
     var timezone by mutableStateOf<String?>(null)
         private set
 
     suspend fun refresh() {
         try {
-            payload = client.workItems()
+            val next = client.workItems()
+            payload = next
+            next.pinned?.let { pinned = it }
             error = null
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             error = e.message
         }
+    }
+
+    suspend fun refreshPinned() {
+        runCatching { client.pinnedSessions() }.onSuccess { pinned = it.pinned }
     }
 
     suspend fun loadTimezone() {
@@ -88,7 +98,11 @@ class WorkListState(private val client: OwnwardClient) {
                 client.events().collect { (ev, data) ->
                     if (ev == "work") {
                         val next = runCatching { AppJson.decodeFromString<WorkItemsPayload>(data) }.getOrNull()
-                        if (next != null) { payload = next; error = null } else refresh()
+                        if (next != null) {
+                            payload = next
+                            next.pinned?.let { pinned = it }
+                            error = null
+                        } else refresh()
                     }
                 }
             } catch (e: Exception) {
@@ -98,11 +112,29 @@ class WorkListState(private val client: OwnwardClient) {
         }
     }
 
-    /** 标看过；409 WORK_ITEM_GONE = 卡已经不在看板上，整拉一次就好，不报错 */
+    private fun applyOptimisticSeen(ids: Set<String>, seen: Boolean) {
+        val cur = payload ?: return
+        payload = cur.copy(
+            items = cur.items.map { it ->
+                if (it.id !in ids) it
+                else it.copy(
+                    seen = seen,
+                    fresh = !seen,
+                    manualUnread = !seen,
+                    unreadCount = null,
+                    collaboration = if (it.collaboration?.rootTaskId == it.id) it.collaboration.copy(ownSeen = seen) else it.collaboration,
+                )
+            },
+        )
+    }
+
+    /** 标已读；409 WORK_ITEM_GONE = 卡已经不在看板上，整拉一次就好，不报错 */
     suspend fun markSeen(ids: List<String>) {
-        if (ids.isEmpty()) return
+        val unique = ids.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return
+        applyOptimisticSeen(unique.toSet(), seen = true)
         try {
-            client.workItemsSeen(ids)
+            client.workItemsSeen(unique)
         } catch (e: ApiException) {
             if (e.errorCode != "WORK_ITEM_GONE") error = e.message
         } catch (e: Exception) {
@@ -111,11 +143,132 @@ class WorkListState(private val client: OwnwardClient) {
         }
         refresh()
     }
+
+    /** 手动标为未读（多端持久化同步） */
+    suspend fun markUnread(ids: List<String>): Boolean {
+        val unique = ids.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return false
+        applyOptimisticSeen(unique.toSet(), seen = false)
+        var ok = true
+        try {
+            client.workItemsUnread(unique)
+        } catch (e: ApiException) {
+            if (e.errorCode != "WORK_ITEM_GONE") {
+                error = e.message
+                ok = false
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message
+            ok = false
+        }
+        refresh()
+        return ok
+    }
+
+    /** 安全一键「全部已读」：只清除普通未读，严格保留待处理（待回复/待确认/出错）；返回 (marked, preservedActionCount) 供撤销 */
+    suspend fun markAllPlainUnread(ids: List<String>, includeAutomated: Boolean = false): Pair<List<String>, Int>? {
+        val unique = ids.filter { it.isNotEmpty() }.distinct()
+        if (unique.isEmpty()) return null
+        applyOptimisticSeen(unique.toSet(), seen = true)
+        var marked = unique
+        var preserved = 0
+        try {
+            val res = client.workItemsSeenAll(unique, includeAutomated = includeAutomated)
+            marked = res.marked
+            preserved = res.preservedActionCount
+        } catch (e: ApiException) {
+            if (e.code == 404 || e.code == 405) {
+                try {
+                    client.workItemsSeen(unique)
+                } catch (inner: ApiException) {
+                    if (inner.errorCode == "WORK_ITEM_GONE") marked = emptyList()
+                    else {
+                        error = inner.message
+                        refresh()
+                        return null
+                    }
+                } catch (inner: Exception) {
+                    if (inner is CancellationException) throw inner
+                    error = inner.message
+                    refresh()
+                    return null
+                }
+            } else {
+                error = e.message
+                refresh()
+                return null
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message
+            refresh()
+            return null
+        }
+        refresh()
+        return marked to preserved
+    }
+
+    suspend fun togglePin(it: WorkItem) {
+        val pair = pinRefOfItem(it) ?: return
+        val nextPin = !isItemPinned(it, pinned)
+        try {
+            client.setSessionPinned(
+                kind = pair.first,
+                ref = pair.second,
+                pin = nextPin,
+                project = it.who.project.takeIf { s -> s.isNotEmpty() },
+                title = it.title.takeIf { s -> s.isNotEmpty() },
+            )
+            refreshPinned()
+            refresh()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message
+        }
+    }
+
+    suspend fun archive(it: WorkItem): String? {
+        val targetId = mobileArchiveTargetId(it)
+        if (targetId.isEmpty()) return null
+        val cur = payload
+        if (cur != null) {
+            payload = cur.copy(
+                items = cur.items.filterNot { x -> x.id == it.id || x.id == targetId || mobileArchiveTargetId(x) == targetId },
+                archivedCount = (cur.archivedCount ?: 0) + 1,
+            )
+        }
+        return try {
+            client.archiveSessions(listOf(targetId), restore = false)
+            refresh()
+            targetId
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message
+            refresh()
+            null
+        }
+    }
+
+    suspend fun restoreSession(id: String): Boolean {
+        if (id.isEmpty()) return false
+        return try {
+            client.archiveSessions(listOf(id), restore = true)
+            refresh()
+            true
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            error = e.message
+            refresh()
+            false
+        }
+    }
 }
 
 @Composable
 fun WorkListEffects(state: WorkListState) {
     LaunchedEffect(state) { state.loadTimezone() }
+    LaunchedEffect(state) { state.refreshPinned() }
     LaunchedEffect(state) { state.stream() }
     Poller(key = "work-items") {
         state.refresh()
@@ -132,12 +285,19 @@ fun LazyListScope.workListItems(
     onToggleSeen: (String) -> Unit,
     onOpen: (WorkItem) -> Unit,
     onMarkSeen: (List<String>) -> Unit,
+    allItems: List<WorkItem> = emptyList(),
+    pendingSessionIds: List<String> = emptyList(),
     highlightId: String? = null,
     searching: Boolean = false,
     expandedSubtasks: Map<String, Boolean> = emptyMap(),
     onToggleSubtasks: (String, Boolean) -> Unit = { _, _ -> },
+    expandedPinned: Boolean = false,
+    onTogglePinnedExpand: () -> Unit = {},
+    onLongClickItem: ((WorkItem, MobileRowSignal) -> Unit)? = null,
 ) {
     val now = System.currentTimeMillis()
+    val pendingSet = pendingSessionIds.filter { it.isNotEmpty() }.toSet()
+    val delegatedParents = mobileDelegatedParents(allItems, pendingSessionIds)
     fun isSubExpanded(parentId: String, children: List<WorkItem>): Boolean {
         if (children.isEmpty()) return false
         if (searching) return true
@@ -148,40 +308,68 @@ fun LazyListScope.workListItems(
     groups.forEach { g ->
         item(key = "wg-" + g.key) {
             Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { SectionHeader(g.label + if (g.items.isNotEmpty()) " ${g.items.size}" else "") }
-                val unseen = unseenDone(g)
-                if (unseen.isNotEmpty()) TextButton(onClick = { onMarkSeen(unseen) }) {
-                    Text(tr("全部看过", "Mark all seen"), style = MaterialTheme.typography.labelSmall)
+                if (g.key == "pinned") {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(Modifier.width(16.dp))
+                        Icon(
+                            Icons.Outlined.PushPin,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "${g.label} ${g.items.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(vertical = 8.dp),
+                        )
+                    }
+                } else {
+                    Box(Modifier.weight(1f)) { SectionHeader(g.label + if (g.items.isNotEmpty()) " ${g.items.size}" else "") }
                 }
             }
         }
-        g.items.forEach { parent ->
+        val visibleItems = if (g.key == "pinned" && !expandedPinned && !searching && g.items.size > MOBILE_PIN_CAP) {
+            g.items.take(MOBILE_PIN_CAP)
+        } else g.items
+        val hiddenPinned = if (g.key == "pinned") (g.items.size - visibleItems.size).coerceAtLeast(0) else 0
+        visibleItems.forEach { parent ->
             val children = g.childrenByRoot[parent.id].orEmpty()
             val subOpen = isSubExpanded(parent.id, children)
-            val subActive = children.isNotEmpty() && hasActiveSubtask(children)
-            item(key = "wi-" + parent.id) {
+            val ownSig = mobileRowSignal(parent, delegatedParents, pendingSet, hasVisibleChildren = children.isNotEmpty())
+            val childrenAgg = aggregateMobileSubtasksSignal(children, delegatedParents, pendingSet)
+            val displaySig = effectiveMobileParentSignal(ownSig, childrenAgg, subOpen)
+            item(key = "wi-" + g.key + "-" + parent.id) {
                 WorkRow(
                     it = parent,
                     now = now,
                     timezone = timezone,
+                    signal = displaySig,
+                    isDelegatedParent = parent.id in delegatedParents,
                     onOpen = { onOpen(parent) },
-                    onMarkSeen = { onMarkSeen(listOf(parent.id)) },
+                    onDismiss = if (canQuickDismiss(parent)) ({ onMarkSeen(listOf(parent.id)) }) else null,
+                    onLongClick = if (onLongClickItem != null) ({ onLongClickItem(parent, ownSig) }) else ({ onMarkSeen(listOf(parent.id)) }),
                     highlight = parent.id == highlightId,
                     subtasksCount = children.size,
                     subtasksExpanded = subOpen,
-                    subtasksActive = subActive,
+                    subtasksAgg = childrenAgg,
                     onToggleSubtasks = if (children.isNotEmpty()) ({ onToggleSubtasks(parent.id, !subOpen) }) else null,
                 )
             }
             if (subOpen) {
                 children.forEach { child ->
-                    item(key = "wic-" + parent.id + "-" + child.id) {
+                    val childSig = mobileRowSignal(child, delegatedParents, pendingSet, hasVisibleChildren = false)
+                    item(key = "wic-" + g.key + "-" + parent.id + "-" + child.id) {
                         WorkRow(
                             it = child,
                             now = now,
                             timezone = timezone,
+                            signal = childSig,
                             onOpen = { onOpen(child) },
-                            onMarkSeen = if (!child.seen) ({ onMarkSeen(listOf(child.id)) }) else null,
+                            onDismiss = if (!child.seen && canQuickDismiss(child)) ({ onMarkSeen(listOf(child.id)) }) else null,
+                            onLongClick = if (onLongClickItem != null) ({ onLongClickItem(child, childSig) }) else if (!child.seen) ({ onMarkSeen(listOf(child.id)) }) else null,
                             highlight = child.id == highlightId,
                             isChild = true,
                         )
@@ -189,41 +377,56 @@ fun LazyListScope.workListItems(
                 }
             }
         }
+        if (hiddenPinned > 0) {
+            item(key = "wg-pinned-more") {
+                TextButton(onClick = onTogglePinnedExpand, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text(tr("展开其余 $hiddenPinned 条", "Show $hiddenPinned more"), style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
         if (g.seen.isNotEmpty()) {
             val open = searching || g.key in expandedSeen
             if (!searching) item(key = "wg-seen-" + g.key) {
                 TextButton(onClick = { onToggleSeen(g.key) }, modifier = Modifier.padding(horizontal = 8.dp)) {
-                    Text((if (open) tr("收起", "Collapse") else tr("看过的 ${g.seen.size} 件", "${g.seen.size} seen")), style = MaterialTheme.typography.labelSmall)
+                    Text((if (open) tr("收起", "Collapse") else tr("已读 ${g.seen.size} 项", "${g.seen.size} read")), style = MaterialTheme.typography.labelSmall)
                 }
             }
             if (open) {
                 g.seen.forEach { parent ->
                     val children = g.childrenByRoot[parent.id].orEmpty()
                     val subOpen = isSubExpanded(parent.id, children)
-                    val subActive = children.isNotEmpty() && hasActiveSubtask(children)
+                    val ownSig = mobileRowSignal(parent, delegatedParents, pendingSet, hasVisibleChildren = children.isNotEmpty())
+                    val childrenAgg = aggregateMobileSubtasksSignal(children, delegatedParents, pendingSet)
+                    val displaySig = effectiveMobileParentSignal(ownSig, childrenAgg, subOpen)
                     item(key = "ws-" + parent.id) {
                         WorkRow(
                             it = parent,
                             now = now,
                             timezone = timezone,
+                            signal = displaySig,
+                            isDelegatedParent = parent.id in delegatedParents,
                             onOpen = { onOpen(parent) },
-                            onMarkSeen = null,
+                            onDismiss = null,
+                            onLongClick = if (onLongClickItem != null) ({ onLongClickItem(parent, ownSig) }) else null,
                             highlight = parent.id == highlightId,
                             subtasksCount = children.size,
                             subtasksExpanded = subOpen,
-                            subtasksActive = subActive,
+                            subtasksAgg = childrenAgg,
                             onToggleSubtasks = if (children.isNotEmpty()) ({ onToggleSubtasks(parent.id, !subOpen) }) else null,
                         )
                     }
                     if (subOpen) {
                         children.forEach { child ->
+                            val childSig = mobileRowSignal(child, delegatedParents, pendingSet, hasVisibleChildren = false)
                             item(key = "wsc-" + parent.id + "-" + child.id) {
                                 WorkRow(
                                     it = child,
                                     now = now,
                                     timezone = timezone,
+                                    signal = childSig,
                                     onOpen = { onOpen(child) },
-                                    onMarkSeen = null,
+                                    onDismiss = null,
+                                    onLongClick = if (onLongClickItem != null) ({ onLongClickItem(child, childSig) }) else null,
                                     highlight = child.id == highlightId,
                                     isChild = true,
                                 )
@@ -242,18 +445,36 @@ private fun WorkRow(
     it: WorkItem,
     now: Long,
     timezone: String?,
+    signal: MobileRowSignal,
+    isDelegatedParent: Boolean = false,
     onOpen: () -> Unit,
-    onMarkSeen: (() -> Unit)?,
+    onDismiss: (() -> Unit)?,
+    onLongClick: (() -> Unit)? = null,
     highlight: Boolean = false,
     isChild: Boolean = false,
     subtasksCount: Int = 0,
     subtasksExpanded: Boolean = false,
-    subtasksActive: Boolean = false,
+    subtasksAgg: MobileSubtasksAggregate? = null,
     onToggleSubtasks: (() -> Unit)? = null,
 ) {
     val color = hexColor(itemColor(it))
-    val st = itemStatus(it)
-    val showQuickSeen = onMarkSeen != null && canQuickMarkSeen(it)
+    val st = if (isDelegatedParent) {
+        val ownCol = it.collaboration?.ownColumn
+        if (ownCol == "running" || (it.collaboration?.running ?: 0) > 0) {
+            ItemStatus("run", it.reason.ifEmpty { tr("在办", "In progress") })
+        } else {
+            ItemStatus("done", it.conclusion)
+        }
+    } else itemStatus(it)
+    val emphasized = signal.kind != MobileSignalKind.READ
+    val subActive = subtasksAgg != null && subtasksAgg.kind != "none"
+    val subToneColor = when {
+        subtasksExpanded || subtasksAgg == null -> ownwardColors.TextDim
+        subtasksAgg.kind == "action" -> if (subtasksAgg.actionTag?.isDanger == true) ownwardColors.Danger else ownwardColors.Warn
+        subtasksAgg.kind == "unread" -> ownwardColors.Accent
+        subtasksAgg.kind == "running" -> ownwardColors.Success
+        else -> ownwardColors.TextDim
+    }
     val avatarSize = if (isChild) 24.dp else 32.dp
     Row(
         Modifier
@@ -276,10 +497,10 @@ private fun WorkRow(
         Row(
             Modifier
                 .weight(1f)
-                .combinedClickable(onClick = onOpen, onLongClick = onMarkSeen, onLongClickLabel = if (onMarkSeen != null) tr("标为看过", "Mark as seen") else null)
+                .combinedClickable(onClick = onOpen, onLongClick = onLongClick, onLongClickLabel = if (onLongClick != null) tr("更多操作", "More actions") else null)
                 .padding(
                     start = if (isChild) 4.dp else 16.dp,
-                    end = if (showQuickSeen) 4.dp else 16.dp,
+                    end = 16.dp,
                     top = if (isChild) 6.dp else 8.dp,
                     bottom = if (isChild) 6.dp else 8.dp,
                 ),
@@ -314,12 +535,13 @@ private fun WorkRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        it.title.ifBlank { it.id },
+                        workHeadline(it),
                         style = if (isChild) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-                        fontWeight = if (it.seen) FontWeight.Normal else FontWeight.SemiBold,
+                        fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (signal.kind == MobileSignalKind.READ) ownwardColors.Text.copy(alpha = 0.82f) else ownwardColors.Text,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                     )
                     if (!isChild && subtasksCount > 0 && onToggleSubtasks != null) {
                         val badgeDesc = if (subtasksExpanded) {
@@ -333,7 +555,7 @@ private fun WorkRow(
                                 .background(if (subtasksExpanded) ownwardColors.Surface3 else ownwardColors.Surface2)
                                 .border(
                                     width = 1.dp,
-                                    color = if (subtasksActive) ownwardColors.Outline else ownwardColors.OutlineFaint,
+                                    color = if (subActive && !subtasksExpanded) subToneColor.copy(alpha = 0.45f) else if (subActive) ownwardColors.Outline else ownwardColors.OutlineFaint,
                                     shape = RoundedCornerShape(6.dp),
                                 )
                                 .clickable(onClick = onToggleSubtasks)
@@ -344,60 +566,145 @@ private fun WorkRow(
                             Text(
                                 "↳ $subtasksCount",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (subtasksActive || subtasksExpanded) ownwardColors.Text else ownwardColors.TextDim,
-                                fontWeight = if (subtasksActive) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (subtasksExpanded) ownwardColors.Text else if (subActive) subToneColor else ownwardColors.TextDim,
+                                fontWeight = if (subActive) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                    RowSignalBadge(signal)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        workSubtitle(it, now, timezone),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onDismiss != null) {
+                        Box(
+                            Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onDismiss),
+                            contentAlignment = Alignment.CenterEnd,
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = if (it.kind == "pr") tr("不再提醒", "Dismiss PR") else tr("忽略", "Dismiss"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp),
                             )
                         }
                     }
                 }
-                Text(
-                    workSubtitle(it, now, timezone), style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                StatusLine(st)
-            }
-        }
-        if (showQuickSeen) {
-            IconButton(
-                onClick = { onMarkSeen?.invoke() },
-                modifier = Modifier.padding(end = 6.dp).size(40.dp),
-            ) {
-                Box(
-                    Modifier
-                        .size(26.dp)
-                        .border(1.5.dp, ownwardColors.Success, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Filled.Check,
-                        contentDescription = tr("标为已读", "Mark as read"),
-                        tint = ownwardColors.Success,
-                        modifier = Modifier.size(16.dp),
-                    )
+                if (st.text.isNotEmpty()) {
+                    RowDetailLine(st)
                 }
             }
         }
     }
 }
 
-/** 一句状态：只有「等你」铺暖底；失败标红；在跑 / 有结论是色点 + 文字 */
+@Composable
+private fun RowDetailLine(st: ItemStatus) {
+    val text = st.text + (st.count?.let { " ×$it" } ?: "")
+    if (text.isEmpty()) return
+    when (st.tone) {
+        "wait" -> Text(text, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        "bad" -> Text(text, style = MaterialTheme.typography.labelSmall, color = ownwardColors.Danger, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        "run" -> Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(ownwardColors.Success)
+            Spacer(Modifier.width(6.dp))
+            Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        else -> Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun RowSignalBadge(signal: MobileRowSignal) {
+    when (signal.kind) {
+        MobileSignalKind.ACTION -> {
+            val tag = signal.actionTag ?: return
+            val c = if (tag.isDanger) ownwardColors.Danger else ownwardColors.Warn
+            Text(
+                tag.label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = c,
+                maxLines = 1,
+                modifier = Modifier
+                    .background(c.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        MobileSignalKind.UNREAD -> {
+            val n = signal.unreadCount
+            if (n != null && n > 0) {
+                val label = if (n > 99) "99+" else n.toString()
+                Box(
+                    Modifier
+                        .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                        .padding(horizontal = if (n > 9) 5.dp else 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Box(
+                    Modifier
+                        .padding(horizontal = 2.dp)
+                        .size(8.dp)
+                        .background(ownwardColors.Accent, CircleShape),
+                )
+            }
+        }
+        MobileSignalKind.RUNNING -> {
+            Box(
+                Modifier
+                    .padding(horizontal = 2.dp)
+                    .size(7.dp)
+                    .background(ownwardColors.Success, CircleShape),
+            )
+        }
+        MobileSignalKind.READ -> Unit
+    }
+}
+
+/** 一句状态：等你铺暖底、失败标红、在跑带绿点；已完成只展示有效结论摘录（无结论时留白，不再画灰点或「有结论」） */
 @Composable
 internal fun StatusLine(st: ItemStatus) {
-    val c = when (st.tone) {
-        "wait" -> ownwardColors.Warn
-        "bad" -> ownwardColors.Danger
-        "run" -> ownwardColors.Success
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
     val text = st.text + (st.count?.let { " ×$it" } ?: "")
-    if (st.tone == "wait" || st.tone == "bad") {
-        Text(
-            text, style = MaterialTheme.typography.labelSmall, color = c, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.background(c.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-        )
-    } else Row(verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(c)
-        Spacer(Modifier.width(6.dp))
-        Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (text.isEmpty()) return
+    when (st.tone) {
+        "wait", "bad" -> {
+            val c = if (st.tone == "wait") ownwardColors.Warn else ownwardColors.Danger
+            Text(
+                text, style = MaterialTheme.typography.labelSmall, color = c, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.background(c.copy(alpha = 0.12f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        "run" -> Row(verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(ownwardColors.Success)
+            Spacer(Modifier.width(6.dp))
+            Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        else -> {
+            Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }

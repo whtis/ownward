@@ -125,12 +125,22 @@ struct SplitTests {
         invariant(msgs, segs)
     }
 
-    @Test func 压缩进度进过程_换引擎分叉留在主对话() {
-        let msgs = [user("继续"), sys("⏳ 正在压缩上下文（/compact）…"), sys("已切换引擎", "handoff"), sys("已从原会话分叉", "fork"), assistant("好了")]
+    @Test func 压缩进度进过程_换引擎分叉自动压缩留在主对话且不拉长用时() {
+        let msgs = [
+            DevMsg(role: "user", text: "继续", ts: "2026-12-08T02:52:44.000Z"),
+            DevMsg(role: "system", text: "⏳ 正在压缩上下文（/compact）…", ts: "2026-12-08T02:53:00.000Z"),
+            DevMsg(role: "system", text: "已切换引擎", name: "handoff", ts: "2026-12-08T02:54:00.000Z"),
+            DevMsg(role: "system", text: "已从原会话分叉", name: "fork", ts: "2026-12-08T02:55:00.000Z"),
+            DevMsg(role: "assistant", text: "好了", ts: "2026-12-08T03:00:44.000Z"),
+            DevMsg(role: "system", text: "系统已自动压缩上下文", name: "compact", ts: "2026-12-08T05:00:44.000Z"),
+        ]
         let segs = splitConversation(msgs)
-        #expect(segs[0].main == [0, 2, 3, 4])
+        #expect(segs.count == 1)
+        #expect(segs[0].main == [0, 2, 3, 4, 5])
         #expect(segs[0].process == [1])
         #expect(segs[0].errors == 0)
+        #expect(segmentSummary(segs[0], msgs: msgs).durationMs == 8 * 60_000)
+        invariant(msgs, segs)
     }
 
     @Test func legacy会话的失败按文本认() {
@@ -188,7 +198,7 @@ struct SplitTests {
         let tail = splitConversation([tool("Read"), assistant("续")])
         #expect(segmentTitle(tail[0], msgs: [tool("Read"), assistant("续")], omitted: 30, k: 0) == "（更早的内容）")
         #expect(segmentTitle(tail[0], msgs: [tool("Read"), assistant("续")], omitted: 0, k: 0) == "会话开始")
-        #expect(segmentStatus(segs[0]) == "1 步")
+        #expect(segmentStatus(segs[0]) == "工具记录 1 条")
         #expect(segmentStatus(splitConversation(msgs, running: true)[1]) == "进行中")
     }
 
@@ -216,5 +226,124 @@ struct SplitTests {
         ]
         let left = reconcileOptimistic(opts, serverMsgs: msgs, queued: [])
         #expect(left.map(\.id) == ["2", "3"])
+    }
+
+    @Test func 交付回执留主对话不拉长用时且解码完整() throws {
+        let json = """
+        {
+          "messages": [
+            { "role": "user", "text": "修弹窗", "ts": "2026-12-07T08:00:00.000Z" },
+            { "role": "tool", "name": "Edit", "text": "a.tsx", "ts": "2026-12-07T08:00:30.000Z" },
+            { "role": "assistant", "text": "请点请求坞", "ts": "2026-12-07T08:01:00.000Z" },
+            {
+              "role": "system",
+              "name": "delivery-receipt",
+              "text": "已上线生产",
+              "ts": "2026-12-07T11:30:00.000Z",
+              "receipt": {
+                "id": "dlv-1",
+                "kind": "delivery",
+                "taskId": "20261207-wt4n",
+                "title": "可交付放行",
+                "choiceLabel": "预发布并上线",
+                "actedAt": "2026-12-07T11:30:00.000Z",
+                "endedAt": "2026-12-07T11:36:00.000Z",
+                "via": "web",
+                "action": "stage-ship",
+                "status": "shipped",
+                "branch": "ownward/20261207-wt4n",
+                "targetBranch": "master",
+                "commitSha": "7eda0fa3",
+                "pushed": true,
+                "deployed": true
+              }
+            }
+          ],
+          "turn": "idle"
+        }
+        """
+        let st = try JSONDecoder().decode(AgentState.self, from: Data(json.utf8))
+        #expect(st.hasActiveDeliveryReceipt == false)
+        let r = try #require(st.messages.last?.receipt)
+        #expect(r.status == "shipped")
+        #expect(r.commitSha == "7eda0fa3")
+        #expect(r.targetBranch == "master")
+        #expect(r.pushed == true)
+        #expect(r.deployed == true)
+
+        let segs = splitConversation(st.messages)
+        invariant(st.messages, segs)
+        #expect(segs.count == 1)
+        #expect(segs[0].main == [0, 2, 3])
+        #expect(segmentDurationMs(segs[0], msgs: st.messages) == 60_000)
+        let sp = splitMainForProc(segs[0].main, msgs: st.messages)
+        #expect(sp.beforeProc == [0, 2])
+        #expect(sp.afterProc == [3])
+
+        let activeJson = """
+        {
+          "messages": [
+            {
+              "role": "system",
+              "name": "delivery-receipt",
+              "text": "等待空闲",
+              "ts": "2026-12-08T03:00:00.000Z",
+              "receipt": {
+                "id": "dlv-2",
+                "kind": "delivery",
+                "taskId": "t2",
+                "title": "交付放行",
+                "choiceLabel": "预发布并上线",
+                "actedAt": "2026-12-08T03:00:00.000Z",
+                "status": "waiting_idle",
+                "phase": "等待生产 Runner 空闲升级生产"
+              }
+            }
+          ],
+          "turn": "idle"
+        }
+        """
+        let activeSt = try JSONDecoder().decode(AgentState.self, from: Data(activeJson.utf8))
+        #expect(activeSt.hasActiveDeliveryReceipt == true)
+    }
+
+    @Test func 结构化调用计数_文件归因_顶栏状态与验证摘要三端同表() {
+        let msgs = [
+            DevMsg(role: "user", text: "修复", ts: "2026-12-09T02:35:00.000Z"),
+            DevMsg(role: "tool", text: "src/bad.ts", name: "Edit", ts: "2026-12-09T02:35:05.000Z", callId: "e-fail", toolName: "Edit"),
+            DevMsg(role: "tool", text: "not found", name: "⚠️ Edit", ts: "2026-12-09T02:35:06.000Z", callId: "e-fail", toolName: "Edit", outcome: "error"),
+            DevMsg(role: "tool", text: "apply", name: "mcp_agy-fast_fast_apply_edits", ts: "2026-12-09T02:35:10.000Z", callId: "ae-1", toolName: "mcp_agy-fast_fast_apply_edits"),
+            DevMsg(role: "tool", text: "Partial", name: "⚠️ mcp_agy-fast_fast_apply_edits", ts: "2026-12-09T02:35:11.000Z", callId: "ae-1", toolName: "mcp_agy-fast_fast_apply_edits", outcome: "partial", editedPaths: ["src/a.ts", "src/b.ts"]),
+            DevMsg(role: "tool", text: "./verify.sh", name: "Bash", ts: "2026-12-09T02:35:15.000Z", callId: "v-1", toolName: "Bash"),
+            DevMsg(role: "tool", text: "6/6 pass", name: "↳ Bash", ts: "2026-12-09T02:35:20.000Z", callId: "v-1", toolName: "Bash", outcome: "ok"),
+            DevMsg(role: "tool", text: "./verify.sh", name: "验证", ts: "2026-12-09T02:35:20.000Z", callId: "v-1", verify: ToolVerify(label: "verify.sh", scope: "./verify.sh", ok: true)),
+            DevMsg(role: "assistant", text: "全部完成", ts: "2026-12-09T02:35:25.000Z"),
+        ]
+        let segs = splitConversation(msgs)
+        #expect(segs[0].hasCallIds == true)
+        #expect(segs[0].toolCalls == 3)
+        #expect(segs[0].tools == 7)
+        #expect(segs[0].toolErrors == 2)
+        #expect(segs[0].systemErrors == 0)
+        #expect(segmentEditsDetail(msgs, seg: segs[0]) == SegmentEditsResult(paths: ["src/a.ts", "src/b.ts"], proven: true))
+        let teOk = matchSegmentTurnEnd(msgs, segs: segs, k: 0, turnEnds: [TurnEnd(type: "completed", at: "2026-12-09T02:35:26.000Z", commandId: "c1")])
+        #expect(segmentAlert(segs[0], msgs: msgs, turnEnd: teOk) == nil)
+        #expect(formatVerifySummary(segmentVerifications(msgs, seg: segs[0])) == VerifySummary(text: "✓ verify.sh", tone: "ok"))
+
+        let authFail = [DevMsg(role: "user", text: "查一下", ts: "2026-12-09T02:10:00.000Z"), sys("⚠️ 登录过期", "error")]
+        let authSegs = splitConversation(authFail)
+        #expect(authSegs[0].toolErrors == 0)
+        #expect(authSegs[0].systemErrors == 1)
+        #expect(segmentAlert(authSegs[0], msgs: authFail, turnEnd: TurnEnd(type: "failed", at: "2026-12-09T02:10:02.000Z"))?.kind == "failed")
+
+        let multiVer = [
+            DevMsg(role: "user", text: "测试", ts: "2026-12-09T02:30:00.000Z"),
+            DevMsg(role: "tool", text: "bun test", name: "验证", verify: ToolVerify(label: "bun test", scope: "bun test", ok: false)),
+            DevMsg(role: "tool", text: "tsc", name: "验证", verify: ToolVerify(label: "tsc", scope: "tsc", ok: true)),
+            DevMsg(role: "assistant", text: "单测挂", ts: "2026-12-09T02:30:07.000Z"),
+        ]
+        let multiSegs = splitConversation(multiVer)
+        #expect(segmentAlert(multiSegs[0], msgs: multiVer, turnEnd: TurnEnd(type: "completed", at: "2026-12-09T02:30:08.000Z"))?.kind == "verify_failed")
+        #expect(formatVerifySummary(segmentVerifications(multiVer, seg: multiSegs[0]))?.tone == "bad")
     }
 }

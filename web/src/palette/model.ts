@@ -8,11 +8,11 @@ import type { SearchHit, VerticalNavItem, WorkItem } from "../types.ts";
 import { noteRelPath, noteRoute } from "../notes/path.ts";
 import { TODAY_CALENDAR, type Route } from "../route.ts";
 
-export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "note";
+export type PalGroup = "page" | "setting" | "action" | "item" | "session" | "note" | "share";
 export type PalTarget = { route: Partial<Route> } | { action: string } | { href: string };
 export type PalItem = { key: string; group: PalGroup; label: string; hint: string; target: PalTarget; terms?: string; /** 设置项的 JSON Pointer：只在输入以 / 开头时参与匹配 */ ptr?: string };
 
-export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["notes", "笔记"], ["plugins", "插件"], ["settings", "设置"]];
+export const PAGES: [Route["tab"], string][] = [["work", "工作"], ["today", "今日"], ["roles", "角色"], ["notes", "资料库"], ["plugins", "插件"], ["settings", "设置"]];
 export const ACTIONS: [string, string][] = [["new", "新建"], ["dispatch", "指定目录派任务"], ["triage", "立即分流"], ["heartbeat", "立即心跳"], ["skin", "更换皮肤"], ["keys", "快捷键表"]];
 
 type Tr = (k: string, ...a: Array<string | number>) => string;
@@ -21,14 +21,32 @@ const id: Tr = (k, ...a) => k.replace(/\{(\d+)\}/g, (m, i) => (a[Number(i)] !== 
 /** 静态项 + 一件事：面板一打开就有，不等网络 */
 export function localItems(p: { sections: readonly { id: string; label: string; desc: string }[]; work: readonly WorkItem[]; verticals?: readonly VerticalNavItem[]; settings?: readonly PalItem[] }, t: Tr = id): PalItem[] {
   const out: PalItem[] = [];
-  for (const [tab, name] of PAGES) out.push({ key: `page:${tab}`, group: "page", label: t("去 · {0}", t(name)), hint: t("页面"), target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}) } } });
+  for (const [tab, name] of PAGES) out.push({
+    key: `page:${tab}`,
+    group: "page",
+    label: t("去 · {0}", t(name)),
+    hint: t("页面"),
+    ...(tab === "notes" ? { terms: `${t("笔记")} ${t("笔记库")} ${t("分享")} library notes shares` } : {}),
+    target: { route: { tab, item: null, ...(tab === "today" ? { todayView: null } : {}), ...(tab === "notes" ? { libraryTab: null, shareId: null } : {}) } },
+  });
+  out.push({ key: "page:shares", group: "page", label: t("去 · {0}", t("分享管理")), hint: t("资料库"), terms: `${t("分享")} ${t("资料库")} shares library`, target: { route: { tab: "notes", libraryTab: "shares", shareId: null, item: null } } });
   out.push({ key: "page:calendar", group: "page", label: t("去 · {0}", t("日历")), hint: t("今日"), target: { route: { ...TODAY_CALENDAR, item: null } } });
   out.push({ key: "page:portfolio", group: "page", label: t("去 · {0}", t("资产总览")), hint: t("插件"), target: { route: { tab: "plugins", item: "portfolio" } } });
   out.push({ key: "page:insights", group: "page", label: t("去 · {0}", t("运行洞察")), hint: t("插件"), target: { route: { tab: "plugins", item: "insights" } } });
   out.push({ key: "page:sources", group: "page", label: t("去 · {0}", t("消息与外部会话")), hint: t("插件"), target: { route: { tab: "plugins", item: "sources" } } });
   for (const s of p.sections) out.push({ key: `set:${s.id}`, group: "page", label: t("设置 · {0}", t(s.label)), hint: t(s.desc), target: { route: { tab: "settings", item: s.id } } });
   for (const [a, name] of ACTIONS) out.push({ key: `act:${a}`, group: "action", label: t(name), hint: t("动作"), target: { action: a } });
-  for (const w of p.work) out.push({ key: `item:${w.id}`, group: "item", label: w.title || w.id, hint: [w.who?.roleName || w.who?.project, w.reason].filter(Boolean).join(" · "), target: { route: { tab: "work", item: w.id } } });
+  for (const w of p.work) {
+    const isRoom = Boolean(w.room) || w.id.startsWith("room:");
+    out.push({
+      key: `item:${w.id}`,
+      group: "item",
+      label: w.title || w.id,
+      hint: [isRoom ? t("协作室") : "", w.who?.roleName || w.who?.project, w.reason].filter(Boolean).join(" · "),
+      ...(isRoom ? { terms: `${t("协作室")} room` } : {}),
+      target: { route: { tab: "work", item: w.id } },
+    });
+  }
   out.push(...(p.settings || []));
   return out;
 }
@@ -54,7 +72,13 @@ export function sessionItems(hits: readonly SearchHit[], t: Tr = id): PalItem[] 
   for (const h of hits) {
     if (!h?.taskId || seen.has(h.taskId)) continue;
     seen.add(h.taskId);
-    out.push({ key: `ses:${h.taskId}`, group: "session", label: String(h.snippet || h.title || h.taskId).replace(/\s+/g, " ").slice(0, 120), hint: [h.project, h.title || h.taskId].filter(Boolean).join(" · ") + (h.archived ? ` · ${t("已归档")}` : ""), target: { route: { tab: "work", item: h.taskId } } });
+    const isRoom = h.taskId.startsWith("room:");
+    const hintParts = [
+      isRoom ? t("协作室") : "",
+      h.project && (!isRoom || h.project !== "协作室") ? h.project : "",
+      h.title || h.taskId,
+    ].filter(Boolean);
+    out.push({ key: `ses:${h.taskId}`, group: "session", label: String(h.snippet || h.title || h.taskId).replace(/\s+/g, " ").slice(0, 120), hint: hintParts.join(" · ") + (h.archived ? ` · ${t("已归档")}` : ""), target: { route: { tab: "work", item: h.taskId } } });
   }
   return out;
 }
@@ -69,6 +93,20 @@ export function noteItems(hits: readonly { path: string; name?: string; dir?: st
       target: { route: rel ? { tab: "notes" as const, path: rel, item: null } : noteRoute(vaultRoot, h.path) },
     };
   });
+}
+
+export function shareItems(
+  hits: readonly { token: string; title: string; visibilityLabel?: string; summary?: string; source?: { roleName?: string } | null; expired?: boolean }[],
+  t: Tr = id,
+): PalItem[] {
+  return hits.filter((h) => typeof h?.token === "string" && h.token).slice(0, 15).map((h) => ({
+    key: `share:${h.token}`,
+    group: "share" as const,
+    label: h.title || h.token,
+    hint: [h.visibilityLabel ? t(h.visibilityLabel) : "", h.source?.roleName || "", h.expired ? t("已过期") : ""].filter(Boolean).join(" · "),
+    terms: h.summary || "",
+    target: { route: { tab: "notes" as const, libraryTab: "shares" as const, shareId: h.token, item: null } },
+  }));
 }
 
 /** 混排：本地在前；远端结果只在它对应的就是当前查询时才拼上（打字快时旧查询的回包不能混进来）；总数封顶 40 */

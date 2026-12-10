@@ -155,7 +155,7 @@ export async function openNote(path: string, opts: OpenOpts = {}): Promise<boole
 /** 地址跟着打开的那篇走（深链 ?tab=notes&path=）。地址已经是它就不动，免得 popstate → 打开 → 再 push 一条 */
 function syncRoute(path: string, replace?: boolean) {
   const rel = relFromAbs(vaultRoot(), path);
-  if (rel && route.value.tab === "notes" && (route.value.path !== rel || route.value.item !== null)) {
+  if (rel && route.value.tab === "notes" && route.value.libraryTab !== "shares" && (route.value.path !== rel || route.value.item !== null)) {
     navigate({ path: rel, item: null }, { replace: !!replace });
   }
 }
@@ -283,7 +283,7 @@ export async function settle(choice: "mine" | "disk" | "copy"): Promise<void> {
   batch(() => { conflict.value = null; saveError.value = ""; text.value = saved.value; });
   if (c.kind !== "gone") { await openNote(path, { replace: true }); return; }
   batch(() => { sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; lastSaved.value = null; backlinks.value = null; });
-  if (route.value.tab === "notes") navigate({ path: null }, { replace: true });
+  if (route.value.tab === "notes" && route.value.libraryTab !== "shares") navigate({ path: null }, { replace: true });
   void loadList();
 }
 

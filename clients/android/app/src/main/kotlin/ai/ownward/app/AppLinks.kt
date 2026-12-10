@@ -83,6 +83,73 @@ fun parseAppLink(uri: String?): AppRoute? {
     }
 }
 
+/** 从工作台相对路由（/?tab=...）或工作台 http(s) URL 推出站内 AppRoute，供通知流点击直达会话/事卡 */
+fun parseWorkbenchQueryRoute(rawQuery: String?): AppRoute? {
+    val q = rawQuery?.trim()?.removePrefix("/?")?.removePrefix("?")?.takeIf { it.isNotEmpty() } ?: return null
+    fun param(name: String): String? = q.split('&').firstNotNullOfOrNull { kv ->
+        val eq = kv.indexOf('=')
+        if (eq > 0 && kv.substring(0, eq) == name) percentDecode(kv.substring(eq + 1))?.trim() else null
+    }
+    val item = param("item")?.takeIf { it.isNotEmpty() } ?: param("session")?.takeIf { it.isNotEmpty() }
+    if (item != null) {
+        val view = param("view")?.takeIf { it in ITEM_VIEWS } ?: if (param("drawer") == "process") "process" else "chat"
+        return AppRoute.Item(item, view)
+    }
+    val roomId = param("roomId")?.takeIf { it.isNotEmpty() }
+    if (roomId != null) return AppRoute.Item("room:$roomId", "chat")
+    val threadId = param("threadId")?.takeIf { it.isNotEmpty() }
+    if (threadId != null) return AppRoute.Item("as:$threadId", "chat")
+    if (param("tab") == "today") {
+        val rawDraft = param("draft")?.trim()
+        if (!rawDraft.isNullOrEmpty()) {
+            val m = Regex("^([A-Za-z0-9_-]{1,64}):(\\d{4}-\\d{2}-\\d{2})$").matchEntire(rawDraft)
+            if (m != null) return AppRoute.TodayDraft(m.groupValues[1], m.groupValues[2])
+        }
+        return AppRoute.Today
+    }
+    return null
+}
+
+/** 通知流一条记录 → 优先站内 AppRoute（会话 / 审批 / 主助手事卡 / 今日草稿）；外部链接返回 null 交给系统浏览器 */
+fun feedEntryAppRoute(e: ai.ownward.app.data.FeedEntry): AppRoute? {
+    val decisionId = e.decisionId?.trim()
+    if (!decisionId.isNullOrEmpty() && e.threadId.isNullOrBlank() && e.roomId.isNullOrBlank()) {
+        val colon = decisionId.indexOf(':')
+        if (colon > 0 && colon < decisionId.length - 1) {
+            return AppRoute.Decision(decisionId.substring(0, colon), decisionId.substring(colon + 1))
+        }
+    }
+    val route = e.route?.trim()
+    if (!route.isNullOrEmpty() && (route.startsWith("/?") || route.startsWith("?"))) {
+        parseWorkbenchQueryRoute(route)?.let { return it }
+    }
+    val roomId = e.roomId?.trim()
+    if (!roomId.isNullOrEmpty()) return AppRoute.Item("room:$roomId", "chat")
+    val threadId = e.threadId?.trim()
+    if (!threadId.isNullOrEmpty()) return AppRoute.Item("as:$threadId", "chat")
+    val taskId = e.taskId?.trim()
+    if (!taskId.isNullOrEmpty()) return AppRoute.Item(taskId, "chat")
+    val sessionId = e.sessionId?.trim()
+    if (!sessionId.isNullOrEmpty()) return AppRoute.Item(sessionId, "chat")
+    val rawLink = e.link?.trim() ?: return null
+    if (rawLink.startsWith("/?") || rawLink.startsWith("?")) return parseWorkbenchQueryRoute(rawLink)
+    if (rawLink.startsWith("ownward://", ignoreCase = true)) return parseAppLink(rawLink)
+    if (rawLink.startsWith("http://", ignoreCase = true) || rawLink.startsWith("https://", ignoreCase = true)) {
+        val qIdx = rawLink.indexOf('?')
+        if (qIdx > 0) {
+            val head = rawLink.substring(0, qIdx)
+            val afterScheme = head.indexOf("://").let { if (it >= 0) head.substring(it + 3) else head }
+            val slash = afterScheme.indexOf('/')
+            val path = if (slash >= 0) afterScheme.substring(slash) else "/"
+            if (path == "/" || path == "/index.html") {
+                val query = rawLink.substring(qIdx + 1).substringBefore('#')
+                parseWorkbenchQueryRoute(query)?.let { return it }
+            }
+        }
+    }
+    return null
+}
+
 /** 深链 → 导航路由（NavHost 里的 route 字符串）。线程卡进同一会话带 thread；主助手的一问进主助手页并定位那一块；PR 卡没有 App 页 → 工作列表 */
 fun appRouteNav(r: AppRoute): String = when (r) {
     AppRoute.Today, is AppRoute.TodayDraft -> "today"

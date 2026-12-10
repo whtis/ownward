@@ -94,8 +94,8 @@ fun MoreScreen(
             item(key = "notes") {
                 MoreEntryRow(
                     icon = Icons.Outlined.Description,
-                    title = tr("笔记库", "Notes"),
-                    sub = tr("浏览与搜索 Vault 工作笔记", "Browse and search Vault notes"),
+                    title = tr("资料库", "Library"),
+                    sub = tr("浏览 Vault 笔记与管理 HTML 分享", "Browse Vault notes & manage HTML shares"),
                     onClick = onOpenNotes,
                 )
             }

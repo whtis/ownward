@@ -9,7 +9,7 @@ import { applyConfigPatches, loadSettings } from "./config/index.ts";
 import { LAB_EXPERIMENTS, isLabEnabled, isRoomsLabEnabled, labDisabledMessage, labsSignature, labsSnapshot } from "./labs.ts";
 import { ensureOrgMain, orgMainInstructions, useOrgMainDepsForTest } from "./org-main.ts";
 import { handleRoomRoutes } from "./rooms/routes.ts";
-import { appendTimeline, getRoom, hiddenRoomTaskIds, isHiddenRoomDecision, readTimeline, saveRoom } from "./rooms/store.ts";
+import { appendTimeline, foldedRoomTaskIds, getRoom, hiddenRoomTaskIds, isHiddenRoomDecision, readTimeline, saveRoom } from "./rooms/store.ts";
 import type { Room } from "./rooms/types.ts";
 import { ROOT, cfg, reloadConfig } from "./util.ts";
 import { applyRoomsProjection, invalidateWorkItemsCache, type WorkItem } from "./work-items.ts";
@@ -313,6 +313,14 @@ describe("实验室（Labs）开关机制与协作室全链路门控", () => {
     const onIds = applyRoomsProjection(baseItems, rooms, [], {}, true).map((it) => it.id);
     expect(onIds).toEqual(["room:rm-20261206-aaa111", "room:rm-20261206-bbb222", "normal-1"]);
 
+    // 协作室归档后：从活跃看板消失，且其底层席位子任务继续收口，绝不散落漏回常规任务列表
+    const archivedRooms: Room[] = [
+      { ...rooms[0]!, archived: true },
+      rooms[1]!,
+    ];
+    const archivedOnIds = applyRoomsProjection(baseItems, archivedRooms, [], {}, true).map((it) => it.id);
+    expect(archivedOnIds).toEqual(["room:rm-20261206-bbb222", "normal-1"]);
+
     // 再次关闭：回到关闭态
     const offAgainIds = applyRoomsProjection(baseItems, rooms, [], {}, false).map((it) => it.id);
     expect(offAgainIds).toEqual(["normal-1", "upgraded-src-1"]);
@@ -350,11 +358,17 @@ describe("实验室（Labs）开关机制与协作室全链路门控", () => {
     try {
       cfg.labs = { rooms: false };
 
-      // 1. hiddenRoomTaskIds：隐藏内部 QA 席位，保留由普通任务升级而来的 sourceTaskId
+      // 1. hiddenRoomTaskIds：隐藏内部 QA 席位，保留由普通任务升级而来的 sourceTaskId；foldedRoomTaskIds 在开启态收口全部席位
       const hiddenOff = hiddenRoomTaskIds(dataRoot, false);
       expect(hiddenOff.has("internal-qa-task")).toBe(true);
       expect(hiddenOff.has("src-normal-task")).toBe(false);
       expect(hiddenRoomTaskIds(dataRoot, true).size).toBe(0);
+      const foldedOn = foldedRoomTaskIds(dataRoot, true);
+      expect(foldedOn.has("internal-qa-task")).toBe(true);
+      expect(foldedOn.has("src-normal-task")).toBe(true);
+      const foldedOff = foldedRoomTaskIds(dataRoot, false);
+      expect(foldedOff.has("internal-qa-task")).toBe(true);
+      expect(foldedOff.has("src-normal-task")).toBe(false);
 
       // 2. isHiddenRoomDecision：隐藏 room-* 拍板卡与内部席位审批，保留普通任务审批与交付卡
       expect(isHiddenRoomDecision({ actionId: "room-plan:rm-20261206-dec001", taskId: "src-normal-task" }, hiddenOff, false)).toBe(true);

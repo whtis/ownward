@@ -509,4 +509,96 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     ], "codex");
     expect(failedState.messages.at(-1)).toMatchObject({ role: "system", name: "error", text: "⚠️ stderr: fatal crash in codex" });
   });
+
+  test("后台自动 /compact 维护轮（autoCompact=true）：不推进 lastActivityAt、不闪烁 running、不写伪消息/报错，但照常清零 ctxTokens 并记录压缩结局", () => {
+    const payloads = new Map<string, unknown>();
+    const p = new RunnerAgentStateProjector(
+      { ...session, providerId: "agy" } as any,
+      (e: any) => payloads.get(e.eventId),
+      (id) => (id === "c-compact" || id === "c-compact-fail" ? { kind: "resume-run", autoCompact: true } : { kind: "start-run" }) as any,
+    );
+    const apply = (i: number, type: string, commandId: string, at: string, body?: unknown) => {
+      const eventId = `ac-${i}`;
+      if (body !== undefined) payloads.set(eventId, body);
+      p.apply({
+        eventId, sequence: i + 1, type, at, commandId, runId: `r-${commandId}`, sessionId: "s1", providerId: "agy",
+        ...(body !== undefined ? { payloadRef: `payloads/${"0".repeat(64)}.blob` } : {}),
+      } as any);
+    };
+    const bizEnd = "2026-12-08T03:00:27.607Z";
+    apply(0, "started", "c-biz", "2026-12-08T02:52:44.000Z");
+    apply(1, "usage", "c-biz", "2026-12-08T03:00:20.000Z", { scope: "request", contextTokens: 361_514 });
+    apply(2, "message-completed", "c-biz", "2026-12-08T03:00:27.000Z", { role: "assistant", text: "方案已给出" });
+    apply(3, "completed", "c-biz", bizEnd);
+    const before = p.state();
+    expect(before.lastActivityAt).toBe(Date.parse(bizEnd));
+    expect(before.ctxTokens).toBe(361_514);
+    expect(before.turn).toBe("idle");
+
+    // 后台自动 /compact 开始与进行中：不闪 running、不推进 lastActivityAt、不污染 partial / messages
+    apply(4, "dispatching", "c-compact", "2026-12-08T03:01:06.374Z");
+    apply(5, "started", "c-compact", "2026-12-08T03:01:06.388Z");
+    apply(6, "delta", "c-compact", "2026-12-08T03:01:10.000Z", "compacting...");
+    apply(7, "message-completed", "c-compact", "2026-12-08T03:01:20.000Z", { role: "assistant", text: "Compacted." });
+    expect(p.compactOutcome("c-compact")).toBe("running");
+    const mid = p.state();
+    expect(mid.turn).toBe("idle");
+    expect(mid.alive).toBe(false);
+    expect(mid.partial).toBe("");
+    expect(mid.lastActivityAt).toBe(Date.parse(bizEnd));
+    expect(mid.messages).toHaveLength(1);
+
+    // 自动 /compact 完成：同步 commands / turn 用量并清零 ctxTokens，但 lastActivityAt / turnEnds 仍锁定在业务轮
+    apply(8, "session-updated", "c-compact", "2026-12-08T03:02:00.000Z", { commands: ["compact", "clear"] });
+    apply(9, "usage", "c-compact", "2026-12-08T03:02:06.471Z", { scope: "turn", inputTokens: 100, outputTokens: 20, contextWindow: 1_000_000 });
+    apply(10, "provider-notice", "c-compact", "2026-12-08T03:02:06.471Z", { category: "compact_ok" });
+    apply(11, "completed", "c-compact", "2026-12-08T03:02:06.471Z");
+    expect(p.compactOutcome("c-compact")).toBe("ok");
+    const after = p.state();
+    expect(after.lastActivityAt).toBe(Date.parse(bizEnd));
+    expect(after.turn).toBe("idle");
+    expect(after.ctxTokens).toBeUndefined();
+    expect(after.ctxWindow).toBe(1_000_000);
+    expect(after.commands).toEqual(["compact", "clear"]);
+    expect(after.turnEnds).toHaveLength(1);
+    expect(after.messages).toHaveLength(1);
+
+    // 自动 /compact 失败：不向主对话写入红条 error，仅记录失败状态
+    apply(12, "started", "c-compact-fail", "2026-12-08T03:20:00.000Z");
+    apply(13, "provider-notice", "c-compact-fail", "2026-12-08T03:20:05.000Z", { category: "compact_failed", error: "timeout" });
+    apply(14, "failed", "c-compact-fail", "2026-12-08T03:20:05.000Z", undefined);
+    expect(p.compactOutcome("c-compact-fail")).toBe("failed");
+    expect(p.state().messages).toHaveLength(1);
+    expect(p.state().lastActivityAt).toBe(Date.parse(bizEnd));
+  });
+
+  test("结构化工具身份/终态投影：保留 callId、toolName、outcome、exitCode、editedPaths 与空报错兜底，turnEnds 带 commandId", () => {
+    const s = project([
+      { type: "message-completed", body: { role: "assistant", text: "", thinking: [], tools: [{ id: "tc-1", name: "Bash", input: { command: "false" } }] } },
+      { type: "message-completed", body: { role: "tool", error: true, callId: "tc-1", toolName: "Bash", outcome: "error", exitCode: 1, content: [""] } },
+      { type: "message-completed", body: { role: "tool", error: true, callId: "tc-2", toolName: "mcp_agy-fast_fast_apply_edits", outcome: "partial", editedPaths: ["src/a.ts", "src/b.ts"], content: ["Partial edit applied"] } },
+      { type: "message-completed", body: { role: "tool", error: true, callId: "tc-3", toolName: "Write", outcome: "denied", content: ["Blocked by approval policy"] } },
+      { type: "message-completed", body: { role: "tool-result", results: [{ callId: "tc-4", name: "Edit", outcome: "ok", editedPaths: ["src/c.ts"], content: "ok" }] } },
+      { type: "completed" },
+    ], "agy");
+    expect(s.messages[0]).toMatchObject({ role: "tool", name: "Bash", toolName: "Bash", callId: "tc-1" });
+    expect(s.messages[0].outcome).toBeUndefined();
+    expect(s.messages[1]).toMatchObject({ role: "tool", name: "⚠️ Bash", toolName: "Bash", callId: "tc-1", outcome: "error", exitCode: 1, text: "工具失败，未返回详情" });
+    expect(s.messages[2]).toMatchObject({ role: "tool", name: "⚠️ mcp_agy-fast_fast_apply_edits", toolName: "mcp_agy-fast_fast_apply_edits", callId: "tc-2", outcome: "partial", editedPaths: ["src/a.ts", "src/b.ts"] });
+    expect(s.messages[3]).toMatchObject({ role: "tool", name: "⛔ Write", toolName: "Write", callId: "tc-3", outcome: "denied" });
+    expect(s.messages[4]).toMatchObject({ role: "tool", name: "↳ Edit", toolName: "Edit", callId: "tc-4", outcome: "ok", editedPaths: ["src/c.ts"] });
+    expect(s.turnEnds[0]).toMatchObject({ type: "completed", commandId: "c1" });
+
+    // Codex 非零退出与 MCP 错误投影保留 callId、outcome 与原始退出码；成功 file_change 带 editedPaths
+    const cx = project([
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { id: "cx-1", command: "false", aggregated_output: "", exit_code: 1 } } },
+      { type: "message-completed", body: { role: "tool", type: "command_execution", item: { id: "cx-2", command: "echo hi", aggregated_output: "hi", exit_code: 0 } } },
+      { type: "message-completed", body: { role: "tool", type: "file_change", item: { id: "cx-3", changes: [{ kind: "update", path: "src/x.ts" }] } } },
+      { type: "message-completed", body: { role: "tool", type: "mcp_tool_call", item: { id: "cx-4", server: "ownward", tool: "list_roles", status: "failed", error: { message: "boom" } } } },
+    ], "codex");
+    expect(cx.messages[0]).toMatchObject({ name: "⚠️ $", toolName: "$", callId: "cx-1", outcome: "error", exitCode: 1, text: "false\n(exit 1)" });
+    expect(cx.messages[1]).toMatchObject({ name: "$", toolName: "$", callId: "cx-2", outcome: "ok", exitCode: 0 });
+    expect(cx.messages[2]).toMatchObject({ name: "✎ 文件", callId: "cx-3", outcome: "ok", editedPaths: ["src/x.ts"] });
+    expect(cx.messages[3]).toMatchObject({ name: "⚠️ ownward/list_roles", toolName: "ownward/list_roles", callId: "cx-4", outcome: "error", text: "boom" });
+  });
 });

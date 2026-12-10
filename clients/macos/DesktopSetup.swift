@@ -32,9 +32,8 @@ final class DesktopSetup {
     }
 
     static var isLocal: Bool {
-        guard Config.base.scheme == "http",
-              ["127.0.0.1", "localhost", "[::1]", "::1"].contains(Config.base.host ?? "") else { return false }
-        return Config.base.port == Config.servicePort
+        guard ConnectionManager.shared.isLocal else { return false }
+        return ConnectionLogic.isLocalDaemonURL(Config.base, servicePort: Config.servicePort)
     }
 
     func connected() {
@@ -50,12 +49,19 @@ final class DesktopSetup {
         start()
     }
 
+    func resetForModeSwitch() {
+        if case .running = phase { return }
+        attemptedUpgrade = false
+        phase = .idle
+    }
+
     func start() {
         guard case .idle = phase, Self.isLocal,
               let script = Bundle.main.url(forResource: "bootstrap", withExtension: "sh") else { return }
         if needsUpgrade { attemptedUpgrade = true }
         phase = .running("正在检查本机服务…")
         DispatchQueue.global(qos: .userInitiated).async {
+            LocalServiceController.shared.waitUntilIdle()
             let result = Self.runInstaller(script) { message in
                 DispatchQueue.main.async { self.phase = .running(message) }
             }

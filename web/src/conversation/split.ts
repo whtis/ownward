@@ -10,8 +10,21 @@
 // 下面的计数（过程入口「思考 N 次 · 步数 · 用时 · ⚠ 出错」）也只从这里出，主对话入口、状态条、抽屉页签用的是同一个数。
 import { isToolError, type Msg } from "./fold.ts";
 
-export type Segment = { start: number; main: number[]; process: number[]; tools: number; thinking: number; errors: number; running: boolean };
-type Building = Segment & { userSeen?: boolean; replied?: boolean; held?: number[] };
+export type TurnEnd = { type: string; at: string; commandId?: string; reason?: string };
+export type Segment = {
+  start: number;
+  main: number[];
+  process: number[];
+  tools: number;
+  toolCalls: number;
+  hasCallIds: boolean;
+  thinking: number;
+  errors: number;
+  systemErrors: number;
+  toolErrors: number;
+  running: boolean;
+};
+type Building = Segment & { userSeen?: boolean; replied?: boolean; held?: number[]; seenCallIds: Set<string>; seenErrCallIds: Set<string> };
 
 const isBgDoneText = (text?: string) => /后台任务 \S+ → (completed|success|succeeded|done)(?![\w-])/.test(text || "");
 const isFailureSystemMsg = (m: { role: string; name?: string; text?: string }) => m.role === "system" && !isBgDoneText(m.text) && (
@@ -80,33 +93,47 @@ export function splitConversation(msgs: Msg[] | null | undefined, running = fals
   // legacy 会话的失败不带 name，只能认文本；带了 name 的（decision / changes / permission…）按 name 走，不猜
   const isFailure = (m: Msg) => m.role === "system" && (m.name === "error"
     || (!m.name && (/^(⚠️|⛔|⌛)/.test(m.text || "") || /本轮失败|进程退出 \(code -?\d+\)/.test(m.text || ""))));
-  const isDivider = (m: Msg) => m.role === "system" && (m.name === "handoff" || m.name === "fork");
+  const isDivider = (m: Msg) => m.role === "system" && (m.name === "handoff" || m.name === "fork" || m.name === "compact");
   // 后台任务通知（name=background；旧投影是 ⚠️ + name=error）不是失败，但仍是分界：汇报前 agent 那句「已在后台跑」算这一段的输出；
   // 结构化提问（AskUserQuestion）同样是面向用户的内容而非后台过程工具：提问前输出的方案正文必须留在主对话
   const isBg = (m: Msg) => m.role === "system" && m.name === "background";
+  const isReceipt = (m: Msg) => m.role === "system" && m.name === "delivery-receipt";
   const isAskTool = (m: Msg) => m.role === "tool" && (m.name === "AskUserQuestion" || m.name === "ask_question");
-  const isBoundary = (m: Msg) => isUser(m) || isFailure(m) || isBg(m) || isAskTool(m);
+  const isBoundary = (m: Msg) => isUser(m) || isFailure(m) || isBg(m) || isReceipt(m) || isAskTool(m);
   const segs: Building[] = [];
   let cur: Building | null = null;
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
     // 新段：遇到 user，且当前段已经有人回过话；段首之前的系统消息不算「回过话」
     if (!cur || (isUser(m) && cur.userSeen && cur.replied)) {
-      cur = { start: i, main: [], process: [], tools: 0, thinking: 0, errors: 0, running: false, userSeen: false, replied: false, held: [] };
+      cur = { start: i, main: [], process: [], tools: 0, toolCalls: 0, hasCallIds: false, thinking: 0, errors: 0, systemErrors: 0, toolErrors: 0, running: false, userSeen: false, replied: false, held: [], seenCallIds: new Set(), seenErrCallIds: new Set() };
       segs.push(cur);
     }
     if (isUser(m)) { cur.userSeen = true; cur.main.push(i); continue; }
     if (cur.userSeen) cur.replied = true;
     if (m.role === "system") {
-      if (isFailure(m) && !isBgDone(m)) { cur.main.push(i); cur.errors++; }
-      else if (m.name === "warning" || isDivider(m) || m.name === "role-report" || m.name === "role-dirty") cur.main.push(i);
+      if (isFailure(m) && !isBgDone(m)) { cur.main.push(i); cur.systemErrors++; cur.errors++; }
+      else if (m.name === "warning" || isDivider(m) || m.name === "role-report" || m.name === "role-dirty" || isReceipt(m)) cur.main.push(i);
       else cur.process.push(i);
       continue;
     }
     if (m.role === "tool") {
       if (m.name === "image" || isAskTool(m)) { cur.main.push(i); continue; }
       cur.tools++;
-      if (isToolError(m)) cur.errors++;
+      const cid = (m.callId || "").trim();
+      if (cid) {
+        cur.hasCallIds = true;
+        if (!cur.seenCallIds.has(cid)) { cur.seenCallIds.add(cid); cur.toolCalls++; }
+      } else {
+        cur.toolCalls++;
+      }
+      if (isToolError(m)) {
+        if (cid) {
+          if (!cur.seenErrCallIds.has(cid)) { cur.seenErrCallIds.add(cid); cur.toolErrors++; cur.errors++; }
+        } else {
+          cur.toolErrors++; cur.errors++;
+        }
+      }
       cur.process.push(i);
       continue;
     }
@@ -130,23 +157,59 @@ export function splitConversation(msgs: Msg[] | null | undefined, running = fals
       last.process = [...last.process, ...held].sort((a, b) => a - b);
     }
   }
-  return segs.map(({ start, main, process, tools, thinking, errors, running: r }) => ({ start, main, process, tools, thinking, errors, running: r }));
+  return segs.map(({ start, main, process, tools, toolCalls, hasCallIds, thinking, errors, systemErrors, toolErrors, running: r }) => ({
+    start, main, process, tools, toolCalls, hasCallIds, thinking, errors, systemErrors, toolErrors, running: r,
+  }));
 }
 
+export type SegmentEditsResult = { paths: string[]; proven: boolean };
+
 /**
- * 这一段改过的文件（去重，按第一次出现的顺序）——汇报卡和过程入口用。只认得出的才算：Claude 的 Edit / Write / MultiEdit /
- * NotebookEdit（工具行正文就是路径）、Codex 的「✎ 文件」。出错的那次不算；认不出的宁可少报——汇报卡说的是事实，不是猜测。
+ * 这一段改过的文件（去重，按第一次出现的顺序）：
+ * 1) 优先收集服务端由真实工具结果证实的 `editedPaths`（AGY apply_edits 含部分成功、Edit/Write 成功回包、Codex file_change）以及 Codex「✎ 文件」；
+ * 2) 仅对没有对应失败结果且没有 `editedPaths` 的老格式 `Edit/Write/MultiEdit/NotebookEdit` 调用行兜底；此时 proven=false（仅记录到调用路径，不能断言为最终改动文件数）。
  */
-export function segmentEdits(msgs: Msg[] | null | undefined, seg: Pick<Segment, "process"> | null | undefined): string[] {
+export function segmentEditsDetail(msgs: Msg[] | null | undefined, seg: Pick<Segment, "process"> | null | undefined): SegmentEditsResult {
   const out: string[] = [], seen = new Set<string>();
-  const add = (p: unknown) => { const s = String(p || "").trim(); if (s && !s.startsWith("{") && !seen.has(s)) { seen.add(s); out.push(s); } };
+  let anyProven = false, anyInferred = false;
+  const failedCallIds = new Set<string>();
+  const provenCallIds = new Set<string>();
+  const list = msgs || [];
   for (const i of seg?.process || []) {
-    const m = (msgs || [])[i];
-    if (!m || m.role !== "tool" || isToolError(m)) continue;
-    if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(m.name || "")) add((m.text || "").split("\n")[0]);
-    else if (m.name === "✎ 文件") for (const line of (m.text || "").split("\n")) add(line.replace(/^\s*(add|added|create|created|update|updated|modify|modified|delete|deleted|remove|removed|rename|renamed)\s+/i, ""));
+    const m = list[i];
+    if (!m || m.role !== "tool") continue;
+    const cid = (m.callId || "").trim();
+    if (cid && isToolError(m) && m.outcome !== "partial") failedCallIds.add(cid);
+    if (cid && Array.isArray(m.editedPaths) && m.editedPaths.length) provenCallIds.add(cid);
   }
-  return out;
+  const add = (p: unknown, isProven: boolean) => {
+    const s = String(p || "").trim();
+    if (!s || s.startsWith("{") || seen.has(s)) return;
+    seen.add(s);
+    out.push(s);
+    if (isProven) anyProven = true;
+    else anyInferred = true;
+  };
+  for (const i of seg?.process || []) {
+    const m = list[i];
+    if (!m || m.role !== "tool") continue;
+    if (Array.isArray(m.editedPaths) && m.editedPaths.length) {
+      for (const p of m.editedPaths) add(p, true);
+      continue;
+    }
+    if (isToolError(m)) continue;
+    const cid = (m.callId || "").trim();
+    if (cid && (failedCallIds.has(cid) || provenCallIds.has(cid))) continue;
+    if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(m.name || "")) add((m.text || "").split("\n")[0], false);
+    else if (m.name === "✎ 文件") {
+      for (const line of (m.text || "").split("\n")) add(line.replace(/^\s*(add|added|create|created|update|updated|modify|modified|delete|deleted|remove|removed|rename|renamed)\s+/i, ""), true);
+    }
+  }
+  return { paths: out, proven: out.length > 0 && anyProven && !anyInferred };
+}
+
+export function segmentEdits(msgs: Msg[] | null | undefined, seg: Pick<Segment, "process"> | null | undefined): string[] {
+  return segmentEditsDetail(msgs, seg).paths;
 }
 
 export type Verification = { label: string; scope: string; ok: boolean | null };
@@ -163,17 +226,138 @@ export function segmentVerifications(msgs: Msg[] | null | undefined, seg: Pick<S
   return [...byScope.values()];
 }
 
-/** 一段的用时（段首到段尾最后一条的时间差）；不到 1 秒或时间戳缺失 = 0 */
+/** 判断一条消息是否为交付/拍板回执卡（纯展示投影，不计入轮次用时，尾随回执排在过程入口之后）。 */
+export const isDeliveryReceiptMsg = (m: Pick<Msg, "role" | "name"> | null | undefined): boolean =>
+  m?.role === "system" && m?.name === "delivery-receipt";
+
+/** 将一段主消息拆成「过程入口之前」与「过程入口之后的尾随交付回执」，避免用户事后点请求坞把过程入口挤到回执卡下面。 */
+export function splitMainForProc(main: readonly number[], msgs: readonly Msg[]): { beforeProc: number[]; afterProc: number[] } {
+  let cut = main.length - 1;
+  while (cut >= 0 && isDeliveryReceiptMsg(msgs[main[cut]!])) cut--;
+  return { beforeProc: main.slice(0, cut + 1), afterProc: main.slice(cut + 1) };
+}
+
+const isIgnoredInDuration = (m: Pick<Msg, "role" | "name"> | null | undefined): boolean =>
+  (m?.role === "system" && m?.name === "compact") || isDeliveryReceiptMsg(m);
+
+/** 一段的用时（段首到段尾最后一条非压缩提示/非交付回执消息的时间差）；不到 1 秒或时间戳缺失 = 0 */
 export function segmentDurationMs(seg: Segment, msgs: Msg[]): number {
-  const all = [...seg.main, ...seg.process];
+  const all = [...seg.main, ...seg.process].filter((i) => !isIgnoredInDuration(msgs[i]));
   if (!all.length) return 0;
-  const a = Date.parse(msgs[seg.start]?.ts || ""), b = Date.parse(msgs[Math.max(...all)]?.ts || "");
+  const startIdx = isIgnoredInDuration(msgs[seg.start]) ? Math.min(...all) : seg.start;
+  const a = Date.parse(msgs[startIdx]?.ts || ""), b = Date.parse(msgs[Math.max(...all)]?.ts || "");
   const ms = Number.isFinite(a) && Number.isFinite(b) ? b - a : 0;
   return ms >= 1000 ? ms : 0;
 }
 
-/** 过程入口的读数：思考几次、几步、改了几个文件、用时、出错几处。出错数必须带着走（规则 12），由渲染层标红 */
-export type SegmentSummary = { thinking: number; tools: number; edits: number; durationMs: number; errors: number; processCount: number };
+const TURN_END_SLACK_MS = 5_000;
+
+/** 把第 k 段对准对应的 Runner turnEnd（按时间窗 [本段起点 - 5s, 下一段起点) 取最后一条）；运行中的段恒为 null */
+export function matchSegmentTurnEnd(
+  msgs: readonly Msg[],
+  segs: readonly Pick<Segment, "start" | "main" | "process" | "running">[],
+  k: number,
+  turnEnds: readonly TurnEnd[] | null | undefined,
+): TurnEnd | null {
+  if (!turnEnds?.length || k < 0 || k >= segs.length || segs[k]!.running) return null;
+  const segTs = (idx: number) => {
+    const s = segs[idx]!;
+    const ui = s.main.find((i) => msgs[i]?.role === "user");
+    const raw = ui !== undefined ? msgs[ui]?.ts : msgs[s.start]?.ts;
+    const ms = Date.parse(raw || "");
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const from = segTs(k);
+  if (from === null) {
+    if (k === segs.length - 1 && turnEnds.length === segs.length) return turnEnds[turnEnds.length - 1]!;
+    return null;
+  }
+  let to = Infinity;
+  for (let j = k + 1; j < segs.length; j++) {
+    const next = segTs(j);
+    if (next !== null) { to = next; break; }
+  }
+  let hit: TurnEnd | null = null;
+  for (const te of turnEnds) {
+    const at = Date.parse(te.at || "");
+    if (!Number.isFinite(at) || at < from - TURN_END_SLACK_MS || at >= to) continue;
+    hit = te;
+  }
+  return hit;
+}
+
+export type TurnAlert = { tone: "bad" | "warn" | "muted"; kind: "failed" | "unknown" | "interrupted" | "verify_failed"; label: string };
+
+/** 一轮是否需要顶栏 / 卡片级显式状态提醒（三端共享表，规则 9 / 12）：
+ *  普通过程工具试错不触发顶栏红警；仅真实轮次失败、结果待核实、中断或最终结构化 verify 未通过才返回明确状态。 */
+export function segmentAlert(input: {
+  seg: Pick<Segment, "running" | "systemErrors" | "process">;
+  msgs: Msg[];
+  turnEnd?: TurnEnd | null;
+  taskFailed?: boolean;
+}): TurnAlert | null {
+  const { seg, msgs, turnEnd, taskFailed } = input;
+  if (seg.running) return null;
+  if (turnEnd?.type === "unknown-outcome") return { tone: "warn", kind: "unknown", label: "结果待核实" };
+  if (turnEnd?.type === "failed" || seg.systemErrors > 0 || taskFailed) return { tone: "bad", kind: "failed", label: "本轮失败" };
+  if (turnEnd?.type === "interrupted") return { tone: "muted", kind: "interrupted", label: "已中断" };
+  const vs = segmentVerifications(msgs, seg);
+  if (vs.some((v) => v.ok === false)) return { tone: "bad", kind: "verify_failed", label: "验证未通过" };
+  return null;
+}
+
+export type VerifySummary = { text: string; tone: "ok" | "bad" | "none" };
+type TrFn = (k: string, ...a: Array<string | number>) => string;
+const fillTr: TrFn = (k, ...a) => k.replace(/\{(\d+)\}/g, (m, i) => (a[Number(i)] !== undefined ? String(a[Number(i)]) : m));
+
+/** 过程入口行旁边的结构化验证摘要（按 scope 取最后一次结论）：有证据才写，绝不从输出猜 */
+export function formatVerifySummary(vs: readonly Verification[], tr: TrFn = fillTr): VerifySummary | null {
+  if (!vs.length) return null;
+  const failed = vs.filter((v) => v.ok === false);
+  const passed = vs.filter((v) => v.ok === true);
+  const unknown = vs.filter((v) => v.ok === null);
+  if (failed.length) {
+    if (passed.length) return { text: tr("✗ {0} 项失败 · {1} 项通过", failed.length, passed.length), tone: "bad" };
+    return { text: failed.length === 1 ? `✗ ${failed[0]!.label}` : tr("✗ {0} 项验证失败", failed.length), tone: "bad" };
+  }
+  if (passed.length && !unknown.length) {
+    return { text: passed.length === 1 ? `✓ ${passed[0]!.label}` : tr("✓ {0} 项验证通过", passed.length), tone: "ok" };
+  }
+  if (passed.length && unknown.length) {
+    return { text: tr("✓ {0} 项通过 · ? {1} 项未明", passed.length, unknown.length), tone: "none" };
+  }
+  return { text: unknown.length === 1 ? `? ${unknown[0]!.label}` : tr("? {0} 项验证未明", unknown.length), tone: "none" };
+}
+
+/** 过程入口的读数：思考几次、调用次数/记录数、改了几个文件、用时、出错几处与验证结论。出错数必须带着走（规则 12） */
+export type SegmentSummary = {
+  thinking: number;
+  tools: number;
+  toolCalls: number;
+  hasCallIds: boolean;
+  edits: number;
+  editsProven: boolean;
+  durationMs: number;
+  errors: number;
+  systemErrors: number;
+  toolErrors: number;
+  processCount: number;
+  verifications: Verification[];
+};
 export function segmentSummary(seg: Segment, msgs: Msg[]): SegmentSummary {
-  return { thinking: seg.thinking, tools: seg.tools, edits: segmentEdits(msgs, seg).length, durationMs: segmentDurationMs(seg, msgs), errors: seg.errors, processCount: seg.process.length };
+  const ed = segmentEditsDetail(msgs, seg);
+  return {
+    thinking: seg.thinking,
+    tools: seg.tools,
+    toolCalls: seg.toolCalls,
+    hasCallIds: seg.hasCallIds,
+    edits: ed.paths.length,
+    editsProven: ed.proven,
+    durationMs: segmentDurationMs(seg, msgs),
+    errors: seg.errors,
+    systemErrors: seg.systemErrors,
+    toolErrors: seg.toolErrors,
+    processCount: seg.process.length,
+    verifications: segmentVerifications(msgs, seg),
+  };
 }

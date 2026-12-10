@@ -96,7 +96,7 @@ describe("pi Runner Provider contract", () => {
       const events = await terminal(client, "tool"), values = payloads(data, events);
       const messages = values.filter((v: any) => v?.role);
       expect(messages.find((m: any) => m.role === "assistant" && m.tools?.length)).toMatchObject({ thinking: ["需要跑一条命令"], tools: [{ id: "call_1", name: "bash", input: { command: "echo ok" } }] });
-      expect(messages.find((m: any) => m.role === "tool-result")).toEqual({ role: "tool-result", results: [{ name: "bash", content: "TOOL_OUTPUT_OK\n" }] });
+      expect(messages.find((m: any) => m.role === "tool-result")).toEqual({ role: "tool-result", results: [{ callId: "call_1", name: "bash", outcome: "ok", content: "TOOL_OUTPUT_OK\n" }] });
       expect(messages.some((m: any) => m.role === "assistant" && m.text === "TOOL_PROBE_OK")).toBe(true);
       const deltas = values.filter((v: any) => v?.role === "assistant" && typeof v.text === "string" && v.thinking === undefined && v.tools === undefined);
       expect(deltas.map((d: any) => d.text).join("")).toBe("TOOL_PROBE_OK");

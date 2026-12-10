@@ -199,4 +199,41 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
   } finally {
     delete (window as any).__ownwardDesktop;
   }
+
+  // 远程桌面客户端模式：展示连接模式与切换入口、本机通知开关，页脚同时展示桌面端与远端主机版本
+  const remotePosts: Array<{ action: string; payload?: Record<string, unknown> }> = [];
+  (window as any).__ownwardDesktop = {
+    isDesktop: true,
+    mode: "remote",
+    isRemote: true,
+    serverLabel: "Mac Studio",
+    serverOrigin: "https://mac-studio.tailnet.ts.net",
+    localNotificationsEnabled: true,
+    version: "4.8.0",
+    build: 202612081,
+    post: (action: string, payload?: Record<string, unknown>) => remotePosts.push({ action, payload }),
+  };
+  try {
+    daemonState.value = { version: "4.8.2", build: "abc123def456" } as any;
+    const remoteRoot = await mount(h(SettingsPage, {}));
+    await until(() => remoteRoot.querySelector('[data-about-connection="true"]'));
+    expect(remoteRoot.querySelector('[data-about-connection="true"]')?.textContent).toContain("Mac Studio");
+    const switchBtn = remoteRoot.querySelector('[data-act="open-connection-settings"]') as HTMLButtonElement;
+    await act(async () => { switchBtn.click(); await sleep(10); });
+    expect(remotePosts.some((p) => p.action === "openConnectionSettings")).toBe(true);
+
+    const notifyBox = remoteRoot.querySelector('[data-pref="localNotificationsEnabled"]') as HTMLInputElement;
+    expect(notifyBox?.checked).toBe(true);
+    await act(async () => {
+      notifyBox.checked = false;
+      notifyBox.dispatchEvent(new Event("change", { bubbles: true }));
+      await sleep(10);
+    });
+    expect(remotePosts.some((p) => p.action === "setLocalNotifications" && p.payload?.enabled === false)).toBe(true);
+    expect(remoteRoot.querySelector(".nx-set-footer")?.textContent).toContain("v4.8.0");
+    expect(remoteRoot.querySelector(".nx-set-footer")?.textContent).toContain("v4.8.2");
+    render(null, remoteRoot);
+  } finally {
+    delete (window as any).__ownwardDesktop;
+  }
 });

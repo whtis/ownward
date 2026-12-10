@@ -97,6 +97,43 @@ export function uploadTrailer(files: readonly StagedUpload[]): string {
   return `\n\n[附件]\n${files.map((f) => `- ${f.path} (${mb(f.bytes)})`).join("\n")}`;
 }
 
+const TRAILER_HEADER_RE = /^\[附件\][ \t]*$/;
+const TRAILER_ITEM_RE = /^- (\/(?:[^\n/]+\/)+[^\n/]+|[A-Za-z]:\\(?:[^\n\\]+\\)+[^\n\\]+) \((\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\)$/i;
+
+/** 从用户消息末尾剥离由 uploadTrailer 拼上的 [附件] 段落，供列表标题等摘要视图展示（不改动传给模型的原文）。 */
+export function stripUploadTrailer(raw: string): { body: string; names: string[] } {
+  const norm = raw.replace(/\r\n?/g, "\n");
+  const lines = norm.split("\n");
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end]!.trim()) end--;
+  if (end < 1) return { body: raw, names: [] };
+
+  const names: string[] = [];
+  let i = end;
+  while (i >= 0) {
+    const m = TRAILER_ITEM_RE.exec(lines[i]!);
+    if (!m) break;
+    const base = m[1]!.split(/[\\/]/).pop()?.trim() || "";
+    if (!base || base === "." || base === "..") return { body: raw, names: [] };
+    names.push(base);
+    i--;
+  }
+  if (!names.length || i < 0 || !TRAILER_HEADER_RE.test(lines[i]!)) return { body: raw, names: [] };
+
+  const before = lines.slice(0, i);
+  const hasBefore = before.some((l) => l.trim().length > 0);
+  if (hasBefore) {
+    if (lines[i - 1]!.trim().length > 0) return { body: raw, names: [] };
+    let fences = 0;
+    for (const l of before) if (/^\s*```/.test(l)) fences++;
+    if (fences % 2 === 1) return { body: raw, names: [] };
+  }
+  names.reverse();
+  let bodyEnd = before.length - 1;
+  while (bodyEnd >= 0 && !before[bodyEnd]!.trim()) bodyEnd--;
+  return { body: bodyEnd >= 0 ? before.slice(0, bodyEnd + 1).join("\n") : "", names };
+}
+
 /* 附件必须是「每条消息一份」：客户端每次组消息用一个新的 draft-<uuid>，发送时在这里落定成
  * 不会被 sweep 收走的永久目录，正文里写的就是落定后的最终路径。
  * 落定前就把路径写进正文会留下一串失效路径——所以顺序永远是「先落定，再拼正文」。 */

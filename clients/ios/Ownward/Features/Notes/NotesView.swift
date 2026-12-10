@@ -1,11 +1,19 @@
-// V4「笔记库」（复用 /api/vault/list、/api/vault/search、/api/vault/file、/api/vault/save）：
-// 支持收藏与最近访问、文件名即时过滤 + 全文搜索、Markdown 阅读及带 mtime 冲突保护的快速编辑保存。
+// V4「资料库」（Vault 笔记库 + HTML 分享管理）：
+// - 笔记：收藏与最近访问、文件名即时过滤 + 全文搜索、Markdown 阅读及带 mtime 冲突保护的快速编辑保存；
+// - 分享：按可见性 / 过期筛选、复制链接与打包文案、原地改标题 / 权限 / 访问码 / 有效期、历史版本回滚、同源重复清理、删除与回跳来源会话。
 import SwiftUI
+import UIKit
+
+private enum LibraryTab: String, CaseIterable {
+    case notes, shares
+}
 
 struct NotesView: View {
     let client: OwnwardClient
     let openNote: (String) -> Void
+    var openRoute: (Route) -> Void = { _ in }
 
+    @State private var tab: LibraryTab = .notes
     @State private var files: [VaultNoteFile] = []
     @State private var pinned: [String] = []
     @State private var recentPaths: [String] = []
@@ -15,6 +23,16 @@ struct NotesView: View {
     @State private var error: String?
     @State private var loaded = false
 
+    @State private var shares: [ShareAdminItem] = []
+    @State private var shareVisFilter: ShareVisibilityFilter = .all
+    @State private var hideExpiredShares = false
+    @State private var sharesError: String?
+    @State private var sharesLoaded = false
+    @State private var selectedShare: ShareAdminItem?
+    @State private var pendingCleanGroup: ShareDuplicateGroup?
+    @State private var cleaningDuplicates = false
+    @State private var toast: String?
+
     private var q: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
@@ -22,77 +40,177 @@ struct NotesView: View {
         let pinnedFiles = pinned.compactMap { byPath[$0] }
         let recentFiles = recentPaths.filter { !pinned.contains($0) }.compactMap { byPath[$0] }.prefix(8)
         let nameFiltered = noteNameMatches(files, query: q)
+        let filteredShares = filterShares(shares, query: q, visibility: shareVisFilter, hideExpired: hideExpiredShares)
+        let shareQueryHits = q.isEmpty ? 0 : filterShares(shares, query: q, visibility: .all, hideExpired: false).count
+        let noteQueryHits = q.isEmpty ? 0 : max(nameFiltered.count, searchHits.count)
+        let dupGroups = findDuplicateShareGroups(shares)
 
         List {
-            if let error {
-                Text(error).font(.owBodyS).foregroundStyle(OW.danger).listRowBackground(Color.clear)
+            Section {
+                Picker("", selection: $tab) {
+                    Text(tr("笔记 (\(String(files.count)))", "Notes (\(String(files.count)))")).tag(LibraryTab.notes)
+                    Text(tr("分享 (\(String(shares.count)))", "Shares (\(String(shares.count)))")).tag(LibraryTab.shares)
+                }
+                .pickerStyle(.segmented)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowBackground(Color.clear)
             }
-            if q.isEmpty {
-                if !pinnedFiles.isEmpty {
-                    Section(tr("已收藏", "Pinned")) {
-                        ForEach(pinnedFiles) { f in fileRow(f, isPinned: true) }
-                    }
-                }
-                if !recentFiles.isEmpty {
-                    Section(tr("最近打开", "Recent")) {
-                        ForEach(Array(recentFiles)) { f in fileRow(f, isPinned: false) }
-                    }
-                }
-                Section(tr("全部笔记 (\(String(files.count)))", "All notes (\(String(files.count)))")) {
-                    ForEach(files.prefix(120)) { f in fileRow(f, isPinned: pinned.contains(f.path)) }
-                }
-            } else {
-                if !nameFiltered.isEmpty {
-                    Section(tr("文件名匹配 (\(String(nameFiltered.count)))", "Title matches (\(String(nameFiltered.count)))")) {
-                        ForEach(nameFiltered.prefix(40)) { f in fileRow(f, isPinned: pinned.contains(f.path)) }
-                    }
-                }
-                if q.count >= 2 {
-                    Section(searchingFullText ? tr("正在全文搜索…", "Searching full text…") : tr("正文命中 (\(String(searchHits.count)))", "Content matches (\(String(searchHits.count)))")) {
-                        ForEach(searchHits) { hit in
-                            Button {
-                                Haptics.tap()
-                                openNote(hit.path)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        Text(hit.name).font(.owBodyM.weight(.medium)).foregroundStyle(OW.text).lineLimit(1)
-                                        Spacer()
-                                        if !hit.dir.isEmpty {
-                                            Text(shortDir(hit.dir)).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
-                                        }
-                                    }
-                                    if let first = hit.matches.first {
-                                        Text("L\(String(first.line)): \(first.text)")
-                                            .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                                .contentShape(Rectangle())
+
+            if !q.isEmpty {
+                if tab == .notes && shareQueryHits > 0 {
+                    Section {
+                        Button {
+                            Haptics.selection()
+                            tab = .shares
+                        } label: {
+                            HStack {
+                                Image(systemName: "link").foregroundStyle(OW.accent)
+                                Text(tr("分享命中 \(String(shareQueryHits)) 项 →", "\(String(shareQueryHits)) share matches →"))
+                                    .font(.owLabelM).foregroundStyle(OW.accent)
+                                Spacer()
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else if tab == .shares && noteQueryHits > 0 {
+                    Section {
+                        Button {
+                            Haptics.selection()
+                            tab = .notes
+                        } label: {
+                            HStack {
+                                Image(systemName: "doc.text").foregroundStyle(OW.accent)
+                                Text(tr("笔记命中 \(String(noteQueryHits)) 项 →", "\(String(noteQueryHits)) note matches →"))
+                                    .font(.owLabelM).foregroundStyle(OW.accent)
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if tab == .notes {
+                if let error {
+                    Text(error).font(.owBodyS).foregroundStyle(OW.danger).listRowBackground(Color.clear)
+                }
+                if q.isEmpty {
+                    if !pinnedFiles.isEmpty {
+                        Section(tr("已收藏", "Pinned")) {
+                            ForEach(pinnedFiles) { f in fileRow(f, isPinned: true) }
                         }
                     }
+                    if !recentFiles.isEmpty {
+                        Section(tr("最近打开", "Recent")) {
+                            ForEach(Array(recentFiles)) { f in fileRow(f, isPinned: false) }
+                        }
+                    }
+                    Section(tr("全部笔记 (\(String(files.count)))", "All notes (\(String(files.count)))")) {
+                        ForEach(files.prefix(120)) { f in fileRow(f, isPinned: pinned.contains(f.path)) }
+                    }
+                } else {
+                    if !nameFiltered.isEmpty {
+                        Section(tr("文件名匹配 (\(String(nameFiltered.count)))", "Title matches (\(String(nameFiltered.count)))")) {
+                            ForEach(nameFiltered.prefix(40)) { f in fileRow(f, isPinned: pinned.contains(f.path)) }
+                        }
+                    }
+                    if q.count >= 2 {
+                        Section(searchingFullText ? tr("正在全文搜索…", "Searching full text…") : tr("正文命中 (\(String(searchHits.count)))", "Content matches (\(String(searchHits.count)))")) {
+                            ForEach(searchHits) { hit in
+                                Button {
+                                    Haptics.tap()
+                                    openNote(hit.path)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(hit.name).font(.owBodyM.weight(.medium)).foregroundStyle(OW.text).lineLimit(1)
+                                            Spacer()
+                                            if !hit.dir.isEmpty {
+                                                Text(shortDir(hit.dir)).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                                            }
+                                        }
+                                        if let first = hit.matches.first {
+                                            Text("L\(String(first.line)): \(first.text)")
+                                                .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    if nameFiltered.isEmpty && searchHits.isEmpty && !searchingFullText {
+                        Text(tr("没有找到匹配「\(q)」的笔记", "No notes match “\(q)”"))
+                            .caption().listRowBackground(Color.clear)
+                    }
                 }
-                if nameFiltered.isEmpty && searchHits.isEmpty && !searchingFullText {
-                    Text(tr("没有找到匹配「\(q)」的笔记", "No notes match “\(q)”"))
+                if loaded && files.isEmpty && error == nil {
+                    Text(tr("Vault 中还没有 Markdown 笔记", "No Markdown notes in Vault yet"))
                         .caption().listRowBackground(Color.clear)
                 }
-            }
-            if loaded && files.isEmpty && error == nil {
-                Text(tr("Vault 中还没有 Markdown 笔记", "No Markdown notes in Vault yet"))
-                    .caption().listRowBackground(Color.clear)
+            } else {
+                sharesTabSections(filteredShares: filteredShares, dupGroups: dupGroups)
             }
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(OW.bg)
-        .navigationTitle(tr("笔记库", "Notes"))
+        .navigationTitle(tr("资料库", "Library"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .searchable(text: $query, prompt: tr("搜索笔记标题或正文", "Search note titles or content"))
-        .refreshable { Haptics.tap(); await load() }
-        .task { await load() }
+        .searchable(
+            text: $query,
+            prompt: tab == .notes
+                ? tr("搜索笔记标题、正文或分享", "Search notes or shares")
+                : tr("搜索分享标题、来源或笔记", "Search shares, source or notes")
+        )
+        .toast($toast)
+        .sheet(item: $selectedShare) { share in
+            ShareDetailSheet(
+                client: client,
+                share: share,
+                openRoute: { route in
+                    selectedShare = nil
+                    openRoute(route)
+                },
+                onUpdated: { updated in
+                    if let idx = shares.firstIndex(where: { $0.id == updated.id }) {
+                        shares[idx] = updated
+                    }
+                    selectedShare = updated
+                },
+                onDeleted: { deletedId in
+                    shares.removeAll { $0.id == deletedId }
+                    selectedShare = nil
+                    toast = tr("已删除分享", "Share deleted")
+                }
+            )
+        }
+        .confirmationDialog(
+            tr("清理同源旧版分享？", "Clean older duplicate shares?"),
+            isPresented: Binding(get: { pendingCleanGroup != nil }, set: { if !$0 { pendingCleanGroup = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let g = pendingCleanGroup {
+                Button(
+                    tr("保留最新，删除其余 \(String(g.older.count)) 个（释放 \(formatShareBytes(g.olderBytes))）",
+                       "Keep latest & delete \(String(g.older.count)) older (\(formatShareBytes(g.olderBytes)))"),
+                    role: .destructive
+                ) {
+                    Task { await cleanDuplicateGroup(g) }
+                }
+            }
+            Button(tr("取消", "Cancel"), role: .cancel) { pendingCleanGroup = nil }
+        } message: {
+            if let g = pendingCleanGroup {
+                Text(tr("将保留「\(g.latest.title)」，删除同源的 \(String(g.older.count)) 个旧分享链接。",
+                        "Keeps “\(g.latest.title)” and deletes \(String(g.older.count)) older links from the same source."))
+            }
+        }
+        .refreshable { Haptics.tap(); await loadAll() }
+        .task { await loadAll() }
         .task(id: q) {
             guard q.count >= 2 else { searchHits = []; searchingFullText = false; return }
             searchingFullText = true
@@ -102,6 +220,147 @@ struct NotesView: View {
                 searchHits = res.hits
             }
             searchingFullText = false
+        }
+    }
+
+    @ViewBuilder
+    private func sharesTabSections(filteredShares: [ShareAdminItem], dupGroups: [ShareDuplicateGroup]) -> some View {
+        if let sharesError {
+            Text(sharesError).font(.owBodyS).foregroundStyle(OW.danger).listRowBackground(Color.clear)
+        }
+
+        Section {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(ShareVisibilityFilter.allCases, id: \.self) { f in
+                        Button {
+                            Haptics.selection()
+                            shareVisFilter = f
+                        } label: {
+                            Text(f.label)
+                                .font(.owLabelS)
+                                .foregroundStyle(shareVisFilter == f ? OW.accent : OW.textDim)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(shareVisFilter == f ? OW.accent.opacity(0.14) : OW.surface1, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        Haptics.selection()
+                        hideExpiredShares.toggle()
+                    } label: {
+                        Text(tr("隐藏过期", "Hide expired"))
+                            .font(.owLabelS)
+                            .foregroundStyle(hideExpiredShares ? OW.accent : OW.textDim)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(hideExpiredShares ? OW.accent.opacity(0.14) : OW.surface1, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+        }
+
+        if !dupGroups.isEmpty {
+            Section(tr("同源重复分享 (\(String(dupGroups.count)) 组)", "Duplicate source groups (\(String(dupGroups.count)))")) {
+                ForEach(dupGroups) { g in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(g.label).font(.owBodyS.weight(.medium)).foregroundStyle(OW.text).lineLimit(1)
+                            Text(tr("共 \(String(g.items.count)) 条 · 可清理 \(String(g.older.count)) 条（\(formatShareBytes(g.olderBytes))）",
+                                    "\(String(g.items.count)) total · \(String(g.older.count)) older (\(formatShareBytes(g.olderBytes)))"))
+                                .font(.owLabelS).foregroundStyle(OW.textDim)
+                        }
+                        Spacer()
+                        Button(tr("清理旧版", "Clean")) {
+                            Haptics.tap()
+                            pendingCleanGroup = g
+                        }
+                        .font(.owLabelS.weight(.semibold))
+                        .foregroundStyle(OW.warn)
+                        .buttonStyle(.bordered)
+                        .disabled(cleaningDuplicates)
+                    }
+                }
+            }
+        }
+
+        if filteredShares.isEmpty {
+            if sharesLoaded && sharesError == nil {
+                Text(q.isEmpty
+                     ? tr("还没有发布 HTML 分享", "No HTML shares published yet")
+                     : tr("没有找到匹配「\(q)」的分享", "No shares match “\(q)”"))
+                    .caption().listRowBackground(Color.clear)
+            }
+        } else {
+            Section(tr("分享列表 (\(String(filteredShares.count)))", "Shares (\(String(filteredShares.count)))")) {
+                ForEach(filteredShares) { item in
+                    shareRow(item)
+                }
+            }
+        }
+    }
+
+    private func shareRow(_ item: ShareAdminItem) -> some View {
+        let val = shareValidityInfo(item)
+        let rev = shareRevisionOf(item)
+        let src = shareSourceLabel(item.source)
+        let valColor: Color = {
+            switch val.tone {
+            case "expired": OW.danger
+            case "soon": OW.warn
+            default: OW.textDim
+            }
+        }()
+        return Button {
+            Haptics.tap()
+            presentOW { selectedShare = item }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title.isEmpty ? item.slug : item.title)
+                        .font(.owBodyM.weight(.medium))
+                        .foregroundStyle(item.expired ? OW.textDim : OW.text)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Text(shareVisibilityShortLabel(item.visibility))
+                        .font(.owLabelS.weight(.semibold))
+                        .foregroundStyle(item.visibility == "link" ? OW.warn : (item.visibility == "passcode" ? OW.accent : OW.textDim))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(OW.surface2, in: Capsule())
+                }
+                if !item.summary.isEmpty {
+                    Text(item.summary).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    Text("v\(String(rev))").font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
+                    Text("·").foregroundStyle(OW.textDim)
+                    Text(val.text).font(.owLabelS).foregroundStyle(valColor)
+                    if !src.isEmpty {
+                        Text("·").foregroundStyle(OW.textDim)
+                        Text(src).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                    }
+                    Spacer()
+                    Text(formatShareBytes(shareStorageBytes(item)))
+                        .font(.owLabelS.monospacedDigit()).foregroundStyle(OW.textDim)
+                }
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(tr("复制链接", "Copy link"), systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = item.url
+                Haptics.success()
+                toast = tr("已复制链接", "Link copied")
+            }
+            Button(tr("复制分享信息", "Copy bundle"), systemImage: "square.and.arrow.up") {
+                UIPasteboard.general.string = formatShareCopyBundle(item)
+                Haptics.success()
+                toast = tr("已复制分享信息", "Share info copied")
+            }
         }
     }
 
@@ -135,7 +394,13 @@ struct NotesView: View {
         dir.split(separator: "/").suffix(2).joined(separator: "/")
     }
 
-    private func load() async {
+    private func loadAll() async {
+        async let v: Void = loadVault()
+        async let s: Void = loadShares()
+        _ = await (v, s)
+    }
+
+    private func loadVault() async {
         async let p = try? client.vaultPrefs()
         do {
             files = try await client.vaultList()
@@ -148,6 +413,381 @@ struct NotesView: View {
             recentPaths = prefs.recent.map(\.path)
         }
         loaded = true
+    }
+
+    private func loadShares() async {
+        do {
+            let res = try await client.shares(includeExpired: true)
+            if res.ok {
+                shares = res.shares
+                sharesError = nil
+            } else {
+                sharesError = tr("分享列表加载失败", "Failed to load shares")
+            }
+        } catch {
+            sharesError = error.userMessage
+        }
+        sharesLoaded = true
+    }
+
+    private func cleanDuplicateGroup(_ group: ShareDuplicateGroup) async {
+        let ids = group.older.map(\.id)
+        guard !ids.isEmpty, !cleaningDuplicates else { return }
+        cleaningDuplicates = true
+        defer { cleaningDuplicates = false; pendingCleanGroup = nil }
+        do {
+            let res = try await client.batchDeleteShares(ids: ids)
+            if res.ok {
+                let delSet = Set(res.deletedIds)
+                shares.removeAll { delSet.contains($0.id) }
+                Haptics.success()
+                toast = tr("已清理 \(String(res.deletedIds.count)) 条旧版（释放 \(formatShareBytes(res.freedBytes))）",
+                           "Cleaned \(String(res.deletedIds.count)) older shares (\(formatShareBytes(res.freedBytes)))")
+            } else {
+                Haptics.error()
+                toast = res.msg.isEmpty ? tr("清理失败", "Cleanup failed") : res.msg
+            }
+        } catch {
+            Haptics.error()
+            toast = error.userMessage
+        }
+    }
+}
+
+private struct ShareDetailSheet: View {
+    let client: OwnwardClient
+    let share: ShareAdminItem
+    let openRoute: (Route) -> Void
+    let onUpdated: (ShareAdminItem) -> Void
+    let onDeleted: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    @State private var item: ShareAdminItem
+    @State private var titleDraft: String
+    @State private var editingTitle = false
+    @State private var showPasscode = false
+    @State private var busy = false
+    @State private var pendingRollback: ShareRevisionItem?
+    @State private var confirmDelete = false
+    @State private var toast: String?
+
+    init(
+        client: OwnwardClient,
+        share: ShareAdminItem,
+        openRoute: @escaping (Route) -> Void,
+        onUpdated: @escaping (ShareAdminItem) -> Void,
+        onDeleted: @escaping (String) -> Void
+    ) {
+        self.client = client
+        self.share = share
+        self.openRoute = openRoute
+        self.onUpdated = onUpdated
+        self.onDeleted = onDeleted
+        _item = State(initialValue: share)
+        _titleDraft = State(initialValue: share.title)
+    }
+
+    var body: some View {
+        let val = shareValidityInfo(item)
+        NavigationStack {
+            List {
+                Section(tr("基本信息", "Details")) {
+                    if editingTitle {
+                        HStack {
+                            TextField(tr("分享标题", "Share title"), text: $titleDraft)
+                                .textFieldStyle(.roundedBorder)
+                            Button(tr("保存", "Save")) {
+                                Task { await saveTitle() }
+                            }
+                            .disabled(busy || titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } else {
+                        HStack {
+                            Text(item.title.isEmpty ? item.slug : item.title)
+                                .font(.owBodyM.weight(.semibold))
+                                .foregroundStyle(OW.text)
+                            Spacer()
+                            Button(tr("改名", "Rename")) {
+                                titleDraft = item.title
+                                editingTitle = true
+                            }
+                            .font(.owLabelS).foregroundStyle(OW.accent)
+                        }
+                    }
+                    if !item.summary.isEmpty {
+                        Text(item.summary).font(.owBodyS).foregroundStyle(OW.textDim)
+                    }
+                    HStack {
+                        Text(tr("版本与体积", "Revision & size")).font(.owLabelS).foregroundStyle(OW.textDim)
+                        Spacer()
+                        Text("v\(String(shareRevisionOf(item))) · \(formatShareBytes(shareStorageBytes(item)))")
+                            .font(.owLabelS.monospacedDigit()).foregroundStyle(OW.text)
+                    }
+                    HStack {
+                        Text(tr("有效期", "Validity")).font(.owLabelS).foregroundStyle(OW.textDim)
+                        Spacer()
+                        Text(val.text)
+                            .font(.owLabelS)
+                            .foregroundStyle(val.tone == "expired" ? OW.danger : (val.tone == "soon" ? OW.warn : OW.text))
+                    }
+                    if let src = item.source {
+                        let label = shareSourceLabel(src)
+                        if let tid = src.taskId, !tid.isEmpty {
+                            Button {
+                                Haptics.tap()
+                                openRoute(.task(tid))
+                            } label: {
+                                HStack {
+                                    Text(tr("来源会话", "Source session")).font(.owLabelS).foregroundStyle(OW.textDim)
+                                    Spacer()
+                                    Text(label.isEmpty ? tid : "\(label) · \(tid)")
+                                        .font(.owLabelS).foregroundStyle(OW.accent).lineLimit(1)
+                                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(OW.textDim)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        } else if let th = src.threadId, !th.isEmpty {
+                            Button {
+                                Haptics.tap()
+                                openRoute(.assistant(focus: th))
+                            } label: {
+                                HStack {
+                                    Text(tr("来源主对话", "Source main chat")).font(.owLabelS).foregroundStyle(OW.textDim)
+                                    Spacer()
+                                    Text(label.isEmpty ? tr("主对话", "Main chat") : label)
+                                        .font(.owLabelS).foregroundStyle(OW.accent)
+                                    Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(OW.textDim)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section(tr("打开与复制", "Open & Copy")) {
+                    Button {
+                        Haptics.tap()
+                        let target: URL? = !item.previewPath.isEmpty
+                            ? client.absURL(item.previewPath)
+                            : URL(string: item.url)
+                        if let target { openURL(target) }
+                    } label: {
+                        Label(tr("在浏览器预览", "Preview in browser"), systemImage: "safari")
+                    }
+                    Button {
+                        UIPasteboard.general.string = item.url
+                        Haptics.success()
+                        toast = tr("已复制链接", "Link copied")
+                    } label: {
+                        Label(tr("复制链接", "Copy link"), systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        UIPasteboard.general.string = formatShareCopyBundle(item)
+                        Haptics.success()
+                        toast = tr("已复制标题、链接与访问码", "Copied share bundle")
+                    } label: {
+                        Label(tr("复制完整分享文案", "Copy full share bundle"), systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                Section(tr("访问权限与有效期", "Access & Expiry")) {
+                    Picker(tr("可见性", "Visibility"), selection: Binding(
+                        get: { item.visibility },
+                        set: { next in Task { await patch(["visibility": .string(next)]) } }
+                    )) {
+                        Text(tr("私密（仅本人）", "Private")).tag("private")
+                        Text(tr("凭码访问", "Passcode")).tag("passcode")
+                        Text(tr("免登外发", "Public link")).tag("link")
+                    }
+                    .disabled(busy)
+
+                    if item.visibility == "passcode" {
+                        HStack {
+                            Text(tr("访问码", "Passcode")).font(.owLabelS).foregroundStyle(OW.textDim)
+                            Spacer()
+                            if let code = item.passcode, !code.isEmpty {
+                                Text(showPasscode ? code : "••••••")
+                                    .font(.owMono)
+                                Button(showPasscode ? tr("隐藏", "Hide") : tr("显示", "Show")) {
+                                    showPasscode.toggle()
+                                }
+                                .font(.owLabelS).foregroundStyle(OW.accent)
+                                Button(tr("复制", "Copy")) {
+                                    UIPasteboard.general.string = code
+                                    Haptics.success()
+                                    toast = tr("已复制访问码", "Passcode copied")
+                                }
+                                .font(.owLabelS).foregroundStyle(OW.accent)
+                            }
+                            Button(tr("重置", "Reset")) {
+                                Task { await patch(["resetPasscode": .bool(true)]) }
+                            }
+                            .font(.owLabelS).foregroundStyle(OW.warn)
+                            .disabled(busy)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button(tr("+7 天", "+7d")) { Task { await patch(["extendDays": .number(7)]) } }
+                            .buttonStyle(.bordered)
+                        Button(tr("+30 天", "+30d")) { Task { await patch(["extendDays": .number(30)]) } }
+                            .buttonStyle(.bordered)
+                        Button(tr("设为永久", "Permanent")) { Task { await patch(["permanent": .bool(true)]) } }
+                            .buttonStyle(.bordered)
+                    }
+                    .font(.owLabelS)
+                    .disabled(busy)
+                }
+
+                if !item.revisions.isEmpty {
+                    Section(tr("历史版本 (\(String(item.revisions.count)))", "Revisions (\(String(item.revisions.count)))")) {
+                        ForEach(item.revisions) { rev in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("v\(String(rev.revision))").font(.owBodyS.weight(.semibold).monospacedDigit())
+                                        Text(formatShareBytes(rev.bytes)).font(.owLabelS).foregroundStyle(OW.textDim)
+                                        if !rev.archivedAt.isEmpty {
+                                            Text(TimeFormat.ago(iso: rev.archivedAt)).font(.owLabelS).foregroundStyle(OW.textDim)
+                                        }
+                                    }
+                                    if let note = rev.changeNote, !note.isEmpty {
+                                        Text(note).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                Button(tr("回滚", "Rollback")) {
+                                    Haptics.tap()
+                                    pendingRollback = rev
+                                }
+                                .font(.owLabelS.weight(.semibold))
+                                .foregroundStyle(OW.accent)
+                                .buttonStyle(.bordered)
+                                .disabled(busy)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        Haptics.warning()
+                        confirmDelete = true
+                    } label: {
+                        Label(tr("删除此分享", "Delete share"), systemImage: "trash")
+                    }
+                    .disabled(busy)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(OW.bg)
+            .navigationTitle(tr("分享详情", "Share details"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(tr("完成", "Done")) { dismiss() }
+                }
+            }
+            .toast($toast)
+            .confirmationDialog(
+                tr("确认回滚到历史版本？", "Rollback to this revision?"),
+                isPresented: Binding(get: { pendingRollback != nil }, set: { if !$0 { pendingRollback = nil } }),
+                titleVisibility: .visible
+            ) {
+                if let rev = pendingRollback {
+                    Button(tr("回滚到 v\(String(rev.revision))", "Rollback to v\(String(rev.revision))")) {
+                        Task { await rollback(to: rev.revision) }
+                    }
+                }
+                Button(tr("取消", "Cancel"), role: .cancel) { pendingRollback = nil }
+            }
+            .confirmationDialog(
+                tr("确定删除这个分享吗？", "Delete this share?"),
+                isPresented: $confirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button(tr("删除", "Delete"), role: .destructive) {
+                    Task { await deleteShare() }
+                }
+                Button(tr("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(tr("删除后原链接与历史快照都会失效，无法恢复。", "The link and snapshots will be permanently removed."))
+            }
+        }
+    }
+
+    private func saveTitle() async {
+        let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        await patch(["title": .string(trimmed)])
+        editingTitle = false
+    }
+
+    private func patch(_ body: [String: JSONValue]) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let res = try await client.updateShare(id: item.id, body: body)
+            if res.ok, let updated = res.share {
+                item = updated
+                titleDraft = updated.title
+                onUpdated(updated)
+                Haptics.success()
+                toast = res.generatedPasscode == true
+                    ? tr("已更新并生成新访问码", "Updated with new passcode")
+                    : tr("已更新", "Updated")
+            } else {
+                Haptics.error()
+                toast = res.msg.isEmpty ? tr("更新失败", "Update failed") : res.msg
+            }
+        } catch {
+            Haptics.error()
+            toast = error.userMessage
+        }
+    }
+
+    private func rollback(to revision: Int) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false; pendingRollback = nil }
+        do {
+            let res = try await client.rollbackShare(id: item.id, revision: revision)
+            if res.ok, let updated = res.share {
+                item = updated
+                titleDraft = updated.title
+                onUpdated(updated)
+                Haptics.success()
+                toast = tr("已回滚到 v\(String(revision))", "Rolled back to v\(String(revision))")
+            } else {
+                Haptics.error()
+                toast = res.msg.isEmpty ? tr("回滚失败", "Rollback failed") : res.msg
+            }
+        } catch {
+            Haptics.error()
+            toast = error.userMessage
+        }
+    }
+
+    private func deleteShare() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let res = try await client.deleteShare(id: item.id)
+            if res.ok {
+                Haptics.success()
+                onDeleted(item.id)
+            } else {
+                Haptics.error()
+                toast = res.msg.isEmpty ? tr("删除失败", "Delete failed") : res.msg
+            }
+        } catch {
+            Haptics.error()
+            toast = error.userMessage
+        }
     }
 }
 

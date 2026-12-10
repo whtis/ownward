@@ -91,7 +91,7 @@ trap 'exit 143' TERM
 acquire_install_lock
 ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
 DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
-BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
+BUILD_IDENTITY="${OWNWARD_RUNNER_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
 mkdir -p "$DATA_ROOT/logs"; chmod 700 "$DATA_ROOT" "$DATA_ROOT/logs"; touch "$DATA_ROOT/logs/runner-v4.log"; chmod 600 "$DATA_ROOT/logs/runner-v4.log"
 TMP_PLIST="$(mktemp "$AGENT_DIR/.${LABEL}.tmp.XXXXXX")"
 REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))' 2>/dev/null||printf 'claude codex')"

@@ -5,7 +5,7 @@ import { expandCodexHome } from "../../sessions/provider-home.ts";
 import { RunnerClient } from "../../runner/client.ts";
 import { stageRunnerAttachment } from "../../runner/attachments.ts";
 import { codexMcpOutputParts, contentImageUrls } from "../../runner/agent-images.ts";
-import type { DevMsg } from "./types.ts";
+import type { DevMsg, ToolOutcome, TurnEnd } from "./types.ts";
 import { RunnerCommandJournal, RunnerEventJournal, readArchivedSessionEvents, type RunnerCommandRecord, type RunnerEventRecord } from "../../runner/journals.ts";
 import { RunRepository, type RunEvent } from "../../runs/repository.ts";
 import { SessionRepository, type SessionRecord, type SessionProviderId } from "../../sessions/repository.ts";
@@ -291,20 +291,70 @@ function formatCompletedStderrWarning(detail: string): string {
 }
 
 export class RunnerAgentStateProjector {
-  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly turnStderr = new Map<string, { msg: DevMsg; detail: string }[]>(); private readonly seenAskToolIds = new Set<string>(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
-  private turnEnds: { type: string; at: string }[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
-  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
+  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly turnStderr = new Map<string, { msg: DevMsg; detail: string }[]>(); private readonly seenAskToolIds = new Set<string>(); private readonly compactOutcomes = new Map<string, "running" | "ok" | "failed">(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
+  private turnEnds: TurnEnd[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
+  constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => (Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> & { autoCompact?: boolean }) | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
     this.messages.push(...structuredClone(initial));
     for (const m of initial) if (m.askUser?.id) this.seenAskToolIds.add(m.askUser.id);
   }
+  compactOutcome(commandId: string): "running" | "ok" | "failed" | undefined {
+    return this.compactOutcomes.get(commandId);
+  }
+  private applySessionUpdated(body: any): void {
+    if (Array.isArray(body.commands)) this.commands = body.commands.filter((c: unknown): c is string => typeof c === "string").slice(0, 300);
+    if (typeof body.model === "string" && body.model) this.model = body.model;
+    if (body.nativeRef === null) { this.lastNativeRef = undefined; this.ctxTokens = 0; }
+    else if (typeof body.nativeRef === "string" && body.nativeRef) {
+      if (this.lastNativeRef && this.lastNativeRef !== body.nativeRef) this.ctxTokens = 0;
+      this.lastNativeRef = body.nativeRef;
+    }
+  }
+  private applyUsage(body: any, updateCtxTokens: boolean): void {
+    // ctx 占用只认 request 级正值（assistant / message_delta 单次；兼容网关流式首块常报 0，绝不能拿 0 把已观测上下文抹回 0；
+    // turn 级是整轮聚合，拿它会算出 274%——SELF.md 血泪）
+    if (updateCtxTokens && body.scope === "request" && Number.isFinite(body.contextTokens) && body.contextTokens > 0) this.ctxTokens = body.contextTokens;
+    // 窗口大小只有 turn 级（result 帧的 modelUsage）才带：没它前端只能按模型名猜，1M 窗口的模型会被按 200k 算出 300%
+    if (body.scope === "turn" && Number.isFinite(body.contextWindow) && body.contextWindow > 0) this.ctxWindow = body.contextWindow;
+    // turn 级累计出 legacy 别名（input/output/total）：web 的 token pill 和安卓的信息面板
+    // 都读旧键——runner 只给 inputTokens/outputTokens 时它们恒显 0
+    if (body.scope === "turn") { this.cumInput += Number(body.inputTokens) || 0; this.cumOutput += Number(body.outputTokens) || 0; }
+    // 只挑老键进 tokens：2026-11 起 usage payload 多了模型 / 缓存拆分 / 费用 / 按模型展开的 models 数组，那是给统计台账
+    // （usage-stats.ts 直接读 journal）用的。spread 进来会让每个会话状态、/api/dev/messages 的 tokens 跟着长，还没人读
+    const legacy: Record<string, unknown> = {};
+    for (const key of LEGACY_USAGE_KEYS) if (key in body) legacy[key] = body[key];
+    this.tokens = { ...this.tokens, ...legacy, input: this.cumInput, output: this.cumOutput, total: this.cumInput + this.cumOutput };
+  }
   apply(event: RunnerEventRecord): void {
     if (event.sessionId !== this.session.id || event.providerId !== this.session.providerId) throw new KernelSessionPolicyError("SESSION_PROVIDER_DRIFT", "事件身份漂移");
+    const command = this.command(event.commandId), isAutoCompact = !!command?.autoCompact;
+    const isTurn = command?.kind === "start-run" || command?.kind === "resume-run" || command?.kind === "send-input";
+    const body: any = event.payloadRef ? this.payload(event) : null;
+    // 后台自动 /compact 维护轮（clientMutationId 以 compact: 开头）：
+    // 不推进业务 lastActivityAt、不把 turn 闪成 running、不写 turnEnds / partial / 伪助手或报错气泡；
+    // 仍同步 session-updated / 累计用量并在 compact_ok 时清零 ctxTokens，且记录压缩结果供系统分隔线展示。
+    if (isAutoCompact) {
+      if (event.type === "dispatching" || event.type === "started") {
+        if (!this.compactOutcomes.has(event.commandId)) this.compactOutcomes.set(event.commandId, "running");
+      } else if (event.type === "provider-notice" && body && typeof body === "object") {
+        if (body.category === "compact_ok") { this.ctxTokens = 0; this.compactOutcomes.set(event.commandId, "ok"); }
+        else if (["compact_failed", "rate_limited", "auth_expired", "api_error", "run_rejected", "lock_conflict", "resume_not_found"].includes(body.category)) {
+          this.compactOutcomes.set(event.commandId, "failed");
+        }
+      } else if (event.type === "session-updated" && body && typeof body === "object") {
+        this.applySessionUpdated(body);
+      } else if (event.type === "usage" && body && typeof body === "object") {
+        this.applyUsage(body, false);
+      } else if (event.type === "completed") {
+        if (this.compactOutcomes.get(event.commandId) !== "failed") this.compactOutcomes.set(event.commandId, "ok");
+      } else if (["failed", "interrupted", "unknown-outcome"].includes(event.type)) {
+        this.compactOutcomes.set(event.commandId, "failed");
+      }
+      return;
+    }
     this.lastActivityAt = Math.max(this.lastActivityAt, Date.parse(event.at) || 0);
     // 挂着等后台子代理汇报（adapter 发过 background_waiting）：主线程这一轮已答完，没有新事件是正常的。
     // 看门狗据此不按 8 分钟判卡住；任何真正的进展（正文、新一轮、收尾）都把标记清掉，后台任务的 notice / usage 不算
     if (!["provider-notice", "usage", "session-updated"].includes(event.type)) this.awaitingBackground = false;
-    const body: any = event.payloadRef ? this.payload(event) : null;
-    const command = this.command(event.commandId), isTurn = command?.kind === "start-run" || command?.kind === "resume-run" || command?.kind === "send-input";
     if (event.type === "started" && isTurn) {
       this.turn = "running";
       const atMs = Date.parse(event.at) || 0;
@@ -326,34 +376,16 @@ export class RunnerAgentStateProjector {
       this.applyNotice(body, event.at, event.commandId);
     }
     else if (event.type === "session-updated" && body && typeof body === "object") {
-      if (Array.isArray(body.commands)) this.commands = body.commands.filter((c: unknown): c is string => typeof c === "string").slice(0, 300);
-      if (typeof body.model === "string" && body.model) this.model = body.model;
-      if (body.nativeRef === null) { this.lastNativeRef = undefined; this.ctxTokens = 0; }
-      else if (typeof body.nativeRef === "string" && body.nativeRef) {
-        if (this.lastNativeRef && this.lastNativeRef !== body.nativeRef) this.ctxTokens = 0;
-        this.lastNativeRef = body.nativeRef;
-      }
+      this.applySessionUpdated(body);
     }
     else if (event.type === "approval-requested") this.pending.push(pendingView(event.approvalRequestId, body, event.at));
     else if (event.type === "usage" && body && typeof body === "object") {
-      // ctx 占用只认 request 级正值（assistant / message_delta 单次；兼容网关流式首块常报 0，绝不能拿 0 把已观测上下文抹回 0；
-      // turn 级是整轮聚合，拿它会算出 274%——SELF.md 血泪）
-      if (body.scope === "request" && Number.isFinite(body.contextTokens) && body.contextTokens > 0) this.ctxTokens = body.contextTokens;
-      // 窗口大小只有 turn 级（result 帧的 modelUsage）才带：没它前端只能按模型名猜，1M 窗口的模型会被按 200k 算出 300%
-      if (body.scope === "turn" && Number.isFinite(body.contextWindow) && body.contextWindow > 0) this.ctxWindow = body.contextWindow;
-      // turn 级累计出 legacy 别名（input/output/total）：web 的 token pill 和安卓的信息面板
-      // 都读旧键——runner 只给 inputTokens/outputTokens 时它们恒显 0
-      if (body.scope === "turn") { this.cumInput += Number(body.inputTokens) || 0; this.cumOutput += Number(body.outputTokens) || 0; }
-      // 只挑老键进 tokens：2026-11 起 usage payload 多了模型 / 缓存拆分 / 费用 / 按模型展开的 models 数组，那是给统计台账
-      // （usage-stats.ts 直接读 journal）用的。spread 进来会让每个会话状态、/api/dev/messages 的 tokens 跟着长，还没人读
-      const legacy: Record<string, unknown> = {};
-      for (const key of LEGACY_USAGE_KEYS) if (key in body) legacy[key] = body[key];
-      this.tokens = { ...this.tokens, ...legacy, input: this.cumInput, output: this.cumOutput, total: this.cumInput + this.cumOutput };
+      this.applyUsage(body, true);
     }
     else if (["completed", "failed", "interrupted", "unknown-outcome"].includes(event.type) && isTurn) {
       this.turn = "idle"; this.turnStartedAt = 0; this.turnCommandId = undefined; this.pending = []; this.partial = ""; this.pendingAskEcho = null;
-      // 这一轮怎么结束的：interrupted 不产生任何消息，光看消息流会把中途的话当结论（主助手带回结论靠它）
-      this.turnEnds.push({ type: event.type, at: event.at }); if (this.turnEnds.length > 200) this.turnEnds.shift();
+      // 这一轮怎么结束的：带稳定 commandId 与原因，让前端/移动端无需靠「没有正文+有错误」猜终态（规则 9）
+      this.turnEnds.push({ type: event.type, at: event.at, ...(event.commandId ? { commandId: event.commandId } : {}), ...(typeof event.reason === "string" && event.reason ? { reason: event.reason } : {}) }); if (this.turnEnds.length > 200) this.turnEnds.shift();
       // 失败必须看得见（规则 9）。以前这里只把 turn 拨回 idle：一条 failed 的 run 在界面上等于什么都
       // 没发生——用户那条消息（来自 command journal 的投影）孤零零挂着，没有回复也没有解释。
       // 已经有 provider-notice 讲过原因的不重复说；interrupted 是用户自己按的，不用解释。
@@ -400,32 +432,75 @@ export class RunnerAgentStateProjector {
       }
       this.pendingAskEcho = null;
     }
-    // claude 工具报错（adapter 既有 payload：{role:"tool",error:true,content[]}）
-    if (body.role === "tool" && body.error) { const txt = (Array.isArray(body.content) ? body.content.map(flatContent).join("\n") : flatContent(body.content)).trim(),images=contentImageUrls(body.content).filter(url=>/^\/api\/agent-image\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/[a-f0-9]{16}\.(?:png|jpg|webp|gif)$/.test(url)).slice(0,8); if (txt||images.length) this.messages.push({ role: "tool", name: "⚠️ 出错", text: txt?txt.slice(0,500):`🖼 图片 ×${images.length}`, ...(images.length?{images}:{}), ts: at }); return; }
-    // claude 成功工具结果（payload：{role:"tool-result",results:[{name,content,images?}]}）
+    // 工具报错（adapter 既有 payload：{role:"tool",error:true,content[],callId?,toolName?,outcome?,exitCode?,editedPaths?}）
+    if (body.role === "tool" && body.error) {
+      const txt = (Array.isArray(body.content) ? body.content.map(flatContent).join("\n") : flatContent(body.content)).trim();
+      const images = contentImageUrls(body.content).filter((url) => /^\/api\/agent-image\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/[a-f0-9]{16}\.(?:png|jpg|webp|gif)$/.test(url)).slice(0, 8);
+      const toolName = typeof body.toolName === "string" && body.toolName.trim() ? body.toolName.trim().slice(0, 40) : "";
+      const callId = typeof body.callId === "string" && body.callId.trim() ? body.callId.trim().slice(0, 128) : "";
+      const rawOutcome = typeof body.outcome === "string" ? body.outcome : "";
+      const outcome: ToolOutcome = rawOutcome === "denied" || rawOutcome === "partial" || rawOutcome === "unknown" ? rawOutcome : "error";
+      const exitCode = typeof body.exitCode === "number" && Number.isInteger(body.exitCode) ? body.exitCode : undefined;
+      const editedPaths: string[] = Array.isArray(body.editedPaths)
+        ? [...new Set<string>(body.editedPaths.filter((p: unknown): p is string => typeof p === "string" && !!p.trim()).map((p: string) => p.trim().slice(0, 300)))].slice(0, 40)
+        : [];
+      const prefix = outcome === "denied" ? "⛔" : "⚠️";
+      const name = toolName ? `${prefix} ${toolName}` : outcome === "denied" ? "⛔ 已拒绝" : "⚠️ 出错";
+      // 显式带身份/状态或内容为空的错误绝不静默丢弃（规则 9）；仅纯老格式空 payload 保持不造噪音
+      const hasStructuredMeta = Boolean(toolName || callId || rawOutcome || exitCode !== undefined || editedPaths.length);
+      if (txt || images.length || hasStructuredMeta) {
+        this.messages.push({
+          role: "tool",
+          name,
+          ...(toolName ? { toolName } : {}),
+          ...(callId ? { callId } : {}),
+          outcome,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(editedPaths.length ? { editedPaths } : {}),
+          text: txt ? txt.slice(0, 500) : images.length ? `🖼 图片 ×${images.length}` : "工具失败，未返回详情",
+          ...(images.length ? { images } : {}),
+          ts: at,
+        });
+      }
+      return;
+    }
+    // 成功工具结果（payload：{role:"tool-result",results:[{callId?,name,content,outcome?,exitCode?,editedPaths?,images?}]}）
     if (body.role === "tool-result" && Array.isArray(body.results)) {
       for (const r of body.results.slice(0, 20)) {
         const txt = String(r?.content ?? "").trim();
         // 图片 URL 只放行我们自己的仓路径——payload 虽来自可信 adapter，磁盘一律当外部输入
         const images = Array.isArray(r?.images) ? r.images.filter((u: unknown): u is string => typeof u === "string" && u.startsWith("/api/agent-image/")).slice(0, 8) : [];
-        if (!txt && !images.length) continue;
+        const editedPaths: string[] = Array.isArray(r?.editedPaths)
+          ? [...new Set<string>(r.editedPaths.filter((p: unknown): p is string => typeof p === "string" && !!p.trim()).map((p: string) => p.trim().slice(0, 300)))].slice(0, 40)
+          : [];
+        if (!txt && !images.length && !editedPaths.length) continue;
+        const callId = typeof r?.callId === "string" && r.callId.trim() ? r.callId.trim().slice(0, 128) : "";
+        const toolName = typeof r?.name === "string" && r.name.trim() ? r.name.trim().slice(0, 40) : "";
+        const exitCode = typeof r?.exitCode === "number" && Number.isInteger(r.exitCode) ? r.exitCode : undefined;
+        const outcome: ToolOutcome | undefined = r?.outcome === "ok" || r?.outcome === "unknown" ? r.outcome : undefined;
         this.messages.push({
           role: "tool",
-          name: txt ? `↳ ${String(r?.name || "结果").slice(0, 40)}` : "image",
-          text: txt ? txt.slice(0, 2000) : `🖼 图片 ×${images.length}`,
+          name: txt || editedPaths.length ? `↳ ${toolName || "结果"}` : "image",
+          ...(toolName ? { toolName } : {}),
+          ...(callId ? { callId } : {}),
+          ...(outcome ? { outcome } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(editedPaths.length ? { editedPaths } : {}),
+          text: txt ? txt.slice(0, 2000) : editedPaths.length ? editedPaths.join("\n").slice(0, 2000) : `🖼 图片 ×${images.length}`,
           ts: at,
           ...(images.length ? { images } : {}),
         });
       }
       return;
     }
-    // 验证结论（Claude 适配层按 tool_use_id 配好的：哪条测试命令、退出码可不可信、通过没有）
+    // 验证结论（按 tool_use_id / callId 配好的：哪条测试命令、退出码可不可信、通过没有）
     if (body.role === "verification" && Array.isArray(body.results)) {
       for (const v of body.results.slice(0, 20)) {
         if (!v || typeof v.label !== "string") continue;
         const ok = v.ok === true ? true : v.ok === false ? false : null;
         const scope = typeof v.scope === "string" && v.scope ? v.scope.slice(0, 80) : v.label.slice(0, 40);
-        this.messages.push({ role: "tool", name: "验证", text: String(v.command || v.label).slice(0, 200), ts: at, verify: { label: v.label.slice(0, 40), scope, ok, trust: String(v.trust || "") } });
+        const callId = typeof v.callId === "string" && v.callId.trim() ? v.callId.trim().slice(0, 128) : "";
+        this.messages.push({ role: "tool", name: "验证", ...(callId ? { callId } : {}), text: String(v.command || v.label).slice(0, 200), ts: at, verify: { label: v.label.slice(0, 40), scope, ok, trust: String(v.trust || "") } });
       }
       return;
     }
@@ -450,9 +525,20 @@ export class RunnerAgentStateProjector {
         otherTools.push(tool);
       }
     }
+    const pushToolCall = (tool: any) => {
+      const callId = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim().slice(0, 128) : "";
+      this.messages.push({
+        role: "tool",
+        name: tool.name,
+        toolName: tool.name,
+        ...(callId ? { callId } : {}),
+        text: toolBrief(tool.input),
+        ts: at,
+      });
+    };
     if (askTools.length) {
       // 同帧既有后台小工具（如 TodoWrite）又有提问时，后台工具先入过程，正文紧贴提问卡留在主对话
-      for (const tool of otherTools) this.messages.push({ role: "tool", name: tool.name, text: toolBrief(tool.input), ts: at });
+      for (const tool of otherTools) pushToolCall(tool);
       if (text.trim()) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
       for (const tool of askTools) {
         const questions = normalizeAskQuestions(tool.input);
@@ -468,7 +554,7 @@ export class RunnerAgentStateProjector {
       }
     } else {
       if (text.trim()) this.messages.push({ role: "assistant", text: text.slice(0, this.messageTextLimit), ts: at });
-      for (const tool of otherTools) this.messages.push({ role: "tool", name: tool.name, text: toolBrief(tool.input), ts: at });
+      for (const tool of otherTools) pushToolCall(tool);
     }
     this.partial = "";
   }
@@ -485,30 +571,79 @@ export class RunnerAgentStateProjector {
     }
     if (role === "thinking") { const t = String(item.text ?? "").trim(); if (t) this.messages.push({ role: "thinking", text: t.slice(0, 2000), ts: at }); return; }
     if (role !== "tool") return;
+    const callId = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 128) : "";
     if (kind === "command_execution") {
       const cmd = String(item.command ?? "").replace(/\s+/g, " ").slice(0, 200), out = String(item.aggregated_output ?? "").trim().slice(0, 1600);
-      const exit = Number.isFinite(item.exit_code) && item.exit_code !== 0 ? `\n(exit ${item.exit_code})` : "";
-      if (cmd || out) this.messages.push({ role: "tool", name: "$", text: `${cmd}${out ? `\n${out}` : ""}${exit}`, ts: at });
+      const hasExit = Number.isFinite(item.exit_code);
+      const failed = hasExit && item.exit_code !== 0;
+      const exit = failed ? `\n(exit ${item.exit_code})` : "";
+      const outcome: ToolOutcome = !hasExit ? "unknown" : failed ? "error" : "ok";
+      if (cmd || out || failed) {
+        this.messages.push({
+          role: "tool",
+          name: failed ? "⚠️ $" : "$",
+          toolName: "$",
+          ...(callId ? { callId } : {}),
+          outcome,
+          ...(hasExit ? { exitCode: item.exit_code } : {}),
+          text: `${cmd}${out ? `\n${out}` : ""}${exit}` || `exit ${item.exit_code}`,
+          ts: at,
+        });
+      }
       // 验证类命令：codex 直接给 exit_code，同一套可信度规则（管道 / || true 吞掉的不下结论）
-      const v = Number.isFinite(item.exit_code) ? classifyVerifyCommand(item.command) : null;
-      if (v) this.messages.push({ role: "tool", name: "验证", text: cmd, ts: at, verify: { label: v.label, scope: v.scope, ok: verifyOutcome(v.trust, item.exit_code === 0), trust: v.trust } });
+      const v = hasExit ? classifyVerifyCommand(item.command) : null;
+      if (v) this.messages.push({ role: "tool", name: "验证", ...(callId ? { callId } : {}), text: cmd, ts: at, verify: { label: v.label, scope: v.scope, ok: verifyOutcome(v.trust, item.exit_code === 0), trust: v.trust } });
       return;
     }
-    if (kind === "file_change") { const changes = Array.isArray(item.changes) ? item.changes.map((c: any) => `${c?.kind ?? ""} ${c?.path ?? ""}`.trim()).filter(Boolean).join("\n") : ""; this.messages.push({ role: "tool", name: "✎ 文件", text: (changes || JSON.stringify(item).slice(0, 500)), ts: at }); return; }
-    if (kind === "web_search") { this.messages.push({ role: "tool", name: "🔎 搜索", text: String(item.query ?? "").slice(0, 200), ts: at }); return; }
+    if (kind === "file_change") {
+      const changeList = Array.isArray(item.changes) ? item.changes : [];
+      const changes = changeList.map((c: any) => `${c?.kind ?? ""} ${c?.path ?? ""}`.trim()).filter(Boolean).join("\n");
+      const editedPaths: string[] = [...new Set<string>(changeList.map((c: any) => (typeof c?.path === "string" ? c.path.trim() : "")).filter((p: string) => !!p).map((p: string) => p.slice(0, 300)))].slice(0, 40);
+      this.messages.push({
+        role: "tool",
+        name: "✎ 文件",
+        toolName: "✎ 文件",
+        ...(callId ? { callId } : {}),
+        outcome: "ok",
+        ...(editedPaths.length ? { editedPaths } : {}),
+        text: (changes || JSON.stringify(item).slice(0, 500)),
+        ts: at,
+      });
+      return;
+    }
+    if (kind === "web_search") {
+      this.messages.push({ role: "tool", name: "🔎 搜索", toolName: "🔎 搜索", ...(callId ? { callId } : {}), outcome: "ok", text: String(item.query ?? "").slice(0, 200), ts: at });
+      return;
+    }
     if (kind === "mcp_tool_call") {
       const invocation = item.invocation && typeof item.invocation === "object" ? item.invocation : item;
       const server = String(invocation.server ?? item.server ?? "").slice(0, 60), tool = String(invocation.tool ?? item.tool ?? item.name ?? "MCP").slice(0, 80);
-      const name = [server, tool].filter(Boolean).join("/");
+      const name = [server, tool].filter(Boolean).join("/") || "MCP";
+      const isErr = item.status === "failed" || Boolean(item.error);
+      if (isErr) {
+        const errDetail = typeof item.error === "string" ? item.error
+          : item.error && typeof item.error === "object" && typeof item.error.message === "string" ? item.error.message
+          : typeof item.error === "object" && item.error ? JSON.stringify(item.error) : "";
+        this.messages.push({
+          role: "tool",
+          name: `⚠️ ${name}`,
+          toolName: name,
+          ...(callId ? { callId } : {}),
+          outcome: "error",
+          text: (errDetail.trim() || "工具失败，未返回详情").slice(0, 500),
+          ts: at,
+        });
+        return;
+      }
       const parts = codexMcpOutputParts(item);
       let projected = false;
       for (const part of parts) {
-        if (part.type === "image") { this.messages.push({ role: "tool", name: "image", text: "🖼 图片 ×1", images: [part.url], ts: at }); projected = true; }
-        else if (part.text.trim()) { this.messages.push({ role: "tool", name: `↳ ${name || "MCP"}`, text: part.text.slice(0, 2000), ts: at }); projected = true; }
+        if (part.type === "image") { this.messages.push({ role: "tool", name: "image", ...(callId ? { callId } : {}), text: "🖼 图片 ×1", images: [part.url], ts: at }); projected = true; }
+        else if (part.text.trim()) { this.messages.push({ role: "tool", name: `↳ ${name}`, toolName: name, ...(callId ? { callId } : {}), outcome: "ok", text: part.text.slice(0, 2000), ts: at }); projected = true; }
       }
       if (projected) return;
     }
-    this.messages.push({ role: "tool", name: kind, text: JSON.stringify(item).slice(0, 500), ts: at });  // mcp_tool_call 等：有界兜底展示
+    this.messages.push({ role: "tool", name: kind, toolName: kind, ...(callId ? { callId } : {}), text: JSON.stringify(item).slice(0, 500), ts: at });  // mcp_tool_call 等：有界兜底展示
   }
   /** provider-notice 透出为 system 消息——限流/登录过期/压缩中/压缩失败/stderr。
    *  「用户对着死寂的会话不知道撞了限流」是 SELF.md 点名的血泪，投影层不许再吞。 */

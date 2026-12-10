@@ -134,17 +134,17 @@ export function needsSummary(items: readonly WorkItemX[] | null | undefined, dec
     cards.push(c);
     if (vetRef(c.a)) vets++; else acts++;
   }
-  const prs = (items || []).filter((it) => it.aged === "pr" && !it.seen && isFamilyLatest(it)).sort((a, b) => b.lastAt - a.lastAt);
+  const prs = (items || []).filter((it) => (it.aged === "pr" || it.kind === "pr") && !it.seen && isFamilyLatest(it)).sort((a, b) => b.lastAt - a.lastAt);
   return { cards, older, prs, work, actions: acts, vets };
 }
 /** 副标题「工作 a · 行动项 b · 论证 c」：只写非零项（每段单独一条，界面词典按整串命中） */
 export function needsBreakdown(s: Pick<NeedsSummary, "work" | "actions" | "vets">): [string, number][] {
   return ([["工作 {0}", s.work], ["行动项 {0}", s.actions], ["论证 {0}", s.vets]] as [string, number][]).filter(([, n]) => n > 0);
 }
-/** 独立「今日 → 总览」只画非工作类行动项（工作审批 / 待上线 / PR 归「工作」页，顶部直达条提示数量，不再两处重复摆卡） */
+/** 独立「今日 → 总览」画非工作类行动项 + 静默折叠的 GitHub PR（PR 不占工作侧栏待处理，留在今日安静查看） */
 export function personalNeeds(s: NeedsSummary): NeedsSummary {
   const cards = s.cards.filter((c) => c.kind === "action");
-  return { cards, older: s.older, prs: [], work: 0, actions: s.actions, vets: s.vets };
+  return { cards, older: s.older, prs: s.prs, work: 0, actions: s.actions, vets: s.vets };
 }
 
 /** pending 的拍板 Decision 背后的 Action id（actionId；老 daemon 没这个字段时看 requestId = action:<id>，与服务端 actionIdOf 同一条） */

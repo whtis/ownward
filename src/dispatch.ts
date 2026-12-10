@@ -197,6 +197,8 @@ export interface WorkOptions {
   /** 站内协作室绑定：归属的 Room id 及席位，自动授予 room-member MCP 工具集。 */
   roomId?: string;
   roomSeat?: "spec" | "dev" | "qa" | "guest";
+  /** 由 Shift 定时调度器触发的任务 ID：在落盘与首轮提交前即写入，彻底消除递归建 Shift 竞态窗口。 */
+  shiftJobId?: string;
 }
 
 export async function startWork(projectDir: string, task: string, opts: WorkOptions): Promise<WorkTask> {
@@ -314,10 +316,18 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
     ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
+    ...(opts.shiftJobId ? { shiftJobId: opts.shiftJobId } : {}),
   };
   if (baseNote) {
     log(`work [${id}] ${project}: ${baseNote}`);
-    void import("./notify.ts").then((m) => m.notify(`⚠️ 任务 [${project}] 的代码可能不是最新\n${baseNote}`, { source: "dispatch", level: "fyi", key: `worktree-base:${id}` })).catch(() => {});
+    void import("./notify.ts").then((m) => m.notify(`⚠️ 任务 [${project}] 的代码可能不是最新\n${baseNote}`, {
+      source: "dispatch",
+      level: "fyi",
+      key: `worktree-base:${id}`,
+      taskId: id,
+      ...(opts.roomId ? { roomId: opts.roomId } : {}),
+      route: opts.roomId ? `/?tab=work&item=${encodeURIComponent(`room:${opts.roomId}`)}` : `/?tab=work&item=${encodeURIComponent(id)}`,
+    })).catch(() => {});
   }
 
   if (mode === "terminal") {
@@ -341,7 +351,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
         await loadAgentTools();
         grantAgentTools(session.id, DATA, false, { kind: t.roomId ? "room-member" : "task" });
       }
-      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（回复时注明「免登」或「需令牌」），读取原资料使用准确路径。\n\n` : "";
+      const workspaceNote = !isGit && cwd !== dir ? `本事项的隔离工作区是 ${cwd}；原资料/脚本目录是 ${dir}。临时中间文件留在隔离工作区，最终对外阅读的非项目类产物默认生成自包含 HTML 并通过 publish_share 发布获取分享链接（默认凭码访问，修改本任务已有分享时默认传原 share_id 原地更新复用原链接与访问码，仅明确要求另出一版时新建；回复时注明版本或可见性，凭码需附访问码与有效期），读取原资料使用准确路径。\n\n` : "";
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
@@ -572,22 +582,16 @@ export function dispatchEngine(engine?: { provider: NonNullable<WorkOptions["pro
   return engine && { provider: engine.provider, model: engine.model ?? "", effort: engine.effort ?? "" };
 }
 
-export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean }): Promise<WorkTask> {
+export async function dispatchTask(input: { dir?: string; prompt: string; role?: string; provider?: WorkOptions["provider"]; model?: string; effort?: string; images?: { media_type: string; data: string }[]; uploadScope?: string; mainRequestId?: string; modelInput?: boolean; permission?: "safe"; isolateNonGit?: boolean; confirmedScope?: WorkOptions["confirmedScope"]; ordinary?: boolean; shiftJobId?: string }): Promise<WorkTask> {
   const roots: string[] = Array.isArray(cfg.architecture?.allowedRoots) ? cfg.architecture.allowedRoots.filter((x: unknown): x is string => typeof x === "string" && !!x.trim()) : [];
   const d = cfg.dispatch?.defaults || {}, pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
   const dir = pick(input.dir) || pick(d.dir) || roots[0];
   if (!dir) throw Object.assign(new Error("没有可派发的目录：设置页填「派发默认值」目录，或在 config.json 配 architecture.allowedRoots"), { code: "DISPATCH_DIR_MISSING" });
   const explicitProvider = pick(input.provider);
   const provider = explicitProvider && ["claude", "codex", "codebuddy", "agy", "pi"].includes(explicitProvider) ? (explicitProvider as WorkOptions["provider"]) : undefined;
-  const scopedRoots = [...roots];
-  if (input.uploadScope) {
-    const { uploadScopeDir } = await import("./session-uploads.ts");
-    const uploadDir = uploadScopeDir(input.uploadScope);
-    if (!scopedRoots.includes(uploadDir)) scopedRoots.push(uploadDir);
-  }
   const { scopedTasks } = await import("./dev-routes.ts");
   const permission = input.permission ?? defaultDispatchPermission();
-  return await scopedTasks(scopedRoots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
+  return await scopedTasks(roots, DISPATCH_TASK_CAPABILITIES, { isolateNonGit: input.isolateNonGit, confirmedScope: input.confirmedScope, ordinary: input.ordinary, shiftJobId: input.shiftJobId }).startWork({ dir, task: input.prompt, bg: true, ...(provider ? { provider } : {}), model: input.model, effort: input.effort, ...(permission ? { permission } : {}), ...(input.role ? { role: input.role } : {}), ...(input.images?.length ? { images: input.images } : {}), ...(input.uploadScope ? { uploadScope: input.uploadScope } : {}), ...(input.mainRequestId ? { mainRequestId: input.mainRequestId, modelInput: input.modelInput } : {}) }) as WorkTask;
 }
 
 function isCompactCommand(

@@ -109,6 +109,47 @@ class FeedTest {
         assertTrue(tool("⚠️ 出错", "boom").isToolError())
         assertTrue(tool("⛔ 已拒绝", "denied").isToolError())
         assertTrue(!tool("Edit", "a.ts").isToolError())
+        assertTrue(DevMsg(role = "tool", name = "⚠️ Bash", outcome = "error", text = "boom").isToolError())
+        assertTrue(DevMsg(role = "tool", name = "⚠️ apply_edits", outcome = "partial", text = "partial").isToolError())
+        assertTrue(DevMsg(role = "tool", name = "⛔ Write", outcome = "denied", text = "denied").isToolError())
+        assertTrue(!DevMsg(role = "tool", name = "$", outcome = "ok", text = "ok").isToolError())
+    }
+
+    @Test
+    fun `countToolGroup 与 partitionErrorGroup 同步三端预期表`() {
+        val withIds = listOf(
+            DevMsg(role = "tool", name = "Bash", callId = "c1", text = "bun test"),
+            DevMsg(role = "tool", name = "↳ Bash", callId = "c1", outcome = "ok", text = "pass"),
+            DevMsg(role = "tool", name = "验证", callId = "c1", text = "bun test"),
+            DevMsg(role = "tool", name = "Read", callId = "c2", text = "a.ts"),
+        )
+        assertEquals(ToolGroupCount(2, true), countToolGroup(withIds))
+        assertEquals(ToolGroupCount(2, false), countToolGroup(listOf(tool("Read"), tool("Edit"))))
+
+        val mixed = listOf(
+            tool("Read", "1"), tool("Read", "2"), tool("Read", "3"), tool("Read", "4"),
+            DevMsg(role = "tool", name = "⚠️ Read", outcome = "error", text = "ENOENT"),
+            tool("Bash", "5"), tool("Bash", "6"), tool("Bash", "7"),
+        )
+        val chunks = partitionErrorGroup(mixed)
+        assertEquals(
+            listOf("before:4", "err:4", "after:3"),
+            chunks.map {
+                when (it) {
+                    is ErrorGroupChunk.Collapsed -> "${it.position}:${it.msgs.size}"
+                    is ErrorGroupChunk.Item -> "err:${it.offset}"
+                }
+            },
+        )
+        assertEquals(
+            mixed,
+            chunks.flatMap {
+                when (it) {
+                    is ErrorGroupChunk.Collapsed -> it.msgs
+                    is ErrorGroupChunk.Item -> listOf(it.msg)
+                }
+            },
+        )
     }
 
     @Test

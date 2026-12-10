@@ -34,6 +34,10 @@ export function appLinkForWorkbenchUrl(url: string, base: string): string | null
   try { u = new URL(url); } catch { return null; }
   const id = u.searchParams.get("item") || u.searchParams.get("session");
   if (id) return appLink("item", id);
+  const threadId = (u.searchParams.get("threadId") || "").trim();
+  if (threadId) return appLink("item", `as:${threadId}`);
+  const roomId = (u.searchParams.get("roomId") || "").trim();
+  if (roomId) return appLink("item", `room:${roomId}`);
   if (u.searchParams.get("tab") === "today") {
     const draft = (u.searchParams.get("draft") || "").trim();
     if (draft) return `${APP_SCHEME}://today?draft=${encodeURIComponent(draft)}`;

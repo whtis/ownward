@@ -100,7 +100,7 @@ export function TopicCard({ topic, roleFallback, go }: {
   const masterName = (topic.masterRoleId && topic.masterRoleId !== "none" ? roleById(topic.masterRoleId)?.name : "")
     || masterCard?.who?.roleName
     || roleFallback
-    || t("操盘角色");
+    || t("统筹角色");
 
   const workerDigest = (() => {
     if (!workers.length) {
@@ -153,7 +153,7 @@ export function TopicCard({ topic, roleFallback, go }: {
           )}
           <div class="nx-topic-rows">
             <button type="button" class="nx-topic-row" onClick={() => go(topic.masterTaskId)}>
-              <span class="nx-chip">{t("操盘")}</span>
+              <span class="nx-chip">{t("统筹")}</span>
               <b>{masterName}</b>
               <span class="nx-topic-row-t">{masterCard ? headlineOf(masterCard) : topic.goal}</span>
               <span class="nx-chev" aria-hidden="true">›</span>

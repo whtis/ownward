@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { buildAssistantAskCard, buildNoticeCard, buildPermCard, buildQuestionCard, noticeCardContent, sendCardToChat, sendMarkdownToChat, sendTextToChat, useLarkRunForTest } from "./lark-cards.ts";
+import { buildAssistantAskCard, buildNoticeCard, buildPermCard, buildQuestionCard, buildSignoffCard, noticeCardContent, sendCardToChat, sendMarkdownToChat, sendTextToChat, useLarkRunForTest } from "./lark-cards.ts";
 import { cfg, taskLink, workbenchUrl } from "./util.ts";
 
 const prev = cfg.notify.appLinks;
@@ -61,6 +61,17 @@ describe("飞书卡片「在 App 打开」按钮（notify.appLinks）", () => {
       expect(JSON.stringify(c)).not.toContain("ownward://");
       expect(rows(c).length).toBe(1);
     }
+  });
+
+  test("协作室 / 主助手事卡审批与拍板卡：支持 itemId 覆写直达对应协作室或事卡", () => {
+    cfg.notify.appLinks = true;
+    const signoff = rows(buildSignoffCard("t-dev", "方案与验收清单待确认", "请拍板", ["批准"], { itemId: "room:rm-7" }));
+    expect(signoff[0]!.map((b) => [b.text, b.url])).toEqual([
+      ["打开工作台", workbenchUrl("/?tab=work&item=room%3Arm-7")],
+      ["在 App 打开", "ownward://item/room%3Arm-7?view=chat"],
+    ]);
+    const perm = rows(buildPermCard("t-org", "req-1", "读取文件", "策略要求确认", { itemId: "as:u-card-1" }));
+    expect(perm[1]).toEqual([{ text: "在 App 打开", url: "ownward://item/as%3Au-card-1?view=chat", value: undefined }]);
   });
 
   test("没有按钮的通知卡仍然不发空 action 元素", () => {

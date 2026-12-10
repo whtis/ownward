@@ -42,7 +42,8 @@ async function readBody(req: Request): Promise<Record<string, unknown>> {
 
 async function notifyWork(reason: string): Promise<void> {
   try {
-    const { notifyWorkChanged } = await import("../work-items.ts");
+    const { invalidateWorkItemsCache, notifyWorkChanged } = await import("../work-items.ts");
+    invalidateWorkItemsCache();
     notifyWorkChanged(reason);
   } catch { /* 容错 */ }
 }
@@ -237,6 +238,7 @@ export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA):
         targetRoleId: typeof body.targetRoleId === "string" ? body.targetRoleId : undefined,
         via,
       });
+      (await import("../work-items.ts")).clearManualUnread([`room:${roomId}`], dataRoot);
       await notifyWork("room-message");
       return json({ ok: true, room: r.room, event: r.event });
     } catch (e) {
@@ -272,7 +274,19 @@ export async function handleRoomRoutes(req: Request, url: URL, dataRoot = DATA):
         ...(typeof body.addRoleId === "string" && body.addRoleId.trim() ? { addRoleId: body.addRoleId.trim() } : {}),
         ...(typeof body.addSeat === "string" ? { addSeat: body.addSeat as RoomSeat } : {}),
         ...(body.ensureQa === true ? { ensureQa: true } : {}),
-      });
+      }, dataRoot);
+      if (body.archived === true) {
+        if (dataRoot === DATA) {
+          const { unpinSession } = await import("../pinned-sessions.ts");
+          unpinSession("room", roomId);
+        }
+        const { clearManualUnread } = await import("../work-items.ts");
+        clearManualUnread([`room:${roomId}`], dataRoot);
+      }
+      if (typeof body.archived === "boolean") {
+        const { syncMainCardsForTasks, taskIdsOfRoom } = await import("../archive-sync.ts");
+        await syncMainCardsForTasks(taskIdsOfRoom(room), body.archived, dataRoot).catch(() => {});
+      }
       await notifyWork("room-settings");
       return json({ ok: true, room });
     } catch (e) {

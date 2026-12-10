@@ -2,8 +2,8 @@
 // 安卓 FeedTest.kt、iOS SplitTests.swift 逐条对它；任何一端改了规则另外两端就会挂。
 // 最早由 V2 的 src/web-feed.test.ts（测旧 web/feed.js，V3 删）机械搬来，旧端那列已随旧 web 删掉。
 import { describe, expect, test } from "bun:test";
-import { feedWindow, foldToolRuns, isToolError, toolRunSubtitle } from "./fold.ts";
-import { segmentEdits, segmentVerifications, splitConversation } from "./split.ts";
+import { countToolGroup, feedWindow, foldToolRuns, isToolError, partitionErrorGroup, toolRunSubtitle } from "./fold.ts";
+import { formatVerifySummary, matchSegmentTurnEnd, segmentAlert, segmentDurationMs, segmentEdits, segmentEditsDetail, segmentSummary, segmentVerifications, splitConversation, splitMainForProc } from "./split.ts";
 
 const tool = (name: string, text = "") => ({ role: "tool", name, text });
 const user = (text: string) => ({ role: "user", text });
@@ -111,6 +111,32 @@ describe("isToolError", () => {
     expect(isToolError(tool("⚠️ 出错", "boom"))).toBe(true);
     expect(isToolError(tool("⛔ 已拒绝", "denied"))).toBe(true);
     expect(isToolError(tool("Edit", "a.ts"))).toBe(false);
+    expect(isToolError({ role: "tool", name: "⚠️ Bash", outcome: "error" })).toBe(true);
+    expect(isToolError({ role: "tool", name: "⚠️ apply_edits", outcome: "partial" })).toBe(true);
+    expect(isToolError({ role: "tool", name: "⛔ Write", outcome: "denied" })).toBe(true);
+    expect(isToolError({ role: "tool", name: "$", outcome: "ok" })).toBe(false);
+    expect(isToolError({ role: "tool", name: "$", outcome: "unknown" })).toBe(false);
+  });
+
+  test("countToolGroup 与 partitionErrorGroup：按 callId 去重计数；失败组原序折叠非错记录、原位露出错误行", () => {
+    const withIds = [
+      { role: "tool", name: "Bash", callId: "c1", text: "bun test" },
+      { role: "tool", name: "↳ Bash", callId: "c1", outcome: "ok" as const, text: "pass" },
+      { role: "tool", name: "验证", callId: "c1", text: "bun test" },
+      { role: "tool", name: "Read", callId: "c2", text: "a.ts" },
+    ];
+    expect(countToolGroup(withIds)).toEqual({ count: 2, hasCallIds: true });
+    expect(countToolGroup([tool("Read"), tool("Edit")])).toEqual({ count: 2, hasCallIds: false });
+
+    const mixed = [
+      tool("Read", "1"), tool("Read", "2"), tool("Read", "3"), tool("Read", "4"),
+      { role: "tool", name: "⚠️ Read", outcome: "error" as const, text: "ENOENT" },
+      tool("Bash", "5"), tool("Bash", "6"), tool("Bash", "7"),
+    ];
+    const chunks = partitionErrorGroup(mixed);
+    expect(chunks.map((c) => c.kind === "collapsed" ? `${c.position}:${c.msgs.length}` : `err:${c.offset}`)).toEqual(["before:4", "err:4", "after:3"]);
+    // 展开还原不丢条、不重排顺序（规则 12）
+    expect(chunks.flatMap((c) => c.kind === "collapsed" ? c.msgs : [c.msg])).toEqual(mixed);
   });
 });
 
@@ -156,7 +182,7 @@ describe("splitConversation", () => {
   test("纯问答：一段，全在主对话", () => {
     const msgs = [user("几点了"), assistant("三点")];
     const segs = splitConversation(msgs);
-    expect(segs).toEqual([{ start: 0, main: [0, 1], process: [], tools: 0, thinking: 0, errors: 0, running: false }]);
+    expect(segs).toEqual([{ start: 0, main: [0, 1], process: [], tools: 0, toolCalls: 0, hasCallIds: false, thinking: 0, errors: 0, systemErrors: 0, toolErrors: 0, running: false }]);
   });
 
   test("干活的一段：旁白、工具、思考进过程，最后的回复进主对话", () => {
@@ -255,12 +281,23 @@ describe("splitConversation", () => {
     invariant(msgs, segs);
   });
 
-  test("压缩进度这类过程消息进抽屉；换引擎 / 分叉是分隔线，留在主对话交代「现在是谁在答」", () => {
-    const msgs = [user("继续"), sys("⏳ 正在压缩上下文（/compact）…"), sys("已切换引擎", "handoff"), sys("已从原会话分叉", "fork"), assistant("好了")];
+  test("压缩进度这类过程消息进抽屉；换引擎 / 分叉 / 自动压缩是分隔线，留在主对话且不拉长业务轮用时", () => {
+    const msgs = [
+      { role: "user", text: "继续", ts: "2026-12-08T02:52:44.000Z" },
+      { role: "system", text: "⏳ 正在压缩上下文（/compact）…", ts: "2026-12-08T02:53:00.000Z" },
+      { role: "system", name: "handoff", text: "已切换引擎", ts: "2026-12-08T02:54:00.000Z" },
+      { role: "system", name: "fork", text: "已从原会话分叉", ts: "2026-12-08T02:55:00.000Z" },
+      { role: "assistant", text: "好了", ts: "2026-12-08T03:00:44.000Z" },
+      { role: "system", name: "compact", text: "系统已自动压缩上下文", ts: "2026-12-08T05:00:44.000Z" },
+    ];
     const segs = splitConversation(msgs);
-    expect(segs[0].main).toEqual([0, 2, 3, 4]);
+    expect(segs).toHaveLength(1);
+    expect(segs[0].main).toEqual([0, 2, 3, 4, 5]);
     expect(segs[0].process).toEqual([1]);
     expect(segs[0].errors).toBe(0);
+    // 2 小时后后台触发的自动压缩分隔线不把业务轮用时从 8 分钟拉长到 2 小时
+    expect(segmentSummary(segs[0], msgs).durationMs).toBe(8 * 60_000);
+    invariant(msgs, segs);
   });
 
   test("legacy 会话的失败不带 name：按文本认出来，留在主对话并计数（规则 9）", () => {
@@ -306,6 +343,23 @@ describe("splitConversation", () => {
     expect(splitConversation([])).toEqual([]);
     expect(splitConversation(undefined)).toEqual([]);
   });
+
+  test("交付回执（delivery-receipt）留在主对话且作分界，不拉长轮次用时，尾随回执排在过程入口后", () => {
+    const msgs = [
+      { role: "user", text: "修弹窗", ts: "2026-12-07T08:00:00.000Z" },
+      { role: "tool", name: "Edit", text: "a.tsx", ts: "2026-12-07T08:00:30.000Z" },
+      { role: "assistant", text: "请在请求坞点选交付", ts: "2026-12-07T08:01:00.000Z" },
+      { role: "system", name: "delivery-receipt", text: "已上线生产", ts: "2026-12-07T11:30:00.000Z" },
+    ];
+    const segs = splitConversation(msgs);
+    invariant(msgs, segs);
+    expect(segs.length).toBe(1);
+    expect(segs[0].main).toEqual([0, 2, 3]);
+    expect(segs[0].errors).toBe(0);
+    // 3.5 小时后才点请求坞，不得把这一轮 AI 用时拉长到 3.5 小时
+    expect(segmentDurationMs(segs[0], msgs)).toBe(60_000);
+    expect(splitMainForProc(segs[0].main, msgs)).toEqual({ beforeProc: [0, 2], afterProc: [3] });
+  });
 });
 
 
@@ -341,5 +395,70 @@ describe("segmentVerifications", () => {
   test("没跑验证：空", () => {
     const msgs = [user("看"), tool("Read", "a"), assistant("看完")];
     expect(segmentVerifications(msgs, splitConversation(msgs)[0])).toEqual([]);
+  });
+});
+
+describe("P0/P1 结构化调用计数、文件归因、顶栏状态与验证摘要（三端共享表）", () => {
+  test("callId 去重计数：调用 + 回包 + 验证 = 1 次调用；失败 Edit 不算改文件；apply_edits 部分成功仅计 Applied 路径", () => {
+    const msgs = [
+      { role: "user", text: "修复", ts: "2026-12-09T02:35:00.000Z" },
+      { role: "tool", name: "Edit", toolName: "Edit", callId: "e-fail", text: "src/bad.ts", ts: "2026-12-09T02:35:05.000Z" },
+      { role: "tool", name: "⚠️ Edit", toolName: "Edit", callId: "e-fail", outcome: "error" as const, text: "not found", ts: "2026-12-09T02:35:06.000Z" },
+      { role: "tool", name: "mcp_agy-fast_fast_apply_edits", toolName: "mcp_agy-fast_fast_apply_edits", callId: "ae-1", text: "apply", ts: "2026-12-09T02:35:10.000Z" },
+      { role: "tool", name: "⚠️ mcp_agy-fast_fast_apply_edits", toolName: "mcp_agy-fast_fast_apply_edits", callId: "ae-1", outcome: "partial" as const, editedPaths: ["src/a.ts", "src/b.ts"], text: "Partial edit applied", ts: "2026-12-09T02:35:11.000Z" },
+      { role: "tool", name: "Bash", toolName: "Bash", callId: "v-1", text: "./verify.sh", ts: "2026-12-09T02:35:15.000Z" },
+      { role: "tool", name: "↳ Bash", toolName: "Bash", callId: "v-1", outcome: "ok" as const, text: "6/6 pass", ts: "2026-12-09T02:35:20.000Z" },
+      { role: "tool", name: "验证", callId: "v-1", text: "./verify.sh", verify: { label: "verify.sh", scope: "./verify.sh", ok: true, trust: "exit" }, ts: "2026-12-09T02:35:20.000Z" },
+      { role: "assistant", text: "全部完成", ts: "2026-12-09T02:35:25.000Z" },
+    ];
+    const [seg] = splitConversation(msgs);
+    expect(seg.hasCallIds).toBe(true);
+    expect(seg.toolCalls).toBe(3);     // e-fail + ae-1 + v-1，不再被回包/验证翻倍
+    expect(seg.tools).toBe(7);         // 原始工具记录数保持 7
+    expect(seg.toolErrors).toBe(2);    // e-fail + ae-1
+    expect(seg.systemErrors).toBe(0);
+    expect(segmentEditsDetail(msgs, seg)).toEqual({ paths: ["src/a.ts", "src/b.ts"], proven: true });
+  });
+
+  test("顶栏状态（segmentAlert）与验证摘要：普通过程试错+最终验证过→顶栏安静；认证失败/未明/中断/验证失败→明确状态", () => {
+    const okWithRetries = [
+      { role: "user", text: "修 bug", ts: "2026-12-09T02:00:00.000Z" },
+      { role: "tool", name: "⚠️ Read", outcome: "error" as const, text: "ENOENT", ts: "2026-12-09T02:00:02.000Z" },
+      { role: "tool", name: "验证", text: "./verify.sh", verify: { label: "verify.sh", scope: "./verify.sh", ok: false, trust: "exit" }, ts: "2026-12-09T02:00:10.000Z" },
+      { role: "tool", name: "验证", text: "./verify.sh", verify: { label: "verify.sh", scope: "./verify.sh", ok: true, trust: "exit" }, ts: "2026-12-09T02:00:20.000Z" },
+      { role: "assistant", text: "修完验证通过", ts: "2026-12-09T02:00:25.000Z" },
+    ];
+    const segsOk = splitConversation(okWithRetries);
+    const teOk = matchSegmentTurnEnd(okWithRetries, segsOk, 0, [{ type: "completed", at: "2026-12-09T02:00:26.000Z", commandId: "c1" }]);
+    expect(teOk?.type).toBe("completed");
+    expect(segmentAlert({ seg: segsOk[0], msgs: okWithRetries, turnEnd: teOk })).toBeNull();
+    expect(formatVerifySummary(segmentVerifications(okWithRetries, segsOk[0]))).toEqual({ text: "✓ verify.sh", tone: "ok" });
+
+    // 认证失效、零工具错误 → 必须明确报「本轮失败」
+    const authFail = [
+      { role: "user", text: "查一下", ts: "2026-12-09T02:10:00.000Z" },
+      { role: "system", name: "error", text: "⚠️ 登录过期", ts: "2026-12-09T02:10:02.000Z" },
+    ];
+    const segsAuth = splitConversation(authFail);
+    expect(segsAuth[0].toolErrors).toBe(0);
+    expect(segsAuth[0].systemErrors).toBe(1);
+    expect(segmentAlert({ seg: segsAuth[0], msgs: authFail, turnEnd: { type: "failed", at: "2026-12-09T02:10:02.000Z" } })).toEqual({ tone: "bad", kind: "failed", label: "本轮失败" });
+
+    // unknown-outcome / interrupted
+    const clean = [{ role: "user", text: "跑", ts: "2026-12-09T02:20:00.000Z" }, { role: "assistant", text: "好", ts: "2026-12-09T02:20:05.000Z" }];
+    const [segClean] = splitConversation(clean);
+    expect(segmentAlert({ seg: segClean, msgs: clean, turnEnd: { type: "unknown-outcome", at: "2026-12-09T02:20:06.000Z" } })).toEqual({ tone: "warn", kind: "unknown", label: "结果待核实" });
+    expect(segmentAlert({ seg: segClean, msgs: clean, turnEnd: { type: "interrupted", at: "2026-12-09T02:20:06.000Z" } })).toEqual({ tone: "muted", kind: "interrupted", label: "已中断" });
+
+    // 多范围验证：A 失败 B 通过 → 顶栏「验证未通过」+ 过程入口「✗ 1 项失败 · 1 项通过」
+    const multiVer = [
+      { role: "user", text: "测试", ts: "2026-12-09T02:30:00.000Z" },
+      { role: "tool", name: "验证", text: "bun test", verify: { label: "bun test", scope: "bun test", ok: false, trust: "exit" }, ts: "2026-12-09T02:30:05.000Z" },
+      { role: "tool", name: "验证", text: "tsc", verify: { label: "tsc", scope: "tsc", ok: true, trust: "exit" }, ts: "2026-12-09T02:30:06.000Z" },
+      { role: "assistant", text: "单测有一条挂", ts: "2026-12-09T02:30:07.000Z" },
+    ];
+    const [segMulti] = splitConversation(multiVer);
+    expect(segmentAlert({ seg: segMulti, msgs: multiVer, turnEnd: { type: "completed", at: "2026-12-09T02:30:08.000Z" } })).toEqual({ tone: "bad", kind: "verify_failed", label: "验证未通过" });
+    expect(formatVerifySummary(segmentVerifications(multiVer, segMulti))).toEqual({ text: "✗ 1 项失败 · 1 项通过", tone: "bad" });
   });
 });

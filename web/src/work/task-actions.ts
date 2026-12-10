@@ -7,13 +7,15 @@ import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { tasks } from "../state.ts";
 import { refreshPending } from "../state/decisions.ts";
+import { pinned } from "../state/pinned.ts";
 import { refreshSession } from "../state/session.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
-import type { ApprovalMode } from "../types.ts";
+import type { ApprovalMode, WorkItem } from "../types.ts";
 
-import type { DevThreadsView, PinnedView, TaskFacts } from "./task-types.ts";
-export type { DevThreadsView, PinnedView, TaskFacts };
+import type { DevThreadsView, PinnedKind, PinnedView, TaskFacts } from "./task-types.ts";
+export type { DevThreadsView, PinnedKind, PinnedView, TaskFacts };
+export { pinned };
 export type Outcome = { ok: boolean; msg: string; status: number };
 
 export function taskFacts(id: string): TaskFacts | null {
@@ -81,14 +83,38 @@ export function threadLink(key: string): { label: string; url: string } {
   return m ? { label: `${m[1]}#${m[2]}`, url: `https://github.com/${m[1]}/pull/${m[2]}` } : { label: key, url: "" };
 }
 
-/* ---- 置顶（只标图钉，不改排序） ---- */
-export const pinned = signal<PinnedView[]>([]);
+/* ---- 置顶（顶部独立置顶区 + SSE 跨端同步） ---- */
 /** cc 的 ref 服务端只认最后一段（canonicalRef），这里同口径比 */
 const canon = (kind: string, ref: string) => (kind === "cc" ? ref.split("/").filter(Boolean).pop() || ref : ref);
 export const pinKey = (kind: string, ref: string) => `${kind}:${canon(kind, ref)}`;
-export function isPinned(kind: "task" | "cc", ref: string, list = pinned.value): boolean {
+export function isPinned(kind: PinnedKind, ref: string, list = pinned.value): boolean {
   const k = pinKey(kind, ref);
   return !!ref && list.some((p) => pinKey(p.kind, p.ref) === k);
+}
+
+/** 提取一条事项/协作室/旁观会话的置顶引用（PR 与主助手未派发事卡不参与会话置顶） */
+export function pinRefOfItem(
+  it: Pick<WorkItem, "id" | "kind" | "title" | "who" | "links" | "room">,
+): { kind: PinnedKind; ref: string; project?: string; title?: string } | null {
+  if (it.id.startsWith("cc:")) {
+    const ref = it.id.slice(3);
+    return ref ? { kind: "cc", ref, project: it.who?.project, title: it.title } : null;
+  }
+  if (it.room || it.id.startsWith("room:")) {
+    const ref = it.room?.id || it.id.slice(5);
+    return ref ? { kind: "room", ref, project: it.who?.project, title: it.title } : null;
+  }
+  if (it.kind === "pr" || it.kind === "ask") return null;
+  const ref = it.links?.sessionId || (it.kind === "task" ? it.id : "");
+  return ref ? { kind: "task", ref, project: it.who?.project, title: it.title } : null;
+}
+
+export function isItemPinned(
+  it: Pick<WorkItem, "id" | "kind" | "title" | "who" | "links" | "room">,
+  list = pinned.value,
+): boolean {
+  const ref = pinRefOfItem(it);
+  return ref ? isPinned(ref.kind, ref.ref, list) : false;
 }
 
 let auxAt = 0, auxP: Promise<void> | null = null;
@@ -103,7 +129,7 @@ export function loadListAux(force = false): Promise<void> {
   return auxP;
 }
 
-export async function togglePin(p: { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string }): Promise<Outcome> {
+export async function togglePin(p: { kind: PinnedKind; ref: string; project?: string; title?: string; cwd?: string }): Promise<Outcome> {
   // 空 ref 服务端会回 ok 却什么也不记（pinSession 直接 return）：这里先拦住，不让假成功出现
   if (!p.ref) { toast(t("这一行没有会话号，置顶不了"), "bad"); return { ok: false, msg: "", status: 0 }; }
   const pin = !isPinned(p.kind, p.ref);

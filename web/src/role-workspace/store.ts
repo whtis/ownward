@@ -1,5 +1,6 @@
 import { signal } from "@preact/signals";
 import { getJSON, postResult } from "../api.ts";
+import type { DevRecentItem, WorkItem } from "../types.ts";
 import { ASSISTANT, UNASSIGNED, mergePages, roleId } from "./model.ts";
 import type { RoleSession, RoleSessionsResponse, RoleSummary } from "./types.ts";
 
@@ -84,12 +85,18 @@ export function createSessionStore(
 /* ---------------- 归档状态（中间聊天顶部的「已归档，可恢复」与右栏之外的行） ---------------- */
 /** 服务端的归档表（任务 id → 归档时刻）。判据和 src/archived-sessions.ts 一样：归档之后没有更新活动才算仍被归档。 */
 export const archivedAt = signal<Record<string, number>>({});
+/** 服务端的已归档协作室表（roomId → 归档时刻）；协作室归档为显式布尔态，发新消息或恢复才清。 */
+export const archivedRooms = signal<Record<string, number>>({});
 /** 拿到过一份完整的归档表：只有这时才敢拿看板卡往未归档栏里补（否则未知一律不当未归档）。 */
 export const archivedReady = signal(false);
 export const archivedError = signal("");
 export const isArchivedNow = (id: string, lastAt: number): boolean => {
   const at = archivedAt.value[id];
   return at !== undefined && (lastAt || 0) <= at;
+};
+export const isRoomArchivedNow = (id: string): boolean => {
+  const key = id.startsWith("room:") ? id.slice("room:".length) : id;
+  return !!key && archivedRooms.value[key] !== undefined;
 };
 let archivedSeq = 0, archivedEpoch = 0, archivedFetchedAt = 0;
 /** 读归档表：请求带版本号，mutation（归档 / 恢复）会把 epoch 推前——在那之前发出的 GET 回来一律作废。
@@ -99,7 +106,7 @@ export async function loadArchivedIndex(force = false): Promise<void> {
   if (!force && archivedReady.value && !archivedError.value && Date.now() - archivedFetchedAt < 5_000) return;
   const seq = ++archivedSeq, epoch = archivedEpoch;
   try {
-    const r = await getJSON<{ ok?: boolean; archived?: unknown }>("/api/sessions/archived");
+    const r = await getJSON<{ ok?: boolean; archived?: unknown; roomsArchived?: unknown }>("/api/sessions/archived");
     if (seq !== archivedSeq || epoch !== archivedEpoch) return;
     const raw = r?.archived;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("归档状态形状不对");
@@ -109,7 +116,15 @@ export async function loadArchivedIndex(force = false): Promise<void> {
       if (!id || !Number.isFinite(ms) || ms <= 0) continue;
       next[id] = ms;
     }
-    archivedAt.value = next; archivedReady.value = true; archivedError.value = ""; archivedFetchedAt = Date.now();
+    const nextRooms: Record<string, number> = {};
+    if (r?.roomsArchived && typeof r.roomsArchived === "object" && !Array.isArray(r.roomsArchived)) {
+      for (const [rid, at] of Object.entries(r.roomsArchived as Record<string, unknown>)) {
+        const ms = Number(at);
+        if (!rid || !Number.isFinite(ms) || ms <= 0) continue;
+        nextRooms[rid] = ms;
+      }
+    }
+    archivedAt.value = next; archivedRooms.value = nextRooms; archivedReady.value = true; archivedError.value = ""; archivedFetchedAt = Date.now();
   } catch (e) {
     if (seq !== archivedSeq || epoch !== archivedEpoch) return;
     archivedError.value = (e as Error)?.message || "归档状态没拉到";
@@ -119,19 +134,120 @@ export async function loadArchivedIndex(force = false): Promise<void> {
 /** 测试重置：作废在飞的 GET / POST、清掉表与就绪 / 错误、把节流时间归零（别让上一个用例的「刚拉过」挡住这一轮）。 */
 export function resetArchivedIndexForTests() {
   ++archivedSeq; ++archivedEpoch; archivedFetchedAt = 0;
-  archivedAt.value = {}; archivedReady.value = false; archivedError.value = "";
+  archivedAt.value = {}; archivedRooms.value = {}; archivedReady.value = false; archivedError.value = "";
+}
+
+/** 同步主对话归档/恢复接口返回的关联任务与协作室归档态到本地 signal，避免侧栏或角色工作区短暂滞留旧态。 */
+export function applySyncedArchiveState(taskIds: readonly string[], roomIds: readonly string[], restore: boolean): void {
+  if (!taskIds.length && !roomIds.length) return;
+  ++archivedEpoch;
+  const now = Date.now();
+  if (taskIds.length) {
+    const next = { ...archivedAt.value };
+    for (const id of taskIds) {
+      if (!id || id.startsWith("as:") || id.startsWith("room:")) continue;
+      if (restore) delete next[id]; else next[id] = now;
+    }
+    archivedAt.value = next;
+  }
+  if (roomIds.length) {
+    const nextRooms = { ...archivedRooms.value };
+    for (const raw of roomIds) {
+      const rid = raw.startsWith("room:") ? raw.slice("room:".length) : raw;
+      if (!rid) continue;
+      if (restore) delete nextRooms[rid]; else nextRooms[rid] = now;
+    }
+    archivedRooms.value = nextRooms;
+  }
+}
+
+function syncAssistantAfterArchive(syncedThreadIds: readonly string[], hadAssistantTarget: boolean) {
+  void import("../assistant/store.ts").then((m) => {
+    if (m.assistant.value !== null || syncedThreadIds.length > 0 || hadAssistantTarget) {
+      void m.refreshAssistant();
+    }
+  }, () => {});
 }
 
 /** POST /api/sessions/archive {id,restore}：只改可见性，不删聊天、不改角色归属。返回结果给界面说原因，不吞成成功。 */
-export async function archiveMatter(id: string, restore: boolean): Promise<{ ok: boolean; msg: string }> {
+export async function archiveMatter(id: string, restore: boolean): Promise<{ ok: boolean; msg: string; syncedThreadIds?: string[]; syncedTaskIds?: string[]; syncedRoomIds?: string[] }> {
   ++archivedEpoch;   // 之前发出的 GET 结果不再可信
-  const r = await postResult<{ msg?: string }>("/api/sessions/archive", restore ? { id, restore: true } : { id });
+  const r = await postResult<{ msg?: string; syncedThreadIds?: string[]; syncedTaskIds?: string[]; syncedRoomIds?: string[] }>("/api/sessions/archive", restore ? { id, restore: true } : { id });
   if (!r.ok) { void loadArchivedIndex(true); return { ok: false, msg: r.msg || (restore ? "没恢复成" : "没归档成") }; }
-  const next = { ...archivedAt.value };
-  if (restore) delete next[id]; else next[id] = Date.now();
-  archivedAt.value = next;
+  const syncedThreads = Array.isArray(r.syncedThreadIds) ? r.syncedThreadIds : [];
+  const syncedTasks = Array.isArray(r.syncedTaskIds) ? r.syncedTaskIds : [];
+  const syncedRooms = Array.isArray(r.syncedRoomIds) ? r.syncedRoomIds : [];
+  const taskTargets = id.startsWith("as:") || id.startsWith("room:") ? syncedTasks : [id, ...syncedTasks];
+  const roomTargets = id.startsWith("room:") ? [id, ...syncedRooms] : syncedRooms;
+  applySyncedArchiveState(taskTargets, roomTargets, restore);
   void loadArchivedIndex(true);   // 对齐服务端（别拿本地时刻当真相）
-  return { ok: true, msg: r.msg || "" };
+  if (archivedRecentLoaded.value) void refreshArchivedRecent(true);
+  syncAssistantAfterArchive(syncedThreads, id.startsWith("as:"));
+  return { ok: true, msg: r.msg || "", syncedThreadIds: syncedThreads, syncedTaskIds: syncedTasks, syncedRoomIds: syncedRooms };
+}
+
+/** 批量归档或恢复（同时支持普通任务 id、as:<key> 主助手事卡与 room:<id> 协作室） */
+export async function archiveMatters(ids: readonly string[], restore: boolean): Promise<{ ok: boolean; ids: string[]; msg: string; syncedThreadIds?: string[]; syncedTaskIds?: string[]; syncedRoomIds?: string[] }> {
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (!unique.length) return { ok: true, ids: [], msg: "", syncedThreadIds: [], syncedTaskIds: [], syncedRoomIds: [] };
+  ++archivedEpoch;
+  const r = await postResult<{ ids?: string[]; msg?: string; syncedThreadIds?: string[]; syncedTaskIds?: string[]; syncedRoomIds?: string[] }>("/api/sessions/archive", restore ? { ids: unique, restore: true } : { ids: unique });
+  if (!r.ok) {
+    void loadArchivedIndex(true);
+    return { ok: false, ids: [], msg: r.msg || (restore ? "没恢复成" : "没归档成") };
+  }
+  const doneIds = Array.isArray(r.ids) ? r.ids : unique;
+  const syncedThreads = Array.isArray(r.syncedThreadIds) ? r.syncedThreadIds : [];
+  const syncedTasks = Array.isArray(r.syncedTaskIds) ? r.syncedTaskIds : [];
+  const syncedRooms = Array.isArray(r.syncedRoomIds) ? r.syncedRoomIds : [];
+  const taskTargets = [...doneIds.filter((x) => !x.startsWith("as:") && !x.startsWith("room:")), ...syncedTasks];
+  const roomTargets = [...doneIds.filter((x) => x.startsWith("room:")), ...syncedRooms];
+  applySyncedArchiveState(taskTargets, roomTargets, restore);
+  void loadArchivedIndex(true);
+  if (archivedRecentLoaded.value) void refreshArchivedRecent(true);
+  syncAssistantAfterArchive(syncedThreads, doneIds.some((x) => x.startsWith("as:")));
+  return { ok: true, ids: doneIds, msg: r.msg || "", syncedThreadIds: syncedThreads, syncedTaskIds: syncedTasks, syncedRoomIds: syncedRooms };
+}
+
+/** 侧栏「已归档」列表数据源（按需拉取 /api/dev/recent?archived=1） */
+export const archivedRecent = signal<DevRecentItem[]>([]);
+export const archivedRecentLoaded = signal(false);
+export const archivedRecentLoading = signal(false);
+export const archivedRecentError = signal("");
+let archivedRecentAt = 0, archivedRecentInflight: Promise<void> | null = null;
+export function refreshArchivedRecent(force = false): Promise<void> {
+  if (archivedRecentInflight) return archivedRecentInflight;
+  if (!force && archivedRecentLoaded.value && !archivedRecentError.value && Date.now() - archivedRecentAt < 5_000) return Promise.resolve();
+  archivedRecentLoading.value = true;
+  archivedRecentError.value = "";
+  archivedRecentInflight = getJSON<DevRecentItem[]>("/api/dev/recent?archived=1")
+    .then((rows) => {
+      archivedRecent.value = Array.isArray(rows) ? rows.filter((x) => x.kind !== "role-main") : [];
+      archivedRecentAt = Date.now();
+      archivedRecentLoaded.value = true;
+    })
+    .catch((e) => { archivedRecentError.value = (e as Error)?.message || "已归档列表没拉到"; })
+    .finally(() => { archivedRecentLoading.value = false; archivedRecentInflight = null; });
+  return archivedRecentInflight;
+}
+export function resetArchivedRecentForTests() {
+  archivedRecent.value = []; archivedRecentLoaded.value = false; archivedRecentLoading.value = false; archivedRecentError.value = ""; archivedRecentAt = 0;
+}
+
+/** 归档接口的目标 ID：主对话卡用 as:<key>，协作室用 room:<roomId>，其余普通任务/线程用 links.sessionId || id */
+export function archiveTargetId(it: Pick<WorkItem, "id" | "kind" | "links" | "room">): string {
+  if (it.kind === "ask" || Boolean(it.room) || it.id.startsWith("room:")) return it.id;
+  return it.links?.sessionId || it.id;
+}
+
+/** 判断某条事项当前是否允许手动归档：进行中或存在明确待处理请求时禁止，已结束或失败可归档 */
+export function canArchiveItem(it: Pick<WorkItem, "id" | "kind" | "column" | "pending" | "failed" | "room"> | null | undefined): boolean {
+  if (!it?.id || it.kind === "pr" || it.id.startsWith("cc:")) return false;
+  if (it.column === "running") return false;
+  if (it.pending > 0) return false;
+  if (it.room && (it.room.status === "running" || it.room.status === "ready_to_deliver" || it.room.status === "halted")) return false;
+  if (it.column === "needs-you" && !it.failed) return false;
+  return true;
 }
 
 const sharedSummaries = signal<RoleSummary[]>([]);

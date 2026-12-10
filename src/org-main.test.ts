@@ -212,19 +212,60 @@ describe("工具：id 只认服务端查表", () => {
     for (const id of ["nope", "rm", "org-1", "arch"]) await expect(followTaskTool(caller(), { task_id: id, message: "x" })).rejects.toThrow("list_tasks");
     expect(w.sent).toHaveLength(0);
   });
-  test("list_tasks：编出来的角色报错；排除主会话、routine；只要引擎任务", async () => {
-    world({ list: [ORG, task("a", { roleId: "owner-internal" }), task("b", { kind: "routine" }), task("c", { kind: "role-main", roleId: "owner-internal" }), task("d", { engine: false })] });
+  test("list_tasks：编出来的角色报错；排除主会话、routine；只要引擎任务并透出 last_turn_at/ended_at/shift_job_id", async () => {
+    world({
+      list: [
+        ORG,
+        task("a", { roleId: "owner-internal" }),
+        task("sh1", {
+          roleId: "owner-internal",
+          status: "running",
+          shiftJobId: "work-daily-curator",
+          launchAcceptedAt: "2026-12-08T02:35:39.530Z",
+        }),
+        task("sh2", {
+          roleId: "owner-internal",
+          status: "exited",
+          shiftJobId: "work-daily-curator",
+          launchAcceptedAt: "2026-12-08T02:35:39.530Z",
+          endedAt: "2026-12-08T02:42:48.369Z",
+        }),
+        task("b", { kind: "routine" }),
+        task("c", { kind: "role-main", roleId: "owner-internal" }),
+        task("d", { engine: false }),
+      ],
+      snapshot: async (t) => (t.id === "sh1" ? { turn: "running", pending: [] } : { turn: "idle", pending: [] }),
+    });
     await expect(listTasksTool(caller(), "nope")).rejects.toThrow("list_roles");
     const r: any = await listTasksTool(caller());
-    expect(r.tasks.map((t: any) => t.task_id)).toEqual(["a"]);
+    expect(r.tasks.map((t: any) => t.task_id)).toEqual(["sh2", "sh1", "a"]);
+    expect(r.tasks.find((t: any) => t.task_id === "sh1")).toMatchObject({
+      status: "进行中",
+      last_turn_at: "2026-12-08T02:35:39.530Z",
+      shift_job_id: "work-daily-curator",
+    });
+    expect(r.tasks.find((t: any) => t.task_id === "sh2")).toMatchObject({
+      status: "空闲",
+      last_turn_at: "2026-12-08T02:35:39.530Z",
+      ended_at: "2026-12-08T02:42:48.369Z",
+      shift_job_id: "work-daily-curator",
+    });
     const byRole: any = await listTasksTool(caller(), "owner-voice-bot");
     expect(byRole.tasks).toEqual([]);
   });
-  test("list_roles：角色字段原样 + 各自在办的任务（在跑的报进行中）", async () => {
-    world({ list: [ORG, task("a", { roleId: "owner-internal", status: "running", title: "修排序" })], snapshot: async () => null });
+  test("list_roles：只带当前在办任务并省略空字段（历史任务归 list_tasks），避免角色列表过长触发溢写", async () => {
+    world({
+      list: [
+        ORG,
+        task("a", { roleId: "owner-internal", status: "running", title: "修排序" }),
+        task("old-done", { roleId: "owner-internal", status: "exited", title: "已完成旧任务" }),
+      ],
+      snapshot: async () => null,
+    });
     const r: any = await listRolesTool(caller());
     expect(r.roles.map((x: any) => x.id)).toEqual(["owner-internal", "owner-voice-bot"]);
     expect(r.roles[0].tasks).toEqual([{ id: "a", title: "修排序", status: "进行中" }]);
+    expect(r.roles[1].tasks).toBeUndefined();
   });
   test("list_roles：consultable = 有 git 仓库（能 consult_role），origin 原样带上；判不出来按 false", async () => {
     const domain: RoleBrief = { id: "domain-erp", name: "ERP 领域", origin: "domain", dir: "/Users/dev/workspace" };
@@ -436,5 +477,67 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
     expect(bareIdle.text).toContain("thread_id=u-fold");
     expect(bareIdle.text).toContain("thread_id=u-icon | 任务:20261130-7bq1");
     expect(bareIdle.text.endsWith("修")).toBe(true);
+  });
+
+  test("续聊卡片与 follow_task / 同 thread 续派自动注入已发布 HTML 分享摘要", async () => {
+    const shareDir = mkdtempSync(join(tmpdir(), "ownward-org-share-"));
+    const { cfg } = await import("./util.ts");
+    const { publishShare } = await import("./share.ts");
+    const prevShare = cfg.share;
+    cfg.share = { root: shareDir, defaultVisibility: "passcode", defaultExpireDays: 30 };
+    try {
+      const pub = publishShare(
+        {
+          title: "Q4 竞品对比",
+          html: "<h1>V1</h1>",
+          visibility: "passcode",
+          source: { taskId: "20261208-sh01", threadId: "u-share-card", roleId: "dev", roleName: "研发" },
+        },
+        { root: shareDir, baseUrl: "https://own.example.com" },
+      );
+
+      const sent: { id: string; text: string }[] = [];
+      const dispatched: { prompt: string; role: string }[] = [];
+      const w = world({
+        list: [
+          { ...ORG },
+          { id: "20261208-sh01", project: "p", projectDir: "/p", cwd: "/p", task: "出竞品报告", mode: "claude-bg", status: "exited", startedAt: new Date().toISOString(), roleId: "dev", roleName: "研发", engine: true },
+        ],
+        roles: async () => [{ id: "dev", name: "研发", type: "project" as const, dir: "/p", description: "写代码", projects: ["p"], primaryProject: "p", scope: "work" as const, activeTasks: [] }],
+        send: async (id, input) => { sent.push({ id, text: input.text }); return { queued: false }; },
+        dispatch: async (o) => { dispatched.push({ prompt: o.prompt, role: o.role }); return { id: "20261208-sh02", project: "p", projectDir: "/p", cwd: "/p", task: o.prompt, mode: "claude-bg", status: "running", startedAt: new Date().toISOString(), roleId: o.role, engine: true }; },
+      });
+      const t = w.list[0]!;
+      (await orgMainOutgoing(t, "首句", { nativeRef: null, busy: false }, w.root, instr)).commit();
+      mkdirSync(join(w.root, "assistant"), { recursive: true });
+      const rows: AssistantMsg[] = [
+        { id: "u-share-card", role: "user", text: "出一份 Q4 竞品对比 HTML", ts: "2026-12-08T09:00:00Z" },
+        { id: "a-share-card", role: "assistant", text: "已派给研发", ts: "2026-12-08T09:01:00Z", replyTo: "u-share-card", dispatch: { taskId: "20261208-sh01", roleName: "研发", mode: "new" } },
+      ];
+      writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+      // 1. 主会话续聊该卡片时，自动透出已发布 share_id 与原地更新提示
+      const contMsg: AssistantMsg = { id: "u-share-2", role: "user", text: "把表格高亮改一下", ts: "2026-12-08T09:10:00Z", threadId: "u-share-card" };
+      const out = await orgMainOutgoing(t, contMsg.text, { nativeRef: "n1", busy: false }, w.root, instr, contMsg);
+      expect(out.text).toContain("已发布 HTML 分享");
+      expect(out.text).toContain(`share_id=${pub.entry.token}`);
+      expect(out.text).toContain("v1");
+
+      // 2. follow_task 追加给原任务时自动注入 <ownward-share-context> 信封
+      await followTaskTool({ mainTask: t, sessionLive: true, kind: "org-main" }, { task_id: "20261208-sh01", message: "把表格高亮改深一点" });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.text).toContain("<ownward-share-context>");
+      expect(sent[0]!.text).toContain(`share_id=${pub.entry.token}`);
+      expect(sent[0]!.text).toContain("把表格高亮改深一点");
+
+      // 3. 同 thread 续派给同角色时也注入 <ownward-share-context> 信封
+      await dispatchTaskTool({ mainTask: t, sessionLive: true, kind: "org-main" }, { role: "dev", instruction: "继续美化竞品对比页", thread_id: "u-share-card" });
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]!.prompt).toContain("<ownward-share-context>");
+      expect(dispatched[0]!.prompt).toContain(`share_id=${pub.entry.token}`);
+    } finally {
+      cfg.share = prevShare;
+      rmSync(shareDir, { recursive: true, force: true });
+    }
   });
 });

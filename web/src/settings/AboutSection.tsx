@@ -4,6 +4,7 @@
 // - 检查更新行副标题只写更新状态，不重复当前版本号（页脚已出现一次）；外链保留源码与项目主页。
 import { useEffect, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
+import { desktopBridge, openDesktopConnectionSettings } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { daemonState } from "../state.ts";
 import { Panel } from "./bits.tsx";
@@ -25,6 +26,11 @@ export interface MacosReleaseInfo {
 
 export interface DesktopUpdateBridgeState {
   isDesktop: boolean;
+  mode?: "local" | "remote";
+  isRemote?: boolean;
+  serverOrigin?: string;
+  serverLabel?: string;
+  localNotificationsEnabled?: boolean;
   version?: string;
   build?: number;
   installKind?: "bundled" | "source";
@@ -40,13 +46,6 @@ export interface DesktopUpdateBridgeState {
   mandatory?: boolean;
   checkedAt?: string;
   available?: MacosReleaseInfo | null;
-}
-
-interface DesktopBridgeGlobal {
-  isDesktop?: boolean;
-  version?: string;
-  build?: number;
-  post?: (action: "getState" | "checkUpdate" | "downloadUpdate" | "installUpdate" | "restartAndInstall" | "dismissUpdate" | "setPreferences", payload?: Record<string, unknown>) => void;
 }
 
 const RELEASES_URL = "https://github.com/whtis/ownward/releases";
@@ -84,15 +83,22 @@ export function hasMacosUpdate(local: { version?: string; build?: number }, remo
   return false;
 }
 
-function desktopBridge(): DesktopBridgeGlobal | null {
-  const w = window as unknown as { __ownwardDesktop?: DesktopBridgeGlobal };
-  return w.__ownwardDesktop?.isDesktop ? w.__ownwardDesktop : null;
-}
-
 export function AboutSection() {
   const bridge = desktopBridge();
   const [nativeState, setNativeState] = useState<DesktopUpdateBridgeState | null>(
-    bridge ? { isDesktop: true, version: bridge.version, build: bridge.build, phase: "idle" } : null,
+    bridge
+      ? {
+          isDesktop: true,
+          mode: bridge.mode,
+          isRemote: bridge.isRemote,
+          serverOrigin: bridge.serverOrigin,
+          serverLabel: bridge.serverLabel,
+          localNotificationsEnabled: bridge.localNotificationsEnabled,
+          version: bridge.version,
+          build: bridge.build,
+          phase: "idle",
+        }
+      : null,
   );
   const [webPhase, setWebPhase] = useState<"idle" | "checking" | "upToDate" | "available" | "failed">("idle");
   const [webRelease, setWebRelease] = useState<MacosReleaseInfo | null>(null);
@@ -112,6 +118,9 @@ export function AboutSection() {
 
   const st = daemonState.value as { version?: string; build?: string } | null;
   const isDesktop = !!bridge;
+  const isRemote = !!(nativeState?.isRemote ?? bridge?.isRemote ?? (nativeState?.mode === "remote" || bridge?.mode === "remote"));
+  const serverLabel = nativeState?.serverLabel || bridge?.serverLabel || "";
+  const serverOrigin = nativeState?.serverOrigin || bridge?.serverOrigin || "";
   const phase = isDesktop ? (nativeState?.phase || "idle") : webPhase;
   const available = isDesktop ? (nativeState?.available || null) : webRelease;
   const errorText = isDesktop ? (nativeState?.error || "") : webErr;
@@ -193,8 +202,13 @@ export function AboutSection() {
     }
     if (phase === "upToDate") return t("已是最新版本");
     if (phase === "failed") return t("检查未完成");
-    return t("检查最新 macOS 桌面版本");
+    return isRemote ? t("检查本机 macOS 桌面客户端更新（不影响远端主机服务）") : t("检查最新 macOS 桌面版本");
   })();
+
+  const toggleLocalNotify = (enabled: boolean) => {
+    setNativeState((prev) => ({ ...(prev || { isDesktop: true }), localNotificationsEnabled: enabled }));
+    bridge?.post?.("setLocalNotifications", { enabled });
+  };
 
   const busy = phase === "checking" || phase === "downloading" || phase === "installing";
   const primaryLabel = isDesktop
@@ -204,6 +218,39 @@ export function AboutSection() {
   return (
     <Panel title="关于与更新" id="nx-set-about">
       <div class="nx-set-about-list">
+        {isDesktop && (
+          <div class="nx-set-about-row" data-about-connection="true">
+            <div class="nx-set-about-main">
+              <div class="nx-set-about-title">
+                <b>{t("连接模式")}</b>
+                <span class="nx-tag">{isRemote ? t("远程客户端") : t("本机模式")}</span>
+              </div>
+              <span class="nx-dim">
+                {isRemote
+                  ? t("已连接远程主机 {0}（{1}）", serverLabel || serverOrigin, serverOrigin)
+                  : t("连接本机运行的 Ownward 服务")}
+              </span>
+            </div>
+            <div class="nx-set-about-acts">
+              <button type="button" class="nx-btn sm" data-act="open-connection-settings" onClick={openDesktopConnectionSettings}>
+                {t("连接与服务器…")}
+              </button>
+            </div>
+          </div>
+        )}
+        {isDesktop && isRemote && (
+          <div class="nx-set-about-prefs" data-remote-notify-pref="true">
+            <label class="nx-set-check">
+              <input
+                type="checkbox"
+                data-pref="localNotificationsEnabled"
+                checked={nativeState?.localNotificationsEnabled !== false}
+                onChange={(e) => toggleLocalNotify((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t("在此 Mac 上接收系统通知")}</span>
+            </label>
+          </div>
+        )}
         <div class="nx-set-about-row" data-about-update="true">
           <div class="nx-set-about-main">
             <div class="nx-set-about-title">

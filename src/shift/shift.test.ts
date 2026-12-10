@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkTask } from "../dispatch.ts";
+import type { Role } from "../roles.ts";
 import { buildShiftCalendarOverview } from "./calendar.ts";
-import { registerShiftTools } from "./mcp-tools.ts";
+import {
+  registerShiftTools,
+  TASK_MAX_SHIFTS_PER_ROLE,
+  TASK_MIN_SHIFT_INTERVAL_MS,
+  useShiftToolsDepsForTest,
+} from "./mcp-tools.ts";
 import { routeShifts } from "./routes.ts";
-import { computeNextRunAtMs, ERROR_BACKOFF_MS, listOccurrencesInRange, MAX_CONSECUTIVE_ERRORS, validateSchedule } from "./schedule.ts";
+import { computeNextRunAtMs, ERROR_BACKOFF_MS, listOccurrencesInRange, MAX_CONSECUTIVE_ERRORS, minScheduleIntervalMs, validateSchedule } from "./schedule.ts";
 import { parseShiftAlert, PERSISTENT_ROTATE_TOKENS, ShiftService, useShiftServiceForTest, type ShiftMainNoticeMeta } from "./service.ts";
 import { loadShifts, MAX_RECENT_RUNS, saveShifts } from "./store.ts";
 import { findAgentTool } from "../agent-tool-registry.ts";
@@ -350,7 +356,7 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     })).toThrow("格式不合法");
   });
 
-  test("parseShiftAlert 精准识别显式异常协议，不误伤常规完成摘要与 SHIFT_OK", () => {
+  test("parseShiftAlert 精准区分业务告警与显式失败协议，不误伤常规完成摘要与 SHIFT_OK", () => {
     expect(parseShiftAlert("SHIFT_OK")).toEqual({ alert: false, body: "SHIFT_OK" });
     expect(parseShiftAlert("已完成 2026-12-04 个人范围每日归档与待审记忆候选提炼。")).toEqual({
       alert: false,
@@ -358,23 +364,32 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     });
     expect(parseShiftAlert("SHIFT_ALERT: 飞书登录态已过期，无法拉取昨日会议纪要")).toEqual({
       alert: true,
+      severity: "alert",
       body: "飞书登录态已过期，无法拉取昨日会议纪要",
     });
     expect(parseShiftAlert("**SHIFT_BLOCKED**：缺少目录写权限\n请人工确认授权。")).toEqual({
       alert: true,
+      severity: "alert",
       body: "缺少目录写权限\n请人工确认授权。",
+    });
+    expect(parseShiftAlert("SHIFT_PROBLEM: 日报目录不可写")).toEqual({
+      alert: true,
+      severity: "alert",
+      body: "日报目录不可写",
     });
     expect(parseShiftAlert("[SHIFT_ERROR] 上游服务连续返回 503")).toEqual({
       alert: true,
+      severity: "error",
       body: "上游服务连续返回 503",
     });
   });
 
-  test("announce 常规正常完成不写入主助手事项卡；仅执行失败、SHIFT_ALERT 或自动暂停才带 error 与 shift 元数据冒泡", async () => {
+  test("announce 常规正常完成不写入主助手事项卡；区分 SHIFT_ALERT（暖色告警）与执行失败/SHIFT_ERROR/自动暂停（红点出错）并触发 onSettled", async () => {
     const root = makeTmp();
     let clock = Date.parse("2026-12-05T02:15:00+08:00");
     const mainPosts: { text: string; meta?: ShiftMainNoticeMeta }[] = [];
-    const announcements: { title: string; body: string; isError: boolean }[] = [];
+    const announcements: { title: string; body: string; isError: boolean; meta?: any }[] = [];
+    const settledTasks: string[] = [];
     let nextResult: { ok: boolean; summary?: string; error?: string } = {
       ok: true,
       summary: "已完成 **2026-12-04** 的个人范围每日归档与待审记忆候选提炼。",
@@ -388,11 +403,14 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       contextTokensOf: () => 0,
       launchIsolated: async (_job, prompt) => {
         expect(prompt).toContain("SHIFT_ALERT:");
+        expect(prompt).toContain("SHIFT_ERROR:");
+        expect(prompt).toContain("待审草稿落盘");
         const id = `20261205-sh${++seq}`;
         return { taskId: id, mutationId: `dispatch:${id}`, immediateResult: nextResult };
       },
-      postMain: async (text, meta) => { mainPosts.push({ text, meta }); },
-      announce: async (title, body, isError) => { announcements.push({ title, body, isError }); },
+      postMain: async (text, meta) => { mainPosts.push({ text, meta }); return `card-${mainPosts.length}`; },
+      announce: async (title, body, isError, meta) => { announcements.push({ title, body, isError, meta }); },
+      onSettled: (taskId) => { settledTasks.push(taskId); },
     });
 
     const job = svc.create({
@@ -403,25 +421,27 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       delivery: "announce",
     });
 
-    // 1. 常规正常完成：进通知流（fyi），绝不写入主助手事项卡
+    // 1. 常规正常完成：进通知流（fyi）并携带执行 taskId，绝不写入主助手事项卡，且立即回调 onSettled
     clock += 61_000;
     await svc.tick();
     expect(announcements).toHaveLength(1);
     expect(announcements[0]!.isError).toBe(false);
+    expect(announcements[0]!.meta).toMatchObject({ jobId: "private-daily-curator", taskId: "20261205-sh1" });
     expect(mainPosts).toHaveLength(0);
+    expect(settledTasks).toEqual(["20261205-sh1"]);
 
-    // 2. 退出 0 但显式上报 SHIFT_ALERT：升级为告警通知并带 error+shift 元数据冒泡进主助手事项卡
+    // 2. 退出 0 但显式上报 SHIFT_ALERT：不标 error: true、不重复拼接「⚠️ 定时告警 · <Shift名>」前缀，仅带 shift.status="alert"
     nextResult = { ok: true, summary: "SHIFT_ALERT: 飞书授权已过期，无法同步今日议程。" };
     clock += 61_000;
     await svc.tick();
     expect(announcements).toHaveLength(2);
     expect(announcements[1]!.isError).toBe(true);
+    expect(announcements[1]!.meta).toMatchObject({ jobId: "private-daily-curator", taskId: "20261205-sh2", threadId: "card-1" });
     expect(mainPosts).toHaveLength(1);
-    expect(mainPosts[0]!.text).toContain("⚠️ 定时告警");
-    expect(mainPosts[0]!.text).toContain("飞书授权已过期");
+    expect(mainPosts[0]!.text).toBe("飞书授权已过期，无法同步今日议程。");
+    expect(mainPosts[0]!.text).not.toContain("⚠️ 定时告警");
     expect(mainPosts[0]!.text).not.toContain("SHIFT_ALERT");
     expect(mainPosts[0]!.meta).toEqual({
-      error: true,
       shift: {
         jobId: "private-daily-curator",
         jobName: "记忆整理员（个人） | 每日个人归档与记忆候选",
@@ -430,29 +450,426 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       },
     });
 
-    // 3. 执行失败：带 error+shift 元数据冒泡进主助手事项卡
-    nextResult = { ok: false, error: "CLI 连接超时" };
+    // 3. 退出 0 但显式上报 SHIFT_ERROR：仍标 error: true + shift.status="error"
+    nextResult = { ok: true, summary: "SHIFT_ERROR: 日报落盘回读校验失败" };
     clock += 61_000;
     await svc.tick();
     expect(mainPosts).toHaveLength(2);
-    expect(mainPosts[1]!.text).toContain("⚠️ 定时异常");
-    expect(mainPosts[1]!.text).toContain("CLI 连接超时");
-    expect(mainPosts[1]!.meta).toMatchObject({
+    expect(mainPosts[1]!.text).toBe("日报落盘回读校验失败");
+    expect(mainPosts[1]!.meta).toEqual({
       error: true,
-      shift: { jobId: "private-daily-curator", taskId: "20261205-sh3", status: "error" },
+      shift: {
+        jobId: "private-daily-curator",
+        jobName: "记忆整理员（个人） | 每日个人归档与记忆候选",
+        taskId: "20261205-sh3",
+        status: "error",
+      },
     });
 
-    // 4. 连续失败达阈值自动暂停：必告警且带 auto_paused 冒泡进主助手事项卡
+    // 4. 真正执行失败：带 error: true + shift.status="error" 冒泡进主助手事项卡
+    nextResult = { ok: false, error: "CLI 连接超时" };
+    clock += 61_000;
+    await svc.tick();
+    expect(mainPosts).toHaveLength(3);
+    expect(mainPosts[2]!.text).toBe("CLI 连接超时");
+    expect(mainPosts[2]!.meta).toMatchObject({
+      error: true,
+      shift: { jobId: "private-daily-curator", taskId: "20261205-sh4", status: "error" },
+    });
+
+    // 5. 连续失败达阈值自动暂停：必告警且带 auto_paused 冒泡进主助手事项卡
     for (let i = 2; i <= MAX_CONSECUTIVE_ERRORS; i++) {
       const cur = svc.get(job.id)!;
       clock = cur.state.nextRunAtMs! + 1;
       await svc.tick();
     }
     expect(svc.get(job.id)!.enabled).toBe(false);
-    expect(mainPosts.at(-1)!.text).toContain("⚠️ 定时任务已自动暂停");
+    expect(mainPosts.at(-1)!.text).toContain("连续失败");
+    expect(mainPosts.at(-1)!.text).toContain("已自动暂停排班");
     expect(mainPosts.at(-1)!.meta).toMatchObject({
       error: true,
       shift: { jobId: "private-daily-curator", status: "auto_paused" },
     });
+  });
+
+  test("普通角色（task）强隔离自助管理 Shift：锁定归属/目录/间隔/配额/投递，禁跨角色与递归", async () => {
+    const root = makeTmp();
+    const workDir = join(root, "work-repo");
+    const workSubDir = join(workDir, "packages", "audit");
+    const privateDir = join(root, "private-repo");
+    mkdirSync(workSubDir, { recursive: true });
+    mkdirSync(privateDir, { recursive: true });
+    const escapeLink = join(workDir, "link-to-private");
+    symlinkSync(privateDir, escapeLink);
+
+    const makeRole = (overrides: Partial<Role> & Pick<Role, "id" | "name" | "scope">): Role => ({
+      description: "",
+      icon: "",
+      color: "",
+      instructions: "",
+      parentRoleId: "",
+      primaryProject: "",
+      type: "project",
+      origin: "",
+      projects: [],
+      dirs: [],
+      history: [],
+      status: "active",
+      createdAt: "2026-12-08T00:00:00.000Z",
+      updatedAt: "2026-12-08T00:00:00.000Z",
+      conflict: false,
+      ...overrides,
+    });
+    const workRole = makeRole({ id: "owner-work-std", name: "标准巡检 Owner", scope: "work", dirs: [workDir] });
+    const domainRole = makeRole({ id: "domain-work-ops", name: "工作领域角色", scope: "work", dirs: [] });
+    const privateRole = makeRole({ id: "owner-private-core", name: "私人核心 Owner", scope: "private", dirs: [privateDir] });
+    const roleMap = new Map<string, Role>([
+      [workRole.id, workRole],
+      [domainRole.id, domainRole],
+      [privateRole.id, privateRole],
+    ]);
+
+    const notices: { text: string; opts: any }[] = [];
+    let guardError: Error | null = null;
+    let manualRuns = 0;
+
+    const svc = new ShiftService({
+      root,
+      now: () => Date.parse("2026-12-08T03:00:00.000Z"),
+      tasks: () => [],
+      contextTokensOf: () => 0,
+      launchIsolated: async (job) => {
+        manualRuns++;
+        return {
+          taskId: `t-manual-${manualRuns}`,
+          mutationId: `dispatch:t-manual-${manualRuns}`,
+          immediateResult: { ok: true, summary: `ran:${job.id}` },
+        };
+      },
+      postMain: async () => {},
+      announce: async () => {},
+    });
+
+    // 主助手预先创建 private 角色与无归属角色的 Shift，用于验证严格隔离
+    const privateJob = svc.create({
+      id: "private-secret-job",
+      name: "私人盘后复盘",
+      prompt: "整理私人账户复盘",
+      schedule: { kind: "cron", expr: "0 20 * * *", tz: "Asia/Shanghai" },
+      roleId: privateRole.id,
+      delivery: "main",
+    });
+    const globalJob = svc.create({
+      id: "global-unassigned-job",
+      name: "全局提醒",
+      prompt: "全局检查",
+      schedule: { kind: "every", everyMs: 60_000 },
+      delivery: "main",
+    });
+
+    const makeCaller = (role: Role, extraTask: Partial<WorkTask> = {}) => ({
+      mainTask: {
+        id: `task-${role.id}`,
+        roleId: role.id,
+        roleScope: role.scope,
+        roleName: role.name,
+        project: "p",
+        projectDir: workDir,
+        cwd: workDir,
+        task: "配置定时任务",
+        mode: "agy-bg" as const,
+        engine: true,
+        startedAt: "2026-12-08T03:00:00.000Z",
+        status: "running" as const,
+        ...extraTask,
+      } as WorkTask,
+      sessionLive: true,
+      kind: "task" as const,
+      commandId: "cmd-1",
+      runId: "run-1",
+    });
+
+    useShiftServiceForTest(svc);
+    useShiftToolsDepsForTest({
+      guard: async () => { if (guardError) throw guardError; },
+      getRole: (id) => roleMap.get(id) ?? null,
+      notify: async (text, opts) => { notices.push({ text, opts }); return true; },
+    });
+
+    try {
+      registerShiftTools();
+      const shiftList = findAgentTool("shift_list", "task")!;
+      const shiftCreate = findAgentTool("shift_create", "task")!;
+      const shiftUpdate = findAgentTool("shift_update", "task")!;
+      const shiftRemove = findAgentTool("shift_remove", "task")!;
+      const shiftRun = findAgentTool("shift_run", "task")!;
+      const shiftHistory = findAgentTool("shift_history", "task")!;
+      expect([shiftList, shiftCreate, shiftUpdate, shiftRemove, shiftRun, shiftHistory].every(Boolean)).toBe(true);
+
+      const workCaller = makeCaller(workRole);
+      const domainCaller = makeCaller(domainRole);
+
+      // 1. 跨角色与跨 scope 信息隔离：workRole 看不到 privateRole 与无归属 Shift
+      const initialList = await shiftList.handler(workCaller, {}) as any;
+      expect(initialList.shifts).toEqual([]);
+      await expect(shiftHistory.handler(workCaller, { id: privateJob.id })).rejects.toThrow("找不到属于当前角色");
+      await expect(shiftHistory.handler(workCaller, { id: globalJob.id })).rejects.toThrow("找不到属于当前角色");
+      await expect(shiftUpdate.handler(workCaller, { id: privateJob.id, enabled: false })).rejects.toThrow("找不到属于当前角色");
+      await expect(shiftRemove.handler(workCaller, { id: privateJob.id })).rejects.toThrow("找不到属于当前角色");
+      await expect(shiftRun.handler(workCaller, { id: privateJob.id })).rejects.toThrow("找不到属于当前角色");
+
+      // 2. 禁止指定其他 role_id、禁止 delivery="main"、禁止目录越界与软链逃逸
+      await expect(shiftCreate.handler(workCaller, {
+        name: "越权建单",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+        role_id: privateRole.id,
+      })).rejects.toThrow("只能为自己");
+
+      await expect(shiftCreate.handler(workCaller, {
+        name: "刷屏任务",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+        delivery: "main",
+      })).rejects.toThrow("不支持 main");
+
+      await expect(shiftCreate.handler(workCaller, {
+        name: "跨目录",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+        dir: privateDir,
+      })).rejects.toThrow("已授权的工作目录内");
+
+      await expect(shiftCreate.handler(workCaller, {
+        name: "软链逃逸",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+        dir: escapeLink,
+      })).rejects.toThrow("已授权的工作目录内");
+
+      // 无固定目录的领域角色：显式传 dir 被拒，省略 dir 正常创建
+      await expect(shiftCreate.handler(domainCaller, {
+        name: "领域显式目录",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "45 8 * * *",
+        dir: workDir,
+      })).rejects.toThrow("未绑定固定工作目录");
+
+      const domainCreated = await shiftCreate.handler(domainCaller, {
+        id: "ttc-std-daily-audit",
+        name: "标准巡检每日复核",
+        prompt: "执行昨日服务标准巡检深度复核",
+        schedule_kind: "cron",
+        cron_expr: "45 8 * * *",
+        tz: "Asia/Shanghai",
+      }) as any;
+      expect(domainCreated.ok).toBe(true);
+      expect(domainCreated.job.roleId).toBe(domainRole.id);
+      expect(domainCreated.job.dir).toBeUndefined();
+      expect(domainCreated.job.delivery).toBe("announce");
+
+      // 3. 最小触发间隔校验（every / cron / 6段秒级 cron / dates）
+      expect(minScheduleIntervalMs({ kind: "cron", expr: "*/5 * * * *", tz: "Asia/Shanghai" })).toBe(TASK_MIN_SHIFT_INTERVAL_MS);
+      expect(minScheduleIntervalMs({ kind: "cron", expr: "*/2 * * * *", tz: "Asia/Shanghai" })).toBe(2 * 60_000);
+      await expect(shiftCreate.handler(workCaller, {
+        name: "高频 every",
+        prompt: "x",
+        schedule_kind: "every",
+        every_ms: 60_000,
+      })).rejects.toThrow("不得短于 5 分钟");
+      await expect(shiftCreate.handler(workCaller, {
+        name: "高频 cron",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "*/2 * * * *",
+      })).rejects.toThrow("不得短于 5 分钟");
+      await expect(shiftCreate.handler(workCaller, {
+        name: "秒级 cron",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "*/30 * * * * *",
+      })).rejects.toThrow("不得短于 5 分钟");
+      await expect(shiftCreate.handler(workCaller, {
+        name: "高频 dates",
+        prompt: "x",
+        schedule_kind: "dates",
+        dates: ["2026-12-09T09:00:00+08:00", "2026-12-09T09:02:00+08:00"],
+      })).rejects.toThrow("不得短于 5 分钟");
+
+      // 4. 正常 CRUD + 子目录规范化 + 手动触发 + 历史查询 + fyi 留痕通知
+      const created = await shiftCreate.handler(workCaller, {
+        name: "子目录巡检",
+        prompt: "每 5 分钟检查一次",
+        schedule_kind: "every",
+        every_ms: TASK_MIN_SHIFT_INTERVAL_MS,
+        dir: workSubDir,
+      }) as any;
+      expect(created.ok).toBe(true);
+      expect(created.job.roleId).toBe(workRole.id);
+      expect(created.job.dir).toBe(realpathSync(workSubDir));
+
+      const afterList = await shiftList.handler(workCaller, {}) as any;
+      expect(afterList.shifts.map((s: any) => s.id)).toEqual([created.shift_id]);
+
+      // 禁止通过 update 修改归属角色或升级成 delivery="main"
+      await expect(shiftUpdate.handler(workCaller, { id: created.shift_id, role_id: privateRole.id })).rejects.toThrow("不能修改 Shift 的归属角色");
+      await expect(shiftUpdate.handler(workCaller, { id: created.shift_id, role_id: "" })).rejects.toThrow("不能修改 Shift 的归属角色");
+      await expect(shiftUpdate.handler(workCaller, { id: created.shift_id, delivery: "main" })).rejects.toThrow("不支持 main");
+
+      // 允许修改自身任务并清空 dir 回退默认目录
+      const updated = await shiftUpdate.handler(workCaller, {
+        id: created.shift_id,
+        name: "子目录巡检（已调频）",
+        dir: "",
+        schedule_kind: "cron",
+        cron_expr: "*/10 * * * *",
+        delivery: "silent",
+      }) as any;
+      expect(updated.ok).toBe(true);
+      expect(svc.get(created.shift_id)!.dir).toBeUndefined();
+      expect(svc.get(created.shift_id)!.delivery).toBe("silent");
+
+      const ran = await shiftRun.handler(workCaller, { id: created.shift_id }) as any;
+      expect(ran.ok).toBe(true);
+      expect(manualRuns).toBe(1);
+
+      const hist = await shiftHistory.handler(workCaller, { id: created.shift_id }) as any;
+      expect(hist.ok).toBe(true);
+      expect(hist.runs).toHaveLength(1);
+      expect(hist.runs[0].summary).toBe(`ran:${created.shift_id}`);
+
+      // 5. Shift 触发轮次中严禁递归写/删/触发
+      const insideShiftCaller = makeCaller(workRole, { shiftJobId: created.shift_id });
+      await expect(shiftCreate.handler(insideShiftCaller, {
+        name: "递归任务",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+      })).rejects.toThrow("严禁递归");
+      await expect(shiftUpdate.handler(insideShiftCaller, { id: created.shift_id, enabled: false })).rejects.toThrow("严禁递归");
+      await expect(shiftRemove.handler(insideShiftCaller, { id: created.shift_id })).rejects.toThrow("严禁递归");
+      await expect(shiftRun.handler(insideShiftCaller, { id: created.shift_id })).rejects.toThrow("严禁递归");
+
+      // 6. 非活跃 / 只读 consult 轮次禁止写入，但仍允许只读 shift_list
+      guardError = new Error("当前是只读问题轮次，不能派发任务。");
+      await expect(shiftCreate.handler(workCaller, {
+        name: "只读轮次建单",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+      })).rejects.toThrow("只读问题轮次");
+      expect(((await shiftList.handler(workCaller, {})) as any).shifts).toHaveLength(1);
+      guardError = null;
+
+      // 7. 单角色数量上限校验（10 条）
+      for (let i = 2; i <= TASK_MAX_SHIFTS_PER_ROLE; i++) {
+        await shiftCreate.handler(workCaller, {
+          name: `定时任务-${i}`,
+          prompt: `check-${i}`,
+          schedule_kind: "cron",
+          cron_expr: "0 9 * * *",
+        });
+      }
+      await expect(shiftCreate.handler(workCaller, {
+        name: "超出配额",
+        prompt: "x",
+        schedule_kind: "cron",
+        cron_expr: "0 9 * * *",
+      })).rejects.toThrow(`最多保留 ${TASK_MAX_SHIFTS_PER_ROLE} 条`);
+
+      // 删除自己的任务后可正常释放名额
+      const removed = await shiftRemove.handler(workCaller, { id: created.shift_id }) as any;
+      expect(removed).toEqual({ ok: true, removed: true });
+      expect(svc.get(created.shift_id)).toBeUndefined();
+
+      // 审计通知均为 fyi，不打扰飞书
+      expect(notices.length).toBeGreaterThanOrEqual(4);
+      expect(notices.every((n) => n.opts?.source === "shift" && n.opts?.level === "fyi")).toBe(true);
+
+      // 主助手 org-main 仍保留完整全局管理权限（不受普通角色限制）
+      const orgList = await findAgentTool("shift_list", "org-main")!.handler(
+        { mainTask: {} as WorkTask, sessionLive: true, kind: "org-main" },
+        {},
+      ) as any;
+      expect(orgList.shifts.some((s: any) => s.id === privateJob.id)).toBe(true);
+      expect(orgList.shifts.some((s: any) => s.id === domainCreated.shift_id)).toBe(true);
+    } finally {
+      useShiftToolsDepsForTest(null);
+      useShiftServiceForTest(null);
+    }
+  });
+
+  test("真实 /mcp/agent 网关：普通角色经 token 鉴权自助建 Shift，且空闲/只读 consult 轮与 Shift 递归轮被拦截", async () => {
+    const root = makeTmp();
+    const data = join(root, "data");
+    const cfgDir = join(root, "cfg");
+    mkdirSync(data, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ notify: { macos: false, lark: false } }));
+    const script = `
+      const { DATA } = await import("./util.ts"), { join } = await import("path"), { readFileSync } = await import("fs");
+      const R = await import("./roles.ts"), D = await import("./dispatch.ts"), RM = await import("./agent-mcp.ts");
+      const { shiftService } = await import("./shift/service.ts");
+      R.useVaultForTest(join(DATA, "vault"), ["work", "private"]);
+      R.createRole({ id: "owner-work", name: "工作角色", scope: "work" });
+      R.createRole({ id: "owner-priv", name: "私人角色", scope: "private" });
+      shiftService().create({ id: "priv-only", name: "私人排班", prompt: "x", schedule: { kind: "cron", expr: "0 9 * * *" }, roleId: "owner-priv" });
+      D.addTask({ id: "task-work", roleId: "owner-work", roleScope: "work", roleName: "工作角色", mode: "agy-bg", engine: true, project: "w", projectDir: DATA, cwd: DATA, task: "建排班", status: "running", startedAt: new Date().toISOString() });
+      const { createNewSessionService } = await import("./session-service.ts");
+      const session = await createNewSessionService([DATA]).create({ taskId: "task-work", providerId: "agy", cwd: DATA, control: "ownward" }, { roots: [DATA], access: "workspace" });
+      await (await import("./agent-tool-registry.ts")).loadAgentTools();
+      RM.grantAgentTools(session.id, DATA, false, { kind: "task" });
+      const { agentToolsFile } = await import("./agent-tools.ts");
+      const token = JSON.parse(readFileSync(agentToolsFile(DATA, session.id), "utf8")).token;
+      async function rpc(method, params) {
+        const r = await RM.handleAgentMcp(new Request("http://localhost/mcp/agent", {
+          method: "POST",
+          headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        }));
+        return await r.json();
+      }
+      const createArgs = { name: "shift_create", arguments: { id: "work-check", name: "工作巡检", prompt: "每天巡检", schedule_kind: "cron", cron_expr: "45 8 * * *" } };
+      const idle = await rpc("tools/call", createArgs);
+      const { SessionRunnerBridgeStore } = await import("./kernel/sessions/bridge-store.ts");
+      const bridge = new SessionRunnerBridgeStore(DATA);
+      const consultCmd = bridge.reserve({ taskId: "task-work", sessionId: session.id, providerId: "agy", kind: "send-input", serializedInput: "q", clientMutationId: "consult:1" }).command;
+      const consult = await rpc("tools/call", createArgs);
+      bridge.advance(consultCmd.commandId, 0, true);
+      const liveCmd = bridge.reserve({ taskId: "task-work", sessionId: session.id, providerId: "agy", kind: "send-input", serializedInput: "go", clientMutationId: "human:1" }).command;
+      const created = await rpc("tools/call", createArgs);
+      const listed = await rpc("tools/call", { name: "shift_list", arguments: {} });
+      D.updateTask("task-work", { shiftJobId: "work-check" });
+      const insideShift = await rpc("tools/call", { name: "shift_create", arguments: { name: "递归", prompt: "x", schedule_kind: "cron", cron_expr: "0 10 * * *" } });
+      bridge.advance(liveCmd.commandId, 0, true);
+      console.log(JSON.stringify({ idle, consult, created, listed, insideShift }));
+    `;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OWNWARD_")));
+    const proc = Bun.spawn([process.execPath, "-e", script], {
+      cwd: join(import.meta.dir, ".."),
+      env: { ...env, HOME: root, OWNWARD_DATA_ROOT: data, OWNWARD_CONFIG_ROOT: cfgDir, OWNWARD_SOURCE_ROOT: join(import.meta.dir, "../..") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect(await proc.exited, stderr).toBe(0);
+    const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
+    expect(out.idle.result).toMatchObject({ isError: true });
+    expect(out.consult.result).toMatchObject({ isError: true });
+    expect(out.consult.result.content[0].text).toContain("只读问题");
+    expect(out.created.result.isError).toBeUndefined();
+    const createdBody = JSON.parse(out.created.result.content[0].text);
+    expect(createdBody.ok).toBe(true);
+    expect(createdBody.shift_id).toBe("work-check");
+    expect(createdBody.job.roleId).toBe("owner-work");
+    const listedBody = JSON.parse(out.listed.result.content[0].text);
+    expect(listedBody.shifts.map((s: any) => s.id)).toEqual(["work-check"]);
+    expect(out.insideShift.result).toMatchObject({ isError: true });
+    expect(out.insideShift.result.content[0].text).toContain("严禁递归");
   });
 });

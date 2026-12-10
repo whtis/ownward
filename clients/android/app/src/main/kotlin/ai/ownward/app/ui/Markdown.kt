@@ -155,13 +155,14 @@ private fun parseBlocks(src: String): List<MdBlock> {
     return blocks
 }
 
+private val INLINE_MD_PATTERN = Regex("(\\*\\*(.+?)\\*\\*)|(\\*(.+?)\\*)|(`([^`]+)`)|(\\[([^\\]]+)]\\((https?://[^)\\s]+)\\))")
+
 /** 行内语法：**粗** *斜* `代码` [文字](https://链接) */
 private fun inline(text: String, codeBg: androidx.compose.ui.graphics.Color, linkColor: androidx.compose.ui.graphics.Color): AnnotatedString =
     buildAnnotatedString {
         var rest = text
-        val pattern = Regex("(\\*\\*(.+?)\\*\\*)|(\\*(.+?)\\*)|(`([^`]+)`)|(\\[([^\\]]+)]\\((https?://[^)\\s]+)\\))")
         while (true) {
-            val m = pattern.find(rest) ?: break
+            val m = INLINE_MD_PATTERN.find(rest) ?: break
             append(rest.substring(0, m.range.first))
             val g = m.groupValues
             when {
@@ -185,6 +186,13 @@ private fun inline(text: String, codeBg: androidx.compose.ui.graphics.Color, lin
     }
 
 @Composable
+private fun rememberInline(
+    text: String,
+    codeBg: androidx.compose.ui.graphics.Color,
+    linkColor: androidx.compose.ui.graphics.Color,
+): AnnotatedString = remember(text, codeBg, linkColor) { inline(text, codeBg, linkColor) }
+
+@Composable
 fun MarkdownText(text: String, modifier: Modifier = Modifier) {
     val blocks = remember(text) { parseBlocks(text) }
     val codeBg = ownwardColors.Surface3
@@ -206,7 +214,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
             }
             when (block) {
                 is MdBlock.Heading -> Text(
-                    inline(block.text, codeBg, linkColor),
+                    rememberInline(block.text, codeBg, linkColor),
                     style = when (block.level) {
                         1 -> MaterialTheme.typography.titleLarge
                         2 -> MaterialTheme.typography.titleMedium
@@ -215,7 +223,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                 )
 
                 is MdBlock.Paragraph -> Text(
-                    inline(block.text, codeBg, linkColor),
+                    rememberInline(block.text, codeBg, linkColor),
                     style = MaterialTheme.typography.bodyLarge,
                 )
 
@@ -229,7 +237,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                             .background(MaterialTheme.colorScheme.outline)
                     )
                     Text(
-                        inline(block.lines.joinToString("\n"), codeBg, linkColor),
+                        rememberInline(block.lines.joinToString("\n"), codeBg, linkColor),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = 10.dp),
@@ -245,7 +253,7 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier) {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                inline(item, codeBg, linkColor),
+                                rememberInline(item, codeBg, linkColor),
                                 style = MaterialTheme.typography.bodyLarge,
                             )
                         }
@@ -347,7 +355,7 @@ private fun MdTable(
             ) {
                 (0 until cols).forEach { c ->
                     Text(
-                        inline(table.header.getOrElse(c) { "" }, codeBg, linkColor),
+                        rememberInline(table.header.getOrElse(c) { "" }, codeBg, linkColor),
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
                         modifier = (if (wide) Modifier.width(colWidth) else Modifier.weight(1f)).padding(end = 6.dp),
@@ -359,7 +367,7 @@ private fun MdTable(
                 Row((if (wide) Modifier else Modifier.fillMaxWidth()).padding(horizontal = 10.dp, vertical = 8.dp)) {
                     (0 until cols).forEach { c ->
                         Text(
-                            inline(r.getOrElse(c) { "" }, codeBg, linkColor),
+                            rememberInline(r.getOrElse(c) { "" }, codeBg, linkColor),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = (if (wide) Modifier.width(colWidth) else Modifier.weight(1f)).padding(end = 6.dp),
                         )

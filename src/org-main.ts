@@ -8,7 +8,7 @@
 // 外发永远人工点（它不碰飞书 / 上线 / 合主干，派出去的任务照常逐条审批）。
 // 派发 / 追加记进 data/roles/main-requests.jsonl（同角色主会话一份台账，多一个 userMsgId）：role-main.ts 的 sweepRequests
 // 按命令终态写 reported，assistant.ts 把它投影成主对话里的结论，orgMainOutgoing 在下一句话前告诉 org-main。
-import { readFileSync } from "fs";
+import { readFileSync, realpathSync } from "fs";
 import { basename, join } from "path";
 import { DATA, ROOT, cfg, fmt, log } from "./util.ts";
 import { addTask, defaultDispatchPermission, dispatchEngine, loadTasks, removeTask, updateTask, type WorkTask } from "./dispatch.ts";
@@ -19,6 +19,7 @@ import type { SessionInput, SessionMutationResult } from "./kernel/sessions/cont
 import type { AssistantMsg, RoleBrief } from "./assistant.ts";
 import { registerAgentTool, loadAgentTools, type ToolCaller } from "./agent-tool-registry.ts";
 import { wrapRoleContext } from "./role-context.ts";
+import { formatShareContextLines, hasShareContextEnvelope, wrapShareContext } from "./share-envelope.ts";
 import { DEDUPE_MS, MainError, appendLedger, grantAgentTools, guard, isWorkTask, newRequestId, readLedger, reportsBlock, serial, taskStatus, unreadReports, type MainRequest } from "./agent-mcp.ts";
 import { assistantName } from "./assistant-name.ts";
 import { isRoomsLabEnabled } from "./labs.ts";
@@ -104,10 +105,15 @@ const realDeps: OrgMainDeps = {
   images: async (m) => (await import("./assistant.ts")).loadAssistantImages(m),
   uploads: async (m) => (await import("./assistant.ts")).loadAssistantUploads(m),
   addDirectory: async (taskId, dir) => {
-    const granted = new Set(new SessionRepository(DATA).getByTaskId(taskId)?.extraDirs ?? []);
-    if (granted.has(dir)) return;
+    let realDir = dir;
+    try { realDir = realpathSync(dir); } catch { /* 兜底原路径 */ }
+    const session = new SessionRepository(DATA).getByTaskId(taskId);
+    const granted = new Set(session?.extraDirs ?? []);
+    if (granted.has(dir) || granted.has(realDir)) return;
+    const { PROVIDER_CAPABILITIES } = await import("./kernel/sessions/runner-consumer.ts");
+    if (session && !PROVIDER_CAPABILITIES[session.providerId].has("add-dir")) return;
     const { createSessionService } = await import("./session-service.ts");
-    await createSessionService(taskId, [...(cfg.architecture?.allowedRoots ?? []), dir]).addDirectory(taskId, dir);
+    await createSessionService(taskId, [...(cfg.architecture?.allowedRoots ?? []), realDir]).addDirectory(taskId, realDir);
   },
   dispatch: async (input) => (await import("./dispatch.ts")).dispatchTask({ ...input, ordinary: true }),
   send: async (taskId, input) => { const { createSessionService } = await import("./session-service.ts"); return createSessionService(taskId, cfg.architecture?.allowedRoots ?? []).send(taskId, input); },
@@ -243,15 +249,29 @@ const caller = (c: ToolCaller) => { if (c.kind !== "org-main" || c.mainTask.kind
 
 export async function listRolesTool(c: ToolCaller): Promise<unknown> {
   caller(c);
-  const now = Date.now();
   const hiddenTasks = hiddenRoomTaskIds(deps.root, isRoomsLabEnabled());
-  const tasks = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && !hiddenTasks.has(t.id));
+  // 只附带当前在办任务（历史 7 天任务走 list_tasks），并省去空字段，避免角色多时 JSON 超过 CLI 工具输出阈值溢写到文件而多耗一整轮推理
+  const tasks = deps.tasks().filter((t) => isActivity(t) && t.status === "running" && !hiddenTasks.has(t.id));
   const roles = await deps.roles();
-  return { roles: await Promise.all(roles.map(async (r) => ({
-    ...r,
-    consultable: await deps.consultable(r.id).catch(() => false),
-    tasks: await Promise.all(tasks.filter((t) => t.roleId === r.id).slice(-5).reverse().map(async (t) => ({ id: t.id, title: oneLine(t.title || t.task, 80), status: await statusOf(t) }))),
-  }))) };
+  return { roles: await Promise.all(roles.map(async (r) => {
+    const activeTasks = await Promise.all(
+      tasks.filter((t) => t.roleId === r.id).slice(-5).reverse().map(async (t) => ({
+        id: t.id,
+        title: oneLine(t.title || t.task, 80),
+        status: await statusOf(t),
+      })),
+    );
+    const out: Record<string, unknown> = { id: r.id, name: r.name };
+    if (r.type) out.type = r.type;
+    if (r.origin) out.origin = r.origin;
+    if (r.primaryProject) out.primaryProject = r.primaryProject;
+    if (r.projects?.length) out.projects = r.projects;
+    if (r.dir) out.dir = r.dir;
+    if (r.description) out.description = oneLine(r.description, 160);
+    out.consultable = await deps.consultable(r.id).catch(() => false);
+    if (activeTasks.length) out.tasks = activeTasks;
+    return out;
+  })) };
 }
 
 export async function listTasksTool(c: ToolCaller, role?: unknown): Promise<unknown> {
@@ -262,6 +282,9 @@ export async function listTasksTool(c: ToolCaller, role?: unknown): Promise<unkn
   const list = deps.tasks().filter((t) => isActivity(t) && recent(t, now) && !hiddenTasks.has(t.id) && (!r || t.roleId === r.id) && !deps.archived(t)).slice(-25).reverse();
   return { tasks: await Promise.all(list.map(async (t) => ({
     task_id: t.id, title: oneLine(t.title || t.task, 80), role: t.roleId || "", role_name: t.roleName || "", project: t.project, branch: t.branch || "", status: await statusOf(t), started_at: t.startedAt,
+    ...(t.launchAcceptedAt ? { last_turn_at: t.launchAcceptedAt } : {}),
+    ...(t.endedAt ? { ended_at: t.endedAt } : {}),
+    ...(t.shiftJobId ? { shift_job_id: t.shiftJobId } : {}),
   }))) };
 }
 
@@ -359,7 +382,15 @@ export async function dispatchTaskTool(c: ToolCaller, args: Record<string, unkno
         provider: optStr(args.engine) as "claude" | "codex" | "agy" | undefined,
         model: optStr(args.model), effort: optStr(args.effort),
       };
-      task = await deps.dispatch({ dir: role.dir, prompt: text, role: role.id, ...engine, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
+      let dispatchPrompt = text;
+      if (threadId && !hasShareContextEnvelope(text)) {
+        try {
+          const { listSharesForContext } = await import("./share.ts");
+          const threadShares = listSharesForContext({ threadId, roleId: role.id });
+          if (threadShares.length) dispatchPrompt = wrapShareContext(threadShares) + text;
+        } catch { /* best-effort */ }
+      }
+      task = await deps.dispatch({ dir: role.dir, prompt: dispatchPrompt, role: role.id, ...engine, ...(images.length ? { images } : {}), ...(uploads ? { uploadScope: uploads.scope } : {}), mainRequestId: id, modelInput: isModelWritten(text, user) });
     } catch (e) {
       const msg = `没派出去（${role.name}）：${String((e as Error)?.message || e).slice(0, 300)}`;
       // 工具报错它当场就知道了：台账同时记成已读，不在下一句话里再说一遍
@@ -405,7 +436,18 @@ export async function followTaskTool(c: ToolCaller, args: Record<string, unknown
     } catch (e) { throw fail(String((e as Error)?.message || e).slice(0, 300)); }
     try {
       if (uploads?.files.length) await deps.addDirectory?.(t.id, uploads.dir);
-      const outText = uploads?.files.length && !text.includes(uploads.dir) ? text + uploadTrailer(uploads.files) : text;
+      let outText = uploads?.files.length && !text.includes(uploads.dir) ? text + uploadTrailer(uploads.files) : text;
+      if (!/^\/\S/.test(outText.trim()) && !hasShareContextEnvelope(outText)) {
+        try {
+          const { listSharesForContext } = await import("./share.ts");
+          const taskShares = listSharesForContext({
+            taskIds: [t.id],
+            ...(threadId ? { threadId } : {}),
+            ...(t.roleId ? { roleId: t.roleId } : {}),
+          });
+          if (taskShares.length) outText = wrapShareContext(taskShares) + outText;
+        } catch { /* best-effort */ }
+      }
       const r = await deps.send(t.id, { text: outText, images, clientMutationId: mutationId, solo: true });
       return { task_id: t.id, queued: !!r?.queued, note: r?.queued ? "对方在忙，已排队，这一轮结束就发出。结论会直接显示给用户，不要轮询。" : "已发送。结论会直接显示给用户，不要轮询。" };
     } catch (e: any) {
@@ -481,7 +523,12 @@ async function buildThreadHints(root: string, user: AssistantMsg | undefined, na
       const firstUser = members.find((m) => m.role === "user")?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
       const lastReply = [...members].reverse().find((m) => m.role === "assistant" && !m.error && m.text)?.text.replace(/\s+/g, " ").trim().slice(0, 260) || "";
       const taskIds = [...new Set(members.map((m) => m.dispatch?.taskId).filter(Boolean) as string[])];
-      if (!firstUser && !lastReply && !taskIds.length) return { inline: "", context: "" };
+      let threadShares: Awaited<ReturnType<typeof import("./share.ts").listSharesForContext>> = [];
+      try {
+        const { listSharesForContext } = await import("./share.ts");
+        threadShares = listSharesForContext({ threadId: targetRoot, taskIds });
+      } catch { /* best-effort */ }
+      if (!firstUser && !lastReply && !taskIds.length && !threadShares.length) return { inline: "", context: "" };
       const lines = [
         `【当前消息在续事项卡片 thread_id=${targetRoot}】`,
         ...(firstUser ? [`- 该卡首问：${firstUser}`] : []),
@@ -489,6 +536,10 @@ async function buildThreadHints(root: string, user: AssistantMsg | undefined, na
           ? ["该卡最近的对话（仅供上下文）：", ...members.filter((m) => m.text.trim()).slice(-10).map(cardHistoryLine)]
           : lastReply ? [`- 该卡最近回复：${lastReply}`] : []),
         `- 已关联任务：${taskIds.length ? taskIds.join("、") : "尚无（本轮若拍板开工请调 dispatch_task，会自动归入此卡）"}`,
+        ...(threadShares.length ? [
+          "- 已发布 HTML 分享（修改时默认复用原链接：优先 follow_task 原任务或调用 publish_share 传对应 share_id 原地更新，保持权限与访问码不变；仅明确要求「另出一版 / 保留旧版」才新建）：",
+          ...formatShareContextLines(threadShares).map((l) => `  ${l}`),
+        ] : []),
       ];
       return { inline: `${lines.join("\n")}\n\n`, context: "", memberIds };
     }
@@ -508,11 +559,17 @@ async function buildThreadHints(root: string, user: AssistantMsg | undefined, na
       if (m.dispatch?.taskId) c.tasks.add(m.dispatch.taskId);
       if ((m.ts || "") > c.lastTs) c.lastTs = m.ts;
     }
+    let listSharesForContextFn: ((opts: { threadId?: string; taskIds?: readonly string[]; limit?: number }) => { shareId: string; revision: number }[]) | null = null;
+    try { listSharesForContextFn = (await import("./share.ts")).listSharesForContext; } catch { /* best-effort */ }
     const rows = [...cards.entries()]
       .filter(([, c]) => !!c.firstUser)
       .sort((a, b) => b[1].lastTs.localeCompare(a[1].lastTs))
       .slice(0, 6)
-      .map(([tid, c]) => `- thread_id=${tid}${c.tasks.size ? ` | 任务:${[...c.tasks].join(",")}` : ""} | 首问:${c.firstUser}${c.lastReply ? ` | 最近:${c.lastReply}` : ""}`);
+      .map(([tid, c]) => {
+        const cardShares = listSharesForContextFn ? listSharesForContextFn({ threadId: tid, taskIds: [...c.tasks], limit: 2 }) : [];
+        const shareHint = cardShares.length ? ` | 分享:${cardShares.map((s) => `${s.shareId}(v${s.revision})`).join(",")}` : "";
+        return `- thread_id=${tid}${c.tasks.size ? ` | 任务:${[...c.tasks].join(",")}` : ""}${shareHint} | 首问:${c.firstUser}${c.lastReply ? ` | 最近:${c.lastReply}` : ""}`;
+      });
     if (!rows.length) return { inline: "", context: "" };
     return {
       inline: "",
@@ -549,10 +606,10 @@ export async function orgMainOutgoing(t: WorkTask, text: string, state: { native
 // ---- 登记（模块加载时；/mcp/agent 的 tools/list、tools/call 读注册表） ----
 const RO = { readOnlyHint: true };
 registerAgentTool({ name: "list_roles", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: {}, additionalProperties: false },
-  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述，以及每个角色在办和最近 7 天的任务（id、标题、状态）。派活、追加之前先调它，role 只能用这里的 id。",
+  description: "列出在岗的角色：id、名字、类型（project = 项目 Owner / 专家，lead = 职能负责人，origin=domain = 领域角色）、主项目、项目、目录、描述，以及每个角色当前在办的任务（id、标题、状态；查历史任务调 list_tasks）。派活、追加之前先调它，role 只能用这里的 id。",
   handler: (c) => listRolesTool(c) });
 registerAgentTool({ name: "list_tasks", kinds: ["org-main"], annotations: RO, inputSchema: { type: "object", properties: { role: { type: "string", description: "只看这个角色的（list_roles 里的 id）；不填看全部" } }, additionalProperties: false },
-  description: "列出最近的任务（在办和最近 7 天，新的在前）：task_id、标题、角色、项目、分支、状态（进行中 / 等用户批准 / 空闲 / 流水线状态…）。用户说「刚才那个」「那个任务」时先调它找 task_id。",
+  description: "列出最近的任务（在办和最近 7 天，新的在前）：task_id、标题、角色、项目、分支、状态（进行中 / 等用户批准 / 空闲 / 流水线状态…）、started_at 及最近轮次时间 last_turn_at / ended_at（可区分定时初轮与后续人工追问轮）。用户说「刚才那个」「那个任务」时先调它找 task_id。",
   handler: (c, a) => listTasksTool(c, a.role) });
 registerAgentTool({ name: "propose_role", kinds: ["org-main"],
   inputSchema: { type: "object", properties: {
@@ -580,5 +637,5 @@ registerAgentTool({ name: "follow_task", kinds: ["org-main"],
     message: { type: "string", description: "追加给它的话，上限 16000 字" },
     verbatim: { type: "boolean", description: "true = 把用户这一轮的原话一字不改转过去，message 可省略" },
   }, required: ["task_id"], additionalProperties: false },
-  description: "把一句话追加到已有任务（用户明确在说那个任务：「刚才那个再加个测试」）。对方在忙就排队；流水线任务从「修改」重新走，已上线的不能再改（开新任务）。立刻返回，结论直接显示给用户，不要轮询。",
+  description: "把一句话追加到已有任务（用户明确在说那个任务：「刚才那个再加个测试」「改一下刚才的 HTML 页面」）。对方在忙就排队；流水线任务从「修改」重新走，已上线的不能再改（开新任务）。立刻返回，结论直接显示给用户，不要轮询。",
   handler: (c, a) => followTaskTool(c, a) });

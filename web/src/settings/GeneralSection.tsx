@@ -1,5 +1,6 @@
 // 通用：称呼与时区（控制面字段）+ 语言 + 外观模式与皮肤（实色工作台色板 + 跟随系统明暗 + 自定义图片皮肤）。
 import { useEffect, useRef, useState } from "preact/hooks";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
@@ -177,6 +178,7 @@ function Skins() {
 
 function Language() {
   const [pref, setPref] = useState<LangPref>(readLangPref()), [busy, setBusy] = useState(false);
+  const remote = isRemoteSession();
   return <>
     <div class="nx-set-inline" data-field="/lang">
       <label class="nx-field-inline" for="nx-set-lang">{t("界面语言")}</label>
@@ -192,7 +194,7 @@ function Language() {
       <button type="button" class="nx-btn sm" data-act="settings-open-onboarding" onClick={() => navigate({ tab: "roles", item: "onboarding" })}>
         {t("安装 CLI / 导入历史项目记忆…")}
       </button>
-      <span class="nx-dim">{t("扫描 ~/.claude、~/.codex、~/.gemini/antigravity-cli 的历史会话并按项目建角沉淀")}</span>
+      <span class="nx-dim">{remote ? t("扫描远端主机上的 ~/.claude、~/.codex、~/.gemini/antigravity-cli 历史会话并按项目建角沉淀") : t("扫描 ~/.claude、~/.codex、~/.gemini/antigravity-cli 的历史会话并按项目建角沉淀")}</span>
     </div>
   </>;
 }

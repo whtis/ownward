@@ -1,5 +1,9 @@
 package ai.ownward.app.ui
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,13 +54,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.ownward.app.data.AssistantUpload
+import ai.ownward.app.data.ImageEncoder
+import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.RoleDetailResponse
 import ai.ownward.app.data.RoleSessionItem
 import ai.ownward.app.data.RoleSessionsResponse
+import ai.ownward.app.data.UploadLimits
+import ai.ownward.app.data.UploadReader
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -80,9 +91,68 @@ fun RoleHubScreen(
     var showArchived by rememberSaveable { mutableStateOf(false) }
     var sendCont by rememberSaveable { mutableStateOf(true) }
     var input by rememberSaveable { mutableStateOf("") }
+    var pendingImages by remember(roleId) { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
+    var uploadScope by remember(roleId) { mutableStateOf<String?>(null) }
+    var pendingUploads by remember(roleId) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
+    var uploadingCount by remember(roleId) { mutableStateOf(0) }
     var sending by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(ImageEncoder.MAX_IMAGES),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val encoded = uris.mapNotNull { uri -> ImageEncoder.fromUri(context, uri)?.let { uri to it } }
+            pendingImages = (pendingImages + encoded).take(ImageEncoder.MAX_IMAGES)
+            if (encoded.size < uris.size) {
+                snackbar.showSnackbar(tr("部分图片读取失败或超过 5MB", "Some images could not be read or exceed 5 MB"))
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val activeScope = uploadScope ?: UploadLimits.newDraftScope().also { uploadScope = it }
+            uploadingCount += uris.size
+            try {
+                for (uri in uris) {
+                    try {
+                        val existingBytes = pendingUploads.sumOf { it.bytes }
+                        when (val read = UploadReader.fromUri(context, uri, pendingUploads.size, existingBytes)) {
+                            is ReadUploadResult.Error -> snackbar.showSnackbar(read.message)
+                            is ReadUploadResult.Ok -> {
+                                val res = client.uploadFile(activeScope, read.name, read.bytes)
+                                pendingUploads = pendingUploads.filterNot { it.name == res.name } + AssistantUpload(res.name, res.bytes)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        snackbar.showSnackbar(e.message ?: tr("附件上传失败", "Attachment upload failed"))
+                    } finally {
+                        uploadingCount = (uploadingCount - 1).coerceAtLeast(0)
+                    }
+                }
+            } catch (e: CancellationException) {
+                uploadingCount = 0
+                throw e
+            }
+        }
+    }
+
+    fun removeUpload(fileName: String) {
+        val sc = uploadScope ?: return
+        scope.launch {
+            runCatching { client.removeUpload(sc, fileName) }
+                .onSuccess { pendingUploads = pendingUploads.filterNot { it.name == fileName } }
+                .onFailure { snackbar.showSnackbar(it.message ?: tr("移除失败", "Failed to remove")) }
+        }
+    }
 
     suspend fun load() = coroutineScope {
         loading = true
@@ -127,22 +197,39 @@ fun RoleHubScreen(
 
     fun submit() {
         val trimmed = input.trim()
-        if (trimmed.isEmpty() || sending) return
+        val imgs = pendingImages.map { it.second }
+        val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
+        if ((trimmed.isEmpty() && imgs.isEmpty() && sc == null) || sending || uploadingCount > 0) return
+        if (!effectiveCont && trimmed.isEmpty()) {
+            scope.launch {
+                snackbar.showSnackbar(
+                    if (sc != null) tr("光有附件不知道要办什么：说一句话再发", "Add a short note with the files before sending")
+                    else tr("光有图不知道要办什么：说一句话再发", "Add a short note with the image before sending"),
+                )
+            }
+            return
+        }
         sending = true
         scope.launch {
             try {
                 if (effectiveCont && continuable != null) {
-                    val r = client.devSend(continuable.id, trimmed)
+                    val r = client.devSend(continuable.id, trimmed, images = imgs, uploadScope = sc)
                     if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
                     else {
                         input = ""
+                        pendingImages = emptyList()
+                        pendingUploads = emptyList()
+                        uploadScope = null
                         onOpenTask(continuable.id)
                     }
                 } else {
-                    val r = client.assistantDispatchRole(roleId, trimmed)
+                    val r = client.assistantDispatchRole(roleId, trimmed, images = imgs, uploadScope = sc)
                     if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没派出去", "Not dispatched") })
                     else {
                         input = ""
+                        pendingImages = emptyList()
+                        pendingUploads = emptyList()
+                        uploadScope = null
                         val tid = r.taskId.orEmpty()
                         if (tid.isNotEmpty()) onOpenTask(tid) else load()
                     }
@@ -219,14 +306,18 @@ fun RoleHubScreen(
                 OwnwardComposer(
                     input = input,
                     onInput = { input = it },
-                    pendingImages = emptyList(),
-                    onRemoveImage = {},
-                    onPickImages = null,
+                    pendingImages = pendingImages,
+                    onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
+                    onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     canSend = !sending,
                     busy = sending,
                     placeholder = if (effectiveCont) tr("继续在当前会话跟 $roleName 说…", "Continue chatting with $roleName…")
                     else tr("派新事项给 $roleName…", "Dispatch new work to $roleName…"),
                     onSend = ::submit,
+                    pendingUploads = pendingUploads,
+                    uploadingCount = uploadingCount,
+                    onRemoveUpload = ::removeUpload,
+                    onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                 )
             }
         },

@@ -1,0 +1,1136 @@
+import Cocoa
+import Foundation
+import Network
+import Security
+import WebKit
+
+// MARK: - 连接模式与服务器档案（底层预留多主机列表，MVP 聚焦本机 ↔ 远程主机）
+
+enum ConnectionMode: String, Codable, Equatable, Sendable {
+    case local
+    case remote
+}
+
+struct ServerProfile: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    var name: String
+    var urlString: String
+    var lastConnectedAt: TimeInterval?
+
+    var url: URL? { URL(string: urlString) }
+
+    var hostDisplay: String {
+        guard let u = url, let host = u.host, !host.isEmpty else { return urlString }
+        if let port = u.port {
+            let isDefault = (u.scheme == "https" && port == 443) || (u.scheme == "http" && port == 80)
+            if !isDefault { return "\(host):\(port)" }
+        }
+        return host
+    }
+
+    var displayLabel: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? hostDisplay : trimmed
+    }
+}
+
+struct ConnectionEndpointSnapshot: Sendable, Equatable {
+    let mode: ConnectionMode
+    let baseURL: URL
+    let token: String?
+    let clientId: String
+    let clientLabel: String
+    let serverLabel: String
+    let profileId: String?
+
+    var isRemote: Bool { mode == .remote }
+    func url(_ path: String) -> URL {
+        URL(string: baseURL.absoluteString + (path.hasPrefix("/") ? path : "/" + path)) ?? baseURL
+    }
+}
+
+struct SessionHandshake: Equatable, Sendable {
+    let hostName: String
+    let version: String
+    let build: String
+    let assistantName: String
+    let authRequired: Bool
+    let cookieCount: Int
+}
+
+enum ConnectionError: LocalizedError, Equatable {
+    case emptyURL
+    case invalidURL(String)
+    case localInstallationRequired
+    case atsRequiresHTTPS(isTailscaleCGNAT: Bool)
+    case unauthorized(String)
+    case rateLimited(String)
+    case incompatibleServer(String)
+    case network(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyURL:
+            return "请输入远程 Ownward 主机地址"
+        case .invalidURL(let msg):
+            return msg
+        case .localInstallationRequired:
+            return "请先在本机完成 Ownward 安装并启动，之后再切换连接远程主机。"
+        case .atsRequiresHTTPS(let isTailscale):
+            if isTailscale {
+                return "macOS 安全策略禁止对 Tailscale IP（100.x）使用明文 HTTP。请在主机上开启 Tailscale Serve / HTTPS（例如 https://<主机名>.ts.net），或改用局域网 IP（192.168.x.x）。"
+            }
+            return "macOS 安全策略（ATS）要求远程地址使用 https://（仅局域网 IP 与 .local 支持 http://）。请通过 Tailscale Serve、Cloudflare Tunnel 或 Nginx 配置 HTTPS。"
+        case .unauthorized(let msg):
+            return msg
+        case .rateLimited(let msg):
+            return msg
+        case .incompatibleServer(let msg):
+            return msg
+        case .network(let msg):
+            return msg
+        }
+    }
+
+    var isAuthOrRateLimit: Bool {
+        switch self {
+        case .unauthorized, .rateLimited: return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - 凭证存储协议（Keychain 实现 + 单测可注入内存桩）
+
+protocol TokenStore: AnyObject {
+    func loadToken(for account: String) -> String?
+    func saveToken(_ token: String, for account: String) throws
+    func deleteToken(for account: String)
+}
+
+final class KeychainTokenStore: TokenStore {
+    private let service: String
+
+    init(service: String = "ai.ownward.desktop.token") {
+        self.service = service
+    }
+
+    func loadToken(for account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
+    }
+
+    func saveToken(_ token: String, for account: String) throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            deleteToken(for: account)
+            return
+        }
+        guard let data = trimmed.data(using: .utf8) else { return }
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attrs as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            for (k, v) in attrs { addQuery[k] = v }
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus != errSecSuccess {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus), userInfo: [
+                    NSLocalizedDescriptionKey: "写入钥匙串失败（OSStatus \(addStatus)）",
+                ])
+            }
+            return
+        }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus), userInfo: [
+            NSLocalizedDescriptionKey: "更新钥匙串失败（OSStatus \(updateStatus)）",
+        ])
+    }
+
+    func deleteToken(for account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+// MARK: - 纯逻辑校验与路由判断（供 ConnectionLogic 单测直接覆盖）
+
+enum ConnectionLogic {
+    private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+
+    static func parseIPv4Octets(_ host: String) -> [Int]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [Int] = []
+        for p in parts {
+            guard !p.isEmpty, p.allSatisfy(\.isNumber), let n = Int(p), (0...255).contains(n) else { return nil }
+            octets.append(n)
+        }
+        return octets
+    }
+
+    static func isLoopbackHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        if loopbackHosts.contains(h) { return true }
+        if let octets = parseIPv4Octets(h), octets[0] == 127 { return true }
+        return false
+    }
+
+    static func isPrivateLANHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        if isLoopbackHost(h) { return true }
+        if h.hasSuffix(".local") { return true }
+        if let o = parseIPv4Octets(h) {
+            if o[0] == 10 { return true }
+            if o[0] == 172 && (16...31).contains(o[1]) { return true }
+            if o[0] == 192 && o[1] == 168 { return true }
+            if o[0] == 169 && o[1] == 254 { return true }
+        }
+        return false
+    }
+
+    /// Tailscale CGNAT 网段 100.64.0.0/10（NSAllowsLocalNetworking 不放行该网段的明文 HTTP）
+    static func isTailscaleCGNATIPv4(_ host: String) -> Bool {
+        guard let o = parseIPv4Octets(host) else { return false }
+        return o[0] == 100 && (64...127).contains(o[1])
+    }
+
+    /// 遵循推荐策略（ATS 严格模式：仅本机/局域网/.local 放行 HTTP，其余远程地址必须 HTTPS）
+    static func isATSBlockedPlainHTTP(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "http" else { return false }
+        guard let host = url.host, !host.isEmpty else { return true }
+        return !isPrivateLANHost(host)
+    }
+
+    static func isLoopbackURL(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return isLoopbackHost(host)
+    }
+
+    static func isLocalDaemonURL(_ url: URL, servicePort: Int) -> Bool {
+        guard url.scheme?.lowercased() == "http", isLoopbackURL(url) else { return false }
+        return (url.port ?? 80) == servicePort
+    }
+
+    static func normalizeServerURL(_ raw: String, enforceATS: Bool = true) -> Result<URL, ConnectionError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.emptyURL) }
+
+        let candidate: String
+        if trimmed.contains("://") {
+            candidate = trimmed
+        } else {
+            // 未写协议时：明显属于本机/局域网/.local 默认 http://，其余远程域名/公网地址默认 https://
+            let hostProbe = trimmed.split(separator: "/", maxSplits: 1).first.map(String.init) ?? trimmed
+            let hostOnly: String
+            if hostProbe.hasPrefix("["), let end = hostProbe.firstIndex(of: "]") {
+                hostOnly = String(hostProbe[hostProbe.index(after: hostProbe.startIndex)..<end])
+            } else {
+                hostOnly = hostProbe.split(separator: ":", maxSplits: 1).first.map(String.init) ?? hostProbe
+            }
+            candidate = (isPrivateLANHost(hostOnly) ? "http://" : "https://") + trimmed
+        }
+
+        guard var comps = URLComponents(string: candidate),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty else {
+            return .failure(.invalidURL("服务器地址格式无效，请输入完整地址（例如 https://ownward.example.ts.net）"))
+        }
+        guard scheme == "http" || scheme == "https" else {
+            return .failure(.invalidURL("仅支持 https:// 或局域网 http:// 地址"))
+        }
+        if comps.user != nil || comps.password != nil {
+            return .failure(.invalidURL("请不要在 URL 中嵌入账号或令牌，令牌请填写在下方独立输入框"))
+        }
+        if let q = comps.query, !q.isEmpty {
+            return .failure(.invalidURL("服务器地址不能包含查询参数（不要把 ?token= 拼在地址里）"))
+        }
+        comps.scheme = scheme
+        comps.fragment = nil
+        comps.query = nil
+        // 仅保留根地址（去掉末尾 /）
+        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !cleanPath.isEmpty {
+            return .failure(.invalidURL("请填写 Ownward 根地址（不要附加子路径 /\(cleanPath)）"))
+        }
+        comps.path = ""
+        guard let normalized = comps.url else {
+            return .failure(.invalidURL("无法解析服务器地址"))
+        }
+        if enforceATS && isATSBlockedPlainHTTP(normalized) {
+            return .failure(.atsRequiresHTTPS(isTailscaleCGNAT: isTailscaleCGNATIPv4(host)))
+        }
+        return .success(normalized)
+    }
+
+    static func sameOrigin(_ u: URL, _ base: URL) -> Bool {
+        func port(_ x: URL) -> Int { x.port ?? (x.scheme?.lowercased() == "https" ? 443 : 80) }
+        guard u.scheme?.lowercased() == base.scheme?.lowercased(), port(u) == port(base) else { return false }
+        let a = (u.host ?? "").lowercased(), b = (base.host ?? "").lowercased()
+        if a == b { return true }
+        return isLoopbackHost(a) && isLoopbackHost(b)
+    }
+
+    /// 远程模式门禁：至少在本机已安装 Ownward（且未处于安装/启动进行中）之后，才允许连接远程主机；
+    /// 仅 CLI 显式传 --url（调试或自动化验证）直接放行。
+    static func canAllowRemoteConnection(
+        hasCLIURL: Bool,
+        hasLocalInstallation: Bool,
+        isLocalSetupInProgress: Bool
+    ) -> Bool {
+        if hasCLIURL { return true }
+        return hasLocalInstallation && !isLocalSetupInProgress
+    }
+
+    /// 多台 Mac 在线时按 notifyTargetClientIds 与本机通知开关决定是否弹窗
+    static func shouldDisplayDesktopNotification(
+        payloadTargetIds: [String]?,
+        localClientId: String,
+        localNotificationsEnabled: Bool
+    ) -> Bool {
+        guard localNotificationsEnabled else { return false }
+        guard let targets = payloadTargetIds, !targets.isEmpty else { return true }
+        return !localClientId.isEmpty && targets.contains(localClientId)
+    }
+}
+
+// MARK: - 线程安全全局端点快照（供非 MainActor 后台 SSE 与 Config.base 读取）
+
+final class ConnectionEndpointBox: @unchecked Sendable {
+    static let shared = ConnectionEndpointBox()
+    private let lock = NSLock()
+    private var snapshot: ConnectionEndpointSnapshot?
+
+    func current() -> ConnectionEndpointSnapshot {
+        lock.lock()
+        let existing = snapshot
+        lock.unlock()
+        if let existing { return existing }
+        return ConnectionEndpointSnapshot(
+            mode: .local,
+            baseURL: URL(string: "http://127.0.0.1:\(Config.servicePort)") ?? URL(string: "http://127.0.0.1:4517")!,
+            token: nil,
+            clientId: "",
+            clientLabel: ProcessInfo.processInfo.hostName,
+            serverLabel: "本机",
+            profileId: nil
+        )
+    }
+
+    func update(_ next: ConnectionEndpointSnapshot) {
+        lock.lock()
+        snapshot = next
+        lock.unlock()
+    }
+}
+
+// MARK: - 本机 LaunchAgent 生命周期控制（切远程自动停服务不删数据，切回本机取消待停并由 bootstrap 自动拉起）
+
+protocol LocalServiceControlling: AnyObject, Sendable {
+    func stopLocalServicesIfInstalled()
+    func cancelPendingStop()
+    func waitUntilIdle()
+}
+
+final class LocalServiceController: LocalServiceControlling, @unchecked Sendable {
+    static let shared = LocalServiceController()
+
+    struct LaunchdConfig: Sendable {
+        let domain: String
+        let daemonLabel: String
+        let runnerLabel: String
+        let daemonPlist: String
+        let runnerPlist: String
+    }
+
+    private let queue = DispatchQueue(label: "ai.ownward.desktop.local-service")
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    static func currentLaunchdConfig(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        uid: uid_t = getuid()
+    ) -> LaunchdConfig {
+        let home = env["HOME"] ?? NSHomeDirectory()
+        let daemonLabel = env["OWNWARD_DAEMON_LABEL"] ?? "ai.ownward.v4.daemon"
+        let runnerLabel = env["OWNWARD_RUNNER_LABEL"] ?? "ai.ownward.v4.runner"
+        let agents = URL(fileURLWithPath: home).appendingPathComponent("Library/LaunchAgents")
+        return LaunchdConfig(
+            domain: "gui/\(uid)",
+            daemonLabel: daemonLabel,
+            runnerLabel: runnerLabel,
+            daemonPlist: agents.appendingPathComponent("\(daemonLabel).plist").path,
+            runnerPlist: agents.appendingPathComponent("\(runnerLabel).plist").path
+        )
+    }
+
+    @discardableResult
+    private func bumpGeneration() -> UInt64 {
+        lock.lock()
+        generation &+= 1
+        let next = generation
+        lock.unlock()
+        return next
+    }
+
+    private func isCurrent(_ g: UInt64) -> Bool {
+        lock.lock()
+        let cur = generation
+        lock.unlock()
+        return cur == g
+    }
+
+    /// 切到远程模式后：禁用并停止本机 daemon 与 runner（保留 plist 与所有数据，重启 Mac 后也不会后台空转）
+    func stopLocalServicesIfInstalled() {
+        let gen = bumpGeneration()
+        queue.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
+            let cfg = Self.currentLaunchdConfig()
+            let fm = FileManager.default
+            // 先停 daemon 再停 runner，避免 daemon 在 runner 退出瞬间误判降级
+            for (label, plist) in [(cfg.daemonLabel, cfg.daemonPlist), (cfg.runnerLabel, cfg.runnerPlist)] {
+                guard self.isCurrent(gen) else { return }
+                guard fm.fileExists(atPath: plist) else { continue }
+                let target = "\(cfg.domain)/\(label)"
+                Self.runLaunchctl(["disable", target])
+                Self.runLaunchctl(["bootout", target])
+            }
+        }
+    }
+
+    /// 切回本机模式时立即取消尚未执行的停止动作
+    func cancelPendingStop() {
+        _ = bumpGeneration()
+    }
+
+    /// 等待当前串行队列中的停止动作收尾，避免与 bootstrap.sh 并发竞争 launchd
+    func waitUntilIdle() {
+        queue.sync {}
+    }
+
+    @discardableResult
+    private static func runLaunchctl(_ arguments: [String]) -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+}
+
+// MARK: - 连接状态总控（主线程管理配置与 Cookie，锁保护只读快照供后台 SSE 线程读取）
+
+@MainActor
+final class ConnectionManager {
+    static let shared = ConnectionManager(publishGlobal: true)
+
+    static let stateChanged = Notification.Name("OwnwardConnectionStateChanged")
+    static let authStateChanged = Notification.Name("OwnwardConnectionAuthStateChanged")
+    static let networkRecovered = Notification.Name("OwnwardConnectionNetworkRecovered")
+
+    enum AuthState: Equatable {
+        case ok
+        case expired(String)
+        case rateLimited(String)
+    }
+
+    private enum Keys {
+        static let mode = "connectionMode"
+        static let profiles = "remoteProfilesJSON"
+        static let activeProfileId = "activeRemoteProfileId"
+        static let clientId = "clientInstanceId"
+        static let localNotifyEnabled = "localNotificationsEnabled"
+        static let legacyURL = "url"
+        static let legacyToken = "token"
+    }
+
+    private let defaults: UserDefaults
+    private let tokenStore: TokenStore
+    private let localInstallationCheck: @MainActor () -> Bool
+    private let localSetupInProgressCheck: @MainActor () -> Bool
+    private let localServiceController: LocalServiceControlling
+    private let servicePort: Int
+    private let cliURL: URL?
+    private let cliToken: String?
+    private let isSnapshot: Bool
+    private let publishGlobal: Bool
+
+    private let snapshotLock = NSLock()
+    private nonisolated(unsafe) var cachedSnapshot: ConnectionEndpointSnapshot
+
+    private(set) var persistedMode: ConnectionMode?
+    private(set) var profiles: [ServerProfile] = []
+    private(set) var activeProfileId: String?
+    private(set) var authState: AuthState = .ok {
+        didSet {
+            if oldValue != authState {
+                NotificationCenter.default.post(name: Self.authStateChanged, object: self)
+            }
+        }
+    }
+    /// 当前远程会话 Cookie 是否已同步进对应的 WKWebsiteDataStore
+    private var syncedCookieOrigins = Set<String>()
+
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "ai.ownward.desktop.netpath")
+    private var monitorStarted = false
+    private var lastPathSignature = ""
+    private var recoveryWorkItem: DispatchWorkItem?
+    private var workspaceObserversRegistered = false
+
+    let clientId: String
+    let clientLabel: String
+
+    init(
+        defaults: UserDefaults = .standard,
+        tokenStore: TokenStore = KeychainTokenStore(),
+        servicePort: Int = Config.servicePort,
+        cliURLString: String? = Config.arg("--url"),
+        cliToken: String? = Config.arg("--token") ?? ProcessInfo.processInfo.environment["OWNWARD_API_TOKEN"],
+        isSnapshot: Bool = Config.arg("--snapshot") != nil,
+        publishGlobal: Bool = false,
+        localInstallationCheck: (@MainActor () -> Bool)? = nil,
+        localSetupInProgressCheck: (@MainActor () -> Bool)? = nil,
+        localServiceController: LocalServiceControlling = LocalServiceController.shared
+    ) {
+        self.defaults = defaults
+        self.tokenStore = tokenStore
+        self.localInstallationCheck = localInstallationCheck ?? { ConnectionManager.hasLocalInstallationOnDisk() }
+        self.localSetupInProgressCheck = localSetupInProgressCheck ?? { DesktopSetup.shared.holdsWorkbench }
+        self.localServiceController = localServiceController
+        self.servicePort = servicePort
+        self.isSnapshot = isSnapshot
+        self.publishGlobal = publishGlobal
+        self.cliToken = cliToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? cliToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        if let rawCLI = cliURLString?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCLI.isEmpty {
+            let clean = rawCLI.hasSuffix("/") ? String(rawCLI.dropLast()) : rawCLI
+            self.cliURL = URL(string: clean)
+        } else {
+            self.cliURL = nil
+        }
+
+        if let existingId = defaults.string(forKey: Keys.clientId), !existingId.isEmpty {
+            self.clientId = existingId
+        } else {
+            let generated = "mac-\(UUID().uuidString.lowercased().prefix(12))"
+            defaults.set(generated, forKey: Keys.clientId)
+            self.clientId = generated
+        }
+        let host = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.clientLabel = (host?.isEmpty == false ? host! : ProcessInfo.processInfo.hostName)
+
+        let fallbackLocal = URL(string: "http://127.0.0.1:\(servicePort)")!
+        self.cachedSnapshot = ConnectionEndpointSnapshot(
+            mode: .local,
+            baseURL: fallbackLocal,
+            token: nil,
+            clientId: self.clientId,
+            clientLabel: self.clientLabel,
+            serverLabel: "本机",
+            profileId: nil
+        )
+
+        loadAndMigrateState()
+        refreshCachedSnapshot()
+    }
+
+    // MARK: - 持久化加载与旧 UserDefaults 迁移
+
+    private func loadAndMigrateState() {
+        if let data = defaults.data(forKey: Keys.profiles),
+           let decoded = try? JSONDecoder().decode([ServerProfile].self, from: data) {
+            profiles = decoded
+        }
+        activeProfileId = defaults.string(forKey: Keys.activeProfileId)
+        if let rawMode = defaults.string(forKey: Keys.mode), let m = ConnectionMode(rawValue: rawMode) {
+            persistedMode = m
+        }
+
+        // 旧配置平滑迁移：明文 UserDefaults("url"/"token") → ServerProfile + Keychain，并清除明文 token
+        let legacyURL = defaults.string(forKey: Keys.legacyURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyToken = defaults.string(forKey: Keys.legacyToken)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if persistedMode == nil, let rawURL = legacyURL, !rawURL.isEmpty {
+            let clean = rawURL.hasSuffix("/") ? String(rawURL.dropLast()) : rawURL
+            if let u = URL(string: clean) {
+                if ConnectionLogic.isLocalDaemonURL(u, servicePort: servicePort) {
+                    persistedMode = .local
+                    defaults.set(ConnectionMode.local.rawValue, forKey: Keys.mode)
+                } else {
+                    let profile = upsertProfileInMemory(url: u, name: nil)
+                    activeProfileId = profile.id
+                    persistedMode = .remote
+                    saveProfiles()
+                    defaults.set(profile.id, forKey: Keys.activeProfileId)
+                    defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
+                }
+            }
+        }
+
+        if let tok = legacyToken, !tok.isEmpty {
+            let targetAccount = activeProfileId ?? profiles.first?.id
+            if let account = targetAccount {
+                if tokenStore.loadToken(for: account) == nil {
+                    try? tokenStore.saveToken(tok, for: account)
+                }
+                defaults.removeObject(forKey: Keys.legacyToken)
+            }
+        }
+
+        // 若本机尚未完成 Ownward 安装，启动期统一收敛为本机模式以先完成安装（保留已迁移的远程档案与钥匙串凭证）
+        if cliURL == nil, persistedMode == .remote, !self.localInstallationCheck() {
+            persistedMode = .local
+            defaults.set(ConnectionMode.local.rawValue, forKey: Keys.mode)
+        }
+    }
+
+    private func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            defaults.set(data, forKey: Keys.profiles)
+        }
+    }
+
+    @discardableResult
+    private func upsertProfileInMemory(url: URL, name: String?) -> ServerProfile {
+        let normalized = url.absoluteString.hasSuffix("/") ? String(url.absoluteString.dropLast()) : url.absoluteString
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let idx = profiles.firstIndex(where: { $0.urlString.caseInsensitiveCompare(normalized) == .orderedSame }) {
+            if !trimmedName.isEmpty { profiles[idx].name = trimmedName }
+            profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
+            return profiles[idx]
+        }
+        let profile = ServerProfile(
+            id: UUID().uuidString,
+            name: trimmedName,
+            urlString: normalized,
+            lastConnectedAt: Date().timeIntervalSince1970
+        )
+        profiles.insert(profile, at: 0)
+        return profile
+    }
+
+    // MARK: - 计算属性
+
+    var localBaseURL: URL {
+        URL(string: "http://127.0.0.1:\(servicePort)") ?? URL(string: "http://127.0.0.1:4517")!
+    }
+
+    var activeProfile: ServerProfile? {
+        if let id = activeProfileId, let hit = profiles.first(where: { $0.id == id }) { return hit }
+        return profiles.first
+    }
+
+    var mode: ConnectionMode {
+        if let cliURL {
+            return ConnectionLogic.isLocalDaemonURL(cliURL, servicePort: servicePort) ? .local : .remote
+        }
+        if persistedMode == .remote, activeProfile?.url != nil, hasLocalInstallation {
+            return .remote
+        }
+        return .local
+    }
+
+    var isRemote: Bool { mode == .remote }
+    var isLocal: Bool { mode == .local }
+
+    var baseURL: URL {
+        if let cliURL { return cliURL }
+        if mode == .remote, let u = activeProfile?.url { return u }
+        return localBaseURL
+    }
+
+    var serverLabel: String {
+        if let cliURL {
+            if ConnectionLogic.isLocalDaemonURL(cliURL, servicePort: servicePort) { return "本机" }
+            let port = cliURL.port.map { ":\($0)" } ?? ""
+            return (cliURL.host ?? cliURL.absoluteString) + port
+        }
+        if mode == .remote, let p = activeProfile { return p.displayLabel }
+        return "本机"
+    }
+
+    var localNotificationsEnabled: Bool {
+        get {
+            if defaults.object(forKey: Keys.localNotifyEnabled) == nil { return true }
+            return defaults.bool(forKey: Keys.localNotifyEnabled)
+        }
+        set {
+            guard localNotificationsEnabled != newValue else { return }
+            defaults.set(newValue, forKey: Keys.localNotifyEnabled)
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        }
+    }
+
+    nonisolated static func hasLocalInstallationOnDisk(
+        home: String? = nil,
+        daemonLabel: String? = nil,
+        runnerLabel: String? = nil
+    ) -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        let resolvedHome = home ?? env["HOME"] ?? NSHomeDirectory()
+        let dLabel = daemonLabel ?? env["OWNWARD_DAEMON_LABEL"] ?? "ai.ownward.v4.daemon"
+        let rLabel = runnerLabel ?? env["OWNWARD_RUNNER_LABEL"] ?? "ai.ownward.v4.runner"
+        let fm = FileManager.default
+        let agents = URL(fileURLWithPath: resolvedHome).appendingPathComponent("Library/LaunchAgents")
+        let daemonPlist = agents.appendingPathComponent("\(dLabel).plist").path
+        let runnerPlist = agents.appendingPathComponent("\(rLabel).plist").path
+        return fm.fileExists(atPath: daemonPlist) && fm.fileExists(atPath: runnerPlist)
+    }
+
+    var hasLocalInstallation: Bool {
+        localInstallationCheck()
+    }
+
+    var canConnectRemote: Bool {
+        ConnectionLogic.canAllowRemoteConnection(
+            hasCLIURL: cliURL != nil,
+            hasLocalInstallation: hasLocalInstallation,
+            isLocalSetupInProgress: localSetupInProgressCheck()
+        )
+    }
+
+    func currentToken() -> String? {
+        if let cliToken, !cliToken.isEmpty { return cliToken }
+        guard mode == .remote else { return nil }
+        if let id = activeProfile?.id {
+            return tokenStore.loadToken(for: id)
+        }
+        return nil
+    }
+
+    func savedToken(for profileId: String) -> String? {
+        tokenStore.loadToken(for: profileId)
+    }
+
+    nonisolated func endpointSnapshot() -> ConnectionEndpointSnapshot {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return cachedSnapshot
+    }
+
+    private func refreshCachedSnapshot() {
+        let snap = ConnectionEndpointSnapshot(
+            mode: mode,
+            baseURL: baseURL,
+            token: currentToken(),
+            clientId: clientId,
+            clientLabel: clientLabel,
+            serverLabel: serverLabel,
+            profileId: mode == .remote ? activeProfile?.id : nil
+        )
+        snapshotLock.lock()
+        cachedSnapshot = snap
+        snapshotLock.unlock()
+        if publishGlobal {
+            ConnectionEndpointBox.shared.update(snap)
+        }
+    }
+
+    // MARK: - 按 Profile 隔离的 WKWebsiteDataStore（macOS 14+ 原生支持）
+
+    func websiteDataStore(for profileId: String?) -> WKWebsiteDataStore {
+        guard let profileId, let uuid = UUID(uuidString: profileId) else {
+            return .default()
+        }
+        return WKWebsiteDataStore(forIdentifier: uuid)
+    }
+
+    func currentWebsiteDataStore() -> WKWebsiteDataStore {
+        guard isRemote else { return .default() }
+        return websiteDataStore(for: activeProfile?.id)
+    }
+
+    var needsCookieSyncForCurrentOrigin: Bool {
+        guard isRemote else { return false }
+        return !syncedCookieOrigins.contains(baseURL.absoluteString)
+    }
+
+    func invalidateCookieSync(for origin: String? = nil) {
+        if let origin {
+            syncedCookieOrigins.remove(origin)
+        } else {
+            syncedCookieOrigins.removeAll()
+        }
+    }
+
+    // MARK: - 统一会话换取（POST /api/auth/session → HttpOnly Cookie 注入 WKWebView）
+
+    func authenticateAndSyncCookies(
+        url: URL,
+        token: String?,
+        targetDataStore: WKWebsiteDataStore,
+        completion: @escaping @MainActor (Result<SessionHandshake, ConnectionError>) -> Void
+    ) {
+        let endpoint = URL(string: url.absoluteString + "/api/auth/session") ?? url
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 15
+        config.httpCookieAcceptPolicy = .always
+        config.httpShouldSetCookies = true
+
+        var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        let body = Data("{}".utf8)
+        req.httpBody = body
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
+        req.setValue("OwnwardDesktop/\(Config.version)", forHTTPHeaderField: "User-Agent")
+        if let token, !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let session = URLSession(configuration: config)
+        session.dataTask(with: req) { [weak self] data, resp, err in
+            defer { session.finishTasksAndInvalidate() }
+            let storedCookies = config.httpCookieStorage?.cookies(for: endpoint) ?? []
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard self != nil else { return }
+                    if let err = err as NSError? {
+                        if err.domain == NSURLErrorDomain && err.code == NSURLErrorAppTransportSecurityRequiresSecureConnection {
+                            let isTs = ConnectionLogic.isTailscaleCGNATIPv4(url.host ?? "")
+                            completion(.failure(.atsRequiresHTTPS(isTailscaleCGNAT: isTs)))
+                            return
+                        }
+                        completion(.failure(.network("无法连接服务器：\(err.localizedDescription)")))
+                        return
+                    }
+                    guard let http = resp as? HTTPURLResponse else {
+                        completion(.failure(.network("服务器未返回有效 HTTP 响应")))
+                        return
+                    }
+                    switch http.statusCode {
+                    case 200..<300:
+                        break
+                    case 401:
+                        completion(.failure(.unauthorized("访问令牌无效或未授权，请核对主机 data/secrets/api-token.txt")))
+                        return
+                    case 429:
+                        completion(.failure(.rateLimited("令牌验证失败次数过多，主机已限流保护，请 10 分钟后再试")))
+                        return
+                    case 404:
+                        completion(.failure(.incompatibleServer("远端 Ownward 服务端版本较旧（缺少 /api/auth/session），请先升级主机服务端")))
+                        return
+                    default:
+                        completion(.failure(.network("服务器返回异常状态码（HTTP \(http.statusCode)）")))
+                        return
+                    }
+
+                    var hostName = url.host ?? ""
+                    var version = ""
+                    var build = ""
+                    var assistantName = "Ownward"
+                    var authRequired = true
+                    if let data,
+                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                        if let h = obj["hostName"] as? String, !h.isEmpty { hostName = h }
+                        if let v = obj["version"] as? String { version = v }
+                        if let b = obj["build"] as? String { build = b }
+                        if let a = obj["assistantName"] as? String, !a.isEmpty { assistantName = a }
+                        if let ar = obj["authRequired"] as? Bool { authRequired = ar }
+                    }
+
+                    // 优先取 CFNetwork 解析出的 Cookie；为空时回退按响应头解析
+                    var cookies = storedCookies
+                    if cookies.isEmpty {
+                        var headerFields: [String: String] = [:]
+                        for (k, v) in http.allHeaderFields {
+                            if let ks = k as? String, let vs = v as? String {
+                                headerFields[ks] = vs
+                            }
+                        }
+                        cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: endpoint)
+                    }
+
+                    let handshake = SessionHandshake(
+                        hostName: hostName,
+                        version: version,
+                        build: build,
+                        assistantName: assistantName,
+                        authRequired: authRequired,
+                        cookieCount: cookies.count
+                    )
+
+                    guard !cookies.isEmpty else {
+                        self?.syncedCookieOrigins.insert(url.absoluteString)
+                        completion(.success(handshake))
+                        return
+                    }
+
+                    let cookieStore = targetDataStore.httpCookieStore
+                    let group = DispatchGroup()
+                    for cookie in cookies {
+                        group.enter()
+                        cookieStore.setCookie(cookie) {
+                            group.leave()
+                        }
+                    }
+                    group.notify(queue: .main) {
+                        MainActor.assumeIsolated {
+                            self?.syncedCookieOrigins.insert(url.absoluteString)
+                            completion(.success(handshake))
+                        }
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    func ensureWebSessionSynced(
+        into dataStore: WKWebsiteDataStore,
+        force: Bool = false,
+        completion: @escaping @MainActor (Result<Void, ConnectionError>) -> Void
+    ) {
+        guard isRemote else {
+            completion(.success(()))
+            return
+        }
+        let targetURL = baseURL
+        if !force && syncedCookieOrigins.contains(targetURL.absoluteString) {
+            completion(.success(()))
+            return
+        }
+        let token = currentToken()
+        authenticateAndSyncCookies(url: targetURL, token: token, targetDataStore: dataStore) { [weak self] result in
+            switch result {
+            case .success:
+                self?.authState = .ok
+                completion(.success(()))
+            case .failure(let err):
+                switch err {
+                case .unauthorized(let msg):
+                    self?.authState = .expired(msg)
+                case .rateLimited(let msg):
+                    self?.authState = .rateLimited(msg)
+                default:
+                    break
+                }
+                completion(.failure(err))
+            }
+        }
+    }
+
+    // MARK: - 模式切换与凭据管理
+
+    func chooseLocalMode() {
+        localServiceController.cancelPendingStop()
+        if publishGlobal {
+            DesktopSetup.shared.resetForModeSwitch()
+        }
+        persistedMode = .local
+        defaults.set(ConnectionMode.local.rawValue, forKey: Keys.mode)
+        authState = .ok
+        refreshCachedSnapshot()
+        NotificationCenter.default.post(name: Self.stateChanged, object: self)
+    }
+
+    func connectRemote(
+        rawURL: String,
+        tokenInput: String,
+        label: String?,
+        completion: @escaping @MainActor (Result<ServerProfile, ConnectionError>) -> Void
+    ) {
+        guard canConnectRemote else {
+            completion(.failure(.localInstallationRequired))
+            return
+        }
+        let normalizedURL: URL
+        switch ConnectionLogic.normalizeServerURL(rawURL, enforceATS: true) {
+        case .success(let u):
+            normalizedURL = u
+        case .failure(let err):
+            completion(.failure(err))
+            return
+        }
+
+        // 查找是否已有同地址 Profile，用于留空时沿用钥匙串中已保存的令牌
+        let existing = profiles.first(where: { $0.urlString.caseInsensitiveCompare(normalizedURL.absoluteString) == .orderedSame })
+        let trimmedToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveToken: String? = !trimmedToken.isEmpty ? trimmedToken : existing.flatMap { tokenStore.loadToken(for: $0.id) }
+        let targetId = existing?.id ?? UUID().uuidString
+        let store = websiteDataStore(for: targetId)
+
+        authenticateAndSyncCookies(url: normalizedURL, token: effectiveToken, targetDataStore: store) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let handshake):
+                let chosenName: String = {
+                    let custom = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !custom.isEmpty { return custom }
+                    if let old = existing?.name, !old.isEmpty { return old }
+                    return handshake.hostName
+                }()
+
+                let profile: ServerProfile
+                if let idx = self.profiles.firstIndex(where: { $0.id == targetId }) {
+                    self.profiles[idx].name = chosenName
+                    self.profiles[idx].urlString = normalizedURL.absoluteString
+                    self.profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
+                    profile = self.profiles[idx]
+                } else {
+                    profile = ServerProfile(
+                        id: targetId,
+                        name: chosenName,
+                        urlString: normalizedURL.absoluteString,
+                        lastConnectedAt: Date().timeIntervalSince1970
+                    )
+                    self.profiles.insert(profile, at: 0)
+                }
+
+                if let tok = effectiveToken, !tok.isEmpty {
+                    do {
+                        try self.tokenStore.saveToken(tok, for: profile.id)
+                    } catch {
+                        completion(.failure(.network(error.localizedDescription)))
+                        return
+                    }
+                }
+                self.defaults.removeObject(forKey: Keys.legacyToken)
+                self.saveProfiles()
+                self.activeProfileId = profile.id
+                self.persistedMode = .remote
+                self.defaults.set(profile.id, forKey: Keys.activeProfileId)
+                self.defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
+                self.authState = .ok
+                self.localServiceController.stopLocalServicesIfInstalled()
+                if self.publishGlobal {
+                    DesktopSetup.shared.resetForModeSwitch()
+                }
+                self.refreshCachedSnapshot()
+                NotificationCenter.default.post(name: Self.stateChanged, object: self)
+                completion(.success(profile))
+            }
+        }
+    }
+
+    func clearActiveRemoteCredentials(completion: (@MainActor () -> Void)? = nil) {
+        guard let profile = activeProfile else {
+            completion?()
+            return
+        }
+        let targetURL = profile.url
+        let store = websiteDataStore(for: profile.id)
+        tokenStore.deleteToken(for: profile.id)
+        syncedCookieOrigins.remove(profile.urlString)
+
+        if let targetURL, let logoutURL = URL(string: targetURL.absoluteString + "/api/auth/logout") {
+            var req = URLRequest(url: logoutURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+            req.httpMethod = "POST"
+            let body = Data("{}".utf8)
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
+            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+        }
+
+        store.httpCookieStore.getAllCookies { [weak self] cookies in
+            let group = DispatchGroup()
+            for c in cookies {
+                group.enter()
+                store.httpCookieStore.delete(c) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                MainActor.assumeIsolated {
+                    self?.refreshCachedSnapshot()
+                    self?.authState = .expired("已清除远程凭证，请重新输入访问令牌或切换至本机模式")
+                    NotificationCenter.default.post(name: Self.stateChanged, object: self)
+                    completion?()
+                }
+            }
+        }
+    }
+
+    func reportAuthFailure(statusCode: Int, detail: String? = nil) {
+        invalidateCookieSync(for: baseURL.absoluteString)
+        if statusCode == 429 {
+            authState = .rateLimited(detail ?? "验证失败次数过多，主机已限流保护（约 10 分钟），请稍后重新验证")
+        } else {
+            authState = .expired(detail ?? "远程访问令牌已失效或已更换，请重新输入访问令牌")
+        }
+    }
+
+    func clearAuthError() {
+        authState = .ok
+    }
+
+    // MARK: - 网络切换 & 休眠唤醒监听
+
+    func startNetworkMonitoring() {
+        guard !monitorStarted else { return }
+        monitorStarted = true
+
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let ifaces = path.availableInterfaces.map { "\($0.type):\($0.name)" }.sorted().joined(separator: ",")
+            let sig = "\(path.status)|\(ifaces)"
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let prev = self.lastPathSignature
+                    self.lastPathSignature = sig
+                    guard !prev.isEmpty, prev != sig, path.status == .satisfied else { return }
+                    self.scheduleNetworkRecovered(delay: 0.8)
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+
+        if !workspaceObserversRegistered {
+            workspaceObserversRegistered = true
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleNetworkRecovered(delay: 1.2)
+                }
+            }
+        }
+    }
+
+    private func scheduleNetworkRecovered(delay: TimeInterval) {
+        recoveryWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                NotificationCenter.default.post(name: Self.networkRecovered, object: self)
+            }
+        }
+        recoveryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+}

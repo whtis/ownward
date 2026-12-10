@@ -7,6 +7,7 @@ import type { DevRecentItem, WorkItemsPayload } from "../types.ts";
 import type { GroupMode, ListFilter } from "../work/list-model.ts";
 import { toast } from "./toast.ts";
 import { sseRetryDelayMs } from "../backoff.ts";
+import { pinned } from "./pinned.ts";
 
 export const workItems = signal<WorkItemsPayload | null>(null);
 export const workError = signal<string>("");
@@ -19,11 +20,11 @@ function readLS<T>(key: string, ok: (v: unknown) => v is T, fallback: T): T {
 }
 function writeLS(key: string, v: unknown) { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* 存不住 */ } }
 
-/** 分组方式：按状态 / 按项目（⌘G 切换；旧缓存值 "role" 自动回退为 "status"） */
+/** 分组方式：默认分组（status） / 按项目（project）（⌘G 切换；旧缓存值 "role" / "observe" 自动回退为 "status"） */
 const GROUP_KEY = "ownward-next-work-group";
-export type SidebarMode = GroupMode | "observe";
+export type SidebarMode = GroupMode;
 export function normalizeGroupMode(v: unknown): SidebarMode {
-  return v === "project" || v === "observe" ? v : "status";
+  return v === "project" ? "project" : "status";
 }
 export function readGroupMode(): SidebarMode {
   return readLS(GROUP_KEY, (v): v is SidebarMode => v === normalizeGroupMode(v), "status");
@@ -33,10 +34,69 @@ export function setGroupMode(m: SidebarMode) {
   const safe = normalizeGroupMode(m);
   groupMode.value = safe;
   writeLS(GROUP_KEY, safe);
+  if (sidebarScope.value === "observe") {
+    sidebarScope.value = "all";
+    sidebarScopeAnchorItem = null;
+  }
 }
-export const toggleGroupMode = () => setGroupMode(groupMode.value === "status" ? "project" : groupMode.value === "project" && v4ShellActive.value ? "observe" : "status");
+export const toggleGroupMode = () => {
+  if (sidebarScope.value === "observe") {
+    setSidebarScope("all");
+    return;
+  }
+  setGroupMode(groupMode.value === "status" ? "project" : "status");
+};
 
-/** V4 宽侧栏二级折叠组的开合（已完成·更早 / 自动例行 / 各项目组，默认折叠） */
+/** V4 侧栏会话范围（全部会话 / 协作室 / 外部旁观），与分组方式及关注筛选正交 */
+export type SidebarScope = "all" | "room" | "observe";
+export const sidebarScope = signal<SidebarScope>("all");
+let sidebarScopeAnchorItem: string | null = null;
+export function setSidebarScope(scope: SidebarScope, anchorItem: string | null = null) {
+  const next: SidebarScope = scope === "room" || scope === "observe" ? scope : "all";
+  sidebarScope.value = next;
+  sidebarScopeAnchorItem = next === "all" ? null : anchorItem;
+}
+
+/** V4 侧栏关注筛选（全部 / 待处理 / 未读） */
+export type SidebarKindFilter = "all" | "pending" | "unread";
+export const sidebarKindFilter = signal<SidebarKindFilter>("all");
+let sidebarKindAnchorItem: string | null = null;
+export function setSidebarKindFilter(kind: SidebarKindFilter, anchorItem: string | null = null) {
+  const next: SidebarKindFilter = kind === "unread" || kind === "pending" ? kind : "all";
+  sidebarKindFilter.value = next;
+  sidebarKindAnchorItem = next === "all" ? null : anchorItem;
+}
+/** 侧栏内主动点选事项时更新锚点，防止「待处理 / 未读 / 协作室 / 外部旁观」下逐条点开阅读时被意外弹回「全部」 */
+export function touchSidebarFilterAnchor(itemId: string | null) {
+  if (sidebarKindFilter.value !== "all") sidebarKindAnchorItem = itemId;
+  if (sidebarScope.value !== "all") sidebarScopeAnchorItem = itemId;
+}
+/** 跨 Tab 重挂或外部跳转到不匹配事项时，自动退出筛选/限定范围让当前激活行可见；停留在锚点事项则不弹回 */
+export function resetSidebarRoomFilterIfOtherItem(currentId: string | null) {
+  if (!currentId) return;
+  const curScope = sidebarScope.value;
+  if (curScope === "room" && !currentId.startsWith("room:") && currentId !== sidebarScopeAnchorItem) {
+    sidebarScope.value = "all";
+    sidebarScopeAnchorItem = null;
+  } else if (curScope === "observe" && !currentId.startsWith("cc:") && currentId !== sidebarScopeAnchorItem) {
+    sidebarScope.value = "all";
+    sidebarScopeAnchorItem = null;
+  }
+  const cur = sidebarKindFilter.value;
+  if (cur !== "all" && currentId !== sidebarKindAnchorItem) {
+    sidebarKindFilter.value = "all";
+    sidebarKindAnchorItem = null;
+  }
+}
+export function clearSidebarRoomFilterAnchor() {
+  sidebarKindAnchorItem = null;
+  sidebarScopeAnchorItem = null;
+}
+
+/** 左侧「已归档」列表视图开关（点击底部「已归档」切入，点「返回工作中」或「主对话」退回） */
+export const sidebarArchiveOpen = signal(false);
+
+/** V4 宽侧栏二级折叠组的开合（已读·更早 / 自动例行 / 各项目组，默认折叠） */
 const SB_OPEN_KEY = "ownward-v4-sb-groups";
 export const sidebarGroupsOpen = signal<Record<string, boolean>>(readLS(SB_OPEN_KEY, (v): v is Record<string, boolean> => !!v && typeof v === "object" && !Array.isArray(v), {}));
 export const isSidebarGroupOpen = (key: string, defaultOpen = false): boolean => sidebarGroupsOpen.value[key] ?? defaultOpen;
@@ -101,11 +161,25 @@ export function setMattersOpen(open: boolean) {
   try { localStorage.setItem(MATTERS_KEY, String(open)); } catch { /* Storage may be unavailable. */ }
 }
 
+let lastArchivedCount: number | undefined;
 export function setWorkItems(p: unknown) {
   const d = p as WorkItemsPayload;
   if (!d || !Array.isArray(d.items)) return;
+  const prevArchivedCount = lastArchivedCount;
+  if (typeof d.archivedCount === "number") lastArchivedCount = d.archivedCount;
   workItems.value = d; workError.value = ""; clearStale();
+  if (Array.isArray(d.pinned)) pinned.value = d.pinned;
   if (recentLoaded.value || listFilter.value.mode === "all" || listFilter.value.query.trim()) void refreshRecent();
+  // 跨端/跨视图归档或恢复推送到来时，同步刷新本地归档索引、已归档列表与主对话卡片墙状态
+  if (prevArchivedCount !== undefined && typeof d.archivedCount === "number" && d.archivedCount !== prevArchivedCount) {
+    void import("../role-workspace/store.ts").then((m) => {
+      if (m.archivedReady.value) void m.loadArchivedIndex(true);
+      if (m.archivedRecentLoaded.value) void m.refreshArchivedRecent(true);
+    }, () => {});
+    void import("../assistant/store.ts").then((m) => {
+      if (m.assistant.value !== null) void m.refreshAssistant();
+    }, () => {});
+  }
 }
 
 /** 手里已经有一份看板、这次刷新失败：不能不吭声地摆旧数据（规则 9 / 评审 L2）。workStale 非空 = 列表顶上那条「可能过期，正在重试」；
@@ -135,7 +209,7 @@ async function doRefreshWork() {
 export const recentLoaded = signal(false);
 export const recentLoading = signal(false);
 let recentAt = 0, recentInflight: Promise<void> | null = null;
-/** 按需拉取更早历史（点开侧栏「已完成·更早」/「自动例行」或切项目视角时触发）；SSE work 一推就跟着刷，5 秒内防抖 */
+/** 按需拉取更早历史（点开侧栏「已读·更早」/「自动例行」或切项目视角时触发）；SSE work 一推就跟着刷，5 秒内防抖 */
 export function refreshRecent(force = false): Promise<void> {
   if (recentInflight) return recentInflight;
   if (!force && recentLoaded.value && Date.now() - recentAt < 5_000) return Promise.resolve();
@@ -148,7 +222,7 @@ export function refreshRecent(force = false): Promise<void> {
 }
 /** 仅供单测重置按需历史加载标记 */
 export function resetRecentStateForTests() {
-  recent.value = []; recentLoaded.value = false; recentLoading.value = false; recentAt = 0;
+  recent.value = []; recentLoaded.value = false; recentLoading.value = false; recentAt = 0; lastArchivedCount = undefined;
 }
 
 export function setFilter(patch: Partial<ListFilter>) {
@@ -156,11 +230,24 @@ export function setFilter(patch: Partial<ListFilter>) {
   if (patch.mode === "all" || (patch.query && patch.query.trim())) void refreshRecent(patch.mode === "all");
 }
 
+const onMarkedSeenHooks = new Set<(ids: readonly string[]) => void>();
+export function registerMarkedSeenHook(fn: (ids: readonly string[]) => void): () => void {
+  onMarkedSeenHooks.add(fn);
+  return () => onMarkedSeenHooks.delete(fn);
+}
+
 /** 标看过：先在本地标上（界面立刻收起），服务端回来再以 SSE / 重拉为准；一张都没对上（409 WORK_ITEM_GONE）不算错 */
 export async function markSeen(ids: string[]) {
   if (!ids.length) return;
+  for (const fn of onMarkedSeenHooks) fn(ids);
   const cur = workItems.value;
-  if (cur) workItems.value = { ...cur, items: cur.items.map((it) => (ids.includes(it.id) ? { ...it, seen: true, fresh: false } : it)) };
+  if (cur) {
+    const idSet = new Set(ids);
+    workItems.value = {
+      ...cur,
+      items: cur.items.map((it) => (idSet.has(it.id) ? { ...it, seen: true, fresh: false, manualUnread: undefined, unreadCount: undefined } : it)),
+    };
+  }
   const r = await postResult<{ marked: string[]; missing: string[] }>("/api/work/items/seen", { ids });
   if (!r.ok && r.errorCode !== "WORK_ITEM_GONE") toast(r.msg || "没标上", "bad");
   if (ids.some((id) => id.startsWith("as:"))) {

@@ -241,5 +241,15 @@ class PayloadDecodeTest {
         assertEquals(1796375571557L, shift.nextRunAtMs)
         assertEquals(null, shift.runningAtMs)
         assertEquals(1796375571558L, shift.lastRunAtMs)
+
+        val unreadItem = AppJson.decodeFromString<WorkItem>(
+            """{"id":"u1","column":"done","seen":false,"manualUnread":true,"unreadCount":4,"collaboration":{"rootTaskId":"u1","total":2,"running":0,"needsAttention":0,"reported":1,"ownColumn":"done","ownFailed":false,"ownSeen":true}}""",
+        )
+        assertEquals(true, unreadItem.manualUnread)
+        assertEquals(4, unreadItem.unreadCount)
+        assertEquals(true, unreadItem.collaboration?.ownSeen)
+        val legacyItem = AppJson.decodeFromString<WorkItem>("""{"id":"l1","column":"done","seen":true}""")
+        assertEquals(false, legacyItem.manualUnread)
+        assertEquals(null, legacyItem.unreadCount)
     }
 }

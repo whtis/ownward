@@ -106,6 +106,8 @@ describe("RoomPane 协作室视图与新建页冒烟", () => {
     expect(root.textContent).toContain("站内协作室联动");
     expect(root.textContent).toContain("ownward Owner");
     expect(root.textContent).toContain("独立验收员（个人）");
+    expect(root.querySelector(".nx-rm-meta")?.textContent).toBe("待交付放行 · 2 席位");
+    expect(root.querySelector(".nx-rm-hops")?.textContent).toBe("自动接力 2/6");
 
     // 打开黑板抽屉并核对 spec 内容
     const boardBtn = root.querySelector<HTMLButtonElement>('[data-act="toggle-board"]')!;
@@ -362,6 +364,95 @@ describe("RoomPane 协作室视图与新建页冒烟", () => {
     const alert = root.querySelector('.nx-rm-banner[role="alert"][data-tone="danger"]');
     expect(alert).not.toBeNull();
     expect(alert?.textContent).toContain("冲突文件：web/public/i18n-en.js");
+    // autoHops = 0 且非熔断时：顶栏不裸印 0/6，改为清晰的「状态 · N 席位」；设置抽屉内保留已用/上限读数
+    expect(root.querySelector(".nx-rm-meta")?.textContent).toBe("等你指示 · 1 席位");
+    expect(root.querySelector(".nx-rm-hops")).toBeNull();
+    expect(root.querySelector(".nx-rm-head")?.textContent).not.toContain("0/6");
+    root.querySelector<HTMLButtonElement>('[data-act="toggle-settings"]')!.click();
+    await tick();
+    expect(root.querySelector(".nx-rm-popover")?.textContent).toContain("自动接力已用 0/6 次（仅计 Agent 自动交棒）");
+    render(null, root);
+  });
+
+  test("顶栏直接归档与恢复协作室：归档后留在当前页展示横幅与主恢复钮，待交付态禁归档", async () => {
+    let archived = false;
+    let status = "waiting_human";
+    const archiveCalls: any[] = [];
+    globalThis.fetch = mock(async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/sessions/archive") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        archiveCalls.push(body);
+        archived = body.restore !== true;
+        return new Response(JSON.stringify({ ok: true, ids: body.ids }), { status: 200 });
+      }
+      if (u.includes("/api/sessions/archived")) {
+        return new Response(JSON.stringify({ ok: true, archived: {}, roomsArchived: archived ? { "rm-20261209-arc99": Date.now() } : {} }), { status: 200 });
+      }
+      if (u.includes("/api/rooms/rm-20261209-arc99")) {
+        return new Response(JSON.stringify({
+          ok: true,
+          room: {
+            id: "rm-20261209-arc99",
+            title: "协作室归档交互冒烟",
+            goal: "验证顶栏归档与恢复",
+            scope: "private",
+            project: "internal",
+            repoDir: "/tmp/internal",
+            stage: status === "ready_to_deliver" ? "deliver" : "dev",
+            status,
+            archived,
+            deliveryPolicy: "gated",
+            autoShipAfterQa: false,
+            participants: [
+              { seat: "dev", roleId: "owner-internal", roleName: "ownward Owner", mode: "rw", taskId: "20261209-d99", status: "done" },
+            ],
+            activeSeat: null,
+            budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+            createdAt: "2026-12-09T01:00:00.000Z",
+            updatedAt: "2026-12-09T02:00:00.000Z",
+          },
+          timeline: [],
+          blackboard: { brief: "", spec: "", devHandoff: null, qaReport: null },
+          decisions: [],
+          capability: { isGit: true, hasStageShip: true },
+          deliveryJobs: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 });
+    }) as any;
+
+    const { RoomPane } = await import("./RoomPane.tsx");
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    render(h(RoomPane, { itemId: "room:rm-20261209-arc99" }), root);
+    await tick();
+
+    // 1. waiting_human 态：顶栏归档按钮可用
+    const archiveBtn = root.querySelector<HTMLButtonElement>('[data-act="room-archive"]')!;
+    expect(archiveBtn).not.toBeNull();
+    expect(archiveBtn.disabled).toBe(false);
+    archiveBtn.click();
+    await tick(40);
+    expect(archiveCalls[0]).toEqual({ ids: ["room:rm-20261209-arc99"] });
+    expect(root.querySelector(".nx-rw-archived.nx-rm-archived")).not.toBeNull();
+    expect(root.querySelector('[data-act="room-restore"]')).not.toBeNull();
+
+    // 2. 点击顶栏恢复按钮恢复到工作中
+    root.querySelector<HTMLButtonElement>('[data-act="room-restore"]')!.click();
+    await tick(40);
+    expect(archiveCalls[1]).toEqual({ ids: ["room:rm-20261209-arc99"], restore: true });
+    expect(root.querySelector(".nx-rw-archived.nx-rm-archived")).toBeNull();
+    expect(root.querySelector('[data-act="room-archive"]')).not.toBeNull();
+
+    // 3. ready_to_deliver 态：顶栏归档按钮禁用并给出清晰原因
+    status = "ready_to_deliver";
+    render(null, root);
+    render(h(RoomPane, { itemId: "room:rm-20261209-arc99" }), root);
+    await tick();
+    const disabledBtn = root.querySelector<HTMLButtonElement>('[data-act="room-archive"]')!;
+    expect(disabledBtn.disabled).toBe(true);
+    expect(disabledBtn.title).toContain("待交付放行");
     render(null, root);
   });
 });

@@ -1,67 +1,98 @@
-// 对话滚动容器：ChatGPT 式——内容不满一屏时顶部对齐，满屏后底部锚定（流式增长自动跟随、不抖）；
-// 贴近底部才自动跟随（上翻不抢滚动位置），离开底部出现"滚到底部"玻璃圆钮。
+// 对话滚动容器：内容不满一屏时顶部对齐，首次打开满屏时从底部开始；
+// 上翻阅读时内容在底部继续增长或底部请求坞/键盘高度变化绝不把视口拽走；
+// 只有用户停在底部且未按住拖动时才自动跟随新内容，离开底部显示「滚到底部」玻璃圆钮。
 import SwiftUI
 
-struct ConversationScroll<Content: View>: View {
-    /// 变化即触发一次"若在底部则滚到底"（消息数 + 流式文本长度节流后的值）
-    let followKey: Int
+struct ScrollRestoreAnchor: Equatable {
+    let id: AnyHashable
+    let token: Int
+}
+
+struct ConversationScroll<FollowKey: Equatable, Content: View>: View {
+    /// 变化即触发一次「若贴底且未拖动则滚到底」（由调用方基于可见流变化构造）
+    let followKey: FollowKey
     /// 线程卡进来时要定位的那一项（ForEach 的 id）；设上一次就滚过去一次，nil 不动
-    var focusId: Int? = nil
+    var focusId: AnyHashable? = nil
     /// 主动滚到底触发器（例如用户刚点发送时强制滚底，即使此前曾上翻）
     var scrollToBottomTrigger: Int = 0
+    /// 顶部加载更早历史后用于锚定原先顶部第一条，防止内容整体下移跳屏
+    var restoreAnchor: ScrollRestoreAnchor? = nil
     @ViewBuilder let content: () -> Content
-    @State private var nearBottom = true
-    @State private var viewportHeight: CGFloat = 0   // 容器高度扣掉 safe area bar 后的可见高度
-    @State private var contentHeight: CGFloat = 0    // 消息内容实际高度（不含顶部占位）
+    @State private var scrollState: ConversationScrollState
+
+    init(
+        followKey: FollowKey,
+        focusId: AnyHashable? = nil,
+        scrollToBottomTrigger: Int = 0,
+        restoreAnchor: ScrollRestoreAnchor? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.followKey = followKey
+        self.focusId = focusId
+        self.scrollToBottomTrigger = scrollToBottomTrigger
+        self.restoreAnchor = restoreAnchor
+        self.content = content
+        _scrollState = State(initialValue: ConversationScrollState(pinnedToBottom: focusId == nil))
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        content()
-                    }
-                    .background(GeometryReader { g in
-                        Color.clear
-                            .onAppear { contentHeight = g.size.height }
-                            .onChange(of: g.size.height) { _, h in contentHeight = h }
-                    })
-                    // 内容不满一屏：底部锚定会把短内容贴底，用下方占位把内容顶回顶部（ChatGPT 式）；
-                    // 内容越长占位越短，满屏后为 0，之后由底部锚定负责流式跟随
-                    Color.clear.frame(height: max(0, viewportHeight - contentHeight))
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    content()
                     Color.clear.frame(height: 1).id("bottom")
                 }
             }
-            .defaultScrollAnchor(.bottom)
+            // 按职责拆开默认锚点：首次打开落到底部，短内容顶对齐，上翻阅读时底部增长保持顶部锚定不顶跑当前视口
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.top, for: .alignment)
+            .defaultScrollAnchor(.top, for: .sizeChanges)
             .scrollDismissesKeyboard(.interactively)
-            .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 140
-            } action: { _, new in
-                nearBottom = new
+            .onScrollPhaseChange { _, newPhase in
+                let active = newPhase == .interacting || newPhase == .decelerating
+                scrollState.onPhaseChange(isUserScrolling: active)
             }
-            // 可见高度：GeometryReader 给的 frame 已经扣掉 safe area（导航栏 / composer bar / 键盘），首帧即回调
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.height
-            } action: { h in
-                if abs(h - viewportHeight) > 0.5 { viewportHeight = max(0, h) }
+            .onScrollGeometryChange(for: CGFloat.self) { g in
+                scrollDistanceFromBottom(contentHeight: g.contentSize.height, visibleMaxY: g.visibleRect.maxY)
+            } action: { _, dist in
+                scrollState.onGeometryChange(distanceFromBottom: dist)
             }
             .onChange(of: followKey) {
-                if nearBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: focusId) { _, id in
-                if let id { proxy.scrollTo(id, anchor: .top) }
-            }
-            .onChange(of: scrollToBottomTrigger) { _, v in
-                if v > 0 { withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !nearBottom {
-                    ScrollToBottomButton { withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
-                        .padding(.trailing, 16).padding(.bottom, 8)
-                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                if scrollState.shouldAutoFollow {
+                    proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .owAnimation(.snappy(duration: 0.25), value: nearBottom)
+            .onChange(of: focusId) { _, id in
+                if let id {
+                    scrollState.onFocusTarget()
+                    proxy.scrollTo(id, anchor: .top)
+                }
+            }
+            .onChange(of: restoreAnchor) { _, anchor in
+                if let anchor {
+                    scrollState.onFocusTarget()
+                    proxy.scrollTo(anchor.id, anchor: .top)
+                }
+            }
+            .onChange(of: scrollToBottomTrigger) { _, v in
+                if v > 0 {
+                    scrollState.onExplicitFollow()
+                    withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                ZStack {
+                    if scrollState.showJumpButton {
+                        ScrollToBottomButton {
+                            scrollState.onJumpToBottom()
+                            withOWAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+                        }
+                        .padding(.trailing, 16).padding(.bottom, 8)
+                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                    }
+                }
+                .owAnimation(.snappy(duration: 0.25), value: scrollState.showJumpButton)
+            }
         }
     }
 }

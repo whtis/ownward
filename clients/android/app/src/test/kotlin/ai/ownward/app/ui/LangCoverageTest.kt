@@ -17,7 +17,13 @@ class LangCoverageTest {
         /** 不是界面文案：文件名 → 允许原样出现的字面量 */
         val data: Map<String, Set<String>> = mapOf(
             "TodayModel.kt" to setOf("失败|crash"),              // investigable：匹配服务端行动项原文（web today/model.ts 同一个正则）
-            "WorkModel.kt" to setOf("失败|没过|待确认"),         // itemStatus：匹配服务端 reason 原文判 bad / wait
+            "WorkModel.kt" to setOf(
+                "失败|没过|待确认",                                  // itemStatus：匹配服务端 reason 原文判 bad / wait
+                "失败|没过",                                         // mobileRowSignal：匹配服务端 reason 原文判出错动作标
+                "待答复|等你回答|待回复",                            // mobileRowSignal：匹配服务端 reason 原文判待回复动作标
+                "可交付|放行",                                       // mobileRowSignal：匹配服务端 reason 原文判待放行动作标
+                "拍板|选角色|确认角色",                              // mobileRowSignal：匹配服务端 reason 原文判待拍板动作标
+            ),
             "SettingsScreen.kt" to setOf("中文"),                 // 语言选项用本族语写，两种界面下都是「中文」
             "DecisionModel.kt" to setOf("、"),                    // multiAnswer：多选答案拼给 agent 的分隔符（与 web 同表），不是界面文案
             "ItemModel.kt" to setOf(
@@ -40,6 +46,9 @@ class LangCoverageTest {
             ),
             "DiffModel.kt" to setOf(
                 "=== 未跟踪的新文件 ===",                                                   // parseUnifiedDiff：匹配服务端 repoDiff 分段头
+            ),
+            "UserMessageParser.kt" to setOf(
+                """^\[附件\][ \t]*$""",                                                     // parseUserMessage：匹配服务端 session-uploads.uploadTrailer 拼接的附件区块头
             ),
         )
 

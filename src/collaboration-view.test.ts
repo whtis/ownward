@@ -60,6 +60,29 @@ test("父已看过之后子失败会重新提示，用户读过聚合结果后�
   expect(withCollaboration(cards, tasks, [latest], seen)[0]).toMatchObject({ column: "done", seen: false, fresh: true });
 });
 
+test("兄弟子任务新动态不会覆写已读子任务的 lastAt 与已读态，根任务同时保留 ownSeen 供侧栏精确展示", () => {
+  const root = { ...task("root"), status: "exited" as const, exitCode: 0, endedAt: "2026-11-18T01:00:00Z" };
+  const readChild = { ...task("c-read", "root"), status: "exited" as const, exitCode: 0, endedAt: "2026-11-18T01:05:00Z" };
+  const newChild = { ...task("c-new", "root"), status: "exited" as const, exitCode: 0, endedAt: "2026-11-18T02:00:00Z" };
+  const tRoot = Date.parse("2026-11-18T01:00:00Z");
+  const tRead = Date.parse("2026-11-18T01:05:00Z");
+  const tNew = Date.parse("2026-11-18T02:00:00Z");
+  const cards = [
+    { ...card("root"), lastAt: tRoot, seen: true },
+    { ...card("c-read"), lastAt: tRead, seen: true },
+    { ...card("c-new"), lastAt: tNew, seen: false },
+  ];
+  const store = { since: 0, seen: { root: tRoot, "c-read": tRead } };
+  const out = withCollaboration(cards, [root, readChild, newChild], [], store);
+  const byId = Object.fromEntries(out.map((x) => [x.id, x]));
+  // 已读子任务保持自身 lastAt 与 seen=true，不被兄弟 c-new 的 02:00 冲回未读
+  expect(byId["c-read"]).toMatchObject({ lastAt: tRead, seen: true });
+  expect(byId["c-new"]).toMatchObject({ lastAt: tNew, seen: false });
+  // 根任务记录自身已读 ownSeen=true，同时聚合整树最新时间
+  expect(byId["root"]?.lastAt).toBe(tNew);
+  expect(byId["root"]?.collaboration?.ownSeen).toBe(true);
+});
+
 test("循环和过量磁盘数据有界，不影响其他事项", () => {
   const many = [task("root"), ...Array.from({ length: 80 }, (_, i) => task(`child-${i}`, "root"))];
   const view = collaborationView("root", many, [])!;

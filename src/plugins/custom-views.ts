@@ -288,7 +288,7 @@ export const INSIGHTS_SEED_VIEW: CustomViewSpec = {
     { id: "total-tasks", label: "窗口任务数", path: "totals.totalTasks", subPath: "totals.totalTasksSub", format: "integer" },
     { id: "single-turn", label: "单轮收口率", path: "totals.singleTurnRatePct", subPath: "totals.singleTurnSub", format: "percent" },
     { id: "approval-auto", label: "审批自动放行", path: "totals.approvalAutoRatePct", subPath: "totals.approvalSub", format: "percent" },
-    { id: "orchestrator", label: "总管编排动作", path: "totals.orchestratorCalls", subPath: "totals.orchestratorSub", format: "integer" },
+    { id: "orchestrator", label: "主助手编排动作", path: "totals.orchestratorCalls", subPath: "totals.orchestratorSub", format: "integer" },
     { id: "compactions", label: "上下文压缩", path: "totals.compactionsCount", subPath: "totals.compactionsSub", format: "integer" },
     { id: "shift-rate", label: "Shift 成功率", path: "totals.shiftSuccessRatePct", subPath: "totals.shiftSub", format: "percent" },
     { id: "worktree-kb", label: "Worktree 可回收", path: "totals.worktreeReclaimableKb", subPath: "totals.worktreeSub", format: "sizeKb" },
@@ -350,7 +350,7 @@ export const INSIGHTS_SEED_VIEW: CustomViewSpec = {
     },
     {
       id: "orchestrator-actions",
-      title: "总管与编排动作分布",
+      title: "主助手与编排动作分布",
       description: "主助手派发、续推、协作、问询卡与只读查询占比",
       type: "bar-list",
       span: "half",

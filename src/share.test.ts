@@ -5,17 +5,36 @@ import { join } from "path";
 import { findAgentTool } from "./agent-tool-registry.ts";
 import {
   buildShareHtmlCsp,
+  checkPasscodeRateLimit,
+  decryptSharePasscode,
   deleteShare,
+  deleteShares,
+  encryptSharePasscode,
+  generateSharePasscode,
+  listAdminShares,
   listShares,
+  listSharesForContext,
+  MAX_SHARE_REVISIONS,
+  normalizeShareVisibility,
   parseShareRoutePath,
   pruneExpiredShares,
   publishShare,
   registerShareTools,
+  resetPasscodeRateLimitsForTests,
   resolveShareRequest,
-  SHARE_AUTH_REQUIRED_TEXT,
+  rollbackShare,
+  SHARE_PASSCODE_ALPHABET,
+  SHARE_PASSCODE_COOKIE,
+  SHARE_PASSCODE_REQUIRED_TEXT,
+  SHARE_PRIVATE_DENIED_TEXT,
   SHARE_TOKEN_RE,
   sharePathFor,
   shareVisibilityLabel,
+  signPasscodeCookie,
+  updateShare,
+  validateSharePasscode,
+  verifyPasscodeCookie,
+  verifyShareUnlock,
 } from "./share.ts";
 import { cfg } from "./util.ts";
 
@@ -27,25 +46,26 @@ const freshDir = (prefix: string) => {
 };
 
 afterEach(() => {
+  resetPasscodeRateLimitsForTests();
   while (roots.length) rmSync(roots.pop()!, { recursive: true, force: true });
 });
 
-describe("share HTML hosting", () => {
-  test("parses /share/link, /share/auth, and legacy /share routes unambiguously", () => {
+describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () => {
+  test("parses /share/private, /share/code, /share/link, legacy /share/auth, /share, and ~a/~p asset grants", () => {
     const tok = "AbCdEfGhIjKlMnOpQrStUv";
-    expect(parseShareRoutePath(`/share/link/${tok}`)).toEqual({
-      mode: "link",
+    expect(parseShareRoutePath(`/share/private/${tok}`)).toEqual({
+      mode: "private",
       token: tok,
       subPath: undefined,
       hasTrailingSlash: false,
-      basePath: `/share/link/${tok}`,
+      basePath: `/share/private/${tok}`,
     });
-    expect(parseShareRoutePath(`/share/link/${tok}/`)).toEqual({
-      mode: "link",
+    expect(parseShareRoutePath(`/share/code/${tok}/`)).toEqual({
+      mode: "passcode",
       token: tok,
       subPath: "",
       hasTrailingSlash: true,
-      basePath: `/share/link/${tok}`,
+      basePath: `/share/code/${tok}`,
     });
     expect(parseShareRoutePath(`/share/link/${tok}/docs/`)).toEqual({
       mode: "link",
@@ -68,268 +88,364 @@ describe("share HTML hosting", () => {
       hasTrailingSlash: false,
       basePath: `/share/${tok}`,
     });
-    expect(parseShareRoutePath(`/share/${tok}/chart.svg`)).toEqual({
-      mode: "legacy",
+    const assetParsed = parseShareRoutePath(`/share/code/${tok}/~a/6789abcd.AbCdEfGhIjKlMnOpQrStUvWxYz012345/assets/app.css`);
+    expect(assetParsed).toEqual({
+      mode: "passcode",
       token: tok,
-      subPath: "chart.svg",
+      subPath: "assets/app.css",
       hasTrailingSlash: false,
-      basePath: `/share/${tok}`,
+      basePath: `/share/code/${tok}`,
+      assetGrant: { kind: "a", grant: "6789abcd.AbCdEfGhIjKlMnOpQrStUvWxYz012345" },
     });
-    for (const bad of ["/share", "/share/", "/share/link", "/share/auth", "/share/link/", "/share/link/short", `/share/other/${tok}`]) {
+    for (const bad of ["/share", "/share/", "/share/link", "/share/code", "/share/private", "/share/auth", "/share/link/short", `/share/other/${tok}`]) {
       expect(parseShareRoutePath(bad)).toBeNull();
     }
+    expect(sharePathFor("private", tok)).toBe(`/share/private/${tok}`);
+    expect(sharePathFor("passcode", tok)).toBe(`/share/code/${tok}`);
     expect(sharePathFor("link", tok)).toBe(`/share/link/${tok}`);
-    expect(sharePathFor("auth", tok)).toBe(`/share/auth/${tok}`);
+    expect(shareVisibilityLabel("private")).toBe("私密");
+    expect(shareVisibilityLabel("passcode")).toBe("凭码");
     expect(shareVisibilityLabel("link")).toBe("免登");
-    expect(shareVisibilityLabel("auth")).toBe("需令牌");
+    // fail-closed 映射
+    expect(normalizeShareVisibility("auth")).toBe("private");
+    expect(normalizeShareVisibility("corrupted")).toBe("private");
+    expect(normalizeShareVisibility(undefined)).toBe("private");
+    expect(normalizeShareVisibility("passcode")).toBe("passcode");
+    expect(normalizeShareVisibility("link")).toBe("link");
   });
 
-  test("publishes inline HTML fragment with typed URLs, visibility labels, and sandbox CSP without allow-same-origin", () => {
-    const shareDir = freshDir("ownward-share-");
-    const res = publishShare(
-      { title: "Q4 竞品对比", html: "<h1>竞品对比</h1><p>核心结论</p>", slug: "Q4 Pricing Review" },
-      { root: shareDir, baseUrl: "https://own.example.com" },
-    );
-
-    expect(SHARE_TOKEN_RE.test(res.entry.token)).toBe(true);
-    expect(res.url).toBe(`https://own.example.com/share/link/${res.entry.token}`);
-    expect(res.visibilityLabel).toBe("免登");
-    expect(existsSync(res.localPath)).toBe(true);
-    expect(readFileSync(res.localPath, "utf8")).toContain("<!doctype html>");
-    expect(readFileSync(res.localPath, "utf8")).toContain("竞品对比");
-
-    // 新路由 /share/link/<token>
-    const resolvedLink = resolveShareRequest(res.entry.token, undefined, {
-      root: shareDir,
-      authed: false,
-      routeMode: "link",
-      requestOrigin: "https://own.example.com",
-    });
-    expect(resolvedLink.kind).toBe("file");
-    if (resolvedLink.kind === "file") {
-      expect(resolvedLink.isHtml).toBe(true);
-      expect(resolvedLink.mime).toBe("text/html; charset=utf-8");
-      expect(resolvedLink.csp).toContain("sandbox allow-scripts");
-      expect(resolvedLink.csp).not.toContain("allow-same-origin");
-      expect(resolvedLink.csp).toContain("frame-ancestors 'none'");
-      expect(resolvedLink.csp).toContain(`https://own.example.com/share/link/${res.entry.token}/`);
-      const servedHtml = Buffer.from(resolvedLink.bin).toString("utf8");
-      expect(servedHtml).toContain('rel="icon" type="image/svg+xml"');
-      expect(servedHtml).toContain("%23E58D37");
-      expect(servedHtml).toContain('property="og:image" content="https://own.example.com/icon-512.png"');
-      expect(servedHtml).toContain('rel="apple-touch-icon"');
+  test("generates unambiguous 6-char passcodes and encrypts/decrypts bound to token with local derived key", () => {
+    const dataRoot = freshDir("ownward-share-key-");
+    for (let i = 0; i < 40; i++) {
+      const code = generateSharePasscode(6);
+      expect(code.length).toBe(6);
+      for (const ch of code) {
+        expect(SHARE_PASSCODE_ALPHABET.includes(ch)).toBe(true);
+        expect(["0", "O", "1", "I", "L"].includes(ch)).toBe(false);
+      }
     }
+    expect(validateSharePasscode("ab12")).toBe("ab12");
+    expect(validateSharePasscode("  MyCode#2026  ")).toBe("MyCode#2026");
+    expect(validateSharePasscode("abc")).toBeNull();
+    expect(validateSharePasscode("a".repeat(33))).toBeNull();
+    expect(validateSharePasscode("has space")).toBeNull();
 
-    // 旧路由 /share/<token> 向下兼容且 CSP 前缀与旧路径匹配
-    const resolvedLegacy = resolveShareRequest(res.entry.token, undefined, {
-      root: shareDir,
-      authed: false,
-      routeMode: "legacy",
-      requestOrigin: "https://own.example.com",
-    });
-    expect(resolvedLegacy.kind).toBe("file");
-    if (resolvedLegacy.kind === "file") {
-      expect(resolvedLegacy.csp).toContain(`https://own.example.com/share/${res.entry.token}/`);
-      expect(resolvedLegacy.csp).not.toContain("allow-same-origin");
-    }
-
-    expect(buildShareHtmlCsp()).not.toContain("allow-same-origin");
+    const tokA = "AbCdEfGhIjKlMnOpQrStUv";
+    const tokB = "ZyXwVuTsRqPoNmLkJiHgFe";
+    const cipher = encryptSharePasscode("K7M9P2", tokA, dataRoot);
+    expect(cipher).not.toContain("K7M9P2");
+    expect(decryptSharePasscode(cipher, tokA, dataRoot)).toBe("K7M9P2");
+    // AAD 绑定 token：把密文挪给另一条分享必须解密失败
+    expect(decryptSharePasscode(cipher, tokB, dataRoot)).toBeNull();
   });
 
-  test("enforces auth visibility, anti-bypass mismatch handling, fail-closed index, expiration, deletion, and pruning", () => {
-    const shareDir = freshDir("ownward-share-auth-");
+  test("defaults new shares to passcode, enforces single-page cookie isolation, immediate reset invalidation, and IP+token backoff", () => {
+    const shareDir = freshDir("ownward-share-code-");
+    const dataRoot = freshDir("ownward-share-data-");
+    const now = Date.parse("2026-12-08T10:00:00Z");
+
+    const prevDefault = cfg.share?.defaultVisibility;
+    cfg.share = { ...(cfg.share || {}), defaultVisibility: "passcode" };
+    try {
+      const pubA = publishShare(
+        { title: "凭码报告 A", html: "<h1>Report A</h1>", summary: "核心财务对比", expiresDays: 3 },
+        { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+      );
+      const pubB = publishShare(
+        { title: "凭码报告 B", html: "<h1>Report B</h1>", passcode: "Custom888" },
+        { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+      );
+
+      expect(pubA.entry.visibility).toBe("passcode");
+      expect(pubA.url).toBe(`https://own.example.com/share/code/${pubA.entry.token}`);
+      expect(pubA.visibilityLabel).toBe("凭码");
+      expect(pubA.passcode).toBeTruthy();
+      expect(pubA.passcode!.length).toBe(6);
+      expect(pubA.entry.passcodeVersion).toBe(1);
+      expect(pubA.entry.passcodeHash).toStartWith("scrypt$");
+      expect(decryptSharePasscode(pubA.entry.passcodeCipher, pubA.entry.token, dataRoot)).toBe(pubA.passcode!);
+
+      // 未解锁访问 /share/code/<tok> 或手工拼 /share/link/<tok> 一律拦截要求访问码
+      expect(resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, now }).kind).toBe("passcode-required");
+      expect(resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "link", ownerAuthed: false, now }).kind).toBe("passcode-required");
+      // 已登录工作台本人免输码放行
+      const ownerView = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, now, requestOrigin: "https://own.example.com" });
+      expect(ownerView.kind).toBe("file");
+      if (ownerView.kind === "file") {
+        expect(ownerView.csp).toContain("sandbox allow-scripts");
+        expect(ownerView.csp).not.toContain("allow-same-origin");
+        expect(ownerView.csp).toContain("frame-ancestors 'none'");
+      }
+      // 资料库预览模式仅对 ownerAuthed 放行 frame-ancestors 'self'
+      const ownerPreview = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, previewMode: true, now });
+      expect(ownerPreview.kind).toBe("file");
+      if (ownerPreview.kind === "file") {
+        expect(ownerPreview.allowFrame).toBe(true);
+        expect(ownerPreview.csp).toContain("frame-ancestors 'self'");
+        expect(ownerPreview.csp).not.toContain("allow-same-origin");
+      }
+
+      // IP + token 连续失败限速与退避锁定（前 4 次 401，第 5 次锁定 30s）
+      for (let i = 1; i <= 4; i++) {
+        expect(verifyShareUnlock(pubA.entry.token, "WRONG1", { ip: "198.51.100.1", root: shareDir, dataRoot, now }).kind).toBe("invalid");
+      }
+      const fifth = verifyShareUnlock(pubA.entry.token, "WRONG1", { ip: "198.51.100.1", root: shareDir, dataRoot, now });
+      expect(fifth.kind).toBe("rate-limited");
+      if (fifth.kind === "rate-limited") expect(fifth.retryAfterSec).toBeGreaterThanOrEqual(29);
+      // 锁定期内即使输对码也拒绝
+      expect(verifyShareUnlock(pubA.entry.token, pubA.passcode!, { ip: "198.51.100.1", root: shareDir, dataRoot, now: now + 5_000 }).kind).toBe("rate-limited");
+      // 不同 IP 或不同 token 互不影响
+      expect(checkPasscodeRateLimit("198.51.100.2", pubA.entry.token, now).blocked).toBe(false);
+      expect(checkPasscodeRateLimit("198.51.100.1", pubB.entry.token, now).blocked).toBe(false);
+
+      // 锁定期满后输对访问码签发单页 Cookie
+      const unlocked = verifyShareUnlock(pubA.entry.token, pubA.passcode!, { ip: "198.51.100.1", root: shareDir, dataRoot, now: now + 35_000 });
+      expect(unlocked.kind).toBe("ok");
+      if (unlocked.kind !== "ok") throw new Error("expected unlock ok");
+      expect(unlocked.maxAgeSec).toBeLessThanOrEqual(24 * 3600);
+
+      // 凭单页 Cookie 可访问 A，绝不能跨页访问 B
+      const readA = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, passcodeCookie: unlocked.cookieValue, now: now + 36_000 });
+      expect(readA.kind).toBe("file");
+      const crossB = resolveShareRequest(pubB.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, passcodeCookie: unlocked.cookieValue, now: now + 36_000 });
+      expect(crossB.kind).toBe("passcode-required");
+
+      // 重置访问码递增 passcodeVersion，旧访客 Cookie 立即失效
+      const resetRes = updateShare(pubA.entry.token, { resetPasscode: true }, { root: shareDir, dataRoot, now: now + 40_000 });
+      expect(resetRes.ok).toBe(true);
+      if (resetRes.ok) {
+        expect(resetRes.share.passcodeVersion).toBe(2);
+        expect(resetRes.share.passcode).toBeTruthy();
+        expect(resetRes.share.passcode).not.toBe(pubA.passcode);
+      }
+      const afterReset = resolveShareRequest(pubA.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, passcodeCookie: unlocked.cookieValue, now: now + 41_000 });
+      expect(afterReset.kind).toBe("passcode-required");
+
+      // Cookie 过期时间受分享过期时间约束
+      const nearExpire = publishShare({ title: "短时分享", html: "<p>short</p>", visibility: "passcode", expiresDays: 1 }, { root: shareDir, dataRoot, now });
+      const shortCookie = signPasscodeCookie(nearExpire.entry, { dataRoot, now: now + 23 * 3600 * 1000 });
+      expect(shortCookie.maxAgeSec).toBeLessThanOrEqual(3600);
+      expect(verifyPasscodeCookie(shortCookie.value, nearExpire.entry, { dataRoot, now: now + 23 * 3600 * 1000 + 1000 }).ok).toBe(true);
+      expect(verifyPasscodeCookie(shortCookie.value, nearExpire.entry, { dataRoot, now: now + 25 * 3600 * 1000 }).ok).toBe(false);
+    } finally {
+      cfg.share = { ...(cfg.share || {}), defaultVisibility: prevDefault };
+    }
+  });
+
+  test("handles legacy auth/corrupted visibility fail-closed as private, permanent expiresAt:null exempt from pruning, and safe deletion", () => {
+    const shareDir = freshDir("ownward-share-priv-");
+    const dataRoot = freshDir("ownward-share-priv-data-");
     const now = Date.parse("2026-12-04T12:00:00Z");
-    const pub = publishShare(
-      { title: "内部数据复盘", html: "<!doctype html><html><body>secret</body></html>", visibility: "auth", expiresDays: 3 },
-      { root: shareDir, now, baseUrl: "https://own.example.com" },
+
+    // 历史 "auth" 入参自动映射为 private
+    const pubPriv = publishShare(
+      { title: "绝密复盘", html: "<!doctype html><html><body>secret</body></html>", visibility: "auth", expiresDays: 3 },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
     );
-    expect(pub.url).toBe(`https://own.example.com/share/auth/${pub.entry.token}`);
-    expect(pub.visibilityLabel).toBe("需令牌");
+    expect(pubPriv.entry.visibility).toBe("private");
+    expect(pubPriv.url).toBe(`https://own.example.com/share/private/${pubPriv.entry.token}`);
+    expect(pubPriv.visibilityLabel).toBe("私密");
 
-    // /share/auth/<token> 与旧 /share/<token> 未登录拦截
-    expect(resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "auth", authed: false, now }).kind).toBe("auth-required");
-    expect(resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "legacy", authed: false, now }).kind).toBe("auth-required");
+    // 任意路径未登录一律返回 private-denied，绝不暴露过期状态
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "private", ownerAuthed: false, now }).kind).toBe("private-denied");
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "auth", ownerAuthed: false, now }).kind).toBe("private-denied");
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "link", ownerAuthed: false, now: now + 10 * 86_400_000 }).kind).toBe("private-denied");
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "legacy", ownerAuthed: false, now }).kind).toBe("private-denied");
+    // 不存在的 private/auth token 未登录同样返回 private-denied
+    expect(resolveShareRequest("aaaaaaaaaaaaaaaaaaaaaaaa", undefined, { root: shareDir, dataRoot, routeMode: "private", ownerAuthed: false, now }).kind).toBe("private-denied");
+    expect(resolveShareRequest("aaaaaaaaaaaaaaaaaaaaaaaa", undefined, { root: shareDir, dataRoot, routeMode: "auth", ownerAuthed: false, now }).kind).toBe("private-denied");
+    expect(resolveShareRequest("aaaaaaaaaaaaaaaaaaaaaaaa", undefined, { root: shareDir, dataRoot, routeMode: "private", ownerAuthed: true, now }).kind).toBe("not-found");
 
-    // 严守权限边界：auth 分享手工拼接 /share/link/<token> 未登录绝不能绕过，且给出规范跳转路径
-    const bypassAttempt = resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "link", authed: false, now });
-    expect(bypassAttempt.kind).toBe("auth-required");
-    if (bypassAttempt.kind === "auth-required") {
-      expect(bypassAttempt.canonicalPath).toBe(`/share/auth/${pub.entry.token}`);
-    }
-
-    // 即使已过期，未登录访问 auth 分享也不暴露过期状态
-    expect(resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "link", authed: false, now: now + 4 * 86_400_000 }).kind).toBe("auth-required");
-
-    // 已登录访问 /share/link/<auth-token> 时规范化重定向到 /share/auth/<token>
-    const authedMismatch = resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "link", authed: true, now });
-    expect(authedMismatch).toMatchObject({ kind: "redirect", location: `/share/auth/${pub.entry.token}`, reason: "visibility-mismatch" });
-
-    // 已登录正常访问 /share/auth/<token>
-    const authed = resolveShareRequest(pub.entry.token, undefined, {
-      root: shareDir,
-      routeMode: "auth",
-      authed: true,
-      now,
-      requestOrigin: "https://own.example.com",
-    });
-    expect(authed.kind).toBe("file");
-    if (authed.kind === "file") {
-      expect(authed.csp).toContain(`https://own.example.com/share/auth/${pub.entry.token}/`);
-      expect(authed.csp).not.toContain("allow-same-origin");
-    }
-
-    // link 分享误用 /share/auth/<token> 规范化重定向到 /share/link/<token>
-    const pubLink = publishShare(
-      { title: "公开简报", html: "<p>public</p>", visibility: "link" },
-      { root: shareDir, now, baseUrl: "https://own.example.com" },
-    );
-    expect(resolveShareRequest(pubLink.entry.token, undefined, { root: shareDir, routeMode: "auth", authed: false, now })).toMatchObject({
+    // 已登录经旧 /share/auth/ 或 /share/ 或 /share/link/ 自动规范化重定向到 /share/private/
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "auth", ownerAuthed: true, now })).toMatchObject({
       kind: "redirect",
-      location: `/share/link/${pubLink.entry.token}`,
+      location: `/share/private/${pubPriv.entry.token}`,
+      reason: "visibility-mismatch",
+    });
+    expect(resolveShareRequest(pubPriv.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "legacy", ownerAuthed: true, now })).toMatchObject({
+      kind: "redirect",
+      location: `/share/private/${pubPriv.entry.token}`,
       reason: "visibility-mismatch",
     });
 
-    // 未登录访问不存在的 /share/auth/<token> 返回 auth-required（不暴露 token 存在性）；已登录返回 not-found
-    expect(resolveShareRequest("aaaaaaaaaaaaaaaaaaaaaaaa", undefined, { root: shareDir, routeMode: "auth", authed: false, now }).kind).toBe("auth-required");
-    expect(resolveShareRequest("aaaaaaaaaaaaaaaaaaaaaaaa", undefined, { root: shareDir, routeMode: "auth", authed: true, now }).kind).toBe("not-found");
+    // 永久分享（expiresAt: null）永不被 pruneExpiredShares 清理
+    const pubPerm = publishShare(
+      { title: "永久架构文档", html: "<p>forever</p>", visibility: "link", expiresDays: 0 },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+    );
+    expect(pubPerm.entry.expiresAt).toBeNull();
 
-    // 过期、listShares 列表格式、回收与删除
-    const expired = resolveShareRequest(pub.entry.token, undefined, { root: shareDir, routeMode: "auth", authed: true, now: now + 4 * 86_400_000 });
-    expect(expired.kind).toBe("expired");
-    const activeList = listShares({ root: shareDir, now: now + 4 * 86_400_000, baseUrl: "https://own.example.com" });
-    expect(activeList.map((x) => x.token)).toEqual([pubLink.entry.token]);
-    expect(activeList[0]).toMatchObject({ url: `https://own.example.com/share/link/${pubLink.entry.token}`, visibility: "link", visibilityLabel: "免登" });
-    const allList = listShares({ root: shareDir, includeExpired: true, now: now + 4 * 86_400_000, baseUrl: "https://own.example.com" });
-    expect(allList.find((x) => x.token === pub.entry.token)).toMatchObject({
-      url: `https://own.example.com/share/auth/${pub.entry.token}`,
-      visibility: "auth",
-      visibilityLabel: "需令牌",
-      expired: true,
-    });
-
-    // 损坏的 visibility 字段 fail-closed 按 auth 处理
+    // 损坏 visibility 字段 fail-closed 按 private 处理
     const indexPath = join(shareDir, "index.json");
     const rawIdx = JSON.parse(readFileSync(indexPath, "utf8"));
-    rawIdx.items.find((x: any) => x.token === pubLink.entry.token).visibility = "corrupted";
-    writeFileSync(indexPath, JSON.stringify(rawIdx));
-    expect(resolveShareRequest(pubLink.entry.token, undefined, { root: shareDir, routeMode: "link", authed: false, now }).kind).toBe("auth-required");
-    expect(listShares({ root: shareDir, now, baseUrl: "https://own.example.com" }).find((x) => x.token === pubLink.entry.token)).toMatchObject({
-      visibility: "auth",
-      visibilityLabel: "需令牌",
-      url: `https://own.example.com/share/auth/${pubLink.entry.token}`,
+    rawIdx.items.push({
+      token: "CorruptedVisToken12345678",
+      title: "损坏记录",
+      slug: "bad",
+      relDir: pubPerm.entry.relDir,
+      entry: "index.html",
+      visibility: "corrupted-value",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: null,
+      bytes: 10,
     });
+    writeFileSync(indexPath, JSON.stringify(rawIdx));
+    expect(resolveShareRequest("CorruptedVisToken12345678", undefined, { root: shareDir, dataRoot, routeMode: "link", ownerAuthed: false, now }).kind).toBe("private-denied");
 
-    // 过期超过宽限期后被自动回收
-    const pruned = pruneExpiredShares({ root: shareDir, now: now + 11 * 86_400_000, graceDays: 7 });
+    // 100 天后执行清理：临时过期项被清理，永久分享完好保留
+    const pruned = pruneExpiredShares({ root: shareDir, now: now + 100 * 86_400_000, graceDays: 7 });
     expect(pruned).toBe(1);
-    expect(existsSync(pub.localPath)).toBe(false);
+    expect(existsSync(pubPriv.localPath)).toBe(false);
+    expect(existsSync(pubPerm.localPath)).toBe(true);
 
-    // 手动删除
-    const pub2 = publishShare({ title: "待撤销", html: "<p>temp</p>" }, { root: shareDir, now });
-    expect(deleteShare(pub2.entry.token, { root: shareDir })).toBe(true);
-    expect(existsSync(pub2.localPath)).toBe(false);
-    expect(resolveShareRequest(pub2.entry.token, undefined, { root: shareDir, authed: true, now }).kind).toBe("not-found");
+    // 切换 link -> passcode 自动生成 6 位码；切回 private 立即失效；删除安全清理目录
+    const toCode = updateShare(pubPerm.entry.token, { visibility: "passcode" }, { root: shareDir, dataRoot, now });
+    expect(toCode.ok).toBe(true);
+    if (toCode.ok) {
+      expect(toCode.generatedPasscode).toBe(true);
+      expect(toCode.share.passcode?.length).toBe(6);
+      const unlocked = verifyShareUnlock(pubPerm.entry.token, toCode.share.passcode!, { ip: "10.0.0.1", root: shareDir, dataRoot, now });
+      expect(unlocked.kind).toBe("ok");
+      // 切回 private -> 再切回 passcode：旧 Cookie 必须彻底失效
+      updateShare(pubPerm.entry.token, { visibility: "private" }, { root: shareDir, dataRoot, now: now + 1000 });
+      expect(resolveShareRequest(pubPerm.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, passcodeCookie: unlocked.kind === "ok" ? unlocked.cookieValue : "", now: now + 2000 }).kind).toBe("private-denied");
+      updateShare(pubPerm.entry.token, { visibility: "passcode" }, { root: shareDir, dataRoot, now: now + 3000 });
+      expect(resolveShareRequest(pubPerm.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: false, passcodeCookie: unlocked.kind === "ok" ? unlocked.cookieValue : "", now: now + 4000 }).kind).toBe("passcode-required");
+    }
+
+    // 防止越界 relDir 删除外部目录
+    const outsideDir = freshDir("ownward-share-outside-");
+    const marker = join(outsideDir, "keep.txt");
+    writeFileSync(marker, "keep");
+    const rawIdx2 = JSON.parse(readFileSync(indexPath, "utf8"));
+    rawIdx2.items.push({
+      token: "EscapeRelDirToken12345678",
+      title: "恶意路径",
+      slug: "evil",
+      relDir: `../../${outsideDir.split("/").pop()}`,
+      entry: "index.html",
+      visibility: "private",
+      createdAt: new Date(now).toISOString(),
+      expiresAt: null,
+      bytes: 10,
+    });
+    writeFileSync(indexPath, JSON.stringify(rawIdx2));
+    expect(deleteShare("EscapeRelDirToken12345678", { root: shareDir })).toBe(true);
+    expect(existsSync(marker)).toBe(true);
+
+    // 正常删除清理磁盘文件
+    expect(deleteShare(pubPerm.entry.token, { root: shareDir })).toBe(true);
+    expect(existsSync(pubPerm.localPath)).toBe(false);
   });
 
-  test("handles directory static sites: trailing-slash redirects, nested subdirs, nested entry, legacy index, and CSP", () => {
+  test("directory share in passcode mode injects signed asset base without allow-same-origin and revokes on passcode reset", () => {
     const shareDir = freshDir("ownward-share-dir-");
+    const dataRoot = freshDir("ownward-share-dir-data-");
     const srcDir = freshDir("ownward-share-dir-src-");
+    const now = Date.parse("2026-12-08T12:00:00Z");
+
     mkdirSync(join(srcDir, "docs"), { recursive: true });
     mkdirSync(join(srcDir, "assets"), { recursive: true });
-    writeFileSync(join(srcDir, "index.html"), "<!doctype html><html><head><link rel='stylesheet' href='assets/app.css'></head><body><img src='chart.svg'><a href='docs/'>Docs</a></body></html>");
+    writeFileSync(join(srcDir, "index.html"), "<!doctype html><html><head><link rel='stylesheet' href='assets/app.css'><script src='assets/app.js'></script></head><body><img src='chart.svg'><a href='docs/'>Docs</a></body></html>");
     writeFileSync(join(srcDir, "chart.svg"), "<svg xmlns='http://www.w3.org/2000/svg'></svg>");
-    writeFileSync(join(srcDir, "assets", "app.css"), "body{margin:0}");
+    writeFileSync(join(srcDir, "assets", "app.css"), "body{color:rgb(12,34,56)}");
+    writeFileSync(join(srcDir, "assets", "app.js"), "window.__APP_LOADED=true;");
     writeFileSync(join(srcDir, "docs", "index.html"), "<!doctype html><html><body>Nested Docs</body></html>");
 
-    const pubLinkDir = publishShare({ title: "静态站点", sourcePath: srcDir, visibility: "link" }, { root: shareDir, baseUrl: "https://own.example.com" });
-    expect(pubLinkDir.url).toBe(`https://own.example.com/share/link/${pubLinkDir.entry.token}`);
-    expect(pubLinkDir.entry.isDir).toBe(true);
+    const pubDir = publishShare({ title: "凭码目录站点", sourcePath: srcDir, visibility: "passcode" }, { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" });
+    expect(pubDir.entry.isDir).toBe(true);
+    const unlocked = verifyShareUnlock(pubDir.entry.token, pubDir.passcode!, { ip: "198.51.100.7", root: shareDir, dataRoot, now });
+    expect(unlocked.kind).toBe("ok");
+    if (unlocked.kind !== "ok") throw new Error("unlock failed");
 
-    // 无末尾斜杠自动重定向补 /，保证相对路径生效
-    expect(resolveShareRequest(pubLinkDir.entry.token, undefined, { root: shareDir, routeMode: "link", hasTrailingSlash: false })).toMatchObject({
+    // 缺末尾斜杠自动补 /
+    expect(resolveShareRequest(pubDir.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", passcodeCookie: unlocked.cookieValue, hasTrailingSlash: false, now })).toMatchObject({
       kind: "redirect",
-      location: `/share/link/${pubLinkDir.entry.token}/`,
+      location: `/share/code/${pubDir.entry.token}/`,
       reason: "trailing-slash",
     });
-    // 带末尾斜杠直接提供入口页，且 CSP 指向 /share/link/<token>/
-    const dirIndex = resolveShareRequest(pubLinkDir.entry.token, "", {
+
+    // 带末尾斜杠返回 HTML：严格无 allow-same-origin，且注入签名子资源 <base href="/share/code/<tok>/~a/<grant>/">
+    const page = resolveShareRequest(pubDir.entry.token, "", {
       root: shareDir,
-      routeMode: "link",
+      dataRoot,
+      routeMode: "passcode",
+      passcodeCookie: unlocked.cookieValue,
       hasTrailingSlash: true,
       requestOrigin: "https://own.example.com",
+      now,
     });
-    expect(dirIndex.kind).toBe("file");
-    if (dirIndex.kind === "file") {
-      expect(dirIndex.csp).toContain(`https://own.example.com/share/link/${pubLinkDir.entry.token}/`);
-      expect(dirIndex.csp).not.toContain("allow-same-origin");
-    }
-    // 子资源与子目录 index.html
-    const svg = resolveShareRequest(pubLinkDir.entry.token, "chart.svg", { root: shareDir, routeMode: "link" });
-    expect(svg.kind).toBe("file");
-    if (svg.kind === "file") {
-      expect(svg.mime).toBe("image/svg+xml");
-      expect(svg.csp).toContain("sandbox;");
-      expect(svg.csp).not.toContain("allow-scripts");
-      expect(svg.csp).not.toContain("allow-same-origin");
-    }
-    expect(resolveShareRequest(pubLinkDir.entry.token, "chart.svg/", { root: shareDir, routeMode: "link" }).kind).toBe("not-found");
-    expect(resolveShareRequest(pubLinkDir.entry.token, "docs", { root: shareDir, routeMode: "link" })).toMatchObject({
-      kind: "redirect",
-      location: `/share/link/${pubLinkDir.entry.token}/docs/`,
-      reason: "trailing-slash",
-    });
-    const docsPage = resolveShareRequest(pubLinkDir.entry.token, "docs/", {
+    expect(page.kind).toBe("file");
+    if (page.kind !== "file") throw new Error("expected file");
+    expect(page.csp).toContain("sandbox allow-scripts");
+    expect(page.csp).not.toContain("allow-same-origin");
+    const html = Buffer.from(page.bin).toString("utf8");
+    const baseMatch = html.match(/<base href="(\/share\/code\/[^"]+\/~a\/([^/"]+)\/)">/);
+    expect(baseMatch).toBeTruthy();
+    const grant = baseMatch![2]!;
+    expect(page.csp).toContain(`https://own.example.com/share/code/${pubDir.entry.token}/~a/${grant}/`);
+
+    // 无 Cookie 凭 ~a/<grant> 加载独立 CSS / JS / SVG 子资源
+    const cssRes = resolveShareRequest(pubDir.entry.token, "assets/app.css", {
       root: shareDir,
-      routeMode: "link",
-      requestOrigin: "https://own.example.com",
+      dataRoot,
+      routeMode: "passcode",
+      ownerAuthed: false,
+      assetGrant: { kind: "a", grant },
+      now,
     });
-    expect(docsPage.kind).toBe("file");
-    if (docsPage.kind === "file") {
-      expect(Buffer.from(docsPage.bin).toString("utf8")).toContain("Nested Docs");
-      expect(docsPage.csp).toContain(`https://own.example.com/share/link/${pubLinkDir.entry.token}/`);
+    expect(cssRes.kind).toBe("file");
+    if (cssRes.kind === "file") {
+      expect(cssRes.mime).toBe("text/css; charset=utf-8");
+      expect(Buffer.from(cssRes.bin).toString("utf8")).toContain("rgb(12,34,56)");
+    }
+    const svgRes = resolveShareRequest(pubDir.entry.token, "chart.svg", {
+      root: shareDir,
+      dataRoot,
+      routeMode: "passcode",
+      ownerAuthed: false,
+      assetGrant: { kind: "a", grant },
+      now,
+    });
+    expect(svgRes.kind).toBe("file");
+    if (svgRes.kind === "file") {
+      expect(svgRes.csp).toContain("sandbox;");
+      expect(svgRes.csp).not.toContain("allow-scripts");
+      expect(svgRes.csp).not.toContain("allow-same-origin");
     }
 
-    // 嵌套入口文件（entry: "docs/index.html"）重定向到具体入口路径
-    const pubNestedEntry = publishShare({ title: "子目录入口", sourcePath: srcDir, entry: "docs/index.html", visibility: "link" }, { root: shareDir });
-    expect(resolveShareRequest(pubNestedEntry.entry.token, undefined, { root: shareDir, routeMode: "link", hasTrailingSlash: false })).toMatchObject({
-      kind: "redirect",
-      location: `/share/link/${pubNestedEntry.entry.token}/docs/index.html`,
+    // 通过 ~a/<grant> 访问子页面 HTML 时 302 跳回干净规范路径
+    const subHtmlViaGrant = resolveShareRequest(pubDir.entry.token, "docs/", {
+      root: shareDir,
+      dataRoot,
+      routeMode: "passcode",
+      ownerAuthed: false,
+      assetGrant: { kind: "a", grant },
+      now,
     });
-    expect(resolveShareRequest(pubNestedEntry.entry.token, "docs/index.html", { root: shareDir, routeMode: "link" }).kind).toBe("file");
-
-    // 兼容旧版 index.json（无 isDir 字段）的目录分享
-    const indexPath = join(shareDir, "index.json");
-    const rawIdx = JSON.parse(readFileSync(indexPath, "utf8"));
-    delete rawIdx.items.find((x: any) => x.token === pubLinkDir.entry.token).isDir;
-    writeFileSync(indexPath, JSON.stringify(rawIdx));
-    expect(resolveShareRequest(pubLinkDir.entry.token, undefined, { root: shareDir, routeMode: "legacy", hasTrailingSlash: false })).toMatchObject({
+    expect(subHtmlViaGrant).toMatchObject({
       kind: "redirect",
-      location: `/share/${pubLinkDir.entry.token}/`,
-      reason: "trailing-slash",
+      location: `/share/code/${pubDir.entry.token}/docs/`,
+      reason: "asset-html",
     });
 
-    // auth 目录分享：未登录不重定向直接拦住；已登录经 /share/link/ 一步跳转到 /share/auth/<token>/
-    const pubAuthDir = publishShare({ title: "受限站点", sourcePath: srcDir, visibility: "auth" }, { root: shareDir });
-    expect(resolveShareRequest(pubAuthDir.entry.token, undefined, { root: shareDir, routeMode: "auth", authed: false, hasTrailingSlash: false }).kind).toBe("auth-required");
-    expect(resolveShareRequest(pubAuthDir.entry.token, undefined, { root: shareDir, routeMode: "link", authed: false, hasTrailingSlash: false }).kind).toBe("auth-required");
-    expect(resolveShareRequest(pubAuthDir.entry.token, "assets/app.css", { root: shareDir, routeMode: "link", authed: false }).kind).toBe("auth-required");
-    expect(resolveShareRequest(pubAuthDir.entry.token, undefined, { root: shareDir, routeMode: "link", authed: true, hasTrailingSlash: false })).toMatchObject({
-      kind: "redirect",
-      location: `/share/auth/${pubAuthDir.entry.token}/`,
-      reason: "visibility-mismatch",
-    });
-    expect(resolveShareRequest(pubAuthDir.entry.token, undefined, { root: shareDir, routeMode: "auth", authed: true, hasTrailingSlash: false })).toMatchObject({
-      kind: "redirect",
-      location: `/share/auth/${pubAuthDir.entry.token}/`,
-      reason: "trailing-slash",
-    });
+    // 重置访问码后，旧 ~a/<grant> 立即失效！
+    updateShare(pubDir.entry.token, { resetPasscode: true }, { root: shareDir, dataRoot, now: now + 1000 });
+    expect(resolveShareRequest(pubDir.entry.token, "assets/app.css", {
+      root: shareDir,
+      dataRoot,
+      routeMode: "passcode",
+      ownerAuthed: false,
+      assetGrant: { kind: "a", grant },
+      now: now + 2000,
+    }).kind).toBe("passcode-required");
   });
 
-  test("publish_share and list_shares MCP tools return typed URLs and explicit visibility metadata", async () => {
+  test("publish_share and list_shares MCP tools default to passcode, return code+expiry, and auto-capture source", async () => {
     const shareDir = freshDir("ownward-share-mcp-");
     const prevShare = cfg.share;
     const prevNotify = cfg.notify;
-    cfg.share = { root: shareDir, defaultVisibility: "link", defaultExpireDays: 30 };
+    cfg.share = { root: shareDir, defaultVisibility: "passcode", defaultExpireDays: 30 };
     cfg.notify = { ...(cfg.notify || {}), workbenchUrl: "https://own.example.com" };
     try {
       registerShareTools();
@@ -337,47 +453,55 @@ describe("share HTML hosting", () => {
       const listTool = findAgentTool("list_shares", "task");
       expect(pubTool).toBeDefined();
       expect(listTool).toBeDefined();
-      expect(pubTool!.description).toContain("/share/link/<token>");
-      expect(pubTool!.description).toContain("/share/auth/<token>");
-      expect(listTool!.description).toContain("免登/需令牌");
+      expect(pubTool!.description).toContain("/share/code/<token>");
+      expect(pubTool!.description).toContain("/share/private/<token>");
 
-      const fakeCaller = { mainTask: { id: "t-share", roleId: "owner-internal" }, sessionLive: true, kind: "task" as const } as any;
-      const rLink = await pubTool!.handler(fakeCaller, { title: "公开调研", html: "<h1>Public</h1>", visibility: "link" }) as any;
-      const rAuth = await pubTool!.handler(fakeCaller, { title: "内部复盘", html: "<h1>Internal</h1>", visibility: "auth" }) as any;
+      const fakeCaller = {
+        mainTask: { id: "t-share-1", roleId: "owner-internal", roleName: "ownward Owner" },
+        sessionId: "sess-abc-123",
+        sessionLive: true,
+        kind: "task" as const,
+      } as any;
 
-      expect(rLink).toMatchObject({
+      const rDefault = await pubTool!.handler(fakeCaller, { title: "默认凭码调研", html: "<h1>Default Passcode</h1>", summary: "一句话摘要" }) as any;
+      const rLink = await pubTool!.handler(fakeCaller, { title: "公开简报", html: "<h1>Public</h1>", visibility: "link", expires_days: 0 }) as any;
+      const rPriv = await pubTool!.handler(fakeCaller, { title: "私密笔记", html: "<h1>Private</h1>", visibility: "private" }) as any;
+
+      expect(rDefault).toMatchObject({
         ok: true,
-        visibility: "link",
-        visibility_label: "免登",
+        visibility: "passcode",
+        visibility_label: "凭码",
+        source: { taskId: "t-share-1", sessionId: "sess-abc-123", roleId: "owner-internal", roleName: "ownward Owner" },
       });
+      expect(rDefault.url).toBe(`https://own.example.com/share/code/${rDefault.token}`);
+      expect(rDefault.passcode).toBeTruthy();
+      expect(rDefault.passcode.length).toBe(6);
+      expect(rDefault.share_summary).toContain("[凭码]");
+      expect(rDefault.share_summary).toContain(rDefault.passcode);
+
+      expect(rLink).toMatchObject({ ok: true, visibility: "link", visibility_label: "免登", expires_at: null, passcode: null });
       expect(rLink.url).toBe(`https://own.example.com/share/link/${rLink.token}`);
-      expect(rLink.share_summary).toContain("[免登]");
-      expect(rLink.share_summary).toContain(rLink.url);
+      expect(rPriv).toMatchObject({ ok: true, visibility: "private", visibility_label: "私密", passcode: null });
+      expect(rPriv.url).toBe(`https://own.example.com/share/private/${rPriv.token}`);
 
-      expect(rAuth).toMatchObject({
-        ok: true,
-        visibility: "auth",
-        visibility_label: "需令牌",
-      });
-      expect(rAuth.url).toBe(`https://own.example.com/share/auth/${rAuth.token}`);
-      expect(rAuth.access_hint).toContain("Ownward 令牌");
-      expect(rAuth.share_summary).toContain("[需令牌]");
-      expect(rAuth.share_summary).toContain(rAuth.url);
-
+      // list_shares 批量列出不暴露其他分享的明文访问码
       const listed = await listTool!.handler(fakeCaller, { limit: 10 }) as any;
       expect(listed.ok).toBe(true);
-      expect(listed.count).toBe(2);
-      const byToken = new Map<string, any>(listed.shares.map((s: any) => [s.token, s]));
-      expect(byToken.get(rLink.token)).toMatchObject({
-        url: `https://own.example.com/share/link/${rLink.token}`,
-        visibility: "link",
-        visibility_label: "免登",
+      expect(listed.count).toBe(3);
+      const defItem = listed.shares.find((s: any) => s.token === rDefault.token);
+      expect(defItem).toMatchObject({
+        visibility: "passcode",
+        visibility_label: "凭码",
+        has_passcode: true,
+        role_id: "owner-internal",
+        role_name: "ownward Owner",
       });
-      expect(byToken.get(rAuth.token)).toMatchObject({
-        url: `https://own.example.com/share/auth/${rAuth.token}`,
-        visibility: "auth",
-        visibility_label: "需令牌",
-      });
+      expect("passcode" in defItem).toBe(false);
+
+      // listAdminShares 管理员视角可解密查看访问码、按关键词和权限筛选
+      const adminPass = listAdminShares({ root: shareDir, q: "一句话摘要", visibility: "passcode", includeExpired: true });
+      expect(adminPass.shares).toHaveLength(1);
+      expect(adminPass.shares[0]!.passcode).toBe(rDefault.passcode);
     } finally {
       cfg.share = prevShare;
       cfg.notify = prevNotify;
@@ -392,19 +516,16 @@ describe("share HTML hosting", () => {
 
     writeFileSync(join(srcDir, "index.html"), "<!doctype html><html><img src='chart.svg'></html>");
     writeFileSync(join(srcDir, "chart.svg"), "<svg></svg>");
-    const pub = publishShare({ title: "带图报告", sourcePath: srcDir }, { root: shareDir });
+    const pub = publishShare({ title: "带图报告", sourcePath: srcDir, visibility: "link" }, { root: shareDir });
 
     expect(resolveShareRequest(pub.entry.token, "chart.svg", { root: shareDir, routeMode: "link" }).kind).toBe("file");
     expect(resolveShareRequest(pub.entry.token, "../index.json", { root: shareDir, routeMode: "link" }).kind).toBe("not-found");
     expect(resolveShareRequest(pub.entry.token, "..%2Findex.json", { root: shareDir, routeMode: "link" }).kind).toBe("not-found");
-    expect(resolveShareRequest(pub.entry.token, "../index.json", { root: shareDir, routeMode: "auth" }).kind).toBe("not-found");
     expect(resolveShareRequest(pub.entry.token, ".hidden", { root: shareDir, routeMode: "link" }).kind).toBe("not-found");
 
-    // 放入软链到 share 目录内，也必须被 realpath + isStrictlyWithin 拦截
     symlinkSync(outsideFile, join(shareDir, pub.entry.relDir, "leak.txt"));
-    expect(resolveShareRequest(pub.entry.token, "leak.txt", { root: shareDir }).kind).toBe("not-found");
+    expect(resolveShareRequest(pub.entry.token, "leak.txt", { root: shareDir, routeMode: "link" }).kind).toBe("not-found");
 
-    // 源目录含符号链接或不允许的脚本扩展名必须拒绝发布
     const badSrc = freshDir("ownward-share-bad-");
     writeFileSync(join(badSrc, "index.html"), "<!doctype html><html></html>");
     writeFileSync(join(badSrc, "run.sh"), "#!/bin/sh\necho hi");
@@ -416,30 +537,34 @@ describe("share HTML hosting", () => {
     expect(() => publishShare({ title: "含软链", sourcePath: linkSrc }, { root: shareDir })).toThrow(/符号链接/);
   });
 
-  test("remote listen=all enforces /share/link & /share/auth boundaries, legacy compat, dir redirects, auth prompts, and API protection", async () => {
+  test("HTTP integration (listen=all): 3-tier routes, POST-only passcode unlock, reset kickout, dir assets, admin CRUD & sandbox protection", async () => {
     const dataRoot = freshDir("ownward-share-http-data-");
-    const shareRoot = freshDir("ownward-share-http-root-");
+    const shareDir = freshDir("ownward-share-http-root-");
     const siteDir = freshDir("ownward-share-http-site-");
+    mkdirSync(join(siteDir, "assets"), { recursive: true });
     mkdirSync(join(siteDir, "docs"), { recursive: true });
-    writeFileSync(join(siteDir, "index.html"), "<!doctype html><html><body><h1>Dir Home</h1><img src='chart.svg'></body></html>");
+    writeFileSync(join(siteDir, "index.html"), "<!doctype html><html><head><link rel='stylesheet' href='assets/app.css'></head><body><h1>Dir Passcode Home</h1><img src='chart.svg'><a href='docs/'>Docs</a></body></html>");
+    writeFileSync(join(siteDir, "assets", "app.css"), "body{background:#123456}");
     writeFileSync(join(siteDir, "chart.svg"), "<svg xmlns='http://www.w3.org/2000/svg'></svg>");
-    writeFileSync(join(siteDir, "docs", "index.html"), "<!doctype html><html><body>Sub Docs</body></html>");
+    writeFileSync(join(siteDir, "docs", "index.html"), "<!doctype html><html><body>Sub Docs Page</body></html>");
 
     const script = `
       import { readFileSync } from "fs";
       import { join } from "path";
       import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
       import { publishShare } from ${JSON.stringify(join(import.meta.dir, "share.ts"))};
-      const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
       const port = reservation.port;
       reservation.stop(true);
       cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
       cfg.notify = { ...(cfg.notify || {}), workbenchUrl: "https://own.example.com" };
-      cfg.share = { root: ${JSON.stringify(shareRoot)}, defaultVisibility: "link", defaultExpireDays: 30 };
-      const pubLink = publishShare({ title: "公开对比", html: "<h1>Hello Share</h1>", visibility: "link" });
-      const pubAuth = publishShare({ title: "绝密内部代号XYZ", html: "<h1>Private Share</h1>", visibility: "auth" });
-      const pubLinkDir = publishShare({ title: "公开站点", sourcePath: ${JSON.stringify(siteDir)}, visibility: "link" });
-      const pubAuthDir = publishShare({ title: "受限站点", sourcePath: ${JSON.stringify(siteDir)}, visibility: "auth" });
+      cfg.share = { root: ${JSON.stringify(shareDir)}, defaultVisibility: "passcode", defaultExpireDays: 30 };
+
+      const pubLink = publishShare({ title: "公开对比", html: "<h1>Hello Link</h1>", visibility: "link" });
+      const pubPriv = publishShare({ title: "绝密内部代号XYZ", html: "<h1>Private Only</h1>", visibility: "private" });
+      const pubCode = publishShare({ title: "单页凭码", html: "<h1>Passcode Single</h1>", visibility: "passcode" });
+      const pubCodeDir = publishShare({ title: "目录凭码站点", sourcePath: ${JSON.stringify(siteDir)}, visibility: "passcode" });
+
       const { startServer } = await import(${JSON.stringify(join(import.meta.dir, "server.ts"))});
       const server = startServer({ port }), base = "http://127.0.0.1:" + server.port;
       const apiToken = readFileSync(join(process.env.OWNWARD_DATA_ROOT, "secrets/api-token.txt"), "utf8").trim();
@@ -447,136 +572,129 @@ describe("share HTML hosting", () => {
       const remoteHtmlHdr = { ...remoteHdr, accept: "text/html,application/xhtml+xml" };
       const remoteAuthHdr = { ...remoteHdr, authorization: "Bearer " + apiToken };
 
-      // 1. 新路由 /share/link/<token> 与旧路由 /share/<token> 免登访问
-      const rNewLink = await fetch(base + "/share/link/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rNewLinkBody = await rNewLink.text();
+      // 1. /share/link 免登；旧 /share/<tok> 302 规范化跳到 /share/link/<tok>
+      const rLink = await fetch(base + "/share/link/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
+      const rLinkBody = await rLink.text();
       const rLegacyLink = await fetch(base + "/share/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rLegacyLinkBody = await rLegacyLink.text();
 
-      // 2. 受限分享：/share/auth/<token>、/share/link/<auth-token>（防绕过）、旧 /share/<auth-token> 未鉴权拦截
-      const rAuthHtmlDeny = await fetch(base + "/share/auth/" + pubAuth.entry.token, { headers: remoteHtmlHdr, redirect: "manual" });
-      const rAuthHtmlBody = await rAuthHtmlDeny.text();
-      const rAuthTextDeny = await fetch(base + "/share/auth/" + pubAuth.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rAuthTextBody = await rAuthTextDeny.text();
-      const rBypassLinkDeny = await fetch(base + "/share/link/" + pubAuth.entry.token, { headers: remoteHtmlHdr, redirect: "manual" });
-      const rBypassLinkBody = await rBypassLinkDeny.text();
-      const rBypassSubDeny = await fetch(base + "/share/link/" + pubAuthDir.entry.token + "/chart.svg", { headers: remoteHdr, redirect: "manual" });
-      const rLegacyAuthDeny = await fetch(base + "/share/" + pubAuth.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rLegacyAuthBody = await rLegacyAuthDeny.text();
-      const rBadTokenHtml = await fetch(base + "/share/auth/" + pubAuth.entry.token + "?token=wrongtok", { headers: remoteHtmlHdr, redirect: "manual" });
-      const rBadTokenBody = await rBadTokenHtml.text();
+      // 2. private（含旧 /share/auth/ 和手工拼 /share/link/）：401 提示仅本人可查看，绝不提示或接受主 Token
+      const rPrivDeny = await fetch(base + "/share/private/" + pubPriv.entry.token, { headers: remoteHtmlHdr, redirect: "manual" });
+      const rPrivDenyBody = await rPrivDeny.text();
+      const rPrivWithMasterTokQuery = await fetch(base + "/share/private/" + pubPriv.entry.token + "?token=" + apiToken, { headers: remoteHtmlHdr, redirect: "manual" });
+      const rAuthCompatDeny = await fetch(base + "/share/auth/" + pubPriv.entry.token, { headers: remoteHdr, redirect: "manual" });
+      const rPrivOwner = await fetch(base + "/share/private/" + pubPriv.entry.token, { headers: remoteAuthHdr, redirect: "manual" });
+      const rPrivOwnerPreview = await fetch(base + "/share/private/" + pubPriv.entry.token + "?preview=1", { headers: remoteAuthHdr, redirect: "manual" });
 
-      // 3. ?token= 登录引导：从误拼的 /share/link/<auth-token> 鉴权通过后自动跳到规范路径 /share/auth/<auth-token>
-      const rLoginViaBypass = await fetch(base + "/share/link/" + pubAuth.entry.token + "?token=" + apiToken, { headers: remoteHtmlHdr, redirect: "manual" });
-      const loginCookie = (rLoginViaBypass.headers.get("set-cookie") || "").split(";")[0];
-      const rAuthByCookie = await fetch(base + (rLoginViaBypass.headers.get("location") || ""), { headers: { ...remoteHtmlHdr, cookie: loginCookie }, redirect: "manual" });
-      const rAuthByCookieBody = await rAuthByCookie.text();
+      // 3. passcode：Query 传明文码无效；仅 POST 解锁生效，下发单页 HttpOnly Cookie
+      const rCodeQueryBypass = await fetch(base + "/share/code/" + pubCode.entry.token + "?code=" + pubCode.passcode + "&passcode=" + pubCode.passcode, { headers: remoteHtmlHdr, redirect: "manual" });
+      const rCodeWrongPost = await fetch(base + "/share/code/" + pubCode.entry.token, {
+        method: "POST",
+        headers: { ...remoteHtmlHdr, "content-type": "application/x-www-form-urlencoded", origin: "https://own.example.com" },
+        body: "passcode=WRONG1",
+        redirect: "manual",
+      });
+      const rCodeOkPost = await fetch(base + "/share/code/" + pubCode.entry.token, {
+        method: "POST",
+        headers: { ...remoteHtmlHdr, "content-type": "application/x-www-form-urlencoded", origin: "https://own.example.com" },
+        body: "passcode=" + encodeURIComponent(pubCode.passcode),
+        redirect: "manual",
+      });
+      const setCookie = rCodeOkPost.headers.get("set-cookie") || "";
+      const codeCookiePair = setCookie.split(";")[0];
+      const rCodeRead = await fetch(base + "/share/code/" + pubCode.entry.token, { headers: { ...remoteHtmlHdr, cookie: codeCookiePair }, redirect: "manual" });
+      const rCodeReadBody = await rCodeRead.text();
+      // 跨页隔离：拿 pubCode 的 cookie 访问 pubCodeDir 必须仍被拦
+      const rCodeCross = await fetch(base + "/share/code/" + pubCodeDir.entry.token + "/", { headers: { ...remoteHtmlHdr, cookie: codeCookiePair }, redirect: "manual" });
 
-      // 4. 鉴权后及路径不匹配规范化跳转
-      const rAuthedBypassRedirect = await fetch(base + "/share/link/" + pubAuth.entry.token, { headers: remoteAuthHdr, redirect: "manual" });
-      const rLinkOnAuthPath = await fetch(base + "/share/auth/" + pubLink.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rLegacyAuthOk = await fetch(base + "/share/" + pubAuth.entry.token, { headers: remoteAuthHdr, redirect: "manual" });
+      // 4. 目录型分享凭码解锁 + 无 Cookie 经 ~a/<grant> 加载 CSS
+      const rDirPost = await fetch(base + "/share/code/" + pubCodeDir.entry.token, {
+        method: "POST",
+        headers: { ...remoteHtmlHdr, "content-type": "application/x-www-form-urlencoded", origin: "https://own.example.com" },
+        body: "passcode=" + encodeURIComponent(pubCodeDir.passcode),
+        redirect: "manual",
+      });
+      const dirCookie = (rDirPost.headers.get("set-cookie") || "").split(";")[0];
+      const rDirPage = await fetch(base + (rDirPost.headers.get("location") || ""), { headers: { ...remoteHtmlHdr, cookie: dirCookie }, redirect: "manual" });
+      const rDirHtml = await rDirPage.text();
+      const baseHref = rDirHtml.match(/<base href="([^"]+)">/)?.[1] || "";
+      const rDirCssNoCookie = baseHref ? await fetch(base + baseHref + "assets/app.css", { headers: remoteHdr, redirect: "manual" }) : null;
 
-      // 5. 目录型静态站点：末尾斜杠重定向、子路径、子目录、CSP 隔离
-      const rLinkDirNoSlash = await fetch(base + "/share/link/" + pubLinkDir.entry.token + "?q=1", { headers: remoteHdr, redirect: "manual" });
-      const rLinkDirSlash = await fetch(base + "/share/link/" + pubLinkDir.entry.token + "/", { headers: remoteHdr, redirect: "manual" });
-      const rLinkDirSvg = await fetch(base + "/share/link/" + pubLinkDir.entry.token + "/chart.svg", { headers: remoteHdr, redirect: "manual" });
-      const rLinkDirSubNoSlash = await fetch(base + "/share/link/" + pubLinkDir.entry.token + "/docs", { headers: remoteHdr, redirect: "manual" });
-      const rLinkDirSubSlash = await fetch(base + "/share/link/" + pubLinkDir.entry.token + "/docs/", { headers: remoteHdr, redirect: "manual" });
-      const rLegacyDirNoSlash = await fetch(base + "/share/" + pubLinkDir.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rLegacyDirSvg = await fetch(base + "/share/" + pubLinkDir.entry.token + "/chart.svg", { headers: remoteHdr, redirect: "manual" });
-      const rAuthDirDeny = await fetch(base + "/share/auth/" + pubAuthDir.entry.token, { headers: remoteHdr, redirect: "manual" });
-      const rAuthDirNoSlash = await fetch(base + "/share/auth/" + pubAuthDir.entry.token, { headers: remoteAuthHdr, redirect: "manual" });
-      const rAuthDirSlash = await fetch(base + "/share/auth/" + pubAuthDir.entry.token + "/", { headers: remoteAuthHdr, redirect: "manual" });
-      const rAuthDirSvg = await fetch(base + "/share/auth/" + pubAuthDir.entry.token + "/chart.svg", { headers: remoteAuthHdr, redirect: "manual" });
+      // 5. 管理 API：未登录 401、沙箱 Origin:null 403、本机无 Origin 写 403 HUMAN_ONLY、管理员 PATCH 重置码立即踢掉旧 Cookie
+      const rSharesAnon = await fetch(base + "/api/shares", { headers: remoteHdr });
+      const rSharesSandbox = await fetch(base + "/api/shares", { headers: { ...remoteAuthHdr, origin: "null" } });
+      const rSharesAdmin = await fetch(base + "/api/shares?includeExpired=1", { headers: remoteAuthHdr });
+      const sharesJson = await rSharesAdmin.json();
+      const rPatchLocalNoOrigin = await fetch(base + "/api/shares/" + pubCode.entry.token, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "偷改" }),
+      });
+      const rPatchReset = await fetch(base + "/api/shares/" + pubCode.entry.token, {
+        method: "PATCH",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ title: "新标题", resetPasscode: true, permanent: true }),
+      });
+      const patchJson = await rPatchReset.json();
+      const rCodeAfterReset = await fetch(base + "/share/code/" + pubCode.entry.token, { headers: { ...remoteHtmlHdr, cookie: codeCookiePair }, redirect: "manual" });
 
-      // 6. 品牌图标、API 鉴权、不存在的 token、/api/shares 列表与删除保护
-      const rOgIcon = await fetch(base + "/icon-512.png", { headers: remoteHdr });
-      const rFavicon = await fetch(base + "/favicon.ico", { headers: remoteHdr });
-      const rApiDeny = await fetch(base + "/api/state", { headers: remoteHdr });
-      const rMissingLegacy = await fetch(base + "/share/aaaaaaaaaaaaaaaaaaaaaaaa", { headers: remoteHdr });
-      const rMissingLink = await fetch(base + "/share/link/aaaaaaaaaaaaaaaaaaaaaaaa", { headers: remoteHdr });
-      const rMissingAuthUnauthed = await fetch(base + "/share/auth/aaaaaaaaaaaaaaaaaaaaaaaa", { headers: remoteHdr });
-      const rMissingAuthAuthed = await fetch(base + "/share/auth/aaaaaaaaaaaaaaaaaaaaaaaa", { headers: remoteAuthHdr });
-      const rListShares = await fetch(base + "/api/shares", { headers: remoteAuthHdr });
-      const listJson = await rListShares.json();
-      const rDelLocalNoOrigin = await fetch(base + "/api/shares/" + pubLink.entry.token, { method: "DELETE" });
-      const rDelAuthed = await fetch(base + "/api/shares/" + pubLink.entry.token, { method: "DELETE", headers: remoteAuthHdr });
+      // 6. /notes 兼容重定向到 /library?tab=notes
+      const rNotesRedir = await fetch(base + "/notes?path=a.md", { headers: remoteAuthHdr, redirect: "manual" });
+
+      // 7. 删除分享
+      const rDel = await fetch(base + "/api/shares/" + pubLink.entry.token, { method: "DELETE", headers: remoteAuthHdr });
       const rAfterDel = await fetch(base + "/share/link/" + pubLink.entry.token, { headers: remoteHdr });
-      const rLocalAuthMismatch = await fetch(base + "/share/link/" + pubAuth.entry.token, { redirect: "manual" });
-      const rLocalAuthOk = await fetch(base + "/share/auth/" + pubAuth.entry.token, { redirect: "manual" });
 
       server.stop(true);
       console.log(JSON.stringify({
-        pubLinkUrl: pubLink.url,
-        pubAuthUrl: pubAuth.url,
-        newLinkStatus: rNewLink.status,
-        newLinkHasBody: rNewLinkBody.includes("Hello Share"),
-        newLinkHasBrandMeta: rNewLinkBody.includes("https://own.example.com/icon-512.png") && rNewLinkBody.includes("%23E58D37"),
-        newLinkCsp: rNewLink.headers.get("content-security-policy") || "",
-        newLinkRobots: rNewLink.headers.get("x-robots-tag") || "",
+        linkStatus: rLink.status,
+        linkBodyOk: rLinkBody.includes("Hello Link"),
+        linkCsp: rLink.headers.get("content-security-policy") || "",
+        linkXfo: rLink.headers.get("x-frame-options") || "",
         legacyLinkStatus: rLegacyLink.status,
-        legacyLinkHasBody: rLegacyLinkBody.includes("Hello Share"),
-        legacyLinkCsp: rLegacyLink.headers.get("content-security-policy") || "",
-        authHtmlStatus: rAuthHtmlDeny.status,
-        authHtmlHasPrompt: rAuthHtmlBody.includes("这是一份受限分享，需要 Ownward 令牌/登录后访问"),
-        authHtmlLeaksTitleOrBody: rAuthHtmlBody.includes("绝密内部代号XYZ") || rAuthHtmlBody.includes("Private Share"),
-        authTextStatus: rAuthTextDeny.status,
-        authTextBody: rAuthTextBody,
-        bypassLinkStatus: rBypassLinkDeny.status,
-        bypassLinkHasPrompt: rBypassLinkBody.includes("这是一份受限分享，需要 Ownward 令牌/登录后访问"),
-        bypassLinkLeaksSecret: rBypassLinkBody.includes("Private Share") || rBypassLinkBody.includes("绝密内部代号XYZ"),
-        bypassSubStatus: rBypassSubDeny.status,
-        legacyAuthStatus: rLegacyAuthDeny.status,
-        legacyAuthBody: rLegacyAuthBody,
-        badTokenStatus: rBadTokenHtml.status,
-        badTokenHasErr: rBadTokenBody.includes("访问令牌无效"),
-        loginViaBypassStatus: rLoginViaBypass.status,
-        loginViaBypassLocation: rLoginViaBypass.headers.get("location") || "",
-        authByCookieStatus: rAuthByCookie.status,
-        authByCookieHasBody: rAuthByCookieBody.includes("Private Share"),
-        authByCookieCsp: rAuthByCookie.headers.get("content-security-policy") || "",
-        authedBypassStatus: rAuthedBypassRedirect.status,
-        authedBypassLocation: rAuthedBypassRedirect.headers.get("location") || "",
-        linkOnAuthStatus: rLinkOnAuthPath.status,
-        linkOnAuthLocation: rLinkOnAuthPath.headers.get("location") || "",
-        legacyAuthOkStatus: rLegacyAuthOk.status,
-        linkDirNoSlashStatus: rLinkDirNoSlash.status,
-        linkDirNoSlashLocation: rLinkDirNoSlash.headers.get("location") || "",
-        linkDirSlashStatus: rLinkDirSlash.status,
-        linkDirSlashCsp: rLinkDirSlash.headers.get("content-security-policy") || "",
-        linkDirSvgStatus: rLinkDirSvg.status,
-        linkDirSubNoSlashStatus: rLinkDirSubNoSlash.status,
-        linkDirSubNoSlashLocation: rLinkDirSubNoSlash.headers.get("location") || "",
-        linkDirSubSlashStatus: rLinkDirSubSlash.status,
-        legacyDirNoSlashStatus: rLegacyDirNoSlash.status,
-        legacyDirNoSlashLocation: rLegacyDirNoSlash.headers.get("location") || "",
-        legacyDirSvgStatus: rLegacyDirSvg.status,
-        authDirDenyStatus: rAuthDirDeny.status,
-        authDirNoSlashStatus: rAuthDirNoSlash.status,
-        authDirNoSlashLocation: rAuthDirNoSlash.headers.get("location") || "",
-        authDirSlashStatus: rAuthDirSlash.status,
-        authDirSlashCsp: rAuthDirSlash.headers.get("content-security-policy") || "",
-        authDirSvgStatus: rAuthDirSvg.status,
-        ogIconStatus: rOgIcon.status,
-        ogIconMime: rOgIcon.headers.get("content-type") || "",
-        faviconStatus: rFavicon.status,
-        apiDenyStatus: rApiDeny.status,
-        missingLegacyStatus: rMissingLegacy.status,
-        missingLinkStatus: rMissingLink.status,
-        missingAuthUnauthedStatus: rMissingAuthUnauthed.status,
-        missingAuthAuthedStatus: rMissingAuthAuthed.status,
-        listShares: listJson.shares.map((s) => ({ token: s.token, url: s.url, visibility: s.visibility, visibilityLabel: s.visibilityLabel })),
-        delLocalNoOrigin: rDelLocalNoOrigin.status,
-        delAuthed: rDelAuthed.status,
-        afterDel: rAfterDel.status,
-        localAuthMismatchStatus: rLocalAuthMismatch.status,
-        localAuthMismatchLocation: rLocalAuthMismatch.headers.get("location") || "",
-        localAuthOkStatus: rLocalAuthOk.status,
-        tokens: { link: pubLink.entry.token, auth: pubAuth.entry.token, linkDir: pubLinkDir.entry.token, authDir: pubAuthDir.entry.token },
+        legacyLinkLoc: rLegacyLink.headers.get("location") || "",
+        privDenyStatus: rPrivDeny.status,
+        privDenyHasText: rPrivDenyBody.includes(${JSON.stringify(SHARE_PRIVATE_DENIED_TEXT)}),
+        privDenyHasTokenPrompt: rPrivDenyBody.includes("api-token") || rPrivDenyBody.includes("<input"),
+        privDenyLeaks: rPrivDenyBody.includes("绝密内部代号XYZ") || rPrivDenyBody.includes("Private Only"),
+        privMasterQueryStatus: rPrivWithMasterTokQuery.status,
+        authCompatStatus: rAuthCompatDeny.status,
+        privOwnerStatus: rPrivOwner.status,
+        privOwnerPreviewXfo: rPrivOwnerPreview.headers.get("x-frame-options") || "",
+        privOwnerPreviewCsp: rPrivOwnerPreview.headers.get("content-security-policy") || "",
+        codeQueryBypassStatus: rCodeQueryBypass.status,
+        codeUnlockReferrerPolicy: rCodeQueryBypass.headers.get("referrer-policy") || "",
+        codeWrongPostStatus: rCodeWrongPost.status,
+        codeOkPostStatus: rCodeOkPost.status,
+        codeSetCookie: setCookie,
+        codeReadStatus: rCodeRead.status,
+        codeReadBodyOk: rCodeReadBody.includes("Passcode Single"),
+        codeReadCsp: rCodeRead.headers.get("content-security-policy") || "",
+        codeReadReferrerPolicy: rCodeRead.headers.get("referrer-policy") || "",
+        codeCrossStatus: rCodeCross.status,
+        dirPostLoc: rDirPost.headers.get("location") || "",
+        dirPageStatus: rDirPage.status,
+        dirHasBase: Boolean(baseHref),
+        dirCssStatus: rDirCssNoCookie?.status ?? 0,
+        sharesAnonStatus: rSharesAnon.status,
+        sharesSandboxStatus: rSharesSandbox.status,
+        sharesAdminStatus: rSharesAdmin.status,
+        sharesCacheControl: rSharesAdmin.headers.get("cache-control") || "",
+        sharesCodeDecrypted: sharesJson.shares?.find((x) => x.token === pubCode.entry.token)?.passcode === pubCode.passcode,
+        patchLocalNoOriginStatus: rPatchLocalNoOrigin.status,
+        patchResetStatus: rPatchReset.status,
+        patchResetTitle: patchJson.share?.title,
+        patchResetExpiresAt: patchJson.share?.expiresAt,
+        patchResetChangedCode: patchJson.share?.passcode && patchJson.share?.passcode !== pubCode.passcode,
+        codeAfterResetStatus: rCodeAfterReset.status,
+        notesRedirStatus: rNotesRedir.status,
+        notesRedirLoc: rNotesRedir.headers.get("location") || "",
+        delStatus: rDel.status,
+        afterDelStatus: rAfterDel.status,
+        tokens: { link: pubLink.entry.token, code: pubCode.entry.token, codeDir: pubCodeDir.entry.token },
       }));
       process.exit(0);
     `;
+
     const proc = Bun.spawn([process.execPath, "-e", script], {
       env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot, OWNWARD_CONFIG_ROOT: dataRoot },
       stdout: "pipe",
@@ -589,88 +707,574 @@ describe("share HTML hosting", () => {
     ]);
     expect(exitCode, stderr).toBe(0);
     const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
-    expect(out.pubLinkUrl).toBe(`https://own.example.com/share/link/${out.tokens.link}`);
-    expect(out.pubAuthUrl).toBe(`https://own.example.com/share/auth/${out.tokens.auth}`);
-    expect(out.newLinkStatus).toBe(200);
-    expect(out.newLinkHasBody).toBe(true);
-    expect(out.newLinkHasBrandMeta).toBe(true);
-    expect(out.newLinkCsp).toContain("sandbox allow-scripts");
-    expect(out.newLinkCsp).not.toContain("allow-same-origin");
-    expect(out.newLinkCsp).toContain(`https://own.example.com/share/link/${out.tokens.link}/`);
-    expect(out.newLinkRobots).toBe("noindex, nofollow");
-    expect(out.legacyLinkStatus).toBe(200);
-    expect(out.legacyLinkHasBody).toBe(true);
-    expect(out.legacyLinkCsp).toContain(`https://own.example.com/share/${out.tokens.link}/`);
-    expect(out.authHtmlStatus).toBe(401);
-    expect(out.authHtmlHasPrompt).toBe(true);
-    expect(out.authHtmlLeaksTitleOrBody).toBe(false);
-    expect(out.authTextStatus).toBe(401);
-    expect(out.authTextBody).toBe(SHARE_AUTH_REQUIRED_TEXT);
-    expect(out.bypassLinkStatus).toBe(401);
-    expect(out.bypassLinkHasPrompt).toBe(true);
-    expect(out.bypassLinkLeaksSecret).toBe(false);
-    expect(out.bypassSubStatus).toBe(401);
-    expect(out.legacyAuthStatus).toBe(401);
-    expect(out.legacyAuthBody).toBe(SHARE_AUTH_REQUIRED_TEXT);
-    expect(out.badTokenStatus).toBe(401);
-    expect(out.badTokenHasErr).toBe(true);
-    expect(out.loginViaBypassStatus).toBe(302);
-    expect(out.loginViaBypassLocation).toBe(`/share/auth/${out.tokens.auth}`);
-    expect(out.authByCookieStatus).toBe(200);
-    expect(out.authByCookieHasBody).toBe(true);
-    expect(out.authByCookieCsp).toContain(`https://own.example.com/share/auth/${out.tokens.auth}/`);
-    expect(out.authByCookieCsp).not.toContain("allow-same-origin");
-    expect(out.authedBypassStatus).toBe(302);
-    expect(out.authedBypassLocation).toBe(`/share/auth/${out.tokens.auth}`);
-    expect(out.linkOnAuthStatus).toBe(302);
-    expect(out.linkOnAuthLocation).toBe(`/share/link/${out.tokens.link}`);
-    expect(out.legacyAuthOkStatus).toBe(200);
-    expect(out.linkDirNoSlashStatus).toBe(302);
-    expect(out.linkDirNoSlashLocation).toBe(`/share/link/${out.tokens.linkDir}/?q=1`);
-    expect(out.linkDirSlashStatus).toBe(200);
-    expect(out.linkDirSlashCsp).toContain(`https://own.example.com/share/link/${out.tokens.linkDir}/`);
-    expect(out.linkDirSlashCsp).not.toContain("allow-same-origin");
-    expect(out.linkDirSvgStatus).toBe(200);
-    expect(out.linkDirSubNoSlashStatus).toBe(302);
-    expect(out.linkDirSubNoSlashLocation).toBe(`/share/link/${out.tokens.linkDir}/docs/`);
-    expect(out.linkDirSubSlashStatus).toBe(200);
-    expect(out.legacyDirNoSlashStatus).toBe(302);
-    expect(out.legacyDirNoSlashLocation).toBe(`/share/${out.tokens.linkDir}/`);
-    expect(out.legacyDirSvgStatus).toBe(200);
-    expect(out.authDirDenyStatus).toBe(401);
-    expect(out.authDirNoSlashStatus).toBe(302);
-    expect(out.authDirNoSlashLocation).toBe(`/share/auth/${out.tokens.authDir}/`);
-    expect(out.authDirSlashStatus).toBe(200);
-    expect(out.authDirSlashCsp).toContain(`https://own.example.com/share/auth/${out.tokens.authDir}/`);
-    expect(out.authDirSlashCsp).not.toContain("allow-same-origin");
-    expect(out.authDirSvgStatus).toBe(200);
-    expect(out.ogIconStatus).toBe(200);
-    expect(out.ogIconMime).toBe("image/png");
-    expect(out.faviconStatus).toBe(200);
-    expect(out.apiDenyStatus).toBe(401);
-    expect(out.missingLegacyStatus).toBe(404);
-    expect(out.missingLinkStatus).toBe(404);
-    expect(out.missingAuthUnauthedStatus).toBe(401);
-    expect(out.missingAuthAuthedStatus).toBe(404);
-    const listedLink = out.listShares.find((s: any) => s.token === out.tokens.link);
-    const listedAuth = out.listShares.find((s: any) => s.token === out.tokens.auth);
-    expect(listedLink).toEqual({
-      token: out.tokens.link,
-      url: `https://own.example.com/share/link/${out.tokens.link}`,
+
+    expect(out.linkStatus).toBe(200);
+    expect(out.linkBodyOk).toBe(true);
+    expect(out.linkCsp).toContain("sandbox allow-scripts");
+    expect(out.linkCsp).not.toContain("allow-same-origin");
+    expect(out.linkXfo).toBe("DENY");
+    expect(out.legacyLinkStatus).toBe(302);
+    expect(out.legacyLinkLoc).toBe(`/share/link/${out.tokens.link}`);
+
+    expect(out.privDenyStatus).toBe(401);
+    expect(out.privDenyHasText).toBe(true);
+    expect(out.privDenyHasTokenPrompt).toBe(false);
+    expect(out.privDenyLeaks).toBe(false);
+    expect(out.privMasterQueryStatus).toBe(401);
+    expect(out.authCompatStatus).toBe(401);
+    expect(out.privOwnerStatus).toBe(200);
+    expect(out.privOwnerPreviewXfo).toBe("SAMEORIGIN");
+    expect(out.privOwnerPreviewCsp).toContain("frame-ancestors 'self'");
+    expect(out.privOwnerPreviewCsp).not.toContain("allow-same-origin");
+
+    expect(out.codeQueryBypassStatus).toBe(401);
+    expect(out.codeUnlockReferrerPolicy).toBe("same-origin");
+    expect(out.codeWrongPostStatus).toBe(401);
+    expect(out.codeOkPostStatus).toBe(303);
+    expect(out.codeSetCookie).toContain(`${SHARE_PASSCODE_COOKIE}=`);
+    expect(out.codeSetCookie).toContain(`Path=/share/code/${out.tokens.code}`);
+    expect(out.codeSetCookie).toContain("HttpOnly");
+    expect(out.codeSetCookie).toContain("Secure");
+    expect(out.codeReadStatus).toBe(200);
+    expect(out.codeReadBodyOk).toBe(true);
+    expect(out.codeReadCsp).not.toContain("allow-same-origin");
+    expect(out.codeReadReferrerPolicy).toBe("no-referrer");
+    expect(out.codeCrossStatus).toBe(401);
+
+    expect(out.dirPostLoc).toBe(`/share/code/${out.tokens.codeDir}/`);
+    expect(out.dirPageStatus).toBe(200);
+    expect(out.dirHasBase).toBe(true);
+    expect(out.dirCssStatus).toBe(200);
+
+    expect(out.sharesAnonStatus).toBe(401);
+    expect(out.sharesSandboxStatus).toBe(403);
+    expect(out.sharesAdminStatus).toBe(200);
+    expect(out.sharesCacheControl).toBe("no-store");
+    expect(out.sharesCodeDecrypted).toBe(true);
+    expect(out.patchLocalNoOriginStatus).toBe(403);
+    expect(out.patchResetStatus).toBe(200);
+    expect(out.patchResetTitle).toBe("新标题");
+    expect(out.patchResetExpiresAt).toBeNull();
+    expect(out.patchResetChangedCode).toBe(true);
+    expect(out.codeAfterResetStatus).toBe(401);
+
+    expect(out.notesRedirStatus).toBe(302);
+    expect(out.notesRedirLoc).toBe("/library?path=a.md&tab=notes");
+
+    expect(out.delStatus).toBe(200);
+    expect(out.afterDelStatus).toBe(404);
+    expect(buildShareHtmlCsp()).not.toContain("allow-same-origin");
+    expect(SHARE_PASSCODE_REQUIRED_TEXT).toContain("访问码");
+  });
+
+  test("in-place update preserves token/URL/visibility/passcode/passcodeVersion/visitor cookie, handles legacy 2-segment dirs, and fails atomically", () => {
+    const shareDir = freshDir("ownward-share-inplace-");
+    const dataRoot = freshDir("ownward-share-inplace-data-");
+    const now = Date.parse("2026-12-08T12:00:00Z");
+
+    const v1 = publishShare(
+      {
+        title: "初版原型",
+        html: "<!doctype html><html><body><h1>Version 1</h1></body></html>",
+        summary: "初版摘要",
+        visibility: "passcode",
+        expiresDays: 14,
+        source: { taskId: "task-proto-1", roleId: "owner-internal", roleName: "ownward Owner" },
+      },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+    );
+    expect(v1.action).toBe("created");
+    expect(v1.revision).toBe(1);
+    expect(v1.revisionsCount).toBe(0);
+    const unlocked = verifyShareUnlock(v1.entry.token, v1.passcode!, { ip: "198.51.100.9", root: shareDir, dataRoot, now });
+    expect(unlocked.kind).toBe("ok");
+    if (unlocked.kind !== "ok") throw new Error("expected unlock ok");
+
+    // 原地更新：不传 title/summary/visibility/passcode 时严格复用原值与访问码，且不递增 passcodeVersion
+    const v2 = publishShare(
+      {
+        shareId: v1.entry.token,
+        html: "<!doctype html><html><body><h1>Version 2</h1></body></html>",
+        changeNote: "调整排版与对比度",
+      },
+      { root: shareDir, dataRoot, now: now + 60_000, baseUrl: "https://own.example.com" },
+    );
+    expect(v2.action).toBe("updated");
+    expect(v2.revision).toBe(2);
+    expect(v2.previousRevision).toBe(1);
+    expect(v2.revisionsCount).toBe(1);
+    expect(v2.entry.token).toBe(v1.entry.token);
+    expect(v2.url).toBe(v1.url);
+    expect(v2.entry.visibility).toBe("passcode");
+    expect(v2.passcode).toBe(v1.passcode);
+    expect(v2.entry.passcodeVersion).toBe(1);
+    expect(v2.entry.title).toBe("初版原型");
+    expect(v2.entry.summary).toBe("初版摘要");
+    expect(v2.entry.expiresAt).toBe(v1.entry.expiresAt);
+    expect(v2.entry.updatedAt).toBe(new Date(now + 60_000).toISOString());
+    expect(v2.entry.changeNote).toBe("调整排版与对比度");
+
+    // 现有访客 Cookie 仍有效，且刷新即看到 v2 内容与新 ETag
+    const page2 = resolveShareRequest(v1.entry.token, undefined, {
+      root: shareDir,
+      dataRoot,
+      routeMode: "passcode",
+      passcodeCookie: unlocked.cookieValue,
+      now: now + 61_000,
+    });
+    expect(page2.kind).toBe("file");
+    if (page2.kind === "file") {
+      expect(Buffer.from(page2.bin).toString("utf8")).toContain("Version 2");
+      expect(page2.etag).toContain("sh-r2-");
+    }
+
+    // 显式传新 title/summary 且重复传同 visibility="passcode" 不重置码
+    const v3 = publishShare(
+      {
+        shareId: v1.entry.token,
+        title: "第三版原型",
+        summary: "更新后的摘要",
+        visibility: "passcode",
+        html: "<!doctype html><html><body><h1>Version 3</h1></body></html>",
+      },
+      { root: shareDir, dataRoot, now: now + 120_000, baseUrl: "https://own.example.com" },
+    );
+    expect(v3.revision).toBe(3);
+    expect(v3.entry.title).toBe("第三版原型");
+    expect(v3.entry.summary).toBe("更新后的摘要");
+    expect(v3.entry.passcodeVersion).toBe(1);
+    expect(v3.passcode).toBe(v1.passcode);
+
+    // 失败写入必须原子回滚：非法目录包含 .sh 时拒绝更新，当前 v3 完好且不留临时目录
+    const badSrc = freshDir("ownward-share-bad-upd-");
+    writeFileSync(join(badSrc, "index.html"), "<!doctype html><html><body>bad</body></html>");
+    writeFileSync(join(badSrc, "evil.sh"), "echo bad");
+    expect(() => publishShare({ shareId: v1.entry.token, sourcePath: badSrc }, { root: shareDir, dataRoot, now: now + 130_000 })).toThrow(/不支持分享该文件类型/);
+    const afterFail = listAdminShares({ root: shareDir, dataRoot, includeExpired: true }).shares.find((x) => x.token === v1.entry.token)!;
+    expect(afterFail.revision).toBe(3);
+    const parentContainer = join(shareDir, v3.entry.relDir.split("/").slice(0, -1).join("/"));
+    const leftovers = require("fs").readdirSync(parentContainer).filter((n: string) => n.startsWith(".tmp-"));
+    expect(leftovers).toEqual([]);
+
+    // 存量 2 段式目录（无 /r1）也能原地更新，原目录自动作为 v1 快照且可回滚与彻底删除
+    const legacyRel = "2026-12/20261205-legacy-abcd1234";
+    const legacyDir = join(shareDir, legacyRel);
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(join(legacyDir, "index.html"), "<!doctype html><html><body>Legacy V1</body></html>");
+    const legacyTok = "LegacyShareToken12345678";
+    const idxFile = join(shareDir, "index.json");
+    const idxJson = JSON.parse(readFileSync(idxFile, "utf8"));
+    idxJson.items.push({
+      token: legacyTok,
+      title: "存量旧分享",
+      slug: "legacy",
+      relDir: legacyRel,
+      entry: "index.html",
       visibility: "link",
-      visibilityLabel: "免登",
+      passcodeVersion: 0,
+      createdAt: "2026-12-05T08:00:00Z",
+      expiresAt: null,
+      bytes: 54,
     });
-    expect(listedAuth).toEqual({
-      token: out.tokens.auth,
-      url: `https://own.example.com/share/auth/${out.tokens.auth}`,
-      visibility: "auth",
-      visibilityLabel: "需令牌",
+    writeFileSync(idxFile, JSON.stringify(idxJson));
+
+    const legacyV2 = publishShare(
+      { shareId: legacyTok, html: "<!doctype html><html><body>Legacy V2</body></html>" },
+      { root: shareDir, dataRoot, now: now + 180_000, baseUrl: "https://own.example.com" },
+    );
+    expect(legacyV2.revision).toBe(2);
+    expect(existsSync(join(legacyDir, "index.html"))).toBe(true); // v1 快照目录保留
+    const rbLegacy = rollbackShare(legacyTok, 1, { root: shareDir, dataRoot, now: now + 190_000 });
+    expect(rbLegacy.ok).toBe(true);
+    const legacyPage = resolveShareRequest(legacyTok, undefined, { root: shareDir, dataRoot, routeMode: "link", now: now + 195_000 });
+    expect(legacyPage.kind).toBe("file");
+    if (legacyPage.kind === "file") expect(Buffer.from(legacyPage.bin).toString("utf8")).toContain("Legacy V1");
+    expect(deleteShare(legacyTok, { root: shareDir })).toBe(true);
+    expect(existsSync(legacyDir)).toBe(false);
+    expect(existsSync(join(shareDir, legacyV2.entry.relDir))).toBe(false);
+  });
+
+  test("enforces 3-snapshot ring eviction with real disk cleanup, reversible atomic rollback, and full snapshot cleanup on delete/prune", () => {
+    const shareDir = freshDir("ownward-share-ring-");
+    const dataRoot = freshDir("ownward-share-ring-data-");
+    const now = Date.parse("2026-12-08T10:00:00Z");
+
+    const r1 = publishShare(
+      { title: "迭代报告", html: "<h1>REV_1</h1>", visibility: "passcode", expiresDays: 3, changeNote: "初版" },
+      { root: shareDir, dataRoot, now, baseUrl: "https://own.example.com" },
+    );
+    const revDirs: Record<number, string> = { 1: join(shareDir, r1.entry.relDir) };
+    expect(existsSync(revDirs[1]!)).toBe(true);
+
+    // 连续更新到 v6：每次都验证磁盘上只留当前版 + 最近 3 份快照
+    for (let rev = 2; rev <= 6; rev++) {
+      const res = publishShare(
+        { shareId: r1.entry.token, html: `<h1>REV_${rev}</h1>`, changeNote: `第 ${rev} 版修改` },
+        { root: shareDir, dataRoot, now: now + rev * 60_000, baseUrl: "https://own.example.com" },
+      );
+      expect(res.revision).toBe(rev);
+      revDirs[rev] = join(shareDir, res.entry.relDir);
+      expect(res.revisionsCount).toBe(Math.min(rev - 1, MAX_SHARE_REVISIONS));
+    }
+
+    // v6 生效时，历史快照应为 [v5, v4, v3]，v1 与 v2 的磁盘目录必须已被彻底删除！
+    expect(existsSync(revDirs[1]!)).toBe(false);
+    expect(existsSync(revDirs[2]!)).toBe(false);
+    expect(existsSync(revDirs[3]!)).toBe(true);
+    expect(existsSync(revDirs[4]!)).toBe(true);
+    expect(existsSync(revDirs[5]!)).toBe(true);
+    expect(existsSync(revDirs[6]!)).toBe(true);
+
+    const adminV6 = listAdminShares({ root: shareDir, dataRoot, includeExpired: true }).shares[0]!;
+    expect(adminV6.revision).toBe(6);
+    expect(adminV6.revisions.map((x) => x.revision)).toEqual([5, 4, 3]);
+
+    // 回滚到已淘汰的 v1 或当前 v6 或非法版本号均报错
+    expect(rollbackShare(r1.entry.token, 1, { root: shareDir, dataRoot, now: now + 400_000 })).toMatchObject({ ok: false, status: 404 });
+    expect(rollbackShare(r1.entry.token, 6, { root: shareDir, dataRoot, now: now + 400_000 })).toMatchObject({ ok: false, status: 409 });
+    expect(rollbackShare(r1.entry.token, 0, { root: shareDir, dataRoot, now: now + 400_000 })).toMatchObject({ ok: false, status: 400 });
+
+    // 从 v6 回滚至 v4 → 成为 v7，原 v6 写入历史快照环（[v6, v5, v3]），访问码与 passcodeVersion 不变
+    const rb1 = rollbackShare(r1.entry.token, 4, { root: shareDir, dataRoot, now: now + 500_000, baseUrl: "https://own.example.com" });
+    expect(rb1.ok).toBe(true);
+    if (!rb1.ok) throw new Error("expected rollback ok");
+    expect(rb1.rolledBackTo).toBe(4);
+    expect(rb1.revision).toBe(7);
+    expect(rb1.share.revision).toBe(7);
+    expect(rb1.share.restoredFromRevision).toBe(4);
+    expect(rb1.share.passcode).toBe(r1.passcode);
+    expect(rb1.share.passcodeVersion).toBe(1);
+    expect(rb1.share.revisions.map((x) => x.revision)).toEqual([6, 5, 3]);
+
+    const readV7 = resolveShareRequest(r1.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, now: now + 501_000 });
+    expect(readV7.kind).toBe("file");
+    if (readV7.kind === "file") expect(Buffer.from(readV7.bin).toString("utf8")).toContain("REV_4");
+
+    // 误点回滚后可立即切回原最新版 v6 → 成为 v8！
+    const rbBack = rollbackShare(r1.entry.token, 6, { root: shareDir, dataRoot, now: now + 510_000, baseUrl: "https://own.example.com" });
+    expect(rbBack.ok).toBe(true);
+    if (!rbBack.ok) throw new Error("expected reverse rollback ok");
+    expect(rbBack.revision).toBe(8);
+    expect(rbBack.share.revisions.map((x) => x.revision)).toEqual([7, 5, 3]);
+    const readV8 = resolveShareRequest(r1.entry.token, undefined, { root: shareDir, dataRoot, routeMode: "passcode", ownerAuthed: true, now: now + 511_000 });
+    expect(readV8.kind).toBe("file");
+    if (readV8.kind === "file") expect(Buffer.from(readV8.bin).toString("utf8")).toContain("REV_6");
+
+    // 删除该分享：生效目录与全部 3 份历史快照目录彻底清理，不留孤儿文件
+    expect(deleteShare(r1.entry.token, { root: shareDir })).toBe(true);
+    for (const rev of [3, 4, 5, 6]) {
+      expect(existsSync(revDirs[rev]!)).toBe(false);
+    }
+
+    // 批量删除与过期清理同样连带删除历史快照目录
+    const dupA = publishShare({ title: "旧副本 A", html: "<h1>A1</h1>", visibility: "link", expiresDays: 0 }, { root: shareDir, dataRoot, now });
+    const dupA2 = publishShare({ shareId: dupA.entry.token, html: "<h1>A2</h1>" }, { root: shareDir, dataRoot, now: now + 1000 });
+    const dupB = publishShare({ title: "最新副本 B", html: "<h1>B1</h1>", visibility: "link", expiresDays: 0 }, { root: shareDir, dataRoot, now: now + 2000 });
+    const expShare = publishShare({ title: "即将过期", html: "<h1>E1</h1>", visibility: "link", expiresDays: 1 }, { root: shareDir, dataRoot, now });
+    const expShare2 = publishShare({ shareId: expShare.entry.token, html: "<h1>E2</h1>" }, { root: shareDir, dataRoot, now: now + 1000 });
+
+    const batchRes = deleteShares([dupA.entry.token, "MissingToken123456789012"], { root: shareDir });
+    expect(batchRes.deletedIds).toEqual([dupA.entry.token]);
+    expect(batchRes.notFoundIds).toEqual(["MissingToken123456789012"]);
+    expect(batchRes.freedBytes).toBeGreaterThan(0);
+    expect(existsSync(join(shareDir, dupA.entry.relDir))).toBe(false);
+    expect(existsSync(join(shareDir, dupA2.entry.relDir))).toBe(false);
+    expect(existsSync(join(shareDir, dupB.entry.relDir))).toBe(true);
+
+    const pruned = pruneExpiredShares({ root: shareDir, now: now + 30 * 86_400_000, graceDays: 7 });
+    expect(pruned).toBe(1);
+    expect(existsSync(join(shareDir, expShare.entry.relDir))).toBe(false);
+    expect(existsSync(join(shareDir, expShare2.entry.relDir))).toBe(false);
+    expect(existsSync(join(shareDir, dupB.entry.relDir))).toBe(true);
+  });
+
+  test("enforces ownership checks on publish_share in-place update and supports scope=current in list_shares", async () => {
+    const shareDir = freshDir("ownward-share-own-");
+    const prevShare = cfg.share;
+    const prevNotify = cfg.notify;
+    cfg.share = { root: shareDir, defaultVisibility: "passcode", defaultExpireDays: 30 };
+    cfg.notify = { ...(cfg.notify || {}), workbenchUrl: "https://own.example.com" };
+    try {
+      registerShareTools();
+      const pubTool = findAgentTool("publish_share", "task")!;
+      const listTool = findAgentTool("list_shares", "task")!;
+      const orgPubTool = findAgentTool("publish_share", "org-main")!;
+
+      const callerTaskA = {
+        mainTask: { id: "task-A", roleId: "owner-internal", roleName: "ownward Owner" },
+        sessionId: "sess-task-A",
+        sessionLive: true,
+        kind: "task" as const,
+      } as any;
+      const callerTaskB = {
+        mainTask: { id: "task-B", roleId: "owner-internal", roleName: "ownward Owner" },
+        sessionId: "sess-task-B",
+        sessionLive: true,
+        kind: "task" as const,
+      } as any;
+      const callerOtherRole = {
+        mainTask: { id: "task-A", roleId: "role-other", roleName: "其他角色" },
+        sessionId: "sess-other",
+        sessionLive: true,
+        kind: "task" as const,
+      } as any;
+
+      const created = await pubTool.handler(callerTaskA, { title: "任务 A 页面", html: "<h1>A v1</h1>" }) as any;
+      expect(created.action).toBe("created");
+      expect(created.revision).toBe(1);
+      expect(created.share_id).toBe(created.token);
+
+      // 不存在或非法 share_id 返回明确报错
+      await expect(pubTool.handler(callerTaskA, { share_id: "NotExistsToken1234567890", html: "<h1>x</h1>" })).rejects.toThrow(/未找到分享/);
+      await expect(pubTool.handler(callerTaskA, { share_id: "bad!", html: "<h1>x</h1>" })).rejects.toThrow(/无效的 share_id/);
+
+      // 跨任务（同角色不同 taskId）覆盖被安全拦截
+      await expect(pubTool.handler(callerTaskB, { share_id: created.share_id, html: "<h1>hijack</h1>" })).rejects.toThrow(/无权原地更新/);
+
+      // 跨角色覆盖被安全拦截
+      await expect(pubTool.handler(callerOtherRole, { share_id: created.share_id, html: "<h1>hijack</h1>" })).rejects.toThrow(/跨角色/);
+
+      // 无来源归属的存量分享不可被无关任务覆写
+      const orphan = publishShare({ title: "无主分享", html: "<h1>orphan</h1>", visibility: "link" }, { root: shareDir });
+      await expect(pubTool.handler(callerTaskA, { share_id: orphan.entry.token, html: "<h1>hijack</h1>" })).rejects.toThrow(/缺少归属来源/);
+
+      // org-main 共享按日 sessionId 但不同 threadId（card）之间也严格隔离
+      const orgCard1 = {
+        mainTask: { id: "org-main-1", kind: "org-main", orgCardKey: "card:th-1|default" },
+        sessionId: "org-daily-sess",
+        sessionLive: true,
+        kind: "org-main" as const,
+      } as any;
+      const orgCard2 = {
+        mainTask: { id: "org-main-1", kind: "org-main", orgCardKey: "card:th-2|default" },
+        sessionId: "org-daily-sess",
+        sessionLive: true,
+        kind: "org-main" as const,
+      } as any;
+      const orgShare1 = await orgPubTool.handler(orgCard1, { title: "主会话卡片 1", html: "<h1>Org 1</h1>" }) as any;
+      await expect(orgPubTool.handler(orgCard2, { share_id: orgShare1.share_id, html: "<h1>Cross card</h1>" })).rejects.toThrow(/不属于当前对话卡片/);
+      const orgUpd = await orgPubTool.handler(orgCard1, { share_id: orgShare1.share_id, html: "<h1>Org 1 v2</h1>" }) as any;
+      expect(orgUpd).toMatchObject({ ok: true, action: "updated", revision: 2, share_id: orgShare1.share_id });
+
+      // 同任务原地更新成功：返回 action="updated"、revision=2、原链接与原访问码不变
+      const updated = await pubTool.handler(callerTaskA, {
+        share_id: created.share_id,
+        html: "<h1>A v2</h1>",
+        change_note: "更新图表",
+      }) as any;
+      expect(updated).toMatchObject({
+        ok: true,
+        action: "updated",
+        revision: 2,
+        previous_revision: 1,
+        history_count: 1,
+        share_id: created.share_id,
+        url: created.url,
+        passcode: created.passcode,
+      });
+      expect(updated.update_notice).toContain("已更新原链接（v2");
+
+      // list_shares(scope="current") 仅返回当前任务分享，且不暴露明文访问码
+      const curListA = await listTool.handler(callerTaskA, { scope: "current" }) as any;
+      expect(curListA.count).toBe(1);
+      expect(curListA.shares[0]).toMatchObject({ share_id: created.share_id, revision: 2, history_count: 1 });
+      expect("passcode" in curListA.shares[0]).toBe(false);
+
+      const curListB = await listTool.handler(callerTaskB, { scope: "current" }) as any;
+      expect(curListB.count).toBe(0);
+
+      // listSharesForContext 供续聊上下文注入使用
+      const ctxBriefs = listSharesForContext({ taskIds: ["task-A"], root: shareDir });
+      expect(ctxBriefs).toHaveLength(1);
+      expect(ctxBriefs[0]).toMatchObject({ shareId: created.share_id, revision: 2, visibility: "passcode" });
+    } finally {
+      cfg.share = prevShare;
+      cfg.notify = prevNotify;
+    }
+  });
+
+  test("HTTP integration: ETag/304 cache invalidation on in-place update, dir asset grant refresh, /rollback & /batch-delete APIs", async () => {
+    const dataRoot = freshDir("ownward-share-upd-http-data-");
+    const shareDir = freshDir("ownward-share-upd-http-root-");
+    const dirV1 = freshDir("ownward-share-dir-v1-");
+    const dirV2 = freshDir("ownward-share-dir-v2-");
+    mkdirSync(join(dirV1, "assets"), { recursive: true });
+    mkdirSync(join(dirV2, "assets"), { recursive: true });
+    writeFileSync(join(dirV1, "index.html"), "<!doctype html><html><head><link rel='stylesheet' href='assets/app.css'></head><body><h1>Dir V1</h1></body></html>");
+    writeFileSync(join(dirV1, "assets", "app.css"), "body{color:red}");
+    writeFileSync(join(dirV2, "index.html"), "<!doctype html><html><head><link rel='stylesheet' href='assets/app.css'></head><body><h1>Dir V2</h1></body></html>");
+    writeFileSync(join(dirV2, "assets", "app.css"), "body{color:green}");
+
+    const script = `
+      import { readFileSync } from "fs";
+      import { join } from "path";
+      import { cfg } from ${JSON.stringify(join(import.meta.dir, "util.ts"))};
+      import { publishShare } from ${JSON.stringify(join(import.meta.dir, "share.ts"))};
+      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const port = reservation.port;
+      reservation.stop(true);
+      cfg.dashboard = { ...(cfg.dashboard || {}), port, listen: "all" };
+      cfg.notify = { ...(cfg.notify || {}), workbenchUrl: "https://own.example.com" };
+      cfg.share = { root: ${JSON.stringify(shareDir)}, defaultVisibility: "passcode", defaultExpireDays: 30 };
+
+      const single = publishShare({ title: "单页报告", html: "<h1>Single V1</h1>", visibility: "passcode", source: { taskId: "t-dup" } });
+      const singleDup1 = publishShare({ title: "旧重复 1", html: "<h1>Dup 1</h1>", visibility: "link", source: { taskId: "t-dup" } });
+      const singleDup2 = publishShare({ title: "旧重复 2", html: "<h1>Dup 2</h1>", visibility: "link", source: { taskId: "t-dup" } });
+      const dirShare = publishShare({ title: "目录原型", sourcePath: ${JSON.stringify(dirV1)}, visibility: "passcode" });
+
+      const { startServer } = await import(${JSON.stringify(join(import.meta.dir, "server.ts"))});
+      const server = startServer({ port }), base = "http://127.0.0.1:" + server.port;
+      const apiToken = readFileSync(join(process.env.OWNWARD_DATA_ROOT, "secrets/api-token.txt"), "utf8").trim();
+      const remoteHdr = { "x-forwarded-for": "203.0.113.55", "x-forwarded-proto": "https", host: "own.example.com" };
+      const remoteHtmlHdr = { ...remoteHdr, accept: "text/html,application/xhtml+xml" };
+      const remoteAuthHdr = { ...remoteHdr, authorization: "Bearer " + apiToken };
+
+      // 1. 单页凭码解锁并验证 ETag + 304
+      const unlockS = await fetch(base + "/share/code/" + single.entry.token, {
+        method: "POST",
+        headers: { ...remoteHtmlHdr, "content-type": "application/x-www-form-urlencoded", origin: "https://own.example.com" },
+        body: "passcode=" + encodeURIComponent(single.passcode),
+        redirect: "manual",
+      });
+      const cookieS = (unlockS.headers.get("set-cookie") || "").split(";")[0];
+      const getV1 = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS } });
+      const etagV1 = getV1.headers.get("etag") || "";
+      const ccV1 = getV1.headers.get("cache-control") || "";
+      const bodyV1 = await getV1.text();
+      const getV1304 = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS, "if-none-match": etagV1 } });
+
+      // 2. 原地更新单页至 v2：同 Cookie 携带旧 ETag 刷新立即拿到 200 与新正文
+      publishShare({ shareId: single.entry.token, html: "<h1>Single V2</h1>", changeNote: "第二版" });
+      const getV2 = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS, "if-none-match": etagV1 } });
+      const etagV2 = getV2.headers.get("etag") || "";
+      const bodyV2 = await getV2.text();
+
+      // 3. 目录分享凭码解锁 → 原地更新至 v2 → 刷新拿到新 <base href> 签名，加载新 CSS，旧签名被拒
+      const unlockD = await fetch(base + "/share/code/" + dirShare.entry.token, {
+        method: "POST",
+        headers: { ...remoteHtmlHdr, "content-type": "application/x-www-form-urlencoded", origin: "https://own.example.com" },
+        body: "passcode=" + encodeURIComponent(dirShare.passcode),
+        redirect: "manual",
+      });
+      const cookieD = (unlockD.headers.get("set-cookie") || "").split(";")[0];
+      const dirPage1 = await fetch(base + "/share/code/" + dirShare.entry.token + "/", { headers: { ...remoteHtmlHdr, cookie: cookieD } });
+      const dirCc1 = dirPage1.headers.get("cache-control") || "";
+      const dirHtml1 = await dirPage1.text();
+      const base1 = dirHtml1.match(/<base href="([^"]+)">/)?.[1] || "";
+      const css1 = await (await fetch(base + base1 + "assets/app.css", { headers: remoteHdr })).text();
+
+      publishShare({ shareId: dirShare.entry.token, sourcePath: ${JSON.stringify(dirV2)} });
+      const dirPage2 = await fetch(base + "/share/code/" + dirShare.entry.token + "/", { headers: { ...remoteHtmlHdr, cookie: cookieD } });
+      const dirHtml2 = await dirPage2.text();
+      const base2 = dirHtml2.match(/<base href="([^"]+)">/)?.[1] || "";
+      const css2Resp = await fetch(base + base2 + "assets/app.css", { headers: remoteHdr });
+      const css2 = await css2Resp.text();
+      const oldGrantAfterUpdate = await fetch(base + base1 + "assets/app.css", { headers: remoteHdr });
+
+      // 4. POST /api/shares/:id/rollback（无 Origin 403、沙箱 403、管理员正常回滚后刷新立即回 v1 且 Cookie 仍有效）
+      const rbNoOrigin = await fetch(base + "/api/shares/" + single.entry.token + "/rollback", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ revision: 1 }),
+      });
+      const rbSandbox = await fetch(base + "/api/shares/" + single.entry.token + "/rollback", {
+        method: "POST",
+        headers: { ...remoteAuthHdr, origin: "null", "content-type": "application/json" },
+        body: JSON.stringify({ revision: 1 }),
+      });
+      const rbOk = await fetch(base + "/api/shares/" + single.entry.token + "/rollback", {
+        method: "POST",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ revision: 1 }),
+      });
+      const rbJson = await rbOk.json();
+      const getAfterRb = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS, "if-none-match": etagV2 } });
+      const bodyAfterRb = await getAfterRb.text();
+
+      // 5. POST /api/shares/batch-delete 清理旧副本，保留最新一份
+      const batchDel = await fetch(base + "/api/shares/batch-delete", {
+        method: "POST",
+        headers: { ...remoteAuthHdr, "content-type": "application/json" },
+        body: JSON.stringify({ ids: [singleDup1.entry.token, singleDup2.entry.token] }),
+      });
+      const batchJson = await batchDel.json();
+      const dup1After = await fetch(base + "/share/link/" + singleDup1.entry.token, { headers: remoteHdr });
+      const singleStillAlive = await fetch(base + "/share/code/" + single.entry.token, { headers: { ...remoteHtmlHdr, cookie: cookieS } });
+
+      server.stop(true);
+      console.log(JSON.stringify({
+        ccV1,
+        etagV1,
+        etagV2,
+        bodyV1Has: bodyV1.includes("Single V1"),
+        v1304Status: getV1304.status,
+        v2Status: getV2.status,
+        bodyV2Has: bodyV2.includes("Single V2"),
+        dirCc1,
+        baseChanged: Boolean(base1 && base2 && base1 !== base2),
+        dirHtml2Has: dirHtml2.includes("Dir V2"),
+        css1Has: css1.includes("color:red"),
+        css2Status: css2Resp.status,
+        css2Has: css2.includes("color:green"),
+        oldGrantStatus: oldGrantAfterUpdate.status,
+        rbNoOriginStatus: rbNoOrigin.status,
+        rbSandboxStatus: rbSandbox.status,
+        rbOkStatus: rbOk.status,
+        rbRevision: rbJson.revision,
+        rbRolledBackTo: rbJson.rolledBackTo,
+        rbPasscodeVersion: rbJson.share?.passcodeVersion,
+        afterRbStatus: getAfterRb.status,
+        afterRbHasV1: bodyAfterRb.includes("Single V1"),
+        batchDelStatus: batchDel.status,
+        batchDeletedCount: batchJson.deletedIds?.length,
+        dup1AfterStatus: dup1After.status,
+        singleStillAliveStatus: singleStillAlive.status,
+      }));
+      process.exit(0);
+    `;
+
+    const proc = Bun.spawn([process.execPath, "-e", script], {
+      env: { ...process.env, OWNWARD_DATA_ROOT: dataRoot, OWNWARD_CONFIG_ROOT: dataRoot },
+      stdout: "pipe",
+      stderr: "pipe",
     });
-    expect(out.delLocalNoOrigin).toBe(403);
-    expect(out.delAuthed).toBe(200);
-    expect(out.afterDel).toBe(404);
-    expect(out.localAuthMismatchStatus).toBe(302);
-    expect(out.localAuthMismatchLocation).toBe(`/share/auth/${out.tokens.auth}`);
-    expect(out.localAuthOkStatus).toBe(200);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode, stderr).toBe(0);
+    const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
+
+    expect(out.ccV1).toBe("private, no-cache, must-revalidate");
+    expect(out.etagV1).toContain("sh-r1-");
+    expect(out.bodyV1Has).toBe(true);
+    expect(out.v1304Status).toBe(304);
+    expect(out.v2Status).toBe(200);
+    expect(out.etagV2).toContain("sh-r2-");
+    expect(out.etagV2).not.toBe(out.etagV1);
+    expect(out.bodyV2Has).toBe(true);
+
+    expect(out.dirCc1).toBe("private, no-store");
+    expect(out.baseChanged).toBe(true);
+    expect(out.dirHtml2Has).toBe(true);
+    expect(out.css1Has).toBe(true);
+    expect(out.css2Status).toBe(200);
+    expect(out.css2Has).toBe(true);
+    expect(out.oldGrantStatus).toBe(401);
+
+    expect(out.rbNoOriginStatus).toBe(403);
+    expect(out.rbSandboxStatus).toBe(403);
+    expect(out.rbOkStatus).toBe(200);
+    expect(out.rbRevision).toBe(3);
+    expect(out.rbRolledBackTo).toBe(1);
+    expect(out.rbPasscodeVersion).toBe(1);
+    expect(out.afterRbStatus).toBe(200);
+    expect(out.afterRbHasV1).toBe(true);
+
+    expect(out.batchDelStatus).toBe(200);
+    expect(out.batchDeletedCount).toBe(2);
+    expect(out.dup1AfterStatus).toBe(404);
+    expect(out.singleStillAliveStatus).toBe(200);
   });
 });

@@ -127,6 +127,16 @@ class OwnwardClient(
         return withContext(Dispatchers.Default) { AppJson.decodeFromString<T>(body) }
     }
 
+    private suspend inline fun <reified T> patch(path: String, obj: JsonObject): T {
+        val body = exec(req(path).patch(jsonBody(obj)))
+        return withContext(Dispatchers.Default) { AppJson.decodeFromString<T>(body) }
+    }
+
+    private suspend inline fun <reified T> delete(path: String): T {
+        val body = exec(req(path).delete())
+        return withContext(Dispatchers.Default) { AppJson.decodeFromString<T>(body) }
+    }
+
     // ---- 连接检查 ----
     suspend fun state(): StateSnapshot = get("/api/state")
 
@@ -176,7 +186,16 @@ class OwnwardClient(
 
     // ---- 任务 / agent 会话 ----
     suspend fun tasks(): List<WorkTask> = get("/api/tasks")
-    suspend fun recentSessions(): List<RecentSession> = get("/api/dev/recent")
+    suspend fun recentSessions(archived: Boolean = false): List<RecentSession> =
+        get(if (archived) "/api/dev/recent?archived=1" else "/api/dev/recent")
+    suspend fun archivedSessions(): ArchivedSessionsIndex = get("/api/sessions/archived")
+    suspend fun archiveSessions(ids: List<String>, restore: Boolean = false): SessionArchiveResult =
+        post("/api/sessions/archive", buildJsonObject {
+            put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            if (restore) put("restore", true)
+        })
+    suspend fun searchSessions(query: String, limit: Int = 30): SearchResponse =
+        get("/api/search?q=" + query.urlEnc() + "&limit=$limit")
     /** 各家订阅额度（服务端 60s 缓存；拿不到的那家为 null） */
     suspend fun usage(): ProvidersUsage = get("/api/usage")
 
@@ -360,14 +379,44 @@ class OwnwardClient(
         post("/api/assistant/send", ai.ownward.app.ui.assistantAnswerBody(text, clientMutationId, askId, picks))
 
     /** 失败 409 带 msg（角色不可用 / 没派出去）：照常抛 ApiException，msg 可直接展示 */
-    suspend fun assistantDispatchRole(roleId: String, text: String): AssistantResult =
-        post("/api/assistant/dispatch-role", ai.ownward.app.ui.assistantDispatchRoleBody(roleId, text))
+    suspend fun assistantDispatchRole(
+        roleId: String,
+        text: String,
+        images: List<OutImage> = emptyList(),
+        uploadScope: String? = null,
+    ): AssistantResult =
+        post("/api/assistant/dispatch-role", ai.ownward.app.ui.assistantDispatchRoleBody(roleId, text, images, uploadScope))
 
     suspend fun assistantChoose(askId: String, roleId: String): AssistantResult =
         post("/api/assistant/choose", ai.ownward.app.ui.assistantChooseBody(askId, roleId))
 
-    suspend fun assistantArchive(threadId: String, archived: Boolean = true): AssistantResult =
+    suspend fun assistantArchive(threadId: String, archived: Boolean = true): SessionArchiveResult =
         post("/api/assistant/archive", buildJsonObject { put("threadId", threadId); put("archived", archived) })
+
+    suspend fun assistantControl(action: String, target: String, confirm: String? = null): OkMsg =
+        post("/api/assistant/control", buildJsonObject {
+            put("action", action)
+            put("target", target)
+            if (!confirm.isNullOrBlank()) put("confirm", confirm)
+        })
+
+    // ---- 资料库 · HTML 分享管理（/api/shares） ----
+    suspend fun shares(includeExpired: Boolean = true): SharesListResponse =
+        get(if (includeExpired) "/api/shares?includeExpired=1" else "/api/shares")
+
+    suspend fun updateShare(id: String, body: JsonObject): ShareUpdateResponse =
+        patch("/api/shares/" + pathSeg(id), body)
+
+    suspend fun rollbackShare(id: String, revision: Int): ShareRollbackResponse =
+        post("/api/shares/" + pathSeg(id) + "/rollback", buildJsonObject { put("revision", revision) })
+
+    suspend fun deleteShare(id: String): OkMsg =
+        delete("/api/shares/" + pathSeg(id))
+
+    suspend fun batchDeleteShares(ids: List<String>): ShareBatchDeleteResponse =
+        post("/api/shares/batch-delete", buildJsonObject {
+            put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        })
 
     /** 会话审批档位：body 以 src/workbench.ts 为准 {id, mode}；mode = ask | never | all-access */
     suspend fun setApprovalMode(id: String, mode: String): ApprovalModeResult =
@@ -383,6 +432,39 @@ class OwnwardClient(
         post("/api/work/items/seen", buildJsonObject {
             put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
         })
+
+    /** 手动标为未读（多端共享）。一张都没对上服务端回 409 WORK_ITEM_GONE */
+    suspend fun workItemsUnread(ids: List<String>): OkMsg =
+        post("/api/work/items/unread", buildJsonObject {
+            put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        })
+
+    /** 安全一键全部已读（仅清除普通未读，严格保留 needs-you / 失败 / PR 动作标） */
+    suspend fun workItemsSeenAll(ids: List<String>? = null, includeAutomated: Boolean = false): WorkSeenAllResult =
+        post("/api/work/items/seen-all", buildJsonObject {
+            if (!ids.isNullOrEmpty()) {
+                put("ids", buildJsonArray { ids.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            }
+            if (includeAutomated) put("includeAutomated", true)
+        })
+
+    suspend fun pinnedSessions(): PinnedSessionsResponse = get("/api/sessions/pinned")
+
+    suspend fun setSessionPinned(
+        kind: String,
+        ref: String,
+        pin: Boolean,
+        project: String? = null,
+        title: String? = null,
+        cwd: String? = null,
+    ): OkMsg = post("/api/sessions/pin", buildJsonObject {
+        put("kind", kind)
+        put("ref", ref)
+        put("pin", pin)
+        if (!project.isNullOrEmpty()) put("project", project)
+        if (!title.isNullOrEmpty()) put("title", title)
+        if (!cwd.isNullOrEmpty()) put("cwd", cwd)
+    })
 
     fun authHeader(): Pair<String, String>? = if (token.isBlank()) null else "Authorization" to "Bearer $token"
 
@@ -421,7 +503,7 @@ class OwnwardClient(
     suspend fun dispatchWork(
         dir: String, task: String, provider: String, worktree: Boolean,
         model: String?, effort: String? = null, permission: String?, images: List<OutImage> = emptyList(),
-        role: String? = null, extraDirs: List<String> = emptyList(),
+        role: String? = null, extraDirs: List<String> = emptyList(), uploadScope: String? = null,
     ): DispatchResult = post("/api/work", buildJsonObject {
         put("dir", dir); put("task", task); put("bg", true)
         put("provider", provider); put("worktree", worktree)
@@ -437,6 +519,7 @@ class OwnwardClient(
         // 老 daemon 的白名单不认这个键（见 roleSubmit）
         if (!role.isNullOrBlank()) put("role", role)
         if (extraDirs.isNotEmpty()) put("extraDirs", buildJsonArray { extraDirs.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        if (!uploadScope.isNullOrBlank()) put("uploadScope", uploadScope)
     })
 
     // ---- 角色（src/role-auto.ts）：派任务由角色接，项目 Owner 自动生成，跨项目时问要不要建跨项目角色 ----

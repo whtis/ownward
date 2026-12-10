@@ -282,10 +282,9 @@ src/image-input.ts   入站图片的唯一判据：类型白名单 + 魔数嗅�
                      会话附件（kernel/sessions 落 Runner blob）统一走此校验
 src/lark-state.ts    飞书会话元数据（预览/未读）
 src/server.ts        Bun.serve：静态 UI + API + SSE (127.0.0.1:4517)；新前端壳 HTML 发出去前按 config.lang 改写 <html lang>（shellHtmlWithLang）
-src/cli.ts           own CLI：status/stage/test-notify/triage-now/heartbeat-now/logs/work/tasks/done/worktrees/approvals/skills/plugins
-scripts/stage.sh     V4 预发布与自动发布编排（`own stage [--ref <分支>] [--reset] [--ship]`）：`$DEV/data/staging/.stage.lock` 并发排队互斥锁、
-                     并行分支自动对齐最新 `master` 合流、`verify.sh`、独立 `ai.ownward.staging.{runner,daemon}`（端口 4519）、API 探活、
-                     `stage-smoke.ts` 真 Chrome 冒烟；`--ship` / `promote` 自动快进生产 `master`、push、排空（生产 Runner 会话内免死锁移交 launchd）并跑 `install.sh`
+src/cli.ts           own CLI（配合 src/cli-helpers.ts）：status/doctor/logs/ask/work/tasks/task(show|send|stop)/done/roles/engine/shift/shares(publish|list|update|rollback|visibility|reset-code|delete)/git-hygiene/worktrees/stage/skills/plugins/approvals/runner-compact/sessions-migrate/test-notify/triage-now/heartbeat-now
+src/release-train.ts / src/release-train-worker.ts 持久化批量合车发布队列（`data/rooms/release-queue.json` + 单例 `ai.ownward.delivery.train-<repoHash>` launchd worker）：同仓多交付卡并发上线合并为单次 verify-dev + promote-dev，支持冲突隔离、语义验证失败自动二分定位坏分支与异常中断自动恢复
+scripts/stage.sh     V4 预发布与自动发布编排（`own stage [--ref <分支>] [--reset] [--ship]` / `verify-dev` / `promote-dev`）：双构建指纹（`runnerBuildIdentity` 仅哈希 `src/runner/entry.ts` 依赖闭包、`daemonBuildIdentity` 哈希全仓 `src/`+`web/`）、`$DEV/data/staging/.stage.lock` 并发锁（支持合车器可重入）、`verify.sh`、独立 `ai.ownward.staging.{runner,daemon}`（端口 4519）、API 探活、`stage-smoke.ts` 真 Chrome 冒烟；`promote` 在 Runner 指纹未变时跳过排空 5s 热切 daemon/Web，Runner 需升级且忙碌时立即移交单例 `$STATE/rollout.json` + `ai.ownward.staging.promote` 生效器并释放锁
 scripts/stage-config.ts 预发布安全配置生成：基于生产 `config.json` 覆盖端口 4519、隔离 `data/staging-vault` 与 `-staging` worktree，关闭通知/事件源/外发
 scripts/stage-smoke.ts 前端页面无头冒烟（`stage.sh` 第 6 步自动调用）。
                      daemon 读到 prerelease.enabled 仍不起碰共享状态的后台任务——新加定时任务时想清楚它碰不碰共享状态（vault、~/.claude、飞书、调模型），碰就放进 if (!staging)

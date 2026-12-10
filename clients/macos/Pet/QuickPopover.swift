@@ -97,16 +97,25 @@ final class QuickPopoverController: NSObject, NSTextFieldDelegate {
         let isDemo = demoState != nil
         headerTitle.stringValue = snapshot.assistantName.isEmpty ? "阿柴掌柜" : "\(snapshot.assistantName) · 阿柴"
 
+        let cm = ConnectionManager.shared
         if let demo = demoState {
             statusPill.stringValue = "演示 · \(demo.title)"
             statusPill.textColor = demo.badgeColor
             demoButton.title = "演示态：\(demo.title) ↻"
+        } else if snapshot.authFailed {
+            statusPill.stringValue = "令牌已失效"
+            statusPill.textColor = .systemOrange
+            demoButton.title = "演示态：关 ↻"
+        } else if snapshot.rateLimited {
+            statusPill.stringValue = "验证受限"
+            statusPill.textColor = .systemRed
+            demoButton.title = "演示态：关 ↻"
         } else if snapshot.connected {
-            statusPill.stringValue = "实时 · \(activeState.title)"
+            statusPill.stringValue = cm.isRemote ? "远程 · \(activeState.title)" : "实时 · \(activeState.title)"
             statusPill.textColor = activeState.badgeColor
             demoButton.title = "演示态：关 ↻"
         } else {
-            statusPill.stringValue = "离线重连中"
+            statusPill.stringValue = cm.isRemote ? "远程离线" : "离线重连中"
             statusPill.textColor = .secondaryLabelColor
             demoButton.title = "演示态：关 ↻"
         }
@@ -122,7 +131,8 @@ final class QuickPopoverController: NSObject, NSTextFieldDelegate {
         } else {
             itemsToShow = Array(snapshot.items.filter { $0.petBucket != .idle }.prefix(5))
             if snapshot.connected {
-                summaryLabel.stringValue = "等你 \(snapshot.waitingCount) · 在跑 \(snapshot.runningCount) · 待看 \(snapshot.reviewCount)" + (snapshot.failedCount > 0 ? " · 出错 \(snapshot.failedCount)" : "")
+                let prefix = cm.isRemote ? "\(cm.serverLabel) · " : ""
+                summaryLabel.stringValue = "\(prefix)等你 \(snapshot.waitingCount) · 在跑 \(snapshot.runningCount) · 待看 \(snapshot.reviewCount)" + (snapshot.failedCount > 0 ? " · 出错 \(snapshot.failedCount)" : "")
             } else {
                 summaryLabel.stringValue = snapshot.errorMessage ?? "无法连接 \(PetConfig.baseURL.absoluteString)"
             }
@@ -262,7 +272,7 @@ final class QuickPopoverController: NSObject, NSTextFieldDelegate {
                 if isDemo {
                     self.onOpenPath?("/?tab=work")
                 } else {
-                    let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? item.id
+                    let encoded = NotificationRouteResolver.encodeQueryValue(item.id)
                     self.onOpenPath?("/?tab=work&item=\(encoded)")
                 }
             }

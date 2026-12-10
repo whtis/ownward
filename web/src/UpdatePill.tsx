@@ -5,6 +5,7 @@
 // - 严守 web/DESIGN.md：不使用 --attention 琥珀暖色、不使用危险红、不脉冲、无渐变。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { safeUrl } from "./conversation/md.ts";
+import { desktopBridge, type DesktopBridgeGlobal } from "./desktop-bridge.ts";
 import { t } from "./i18n.ts";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
@@ -25,6 +26,11 @@ export interface DesktopUpdateRelease {
 
 export interface DesktopUpdateState {
   isDesktop: boolean;
+  mode?: "local" | "remote";
+  isRemote?: boolean;
+  serverOrigin?: string;
+  serverLabel?: string;
+  localNotificationsEnabled?: boolean;
   version?: string;
   build?: number;
   installKind?: "bundled" | "source";
@@ -42,19 +48,7 @@ export interface DesktopUpdateState {
   available?: DesktopUpdateRelease | null;
 }
 
-interface DesktopBridgeGlobal {
-  isDesktop?: boolean;
-  version?: string;
-  build?: number;
-  post?: (action: string, payload?: Record<string, unknown>) => void;
-}
-
 const RELEASES_URL = "https://github.com/whtis/ownward/releases";
-
-function desktopBridge(): DesktopBridgeGlobal | null {
-  const w = window as unknown as { __ownwardDesktop?: DesktopBridgeGlobal };
-  return w.__ownwardDesktop?.isDesktop ? w.__ownwardDesktop : null;
-}
 
 function formatSizeMB(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -93,14 +87,16 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
     };
   }, []);
 
-  // 纯浏览器模式：记录首次非 dev 构建指纹，服务端升级后提示轻轻刷新
+  const isRemote = !!(desk?.isRemote ?? bridge?.isRemote ?? (desk?.mode === "remote" || bridge?.mode === "remote"));
+
+  // 纯浏览器模式或远程 macOS 客户端模式：记录首次非 dev 构建指纹，远端主机服务端升级后提示轻轻刷新
   const serverBuild = String((daemonState.value as { build?: string } | null)?.build || "");
   useEffect(() => {
-    if (bridge) return;
+    if (bridge && !isRemote) return;
     if (!bootBuild && serverBuild && serverBuild !== "dev" && serverBuild !== "unknown") {
       setBootBuild(serverBuild);
     }
-  }, [bridge, bootBuild, serverBuild]);
+  }, [bridge, isRemote, bootBuild, serverBuild]);
 
   useEffect(() => {
     if (!open) return;
@@ -125,11 +121,12 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
     };
   }, [open, desk?.mandatory]);
 
-  // 1) 纯浏览器模式：服务端 build 变动提示刷新
-  if (!bridge) {
+  const renderWebReloadPill = () => {
     const webChanged = !!bootBuild && !!serverBuild && serverBuild !== "dev" && serverBuild !== "unknown"
       && serverBuild !== bootBuild && dismissedWebBuild !== serverBuild;
     if (!webChanged) return null;
+    const reloadLabel = isRemote ? t("远端已更新 · 刷新界面") : t("刷新加载新版界面");
+    const reloadTitle = isRemote ? t("远端主机已升级，点击刷新加载新版界面") : t("服务端已更新，点击刷新加载新版界面");
     if (slim) {
       return (
         <div class="nx-upd-wrap" data-slim="true">
@@ -137,8 +134,8 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
             type="button"
             class="nx-upd-slim"
             data-act="web-reload-update"
-            title={t("服务端已更新，点击刷新加载新版界面")}
-            aria-label={t("刷新加载新版界面")}
+            title={reloadTitle}
+            aria-label={reloadLabel}
             onClick={() => location.reload()}
           >
             <svg class="nx-upd-ic" viewBox="0 0 20 20" aria-hidden="true">
@@ -155,7 +152,7 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
             <svg class="nx-upd-ic" viewBox="0 0 20 20" aria-hidden="true">
               <path d="M15.8 10a5.8 5.8 0 1 1-1.7-4.1M15.8 4.2v3.3h-3.3" />
             </svg>
-            <span class="nx-upd-label">{t("刷新加载新版界面")}</span>
+            <span class="nx-upd-label">{reloadLabel}</span>
           </button>
           <button
             type="button"
@@ -169,10 +166,17 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
         </div>
       </div>
     );
+  };
+
+  // 1) 纯浏览器模式：服务端 build 变动提示刷新
+  if (!bridge) {
+    return renderWebReloadPill();
   }
 
-  // 2) 桌面壳模式：仅 bundled 安装展示侧栏胶囊（source 开发模式不打扰）
-  if (!desk || desk.installKind === "source" || !desk.available) return null;
+  // 2) 桌面壳模式：仅 bundled 安装展示客户端升级胶囊；远程客户端在无客户端更新时亦承接远端主机前端刷新提示
+  if (!desk || desk.installKind === "source" || !desk.available) {
+    return isRemote ? renderWebReloadPill() : null;
+  }
   const rel = desk.available;
   const phase = desk.phase || "idle";
   const mandatory = !!desk.mandatory;
@@ -182,7 +186,9 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
     || phase === "installing"
     || (phase === "available" && (desk.autoDownload === false || !desk.canAutoSwap || !rel.updateUrl || mandatory));
 
-  if ((!showTrigger || dismissed) && !open) return null;
+  if ((!showTrigger || dismissed) && !open) {
+    return isRemote ? renderWebReloadPill() : null;
+  }
 
   const runningCount = (workItems.value?.items || []).filter((it) => it.column === "running").length;
   const isAutoSwapReady = phase === "ready" && desk.autoSwapReady !== false;
@@ -292,7 +298,7 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
             </a>
           </div>
 
-          {isAutoSwapReady && runningCount > 0 && (
+          {isAutoSwapReady && !isRemote && runningCount > 0 && (
             <div class="nx-upd-pop-guard" data-running-guard="true">
               {t("当前有 {0} 个后台任务正在运行，建议选择「退出时安装」以避免升级中断。", runningCount)}
             </div>

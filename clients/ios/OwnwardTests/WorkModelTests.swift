@@ -7,11 +7,11 @@ import Testing
 private func item(_ id: String, _ column: String, kind: String = "task", reason: String = "", pending: Int = 0, seen: Bool = false,
                   roleName: String = "api-gateway Owner", project: String = "api-gateway", color: String? = nil, title: String? = nil,
                   nodes: [WorkNode] = [], conclusion: String = "", links: WorkLinks? = nil, lastAt: Int64 = 1000,
-                  failed: Bool? = nil, aged: String? = nil, automated: Bool = false) -> WorkItem {
+                  failed: Bool? = nil, aged: String? = nil, automated: Bool = false, manualUnread: Bool? = nil, unreadCount: Int? = nil) -> WorkItem {
     WorkItem(id: id, kind: kind, title: title ?? "标题 \(id)", who: WorkWho(roleId: nil, roleName: roleName, project: project, color: color),
              column: column, reason: reason, pending: pending, nodes: nodes, conclusion: conclusion, lastAt: lastAt, startedAt: nil,
              links: links ?? WorkLinks(sessionId: id, threadIndex: nil, prUrl: nil, url: nil), seen: seen, fresh: false,
-             failed: failed, aged: aged, collaboration: nil, automated: automated)
+             failed: failed, aged: aged, collaboration: nil, automated: automated, manualUnread: manualUnread, unreadCount: unreadCount)
 }
 private func node(_ label: String, _ state: String, model: String? = nil) -> WorkNode { WorkNode(stage: nil, label: label, state: state, model: model, n: nil) }
 private func links(_ sid: String, thread: Int? = nil, prUrl: String? = nil, url: String? = nil) -> WorkLinks { WorkLinks(sessionId: sid, threadIndex: thread, prUrl: prUrl, url: url) }
@@ -240,7 +240,8 @@ struct WorkModelTests {
         )
 
         let needs = try #require(sections.first { $0.key == "needs-you" })
-        #expect(needs.items.map(\.id) == ["p-wait", "c-wait"])
+        #expect(needs.items.map(\.id) == ["p-wait"])
+        #expect(needs.childrenByRoot["p-wait"]?.map(\.id) == ["c-wait"])
 
         let running = try #require(sections.first { $0.key == "running" })
         #expect(running.items.map(\.id) == ["p-run"])
@@ -280,5 +281,126 @@ struct WorkModelTests {
         #expect(collabQuickNodes(view, selectedTaskId: "sub-1").compactMap(\.taskId) == ["root"])
         #expect(isSafeGithubPrUrl("https://github.com/whtis/ownward/pull/1"))
         #expect(!isSafeGithubPrUrl("javascript:alert(1)"))
+    }
+
+    @Test func 顶部置顶区去重与快照兜底_需要你两级排序_协作父子去双占_徽标去重与快捷忽略() throws {
+        let pinNeed = item("pin-need", "needs-you", reason: "待批准", pending: 1, lastAt: 9000)
+        let waitOld = item("wait-old", "needs-you", reason: "待批准", pending: 1, lastAt: 4000)
+        let failNew = item("fail-new", "needs-you", reason: "失败", lastAt: 9500, failed: true)
+        let prRed = item("pr:o/r#8", "needs-you", kind: "pr", reason: "我的 PR：CI 没过", lastAt: 9800)
+
+        let collab = WorkCollaboration(rootTaskId: "p-del", total: 2, running: 0, needsAttention: 1, reported: 0, ownColumn: "done", ownFailed: false)
+        var pDel = item("p-del", "needs-you", reason: "协作有 1 项需关注", pending: 0, seen: false, lastAt: 7000)
+        var cDel = item("c-del", "needs-you", reason: "待批准", pending: 1, lastAt: 6000)
+        pDel.collaboration = collab; cDel.collaboration = collab
+
+        let pins = [
+            PinnedSession(kind: "task", ref: "pin-need", project: nil, title: "置顶审批", cwd: nil, pinnedAt: 200),
+            PinnedSession(kind: "task", ref: "old-pin", project: "internal", title: "3天前置顶", cwd: nil, pinnedAt: 100),
+        ]
+        let all = [pinNeed, waitOld, failNew, prRed, pDel, cDel]
+        let sections = v4WorkSections(all, source: .hand, pinned: pins)
+
+        #expect(sections.map(\.key) == ["pinned", "needs-you"])
+        #expect(sections[0].items.map(\.id) == ["pin-need", "old-pin"])
+        #expect(sections[1].items.map(\.id) == ["wait-old", "p-del", "fail-new"])
+        #expect(sections[1].childrenByRoot["p-del"]?.map(\.id) == ["c-del"])
+
+        #expect(needsYouBadgeCount(all) == 4)
+        #expect(quietPrItems(all).map(\.id) == ["pr:o/r#8"])
+        #expect(canQuickDismiss(failNew))
+        #expect(canQuickDismiss(prRed))
+        #expect(!canQuickDismiss(waitOld))
+        #expect(canArchiveMobileItem(failNew))
+        #expect(!canArchiveMobileItem(waitOld))
+        #expect(!canArchiveMobileItem(prRed))
+        #expect(mobileArchiveTargetId(item("t#2", "done", kind: "thread", links: links("t", thread: 2))) == "t")
+        #expect(mobileArchiveTargetId(item("as:u1", "done", kind: "ask", links: links(""))) == "as:u1")
+    }
+
+    @Test func 四态未读层级_置顶父子折叠聚合_未读筛选_安全全部已读与手动未读_共享表() throws {
+        let running = item("run-1", "running", lastAt: 9900)
+        let askReply = item("as:q1", "needs-you", kind: "ask", reason: "等你回答", lastAt: 9800)
+        let waitConfirm = item("w-1", "needs-you", reason: "待批准", pending: 1, lastAt: 9700)
+        let waitDeliver = item("w-deliv", "needs-you", reason: "可交付放行", pending: 1, lastAt: 9680)
+        let waitDecide = item("w-decide", "needs-you", reason: "待你拍板方案", lastAt: 9660)
+        let failed = item("f-1", "done", reason: "失败", lastAt: 9600, failed: true, aged: "failure")
+        let unreadCounted = item("u-1", "done", seen: false, lastAt: 9500, unreadCount: 3)
+        let manual = item("u-2", "done", seen: false, lastAt: 9400, manualUnread: true)
+        let readDone = item("r-1", "done", seen: true, lastAt: 9300)
+        let autoUnread = item("a-1", "done", seen: false, lastAt: 9200, automated: true)
+
+        #expect(mobileRowSignal(running) == MobileRowSignal(kind: .running))
+        #expect(mobileRowSignal(askReply) == MobileRowSignal(kind: .action, actionTag: .reply))
+        #expect(mobileRowSignal(waitConfirm) == MobileRowSignal(kind: .action, actionTag: .confirm))
+        #expect(mobileRowSignal(waitDeliver) == MobileRowSignal(kind: .action, actionTag: .deliver))
+        #expect(mobileRowSignal(waitDecide) == MobileRowSignal(kind: .action, actionTag: .decide))
+        #expect(mobileRowSignal(failed) == MobileRowSignal(kind: .action, actionTag: .error))
+        #expect(mobileRowSignal(unreadCounted) == MobileRowSignal(kind: .unread, unreadCount: 3))
+        #expect(mobileRowSignal(manual) == MobileRowSignal(kind: .unread, manualUnread: true))
+        #expect(mobileRowSignal(readDone) == MobileRowSignal(kind: .read))
+        #expect(itemStatus(readDone) == ItemStatus(tone: "done", text: ""))
+        #expect(workRowAccessibilityLabel(unreadCounted, signal: mobileRowSignal(unreadCounted)) == "标题 u-1 · api-gateway Owner · 3 条未读")
+
+        // 折叠态子任务 action 优先于父行 running
+        let runningParentSig = MobileRowSignal(kind: .running)
+        let childActionAgg = MobileSubtasksAggregate(kind: "action", actionCount: 1, actionTag: .confirm, unreadCount: 0, unreadItemCount: 0, runningCount: 0)
+        #expect(effectiveMobileParentSignal(runningParentSig, childrenAgg: childActionAgg, subExpanded: false) == MobileRowSignal(kind: .action, actionTag: .confirm))
+        #expect(effectiveMobileParentSignal(runningParentSig, childrenAgg: childActionAgg, subExpanded: true) == MobileRowSignal(kind: .running))
+
+        #expect(canAutoMarkSeen(unreadCounted))
+        #expect(canAutoMarkSeen(manual))
+        #expect(!canAutoMarkSeen(waitConfirm))
+        #expect(!canAutoMarkSeen(failed))
+        #expect(canMarkUnread(readDone))
+        #expect(!canMarkUnread(unreadCounted))
+        #expect(!canMarkUnread(failed))
+
+        let pinCollab = WorkCollaboration(rootTaskId: "pin-root", total: 4, running: 0, needsAttention: 1, reported: 2, ownColumn: "done", ownFailed: false, ownSeen: true)
+        var pinRoot = item("pin-root", "needs-you", reason: "协作有 1 项需关注", pending: 0, seen: false, lastAt: 9100)
+        var pinChildWait = item("pin-c-wait", "needs-you", reason: "待批准", pending: 1, lastAt: 9050)
+        var pinChildUnread = item("pin-c-u", "done", seen: false, lastAt: 9040, unreadCount: 2)
+        var pinChildRead = item("pin-c-r", "done", seen: true, lastAt: 9030)
+        pinRoot.collaboration = pinCollab
+        pinChildWait.collaboration = pinCollab
+        pinChildUnread.collaboration = pinCollab
+        pinChildRead.collaboration = pinCollab
+
+        let pins = [
+            PinnedSession(kind: "task", ref: "pin-root", project: nil, title: "置顶协作", cwd: nil, pinnedAt: 500),
+            PinnedSession(kind: "task", ref: "old-read-pin", project: nil, title: "旧置顶", cwd: nil, pinnedAt: 100),
+        ]
+        let pool = [running, askReply, waitConfirm, failed, unreadCounted, manual, readDone, autoUnread, pinRoot, pinChildWait, pinChildUnread, pinChildRead]
+
+        let ownPinSig = mobileRowSignal(pinRoot, delegatedParents: ["pin-root"], hasVisibleChildren: true)
+        #expect(ownPinSig == MobileRowSignal(kind: .read))
+        let aggWithWait = aggregateMobileSubtasksSignal([pinChildWait, pinChildUnread, pinChildRead])
+        #expect(aggWithWait == MobileSubtasksAggregate(kind: "action", actionCount: 1, actionTag: .confirm, unreadCount: 2, unreadItemCount: 1, runningCount: 0))
+        #expect(effectiveMobileParentSignal(ownPinSig, childrenAgg: aggWithWait, subExpanded: false) == MobileRowSignal(kind: .action, actionTag: .confirm))
+        #expect(effectiveMobileParentSignal(ownPinSig, childrenAgg: aggWithWait, subExpanded: true) == MobileRowSignal(kind: .read))
+        let aggOnlyUnread = aggregateMobileSubtasksSignal([pinChildUnread, pinChildRead])
+        #expect(effectiveMobileParentSignal(ownPinSig, childrenAgg: aggOnlyUnread, subExpanded: false) == MobileRowSignal(kind: .unread, unreadCount: 2))
+
+        // 正交计数：待处理 4（as:q1 / w-1 / f-1 / pin-c-wait），手头普通未读 3（u-1 / u-2 / pin-c-u），全来源普通未读 4（+a-1）
+        #expect(countMobilePendingAttention(pool) == 4)
+        #expect(countMobilePlainUnread(pool, source: .hand) == 3)
+        #expect(countMobilePlainUnread(pool, source: .all) == 4)
+        #expect(countMobileUnreadAttention(pool, source: .hand) == 7)
+        #expect(countMobileUnreadAttention(pool, source: .all) == 8)
+        #expect(mobilePlainUnreadIds(pool, source: .hand) == ["u-1", "u-2", "pin-c-u"])
+
+        let pendingSections = v4WorkSections(pool, source: .hand, pinned: pins, attentionFilter: .pending)
+        #expect(pendingSections.map(\.key) == ["pinned", "needs-you", "done"])
+        #expect(pendingSections[0].items.map(\.id) == ["pin-root"])
+        #expect(pendingSections[0].childrenByRoot["pin-root"]?.map(\.id) == ["pin-c-wait"])
+        #expect(pendingSections[1].items.map(\.id) == ["w-1", "as:q1"])
+        #expect(pendingSections[2].items.map(\.id) == ["f-1"])
+
+        let unreadSections = v4WorkSections(pool, source: .hand, pinned: pins, attentionFilter: .unread)
+        #expect(unreadSections.map(\.key) == ["pinned", "done"])
+        #expect(unreadSections[0].items.map(\.id) == ["pin-root"])
+        #expect(unreadSections[0].childrenByRoot["pin-root"]?.map(\.id) == ["pin-c-u"])
+        #expect(unreadSections[1].items.map(\.id) == ["u-1", "u-2"])
+        #expect(unreadSections[1].seen.isEmpty)
     }
 }

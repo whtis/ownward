@@ -413,23 +413,95 @@ struct ToolVerify: Decodable, Sendable, Equatable, Hashable {
     var ok: Bool?
 }
 
+struct SessionReceipt: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var id: String
+    @Defaulted var kind: String             // delivery | signoff
+    @Defaulted var taskId: String
+    var sessionId: String?
+    var decisionId: String?
+    var actionId: String?
+    var jobId: String?
+    @Defaulted var title: String
+    @Defaulted var choiceLabel: String
+    @Defaulted var actedAt: String
+    var via: String?                        // web | lark | mobile | api | vertical
+    var reason: String?
+    var action: String?                     // stage-ship | stage | pr | push | skip
+    @Defaulted var status: String           // running | waiting_idle | shipped | staged | pr_opened | pushed | skipped | shelved | decided | failed
+    var phase: String?
+    var updatedAt: String?
+    var endedAt: String?
+    var branch: String?
+    var targetBranch: String?
+    var commitSha: String?
+    var pushed: Bool?
+    var deployed: Bool?
+    var previewUrl: String?
+    var prUrl: String?
+    var failureStage: String?
+    var errorSummary: String?
+    var summary: String?
+
+    var isActive: Bool { status == "running" || status == "waiting_idle" }
+}
+
+struct TurnEnd: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var type: String
+    @Defaulted var at: String
+    var commandId: String?
+    var reason: String?
+
+    init(type: String = "", at: String = "", commandId: String? = nil, reason: String? = nil) {
+        self._type = Defaulted(wrappedValue: type)
+        self._at = Defaulted(wrappedValue: at)
+        self.commandId = commandId
+        self.reason = reason
+    }
+}
+
 struct DevMsg: Decodable, Sendable, Equatable, Hashable {
     var role: String                 // user | assistant | tool | system | thinking
     @Defaulted var text: String
     var name: String?                // name="image" 的 tool 消息 = 图片行
     @Defaulted var ts: String
     var images: [String]?            // /api/agent-image/... 绝对路径
+    var callId: String?              // 稳定工具调用 ID，用于去重计数与关联结果
+    var toolName: String?            // 规范工具名（Bash / Read / apply_edits / $ …）
+    var outcome: String?             // ok | error | partial | denied | unknown
+    var exitCode: Int?
+    var editedPaths: [String]?       // 经工具结果证实写入的文件路径
     var askUser: AssistantAskUser?   // 会话内 AskUserQuestion / ask_question 结构化提问卡
     var verify: ToolVerify?
+    var receipt: SessionReceipt?     // 会话内交付 / 拍板回执卡
 
-    init(role: String, text: String = "", name: String? = nil, ts: String = "", images: [String]? = nil, askUser: AssistantAskUser? = nil, verify: ToolVerify? = nil) {
+    init(
+        role: String,
+        text: String = "",
+        name: String? = nil,
+        ts: String = "",
+        images: [String]? = nil,
+        callId: String? = nil,
+        toolName: String? = nil,
+        outcome: String? = nil,
+        exitCode: Int? = nil,
+        editedPaths: [String]? = nil,
+        askUser: AssistantAskUser? = nil,
+        verify: ToolVerify? = nil,
+        receipt: SessionReceipt? = nil
+    ) {
         self.role = role
         self._text = Defaulted(wrappedValue: text)
         self.name = name
         self._ts = Defaulted(wrappedValue: ts)
         self.images = images
+        self.callId = callId
+        self.toolName = toolName
+        self.outcome = outcome
+        self.exitCode = exitCode
+        self.editedPaths = editedPaths
         self.askUser = askUser
         self.verify = verify
+        self.receipt = receipt
     }
 }
 
@@ -568,6 +640,7 @@ struct WorkCollaboration: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var reported: Int
     var ownColumn: String? = nil
     var ownFailed: Bool? = nil
+    var ownSeen: Bool? = nil
 }
 
 struct CollaborationNode: Decodable, Sendable, Equatable, Hashable, Identifiable {
@@ -593,10 +666,42 @@ struct CollaborationView: Decodable, Sendable, Equatable, Hashable {
     @Defaulted var reported: Int
 }
 
+struct WorkRoomInfo: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var id: String
+    @Defaulted var stage: String
+    @Defaulted var status: String
+    var activeSeat: String? = nil
+    @Defaulted var participantCount: Int
+    @Defaulted var autoHops: Int
+    @Defaulted var maxAutoHops: Int
+    var devTaskId: String? = nil
+
+    init(
+        id: String = "",
+        stage: String = "",
+        status: String = "",
+        activeSeat: String? = nil,
+        participantCount: Int = 0,
+        autoHops: Int = 0,
+        maxAutoHops: Int = 0,
+        devTaskId: String? = nil
+    ) {
+        _id = Defaulted(wrappedValue: id)
+        _stage = Defaulted(wrappedValue: stage)
+        _status = Defaulted(wrappedValue: status)
+        self.activeSeat = activeSeat
+        _participantCount = Defaulted(wrappedValue: participantCount)
+        _autoHops = Defaulted(wrappedValue: autoHops)
+        _maxAutoHops = Defaulted(wrappedValue: maxAutoHops)
+        self.devTaskId = devTaskId
+    }
+}
+
 struct WorkItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var id: String
     @Defaulted var kind: String          // task | thread | ask | pr
     @Defaulted var title: String         // 人的原话（workItemTitle）
+    var headline: String? = nil          // 服务端浓缩短标题（≤ 24 字）
     @Defaulted var who: WorkWho
     @Defaulted var column: String        // needs-you | running | done
     @Defaulted var reason: String
@@ -608,11 +713,68 @@ struct WorkItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var links: WorkLinks
     @Defaulted var seen: Bool
     @Defaulted var fresh: Bool
+    @Defaulted var acts: [String]
     /// 服务端显式给的（W8 评审 H1 / H2，src/work-items.ts）：failed = 失败 / 待确认 / 没办成且没看过；aged = failure（失败过 24h，留在 done 列）| pr（7 天没动静的 PR）
     var failed: Bool? = nil
     var aged: String? = nil
     var collaboration: WorkCollaboration? = nil
     var automated: Bool? = nil
+    var fromAssistant: Bool? = nil
+    var manualUnread: Bool? = nil
+    var unreadCount: Int? = nil
+    var room: WorkRoomInfo? = nil
+
+    init(
+        id: String,
+        kind: String = "task",
+        title: String = "",
+        headline: String? = nil,
+        who: WorkWho = WorkWho(roleId: nil, roleName: "", project: "", color: nil),
+        column: String = "done",
+        reason: String = "",
+        pending: Int = 0,
+        nodes: [WorkNode] = [],
+        conclusion: String = "",
+        lastAt: Int64 = 0,
+        startedAt: String? = nil,
+        links: WorkLinks = WorkLinks(sessionId: "", threadIndex: nil, prUrl: nil, url: nil),
+        seen: Bool = false,
+        fresh: Bool = false,
+        acts: [String] = [],
+        failed: Bool? = nil,
+        aged: String? = nil,
+        collaboration: WorkCollaboration? = nil,
+        automated: Bool? = nil,
+        fromAssistant: Bool? = nil,
+        manualUnread: Bool? = nil,
+        unreadCount: Int? = nil,
+        room: WorkRoomInfo? = nil
+    ) {
+        self.id = id
+        _kind = Defaulted(wrappedValue: kind)
+        _title = Defaulted(wrappedValue: title)
+        self.headline = headline
+        _who = Defaulted(wrappedValue: who)
+        _column = Defaulted(wrappedValue: column)
+        _reason = Defaulted(wrappedValue: reason)
+        _pending = Defaulted(wrappedValue: pending)
+        _nodes = Defaulted(wrappedValue: nodes)
+        _conclusion = Defaulted(wrappedValue: conclusion)
+        _lastAt = EpochMs(wrappedValue: lastAt)
+        self.startedAt = startedAt
+        _links = Defaulted(wrappedValue: links)
+        _seen = Defaulted(wrappedValue: seen)
+        _fresh = Defaulted(wrappedValue: fresh)
+        _acts = Defaulted(wrappedValue: acts)
+        self.failed = failed
+        self.aged = aged
+        self.collaboration = collaboration
+        self.automated = automated
+        self.fromAssistant = fromAssistant
+        self.manualUnread = manualUnread
+        self.unreadCount = unreadCount
+        self.room = room
+    }
 }
 extension WorkWho: DefaultValue { static var defaultValue: WorkWho { WorkWho(roleId: nil, roleName: "", project: "", color: nil) } }
 extension WorkLinks: DefaultValue { static var defaultValue: WorkLinks { WorkLinks(sessionId: "", threadIndex: nil, prUrl: nil, url: nil) } }
@@ -624,10 +786,69 @@ struct WorkColumns: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey { case needsYou = "needs-you", running, done }
 }
 
+struct PinnedSession: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var kind: String          // task | cc | room
+    @Defaulted var ref: String
+    var project: String? = nil
+    var title: String? = nil
+    var cwd: String? = nil
+    @EpochMs var pinnedAt: Int64
+}
+
+struct PinnedSessionsResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var pinned: [PinnedSession]
+}
+
 struct WorkItemsPayload: Decodable, Sendable, Equatable {
     @Defaulted var items: [WorkItem]
     var columns: WorkColumns?
     @Defaulted var generatedAt: String
+    var pinned: [PinnedSession]? = nil
+    var archivedCount: Int? = nil
+}
+
+/// GET /api/sessions/archived 的回包：普通会话、主对话事卡与协作室的归档索引
+struct ArchivedSessionsIndex: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var archived: [String: Int64]
+    @Defaulted var assistantArchived: [String: String]
+    @Defaulted var roomsArchived: [String: Int64]
+}
+
+/// POST /api/sessions/archive 与 /api/assistant/archive 的回包（含双向联动同步 ID）
+struct SessionArchiveResult: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    @Defaulted var ids: [String]
+    @Defaulted var syncedThreadIds: [String]
+    @Defaulted var syncedTaskIds: [String]
+    @Defaulted var syncedRoomIds: [String]
+}
+
+/// GET /api/search 的单条命中（含已归档会话、主对话事卡与协作室）
+struct SearchHit: Decodable, Sendable, Equatable, Identifiable {
+    @Defaulted var taskId: String
+    var snippet: String? = nil
+    @Defaulted var project: String
+    @Defaulted var title: String
+    @Defaulted var archived: Bool
+    @EpochMs var lastAt: Int64
+    var id: String { "\(taskId):\(lastAt)" }
+}
+
+struct SearchResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var q: String
+    @Defaulted var hits: [SearchHit]
+}
+
+/// POST /api/work/items/seen-all 的回包：安全一键全部已读（保留待处理项计数，并返 marked 供撤销）
+struct WorkSeenAllResult: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    @Defaulted var marked: [String]
+    @Defaulted var preservedActionCount: Int
 }
 
 /// GET /api/work/items/:id 的线程切片（线程卡；ord = 会话全量消息里的下标，进会话后定位用）
@@ -729,6 +950,7 @@ struct WorkItemDetail: Decodable, Sendable, Equatable {
     @Defaulted var roleName: String
     @Defaulted var project: String
     @Defaulted var status: String
+    var exitCode: Int? = nil
     @Defaulted var startedAt: String
     @Defaulted var pending: Int
     @Defaulted var turn: String
@@ -797,6 +1019,17 @@ struct UploadStageResult: Decodable, Sendable, Equatable {
     @Defaulted var name: String
     @Defaulted var bytes: Int64
 }
+struct AssistantRoleProposalLite: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var id: String
+    @Defaulted var name: String
+    @Defaulted var description: String
+    @Defaulted var status: String
+    @Defaulted var dispatch: Bool
+    var roleId: String? = nil
+    var taskId: String? = nil
+    var msg: String? = nil
+}
+
 struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     @Defaulted var id: String
     @Defaulted var role: String          // user | assistant
@@ -819,15 +1052,16 @@ struct AssistantMsg: Decodable, Sendable, Equatable, Hashable, Identifiable {
     var mode: String?
     /// 主会话 ask_user 的卡（src/ask-ledger.ts）：text 是纯文本兜底；answer = 卡上提交过（服务端投影时补）
     var askUser: AssistantAskUser?
+    var roleProposal: AssistantRoleProposalLite?
     var answers: AskUserAnswers?
     var shift: AssistantShiftMeta?
 
     init(id: String, role: String, text: String = "", ts: String = "", replyTo: String? = nil, threadId: String? = nil, delivery: String? = nil, divider: Bool? = nil, error: Bool? = nil, reportFor: String? = nil, resolves: String? = nil,
-         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, images: [AssistantImage] = [], uploadScope: String? = nil, uploads: [AssistantUpload] = [], mode: String? = nil, askUser: AssistantAskUser? = nil, answers: AskUserAnswers? = nil, shift: AssistantShiftMeta? = nil) {
+         dispatch: AssistantDispatch? = nil, ask: AssistantAsk? = nil, report: AssistantReport? = nil, images: [AssistantImage] = [], uploadScope: String? = nil, uploads: [AssistantUpload] = [], mode: String? = nil, askUser: AssistantAskUser? = nil, roleProposal: AssistantRoleProposalLite? = nil, answers: AskUserAnswers? = nil, shift: AssistantShiftMeta? = nil) {
         _id = Defaulted(wrappedValue: id); _role = Defaulted(wrappedValue: role); _text = Defaulted(wrappedValue: text); _ts = Defaulted(wrappedValue: ts)
         self.replyTo = replyTo; self.threadId = threadId; self.delivery = delivery; self.divider = divider; self.error = error; self.reportFor = reportFor; self.resolves = resolves
         self.dispatch = dispatch; self.ask = ask; self.report = report; _images = Defaulted(wrappedValue: images); self.uploadScope = uploadScope; _uploads = Defaulted(wrappedValue: uploads)
-        self.mode = mode; self.askUser = askUser; self.answers = answers; self.shift = shift
+        self.mode = mode; self.askUser = askUser; self.roleProposal = roleProposal; self.answers = answers; self.shift = shift
     }
 }
 
@@ -911,7 +1145,112 @@ struct AssistantActivity: Decodable, Sendable, Equatable, Hashable, Identifiable
     }
 }
 
-/// 老 daemon 没有 mode / activity：一律按「没有」处理（长期会话、没问过谁）
+struct BreakerIncident: Decodable, Sendable, Equatable {
+    @Defaulted var status: String
+    @Defaulted var incidentId: String
+    @Defaulted var reason: String
+    var retryAt: String?
+
+    init(status: String = "", incidentId: String = "", reason: String = "", retryAt: String? = nil) {
+        _status = Defaulted(wrappedValue: status); _incidentId = Defaulted(wrappedValue: incidentId)
+        _reason = Defaulted(wrappedValue: reason); self.retryAt = retryAt
+    }
+}
+
+struct AssistantTurnStep: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var tool: String
+    var detail: String? = nil
+    @Defaulted var at: String
+    var error: Bool? = nil
+
+    init(tool: String, detail: String? = nil, at: String = "", error: Bool? = nil) {
+        _tool = Defaulted(wrappedValue: tool); self.detail = detail; _at = Defaulted(wrappedValue: at); self.error = error
+    }
+}
+
+struct AssistantCurrentTool: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var tool: String
+    var detail: String? = nil
+
+    init(tool: String, detail: String? = nil) {
+        _tool = Defaulted(wrappedValue: tool); self.detail = detail
+    }
+}
+
+struct AssistantActiveTurn: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var commandId: String
+    var messageId: String? = nil
+    var sessionId: String? = nil
+    @Defaulted var waiting: Bool
+    var startedAt: String? = nil
+    var lastEventAt: String? = nil
+    var phase: String? = nil              // starting | thinking | tool | responding | waiting
+    var currentTool: AssistantCurrentTool? = nil
+    var stepCount: Int? = nil
+    var errorCount: Int? = nil
+    @Defaulted var recentSteps: [AssistantTurnStep]
+    var partial: String? = nil
+    var model: String? = nil
+    var effort: String? = nil
+    var contextTokens: Int? = nil
+
+    init(
+        commandId: String,
+        messageId: String? = nil,
+        sessionId: String? = nil,
+        waiting: Bool = false,
+        startedAt: String? = nil,
+        lastEventAt: String? = nil,
+        phase: String? = nil,
+        currentTool: AssistantCurrentTool? = nil,
+        stepCount: Int? = nil,
+        errorCount: Int? = nil,
+        recentSteps: [AssistantTurnStep] = [],
+        partial: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
+        contextTokens: Int? = nil
+    ) {
+        _commandId = Defaulted(wrappedValue: commandId)
+        self.messageId = messageId; self.sessionId = sessionId
+        _waiting = Defaulted(wrappedValue: waiting)
+        self.startedAt = startedAt; self.lastEventAt = lastEventAt; self.phase = phase
+        self.currentTool = currentTool; self.stepCount = stepCount; self.errorCount = errorCount
+        _recentSteps = Defaulted(wrappedValue: recentSteps)
+        self.partial = partial; self.model = model; self.effort = effort; self.contextTokens = contextTokens
+    }
+}
+
+struct AssistantQueuedTurn: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    @Defaulted var queueId: String
+    @Defaulted var messageId: String
+    var id: String { queueId }
+
+    init(queueId: String, messageId: String) {
+        _queueId = Defaulted(wrappedValue: queueId); _messageId = Defaulted(wrappedValue: messageId)
+    }
+}
+
+struct AssistantStalledTurn: Decodable, Sendable, Equatable, Hashable {
+    @Defaulted var commandId: String
+    var messageId: String? = nil
+
+    init(commandId: String, messageId: String? = nil) {
+        _commandId = Defaulted(wrappedValue: commandId); self.messageId = messageId
+    }
+}
+
+struct AssistantTurnControl: Decodable, Sendable, Equatable, Hashable {
+    var active: AssistantActiveTurn? = nil
+    @Defaulted var queued: [AssistantQueuedTurn]
+    var stalled: AssistantStalledTurn? = nil
+
+    init(active: AssistantActiveTurn? = nil, queued: [AssistantQueuedTurn] = [], stalled: AssistantStalledTurn? = nil) {
+        self.active = active; _queued = Defaulted(wrappedValue: queued); self.stalled = stalled
+    }
+}
+
+/// 老 daemon 没有 mode / activity / breaker / control：一律按「没有」处理（长期会话、没问过谁、未熔断）
 struct AssistantState: Decodable, Sendable, Equatable {
     @Defaulted var messages: [AssistantMsg]
     @Defaulted var busy: [String]
@@ -923,12 +1262,28 @@ struct AssistantState: Decodable, Sendable, Equatable {
     var mode: String?
     /// 「了解情况」记录，最近 50 条，新的在前（不是数组 / 缺 → []）
     @Defaulted var activity: [AssistantActivity]
+    var control: AssistantTurnControl? = nil
+    @Defaulted var controls: [AssistantTurnControl]
+    var breaker: BreakerIncident?
 
-    init(messages: [AssistantMsg] = [], busy: [String] = [], orphans: [String] = [], resolvedAsks: [String] = [], archivedThreads: [String: String] = [:], mode: String? = nil, activity: [AssistantActivity] = []) {
+    init(
+        messages: [AssistantMsg] = [],
+        busy: [String] = [],
+        orphans: [String] = [],
+        resolvedAsks: [String] = [],
+        archivedThreads: [String: String] = [:],
+        mode: String? = nil,
+        activity: [AssistantActivity] = [],
+        control: AssistantTurnControl? = nil,
+        controls: [AssistantTurnControl] = [],
+        breaker: BreakerIncident? = nil
+    ) {
         _messages = Defaulted(wrappedValue: messages); _busy = Defaulted(wrappedValue: busy)
         _orphans = Defaulted(wrappedValue: orphans); _resolvedAsks = Defaulted(wrappedValue: resolvedAsks)
         _archivedThreads = Defaulted(wrappedValue: archivedThreads)
         self.mode = mode; _activity = Defaulted(wrappedValue: activity)
+        self.control = control; _controls = Defaulted(wrappedValue: controls)
+        self.breaker = breaker
     }
 }
 /// POST /api/assistant/send：id = 你这一问的 id（看板上 ask 卡是 as:<id>）
@@ -1005,6 +1360,7 @@ struct ControlResult: Decodable, Sendable, Equatable {
 
 struct AgentState: Decodable, Sendable, Equatable {
     @Defaulted var messages: [DevMsg]
+    @Defaulted var turnEnds: [TurnEnd]
     @Defaulted var turn: String          // running | idle
     @Defaulted var alive: Bool
     @Defaulted var partial: String
@@ -1036,6 +1392,9 @@ struct AgentState: Decodable, Sendable, Equatable {
     @Defaulted var cwd: String
 
     var isRunning: Bool { turn == "running" }
+    var hasActiveDeliveryReceipt: Bool {
+        messages.contains { $0.role == "system" && $0.name == "delivery-receipt" && $0.receipt?.isActive == true }
+    }
     var canInput: Bool { control == "ownward" && operability != "read-only" }
 }
 
@@ -1197,6 +1556,7 @@ struct StewardInfo: Decodable, Sendable, Equatable, Identifiable {
 
 /// /api/feed 与 SSE `feed` 的一条（src/feed.ts FeedEntry）
 struct FeedEntry: Decodable, Sendable, Equatable, Hashable {
+    var id: String? = nil
     @Defaulted var ts: String
     @Defaulted var kind: String          // notify | log
     @Defaulted var source: String        // lark | github | gmail | stock | dispatch | heartbeat | system | 扩展自定
@@ -1204,6 +1564,12 @@ struct FeedEntry: Decodable, Sendable, Equatable, Hashable {
     var detail: String?
     @Defaulted var channels: [String]
     var link: String?
+    var route: String? = nil
+    var taskId: String? = nil
+    var sessionId: String? = nil
+    var threadId: String? = nil
+    var roomId: String? = nil
+    var decisionId: String? = nil
     var chat_id: String?
     var mail_id: String?
 }
@@ -1620,4 +1986,102 @@ struct RepoTurnsResponse: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
     @Defaulted var turns: [TurnSummary]
     @Defaulted var msg: String
+}
+
+// MARK: - 资料库 · HTML 分享管理（src/share.ts；GET/PATCH/DELETE /api/shares）
+
+struct ShareSource: Decodable, Sendable, Equatable, Hashable {
+    var taskId: String? = nil
+    var sessionId: String? = nil
+    var threadId: String? = nil
+    var roleId: String? = nil
+    var roleName: String? = nil
+}
+
+struct ShareRevisionItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    @Defaulted var revision: Int
+    @Defaulted var archivedAt: String
+    @Defaulted var createdAt: String
+    @Defaulted var bytes: Int64
+    @Defaulted var isDir: Bool
+    var title: String? = nil
+    var summary: String? = nil
+    var changeNote: String? = nil
+    var restoredFromRevision: Int? = nil
+    var id: Int { revision }
+}
+
+struct ShareAdminItem: Decodable, Sendable, Equatable, Hashable, Identifiable {
+    @Defaulted var id: String
+    @Defaulted var token: String
+    @Defaulted var title: String
+    @Defaulted var summary: String
+    @Defaulted var slug: String
+    @Defaulted var visibility: String        // private | passcode | link
+    @Defaulted var visibilityLabel: String
+    @Defaulted var url: String
+    @Defaulted var path: String
+    @Defaulted var previewPath: String
+    @Defaulted var isDir: Bool
+    @Defaulted var hasPasscode: Bool
+    var passcode: String? = nil
+    @Defaulted var passcodeVersion: Int
+    var source: ShareSource? = nil
+    var roleId: String? = nil
+    var taskId: String? = nil
+    @Defaulted var createdAt: String
+    var updatedAt: String? = nil
+    var expiresAt: String? = nil
+    @Defaulted var expired: Bool
+    @Defaulted var bytes: Int64
+    var storageBytes: Int64? = nil
+    var revision: Int? = nil
+    var changeNote: String? = nil
+    var restoredFromRevision: Int? = nil
+    @Defaulted var revisions: [ShareRevisionItem]
+}
+
+struct ShareListCounts: Decodable, Sendable, Equatable {
+    @Defaulted var total: Int
+    @Defaulted var active: Int
+    @Defaulted var expired: Int
+    @Defaulted var privateCount: Int
+    @Defaulted var passcode: Int
+    @Defaulted var link: Int
+    enum CodingKeys: String, CodingKey {
+        case total, active, expired, privateCount = "private", passcode, link
+    }
+    init(total: Int = 0, active: Int = 0, expired: Int = 0, privateCount: Int = 0, passcode: Int = 0, link: Int = 0) {
+        _total = Defaulted(wrappedValue: total); _active = Defaulted(wrappedValue: active); _expired = Defaulted(wrappedValue: expired)
+        _privateCount = Defaulted(wrappedValue: privateCount); _passcode = Defaulted(wrappedValue: passcode); _link = Defaulted(wrappedValue: link)
+    }
+}
+
+struct SharesListResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var shares: [ShareAdminItem]
+    var counts: ShareListCounts? = nil
+}
+
+struct ShareUpdateResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    var share: ShareAdminItem? = nil
+    var generatedPasscode: Bool? = nil
+}
+
+struct ShareRollbackResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    var share: ShareAdminItem? = nil
+    var rolledBackTo: Int? = nil
+    var revision: Int? = nil
+}
+
+struct ShareBatchDeleteResponse: Decodable, Sendable, Equatable {
+    @Defaulted var ok: Bool
+    @Defaulted var msg: String
+    @Defaulted var deletedIds: [String]
+    @Defaulted var notFoundIds: [String]
+    @Defaulted var freedBytes: Int64
 }

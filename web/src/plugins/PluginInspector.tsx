@@ -16,6 +16,7 @@ export type InspectorTarget =
 
 export function PluginInspector({
   target,
+  overlay = false,
   appBusy,
   pluginBusy,
   manualAppId,
@@ -33,6 +34,7 @@ export function PluginInspector({
   onUnlinkPlugin,
 }: {
   target: InspectorTarget;
+  overlay?: boolean;
   appBusy: string;
   pluginBusy: string;
   manualAppId: string;
@@ -78,9 +80,15 @@ export function PluginInspector({
   };
 
   return (
-    <div class="nx-plg-insp-wrap" role="presentation">
-      <button type="button" class="nx-plg-insp-backdrop" aria-label={t("关闭详情")} onClick={onClose} />
-      <div class="nx-plg-insp" role="dialog" aria-modal="true" aria-labelledby="nx-plg-insp-title">
+    <>
+      {overlay && <button type="button" class="nx-plg-insp-backdrop" aria-label={t("关闭详情")} onClick={onClose} />}
+      <div
+        class="nx-plg-insp"
+        data-overlay={overlay ? "true" : undefined}
+        role={overlay ? "dialog" : "complementary"}
+        aria-modal={overlay ? "true" : undefined}
+        aria-labelledby="nx-plg-insp-title"
+      >
         {target.kind === "channel" && (() => {
           const { item } = target;
           const statusTone = !item.enabled ? "idle" : item.healthTone === "ok" ? "ok" : item.healthTone === "bad" ? "bad" : "warn";
@@ -462,6 +470,6 @@ export function PluginInspector({
           );
         })()}
       </div>
-    </div>
+    </>
   );
 }

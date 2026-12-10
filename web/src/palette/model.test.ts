@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { WorkItem } from "../types.ts";
-import { filterLocal, highlight, localItems, mixResults, moveSel, noteItems, sessionItems } from "./model.ts";
+import { filterLocal, highlight, localItems, mixResults, moveSel, noteItems, sessionItems, shareItems } from "./model.ts";
 
 const W = (id: string, title: string): WorkItem => ({ id, kind: "task", title, who: { roleName: "ERP Owner", project: "erp" }, column: "running", reason: "在跑", pending: 0, nodes: [], conclusion: "", lastAt: 0, links: { sessionId: id }, seen: false, fresh: false, acts: [] });
 const items = localItems({ sections: [{ id: "ui", label: "界面", desc: "皮肤与语言" }], work: [W("t1", "导出按钮挪到右上角"), W("t2", "修复登录")] });
@@ -9,6 +9,8 @@ test("本地项：页面 + 设置分节 + 动作 + 一件事，各自跳到现�
   expect(items.find((x) => x.key === "page:today")?.target).toEqual({ route: { tab: "today", item: null, todayView: null } });
   expect(items.find((x) => x.key === "page:roles")?.target).toEqual({ route: { tab: "roles", item: null } });
   expect(items.find((x) => x.key === "page:calendar")?.target).toEqual({ route: { tab: "today", item: null, todayView: "calendar" } });
+  expect(items.find((x) => x.key === "page:notes")?.target).toEqual({ route: { tab: "notes", item: null, libraryTab: null, shareId: null } });
+  expect(items.find((x) => x.key === "page:shares")?.target).toEqual({ route: { tab: "notes", libraryTab: "shares", shareId: null, item: null } });
   expect(items.find((x) => x.key === "set:ui")?.target).toEqual({ route: { tab: "settings", item: "ui" } });
   expect(items.find((x) => x.key === "item:t1")?.target).toEqual({ route: { tab: "work", item: "t1" } });
   expect(items.find((x) => x.key === "act:triage")?.target).toEqual({ action: "triage" });
@@ -30,6 +32,12 @@ test("混排：本地在前；远端只在对应当前查询时拼上，去重�
   expect(noteItems([{ path: "/v/notes/a.md", name: "a.md", dir: "notes" }])[0]).toMatchObject({ group: "note", label: "a.md", target: { route: { tab: "notes", path: "notes/a.md", item: null } } });
   expect(noteItems([{ path: "/v/work/memory/goals.md", name: "goals", dir: "work/memory" }], "/v")[0]).toMatchObject({ group: "note", label: "goals", target: { route: { tab: "notes", path: "work/memory/goals.md", item: null } } });
   expect(noteItems([{ path: "/v/README.md", name: "README", dir: "" }])[0]).toMatchObject({ group: "note", label: "README", target: { route: { tab: "notes", path: "README.md", item: null } } });
+  expect(shareItems([{ token: "AbCdEfGhIjKlMnOpQrStUv", title: "竞品分析", visibilityLabel: "凭码", source: { roleName: "Owner" } }])[0]).toMatchObject({
+    group: "share",
+    label: "竞品分析",
+    hint: "凭码 · Owner",
+    target: { route: { tab: "notes", libraryTab: "shares", shareId: "AbCdEfGhIjKlMnOpQrStUv", item: null } },
+  });
 });
 
 test("设置项：空查询不列；输「巡检」从标签、提示或 terms 命中，排在设置分节后面、一件事前面", () => {

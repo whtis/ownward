@@ -768,14 +768,15 @@ describe("bridge 台账剪枝", () => {
     expect(idsIn(root)).toEqual(["old-live", "other-session", "recent"].sort());
   });
 
-  test("接力命令永不剪：会话历史靠它们把内部消息藏起来", () => {
+  test("接力与自动压缩命令永不剪：会话历史靠它们把内部消息藏起来或标为系统分隔线", () => {
     const root = seed([
       cmd({ commandId: "handoff-old", createdAt: ago(90), clientMutationId: "handoff:abc" }),
+      cmd({ commandId: "compact-old", createdAt: ago(90), clientMutationId: "compact:s1:1" }),
       cmd({ commandId: "plain-old", createdAt: ago(90) }),
       cmd({ commandId: "newest", createdAt: ago(1) }),
     ]);
     pruneBridgeCommands(root, { retentionDays: 7, now });
-    expect(idsIn(root)).toEqual(["handoff-old", "newest"]);                  // plain-old 走了，接力的留下
+    expect(idsIn(root)).toEqual(["compact-old", "handoff-old", "newest"]);   // plain-old 走了，接力与自动压缩的留下
   });
 
   test("每个会话最少留一条：send() 靠 list(sessionId).length 判断会话有没有过命令", () => {
@@ -914,6 +915,57 @@ describe("onRunnerTurnTerminal 终态事件唤醒", () => {
       const task = JSON.parse(readFileSync(join(root, "tasks.json"), "utf8"))[0];
       expect(task).toMatchObject({ status: "exited", exitCode: 0, endedAt, commandId: "orig-cmd", runId: "orig-run" });
     } finally { onRunnerTurnTerminal(null); server.stop(); }
+  });
+
+  test("自动 /compact 投影为轻量 system(name=compact) 分隔线（不画用户气泡、不推进 lastActivityAt/turn），手动 /compact 保持用户轮", async () => {
+    const root = fresh(); seed(root);
+    const bridge = new SessionRunnerBridgeStore(root);
+    const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
+    const bizInput = JSON.stringify({ text: "盘点置顶与需要我", images: [] });
+    bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: bizInput, clientMutationId: "dispatch:task", identity: { commandId: "c-biz", runId: "r-biz" } });
+    commands.accept({ commandId: "c-biz", kind: "start-run", runId: "r-biz", sessionId: "task", providerId: "claude", input: bizInput }, "2026-12-08T02:52:44.000Z");
+    events.append({ eventId: "e-1", type: "started", at: "2026-12-08T02:52:45.000Z", commandId: "c-biz", runId: "r-biz", sessionId: "task", providerId: "claude" });
+    events.append({ eventId: "e-2", type: "message-completed", at: "2026-12-08T03:00:27.000Z", commandId: "c-biz", runId: "r-biz", sessionId: "task", providerId: "claude", payload: JSON.stringify({ role: "assistant", text: "盘点完成" }) });
+    events.append({ eventId: "e-3", type: "completed", at: "2026-12-08T03:00:27.607Z", commandId: "c-biz", runId: "r-biz", sessionId: "task", providerId: "claude" });
+    bridge.advance("c-biz", 3, true);
+
+    // 1) 自动 /compact 进行中：不闪 running、分隔线显示正在压缩、lastActivityAt 停在业务轮
+    const autoInput = JSON.stringify({ text: "/compact", images: [] });
+    bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "resume-run", serializedInput: autoInput, clientMutationId: "compact:task:1", identity: { commandId: "c-auto", runId: "r-auto" } });
+    commands.accept({ commandId: "c-auto", kind: "resume-run", runId: "r-auto", sessionId: "task", providerId: "claude", input: autoInput }, "2026-12-08T03:01:06.287Z");
+    events.append({ eventId: "e-4", type: "started", at: "2026-12-08T03:01:06.388Z", commandId: "c-auto", runId: "r-auto", sessionId: "task", providerId: "claude" });
+    const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const mid = service.projectForIndex("task")!.state;
+    expect(mid.turn).toBe("idle");
+    expect(mid.lastActivityAt).toBe(Date.parse("2026-12-08T03:00:27.607Z"));
+    expect(mid.messages.map((m) => [m.role, m.name ?? null, m.text])).toEqual([
+      ["user", "command:c-biz", "盘点置顶与需要我"],
+      ["assistant", null, "盘点完成"],
+      ["system", "compact", "系统正在自动压缩上下文…"],
+    ]);
+
+    // 2) 自动 /compact 完成：分隔线切到已完成，经 projectHandoffChain 对外仍保留 system(name=compact)
+    events.append({ eventId: "e-5", type: "provider-notice", at: "2026-12-08T03:02:06.471Z", commandId: "c-auto", runId: "r-auto", sessionId: "task", providerId: "claude", payload: JSON.stringify({ category: "compact_ok" }) });
+    events.append({ eventId: "e-6", type: "completed", at: "2026-12-08T03:02:06.471Z", commandId: "c-auto", runId: "r-auto", sessionId: "task", providerId: "claude" });
+    bridge.advance("c-auto", 6, true);
+    const doneState = await service.state("task");
+    expect(doneState.turn).toBe("idle");
+    expect(doneState.lastActivityAt).toBe(Date.parse("2026-12-08T03:00:27.607Z"));
+    expect(doneState.messages.map((m) => [m.role, m.name ?? null, m.text])).toEqual([
+      ["user", null, "盘点置顶与需要我"],
+      ["assistant", null, "盘点完成"],
+      ["system", "compact", "系统已自动压缩上下文"],
+    ]);
+
+    // 3) 手动 /compact（无 compact: 前缀）：仍按用户主动发送保留 user 气泡
+    const manualInput = JSON.stringify({ text: "/compact", images: [] });
+    bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "resume-run", serializedInput: manualInput, clientMutationId: "ui-manual-1", identity: { commandId: "c-manual", runId: "r-manual" } });
+    commands.accept({ commandId: "c-manual", kind: "resume-run", runId: "r-manual", sessionId: "task", providerId: "claude", input: manualInput }, "2026-12-08T03:05:00.000Z");
+    events.append({ eventId: "e-7a", type: "started", at: "2026-12-08T03:05:01.000Z", commandId: "c-manual", runId: "r-manual", sessionId: "task", providerId: "claude" });
+    events.append({ eventId: "e-7", type: "completed", at: "2026-12-08T03:05:10.000Z", commandId: "c-manual", runId: "r-manual", sessionId: "task", providerId: "claude" });
+    bridge.advance("c-manual", 2, true);
+    const afterManual = await service.state("task");
+    expect(afterManual.messages.at(-1)).toMatchObject({ role: "user", text: "/compact" });
   });
 });
 

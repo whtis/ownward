@@ -35,6 +35,23 @@ class OwnwardClientRolesTest {
         val plain = server.takeRequest().body.readUtf8()
         assertFalse(plain, "role" in plain)
         assertFalse(plain, "extraDirs" in plain)
+        assertFalse(plain, "uploadScope" in plain)
+    }
+
+    @Test fun dispatchSendsUploadScopeWhenGiven() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"msg":"已派发","task":{"id":"t3"}}"""))
+        val scope = "draft-22222222-2222-3333-4444-555555555555"
+        client.dispatchWork(
+            dir = "/w/a",
+            task = "按附件改",
+            provider = "claude",
+            worktree = true,
+            model = null,
+            permission = "safe",
+            uploadScope = scope,
+        )
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body, body.contains("\"uploadScope\":\"$scope\""))
     }
 
     @Test fun rolesCapabilityAndPreviewDecode() = runBlocking {

@@ -36,6 +36,14 @@ describe("appLinkForWorkbenchUrl：从工作台链接推深链", () => {
     expect(appLinkForWorkbenchUrl(`${base}?tab=today`, base)).toBe("ownward://today");
     expect(appLinkForWorkbenchUrl(`${base}?tab=today&draft=${encodeURIComponent("work-daily-curator:2026-12-03")}`, base))
       .toBe("ownward://today?draft=work-daily-curator%3A2026-12-03");
+    expect(appLinkForWorkbenchUrl(`${base}?tab=work&item=${encodeURIComponent("as:u-1")}`, base))
+      .toBe("ownward://item/as%3Au-1?view=chat");
+    expect(appLinkForWorkbenchUrl(`${base}?tab=work&item=${encodeURIComponent("room:rm-1")}`, base))
+      .toBe("ownward://item/room%3Arm-1?view=chat");
+    expect(appLinkForWorkbenchUrl(`${base}?threadId=u-9`, base))
+      .toBe("ownward://item/as%3Au-9?view=chat");
+    expect(appLinkForWorkbenchUrl(`${base}?roomId=rm-9`, base))
+      .toBe("ownward://item/room%3Arm-9?view=chat");
   });
   test("工作台其它页 / 非工作台链接 → null", () => {
     expect(appLinkForWorkbenchUrl(`${base}strategy.html`, base)).toBeNull();

@@ -14,6 +14,7 @@ import ai.ownward.app.data.AssistantDispatch
 import ai.ownward.app.data.AssistantMsg
 import ai.ownward.app.data.AssistantReport
 import ai.ownward.app.data.AssistantState
+import ai.ownward.app.data.BreakerIncident
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -105,6 +106,15 @@ class AssistantModelTest {
         assertEquals("""{"text":"截短版","clientMutationId":"m-2","resendOf":"u1"}""", assistantSendBody("截短版", "m-2", "u1").toString())
         assertEquals("""{"text":"可以开始改","clientMutationId":"m-3","threadId":"m1"}""", assistantSendBody("可以开始改", "m-3", threadId = "m1").toString())
         assertEquals("""{"roleId":"erp","text":"改日报"}""", assistantDispatchRoleBody("erp", "改日报").toString())
+        assertEquals(
+            """{"roleId":"erp","text":"看附件","images":[{"media_type":"image/png","data":"AA=="}],"uploadScope":"draft-11111111-2222-3333-4444-555555555555"}""",
+            assistantDispatchRoleBody(
+                "erp",
+                "看附件",
+                images = listOf(ai.ownward.app.data.OutImage("image/png", "AA==")),
+                uploadScope = "draft-11111111-2222-3333-4444-555555555555",
+            ).toString(),
+        )
         assertEquals("""{"askId":"a4","roleId":"erp"}""", assistantChooseBody("a4", "erp").toString())
     }
 
@@ -253,21 +263,224 @@ class AssistantModelTest {
         assertEquals("改日报编号", threadSummaryText(g4))
     }
 
-    @Test fun `Shift 定时异常卡：解码 shift 元数据、按 bad 置顶且可取原执行会话 ID`() {
-        val raw = """{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"""
+    @Test fun `Shift 定时异常与业务告警卡：分态区分、去重标题正文且置顶可收口`() {
+        val raw = """{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}},{"id":"sh-alert-1","role":"assistant","text":"⚠️ 定时告警 · 记忆整理员（工作）｜每日归档与日会周表草稿\n飞书授权已过期，无法拉取昨日会议纪要。","ts":"2026-11-04T11:57:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）｜每日归档与日会周表草稿","taskId":"20261208-jaew","status":"alert"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"""
         val decoded = AppJson.decodeFromString<AssistantState>(raw)
-        val msg = decoded.messages.single()
-        assertEquals("work-daily-curator", msg.shift?.jobId)
-        assertEquals("20261205-sh9", msg.shift?.taskId)
-        assertEquals("error", msg.shift?.status)
-        val combined = ST.copy(messages = ST.messages + msg)
+        val errMsg = decoded.messages.first { it.id == "sh-err-1" }
+        val alertMsg = decoded.messages.first { it.id == "sh-alert-1" }
+        assertEquals("work-daily-curator", errMsg.shift?.jobId)
+        assertEquals("20261205-sh9", errMsg.shift?.taskId)
+        assertEquals("error", errMsg.shift?.status)
+        assertEquals("alert", alertMsg.shift?.status)
+        assertTrue(isRealErrorMsg(errMsg))
+        assertFalse(isShiftAlertMsg(errMsg))
+        assertTrue(isShiftAlertMsg(alertMsg))
+        assertFalse(isRealErrorMsg(alertMsg))
+
+        val combined = ST.copy(messages = ST.messages + listOf(errMsg, alertMsg))
         val th = asThreads(combined)
-        val card = th.first { it.key == "sh-err-1" }
-        assertEquals(AsState("bad", "出错了"), asThreadState(card, combined))
-        assertEquals("20261205-sh9", threadShiftTaskId(card))
-        assertEquals(emptyList<String>(), threadTaskIds(card))
-        val split = splitBentoThreads(th, combined, { if (it == "run1") "running" else "" }, setOf("20261205-sh9"))
-        assertEquals(listOf("u4", "sh-err-1"), split.active.take(2).map { it.key })
+        val errCard = th.first { it.key == "sh-err-1" }
+        val alertCard = th.first { it.key == "sh-alert-1" }
+
+        assertEquals(AsState("bad", "出错了"), asThreadState(errCard, combined))
+        assertEquals("记忆整理员（工作）", threadBriefTitle(errCard))
+        assertEquals("CLI 连接超时", shiftMessageBody(errMsg))
+        assertEquals("CLI 连接超时", threadSummaryText(errCard))
+        assertEquals("20261205-sh9", threadShiftTaskId(errCard))
+        assertEquals(emptyList<String>(), threadTaskIds(errCard))
+
+        assertEquals(AsState("warn", "定时告警"), asThreadState(alertCard, combined))
+        assertEquals("记忆整理员（工作）｜每日归档与日会周表草稿", threadBriefTitle(alertCard))
+        assertEquals("飞书授权已过期，无法拉取昨日会议纪要。", shiftMessageBody(alertMsg))
+        assertEquals("飞书授权已过期，无法拉取昨日会议纪要。", threadSummaryText(alertCard))
+        assertEquals("20261208-jaew", threadShiftTaskId(alertCard))
+
+        val split = splitBentoThreads(th, combined, { if (it == "run1") "running" else "" }, setOf("20261205-sh9", "20261208-jaew"))
+        assertEquals(listOf("u4", "sh-alert-1", "sh-err-1"), split.active.take(3).map { it.key })
+
+        val archivedSt = combined.copy(archivedThreads = mapOf("sh-alert-1" to iso(NOW)))
+        val splitArch = splitBentoThreads(th, archivedSt, { if (it == "run1") "running" else "" })
+        assertTrue(splitArch.settled.any { it.key == "sh-alert-1" })
+    }
+
+    // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
+    // 停留期间卡片顺序锁定（stabilizeBentoOrder）+ focusKey 真实滚动下标计算
+    @Test fun `stabilizeBentoOrder：停留期间锁序、新卡置顶、归档复活正常迁移`() {
+        fun mk(key: String, min: Int): AsThread {
+            val u = m(key, "user", NOW + min * 60_000L)
+            return AsThread(
+                key = key,
+                user = u,
+                items = emptyList(),
+                lastTs = iso(NOW + min * 60_000L),
+                turns = listOf(AsTurn(key = key, user = u, items = emptyList(), lastTs = iso(NOW + min * 60_000L))),
+            )
+        }
+        val a = mk("a", 1); val b = mk("b", 2); val c = mk("c", 3); val d = mk("d", 4); val s1 = mk("s1", -10)
+
+        val r0 = stabilizeBentoOrder(AsBentoGroups(listOf(a, b, c), listOf(s1)), emptyList(), emptyList())
+        assertEquals(listOf("a", "b", "c"), r0.activeOrder)
+        assertEquals(listOf("s1"), r0.settledOrder)
+        assertEquals(false, r0.orderDrifted)
+
+        val r1 = stabilizeBentoOrder(AsBentoGroups(listOf(c, b, a), listOf(s1)), r0.activeOrder, r0.settledOrder)
+        assertEquals(listOf("a", "b", "c"), r1.active.map { it.key })
+        assertEquals(true, r1.orderDrifted)
+
+        val r2 = stabilizeBentoOrder(AsBentoGroups(listOf(d, c, b, a), listOf(s1)), r1.activeOrder, r1.settledOrder)
+        assertEquals(listOf("d", "a", "b", "c"), r2.active.map { it.key })
+        assertEquals(true, r2.orderDrifted)
+
+        val r3 = stabilizeBentoOrder(AsBentoGroups(listOf(d, c, a), listOf(b, s1)), r2.activeOrder, r2.settledOrder)
+        assertEquals(listOf("d", "a", "c"), r3.active.map { it.key })
+        assertEquals(listOf("b", "s1"), r3.settled.map { it.key })
+
+        val r4 = stabilizeBentoOrder(AsBentoGroups(listOf(s1, d, a, c), listOf(b)), r3.activeOrder, r3.settledOrder)
+        assertEquals(listOf("s1", "d", "a", "c"), r4.active.map { it.key })
+        assertEquals(listOf("b"), r4.settled.map { it.key })
+        assertEquals(false, r4.orderDrifted)
+    }
+
+    @Test fun `assistantCardScrollIndex：计入新开卡框与状态提示行，不再写死偏位`() {
+        // hero(1) + newEditor(1) + asking(1) + busy(1) = 4 个前置项，active[1] 下标应为 5
+        assertEquals(5 to false, assistantCardScrollIndex(
+            focusKey = "b",
+            activeKeys = listOf("a", "b"),
+            settledKeys = listOf("s1"),
+            showNewEditor = true,
+            hasAsking = true,
+            hasHint = false,
+            hasBusy = true,
+            filter = "all",
+        ))
+        // settled[0]：prefix(1 hero) + active(2) + settled-toggle(1) = 4
+        assertEquals(4 to true, assistantCardScrollIndex(
+            focusKey = "s1",
+            activeKeys = listOf("a", "b"),
+            settledKeys = listOf("s1"),
+            showNewEditor = false,
+            hasAsking = false,
+            hasHint = false,
+            hasBusy = false,
+            filter = "all",
+        ))
+    }
+
+    @Test fun `后台 AI 暂停熔断：解码 breaker 且 busy 事卡标记为异常暂停`() {
+        val raw = """{"messages":[{"id":"u-brk","role":"user","text":"检查构建","ts":"2026-12-08T03:00:00.000Z"}],"busy":["u-brk"],"orphans":[],"resolvedAsks":[],"breaker":{"status":"paused","incidentId":"inc-1","reason":"登录认证失效","retryAt":null}}"""
+        val decoded = AppJson.decodeFromString<AssistantState>(raw)
+        assertEquals(BreakerIncident(status = "paused", incidentId = "inc-1", reason = "登录认证失效", retryAt = null), decoded.breaker)
+        val th = asThreads(decoded)
+        val card = th.first { it.key == "u-brk" }
+        assertEquals(AsState("bad", "后台 AI 已暂停"), asThreadState(card, decoded))
+    }
+
+    @Test fun `主对话实时进度控制、双视图直派角色与归档联动守卫`() {
+        val raw = """
+        {
+          "messages": [
+            {"id":"u-live","role":"user","text":"排查构建问题","ts":"2026-12-10T01:00:00.000Z"}
+          ],
+          "busy": ["u-live"],
+          "controls": [{
+            "active": {
+              "commandId": "cmd-1",
+              "messageId": "u-live",
+              "sessionId": "as-main",
+              "waiting": false,
+              "startedAt": "2026-12-10T01:00:00.000Z",
+              "lastEventAt": "2026-12-10T01:00:12.000Z",
+              "model": "sonnet",
+              "phase": "tool",
+              "stepCount": 3,
+              "contextTokens": 12000,
+              "currentTool": {"tool": "Bash", "detail": "bun test"},
+              "recentSteps": [{"tool": "Bash", "detail": "bun test", "at": "2026-12-10T01:00:01.000Z"}]
+            },
+            "queued": [{"queueId": "q-1", "messageId": "u-q1"}],
+            "stalled": null
+          }]
+        }
+        """.trimIndent()
+        val decoded = AppJson.decodeFromString<AssistantState>(raw)
+        val controls = visibleTurnControls(decoded)
+        assertEquals(1, controls.size)
+        val active = controls.first().active!!
+        val head = activeTurnHeadline(active)
+        assertTrue(head.title.contains("Bash"))
+        assertEquals("bun test", head.detail)
+        val checkNowMs = java.time.Instant.parse("2026-12-10T01:00:15.000Z").toEpochMilli()
+        val meta = activeTurnMeta(active, checkNowMs)
+        assertEquals("第 3 步", meta.steps)
+        assertTrue(meta.context.contains("12k"))
+        assertEquals("12k", compactTokenText(12_000))
+        assertTrue(activeTurnCompactSummary(active, checkNowMs).contains("Bash"))
+
+        val runningCard = ai.ownward.app.data.WorkItem(
+            id = "run1", kind = "task", title = "主对话已覆盖",
+            who = ai.ownward.app.data.WorkWho(roleId = "erp", roleName = "ERP", project = "erp"),
+            column = "running", links = ai.ownward.app.data.WorkLinks(sessionId = "run1"), lastAt = 2100,
+        )
+        val doneCard = runningCard.copy(column = "done", conclusion = "很长的结论文本不应放进短标")
+        val waitCard = runningCard.copy(id = "w-1", column = "needs-you", reason = "可交付放行", pending = 1, links = ai.ownward.app.data.WorkLinks(sessionId = "w-1"))
+        assertEquals(ItemStatus("run", "进行中"), dispatchCardStatus(runningCard))
+        assertEquals(ItemStatus("done", "有结论"), dispatchCardStatus(doneCard))
+        assertEquals(ItemStatus("wait", "待放行"), dispatchCardStatus(waitCard))
+
+        val th = asThreads(ST)
+        val u1 = th.first { it.key == "u1" }
+        assertTrue(hasActiveLinkedWork(u1, listOf(runningCard)))
+        assertFalse(hasActiveLinkedWork(u1, listOf(doneCard)))
+
+        val directItem = runningCard.copy(id = "direct-1", title = "直派角色任务", links = ai.ownward.app.data.WorkLinks(sessionId = "direct-1"), lastAt = 2000)
+        val prItem = ai.ownward.app.data.WorkItem(id = "pr:o/r#1", kind = "pr", title = "PR", column = "needs-you", reason = "CI", lastAt = 2200)
+        val directs = directRoleWorkItems(listOf(directItem, runningCard, prItem), th)
+        assertEquals(listOf("direct-1"), directs.map { it.id })
+    }
+
+    @Test fun `资料库分享模型：筛选、同源重复检测、有效期与打包文案`() {
+        val json = """
+        {
+          "ok": true,
+          "shares": [
+            {
+              "id": "sh-new", "token": "tok1", "title": "架构评审报告", "summary": "最新版", "slug": "arch-v2",
+              "visibility": "passcode", "visibilityLabel": "凭码访问", "url": "https://example.com/share/code/tok1",
+              "path": "/share/code/tok1", "previewPath": "/share/preview/sh-new", "isDir": false,
+              "hasPasscode": true, "passcode": "654321", "passcodeVersion": 1,
+              "source": {"taskId": "t-100", "roleName": "架构师"},
+              "createdAt": "2026-12-10T02:00:00.000Z", "updatedAt": "2026-12-10T03:00:00.000Z",
+              "expiresAt": "2026-12-12T03:00:00.000Z", "expired": false, "bytes": 2048, "storageBytes": 4096,
+              "revision": 2, "revisions": []
+            },
+            {
+              "id": "sh-old", "token": "tok0", "title": "架构评审草稿", "summary": "旧版", "slug": "arch-v1",
+              "visibility": "link", "visibilityLabel": "免登外发", "url": "https://example.com/share/link/tok0",
+              "path": "/share/link/tok0", "previewPath": "/share/preview/sh-old", "isDir": false,
+              "hasPasscode": false, "passcodeVersion": 0,
+              "source": {"taskId": "t-100", "roleName": "架构师"},
+              "createdAt": "2026-12-09T02:00:00.000Z", "expired": true, "bytes": 1024, "storageBytes": 1024,
+              "revision": 1, "revisions": []
+            }
+          ]
+        }
+        """.trimIndent()
+        val resp = AppJson.decodeFromString<ai.ownward.app.data.SharesListResponse>(json)
+        assertEquals(2, resp.shares.size)
+        assertEquals(listOf("sh-new"), filterShares(resp.shares, hideExpired = true).map { it.id })
+        assertEquals(listOf("sh-new"), filterShares(resp.shares, query = "架构师", visibility = ShareVisibilityFilter.PASSCODE).map { it.id })
+        val dups = findDuplicateShareGroups(resp.shares)
+        assertEquals(1, dups.size)
+        assertEquals("sh-new", dups[0].latest.id)
+        assertEquals(listOf("sh-old"), dups[0].older.map { it.id })
+        assertEquals(1024L, dups[0].olderBytes)
+        val nowMs = java.time.Instant.parse("2026-12-10T03:00:00.000Z").toEpochMilli()
+        assertEquals("soon", shareValidityInfo(resp.shares[0], nowMs).tone)
+        assertEquals("expired", shareValidityInfo(resp.shares[1], nowMs).tone)
+        val bundle = formatShareCopyBundle(resp.shares[0])
+        assertTrue(bundle.contains("架构评审报告"))
+        assertTrue(bundle.contains("654321"))
+        assertEquals("2.0 KB", formatShareBytes(2048))
     }
 }
 

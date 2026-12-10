@@ -516,6 +516,7 @@ describe("Room 协作室引擎与黑板", () => {
         tasks.push(t);
         return t;
       },
+      sendToTask: async () => ({ commandId: "cmd-lj1h-2" }),
       sessionOf: (taskId) => ({ id: taskId }),
       commands: () => [{
         commandId: "cmd-lj1h",
@@ -565,5 +566,18 @@ describe("Room 协作室引擎与黑板", () => {
     const reopened = updateRoomSettings(room.id, { status: "waiting_human" });
     expect(reopened.stage).toBe("dev");
     expect(reopened.status).toBe("waiting_human");
+
+    // 归档保留原 updatedAt，收到新人类消息自动取消归档
+    const beforeArchiveAt = reopened.updatedAt;
+    const archivedRoom = updateRoomSettings(room.id, { archived: true });
+    expect(archivedRoom.archived).toBe(true);
+    expect(archivedRoom.archivedAt).toBeTruthy();
+    expect(archivedRoom.updatedAt).toBe(beforeArchiveAt);
+    const restoredRoom = updateRoomSettings(room.id, { archived: false });
+    expect(restoredRoom.archived).toBeUndefined();
+    expect(restoredRoom.updatedAt).toBe(beforeArchiveAt);
+    updateRoomSettings(room.id, { archived: true });
+    await ingestRoomEvent(room.id, { channel: { kind: "ownward-web" }, actor: { kind: "human", name: "你" }, text: "请继续完善", via: "web" });
+    expect(getRoom(room.id, root)?.archived).toBeUndefined();
   });
 });

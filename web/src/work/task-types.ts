@@ -3,6 +3,7 @@
 /** /api/tasks 一行里用到的几项（contract TaskFactsSource） */
 export type TaskFacts = { id: string; mode: string; status: string; flightState?: string };
 /** GET /api/sessions/pinned 的一行（pinned-sessions.ts PinnedSession） */
-export type PinnedView = { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string; pinnedAt: number };
+export type PinnedKind = "task" | "cc" | "room";
+export type PinnedView = { kind: PinnedKind; ref: string; project?: string; title?: string; cwd?: string; pinnedAt: number };
 /** /api/dev/messages 的 threads（订阅了 PR 的任务才有） */
 export type DevThreadsView = { keys: string[]; inbox: number };

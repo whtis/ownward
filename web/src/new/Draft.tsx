@@ -38,10 +38,10 @@ export function DraftHead({ name, sub, av, acts }: { name: string; sub: string; 
 const wireImages = (images: ComposerImage[]) => images.map(({ media_type, data }) => ({ media_type, data }));
 
 // cmid 由 Composer 给：和这份原文绑定，失败后原样重发复用（评审 M2）
-export const sendAssistant: ComposerSend = async (text, images, cmid = mutationId(), engine) => (await sendToAssistant(text, cmid, images, undefined, engine)).ok;
+export const sendAssistant: ComposerSend = async (text, images, cmid = mutationId(), engine, uploadScope) => (await sendToAssistant(text, cmid, images, undefined, engine, uploadScope)).ok;
 
-async function sendRole(roleId: string, text: string, images: ComposerImage[], engine?: EngineTuple): Promise<boolean> {
-  const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text, ...(engine && { engine }), ...(images.length ? { images: wireImages(images) } : {}) });
+async function sendRole(roleId: string, text: string, images: ComposerImage[], engine?: EngineTuple, uploadScope?: string): Promise<boolean> {
+  const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text, ...(engine && { engine }), ...(images.length ? { images: wireImages(images) } : {}), ...(uploadScope ? { uploadScope } : {}) });
   if (!r.ok) { toast(t(r.msg || "没派出去"), "bad"); return false; }
   toast(t(r.msg || "已派出"));
   await refreshWork();
@@ -77,7 +77,7 @@ export function Draft({ itemId }: { itemId: string }) {
         <p class="nx-dim">{t("直接派给它：发出去就是一个新会话，在右侧单独跟进。")}</p>
       </div></div>
       <Composer item={pseudoItem(itemId, role?.name || roleId, role?.primaryProject)} target={{ kind: "assistant" }} dev={null} task={null} busy={missing}
-        placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", role?.name || roleId)} onSend={(text, imgs, _cmid, engine) => sendRole(roleId, text, imgs, engine)} />
+        placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", role?.name || roleId)} onSend={(text, imgs, _cmid, engine, uploadScope) => sendRole(roleId, text, imgs, engine, uploadScope)} />
     </section>
   );
 }

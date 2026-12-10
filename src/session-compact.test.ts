@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { compactCandidates, compactConfig, MAX_COMPACT_PER_SWEEP, shouldCompact } from "./session-compact.ts";
+import { compactCandidates, compactConfig, compactThresholdFor, MAX_COMPACT_PER_SWEEP, ORG_MAIN_COMPACT_AT_TOKENS, shouldCompact } from "./session-compact.ts";
 
 const conf = compactConfig({ autoCompact: true, compactAtTokens: 200_000 });
 describe("长会话按绝对 token 压缩", () => {
@@ -30,6 +30,13 @@ describe("长会话按绝对 token 压缩", () => {
     expect(shouldCompact({ ...idle, providerId: "agy" }, {}, conf)).toBe(false);
     expect(shouldCompact({ ...idle, providerId: "agy", commands: ["clear"] }, {}, conf)).toBe(false);
     expect(shouldCompact({ ...idle, providerId: "agy", commands: ["compact", "clear"] }, {}, conf)).toBe(true);
+    // org-main 主会话收紧至 10 万 tokens 提前空闲压缩，避免大上下文拖慢路由响应（仍尊重更小配置和禁用）
+    expect(compactThresholdFor({ kind: "org-main" }, conf)).toBe(ORG_MAIN_COMPACT_AT_TOKENS);
+    expect(compactThresholdFor({ kind: "org-main" }, compactConfig({ compactAtTokens: 60_000 }))).toBe(60_000);
+    expect(compactThresholdFor({ kind: "org-main" }, compactConfig({ compactAtTokens: 0 }))).toBe(0);
+    expect(shouldCompact({ ...idle, ctxTokens: 120_000 }, { kind: "org-main" }, conf)).toBe(true);
+    expect(shouldCompact({ ...idle, ctxTokens: 90_000 }, { kind: "org-main" }, conf)).toBe(false);
+    expect(shouldCompact({ ...idle, ctxTokens: 120_000 }, {}, conf)).toBe(false);
   });
   test("候选：Claude 与 Antigravity 后台会话、最近一天动过或是主会话；跑着的流水线和 Codex 不算；主会话在前、其余最近的在前", () => {
     const now = Date.parse("2026-11-03T10:00:00Z"), t = (o: object) => ({ id: "x", engine: true, mode: "claude-bg", status: "exited", startedAt: "2026-11-03T08:00:00Z", ...o }) as any;

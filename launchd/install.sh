@@ -10,7 +10,8 @@ LABEL="${OWNWARD_DAEMON_LABEL:-ai.ownward.v4.daemon}"; DOMAIN="gui/$(id -u)"; BU
 AGENT_DIR="$HOME/Library/LaunchAgents"; PLIST="$AGENT_DIR/$LABEL.plist"
 ownward_inherit_v4_env "$PLIST" "$SOURCE_ROOT" "$BUN"
 DATA_ROOT="${OWNWARD_DATA_ROOT:-$SOURCE_ROOT/data}"; CONFIG_ROOT="${OWNWARD_CONFIG_ROOT:-$SOURCE_ROOT}"
-BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
+BUILD_IDENTITY="${OWNWARD_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts --daemon "$ROOT")}"
+RUNNER_BUILD_IDENTITY="${OWNWARD_RUNNER_BUILD_IDENTITY:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" src/runner/build-identity.ts "$ROOT")}"
 OBSERVATION_SEC="${OWNWARD_OBSERVATION_SEC:-0}"
 PORT="${OWNWARD_DASHBOARD_PORT:-$(cd "$ROOT" && OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(cfg.dashboard?.port||4517)')}"
 LAUNCHD_PATH="$(ownward_build_launchd_path)"
@@ -46,13 +47,14 @@ trap on_exit EXIT;trap 'exit $?' ERR;trap 'exit 130' INT;trap 'exit 143' TERM
 # Enforce session runner configuration and Runner health when sessionRunnerMode=runner.
 SESSION_MODE="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";import{parseSessionMigrationMode,validateSessionRunnerTaskIds}from"./src/kernel/sessions/contracts.ts";const m=parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode);if(m==="runner")validateSessionRunnerTaskIds(cfg.architecture?.sessionRunnerTaskIds);console.log(m)')"
 REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))')"
-runner_status(){ local args=();for provider in $REQUIRED_PROVIDERS;do args+=(--required-provider "$provider");done;(cd "$ROOT"&&OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts --expected-build "$BUILD_IDENTITY" ${args[@]+"${args[@]}"}); }
+runner_status(){ local args=();for provider in $REQUIRED_PROVIDERS;do args+=(--required-provider "$provider");done;(cd "$ROOT"&&OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts --expected-build "$RUNNER_BUILD_IDENTITY" ${args[@]+"${args[@]}"}); }
 if [ "$SESSION_MODE" = runner ];then STATUS="$(runner_status)";fi
 
 cp "$ROOT/launchd/ownward.plist.template" "$TMP_PLIST"
 sed -e "s|__LABEL__|$LABEL|g" -e "s|__ROOT__|$ROOT|g" -e "s|__DATA_ROOT__|$DATA_ROOT|g" -e "s|__SOURCE_ROOT__|$SOURCE_ROOT|g" -e "s|__CONFIG_ROOT__|$CONFIG_ROOT|g" -e "s|__BUILD_IDENTITY__|$BUILD_IDENTITY|g" -e "s|__HOME__|$HOME|g" -e "s|__BUN__|$BUN|g" -e "s|__PATH__|$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin|g" "$TMP_PLIST" > "$TMP_PLIST.rendered"
 mv "$TMP_PLIST.rendered" "$TMP_PLIST"
 plutil -replace EnvironmentVariables.PATH -string "$LAUNCHD_PATH" "$TMP_PLIST"
+plutil -replace EnvironmentVariables.OWNWARD_RUNNER_BUILD_IDENTITY -string "$RUNNER_BUILD_IDENTITY" "$TMP_PLIST"
 [ -z "${OWNWARD_V4_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_V4_OVERLAY -string "$OWNWARD_V4_OVERLAY" "$TMP_PLIST"
 [ -z "${OWNWARD_CONFIG_OVERLAY:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_CONFIG_OVERLAY -string "$OWNWARD_CONFIG_OVERLAY" "$TMP_PLIST"
 [ -z "${OWNWARD_COMPAT_V3:-}" ] || plutil -replace EnvironmentVariables.OWNWARD_COMPAT_V3 -string "$OWNWARD_COMPAT_V3" "$TMP_PLIST"

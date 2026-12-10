@@ -4,6 +4,7 @@ import { ApiError, connectEvents, getJSON, postJSON, type LiveStatus } from "./a
 import { lang, locale } from "./i18n.ts";
 import { configureTime } from "./time.ts";
 import { refreshWork, setWorkItems } from "./state/work.ts";
+import { refreshSessionIfDelivering } from "./state/session.ts";
 import { onDecisionEvent, refreshPending } from "./state/decisions.ts";
 import type { OnboardingJob } from "./onboarding/OnboardingCard.tsx";
 import { approvalPolicy, type ApprovalPolicyState } from "./state/approval-policy.ts";
@@ -84,8 +85,8 @@ export function startLive() {
     state: (d) => setState(d as DaemonState),
     tasks: (d) => { if (Array.isArray(d)) tasks.value = d as Task[]; },
     feed: (d) => { feed.value = [d as FeedItem, ...feed.value].slice(0, FEED_CAP); for (const fn of feedListeners) fn(d as FeedItem); },
-    // 工作看板整份推送（连上时一帧，之后有变化就推，节流 1s）：列表只靠它，不轮询
-    work: (d) => setWorkItems(d),
+    // 工作看板整份推送（连上时一帧，之后有变化就推，节流 1s）：列表只靠它，不轮询；若当前会话有在跑的交付回执顺带同步终态
+    work: (d) => { setWorkItems(d); refreshSessionIfDelivering(); },
     // 一条审批变了（要问人 / 答了 / 过期）：看着的会话立刻刷新，列表的 pending 跟上
     onboarding: (d) => { void import("./onboarding/progress.ts").then((m) => m.receiveOnboardingJob(d as OnboardingJob)); },
     decision: (d) => onDecisionEvent(d),

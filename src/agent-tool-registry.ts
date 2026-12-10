@@ -18,7 +18,7 @@ export type AgentSessionKind = "role-main" | "org-main" | "task" | "topic-master
 export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "topic-master", "room-member"] as const;
 
 /** 调用者：由 /mcp/agent 按 token → session → 任务查出来，工具参数里没有「我是谁」 */
-export interface ToolCaller { mainTask: WorkTask; sessionLive: boolean; kind: AgentSessionKind; commandId?: string; runId?: string }
+export interface ToolCaller { mainTask: WorkTask; sessionLive: boolean; kind: AgentSessionKind; sessionId?: string; commandId?: string; runId?: string }
 
 export interface AgentToolDef {
   name: string;

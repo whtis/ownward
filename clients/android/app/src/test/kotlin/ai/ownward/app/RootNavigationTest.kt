@@ -112,6 +112,48 @@ class RootNavigationTest {
         assertEquals("task/t-123?focus=req-9", appRouteNav(AppRoute.Decision("t-123", "req-9")))
         assertEquals("task/%E4%BB%BB%E5%8A%A1?focus=req%2F1%20%3F%23", appRouteNav(AppRoute.Decision("任务", "req/1 ?#")))
         assertEquals("assistant?focus=u4", appRouteNav(AppRoute.Item("as:u4", "chat")))
+        assertEquals("assistant", appRouteNav(AppRoute.Item("assistant", "chat")))
         assertEquals("work", appRouteNav(AppRoute.Item("pr:o/r#1", "chat")))
+    }
+
+    @Test fun feedEntryResolvesInAppRoute() {
+        val taskEntry = ai.ownward.app.data.FeedEntry(
+            ts = "2026-12-07T10:00:00Z",
+            kind = "notify",
+            source = "dispatch",
+            text = "任务完成",
+            route = "/?tab=work&item=t-1",
+            taskId = "t-1",
+        )
+        assertEquals(AppRoute.Item("t-1", "chat"), feedEntryAppRoute(taskEntry))
+
+        val cardEntry = ai.ownward.app.data.FeedEntry(
+            ts = "2026-12-07T10:01:00Z",
+            kind = "notify",
+            source = "assistant",
+            text = "已回复",
+            threadId = "u-9",
+            route = "/?tab=work&item=as%3Au-9",
+        )
+        assertEquals(AppRoute.Item("as:u-9", "chat"), feedEntryAppRoute(cardEntry))
+
+        val decEntry = ai.ownward.app.data.FeedEntry(
+            ts = "2026-12-07T10:02:00Z",
+            kind = "notify",
+            source = "dispatch",
+            text = "等待审批",
+            taskId = "t-2",
+            decisionId = "t-2:req-3",
+        )
+        assertEquals(AppRoute.Decision("t-2", "req-3"), feedEntryAppRoute(decEntry))
+
+        val extEntry = ai.ownward.app.data.FeedEntry(
+            ts = "2026-12-07T10:03:00Z",
+            kind = "notify",
+            source = "github",
+            text = "PR",
+            link = "https://github.com/org/repo/pull/1",
+        )
+        assertEquals(null, feedEntryAppRoute(extEntry))
     }
 }

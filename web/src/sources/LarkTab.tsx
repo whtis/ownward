@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { ApiError } from "../api.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { effectivePaneWidth } from "../state/panes.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
 import { Md } from "../work/bits.tsx";
@@ -252,8 +254,10 @@ export function LarkTab() {
   };
   const hint = err ? (/enabled|未启用|lark-cli/i.test(err) || !chats ? t("飞书会话没载进来：{0}（没开飞书源的话，在设置里打开 connectors.lark）", err) : t("会话列表刷新失败：{0}", err)) : "";
   const detail = digest || !!cur;
+  const splitRef = useRef<HTMLDivElement>(null);
+  const srcW = effectivePaneWidth("sources");
   return (
-    <div class="nx-src-split" data-view={detail ? "detail" : "list"}>
+    <div ref={splitRef} class="nx-src-split" style={`--nx-src-list-w:${srcW}px`} data-view={detail ? "detail" : "list"}>
       <aside class="nx-src-list" aria-label={t("飞书会话")}>
         <div class="nx-src-tools">
           <div class="nx-chips" role="group" aria-label={t("会话筛选")}>
@@ -273,6 +277,15 @@ export function LarkTab() {
           {done.length > 0 && <><div class="nx-pane-sec">{t("已处理")}</div>{done.map((c) => <ChatRow key={c.chat_id} c={c} on={c.chat_id === sel} onOpen={() => open(c.chat_id)} onDelete={() => void del(c)} />)}</>}
         </div>
       </aside>
+      <SplitHandle
+        pane="sources"
+        side="left"
+        label={t("调整会话列表宽度")}
+        value={srcW}
+        cssVar="--nx-src-list-w"
+        targetRef={splitRef}
+        className="nx-split-hide-760"
+      />
       {digest ? (
         <section class="nx-src-detail" aria-label={t("今日总结")}>
           <header class="nx-src-dhead"><button type="button" class="nx-back nx-icon-btn" aria-label={t("返回会话列表")} onClick={() => setDigest(false)}>‹</button><b class="nx-src-dtitle">{t("今日总结 · 勾选进日报")}</b></header>

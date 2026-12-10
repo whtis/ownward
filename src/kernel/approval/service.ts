@@ -21,6 +21,7 @@ import {
   type ApprovalMode, type Decision, type DecisionOutcome, type DecisionState, type DecisionVia, rememberLimitOf, riskyOf, withRememberLimit } from "./decision.ts";
 import { decisionStore, type DecisionStore } from "./store.ts";
 import { noticeTime, recordNotice } from "./notices.ts";
+import { recordSignoffReceiptIfNeeded } from "../../session-receipts.ts";
 import { actionIdOf, bridgeable, settleFromAction, signoffFromAction, signoffId, signoffSubjectChanged, type SignoffAction } from "./signoff.ts";
 import { createLimiter, parsePrecheck, precheckable, precheckArgv, precheckPrompt, PRECHECK_CONCURRENCY, PRECHECK_TIMEOUT_SEC_DEFAULT, type PrecheckExec } from "./precheck.ts";
 
@@ -509,7 +510,13 @@ export class ApprovalService {
       }
       return;
     }
-    if (d) { const settled = settleFromAction(d, a, a.updatedAt || new Date(this.now()).toISOString()); if (settled) this.commit(settled); }
+    if (d) {
+      const settled = settleFromAction(d, a, a.updatedAt || new Date(this.now()).toISOString());
+      if (settled) {
+        const saved = this.commit(settled);
+        try { recordSignoffReceiptIfNeeded(saved, this.dataRoot); } catch { /* 容错 */ }
+      }
+    }
   }
   /** sweep 对账：daemon 重启、别的进程改了 actions.json、监听器没挂上时漏掉的，都在这里补齐 */
   private async reconcileSignoffs(): Promise<void> {
@@ -553,6 +560,7 @@ export class ApprovalService {
     }
     const reason = choice === "deny" ? denyReason.trim() : "";
     const decided = this.commit({ ...d, state: "decided", outcome: { by: "human", choice, ...(choice === "answer" ? { answer } : reason ? { answer: reason } : {}), at: at(), via } });
+    try { recordSignoffReceiptIfNeeded(decided, this.dataRoot); } catch { /* 容错 */ }
     if (reason) recordNotice({ id: `deny:${d.id}`, taskId: d.taskId, sessionId: d.sessionId, kind: "deny-reason", decisionId: d.id, source: via, text: `用户在 ${noticeTime(this.now())} 搁置了「${d.subject.brief.slice(0, 120)}」，理由：${reason.slice(0, 500)}` }, this.dataRoot);
     return decided;
   }
@@ -601,16 +609,94 @@ export function splitLegacyKey(key: string, knownSessions: ReadonlySet<string>):
   return i < 0 ? { sessionId: key, requestId: "" } : { sessionId: key.slice(0, i), requestId: key.slice(i + 1) };
 }
 
+/** 解析一条待审批/拍板 Decision 的精确站内跳转目标：
+ *  - org-main 主会话审批 → 映射到对应主助手事卡 `as:<threadId>`（否则主助手首页 `assistant`），避免跳到隐藏的底层 org-main 任务；
+ *  - 协作室任务或协作室决策卡 → 映射到 `room:<roomId>`；
+ *  - 普通任务 → 映射到 `taskId`（并附带 `sessionId` 与 `decisionId`）。 */
+export async function resolveDecisionNotifyTarget(
+  d: Pick<Decision, "id" | "taskId" | "sessionId" | "actionId">,
+  dataRoot = DATA,
+): Promise<{ route: string; itemId: string; taskId?: string; sessionId?: string; threadId?: string; roomId?: string; decisionId: string }> {
+  const { assistantCardRoute, roomRoute, taskRoute } = await import("../../notify-target.ts");
+  const roomFromAction = typeof d.actionId === "string"
+    ? /^room-(?:plan|qa|halt|choice):([^:]+)/.exec(d.actionId)?.[1]
+    : undefined;
+  let task: import("../../dispatch.ts").WorkTask | undefined;
+  try {
+    const { loadTasks } = await import("../../dispatch.ts");
+    task = loadTasks().find((t) => t.id === d.taskId);
+  } catch { /* 测试或无 tasks.json 时回退到 d.taskId */ }
+
+  if (task?.kind === "org-main") {
+    let threadId = task.orgCardKey?.trim() || "";
+    if (!threadId && d.sessionId) {
+      try {
+        const [{ userMsgIdOf }, { readThread, resolveThreadRoot }, { SessionRunnerBridgeStore }] = await Promise.all([
+          import("../../org-main.ts"),
+          import("../../assistant.ts"),
+          import("../sessions/bridge-store.ts"),
+        ]);
+        const msgId = userMsgIdOf(new SessionRunnerBridgeStore(dataRoot).list(d.sessionId));
+        if (msgId) threadId = resolveThreadRoot(readThread(dataRoot), msgId) ?? msgId;
+      } catch { /* 容错：回退主助手首页 */ }
+    }
+    const itemId = threadId ? `as:${threadId}` : "assistant";
+    return {
+      route: threadId ? assistantCardRoute(threadId) : "/?tab=work&item=assistant",
+      itemId,
+      sessionId: d.sessionId,
+      ...(threadId ? { threadId } : {}),
+      decisionId: d.id,
+    };
+  }
+
+  const roomId = task?.roomId || roomFromAction;
+  if (roomId) {
+    return {
+      route: roomRoute(roomId),
+      itemId: `room:${roomId}`,
+      roomId,
+      taskId: d.taskId,
+      sessionId: d.sessionId,
+      decisionId: d.id,
+    };
+  }
+
+  return {
+    route: taskRoute(d.taskId),
+    itemId: d.taskId,
+    taskId: d.taskId,
+    sessionId: d.sessionId,
+    decisionId: d.id,
+  };
+}
+
 /** 真要问人：横幅一次（pending 只写一次，所以天然不重发）。飞书互动卡走 notifyPhone（发成功才记「已通知手机」） */
 function defaultOnPending(d: Decision): void {
   const why = d.policy?.verdict === "ask" ? `\n为什么问你：${d.policy.why}` : "";
-  void import("../../notify.ts").then((m) => m.notify(`🔐 任务 [${d.taskId}] ${d.kind === "question" ? "提问" : "等待审批"}\n${d.subject.brief}${why}`, { source: "dispatch", level: "fyi", key: `approval:${d.id}` })).catch(() => {});
+  void Promise.all([import("../../notify.ts"), resolveDecisionNotifyTarget(d, DATA)])
+    .then(([m, target]) => m.notify(
+      `🔐 任务 [${d.taskId}] ${d.kind === "question" ? "提问" : "等待审批"}\n${d.subject.brief}${why}`,
+      {
+        source: "dispatch",
+        level: "fyi",
+        key: `approval:${d.id}`,
+        route: target.route,
+        ...(target.taskId ? { taskId: target.taskId } : {}),
+        ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+        ...(target.threadId ? { threadId: target.threadId } : {}),
+        ...(target.roomId ? { roomId: target.roomId } : {}),
+        decisionId: target.decisionId,
+      },
+    ))
+    .catch(() => {});
 }
 
 /** 默认的手机通知：飞书互动卡。卡片正文带上策略为什么问你；reminder = 10 分钟补发的那张（深链指向那件事） */
 const larkPhone: PhoneNotifier = {
   async send(d, { reminder }) {
-    const m = await import("../../lark-cards.ts"), opts = { reminder };
+    const [m, target] = await Promise.all([import("../../lark-cards.ts"), resolveDecisionNotifyTarget(d, DATA)]);
+    const opts = { reminder, ...(target.itemId !== d.taskId ? { itemId: target.itemId } : {}) };
     if (d.kind === "signoff") return m.sendSignoffCard(d.taskId, d.subject.brief, d.subject.question ?? "", (d.subject.options ?? []).map((o) => o.label), opts);
     if (d.kind === "question") return m.sendQuestionCard(d.taskId, d.requestId, d.subject.question || d.subject.brief, (d.subject.options ?? []).map((o) => o.label), opts);
     return m.sendPermCard(d.taskId, d.requestId, d.subject.brief, d.policy?.verdict === "ask" ? d.policy.why : undefined, opts);

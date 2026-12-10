@@ -43,7 +43,14 @@ export async function runHeartbeat(): Promise<void> {
   if (res === null) return;   // onFailure 已留痕；不写状态、不发提醒
   if (breaker.state().heartbeat?.resumeAfter) breaker.noteSuccess("heartbeat", startedAt);
   if (res?.message) {
-    await notify(`💓 ${res.message}`, { source: "heartbeat", level: "act", actions: [{ text: "打开工作台", url: workbenchUrl("/?tab=today"), primary: true }] });
+    const todayUrl = workbenchUrl("/?tab=today");
+    await notify(`💓 ${res.message}`, {
+      source: "heartbeat",
+      level: "act",
+      route: "/?tab=today",
+      link: todayUrl,
+      actions: [{ text: "打开工作台", url: todayUrl, primary: true }],
+    });
     appendNotification(res.message);   // 归档与推送解耦：被前台/冷却压住的提醒也要留在笔记里
   } else {
     log("heartbeat: OK, nothing to report");

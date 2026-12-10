@@ -19,7 +19,7 @@ type EventInput = ProviderEventInput;
 type ControlWait = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; onAck?: () => void };
 type PendingApproval = { requestId: string; runId: string; input: Record<string, unknown>; reserved: boolean };
 type StreamUsageState = { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number };
-type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; deltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout>; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; streamMsgId?: string; streamModel?: string; streamUsage?: StreamUsageState; lastAssistantUsagePositive?: boolean; toolNames?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
+type Turn = { command: RunnerCommandRecord; queue: AsyncEventQueue; interruptRequested: boolean; terminal: boolean; delta: string; deltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout>; started: boolean; sessionUpdateEmitted: boolean; completion: Promise<void>; complete: () => void; proc?: Bun.Subprocess; generation?: number; initMeta?: { model?: string; commands: string[] }; model?: string /* 本轮最近一个主线程 assistant 帧的模型 id：result.modelUsage 按它取窗口 */; streamMsgId?: string; streamModel?: string; streamUsage?: StreamUsageState; lastAssistantUsagePositive?: boolean; toolNames?: Map<string, string>; toolPaths?: Map<string, string>; verifyCmds?: Map<string, string> /* tool_use_id → 验证类 Bash 命令：结果回来时按 is_error 给出可信的通过/失败 */; held?: { since: number; timer: ReturnType<typeof setInterval>; busy?: boolean /* 主线程正在跑汇报伪 turn（init 之后、result 之前）*/ }; noticedSynthetic?: boolean; keepProcess?: boolean /* 挂起的 turn 被新消息接走：收尾但不杀 CLI，后台任务留给下一轮 */ };
 type ClaudeSession = {
   sessionId: string; cwd: string; options: ClaudeSessionOptions; nativeRef?: string; proc?: Bun.Subprocess; generation: number;
   /** 分叉来源：拿到自己的 init session_id 之前每次 spawn 都带 --resume <forkFrom> --fork-session；init 回来即清 */
@@ -467,7 +467,16 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
       this.flushDelta(turn);
       const content = raw.message.content, message = { role: "assistant", text: extractText(content), thinking: Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "thinking" && typeof item.thinking === "string").map((item) => item.thinking) : [], tools: Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "tool_use").map((item) => ({ id: item.id, name: item.name, input: item.input })) : [], model: typeof raw.message.model === "string" ? raw.message.model : undefined };
       if (message.model) turn.model = message.model;   // sidechain 帧在上面已丢，这里只剩主线程模型
-      for (const tool of message.tools) if (typeof tool.id === "string" && typeof tool.name === "string") (turn.toolNames ??= new Map()).set(tool.id, tool.name);  // 给后续 tool_result 配名
+      for (const tool of message.tools) {
+        if (typeof tool.id !== "string" || typeof tool.name !== "string") continue;
+        (turn.toolNames ??= new Map()).set(tool.id, tool.name);  // 给后续 tool_result 配名
+        if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(tool.name) && plain(tool.input)) {
+          const p = typeof tool.input.file_path === "string" ? tool.input.file_path
+            : typeof tool.input.notebook_path === "string" ? tool.input.notebook_path
+            : typeof tool.input.path === "string" ? tool.input.path : "";
+          if (p.trim()) (turn.toolPaths ??= new Map()).set(tool.id, p.trim());
+        }
+      }
       // 验证类命令（测试 / verify / 类型检查）按 id 记下来：汇报卡的「通过 / 失败」只认这条命令自己的 is_error，不从输出文本猜
       // run_in_background 的结果是「已转后台」而不是测试结果（is_error=false 会被读成通过），直接不记
       for (const tool of message.tools) if (typeof tool.id === "string" && tool.name === "Bash" && plain(tool.input) && typeof tool.input.command === "string" && tool.input.run_in_background !== true && classifyVerifyCommand(tool.input.command)) (turn.verifyCmds ??= new Map()).set(tool.id, tool.input.command);
@@ -480,21 +489,47 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     }
     if (raw.type === "user" && plain(raw.message)) {
       const content = normalizeClaudeContentImages(this.options.dataRoot, session.sessionId, raw.message.content), items = Array.isArray(content) ? content.filter((item) => plain(item) && item.type === "tool_result") : [];
-      const errors = items.filter((item) => item.is_error).map((item) => item.content);
-      if (errors.length) turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify({ role: "tool", error: true, content: errors }) }));
+      // 每个失败的 tool_result 逐条投影，保留 tool_use_id 与工具名；不再把同帧多次失败压成一条匿名 ⚠️ 出错
+      for (const item of items) {
+        if (!item.is_error) continue;
+        const id = typeof item.tool_use_id === "string" ? item.tool_use_id : "";
+        const toolName = (id ? turn.toolNames?.get(id) : "") ?? "";
+        const flatErr = flattenToolResult(item.content).trim();
+        const outcome = /Blocked by approval policy|rejected|denied|用户拒绝/i.test(flatErr) ? "denied" : "error";
+        turn.queue.push(this.event(command, "message-completed", {
+          payload: JSON.stringify({
+            role: "tool",
+            error: true,
+            ...(id ? { callId: id } : {}),
+            ...(toolName ? { toolName } : {}),
+            outcome,
+            content: [item.content],
+          }),
+        }));
+      }
       // 成功的工具结果也入 journal（终端能看到，控制台不该缺）：每条截 2000、每帧合计 8000 有界；
       // 图片块（截图/Read 图片）落 agent-images 仓（内容寻址、有界、观测数据），payload 只带 URL
-      let budget = 8_000; const results: { name: string; content: string; images?: string[] }[] = [];
+      let budget = 8_000; const results: { callId?: string; name: string; content: string; outcome: "ok"; editedPaths?: string[]; images?: string[] }[] = [];
       for (const item of items) {
         if (item.is_error) continue;
+        const id = typeof item.tool_use_id === "string" ? item.tool_use_id : "";
+        const name = (id ? turn.toolNames?.get(id) : "") ?? "";
+        const editPath = id ? turn.toolPaths?.get(id) : undefined;
         const images = contentImageUrls(item.content);
         const text = budget > 0 ? flattenToolResult(item.content).trim().slice(0, Math.min(2_000, budget)) : "";
-        if (!text && !images.length) continue;
+        if (!text && !images.length && !editPath) continue;
         budget -= text.length;
-        results.push({ name: turn.toolNames?.get(typeof item.tool_use_id === "string" ? item.tool_use_id : "") ?? "", content: text, ...(images.length ? { images } : {}) });
+        results.push({
+          ...(id ? { callId: id } : {}),
+          name,
+          outcome: "ok",
+          content: text || editPath || "",
+          ...(editPath ? { editedPaths: [editPath] } : {}),
+          ...(images.length ? { images } : {}),
+        });
       }
       if (results.length) turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify({ role: "tool-result", results }) }));
-      const verifications: { label: string; scope: string; command: string; trust: string; ok: boolean | null }[] = [];
+      const verifications: { callId?: string; label: string; scope: string; command: string; trust: string; ok: boolean | null }[] = [];
       for (const item of items) {
         const id = typeof item.tool_use_id === "string" ? item.tool_use_id : "", cmd = id ? turn.verifyCmds?.get(id) : undefined;
         const v = cmd ? classifyVerifyCommand(cmd) : null;
@@ -503,7 +538,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
         // 被拦 / 被拒 / 打断的命令没跑过：不记（记成失败就是冤枉它）；超时、转后台的记成看不出
         const exit = claudeBashExit(item.is_error, flattenToolResult(item.content));
         if (exit === "not-run") continue;
-        verifications.push({ label: v.label, scope: v.scope, command: cmd!.replace(/\s+/g, " ").slice(0, 200), trust: v.trust, ok: verifyOutcome(v.trust, exit) });
+        verifications.push({ ...(id ? { callId: id } : {}), label: v.label, scope: v.scope, command: cmd!.replace(/\s+/g, " ").slice(0, 200), trust: v.trust, ok: verifyOutcome(v.trust, exit) });
       }
       if (verifications.length) turn.queue.push(this.event(command, "message-completed", { payload: JSON.stringify({ role: "verification", results: verifications }) }));
       return;

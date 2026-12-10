@@ -29,6 +29,7 @@ enum OW {
     static let outline = dyn(0xD8D8DE, 0x343438)
     static let outlineFaint = dyn(0xE9E9EE, 0x29292C)
     static let accent = dyn(0x2E6BD6, 0x63A8FF)
+    static let onAccent = dyn(0xFFFFFF, 0x0A1930)
     static let success = dyn(0x178A56, 0x56C991)
     static let warn = dyn(0x9A7A16, 0xE4B85B)
     static let danger = dyn(0xCC3D52, 0xF0717E)

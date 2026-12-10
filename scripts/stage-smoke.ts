@@ -20,7 +20,7 @@ export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", 
   { label: "next-settings-general", path: "/?tab=settings&item=general" },
   { label: "next-settings-labs", path: "/?tab=settings&item=labs" },
   { label: "next-settings-status", path: "/?tab=settings&item=status" },
-  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-insights", path: "/?tab=plugins&item=insights" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/?tab=notes" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
+  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-insights", path: "/?tab=plugins&item=insights" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/notes" }, { label: "next-library", path: "/library" }, { label: "next-library-shares", path: "/library?tab=shares" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
 
 /** 「一件事」页要一个真实存在的 id：取被测 daemon 看板上的第一张卡（任务 / 线程优先，它们有会话可拉）；看板空着就不测这一页 */
 export async function smokeItemPage(base: string): Promise<{ label: string; path: string } | null> {
@@ -88,18 +88,24 @@ export const LAYOUT_WIDTHS = [
   { width: 1440, height: 900 }, { width: 1280, height: 800 }, { width: 1024, height: 768 },
   { width: 840, height: 768 }, { width: 390, height: 844 },
 ] as const;
-/** 右栏占列的实际空间规则（与 Workspace.tsx 的 fitsMattersColumn 一致）：视口 − 轨 − 左栏占列宽 − 右栏 ≥ 聊天下限。 */
-export const RAIL_WIDTH = 64, V4_WIDE_RAIL = 254, MATTERS_WIDTH = 300, CHAT_MIN_WIDTH = 480;
+/** 右栏占列的实际空间规则（与 Workspace.tsx / panes.ts 一致）：视口 − 轨 − 左栏占列宽 − 右栏底限 ≥ 聊天下限。 */
+export const RAIL_WIDTH = 64, V4_WIDE_RAIL = 254, MATTERS_WIDTH = 300, DRAWER_FIT_WIDTH = 320, CHAT_MIN_WIDTH = 480;
 export function mattersColumnExpected(width: number, leftWidth: number): boolean {
   const rail = width > 640 ? V4_WIDE_RAIL : RAIL_WIDTH;
   return width >= 1100 && width - rail - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
+}
+export function drawerColumnExpected(width: number, leftWidth: number): boolean {
+  const rail = width > 640 ? V4_WIDE_RAIL : RAIL_WIDTH;
+  return width > 640 && width - rail - leftWidth - DRAWER_FIT_WIDTH >= CHAT_MIN_WIDTH;
 }
 export interface RoleLayoutReading {
   work: boolean; center: boolean; rolesPresent: boolean; sessionsPresent: boolean;
   mattersToggle: boolean; mattersToggleExpanded: boolean | null; mattersPanel: boolean; mattersInLeft: boolean;
   mattersOverlay: boolean; mattersRightOfCenter: boolean; mattersBackdrop: boolean; mattersRows: number; mattersWidth: number;
   leftWidth: number;
-  drawer: boolean; overlay: boolean; overlayWithinCenter: boolean; centerWidth: number;
+  drawer: boolean; overlay: boolean; overlayWithinCenter: boolean; drawerRightOfItem: boolean; drawerBackdrop: boolean;
+  drawerSplitHandle: boolean; mattersSplitHandle: boolean; headerHeightDiff: number;
+  centerWidth: number; itemWidth: number;
   listOpen: boolean; roles: boolean; rolesToggle: boolean; rolesToggleExpanded: boolean | null;
   sidebarCollapsed: boolean; sidebarOnLeft: boolean; sidebarOverlay: boolean; route: string;
 }
@@ -124,9 +130,21 @@ export function roleLayoutFailures(width: number, got: RoleLayoutReading, opened
     if (got.roles && !got.sidebarOverlay) errors.push("窄屏角色侧栏没有作为浮层打开");
   }
   if (opened) {
+    const leftWidth = got.roles && got.sidebarOnLeft ? got.leftWidth : 0;
+    const drawerDockedExpected = drawerColumnExpected(width, leftWidth);
     if (!opened.drawer) errors.push("手动打开过程面板没有生效");
-    else if (!opened.overlay || !opened.overlayWithinCenter) errors.push("过程面板没有作为主区内浮层打开");
-    if (Math.abs(opened.centerWidth - got.centerWidth) > 1) errors.push("打开过程面板挤占了主区宽度");
+    else if (drawerDockedExpected) {
+      if (opened.overlay) errors.push("宽屏过程面板应作为停靠一列，不应强制浮层");
+      if (!opened.drawerRightOfItem) errors.push("宽屏过程面板没有位于聊天主区右侧");
+      if (opened.drawerBackdrop) errors.push("宽屏停靠过程面板不应出现遮罩");
+      if (opened.itemWidth < CHAT_MIN_WIDTH) errors.push("过程面板占列后聊天窄于 480px（应降级浮层）");
+      if (opened.itemWidth > got.itemWidth - 200) errors.push("宽屏打开过程面板没有让出聊天宽度（应停靠占列）");
+      if (!opened.drawerSplitHandle) errors.push("过程面板缺少可拖拽分割条");
+      if (opened.headerHeightDiff > 2) errors.push(`过程面板顶栏与会话顶栏高度未对齐（差 ${opened.headerHeightDiff}px）`);
+    } else {
+      if (!opened.overlay || !opened.overlayWithinCenter) errors.push("窄屏过程面板没有作为主区内浮层打开");
+      if (Math.abs(opened.itemWidth - got.itemWidth) > 1) errors.push("窄屏过程面板浮层挤占了主区宽度");
+    }
     if (!opened.rolesPresent || opened.roles !== got.roles) errors.push("打开过程面板替换或隐藏了左侧角色");
     if (opened.mattersPanel !== got.mattersPanel || opened.mattersInLeft) errors.push("打开过程面板改变了右侧事项栏");
     if (opened.sessionsPresent) errors.push("打开过程面板后出现旧的右侧会话栏");
@@ -227,8 +245,10 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       await cdp.open(`${base}${path}`, { width: w.width, height: w.height, waitMs: settleMs });
       const read = () => cdp.ev<RoleLayoutReading>(`(() => {
         const work = document.querySelector(".nx-work.nx-role-workspace"), find = (s) => work && work.querySelector(s), shown = ${visible};
-        const center = find(".nx-rw-center"), drawer = find(".nx-rw-center .nx-drawer"), roles=find(".nx-role-list"), matters=find(".nx-rw-aside"), mattersToggle=find(".nx-rw-matters-toggle"), mattersBackdrop=find(".nx-rw-matters-backdrop");
-        const c=center&&center.getBoundingClientRect(), d=drawer&&drawer.getBoundingClientRect(), r=roles&&roles.getBoundingClientRect(), m=matters&&matters.getBoundingClientRect();
+        const center = find(".nx-rw-center"), itemEl = find(".nx-rw-center .nx-item"), drawer = find(".nx-rw-center .nx-drawer"), drawerBackdrop = find(".nx-rw-center .nx-rw-drawer-backdrop"), roles=find(".nx-role-list"), matters=find(".nx-rw-aside"), mattersToggle=find(".nx-rw-matters-toggle"), mattersBackdrop=find(".nx-rw-matters-backdrop");
+        const c=center&&center.getBoundingClientRect(), it=itemEl&&itemEl.getBoundingClientRect(), d=drawer&&drawer.getBoundingClientRect(), r=roles&&roles.getBoundingClientRect(), m=matters&&matters.getBoundingClientRect();
+        const headBar = find(".nx-rw-center .nx-head-bar"), panelTabs = drawer?.querySelector(".nx-panel-tabs");
+        const headH = headBar ? headBar.getBoundingClientRect().height : 0, tabsH = panelTabs ? panelTabs.getBoundingClientRect().height : 0;
         const toggle=[...document.querySelectorAll(${JSON.stringify(roleControls)})].find(shown), expanded=toggle&&toggle.getAttribute('aria-expanded');
         const matterExpanded=mattersToggle&&mattersToggle.getAttribute('aria-expanded');
         return { work: !!work, center: shown(find(".nx-rw-center .nx-item-wrap")), rolesPresent: !!roles, sessionsPresent: !!find(".nx-role-sessions"),
@@ -239,7 +259,13 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
           mattersBackdrop: !!mattersBackdrop && shown(mattersBackdrop),
           mattersRows: matters ? matters.querySelectorAll('.nx-rw-session').length : 0,
           mattersWidth: m && m.width>0 ? m.width : 0, leftWidth: r && r.width>0 ? r.width : 0,
-          drawer: shown(drawer), overlay: !!drawer && drawer.getAttribute("data-overlay") === "true", centerWidth: c ? c.width : 0,
+          drawer: shown(drawer), overlay: !!drawer && drawer.getAttribute("data-overlay") === "true",
+          drawerRightOfItem: !!it && !!d && d.width>0 && d.left >= it.right - 1,
+          drawerBackdrop: !!drawerBackdrop && shown(drawerBackdrop),
+          drawerSplitHandle: shown(find('.nx-rw-center .nx-split-handle[data-split-pane="drawer"]')),
+          mattersSplitHandle: shown(find('.nx-split-handle[data-split-pane="matters"]')),
+          headerHeightDiff: headH && tabsH ? Math.round(Math.abs(headH - tabsH)) : 0,
+          centerWidth: c ? c.width : 0, itemWidth: it ? it.width : 0,
           overlayWithinCenter: !!c && !!d && d.left >= c.left - 1 && d.right <= c.right + 1,
           listOpen: !!work && work.getAttribute("data-list-open") === "true", roles: shown(roles), rolesToggle: !!toggle,
           rolesToggleExpanded: expanded==='true'?true:expanded==='false'?false:null,
@@ -255,7 +281,7 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       };
       let got = await read();
       const clicked = await openProcessFromMenu();
-      const opened = clicked ? await until((s) => s.drawer && s.overlay && s.overlayWithinCenter) : await read();
+      const opened = clicked ? await until((s) => s.drawer) : await read();
       const errors = [...cdp.takeExceptions().map((e) => `Uncaught ${e}`), ...roleLayoutFailures(w.width, got, opened)];
       if (!clicked) errors.push("没有找到会话的「过程与改动」菜单入口");
       if (opened.drawer) {
@@ -303,35 +329,72 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
         if (restored.roles) { await clickVisible(roleControls); await until((s) => !s.roles); }
       } else {
         const baseline = await read();
-        const wideSb = await cdp.ev<{ railMode: string | null; railWidth: number; legacyLink: boolean; views: string[]; selected: string | null }>(`(() => {
+        const wideSb = await cdp.ev<{
+          railMode: string | null;
+          railWidth: number;
+          legacyLink: boolean;
+          deskText: string;
+          deskH: number;
+          hasDeskSub: boolean;
+          hasViewTrigger: boolean;
+          filterBarH: number;
+          filterOverflow: boolean;
+          hasOrphanReadAll: boolean;
+          selected: string | null;
+        }>(`(() => {
           const shell = document.querySelector('.nx-shell');
           const rail = document.querySelector('.nx-rail.nx-sidebar');
           const box = rail?.querySelector('[data-work-sidebar]');
+          const desk = rail?.querySelector('.nx-desk-entry');
+          const filterBar = box?.querySelector('.nx-sb-filter-bar');
           return {
             railMode: shell?.getAttribute('data-rail') ?? null,
             railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0,
             legacyLink: !!document.querySelector('[data-act="work-library"]'),
-            views: [...(box?.querySelectorAll('.nx-sb-view-btn') || [])].map((b) => b.getAttribute('data-view') || ''),
+            deskText: (desk?.textContent || '').trim(),
+            deskH: desk ? Math.round(desk.getBoundingClientRect().height) : 0,
+            hasDeskSub: !!rail?.querySelector('.nx-desk-entry-sub'),
+            hasViewTrigger: !!box?.querySelector('.nx-sb-view-trigger[data-act="sb-view-menu"]'),
+            filterBarH: filterBar ? Math.round(filterBar.getBoundingClientRect().height) : 0,
+            filterOverflow: filterBar ? filterBar.scrollWidth > filterBar.clientWidth + 1 : false,
+            hasOrphanReadAll: !!box?.querySelector('.nx-sb-readall-top'),
             selected: box?.querySelector('.nx-sb-matter[aria-current="true"]')?.getAttribute('data-id') ?? null,
           };
         })()`);
         if (wideSb.railMode !== "wide" || wideSb.railWidth !== 248) errors.push(`桌面工作区未保持 248px 稳定宽侧栏（mode=${wideSb.railMode}, width=${wideSb.railWidth}）`);
         if (wideSb.legacyLink) errors.push("侧栏仍残留旧 work-library 跳页入口");
-        if (wideSb.views.join(",") !== "status,project,observe") errors.push("侧栏缺少 状态/项目/旁观 视角轻切换");
+        const hasMainName = wideSb.deskText.includes("主对话") || /\bMain\b/.test(wideSb.deskText);
+        if (!hasMainName || wideSb.deskText.includes("案头") || /\bDesk\b/.test(wideSb.deskText) || wideSb.hasDeskSub || wideSb.deskH > 40) {
+          errors.push(`主对话单行入口不符合规范（text=${wideSb.deskText}, h=${wideSb.deskH}, sub=${wideSb.hasDeskSub}）`);
+        }
+        if (!wideSb.hasViewTrigger) errors.push("侧栏缺少统一的分组/范围下拉触发器");
+        if (wideSb.hasOrphanReadAll || wideSb.filterOverflow || wideSb.filterBarH > 30) {
+          errors.push(`侧栏关注筛选条出现换行或溢出（h=${wideSb.filterBarH}, overflow=${wideSb.filterOverflow}）`);
+        }
         if (wideSb.selected !== new URL(baseline.route, base).searchParams.get("item")) errors.push("宽侧栏未保底高亮当前会话事项");
-        for (const view of ["project", "observe", "status"] as const) {
-          if (!await clickVisible(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"]`)) {
-            errors.push(`宽侧栏无法切换到 ${view} 视角`);
+        const menuSteps: Array<{ opt: string; expectAttr: string; label: string }> = [
+          { opt: '[data-group-opt="project"]', expectAttr: '[data-view-mode="project"][data-scope="all"]', label: "按项目" },
+          { opt: '[data-scope-opt="observe"]', expectAttr: '[data-scope="observe"]', label: "外部旁观" },
+          { opt: '[data-group-opt="status"]', expectAttr: '[data-view-mode="status"][data-scope="all"]', label: "默认分组" },
+        ];
+        for (const step of menuSteps) {
+          if (!await clickVisible('.nx-rail.nx-sidebar .nx-sb-view-trigger[data-act="sb-view-menu"]')) {
+            errors.push(`宽侧栏无法展开分组/范围菜单（${step.label}）`);
             continue;
           }
-          await waitFor(`.nx-rail.nx-sidebar .nx-sb-view-btn[data-view="${view}"][data-on="true"]`);
+          await waitFor(".nx-rail.nx-sidebar .nx-sb-view-menu");
+          if (!await clickVisible(`.nx-rail.nx-sidebar .nx-sb-view-menu ${step.opt}`)) {
+            errors.push(`宽侧栏菜单缺少「${step.label}」选项`);
+            continue;
+          }
+          await waitFor(`.nx-rail.nx-sidebar .nx-sb-view-trigger${step.expectAttr}`);
           const afterSwitch = await read();
           const railAfter = await cdp.ev<{ railMode: string | null; railWidth: number }>(`(() => {
             const shell = document.querySelector('.nx-shell'), rail = document.querySelector('.nx-rail.nx-sidebar');
             return { railMode: shell?.getAttribute('data-rail') ?? null, railWidth: rail ? Math.round(rail.getBoundingClientRect().width) : 0 };
           })()`);
           if (afterSwitch.route !== baseline.route || Math.abs(afterSwitch.centerWidth - baseline.centerWidth) > 1 || railAfter.railMode !== "wide" || railAfter.railWidth !== 248) {
-            errors.push(`切换 ${view} 视角改变了当前会话路由或导致侧栏/主区宽度跳动`);
+            errors.push(`切换「${step.label}」改变了当前会话路由或导致侧栏/主区宽度跳动`);
           }
         }
       }

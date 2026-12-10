@@ -138,6 +138,22 @@ class SplitTest {
         assertEquals(45_000L, sum0.durationMs)
         assertEquals(listOf("src/b.ts", "src/c.ts"), segmentEdits(msgs, segs[1]))
 
+        val compactMsgs = listOf(
+            user("继续", "2026-12-08T02:52:44.000Z"),
+            sys("⏳ 正在压缩上下文（/compact）…"),
+            sys("已切换引擎", "handoff"),
+            sys("已从原会话分叉", "fork"),
+            assistant("好了", "2026-12-08T03:00:44.000Z"),
+            DevMsg(role = "system", name = "compact", text = "系统已自动压缩上下文", ts = "2026-12-08T05:00:44.000Z"),
+        )
+        val compactSegs = splitConversation(compactMsgs)
+        assertEquals(1, compactSegs.size)
+        assertEquals(listOf(0, 2, 3, 4, 5), compactSegs[0].main)
+        assertEquals(listOf(1), compactSegs[0].process)
+        assertEquals(0, compactSegs[0].errors)
+        assertEquals(8 * 60_000L, segmentSummary(compactSegs[0], compactMsgs).durationMs)
+        checkInvariant(compactMsgs, compactSegs)
+
         val opts = listOf(
             OptimisticSend("1", "二", baseUserCount = 1),
             OptimisticSend("2", "还在路上", baseUserCount = 2),
@@ -146,5 +162,126 @@ class SplitTest {
         )
         val left = reconcileOptimistic(opts, msgs, listOf(QueuedView("q1", "排队那条")))
         assertEquals(listOf("2", "4"), left.map { it.id })
+    }
+
+    @Test fun `交付回执留主对话不拉长用时且解码完整`() {
+        val json = """
+            {
+              "messages": [
+                { "role": "user", "text": "修弹窗", "ts": "2026-12-07T08:00:00.000Z" },
+                { "role": "tool", "name": "Edit", "text": "a.tsx", "ts": "2026-12-07T08:00:30.000Z" },
+                { "role": "assistant", "text": "请点请求坞", "ts": "2026-12-07T08:01:00.000Z" },
+                {
+                  "role": "system",
+                  "name": "delivery-receipt",
+                  "text": "已上线生产",
+                  "ts": "2026-12-07T11:30:00.000Z",
+                  "receipt": {
+                    "id": "dlv-1",
+                    "kind": "delivery",
+                    "taskId": "20261207-wt4n",
+                    "title": "可交付放行",
+                    "choiceLabel": "预发布并上线",
+                    "actedAt": "2026-12-07T11:30:00.000Z",
+                    "endedAt": "2026-12-07T11:36:00.000Z",
+                    "via": "web",
+                    "action": "stage-ship",
+                    "status": "shipped",
+                    "branch": "ownward/20261207-wt4n",
+                    "targetBranch": "master",
+                    "commitSha": "7eda0fa3",
+                    "pushed": true,
+                    "deployed": true
+                  }
+                }
+              ],
+              "turn": "idle"
+            }
+        """.trimIndent()
+        val st = ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.AgentState>(json)
+        assertEquals(false, st.hasActiveDeliveryReceipt)
+        val r = st.messages.last().receipt!!
+        assertEquals("shipped", r.status)
+        assertEquals("7eda0fa3", r.commitSha)
+        assertEquals("master", r.targetBranch)
+        assertEquals(true, r.pushed)
+        assertEquals(true, r.deployed)
+
+        val segs = splitConversation(st.messages)
+        checkInvariant(st.messages, segs)
+        assertEquals(1, segs.size)
+        assertEquals(listOf(0, 2, 3), segs[0].main)
+        assertEquals(60_000L, segmentDurationMs(segs[0], st.messages))
+        val (beforeProc, afterProc) = splitMainForProc(segs[0].main, st.messages)
+        assertEquals(listOf(0, 2), beforeProc)
+        assertEquals(listOf(3), afterProc)
+
+        val activeJson = """
+            {
+              "messages": [
+                {
+                  "role": "system",
+                  "name": "delivery-receipt",
+                  "text": "等待空闲",
+                  "ts": "2026-12-08T03:00:00.000Z",
+                  "receipt": {
+                    "id": "dlv-2",
+                    "kind": "delivery",
+                    "taskId": "t2",
+                    "title": "交付放行",
+                    "choiceLabel": "预发布并上线",
+                    "actedAt": "2026-12-08T03:00:00.000Z",
+                    "status": "waiting_idle",
+                    "phase": "等待生产 Runner 空闲升级生产"
+                  }
+                }
+              ],
+              "turn": "idle"
+            }
+        """.trimIndent()
+        val activeSt = ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.AgentState>(activeJson)
+        assertEquals(true, activeSt.hasActiveDeliveryReceipt)
+    }
+
+    @Test fun `结构化调用计数、文件归因、顶栏状态与验证摘要与三端同表`() {
+        val msgs = listOf(
+            user("修复", "2026-12-09T02:35:00.000Z"),
+            DevMsg(role = "tool", name = "Edit", toolName = "Edit", callId = "e-fail", text = "src/bad.ts", ts = "2026-12-09T02:35:05.000Z"),
+            DevMsg(role = "tool", name = "⚠️ Edit", toolName = "Edit", callId = "e-fail", outcome = "error", text = "not found", ts = "2026-12-09T02:35:06.000Z"),
+            DevMsg(role = "tool", name = "mcp_agy-fast_fast_apply_edits", toolName = "mcp_agy-fast_fast_apply_edits", callId = "ae-1", text = "apply", ts = "2026-12-09T02:35:10.000Z"),
+            DevMsg(role = "tool", name = "⚠️ mcp_agy-fast_fast_apply_edits", toolName = "mcp_agy-fast_fast_apply_edits", callId = "ae-1", outcome = "partial", editedPaths = listOf("src/a.ts", "src/b.ts"), text = "Partial", ts = "2026-12-09T02:35:11.000Z"),
+            DevMsg(role = "tool", name = "Bash", toolName = "Bash", callId = "v-1", text = "./verify.sh", ts = "2026-12-09T02:35:15.000Z"),
+            DevMsg(role = "tool", name = "↳ Bash", toolName = "Bash", callId = "v-1", outcome = "ok", text = "6/6 pass", ts = "2026-12-09T02:35:20.000Z"),
+            DevMsg(role = "tool", name = "验证", callId = "v-1", text = "./verify.sh", verify = ai.ownward.app.data.ToolVerify("verify.sh", "./verify.sh", true), ts = "2026-12-09T02:35:20.000Z"),
+            assistant("全部完成", "2026-12-09T02:35:25.000Z"),
+        )
+        val segs = splitConversation(msgs)
+        assertTrue(segs[0].hasCallIds)
+        assertEquals(3, segs[0].toolCalls)
+        assertEquals(7, segs[0].tools)
+        assertEquals(2, segs[0].toolErrors)
+        assertEquals(0, segs[0].systemErrors)
+        assertEquals(SegmentEditsResult(listOf("src/a.ts", "src/b.ts"), true), segmentEditsDetail(msgs, segs[0]))
+        val teOk = matchSegmentTurnEnd(msgs, segs, 0, listOf(ai.ownward.app.data.TurnEnd("completed", "2026-12-09T02:35:26.000Z", "c1")))
+        assertEquals(null, segmentAlert(segs[0], msgs, teOk))
+        assertEquals(VerifySummary("✓ verify.sh", "ok"), formatVerifySummary(segmentVerifications(msgs, segs[0])))
+
+        // 认证失效、零工具错误 → 顶栏明确「本轮失败」
+        val authFail = listOf(user("查一下", "2026-12-09T02:10:00.000Z"), sys("⚠️ 登录过期", "error"))
+        val authSegs = splitConversation(authFail)
+        assertEquals(0, authSegs[0].toolErrors)
+        assertEquals(1, authSegs[0].systemErrors)
+        assertEquals("failed", segmentAlert(authSegs[0], authFail, ai.ownward.app.data.TurnEnd("failed", "2026-12-09T02:10:02.000Z"))?.kind)
+
+        // 多范围验证一败一过 → 验证未通过 + 摘要
+        val multiVer = listOf(
+            user("测试", "2026-12-09T02:30:00.000Z"),
+            DevMsg(role = "tool", name = "验证", text = "bun test", verify = ai.ownward.app.data.ToolVerify("bun test", "bun test", false)),
+            DevMsg(role = "tool", name = "验证", text = "tsc", verify = ai.ownward.app.data.ToolVerify("tsc", "tsc", true)),
+            assistant("单测挂", "2026-12-09T02:30:07.000Z"),
+        )
+        val multiSegs = splitConversation(multiVer)
+        assertEquals("verify_failed", segmentAlert(multiSegs[0], multiVer, ai.ownward.app.data.TurnEnd("completed", "2026-12-09T02:30:08.000Z"))?.kind)
+        assertEquals("bad", formatVerifySummary(segmentVerifications(multiVer, multiSegs[0]))?.tone)
     }
 }

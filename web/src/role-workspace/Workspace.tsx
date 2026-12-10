@@ -16,6 +16,8 @@ import { roleUsable } from "../roles/model.ts";
 import { assistantName } from "../state/assistant-name.ts";
 import { closeDrawer, drawerOverlayMode, panelTab } from "../state/drawer.ts";
 import { pendingDecisions } from "../state/decisions.ts";
+import { CHAT_MIN_W, DRAWER_FIT_W, MATTERS_FIT_W, effectivePaneWidth, fitsRightColumn, shellRailFootprint } from "../state/panes.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { closePeek, listOpen, mattersOpen, setMattersOpen, sidebarCollapsed, sidebarPeek, syncMattersPreference, toggleList, v4ShellActive, workItems } from "../state/work.ts";
 import { topLayer } from "../a11y.ts";
 import type { WorkItem } from "../types.ts";
@@ -37,10 +39,8 @@ const wideSidebar = () => typeof matchMedia === "function" && matchMedia("(min-w
 const recents = () => import("./recents.ts");
 /** 右栏内容（分段 / 搜索 / 行菜单 / 归档）默认关着：按需加载，栏壳（标题 / 关闭 / overlay）留在这里。 */
 const MattersPanel = lazyPage<MattersPanelProps>(() => import("./MattersPanel.tsx").then((m) => m.MattersPanel), { quiet: true });
-/** 右栏占一列的最小聊天空间（DESIGN §7 主区 ≥480）与栏宽（276–320 取 300）；轨 64。 */
-const CHAT_MIN = 480, MATTERS_W = 300, RAIL_W = 70;
-/** 占列还是浮层只看实际空间：视口 − 外壳左栏宽 −（内部左栏真占列时的宽度）− 右栏 ≥ 480 才占列。 */
-const fitsMattersColumn = (viewport: number, wide: boolean, leftWidth: number, railW = RAIL_W) => wide && viewport - railW - leftWidth - MATTERS_W >= CHAT_MIN;
+/** 旧版非 V4 壳的兜底轨宽（用于无外框单测）。 */
+const RAIL_W = 70;
 
 export function Workspace({ item, children, width, onResize, onResizeKey }: {
   item: WorkItem | null; children: ComponentChildren; width: number;
@@ -61,6 +61,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const [entryStatus, setEntryStatus] = useState<{ key: string; error: string } | null>(null);
   const [entryHistory, setEntryHistory] = useState<{ id: string; data: RoleSessionsResponse } | null>(null);
   const scrollPositions = useRef<Record<string, number>>({});
+  const layoutRef = useRef<HTMLDivElement>(null);
   const mattersToggle = useRef<HTMLButtonElement>(null), mattersSheet = useRef<HTMLDivElement>(null);
   const state = roleSessions.state.value, owner = ownerOf(r.item, item);
   const listState = state.key === selectedRole && state.query === sessionQuery && state.archived === archivedTab ? state : null;
@@ -100,15 +101,21 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const listError = listState?.error || summaryError;
   const listKnown = !!listState?.loaded || !!fullReady;
   const canCreate = selectedRole === ASSISTANT || selectedRole === UNASSIGNED || !!selected.role && roleUsable(selected.role);
-  const v4Desktop = v4ShellActive.value && !isPhone();
-  const sidebarVisible = v4Desktop ? false : wide ? !sidebarCollapsed.value : listOpen.value || isPhone() && !r.item;
-  const shellRailW = v4Desktop ? 254 : RAIL_W;
-  const mattersColumn = fitsMattersColumn(viewportW, wide, sidebarVisible && wide ? width : 0, shellRailW);
+  const phone = isPhone();
+  const v4Desktop = v4ShellActive.value && !phone;
+  const sidebarVisible = v4Desktop ? false : wide ? !sidebarCollapsed.value : listOpen.value || phone && !r.item;
+  const shellRailW = v4Desktop ? shellRailFootprint(true, false) : RAIL_W;
+  const innerLeftW = sidebarVisible && wide ? width : 0;
+  const availableW = Math.max(0, viewportW - shellRailW - innerLeftW);
+  const canDockRight = !phone && (v4Desktop || wide);
+  const mattersColumn = canDockRight && fitsRightColumn(availableW, MATTERS_FIT_W, CHAT_MIN_W);
+  const drawerDocked = canDockRight && fitsRightColumn(availableW, DRAWER_FIT_W, CHAT_MIN_W);
   // 窄屏同一时刻只留一个遮罩：左侧浮层打开时，右栏先让位（开合偏好不动，左栏关掉就回来）。
-  const phoneList = isPhone() && !r.item;
+  const phoneList = phone && !r.item;
   const hasMatters = selectedRole !== ASSISTANT && !!(owner || r.item === "new:dir");
   const mattersVisible = hasMatters && mattersOpen.value && (mattersColumn || !listOpen.value);
   const mattersOverlay = mattersVisible && !mattersColumn;
+  const mattersW = effectivePaneWidth("matters", availableW, mattersOverlay);
 
   useLayoutEffect(() => {
     drawerOverlayMode.value = true;
@@ -287,9 +294,9 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const roleCrumb = selectedRole !== ASSISTANT && selectedRole !== UNASSIGNED && owner === selectedRole
     ? { label: selected.name, historical: selected.role?.status === "archived" || selected.historical, onOpen: () => open(`role-chat:${roleId(selectedRole)}`, selectedRole) }
     : null;
-  const chrome: WorkspaceChrome | null = unifiedSessionHeader ? { sidebarButton, roleCrumb, mattersControl } : null;
+  const chrome: WorkspaceChrome | null = unifiedSessionHeader ? { sidebarButton, roleCrumb, mattersControl, drawerDocked, stageWidth: availableW } : null;
   return (
-    <div class="nx-role-layout" data-sidebar-collapsed={!sidebarVisible ? "true" : undefined} data-matters-open={mattersVisible ? "true" : undefined} data-matters-mode={mattersColumn ? "column" : "overlay"}>
+    <div ref={layoutRef} class="nx-role-layout" style={`--nx-matters-w:${mattersW}px`} data-sidebar-collapsed={!sidebarVisible ? "true" : undefined} data-matters-open={mattersVisible ? "true" : undefined} data-matters-mode={mattersColumn ? "column" : "overlay"}>
       <aside class="nx-list nx-role-list" id="nx-role-sidebar" aria-label={t("工作列表")} data-work-sidebar>
         <div class="nx-rw-sidebar-head">
           <strong>{t("工作")}</strong>
@@ -337,6 +344,18 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
             : children}
         </WorkspaceChromeContext.Provider>
       </div>
+      {mattersVisible && !phone && (
+        <SplitHandle
+          pane="matters"
+          side="right"
+          label={t("调整会话栏宽度")}
+          value={mattersW}
+          cssVar="--nx-matters-w"
+          targetRef={layoutRef}
+          containerWidth={() => layoutRef.current?.getBoundingClientRect().width || availableW}
+          overlay={mattersOverlay}
+        />
+      )}
       {mattersVisible && <div ref={mattersSheet} class="nx-rw-aside" id="nx-role-matters" role={mattersOverlay ? "dialog" : "complementary"} aria-modal={mattersOverlay ? "true" : undefined} data-overlay={mattersOverlay ? "true" : undefined} aria-label={t("{0}的会话", selected.name)}>
         <div class="nx-rw-aside-head"><div class="nx-rw-aside-title"><strong>{selected.name}</strong><span class="nx-rw-count" title={t(archivedTab ? "已归档会话数" : "未归档会话数")}>{t(archivedTab ? "已归档" : "会话")} · {filteredCount === null ? "—" : filteredCount}</span></div><button type="button" class="nx-icon-btn nx-rw-aside-close" aria-label={t("关闭会话栏")} title={t("关闭会话栏")} onClick={closeMatters}>×</button></div>
         <MattersPanel roleKey={selectedRole} archivedTab={archivedTab} query={sessionQuery} butler={selectedRole === ASSISTANT}

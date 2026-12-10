@@ -105,16 +105,11 @@ Features/Setup/SetupView.swift	连接
 Features/Setup/SetupView.swift	连接你的 ownward daemon
 UI/Components.swift	+\(q.images) 图
 UI/Components.swift	\(q.images) 张图片
-UI/Components.swift	· \(errors) 处出错
-UI/Components.swift	⚙ 执行了 \(msgs.count) 步
-UI/Components.swift	⚙ 正在执行 · 第 \(msgs.count) 步
 UI/Components.swift	⚠ 数据可能过期（Runner 不可达\(errorCode.map { "：\($0)" } ?? "")）
 UI/Components.swift	全部完成
 UI/Components.swift	复制
-UI/Components.swift	展开明细
 UI/Components.swift	排队中 \(queued.count) 条 · 本轮结束自动发出
 UI/Components.swift	搜索任务、会话、对话
-UI/Components.swift	收起明细
 UI/Components.swift	（空）
 UI/Composer.swift	发消息…
 UI/Composer.swift	无法输入

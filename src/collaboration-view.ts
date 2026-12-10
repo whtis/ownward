@@ -69,12 +69,21 @@ export function withCollaboration(items: WorkItem[], tasks: readonly WorkTask[],
     const descendants = view.nodes.filter((n) => n.taskId !== item.id && n.depth > 0);
     const attention = descendants.filter((n) => ["waiting", "failed", "unknown", "missing"].includes(n.state));
     const running = descendants.filter((n) => n.state === "running");
-    const collaboration = { rootTaskId: view.rootTaskId, total: view.nodes.length, running: view.running, needsAttention: view.needsAttention, reported: view.reported, ownColumn: item.collaboration?.ownColumn ?? item.column, ownFailed: item.collaboration?.ownFailed ?? !!item.failed };
-    const updated = { ...item, collaboration, lastAt: Math.max(item.lastAt, view.lastAt) };
-    const acknowledged = store ? (store.seen[item.id] ?? -1) >= updated.lastAt : item.seen && item.lastAt >= updated.lastAt;
+    const isRoot = item.id === view.rootTaskId;
+    const manuallyUnread = store?.unread?.[item.id] != null;
+    const ownSeen = !manuallyUnread && (store ? (store.seen[item.id] ?? -1) >= item.lastAt : item.seen);
+    const collaboration = { rootTaskId: view.rootTaskId, total: view.nodes.length, running: view.running, needsAttention: view.needsAttention, reported: view.reported, ownColumn: item.collaboration?.ownColumn ?? item.column, ownFailed: item.collaboration?.ownFailed ?? !!item.failed, ownSeen };
+    // 只有根任务聚合整棵协作树的最新时间；子任务保留自身 lastAt，避免兄弟子任务新动态把已读子任务冲回未读
+    const updated = { ...item, collaboration, lastAt: isRoot ? Math.max(item.lastAt, view.lastAt) : item.lastAt };
+    const acknowledged = !manuallyUnread && (store ? (store.seen[item.id] ?? -1) >= updated.lastAt : item.seen && item.lastAt >= updated.lastAt);
     let result: WorkItem = updated;
-    if (item.id === view.rootTaskId && attention.length && (!acknowledged || attention.some((n) => n.state === "waiting")) && (item.column !== "running" || attention.some((n) => n.state === "waiting"))) result = { ...updated, column: "needs-you", reason: `协作有 ${attention.length} 项需关注`, failed: attention.some((n) => n.state === "failed" || n.state === "unknown") ? true : item.failed };
-    else if (item.id === view.rootTaskId && running.length && item.column !== "needs-you") result = { ...updated, column: "running", reason: `等待 ${running.length} 项协作回报` };
-    return { ...result, seen: result.column === "done" && acknowledged, fresh: result.column === "done" && !acknowledged && result.lastAt > (store?.since ?? 0) };
+    if (isRoot && attention.length && (!acknowledged || attention.some((n) => n.state === "waiting")) && (item.column !== "running" || attention.some((n) => n.state === "waiting"))) result = { ...updated, column: "needs-you", reason: `协作有 ${attention.length} 项需关注`, failed: attention.some((n) => n.state === "failed" || n.state === "unknown") ? true : item.failed };
+    else if (isRoot && running.length && item.column !== "needs-you") result = { ...updated, column: "running", reason: `等待 ${running.length} 项协作回报` };
+    return {
+      ...result,
+      seen: result.column === "done" && acknowledged,
+      fresh: result.column === "done" && !acknowledged && (manuallyUnread || result.lastAt > (store?.since ?? 0)),
+      ...(manuallyUnread && result.column === "done" && !result.failed ? { manualUnread: true as const } : {}),
+    };
   });
 }

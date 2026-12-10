@@ -12,9 +12,8 @@ import { daemonState, live, loadError } from "./state.ts";
 import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
 import { visibleWorkItems } from "./state/labs.ts";
 import { t } from "./i18n.ts";
-import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
-import { needsYouCount, type WorkItemX } from "./work/list-model.ts";
-import { QuotaBars, startUsage } from "./work/meters.tsx";
+import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, setSidebarScope, sidebarArchiveOpen, sidebarScope, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
+import { isRep, needsYouCount, type WorkItemX } from "./work/needs-you.ts";
 import { toast, toastNow } from "./state/toast.ts";
 import { textDialog } from "./work/text-state.ts";
 import { MoreMenu } from "./MoreMenu.tsx";
@@ -31,22 +30,27 @@ import { bindA11y } from "./a11y.ts";
 import { bindViewport, isPhone } from "./viewport.ts";
 import { bindShortcuts, shortcutsOpen } from "./shortcuts.ts";
 import { closeDrawer, panelOpen } from "./state/drawer.ts";
+import { effectivePaneWidth, railCollapsed, setRailCollapsed, toggleRailCollapsed } from "./state/panes.ts";
+import type { SplitHandleProps } from "./layout/SplitHandle.tsx";
+import { desktopBridge, isRemoteDesktopClient, openDesktopConnectionSettings } from "./desktop-bridge.ts";
 import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
 
 const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
+const QuotaBars = lazyPage(() => import("./work/meters.tsx").then((m) => m.QuotaBars), { quiet: true });
 const UpdatePill = lazyPage<{ slim?: boolean }>(() => import("./UpdatePill.tsx").then((m) => m.UpdatePill), { quiet: true });
 const ImportProgress = lazyPage(() => import("./onboarding/ImportProgress.tsx").then((m) => m.ImportProgress), { quiet: true });
 const TextDialog = lazyPage(() => import("./work/TextDialog.tsx").then((m) => m.TextDialog), { quiet: true });
+const RailSplitHandle = lazyPage<SplitHandleProps>(() => import("./layout/SplitHandle.tsx").then((m) => m.SplitHandle), { quiet: true });
 
 const WorkPage = lazyPage(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
 const SidebarMatters = lazyPage<{ onNavigate?: () => void }>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
 effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work") SidebarMatters.preload(); });
 const RolesPage = lazyPage(() => import("./role-workspace/RolesPage.tsx").then((m) => m.RolesPage));
-const NotesPage = lazyPage(() => import("./notes/NotesPage.tsx").then((m) => m.NotesPage));
+const LibraryPage = lazyPage(() => import("./library/LibraryPage.tsx").then((m) => m.LibraryPage));
 
 const PRELOAD: Partial<Record<Tab, () => void>> = {
   work: () => WorkPage.preload(), today: () => preloadPage("today"), plugins: () => preloadPage("plugins"), settings: () => preloadPage("settings"),
-  roles: () => RolesPage.preload(), notes: () => NotesPage.preload(),
+  roles: () => RolesPage.preload(), notes: () => LibraryPage.preload(),
 };
 function prefetchNeighbors(tab: Tab) {
   const idle = (fn: () => void) => { const ric = (globalThis as { requestIdleCallback?: (f: () => void, o?: { timeout: number }) => void }).requestIdleCallback; if (ric) ric(fn, { timeout: 2_000 }); else setTimeout(fn, 200); };
@@ -60,22 +64,27 @@ const ICON: Record<Tab | "chat", JSX.Element> = {
   work: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
   today: <><rect x="3.2" y="4.2" width="13.6" height="12.6" rx="2.2" /><path d="M3.2 8.2h13.6M7 2.8v2.6M13 2.8v2.6" /></>,
   roles: <><circle cx="8" cy="6.4" r="2.6" /><path d="M2.8 16v-1.2a5.2 4.1 0 0 1 10.4 0V16m.2-11.8a2.5 2.5 0 0 1 0 4.8m1.8 2a3.8 3.8 0 0 1 2 3.3V16" /></>,
-  notes: <><path d="M5 2.8h7l3.2 3.2v11.2H5z" /><path d="M11.8 2.8v3.4h3.4M7.6 10h4.8M7.6 13h4.8" /></>,
+  notes: <><path d="M4.2 4.5a2 2 0 0 1 2-1.7h4.2v13.4H6.2a2 2 0 0 0-2 1.6z" /><path d="M15.8 4.5a2 2 0 0 0-2-1.7h-3.4v13.4h3.4a2 2 0 0 1 2 1.6z" /></>,
   plugins: <><rect x="3.2" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="11" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="3.2" y="11" width="5.8" height="5.8" rx="1.4" /><path d="M13.9 11.2v5.4M11.2 13.9h5.4" /></>,
   settings: <><circle cx="10" cy="10" r="2.5" /><path d="M10 2.8v2.3M10 14.9v2.3M2.8 10h2.3M14.9 10h2.3M5 5l1.6 1.6M13.4 13.4 15 15M5 15l1.6-1.6M13.4 6.6 15 5" /></>,
   chat: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
 };
 
 const LABEL: Record<Tab, string> = {
-  work: "主对话", today: "今日", roles: "角色与记忆", notes: "笔记库", plugins: "插件", settings: "系统设置",
+  work: "主对话", today: "今日", roles: "角色与记忆", notes: "资料库", plugins: "插件", settings: "系统设置",
 };
 const SHORT_LABEL: Record<Tab, string> = {
-  work: "对话", today: "今日", roles: "角色", notes: "笔记", plugins: "插件", settings: "设置",
+  work: "对话", today: "今日", roles: "角色", notes: "资料库", plugins: "插件", settings: "设置",
 };
 const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "plugins"];
+const WIDE_NAV_TABS: readonly Tab[] = ["today", "roles", "notes", "plugins"];
 const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", notes: "4", plugins: "5", settings: "6" };
 
 const needsYou = () => needsYouCount(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value);
+const deskActiveCount = () => {
+  const list = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined);
+  return list.filter((it) => it.kind !== "pr" && (!it.automated || it.column === "needs-you") && isRep(it) && (!it.collaboration || it.collaboration.rootTaskId === it.id)).length;
+};
 
 function goTab(tab: Tab, after?: () => void) {
   after?.();
@@ -109,14 +118,29 @@ function NewShortcut() {
   return null;
 }
 
-function BrandBar({ onClose }: { onClose?: () => void }) {
+function BrandBar({ onClose, onCollapse }: { onClose?: () => void; onCollapse?: () => void }) {
   const staging = daemonState.value?.staging === true;
+  const remote = isRemoteDesktopClient();
+  const desk = remote ? desktopBridge() : null;
+  const remoteLabel = remote ? (desk?.serverLabel || t("远程")) : "";
   return (
     <div class="nx-sb-brand">
       <div class="nx-sb-brand-id">
         <img class="nx-sb-shiba" src="/icon.svg" alt="" width="22" height="22" aria-hidden="true" />
         <span class="nx-sb-name">Ownward</span>
-        {staging ? <em class="nx-staging">{t("预发布")}</em> : <span class="nx-sb-ver">v4</span>}
+        {staging ? <em class="nx-staging">{t("预发布")}</em> : !remote ? <span class="nx-sb-ver">v4</span> : null}
+        {remote && (
+          <button
+            type="button"
+            class="nx-sb-remote"
+            data-act="open-connection-settings"
+            title={t("远程主机：{0}（点击切换）", desk?.serverOrigin || remoteLabel)}
+            onClick={openDesktopConnectionSettings}
+          >
+            <span class="nx-sb-remote-dot" aria-hidden="true" />
+            <span>{remoteLabel}</span>
+          </button>
+        )}
       </div>
       <div class="nx-sb-brand-acts">
         <button type="button" class="nx-sb-icbtn" title={t("搜索与命令（⌘K）")} aria-label={t("搜索")} onClick={() => { onClose?.(); paletteOpen.value = true; }}>
@@ -125,6 +149,11 @@ function BrandBar({ onClose }: { onClose?: () => void }) {
         <button type="button" class="nx-sb-icbtn nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={() => { onClose?.(); openPicker(); }}>
           <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.2v11.6M4.2 10h11.6" /></svg>
         </button>
+        {onCollapse && (
+          <button type="button" class="nx-sb-icbtn" data-act="collapse-rail" title={t("收起侧栏（⌘1）")} aria-label={t("收起侧栏")} onClick={onCollapse}>
+            <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
+          </button>
+        )}
         {onClose && (
           <button type="button" class="nx-sb-icbtn" title={t("收起导航")} aria-label={t("收起导航")} onClick={onClose}>
             <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 5-5 5 5 5" /></svg>
@@ -178,25 +207,32 @@ function ButlerNavRow({ onNavigate }: { onNavigate?: () => void }) {
     );
   }
 
-  const mainLbl = t("主对话");
-  const butlerTitle = custom ? `${name} · ${mainLbl} (${KEY_HINT.work})` : `${mainLbl} (${KEY_HINT.work})`;
+  const deskTitle = t("{0} 主对话", name);
+  const butlerTitle = `${deskTitle} (${KEY_HINT.work})`;
+  const pendingCount = needsYou();
+  const activeCount = deskActiveCount();
   return (
-    <div class="nx-nav-butler">
+    <div class="nx-nav-butler nx-desk-entry-wrap">
       <button
         type="button"
-        class="nx-nav-item"
+        class="nx-desk-entry"
         data-nav-key="work"
         data-on={on ? "true" : undefined}
         aria-current={on ? "page" : undefined}
         title={butlerTitle}
         aria-keyshortcuts={KEY_HINT.work}
-        onClick={() => goTab("work", onNavigate)}
+        onClick={() => {
+          sidebarArchiveOpen.value = false;
+          if (sidebarScope.value === "observe") setSidebarScope("all");
+          goTab("work", onNavigate);
+        }}
       >
-        <span class="nx-nav-l">
-          <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON.work}</svg>
-          <span class="nx-nav-label">{custom ? name : mainLbl}</span>
+        <span class="nx-desk-entry-av">
+          <img src="/achai.png" alt="" width="24" height="24" aria-hidden="true" />
+          {pendingCount > 0 && <span class="nx-desk-entry-av-dot mono" aria-label={t("{0} 件待处理", pendingCount)}>{pendingCount > 99 ? "99+" : pendingCount}</span>}
         </span>
-        {custom && <span class="nx-nav-sub">{mainLbl}</span>}
+        <span class="nx-desk-entry-t">{deskTitle}</span>
+        {activeCount > 0 && <span class="nx-desk-entry-cnt mono">{t("{0} 事卡", activeCount)}</span>}
       </button>
       <button
         type="button"
@@ -215,7 +251,8 @@ function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) 
   if (tab === "work") return <ButlerNavRow onNavigate={onNavigate} />;
   const r = route.value;
   const on = r.tab === tab && !(tab === "plugins" && r.item && pinnedViews.value.some((v) => v.id === r.item));
-  const badge = tab === "today" ? needsYou() : 0;
+  // 宽栏下方已直接常驻展开「需要你」工作区；「今日」不再错挂工作待办计数
+  const badge = 0;
   return (
     <button type="button" class="nx-nav-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={`${t(LABEL[tab])} (${KEY_HINT[tab]})`} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab, onNavigate)}>
       <span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg><span class="nx-nav-label">{t(LABEL[tab])}</span></span>
@@ -254,17 +291,18 @@ function LiveDot({ slim = false }: { slim?: boolean }) {
   );
 }
 
-function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClose?: () => void }) {
+function WideSidebar({ floating = false, onClose, onCollapse }: { floating?: boolean; onClose?: () => void; onCollapse?: () => void }) {
   return (
     <nav class={floating ? "nx-rail nx-sidebar nx-sidebar-float" : "nx-rail nx-sidebar"} aria-label={t("主导航")} data-overlay={floating ? "true" : undefined}>
-      <BrandBar onClose={onClose} />
-      <div class="nx-nav">
-        {PRIMARY_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
+      <BrandBar onClose={onClose} onCollapse={onCollapse} />
+      <div class="nx-nav nx-nav-top-vert">
+        {WIDE_NAV_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
         {pinnedViews.value.map((v) => {
           const on = route.value.tab === "plugins" && route.value.item === v.id;
           return <button key={v.id} type="button" class="nx-nav-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => { onClose?.(); navigate({ tab: "plugins", item: v.id }); }}><span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d={viewIconPath(v.icon)} /></svg><span class="nx-nav-label">{t(v.name)}</span></span></button>;
         })}
       </div>
+      <ButlerNavRow onNavigate={onClose} />
       <ImportProgress />
       <SidebarMattersSlot onNavigate={onClose} />
       <div class="nx-sb-foot">
@@ -282,18 +320,18 @@ function WideSidebar({ floating = false, onClose }: { floating?: boolean; onClos
   );
 }
 
-function SlimRail({ onExpand }: { onExpand: () => void }) {
+function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle?: string }) {
   const r = route.value, badge = needsYou(), custom = assistantName() !== DEFAULT_ASSISTANT_NAME;
   const activePinned = r.tab === "plugins" && !!r.item && pinnedViews.value.some((v) => v.id === r.item);
   const slimBtn = (tab: Tab) => {
     const on = r.tab === tab && !(tab === "plugins" && activePinned);
     const lbl = tab === "work" && custom ? assistantName() : t(SHORT_LABEL[tab]);
     const fullTitle = tab === "work" && custom ? `${assistantName()} · ${t("主对话")} (${KEY_HINT[tab]})` : `${t(LABEL[tab])} (${KEY_HINT[tab]})`;
-    const tabBadge = tab === "today" ? badge : 0;
+    const tabBadge = tab === "work" ? badge : 0;
     return (
       <button key={tab} type="button" class="nx-slim-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={fullTitle} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab)}>
         <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg>
-        <span>{lbl.slice(0, 6)}</span>
+        <span>{lbl.slice(0, 8)}</span>
         {tabBadge > 0 && <span class="nx-slim-badge" aria-label={t("{0} 件需要你", tabBadge)}>{tabBadge}</span>}
       </button>
     );
@@ -301,7 +339,7 @@ function SlimRail({ onExpand }: { onExpand: () => void }) {
   return (
     <nav class="nx-rail nx-slim-rail" aria-label={t("主导航")}>
       <div class="nx-slim-top">
-        <button type="button" class="nx-slim-expand" title={t("展开完整导航")} aria-label={t("展开完整导航")} onClick={onExpand}>
+        <button type="button" class="nx-slim-expand" data-act="expand-rail" title={expandTitle || t("展开完整导航")} aria-label={expandTitle || t("展开完整导航")} onClick={onExpand}>
           <img class="nx-slim-shiba" src="/icon.svg" alt="" width="20" height="20" aria-hidden="true" />
           <svg class="nx-slim-exp-ic" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
         </button>
@@ -386,23 +424,32 @@ export function peekWorkRow(rowId: string | undefined, sidebar: boolean): boolea
 
 export function App() {
   const [railDrawer, setRailDrawer] = useState(false);
+  const [railSnap, setRailSnap] = useState(false);
+  const [winW, setWinW] = useState(() => (typeof window !== "undefined" && window.innerWidth) || 1440);
+  const shellRef = useRef<HTMLDivElement>(null);
   const railOpenRef = useRef(false);
   railOpenRef.current = railDrawer;
   useEffect(() => {
     v4ShellActive.value = true;
-    paletteHooks.openNew = openPicker; bindPaletteHotkey(); startNotify(); startUsage();
+    paletteHooks.openNew = openPicker; bindPaletteHotkey(); startNotify();
     bindA11y(); bindViewport();
-    afterFirstScreen(() => void refreshPinnedViews());
+    const syncWin = () => setWinW(window.innerWidth || 1440);
+    addEventListener("resize", syncWin);
+    afterFirstScreen(() => {
+      void refreshPinnedViews();
+      void import("./work/meters.tsx").then((m) => m.startUsage());
+    });
     bindShortcuts({
       go: (tab) => goTab(tab), goCalendar: () => navigate(TODAY_CALENDAR), back: escBack, openNew: openPicker, openSearch: () => { paletteOpen.value = true; },
       peek: peekWorkRow,
       toggleGroup: () => { if (route.value.tab === "work" || railOpenRef.current) toggleGroupMode(); },
       toggleList: () => {
         if (isPhone() && route.value.tab === "work") { toggleList(); return; }
-        if (route.value.tab !== "work") { SidebarMatters.preload(); setRailDrawer((v) => !v); }
+        if (route.value.tab === "work") { toggleRailCollapsed(); return; }
+        SidebarMatters.preload(); setRailDrawer((v) => !v);
       },
     });
-    return () => { v4ShellActive.value = false; };
+    return () => { v4ShellActive.value = false; removeEventListener("resize", syncWin); };
   }, []);
   useEffect(() => { setRailDrawer(false); }, [route.value.tab, route.value.item]);
   useEffect(() => {
@@ -414,13 +461,39 @@ export function App() {
   useEffect(() => { if (route.value.tab !== "work") firstScreenDone(); prefetchNeighbors(route.value.tab); }, [route.value.tab]);
 
   const tab = route.value.tab;
-  const wideMode = tab === "work";
+  const wideTab = tab === "work";
+  const wideMode = wideTab && !railCollapsed.value;
+  const railW = effectivePaneWidth("rail", winW);
 
   return (
-    <div class="nx-shell" data-rail={wideMode ? "wide" : "slim"}>
+    <div ref={shellRef} class="nx-shell" style={`--nx-rail-w:${railW}px`} data-rail={wideMode ? "wide" : "slim"} data-rail-snap={railSnap ? "true" : undefined}>
       <NewShortcut />
-      {wideMode ? <WideSidebar /> : <SlimRail onExpand={() => { SidebarMatters.preload(); setRailDrawer(true); }} />}
-      {!wideMode && railDrawer && (
+      {wideMode ? (
+        <>
+          <WideSidebar onCollapse={() => setRailCollapsed(true)} />
+          <RailSplitHandle
+            pane="rail"
+            side="left"
+            label={t("调整导航栏宽度")}
+            value={railW}
+            cssVar="--nx-rail-w"
+            targetRef={shellRef}
+            containerWidth={winW}
+            className="nx-split-shell"
+            onSnapCollapse={() => { setRailSnap(false); setRailCollapsed(true); }}
+            onPreview={(_, snap) => setRailSnap(snap)}
+          />
+        </>
+      ) : (
+        <SlimRail
+          expandTitle={wideTab ? t("展开侧栏（⌘1）") : t("展开完整导航")}
+          onExpand={() => {
+            if (wideTab) { setRailCollapsed(false); return; }
+            SidebarMatters.preload(); setRailDrawer(true);
+          }}
+        />
+      )}
+      {!wideTab && railDrawer && (
         <>
           <button type="button" class="nx-rail-backdrop" aria-label={t("关闭导航")} onClick={() => setRailDrawer(false)} />
           <WideSidebar floating onClose={() => setRailDrawer(false)} />
@@ -428,7 +501,7 @@ export function App() {
       )}
       <div class="nx-stage">
         {tab === "work" && <ImportProgress />}
-        {tab === "work" ? <WorkPage /> : tab === "roles" ? <RolesPage /> : tab === "notes" ? <NotesPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
+        {tab === "work" ? <WorkPage /> : tab === "roles" ? <RolesPage /> : tab === "notes" ? <LibraryPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
       </div>
       <MobileBar />
       <MobileMore />

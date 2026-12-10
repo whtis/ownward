@@ -697,7 +697,8 @@ export async function pickRoleForDispatch(choice: string | undefined, dir: strin
 export const OUTPUT_DELIVERABLE_POLICY = [
   "=== 产出物存放与格式规范 ===",
   "- 与具体代码仓库/项目直接相关的设计、方案、调研或文档：仍按原方式写入对应项目目录（或项目知识库）内的 `.md` 文件。",
-  "- 非项目类产出（通用调研报告、数据对比、复盘简报、专题分析、可视化展示等）：不要丢进 `/tmp` 或仅输出裸 Markdown 文件；默认产出为**自包含的精美 HTML**（内联 CSS/JS、适配手机与桌面端），并调用 Ownward 工具 `publish_share` 落盘到 share 目录获取分享链接（免登 `/share/link/<token>`，敏感内容设 `visibility: \"auth\"` 生成 `/share/auth/<token>`），在最终回复中直接附上该分享链接并注明可见性（「免登」或「需令牌」）。",
+  "- 非项目类产出（通用调研报告、数据对比、复盘简报、专题分析、可视化展示等）：不要丢进 `/tmp` 或仅输出裸 Markdown 文件；默认产出为**自包含的精美 HTML**（内联 CSS/JS、适配手机与桌面端），并调用 Ownward 工具 `publish_share` 落盘到 share 目录获取分享链接（默认凭码访问 `/share/code/<token>`，公开外发可设 `visibility: \"link\"` 生成 `/share/link/<token>`，仅本人可设 `visibility: \"private\"` 生成 `/share/private/<token>`），在最终回复中直接附上该分享链接并注明可见性（「凭码」「免登」或「私密」；若为凭码需附上访问码与有效期）。",
+  "- **修改已发布的 HTML 分享默认原地更新**：同一对话/任务修改已分享过的 HTML 时，调用 `publish_share` **默认携带原 `share_id`**（复用原链接、权限档位、访问码与有效访客 Cookie，系统自动归档最近 3 版快照支持回滚，可附 `change_note` 说明改动），回复时标明「已更新原链接（vN）」；**仅当用户明确要求「另出一版 / 保留旧版 / 单独新链」时**才省略 `share_id` 新建分享。记不清原 `share_id` 时先调 `list_shares({ scope: \"current\" })` 核对。",
 ].join("\n");
 
 /** 任务首条消息前面的那段角色记忆（信封格式见 role-context.ts） */

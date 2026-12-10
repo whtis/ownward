@@ -24,8 +24,133 @@ test("assistant distinguishes an empty Runner from unavailable ownership and a l
   const approval: RunnerEventRecord = {
     ...command, schemaVersion: 1, eventId: "request", sequence: 1, type: "approval-requested", approvalRequestId: "ask-a", at: new Date(now).toISOString(),
   };
-  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [approval] })).toEqual({ queued: expectedQueue, active: { commandId: "turn-a", messageId: "old", sessionId: "org", waiting: true } });
+  expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [approval] })).toEqual({
+    queued: expectedQueue,
+    active: {
+      commandId: "turn-a",
+      messageId: "old",
+      sessionId: "org",
+      waiting: true,
+      startedAt: command.createdAt,
+      lastEventAt: approval.at,
+      phase: "waiting",
+    },
+  });
   expect(projectAssistantControl({ ...projection, activeIds: new Set(["turn-a"]), events: [{ ...approval, type: "completed" }] })).toEqual({ queued: expectedQueue });
+});
+
+test("projectAssistantControl projects live tool steps, thinking phase, errors, vault-relative paths, usage, and streaming deltas", () => {
+  const payloads = new Map<string, unknown>();
+  const ev = (seq: number, type: RunnerEventRecord["type"], offsetSec: number, body?: unknown, extra: Partial<RunnerEventRecord> = {}): RunnerEventRecord => {
+    const ref = body === undefined ? undefined : `payloads/${seq}.blob`;
+    if (ref) payloads.set(ref, body);
+    return {
+      ...command,
+      schemaVersion: 1,
+      eventId: `ev-${seq}`,
+      sequence: seq,
+      type,
+      at: new Date(now - 120_000 + offsetSec * 1000).toISOString(),
+      ...(ref ? { payloadRef: ref } : {}),
+      ...extra,
+    };
+  };
+  const readPayload = (e: RunnerEventRecord) => (e.payloadRef ? payloads.get(e.payloadRef) : null);
+  const receipt = (cmdId: string, reqId: string) => ({
+    schemaVersion: 1 as const,
+    acceptedAt: new Date(now - 100_000).toISOString(),
+    commandId: cmdId,
+    kind: "approval-response" as const,
+    runId: command.runId,
+    sessionId: command.sessionId,
+    providerId: command.providerId,
+    approvalRequestId: reqId,
+  });
+
+  // 1) 工具正在执行（含同名 message-completed + approval-requested 去重，vault 路径裁剪）
+  const baseEvents: RunnerEventRecord[] = [
+    ev(1, "started", 0),
+    ev(2, "usage", 10, { scope: "request", contextTokens: 166_125, model: "gemini-4-neon" }),
+    ev(3, "message-completed", 11, { role: "assistant", thinking: ["先查角色"], tools: [{ id: "t1", name: "mcp__ownward__list_roles", input: {} }] }),
+    ev(4, "approval-requested", 11, { kind: "tool", toolName: "mcp__ownward__list_roles", input: {} }, { approvalRequestId: "r1" }),
+    ev(1, "completed", 12, undefined, { commandId: "appr-1" }),
+    ev(5, "message-completed", 12, { role: "tool-result", results: [{ name: "mcp__ownward__list_roles", content: "{}" }] }),
+    ev(6, "message-completed", 30, {
+      role: "assistant",
+      tools: [{ id: "t2", name: "Read", input: { file_path: "/vault/work-log/private/roles/domain-toolchain/README.md" } }],
+    }),
+  ];
+  const toolPhase = projectAssistantControl({
+    commands: [command],
+    queued: [],
+    activeIds: new Set(["turn-a"]),
+    events: baseEvents,
+    receipts: [receipt("appr-1", "r1")],
+    now,
+    readPayload,
+    vaultRoot: "/vault/work-log",
+    meta: { effort: "xhigh" },
+  });
+  expect(toolPhase.active).toMatchObject({
+    waiting: false,
+    phase: "tool",
+    currentTool: { tool: "Read", detail: "private/roles/domain-toolchain/README.md" },
+    stepCount: 2,
+    model: "gemini-4-neon",
+    effort: "xhigh",
+    contextTokens: 166_125,
+    startedAt: baseEvents[0]!.at,
+    lastEventAt: baseEvents[6]!.at,
+  });
+  expect(toolPhase.active?.recentSteps?.map((s) => [s.tool, s.detail ?? ""])).toEqual([
+    ["list_roles", ""],
+    ["Read", "private/roles/domain-toolchain/README.md"],
+  ]);
+
+  // 2) 工具报错后回到深度思考，错误计数保留（规则 12：失败不折没）
+  const errEvents = [
+    ...baseEvents,
+    ev(7, "message-completed", 31, { role: "tool", error: true, content: ["file does not exist"] }),
+  ];
+  const thinkingPhase = projectAssistantControl({
+    commands: [command],
+    queued: [],
+    activeIds: new Set(["turn-a"]),
+    events: errEvents,
+    receipts: [receipt("appr-1", "r1")],
+    now,
+    readPayload,
+    vaultRoot: "/vault/work-log",
+  });
+  expect(thinkingPhase.active).toMatchObject({
+    phase: "thinking",
+    stepCount: 2,
+    errorCount: 1,
+    lastEventAt: errEvents[7]!.at,
+  });
+  expect(thinkingPhase.active?.currentTool).toBeUndefined();
+  expect(thinkingPhase.active?.recentSteps?.[1]?.error).toBe(true);
+
+  // 3) 流式 delta 到达后切到 responding 并透出最新片段
+  const deltaEvents = [
+    ...errEvents,
+    ev(8, "delta", 55, { text: "已交给 本机与工具链" }),
+    ev(9, "delta", 56, { text: "（任务 20261208-69df）处理" }),
+  ];
+  const respPhase = projectAssistantControl({
+    commands: [command],
+    queued: [],
+    activeIds: new Set(["turn-a"]),
+    events: deltaEvents,
+    receipts: [receipt("appr-1", "r1")],
+    now,
+    readPayload,
+    vaultRoot: "/vault/work-log",
+  });
+  expect(respPhase.active).toMatchObject({
+    phase: "responding",
+    partial: "已交给 本机与工具链（任务 20261208-69df）处理",
+  });
 });
 
 test("an unsent reply is still pending while a rejected queue batch awaits restoration", async () => {

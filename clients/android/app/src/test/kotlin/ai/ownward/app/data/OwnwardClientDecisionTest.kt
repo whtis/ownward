@@ -87,6 +87,32 @@ class OwnwardClientDecisionTest {
         assertEquals("/api/work/items/20261104-6jsh%232", server.takeRequest().path)
     }
 
+    @Test fun workItemsUnreadAndSeenAll() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"marked":["t1","t2#1"],"missing":[]}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"marked":["t1"],"preservedActionCount":2}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"marked":["a1"],"preservedActionCount":0}"""))
+        assertTrue(client.workItemsUnread(listOf("t1", "t2#1")).ok)
+        server.takeRequest().let {
+            assertEquals("POST", it.method)
+            assertEquals("/api/work/items/unread", it.path)
+            assertEquals("""{"ids":["t1","t2#1"]}""", it.body.readUtf8())
+        }
+        val res1 = client.workItemsSeenAll()
+        assertEquals(listOf("t1"), res1.marked)
+        assertEquals(2, res1.preservedActionCount)
+        server.takeRequest().let {
+            assertEquals("POST", it.method)
+            assertEquals("/api/work/items/seen-all", it.path)
+            assertEquals("{}", it.body.readUtf8())
+        }
+        val res2 = client.workItemsSeenAll(listOf("a1"), includeAutomated = true)
+        assertEquals(listOf("a1"), res2.marked)
+        server.takeRequest().let {
+            assertEquals("/api/work/items/seen-all", it.path)
+            assertEquals("""{"ids":["a1"],"includeAutomated":true}""", it.body.readUtf8())
+        }
+    }
+
     @Test fun pathSegEncodesSpacesAsPercent20() {
         assertTrue(pathSeg("a b:c#d").let { it == "a%20b%3Ac%23d" })
     }

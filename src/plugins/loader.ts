@@ -124,6 +124,11 @@ export interface PluginNotifyInput {
   detail?: string;
   context?: string[];
   link?: string;
+  route?: string;
+  taskId?: string;
+  sessionId?: string;
+  threadId?: string;
+  roomId?: string;
 }
 
 export interface PluginRuntime {
@@ -500,7 +505,7 @@ function createPluginRuntime(manifest: PluginManifest, pluginDir: string): Plugi
       context,
       actions: [{ text: buttonText, url: taskLink(taskId), primary: true }],
     }),
-    notify: async ({ key, level = "fyi", text, detail, context, link }) => {
+    notify: async ({ key, level = "fyi", text, detail, context, link, route, taskId, sessionId, threadId, roomId }) => {
       if (cfg.prerelease?.enabled === true) return false;
       if (!text?.trim()) return false;
       if (!allowPluginNotify(manifest.id)) {
@@ -514,6 +519,11 @@ function createPluginRuntime(manifest: PluginManifest, pluginDir: string): Plugi
         detail,
         context,
         link,
+        route,
+        taskId,
+        sessionId,
+        threadId,
+        roomId,
       });
     },
   };
@@ -892,6 +902,11 @@ export async function runPluginMonitorsOnce(opts: { root?: string; nowMs?: numbe
             detail: typeof a.detail === "string" ? a.detail : typeof a.body === "string" ? a.body : undefined,
             context: Array.isArray(a.context) ? a.context.filter((x: unknown): x is string => typeof x === "string") : undefined,
             link: typeof a.link === "string" ? a.link : undefined,
+            route: typeof a.route === "string" ? a.route : undefined,
+            taskId: typeof a.taskId === "string" ? a.taskId : undefined,
+            sessionId: typeof a.sessionId === "string" ? a.sessionId : undefined,
+            threadId: typeof a.threadId === "string" ? a.threadId : undefined,
+            roomId: typeof a.roomId === "string" ? a.roomId : undefined,
           });
           sent++;
         }
@@ -1128,8 +1143,22 @@ function escapeHtml(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
+function oauthCallbackOrigin(url: URL, appId: string): string {
+  if (url.hostname === "127.0.0.1") return `http://localhost:${url.port || cfg.dashboard?.port || 4517}`;
+  if (url.protocol === "https:" || url.hostname === "localhost" || url.hostname === "[::1]") return url.origin;
+
+  // TLS 在反代终结。回调只能升级到已配置的同主机工作台，保留非默认端口。
+  const workbench = URL.parse(cfg.notify?.workbenchUrl || "");
+  if (workbench?.protocol === "https:" && !workbench.username && !workbench.password
+    && workbench.pathname === "/" && !workbench.search && !workbench.hash
+    && workbench.origin === new URL(`https://${url.host}`).origin) return workbench.origin;
+
+  if (appId === "ibkr") throw new Error("IBKR 远程授权需要 HTTPS。请将 notify.workbenchUrl 设为当前工作台的 HTTPS 根地址，或在主机上从 localhost 发起授权。");
+  return url.origin;
+}
+
 function renderOAuthCallbackHtml(result: { ok: boolean; appId?: string; appName?: string; message: string }): string {
-  const payload = JSON.stringify({ type: "ownward-oauth-complete", ok: result.ok, appId: result.appId || "", message: result.message });
+  const payload = JSON.stringify({ type: "ownward-oauth-complete", ok: result.ok, appId: result.appId || "", message: result.message }).replaceAll("<", "\\u003c");
   const statusColor = result.ok ? "#1A7F4E" : "#C73342";
   const title = result.ok ? "连接成功" : "连接未完成";
   return `<!doctype html>
@@ -1317,13 +1346,8 @@ export async function routePlugins(
       if (!appId) {
         return new Response(JSON.stringify({ ok: false, msg: "缺少 appId" }), { status: 400, headers: { "Content-Type": "application/json" } });
       }
-      // OAuth loopback 规范优先使用 http://localhost:<port>（与当前页面同源则沿用当前 origin）
-      const reqOrigin = `${url.protocol}//${url.host}`;
-      const callbackOrigin = url.hostname === "127.0.0.1"
-        ? `http://localhost:${url.port || (cfg.dashboard?.port || 4517)}`
-        : reqOrigin;
       const started = await beginMcpOAuthFlow(appId, {
-        callbackOrigin,
+        callbackOrigin: oauthCallbackOrigin(url, appId),
         ...(typeof body.clientId === "string" && body.clientId.trim() ? { clientId: body.clientId.trim() } : {}),
         ...(typeof body.clientSecret === "string" && body.clientSecret.trim() ? { clientSecret: body.clientSecret.trim() } : {}),
         dataRoot,

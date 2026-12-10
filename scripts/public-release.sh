@@ -15,6 +15,7 @@ Options:
   --target <path>        Local checkout of whtis/ownward (on branch main)
   -n, --notes <text>     Release notes written to annotated Git tags (defaults to CHANGELOG section in CI)
   --message <text>       Commit message forwarded to scripts/export-public.sh
+  --co-author <ident>    Co-authored-by trailer ("Name <email>", repeatable; forwarded to export-public.sh)
   --with-android         Also create & push android-v<version>+<versionCode> tag
   --allow-same-version   Allow re-exporting without bumping X.Y.Z (forwarded to export-public.sh)
   --no-push              Export & tag locally in target repo without pushing commits or tags
@@ -26,6 +27,7 @@ EOF
 TARGET=""
 NOTES=""
 MESSAGE=""
+CO_AUTHORS=()
 WITH_ANDROID=0
 ALLOW_SAME_VERSION=0
 PUSH=1
@@ -33,9 +35,10 @@ DRY_RUN=0
 
 while (($#)); do
   case "$1" in
-    --target) TARGET=${2:-}; shift 2 ;;
-    -n|--notes) NOTES=${2:-}; shift 2 ;;
-    --message) MESSAGE=${2:-}; shift 2 ;;
+    --target) [ $# -ge 2 ] || { echo "--target requires a value." >&2; usage >&2; exit 64; }; TARGET=$2; shift 2 ;;
+    -n|--notes) [ $# -ge 2 ] || { echo "$1 requires a value." >&2; usage >&2; exit 64; }; NOTES=$2; shift 2 ;;
+    --message) [ $# -ge 2 ] || { echo "--message requires a value." >&2; usage >&2; exit 64; }; MESSAGE=$2; shift 2 ;;
+    --co-author) [ $# -ge 2 ] || { echo "--co-author requires a value." >&2; usage >&2; exit 64; }; CO_AUTHORS+=("$2"); shift 2 ;;
     --with-android) WITH_ANDROID=1; shift ;;
     --allow-same-version) ALLOW_SAME_VERSION=1; shift ;;
     --no-push) PUSH=0; shift ;;
@@ -61,6 +64,11 @@ ANDROID_TAG="android-v${VERSION}+${BUILD}"
 export_args=(--target "$TARGET")
 [ "$ALLOW_SAME_VERSION" -eq 1 ] && export_args+=(--allow-same-version)
 [ -n "$MESSAGE" ] && export_args+=(--message "$MESSAGE")
+if [ "${#CO_AUTHORS[@]}" -gt 0 ]; then
+  for co_author in "${CO_AUTHORS[@]}"; do
+    export_args+=(--co-author "$co_author")
+  done
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "== Dry run: export check & planned tags"

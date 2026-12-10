@@ -43,7 +43,7 @@ struct TopicCardView: View {
     }
 
     private var workerDigest: String {
-        let masterName = masterCard?.who.roleName.isEmpty == false ? masterCard!.who.roleName : tr("操盘角色", "Lead role")
+        let masterName = masterCard?.who.roleName.isEmpty == false ? masterCard!.who.roleName : tr("统筹角色", "Lead role")
         if topic.workerTaskIds.isEmpty {
             switch topic.status {
             case "verifying": return tr("\(masterName) 核验中", "\(masterName) verifying")
@@ -123,7 +123,7 @@ struct TopicCardView: View {
                     .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.s))
                 }
                 if !topic.masterTaskId.isEmpty {
-                    topicTaskRow(id: topic.masterTaskId, fallback: tr("统筹主会话", "Master session"), receipt: nil)
+                    topicTaskRow(id: topic.masterTaskId, fallback: tr("统筹主会话", "Lead session"), receipt: nil)
                 }
                 ForEach(topic.workerTaskIds, id: \.self) { wid in
                     let rec = topic.verifications.last(where: { $0.taskId == wid })

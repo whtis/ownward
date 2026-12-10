@@ -108,13 +108,14 @@ struct SourcesView: View {
     let client: OwnwardClient
     let openChat: (LarkChat) -> Void
     var openObserve: (_ ccId: String?, _ taskId: String?) -> Void = { _, _ in }
+    var openRoute: (Route) -> Void = { _ in }
     @State private var tab: SourcesTab = .feed
     @State private var feed: FeedStore
     @State private var lark: LarkStore
     @State private var ext: ExternalSessionStore
 
-    init(client: OwnwardClient, openChat: @escaping (LarkChat) -> Void, openObserve: @escaping (_ ccId: String?, _ taskId: String?) -> Void = { _, _ in }) {
-        self.client = client; self.openChat = openChat; self.openObserve = openObserve
+    init(client: OwnwardClient, openChat: @escaping (LarkChat) -> Void, openObserve: @escaping (_ ccId: String?, _ taskId: String?) -> Void = { _, _ in }, openRoute: @escaping (Route) -> Void = { _ in }) {
+        self.client = client; self.openChat = openChat; self.openObserve = openObserve; self.openRoute = openRoute
         _feed = State(initialValue: FeedStore(client: client))
         _lark = State(initialValue: LarkStore(client: client))
         _ext = State(initialValue: ExternalSessionStore(client: client))
@@ -170,7 +171,7 @@ struct SourcesView: View {
             if let err = feed.error {
                 Text(tr("通知流没加载出来：\(err)", "Feed didn't load: \(err)")).font(.owBodyS).foregroundStyle(OW.warn).listRowBackground(Color.clear)
             }
-            ForEach(list, id: \.self) { e in FeedEntryRow(entry: e, now: now, timezone: feed.timezone) }
+            ForEach(list, id: \.self) { e in FeedEntryRow(entry: e, now: now, timezone: feed.timezone, openRoute: openRoute) }
             if feed.loaded && list.isEmpty && feed.error == nil {
                 Text(feed.entries.isEmpty ? tr("还没有事件", "No events yet") : tr("没有符合筛选的事件", "No events match the filter")).caption().listRowBackground(Color.clear)
             }
@@ -339,6 +340,7 @@ private struct FeedEntryRow: View {
     let entry: FeedEntry
     let now: Date
     let timezone: String?
+    var openRoute: (Route) -> Void = { _ in }
     @State private var open = false
     @Environment(\.openURL) private var openURL
 
@@ -356,7 +358,8 @@ private struct FeedEntryRow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            if let s = e.link, s.hasPrefix("http"), let u = URL(string: s) { openURL(u) }
+            if let r = feedEntryRoute(e) { Haptics.tap(); openRoute(r) }
+            else if let s = e.link, s.hasPrefix("http"), let u = URL(string: s) { openURL(u) }
             else if e.detail?.isEmpty == false { withOWAnimation(.snappy) { open.toggle() } }
         }
         .listRowBackground(Color.clear)

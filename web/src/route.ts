@@ -25,7 +25,11 @@ export type Route = { tab: Tab; item: string | null; /** @deprecated 永远是 n
   /** 设置页要定位的那一项（JSON Pointer）；可省 = null，免得每个手写的 Route 字面量都要补 */
   field?: string | null; todayView?: "calendar" | null; date?: string | null; calendarView?: "week" | "month" | "list" | null;
   /** 今日页自动弹出的报告草稿标识（`<jobId>:<YYYY-MM-DD>`） */
-  draft?: string | null };
+  draft?: string | null;
+  /** 资料库子页签（仅 shares 时显式写入；缺省为 notes） */
+  libraryTab?: "notes" | "shares" | null;
+  /** 资料库 → 分享选中的分享 ID（/library?tab=shares&id=<id>） */
+  shareId?: string | null };
 
 export const TODAY_CALENDAR = { tab: "today", todayView: "calendar" } as const;
 
@@ -46,16 +50,36 @@ function drawerOf(drawer: string | null, view: string | null): DrawerState {
   return null;
 }
 
-export function parseRoute(search: string): Route {
+export function parseRoute(search: string, pathname = "/"): Route {
   const q = new URLSearchParams(search);
   const tab = q.get("tab");
+  const normPath = pathname.replace(/\/+$/, "") || "/";
+  const isLibraryPath = normPath === "/library" || normPath === "/notes";
   if (tab === "sources") return parseRoute("?tab=plugins&item=sources");
   if (tab === "portfolio") return parseRoute("?tab=plugins&item=portfolio");
   if (tab === "insights") return parseRoute("?tab=plugins&item=insights");
-  const item = (q.get("item") || "").trim();
+  const rawItem = (q.get("item") || q.get("session") || "").trim();
+  const threadId = (q.get("threadId") || "").trim();
+  const roomId = (q.get("roomId") || "").trim();
+  const item = rawItem && rawItem !== "assistant"
+    ? rawItem
+    : roomId
+      ? `room:${roomId}`
+      : threadId
+        ? `as:${threadId}`
+        : rawItem;
   const turnRaw = q.get("turn");
   const turn = turnRaw !== null && /^\d{1,7}$/.test(turnRaw) ? Number(turnRaw) : null;
-  const tabV: Tab = tab === "calendar" ? "today" : isTab(tab) ? tab : DEFAULT_TAB;
+  const isShares = tab === "shares" || (tab === "library" && q.get("sub") === "shares");
+  const tabV: Tab = tab === "calendar"
+    ? "today"
+    : (isShares || tab === "library")
+      ? "notes"
+      : isTab(tab)
+        ? tab
+        : isLibraryPath
+          ? "notes"
+          : DEFAULT_TAB;
   const calendar = tabV === "today" && (tab === "calendar" || q.get("todayView") === "calendar");
   if (tabV === "work" && item === "assistant-today") return parseRoute("?tab=today");
   if (tabV === "work" && item === "work-library") {
@@ -68,7 +92,9 @@ export function parseRoute(search: string): Route {
   }
   // path 是 vault 相对路径：去掉开头的 /、拒绝 .. 段（服务端还会再校验一遍，这里只是不把明显的坏值放进 signal）
   const pathRaw = (q.get("path") || "").trim().replace(/^\/+/, "");
-  const path = tabV === "notes" && pathRaw && !pathRaw.split("/").includes("..") ? pathRaw.slice(0, 500) : null;
+  const path = tabV === "notes" && !isShares && pathRaw && !pathRaw.split("/").includes("..") ? pathRaw.slice(0, 500) : null;
+  const shareIdRaw = (q.get("id") || "").trim();
+  const shareId = tabV === "notes" && isShares && /^[A-Za-z0-9_-]{1,128}$/.test(shareIdRaw) ? shareIdRaw : null;
   const vetRaw = (q.get("vet") || "").trim();
   const vet = tabV === "work" && /^[\w.:-]{1,80}$/.test(vetRaw) ? vetRaw : null;
   // field 是 JSON Pointer：/ 开头、不带空白 / 引号 / 尖括号（它会进 CSS 属性选择器）
@@ -80,7 +106,7 @@ export function parseRoute(search: string): Route {
   const d = tabV === "work" && item ? drawerOf(q.get("drawer"), q.get("view")) : null;
   return {
     tab: tabV,
-    item: item && (tabV !== "today" || calendar) ? item.slice(0, 200) : null,
+    item: item && (tabV !== "today" || calendar) && !isShares ? item.slice(0, 200) : null,
     view: null,
     drawer: d,
     // turn = 过程看的是哪一轮（段首消息在全量里的下标）；只有面板过程页开着时才有意义
@@ -89,6 +115,7 @@ export function parseRoute(search: string): Route {
     vet,
     field,
     ...(draft ? { draft } : {}),
+    ...(isShares ? { libraryTab: "shares" as const, shareId } : {}),
     ...(calendar ? { todayView: "calendar" as const, date: /^\d{4}-\d{2}-\d{2}$/.test(q.get("date") || "") && !Number.isNaN(Date.parse(q.get("date")!)) && new Date(q.get("date")!).toISOString().slice(0, 10) === q.get("date") ? q.get("date") : null,
     calendarView: q.get("calendarView") === "month" ? "month" as const : q.get("calendarView") === "list" ? "list" as const : null } : {}),
   };
@@ -96,6 +123,11 @@ export function parseRoute(search: string): Route {
 
 export function routeToSearch(r: Route): string {
   const q = new URLSearchParams();
+  if (r.tab === "notes" && r.libraryTab === "shares") {
+    q.set("tab", "shares");
+    if (r.shareId) q.set("id", r.shareId);
+    return `?${q.toString()}`;
+  }
   q.set("tab", r.tab);
   if (r.item) {
     q.set("item", r.item);
@@ -110,6 +142,18 @@ export function routeToSearch(r: Route): string {
   if (r.calendarView) q.set("calendarView", r.calendarView);
   if (r.draft) q.set("draft", r.draft);
   return `?${q.toString()}`;
+}
+
+/** 规范化地址路径：资料库（notes / shares）固定使用 /library，其他 tab 回到 /（保留非资料库的特殊测试前缀如 /next/）。 */
+export function routeToPathname(r: Route, currentPathname = "/"): string {
+  if (r.tab === "notes") return "/library";
+  const norm = currentPathname.replace(/\/+$/, "") || "/";
+  if (norm === "/library" || norm === "/notes") return "/";
+  return currentPathname || "/";
+}
+
+export function routeToUrl(r: Route, currentPathname = "/"): string {
+  return routeToPathname(r, currentPathname) + routeToSearch(r);
 }
 
 /** 面板此刻开在哪页：地址说了算（某一页 / off）；没说就按默认规则——视口够宽（≥ 1440）且选中一件事时开过程页，否则关 */
@@ -127,7 +171,7 @@ export function adjacentTabs(tab: Tab): Tab[] {
 }
 
 export function sameRoute(a: Route, b: Route): boolean {
-  return a.tab === b.tab && a.item === b.item && a.drawer === b.drawer && a.turn === b.turn && a.path === b.path && a.vet === b.vet && (a.field ?? null) === (b.field ?? null) && (a.todayView ?? null) === (b.todayView ?? null) && (a.date ?? null) === (b.date ?? null) && (a.calendarView ?? null) === (b.calendarView ?? null) && (a.draft ?? null) === (b.draft ?? null);
+  return a.tab === b.tab && a.item === b.item && a.drawer === b.drawer && a.turn === b.turn && a.path === b.path && a.vet === b.vet && (a.field ?? null) === (b.field ?? null) && (a.todayView ?? null) === (b.todayView ?? null) && (a.date ?? null) === (b.date ?? null) && (a.calendarView ?? null) === (b.calendarView ?? null) && (a.draft ?? null) === (b.draft ?? null) && (a.libraryTab ?? null) === (b.libraryTab ?? null) && (a.shareId ?? null) === (b.shareId ?? null);
 }
 
 /** 合并一次跳转：未给的字段沿用当前值；换 tab 时清掉 item 及其附属；换了一件事时 turn 归零（面板开合 / 哪一页跟人走，保留）。
@@ -135,10 +179,20 @@ export function sameRoute(a: Route, b: Route): boolean {
 export function mergeRoute(cur: Route, next: Partial<Route>): Route {
   const tabChanged = next.tab !== undefined && next.tab !== cur.tab;
   const todayViewChanged = next.todayView !== undefined && next.todayView !== (cur.todayView ?? null);
+  const inferredLibTab = next.libraryTab !== undefined
+    ? next.libraryTab
+    : next.shareId !== undefined && next.shareId !== null
+      ? "shares"
+      : next.path !== undefined && next.path !== null
+        ? "notes"
+        : tabChanged
+          ? null
+          : cur.libraryTab ?? null;
+  const libTabChanged = (inferredLibTab === "shares") !== (cur.libraryTab === "shares");
   const reset = tabChanged || todayViewChanged;
-  const item = next.item !== undefined ? next.item : reset ? null : cur.item;
+  const item = next.item !== undefined ? next.item : reset || libTabChanged ? null : cur.item;
   const itemChanged = item !== cur.item;
-  const keep = <K extends "turn" | "path" | "vet" | "field" | "todayView" | "date" | "calendarView" | "draft">(k: K, reset: boolean): Route[K] => (next[k] !== undefined ? next[k]! : reset ? null : cur[k] ?? null) as Route[K];
+  const keep = <K extends "turn" | "path" | "vet" | "field" | "todayView" | "date" | "calendarView" | "draft" | "shareId">(k: K, resetFlag: boolean): Route[K] => (next[k] !== undefined ? next[k]! : resetFlag ? null : cur[k] ?? null) as Route[K];
   const drawer: DrawerState = next.drawer !== undefined ? next.drawer : next.view === "process" ? "process" : tabChanged ? null : cur.drawer;
   const merged: Route = {
     tab: next.tab ?? cur.tab,
@@ -146,7 +200,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
     view: null,
     drawer,
     turn: keep("turn", tabChanged || itemChanged),
-    path: keep("path", tabChanged),
+    path: keep("path", tabChanged || libTabChanged),
     vet: keep("vet", tabChanged),
     // 换一节（或换 tab）不带着上一节的定位
     field: keep("field", tabChanged || itemChanged),
@@ -154,6 +208,8 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
     date: keep("date", reset),
     calendarView: keep("calendarView", reset),
     draft: keep("draft", reset),
+    libraryTab: inferredLibTab === "shares" ? "shares" : null,
+    shareId: keep("shareId", tabChanged || libTabChanged),
   };
   // 过一遍 parse，保证 signal 里永远是规范化后的值（drawer 无 item 会被丢掉）
   return parseRoute(routeToSearch(merged));
@@ -163,7 +219,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
  *  回去就是 history.go(-depth)，地址、面板、定位都还原；via = 来处的名字（头部「‹ 主助手」）。刷新 / 直接打开的地址没有来处 */
 export type Whence = { from: Route; depth: number; via: string };
 
-const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: "角色", notes: "笔记", plugins: "插件", settings: "设置" };
+const PLACE: Record<Tab, string> = { work: "收件箱", today: "今日", roles: "角色", notes: "资料库", plugins: "插件", settings: "设置" };
 const PANE_PLACE: Record<string, string> = { assistant: "主助手", cc: "旁观", roles: "角色", dir: "新建", draft: "新建", pr: "PR", today: "今日", "role-chat": "角色会话" };
 /** 一个地址叫什么（来处的名字）：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名 */
 export function placeOf(r: Route): string {

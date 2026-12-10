@@ -18,10 +18,14 @@ describe("steps / outcomeOf", () => {
     expect(steps([{ stage: "plan", label: "方案", state: "done" }, { stage: "test", label: "自测", state: "running" }, { stage: "review", label: "评审", state: "skipped" }, { stage: "ship", label: "交付", state: "pending" }, { stage: "release", label: "上线", state: "waiting" }]))
       .toEqual([{ glyph: "done", label: "方案" }, { glyph: "run", label: "自测" }, { glyph: "todo", label: "PR" }, { glyph: "wait", label: "上线" }]);
   });
-  test("看退出码和出错数", () => {
+  test("看退出码、轮次终态和出错数", () => {
     expect(outcomeOf({ status: "exited", exitCode: 1, hasConclusion: false, latestErrors: 0 })).toEqual({ glyph: "bad", text: "失败：退出码 1" });
     expect(outcomeOf({ hasConclusion: false, latestErrors: 2 }).glyph).toBe("bad");
     expect(outcomeOf({ hasConclusion: true, latestErrors: 2 })).toEqual({ glyph: "ok", text: "已答" });
+    expect(outcomeOf({ hasConclusion: false, latestErrors: 0, turnEndType: "failed" })).toEqual({ glyph: "bad", text: "失败：本轮异常退出" });
+    expect(outcomeOf({ hasConclusion: false, latestErrors: 0, turnEndType: "unknown-outcome" })).toEqual({ glyph: "wait", text: "结果待核实" });
+    expect(outcomeOf({ hasConclusion: false, latestErrors: 0, turnEndType: "interrupted" })).toEqual({ glyph: "wait", text: "已中断" });
+    expect(outcomeOf({ hasConclusion: false, latestErrors: 3, systemErrors: 0, failedVerifies: 0, turnEndType: "completed" })).toEqual({ glyph: "ok", text: "已答" });
   });
 });
 

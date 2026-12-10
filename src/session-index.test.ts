@@ -67,9 +67,20 @@ describe("SessionIndexStore", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("summarizeMessages 与侧栏口径一致：末句取最后一条有字的 user/assistant，用户消息加「我：」", () => {
+  test("summarizeMessages 与侧栏口径一致：末句取最后一条有字的 user/assistant，用户消息加「我：」；自动压缩系统分隔线不推进 lastAt 也不计 userMsgs", () => {
     expect(summarizeMessages([{ role: "user", text: "问", ts: "2026-09-13T00:00:00.000Z" }, { role: "assistant", text: "答", ts: "2026-09-13T00:00:01.000Z" }, { role: "tool", name: "Bash", text: "ls", ts: "" }]))
       .toEqual({ msgs: 3, userMsgs: 1, lastText: "答", lastRole: "assistant", lastAt: Date.parse("2026-09-13T00:00:01.000Z") });
+    expect(summarizeMessages([
+      { role: "user", text: "盘点置顶与需要我", ts: "2026-12-08T02:52:44.000Z" },
+      { role: "assistant", text: "方案已给出", ts: "2026-12-08T03:00:27.607Z" },
+      { role: "system", name: "compact", text: "系统已自动压缩上下文", ts: "2026-12-08T03:01:06.287Z" },
+    ])).toEqual({
+      msgs: 3,
+      userMsgs: 1,
+      lastText: "方案已给出",
+      lastRole: "assistant",
+      lastAt: Date.parse("2026-12-08T03:00:27.607Z"),
+    });
     expect(summarizeMessages([{ role: "user", text: "  追问 ", ts: "" }]).lastText).toBe("我：追问");
   });
 
@@ -244,6 +255,72 @@ describe("session index sweep（子进程：DATA 来自 OWNWARD_DATA_ROOT）", (
       expect(r.skippedUpdated).toBe(0);
       expect(r.forcedCodex).toBe(1);
       expect(r.lastText).toBe("迟来的 rollout 正文");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+
+  test("历史 legacy 会话已退出（如 exitCode 130）但 .session.json 残留 turn=running：增量扫描凭 legacy:v2 签名自动自愈，不再卡进行中或阻断归档", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-index-legacy-130-")), data = join(root, "data"), cwd = join(root, "project");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true });
+      const startedAt = "2026-12-10T01:00:00.000Z", endedAt = "2026-12-10T02:00:00.000Z";
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "legacy-130", project: "cockpit", cwd, task: "重构支持多用户自定义", title: "重构支持多用户自定义", mode: "claude-bg", engine: true, startedAt, endedAt, status: "exited", exitCode: 130 },
+      ]));
+      writeFileSync(join(data, "tasks/legacy-130.session.json"), JSON.stringify({
+        toolSessionId: "legacy-130-ref",
+        turn: "running",
+        pending: [{ toolName: "Bash", brief: "stale" }],
+        messages: [
+          { role: "user", text: "重构支持多用户自定义", ts: startedAt },
+          { role: "assistant", text: "继续迁移路径调用点。先把要改的文件读出来：", ts: endedAt },
+        ],
+        lastActivityAt: Date.parse(endedAt),
+      }));
+      const script = `
+        import { statSync } from "fs";
+        import { join } from "path";
+        import { sweepSessionIndex, sessionIndex, normalizeLegacySessionState } from ${JSON.stringify(join(import.meta.dir, "session-index.ts"))};
+        import { projectWorkItems } from ${JSON.stringify(join(import.meta.dir, "work-items.ts"))};
+        const data = ${JSON.stringify(data)};
+        const st = statSync(join(data, "tasks/legacy-130.session.json"));
+        // 预先写入旧版签名（legacy:<size>:<mtime>）+ 残留 turn=running 的脏索引行，验证无需 force/重建库即可自动自愈
+        sessionIndex(data).upsert({
+          key: "legacy:legacy-130", kind: "legacy", sessionId: "legacy-130", taskId: "legacy-130", providerId: "claude",
+          signature: "legacy:" + st.size + ":" + st.mtimeMs, source: join(data, "tasks/legacy-130.session.json"),
+          msgs: 2, userMsgs: 1, lastText: "继续迁移路径调用点。", lastRole: "assistant", lastAt: Date.parse(${JSON.stringify(endedAt)}),
+          turn: "running", pending: [{ toolName: "Bash", brief: "stale" }],
+        }, []);
+        const report = await sweepSessionIndex({ dataRoot: data, maxAgeMs: 0 });
+        const healedRow = sessionIndex(data).get("legacy:legacy-130");
+        const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        const get = async (path) => { const u = new URL("http://localhost" + path); return await (await handleWorkbench(new Request(u), u)).json(); };
+        const post = async (path, body) => { const u = new URL("http://localhost" + path); return await (await handleWorkbench(new Request(u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), u)).json(); };
+        const recent = await get("/api/dev/recent");
+        const projected = projectWorkItems(recent, null, null, { since: 0, seen: {} }, Date.parse("2026-12-10T03:00:00.000Z"));
+        const archiveRes = await post("/api/sessions/archive", { id: "legacy-130" });
+        const recentAfter = await get("/api/dev/recent");
+        const archivedAfter = await get("/api/dev/recent?archived=1");
+        const normActive = normalizeLegacySessionState({ status: "running" }, { turn: "running", pending: [{ toolName: "Bash" }] });
+        console.log(JSON.stringify({ report, healedRow, recent, projected, archiveRes, recentAfter, archivedAfter, normActive }));
+      `;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const r = JSON.parse(out.trim().split("\n").at(-1)!);
+      expect(r.report.legacy).toBe(1);
+      expect(r.healedRow).toMatchObject({ turn: "idle", pending: [] });
+      expect(r.healedRow.signature.startsWith("legacy:v2:")).toBeTrue();
+      expect(r.recent[0]).toMatchObject({ id: "legacy-130", status: "exited", exitCode: 130, runnerState: { turn: "idle", pending: [] } });
+      expect(r.projected[0]).toMatchObject({
+        id: "legacy-130",
+        column: "needs-you",
+        failed: true,
+        nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "failed" }],
+      });
+      expect(r.archiveRes.ok).toBeTrue();
+      expect(r.recentAfter).toEqual([]);
+      expect(r.archivedAfter.map((x: any) => x.id)).toEqual(["legacy-130"]);
+      expect(r.normActive).toEqual({ turn: "running", pending: [{ toolName: "Bash", brief: undefined }] });
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 30_000);
 });

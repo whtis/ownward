@@ -4,6 +4,8 @@ import ai.ownward.app.data.AgentState
 import ai.ownward.app.data.DevMsg
 import ai.ownward.app.data.PlanStep
 import ai.ownward.app.data.QueuedView
+import ai.ownward.app.data.ToolVerify
+import ai.ownward.app.data.TurnEnd
 import ai.ownward.app.data.WorkItemDetailLite
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -19,6 +21,32 @@ data class Segment(
     val thinking: Int,
     val errors: Int,
     val running: Boolean,
+    val toolCalls: Int = tools,
+    val hasCallIds: Boolean = false,
+    val systemErrors: Int = 0,
+    val toolErrors: Int = errors,
+)
+
+data class SegmentEditsResult(
+    val paths: List<String>,
+    val proven: Boolean,
+)
+
+data class SegmentVerification(
+    val label: String,
+    val scope: String,
+    val ok: Boolean?,
+)
+
+data class TurnAlert(
+    val tone: String, // bad | warn | muted
+    val kind: String, // failed | unknown | interrupted | verify_failed
+    val label: String,
+)
+
+data class VerifySummary(
+    val text: String,
+    val tone: String, // ok | bad | none
 )
 
 data class SegmentSummary(
@@ -28,6 +56,12 @@ data class SegmentSummary(
     val durationMs: Long,
     val errors: Int,
     val processCount: Int,
+    val toolCalls: Int = tools,
+    val hasCallIds: Boolean = false,
+    val editsProven: Boolean = false,
+    val systemErrors: Int = 0,
+    val toolErrors: Int = errors,
+    val verifications: List<SegmentVerification> = emptyList(),
 )
 
 private val SPLIT_BG_DONE_RE = Regex("后台任务 \\S+ → (completed|success|succeeded|done)(?![A-Za-z0-9_-])")
@@ -42,12 +76,18 @@ private class BuildingSegment(val start: Int) {
     val main = mutableListOf<Int>()
     val process = mutableListOf<Int>()
     var tools = 0
+    var toolCalls = 0
+    var hasCallIds = false
     var thinking = 0
     var errors = 0
+    var systemErrors = 0
+    var toolErrors = 0
     var running = false
     var userSeen = false
     var replied = false
     val held = mutableListOf<Int>()
+    val seenCallIds = HashSet<String>()
+    val seenErrCallIds = HashSet<String>()
 }
 
 fun isFailureSystemMsgSplit(m: DevMsg): Boolean {
@@ -67,10 +107,11 @@ fun splitConversation(list: List<DevMsg>, running: Boolean = false, paused: Bool
     fun isUser(m: DevMsg) = m.role == "user"
     fun isBgDone(m: DevMsg) = SPLIT_BG_DONE_RE.containsMatchIn(m.text)
     fun isFailure(m: DevMsg) = isFailureSystemMsgSplit(m)
-    fun isDivider(m: DevMsg) = m.role == "system" && (m.name == "handoff" || m.name == "fork")
+    fun isDivider(m: DevMsg) = m.role == "system" && (m.name == "handoff" || m.name == "fork" || m.name == "compact")
     fun isBg(m: DevMsg) = m.role == "system" && m.name == "background"
+    fun isReceipt(m: DevMsg) = m.role == "system" && m.name == "delivery-receipt"
     fun isAskTool(m: DevMsg) = m.role == "tool" && (m.name == "AskUserQuestion" || m.name == "ask_question")
-    fun isBoundary(m: DevMsg) = isUser(m) || isFailure(m) || isBg(m) || isAskTool(m)
+    fun isBoundary(m: DevMsg) = isUser(m) || isFailure(m) || isBg(m) || isReceipt(m) || isAskTool(m)
 
     val segs = mutableListOf<BuildingSegment>()
     for ((i, m) in list.withIndex()) {
@@ -88,8 +129,9 @@ fun splitConversation(list: List<DevMsg>, running: Boolean = false, paused: Bool
             "system" -> {
                 if (isFailure(m) && !isBgDone(m)) {
                     cur.main += i
+                    cur.systemErrors++
                     cur.errors++
-                } else if (m.name == "warning" || isDivider(m) || m.name == "role-report" || m.name == "role-dirty") {
+                } else if (m.name == "warning" || isDivider(m) || m.name == "role-report" || m.name == "role-dirty" || isReceipt(m)) {
                     cur.main += i
                 } else {
                     cur.process += i
@@ -100,7 +142,24 @@ fun splitConversation(list: List<DevMsg>, running: Boolean = false, paused: Bool
                     cur.main += i
                 } else {
                     cur.tools++
-                    if (m.isToolError()) cur.errors++
+                    val cid = m.callId?.trim().orEmpty()
+                    if (cid.isNotEmpty()) {
+                        cur.hasCallIds = true
+                        if (cur.seenCallIds.add(cid)) cur.toolCalls++
+                    } else {
+                        cur.toolCalls++
+                    }
+                    if (m.isToolError()) {
+                        if (cid.isNotEmpty()) {
+                            if (cur.seenErrCallIds.add(cid)) {
+                                cur.toolErrors++
+                                cur.errors++
+                            }
+                        } else {
+                            cur.toolErrors++
+                            cur.errors++
+                        }
+                    }
                     cur.process += i
                 }
             }
@@ -137,7 +196,21 @@ fun splitConversation(list: List<DevMsg>, running: Boolean = false, paused: Bool
             last.process.sort()
         }
     }
-    return segs.map { Segment(it.start, it.main.toList(), it.process.toList(), it.tools, it.thinking, it.errors, it.running) }
+    return segs.map {
+        Segment(
+            start = it.start,
+            main = it.main.toList(),
+            process = it.process.toList(),
+            tools = it.tools,
+            thinking = it.thinking,
+            errors = it.errors,
+            running = it.running,
+            toolCalls = it.toolCalls,
+            hasCallIds = it.hasCallIds,
+            systemErrors = it.systemErrors,
+            toolErrors = it.toolErrors,
+        )
+    }
 }
 
 /** 过程页看哪一轮：turnStart（段首全量绝对下标）对得上就是它；没给 / 已滑出窗口 → 最新一轮 */
@@ -160,48 +233,168 @@ fun segmentTitle(seg: Segment, msgs: List<DevMsg>, omitted: Int, k: Int): String
 
 fun segmentStatus(seg: Segment): String {
     if (seg.running) return tr("进行中", "In progress")
+    val toolPart = when {
+        seg.tools <= 0 -> ""
+        seg.hasCallIds -> tr("${seg.toolCalls} 次调用", "${seg.toolCalls} calls")
+        else -> tr("工具记录 ${seg.tools} 条", "${seg.tools} tool logs")
+    }
     val parts = listOf(
         if (seg.thinking > 0) tr("思考 ${seg.thinking} 次", "${seg.thinking} thoughts") else "",
-        if (seg.tools > 0) tr("${seg.tools} 步", "${seg.tools} steps") else "",
+        toolPart,
     ).filter { it.isNotEmpty() }
     return if (parts.isEmpty()) tr("没有过程", "No process") else parts.joinToString(" · ")
 }
 
-fun segmentEdits(msgs: List<DevMsg>, seg: Segment): List<String> {
+fun segmentEditsDetail(msgs: List<DevMsg>, seg: Segment): SegmentEditsResult {
     val out = mutableListOf<String>()
     val seen = LinkedHashSet<String>()
-    fun add(raw: String) {
+    var anyProven = false
+    var anyInferred = false
+    val failedCallIds = HashSet<String>()
+    val provenCallIds = HashSet<String>()
+    for (i in seg.process) {
+        val m = msgs.getOrNull(i) ?: continue
+        if (m.role != "tool") continue
+        val cid = m.callId?.trim().orEmpty()
+        if (cid.isNotEmpty() && m.isToolError() && m.outcome != "partial") failedCallIds.add(cid)
+        if (cid.isNotEmpty() && !m.editedPaths.isNullOrEmpty()) provenCallIds.add(cid)
+    }
+    fun add(raw: String, proven: Boolean) {
         val s = raw.trim()
-        if (s.isNotEmpty() && !s.startsWith("{") && seen.add(s)) out += s
+        if (s.isEmpty() || s.startsWith("{") || !seen.add(s)) return
+        out += s
+        if (proven) anyProven = true else anyInferred = true
     }
     for (i in seg.process) {
         val m = msgs.getOrNull(i) ?: continue
-        if (m.role != "tool" || m.isToolError()) continue
+        if (m.role != "tool") continue
+        val ep = m.editedPaths
+        if (!ep.isNullOrEmpty()) {
+            for (p in ep) add(p, true)
+            continue
+        }
+        if (m.isToolError()) continue
+        val cid = m.callId?.trim().orEmpty()
+        if (cid.isNotEmpty() && (failedCallIds.contains(cid) || provenCallIds.contains(cid))) continue
         val name = m.name.orEmpty()
-        if (EDIT_TOOL_RE.matches(name)) add(m.text.lineSequence().firstOrNull().orEmpty())
+        if (EDIT_TOOL_RE.matches(name)) add(m.text.lineSequence().firstOrNull().orEmpty(), false)
         else if (name == CODEX_EDIT_TOOL) {
-            for (line in m.text.lineSequence()) add(line.replace(EDIT_PREFIX_RE, ""))
+            for (line in m.text.lineSequence()) add(line.replace(EDIT_PREFIX_RE, ""), true)
         }
     }
-    return out
+    return SegmentEditsResult(out, out.isNotEmpty() && anyProven && !anyInferred)
 }
 
+fun segmentEdits(msgs: List<DevMsg>, seg: Segment): List<String> = segmentEditsDetail(msgs, seg).paths
+
+fun segmentVerifications(msgs: List<DevMsg>, seg: Segment): List<SegmentVerification> {
+    val byScope = LinkedHashMap<String, SegmentVerification>()
+    for (i in seg.process) {
+        val v: ToolVerify = msgs.getOrNull(i)?.verify ?: continue
+        if (v.label.isEmpty()) continue
+        val scope = v.scope.ifEmpty { v.label }
+        byScope.remove(scope)
+        byScope[scope] = SegmentVerification(label = v.label, scope = scope, ok = v.ok)
+    }
+    return byScope.values.toList()
+}
+
+private const val TURN_END_SLACK_MS = 5_000L
+
+fun matchSegmentTurnEnd(msgs: List<DevMsg>, segs: List<Segment>, k: Int, turnEnds: List<TurnEnd>): TurnEnd? {
+    if (turnEnds.isEmpty() || k !in segs.indices || segs[k].running) return null
+    fun segTs(idx: Int): Long? {
+        val s = segs[idx]
+        val ui = s.main.firstOrNull { msgs.getOrNull(it)?.role == "user" }
+        val raw = (if (ui != null) msgs.getOrNull(ui)?.ts else msgs.getOrNull(s.start)?.ts).orEmpty()
+        if (raw.isEmpty()) return null
+        val ms = ai.ownward.app.data.epochMsOf(JsonPrimitive(raw))
+        return if (ms > 0L) ms else null
+    }
+    val from = segTs(k) ?: return if (k == segs.lastIndex && turnEnds.size == segs.size) turnEnds.last() else null
+    var to = Long.MAX_VALUE
+    for (j in (k + 1) until segs.size) {
+        val next = segTs(j)
+        if (next != null) { to = next; break }
+    }
+    var hit: TurnEnd? = null
+    for (te in turnEnds) {
+        val at = te.at.takeIf { it.isNotEmpty() }?.let { ai.ownward.app.data.epochMsOf(JsonPrimitive(it)) } ?: 0L
+        if (at <= 0L || at < from - TURN_END_SLACK_MS || at >= to) continue
+        hit = te
+    }
+    return hit
+}
+
+fun segmentAlert(seg: Segment, msgs: List<DevMsg>, turnEnd: TurnEnd? = null, taskFailed: Boolean = false): TurnAlert? {
+    if (seg.running) return null
+    if (turnEnd?.type == "unknown-outcome") return TurnAlert("warn", "unknown", tr("结果待核实", "Outcome unverified"))
+    if (turnEnd?.type == "failed" || seg.systemErrors > 0 || taskFailed) return TurnAlert("bad", "failed", tr("本轮失败", "Turn failed"))
+    if (turnEnd?.type == "interrupted") return TurnAlert("muted", "interrupted", tr("已中断", "Interrupted"))
+    if (segmentVerifications(msgs, seg).any { it.ok == false }) return TurnAlert("bad", "verify_failed", tr("验证未通过", "Verification failed"))
+    return null
+}
+
+fun formatVerifySummary(vs: List<SegmentVerification>): VerifySummary? {
+    if (vs.isEmpty()) return null
+    val failed = vs.filter { it.ok == false }
+    val passed = vs.filter { it.ok == true }
+    val unknown = vs.filter { it.ok == null }
+    if (failed.isNotEmpty()) {
+        if (passed.isNotEmpty()) return VerifySummary(tr("✗ ${failed.size} 项失败 · ${passed.size} 项通过", "✗ ${failed.size} failed · ${passed.size} passed"), "bad")
+        return VerifySummary(if (failed.size == 1) "✗ ${failed[0].label}" else tr("✗ ${failed.size} 项验证失败", "✗ ${failed.size} checks failed"), "bad")
+    }
+    if (passed.isNotEmpty() && unknown.isEmpty()) {
+        return VerifySummary(if (passed.size == 1) "✓ ${passed[0].label}" else tr("✓ ${passed.size} 项验证通过", "✓ ${passed.size} checks passed"), "ok")
+    }
+    if (passed.isNotEmpty() && unknown.isNotEmpty()) {
+        return VerifySummary(tr("✓ ${passed.size} 项通过 · ? ${unknown.size} 项未明", "✓ ${passed.size} passed · ? ${unknown.size} unclear"), "none")
+    }
+    return VerifySummary(if (unknown.size == 1) "? ${unknown[0].label}" else tr("? ${unknown.size} 项验证未明", "? ${unknown.size} checks unclear"), "none")
+}
+
+fun isDeliveryReceiptMsg(m: DevMsg?): Boolean =
+    m != null && m.role == "system" && m.name == "delivery-receipt"
+
+fun splitMainForProc(main: List<Int>, msgs: List<DevMsg>): Pair<List<Int>, List<Int>> {
+    var cut = main.lastIndex
+    while (cut >= 0 && isDeliveryReceiptMsg(msgs.getOrNull(main[cut]))) cut--
+    val before = if (cut >= 0) main.subList(0, cut + 1) else emptyList()
+    val after = if (cut + 1 < main.size) main.subList(cut + 1, main.size) else emptyList()
+    return before to after
+}
+
+private fun isIgnoredInDuration(m: DevMsg?): Boolean =
+    m == null || (m.role == "system" && m.name == "compact") || isDeliveryReceiptMsg(m)
+
 fun segmentDurationMs(seg: Segment, msgs: List<DevMsg>): Long {
-    val maxIdx = (seg.main + seg.process).maxOrNull() ?: return 0L
-    val a = msgs.getOrNull(seg.start)?.ts?.takeIf { it.isNotEmpty() }?.let { ai.ownward.app.data.epochMsOf(JsonPrimitive(it)) } ?: 0L
+    val all = (seg.main + seg.process).filter { !isIgnoredInDuration(msgs.getOrNull(it)) }
+    val maxIdx = all.maxOrNull() ?: return 0L
+    val minIdx = all.minOrNull() ?: return 0L
+    val startIdx = if (!isIgnoredInDuration(msgs.getOrNull(seg.start))) seg.start else minIdx
+    val a = msgs.getOrNull(startIdx)?.ts?.takeIf { it.isNotEmpty() }?.let { ai.ownward.app.data.epochMsOf(JsonPrimitive(it)) } ?: 0L
     val b = msgs.getOrNull(maxIdx)?.ts?.takeIf { it.isNotEmpty() }?.let { ai.ownward.app.data.epochMsOf(JsonPrimitive(it)) } ?: 0L
     val ms = if (a > 0L && b > 0L) b - a else 0L
     return if (ms >= 1000L) ms else 0L
 }
 
-fun segmentSummary(seg: Segment, msgs: List<DevMsg>): SegmentSummary = SegmentSummary(
-    thinking = seg.thinking,
-    tools = seg.tools,
-    edits = segmentEdits(msgs, seg).size,
-    durationMs = segmentDurationMs(seg, msgs),
-    errors = seg.errors,
-    processCount = seg.process.size,
-)
+fun segmentSummary(seg: Segment, msgs: List<DevMsg>): SegmentSummary {
+    val ed = segmentEditsDetail(msgs, seg)
+    return SegmentSummary(
+        thinking = seg.thinking,
+        tools = seg.tools,
+        edits = ed.paths.size,
+        durationMs = segmentDurationMs(seg, msgs),
+        errors = seg.errors,
+        processCount = seg.process.size,
+        toolCalls = seg.toolCalls,
+        hasCallIds = seg.hasCallIds,
+        editsProven = ed.proven,
+        systemErrors = seg.systemErrors,
+        toolErrors = seg.toolErrors,
+        verifications = segmentVerifications(msgs, seg),
+    )
+}
 
 fun latestErrors(segs: List<Segment>): Int = segs.lastOrNull()?.errors ?: 0
 

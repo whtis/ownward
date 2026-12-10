@@ -4,7 +4,7 @@
 
 /* ============ 标题区 ============ */
 .nx-head { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 14px 20px 10px; border-bottom: 1px solid var(--border-subtle); min-width: 0; }
-.nx-head.nx-head-bar { align-items: center; min-height: 46px; padding: 6px 16px; gap: 10px; }
+.nx-head.nx-head-bar { align-items: center; min-height: 48px; height: 48px; box-sizing: border-box; padding: 0 16px; gap: 10px; }
 .nx-head-bar-left { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
 .nx-head-bar .nx-rw-sidebar-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; padding: 4px; flex: none; }
 .nx-head-bar .nx-rw-crumb-home { flex: none; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--text-secondary); text-decoration: none; }
@@ -49,7 +49,7 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-main-col { display: flex; flex-direction: column; gap: 14px; width: 100%; max-width: var(--nx-conversation-width, 1440px); margin: 0 auto; padding: 16px var(--nx-conversation-gutter, 20px) 8px; }
 .nx-seg { display: flex; flex-direction: column; gap: 12px; }
 .nx-seg + .nx-seg { border-top: 1px solid var(--border-subtle); padding-top: 14px; }
-.nx-more { display: flex; justify-content: center; }
+.nx-more { display: flex; justify-content: center; overflow-anchor: none; }
 .nx-stale { font-size: 12px; color: var(--attention-ink); }
 
 /* ============ 汇报卡 / 进行中卡 ============ */
@@ -81,6 +81,7 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-report-more[open] > summary { margin-bottom: 8px; }
 .nx-pl-details { display: flex; flex-direction: column; gap: 12px; }
 /* 进行中卡 */
+.nx-report.nx-running { overflow-anchor: none; }
 .nx-run-state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-primary); }
 .nx-run-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
 .nx-running[data-state="ask"] .nx-run-state { color: var(--attention-ink); }
@@ -185,12 +186,66 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 }
 .nx-cv-mine > .nx-imgs { margin-top: 6px; }
 
+/* 结构化文件附件卡片：纸墨与石墨克制风格，只展文件名 / 类型图标 / 弱化格式与大小，完整路径收在 title tooltip */
+.nx-file-cards { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; max-width: 100%; }
+.nx-file-cards[data-after-body="true"] { margin-top: 8px; }
+.nx-file-card, .nx-file-card.nx-file-chip {
+  display: inline-flex; align-items: center; gap: 9px;
+  min-width: 0; max-width: min(320px, 100%); padding: 7px 11px 7px 8px;
+  border-radius: var(--radius-row); border: 1px solid var(--border-default); background: var(--surface-2);
+  color: var(--text-primary);
+}
+.nx-cv-mine .nx-file-card, .nx-q .nx-file-card {
+  background: color-mix(in srgb, var(--bg-canvas) 62%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 22%, var(--border-default));
+}
+[data-theme="light"] .nx-cv-mine .nx-file-card, [data-theme="light"] .nx-q .nx-file-card {
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--accent) 18%, var(--border-default));
+}
+.nx-file-card-ico {
+  flex: none; width: 30px; height: 30px; display: grid; place-items: center;
+  border-radius: var(--radius-control); background: var(--surface-3); color: var(--text-secondary);
+}
+.nx-cv-mine .nx-file-card-ico, .nx-q .nx-file-card-ico {
+  background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  color: color-mix(in srgb, var(--text-primary) 74%, var(--text-secondary));
+}
+[data-theme="light"] .nx-cv-mine .nx-file-card-ico, [data-theme="light"] .nx-q .nx-file-card-ico {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+  color: var(--text-secondary);
+}
+.nx-file-card-ico svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.nx-file-card-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.nx-file-card-name {
+  font-size: 13px; font-weight: 500; line-height: 1.35; color: var(--text-primary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nx-file-card-sub {
+  font-size: 11px; line-height: 1.3; color: var(--text-tertiary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nx-cv-mine .nx-file-card-sub, .nx-q .nx-file-card-sub {
+  color: var(--text-secondary);
+}
+[data-theme="light"] .nx-cv-mine .nx-file-card-sub, [data-theme="light"] .nx-q .nx-file-card-sub {
+  color: var(--text-tertiary);
+}
+@media (max-width: 759px) {
+  .nx-file-card, .nx-file-card.nx-file-chip { width: 100%; max-width: 100%; }
+}
+
 .nx-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .nx-img { display: block; width: 160px; height: 110px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-subtle); background: var(--surface-1); }
 .nx-img img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .nx-divider { display: flex; align-items: center; gap: 12px; font: 11px var(--font-mono); color: var(--text-tertiary); }
 .nx-divider::before, .nx-divider::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
 .nx-alert { padding: 8px 12px; border-radius: var(--radius-row); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--border-default); color: var(--text-secondary); }
+.nx-alert[data-kind="error"] { border-color: color-mix(in srgb, var(--danger) 42%, var(--border-subtle)); background: var(--danger-soft); color: var(--danger); }
+.nx-alert[data-kind="warning"] { border-color: color-mix(in srgb, var(--attention) 42%, var(--border-subtle)); background: var(--attention-soft); color: var(--text-primary); }
+.nx-alert.nx-as-shift-alert { white-space: normal; padding: 10px 14px; }
 /* 失败行：危险色淡底 + 1px 危险边，整行可读，带重试 / 开为新任务（规则 9） */
 .nx-fail { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border-subtle)); border-radius: var(--radius-row); background: var(--danger-soft); color: var(--danger); font-size: 12.5px; line-height: 1.5; }
 .nx-fail svg { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
@@ -201,6 +256,58 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-rr-st { margin-left: auto; font-size: 12px; color: var(--text-tertiary); }
 .nx-role-report[data-outcome="failed"] .nx-rr-st { color: var(--danger); }
 
+/* 会话内交付 / 拍板回执卡（纸墨 / 石墨风格：1px 发丝线、无阴影、无左彩条，亮暗主题与窄屏自适应） */
+.nx-receipt {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  font-size: 12.5px; line-height: 1.5; color: var(--text-secondary);
+  min-width: 0;
+}
+.nx-receipt[data-tone="run"] { border-color: color-mix(in srgb, var(--accent) 36%, var(--border-default)); }
+.nx-receipt[data-tone="ok"] { border-color: color-mix(in srgb, var(--success) 34%, var(--border-subtle)); }
+.nx-receipt[data-tone="bad"] {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border-subtle));
+  background: color-mix(in srgb, var(--danger-soft) 52%, var(--surface-2));
+}
+.nx-receipt-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; min-width: 0; }
+.nx-receipt-main { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.nx-receipt-st { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text-primary); }
+.nx-receipt[data-tone="run"] .nx-receipt-st { color: var(--accent); }
+.nx-receipt[data-tone="ok"] .nx-receipt-st { color: var(--success); }
+.nx-receipt[data-tone="bad"] .nx-receipt-st { color: var(--danger); }
+.nx-receipt[data-tone="muted"] .nx-receipt-st { color: var(--text-secondary); }
+.nx-receipt-ic { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.nx-receipt-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.nx-receipt-dot[data-pulse="true"] { animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-receipt-choice { color: var(--text-primary); font-weight: 500; overflow-wrap: anywhere; }
+.nx-receipt-when { font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.nx-receipt-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.nx-receipt-code {
+  display: inline-flex; align-items: center; max-width: 100%; padding: 1px 6px;
+  border-radius: 5px; background: var(--surface-3); color: var(--text-primary);
+  font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.nx-receipt-fact { color: var(--text-secondary); overflow-wrap: anywhere; }
+.nx-receipt-link {
+  color: var(--accent); font-weight: 500; text-decoration: none; overflow-wrap: anywhere;
+}
+.nx-receipt-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.nx-receipt-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 3px; }
+.nx-receipt-phase { font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.nx-receipt-fail {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 7px 10px; border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border-subtle));
+  background: var(--danger-soft); color: var(--danger);
+}
+.nx-receipt-stage { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.nx-receipt-err { font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.nx-receipt-reason { font-size: 12.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+
 /* 过程入口：一行 mono 11，出错数标红常驻 */
 .nx-proc-entry {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; max-width: 100%; min-height: 24px; margin: -6px 0 0 32px; padding: 2px 6px;
@@ -209,6 +316,10 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-proc-entry:hover, .nx-proc-entry[data-active="true"] { background: var(--surface-hover); color: var(--text-secondary); }
 .nx-proc-entry[data-active="true"] { box-shadow: inset 2px 0 0 var(--accent); }
 .nx-proc-sum { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.nx-proc-ver { white-space: nowrap; font-weight: 500; font-variant-numeric: tabular-nums; }
+.nx-proc-ver[data-tone="ok"] { color: var(--success); }
+.nx-proc-ver[data-tone="bad"] { color: var(--danger); }
+.nx-proc-ver[data-tone="none"] { color: var(--text-tertiary); }
 .nx-proc-go { color: var(--accent); white-space: nowrap; }
 .nx-proc-entry.nx-live { margin-left: 0; padding: 6px 8px; }
 .nx-live-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
@@ -291,8 +402,8 @@ button.nx-chip:disabled { opacity: .55; cursor: default; }
 .nx-concl-title { font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
 .nx-final > .nx-btn { align-self: flex-start; }
 .nx-q { align-self: flex-start; max-width: min(100%, 680px); padding: 8px 12px; border-radius: var(--radius-row); background: var(--accent-soft); display: flex; flex-direction: column; gap: 4px; }
-.nx-q .nx-msg-who { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
-.nx-q .nx-msg-who .mono { font-weight: 400; font-size: 11px; color: var(--text-tertiary); }
+.nx-q .nx-msg-who, .nx-cv-mine .nx-msg-who { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+.nx-q .nx-msg-who .mono, .nx-cv-mine .nx-msg-who .mono { font-weight: 400; font-size: 11px; color: var(--text-tertiary); }
 
 .nx-nodes { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .nx-node {
@@ -366,7 +477,7 @@ button.nx-box:hover, a.nx-box:hover { background: var(--surface-hover); }
 .nx-tl-stage { border: 0; background: none; padding: 0; font: inherit; font-weight: 500; color: var(--text-primary); cursor: pointer; }
 .nx-tl-stage:hover { color: var(--accent); }
 
-@media (prefers-reduced-motion: reduce) { .nx-run-dot, .nx-live-dot { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .nx-run-dot, .nx-live-dot, .nx-receipt-dot { animation: none !important; } }
 @media (max-width: 759px) {
   .nx-item { --nx-conversation-gutter: 12px; }
   .nx-head { padding: 12px 16px 8px; gap: 8px; }
@@ -376,11 +487,13 @@ button.nx-box:hover, a.nx-box:hover { background: var(--surface-hover); }
   .nx-main-col { padding: 12px var(--nx-conversation-gutter, 12px) 8px; }
   .nx-composer { padding: 6px var(--nx-conversation-gutter, 12px) 12px; }
   .nx-proc-entry { margin-left: 0; }
+  .nx-receipt { padding: 10px 12px; }
+  .nx-receipt-when { white-space: normal; }
   .nx-ctx { display: none; }
 }
 /* W8-F2「↓ 最新」（work/follow.tsx）：滚离底部超过一屏才出现。0 高的 sticky 包层贴住滚动区可视底边，按钮往上提 —— 不占位，也不会压到输入框（输入框在滚动区外）。
    默认按钮（面 2 底 + 1px --border-default，DESIGN §6），底色用不透明的 --surface-popover，压在正文上也读得清 */
-.nx-jump-wrap { position: sticky; bottom: 0; z-index: 2; height: 0; display: flex; justify-content: center; pointer-events: none; }
+.nx-jump-wrap { position: sticky; bottom: 0; z-index: 2; height: 0; display: flex; justify-content: center; pointer-events: none; overflow-anchor: none; }
 .nx-jump { position: relative; top: -36px; pointer-events: auto; gap: 4px; background: var(--surface-popover); color: var(--text-secondary); }
 .nx-jump:hover { color: var(--text-primary); }
 @media (hover: none) { .nx-jump .nx-kbd { display: none; } }

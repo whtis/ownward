@@ -5,7 +5,7 @@
 import type { ComponentChildren } from "preact";
 import { signal } from "@preact/signals";
 import type { Msg } from "../conversation/fold.ts";
-import { segmentSummary, type Segment } from "../conversation/split.ts";
+import { formatVerifySummary, isDeliveryReceiptMsg, segmentSummary, splitMainForProc, type Segment } from "../conversation/split.ts";
 import type { ConvModel } from "../conversation/view-model.ts";
 import { mutationId } from "../api.ts";
 import { t } from "../i18n.ts";
@@ -18,11 +18,12 @@ import type { AssistantAskUser, DevMessages, WorkItem, WorkItemDetail } from "..
 import { newTaskFrom, sendToSession } from "./actions.ts";
 import { Md, MsgImages, Sq, UserText } from "./bits.tsx";
 import { nowDoing } from "./card-model.ts";
+import { DeliveryReceiptCard, isActiveReceiptStatus } from "./DeliveryReceiptCard.tsx";
 import { roleColor } from "./list-model.ts";
 import { JumpLatest, replyAnchor, useFollow } from "./follow.tsx";
 import { SelectionShare } from "../share/selection-entry.ts";
 import type { ScrollMemory } from "./scroll-memory.ts";
-import { useRef } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 const hhmm = (ts?: string) => formatTime(ts, "time");
 
@@ -95,13 +96,14 @@ function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnly
     return <div class="nx-msg" data-role="image"><MsgImages urls={m.images} /></div>;
   }
   if (m.role === "system") {
-    if (m.name === "handoff" || m.name === "fork") return <div class="nx-divider"><span>{m.text || t(m.name === "fork" ? "已从原会话分叉" : "已切换引擎，旧会话历史保留")}</span></div>;
+    if (m.name === "handoff" || m.name === "fork" || m.name === "compact") return <div class="nx-divider" data-kind={m.name}><span>{m.text || t(m.name === "fork" ? "已从原会话分叉" : m.name === "compact" ? "系统自动压缩上下文" : "已切换引擎，旧会话历史保留")}</span></div>;
     if (m.name === "role-report") {
       const r = (m.report || {}) as { outcome?: string; title?: string; truncated?: boolean };
       const label = { done: "做完了", failed: "没办成", interrupted: "被停掉了", unknown: "结果未知", cancelled: "没有下发" }[r.outcome || ""] || "";
       return <div class="nx-role-report" data-share-report="" data-outcome={r.outcome || ""}><div class="nx-rr-head"><b>{t("任务")}</b><span>{r.title || ""}</span>{label && <span class="nx-rr-st">{t(label)}</span>}</div><Md text={m.text || ""} />{r.truncated && <div class="nx-dim">{t("太长了，只显示开头，完整内容在任务里")}</div>}</div>;
     }
     if (m.name === "role-dirty" || m.name === "warning") return <div class="nx-alert" data-kind="warning">{m.text}</div>;
+    if (m.name === "delivery-receipt") return <DeliveryReceiptCard receipt={m.receipt} fallbackText={m.text} ts={m.ts} />;
     // 真错误：危险色淡底 + 1px 危险边，带重试 / 开为新任务（规则 9）
     return (
       <div class="nx-fail" role="alert">
@@ -124,20 +126,26 @@ function MainMsg({ m, mi, localIdx, msgs, prevRole, agent, color, fail, readOnly
   );
 }
 
-/** 过程入口：一行 mono 11「n 步 · 用时 · 过程 ›」，出错数标红常驻（规则 12）。点了开面板过程页并定位到这一轮 */
+/** 过程入口：一行 mono 11「N 次调用（或工具记录 N 条） · 改 M 个文件 · 用时 · verify · ⚠ 出错 · 过程 ›」（规则 12） */
 function ProcEntry({ s, msgs, turnKey, active }: { s: Segment; msgs: Msg[]; turnKey: number; active: boolean }) {
   const sum = segmentSummary(s, msgs);
-  const parts = [sum.tools ? t("{0} 步", sum.tools) : sum.thinking ? t("思考 {0} 次", sum.thinking) : "", sum.edits ? t("改 {0} 个文件", sum.edits) : "", durationText(sum.durationMs, t)].filter(Boolean);
+  const countPart = sum.tools
+    ? (sum.hasCallIds ? t("{0} 次调用", sum.toolCalls) : t("工具记录 {0} 条", sum.tools))
+    : sum.thinking ? t("思考 {0} 次", sum.thinking) : "";
+  const editPart = sum.edits ? (sum.editsProven ? t("改 {0} 个文件", sum.edits) : t("涉及 {0} 个文件", sum.edits)) : "";
+  const parts = [countPart, editPart, durationText(sum.durationMs, t)].filter(Boolean);
+  const verify = formatVerifySummary(sum.verifications, t);
   return (
     <button type="button" class="nx-proc-entry" data-active={active ? "true" : undefined} onClick={() => openTurn(turnKey)} title={t("这一段的思考、工具调用与系统消息")}>
       <span class="nx-proc-sum">{(parts.length ? parts : [t("过程 {0} 条", sum.processCount)]).join(" · ")}</span>
+      {verify && <span class="nx-proc-ver" data-tone={verify.tone}>{verify.text}</span>}
       {sum.errors > 0 && <span class="nx-err">⚠ {t("{0} 出错", sum.errors)}</span>}
       <span class="nx-proc-go">{t("过程")} ›</span>
     </button>
   );
 }
 
-/** 正在跑的那段的尾巴：在跑的点（唯一脉冲）+ 第 m 步 · 现在在做什么 · 过程 ›；流式输出只露最后一点 */
+/** 正在跑的那段的尾巴：在跑的点（唯一脉冲）+ 调用数/记录数 · 现在在做什么 · 过程 ›；流式输出只露最后一点 */
 function LiveEntry({ model, dev, turnKey }: { model: ConvModel; dev: DevMessages; turnKey: number }) {
   const s = model.segs[model.segs.length - 1];
   const waiting = (dev.pending || []).length > 0;
@@ -145,10 +153,11 @@ function LiveEntry({ model, dev, turnKey }: { model: ConvModel; dev: DevMessages
   const now = nowDoing({ plan: dev.plan, lastTool: last?.role === "tool" ? last : null, thinking: last?.role === "thinking", partial: "" });
   const partial = String(dev.partial || "").trim();
   const state = waiting ? "ask" : model.bgWaiting ? "wait" : "run";
+  const liveCount = s?.tools ? (s.hasCallIds ? t("第 {0} 次调用", s.toolCalls) : t("工具记录 {0} 条", s.tools)) : "";
   return (
     <button type="button" class="nx-proc-entry nx-live" data-state={state} onClick={() => openTurn(turnKey)} title={t("打开过程")}>
       <span class="nx-live-dot" aria-hidden="true" />
-      <span class="nx-proc-sum">{[s?.tools ? t("第 {0} 步", s.tools) : "", t(waiting ? "已暂停，等你处理" : model.bgWaiting ? "等后台任务汇报" : "进行中"), now].filter(Boolean).join(" · ")}</span>
+      <span class="nx-proc-sum">{[liveCount, t(waiting ? "已暂停，等你处理" : model.bgWaiting ? "等后台任务汇报" : "进行中"), now].filter(Boolean).join(" · ")}</span>
       {s?.errors ? <span class="nx-err">⚠ {t("{0} 出错", s.errors)}</span> : null}
       <span class="nx-proc-go">{t("过程")} ›</span>
       {partial && <span class="nx-live-partial">{partial.slice(-240)}</span>}
@@ -163,11 +172,73 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
   // W8-F2：从最新消息开始；W18：打开时已经做完的事停在最后一条答复的开头（汇报卡同屏就停汇报卡），在跑 / 等你的照旧贴底。
   // 「做完没」只看打开那一刻：看着它跑完不会突然把人拽上去。已经收口的线程（角色主会话里问完的那一问，!live）一律算做完——会话此刻在跑别的问不算它在跑
   const resetKey = item?.id || sessionId;
+  const hasActiveReceipt = model.msgs.some((m) => isDeliveryReceiptMsg(m) && isActiveReceiptStatus(m.receipt?.status));
+  const receiptSig = model.msgs
+    .filter((m) => isDeliveryReceiptMsg(m))
+    .map((m) => `${m.receipt?.id || m.ts}:${m.receipt?.status || ""}:${m.receipt?.phase || ""}:${m.receipt?.endedAt || ""}`)
+    .join("|");
   const opened = useRef<{ key: string; done: boolean } | null>(null);
-  if (opened.current?.key !== resetKey) opened.current = { key: resetKey, done: !model.live || !model.running && !model.bgWaiting && dev.turn !== "running" && !(dev.pending || []).length };
-  const follow = useFollow(`${model.base}|${model.msgs.length}|${dev.turn}|${(dev.pending || []).length}|${dev.partial?.length || 0}`, resetKey, opened.current.done ? replyAnchor : undefined, "start", memory);
+  if (opened.current?.key !== resetKey) opened.current = { key: resetKey, done: !model.live || (!model.running && !model.bgWaiting && !hasActiveReceipt && dev.turn !== "running" && !(dev.pending || []).length) };
+  const follow = useFollow(`${model.base}|${model.msgs.length}|${dev.turn}|${(dev.pending || []).length}|${dev.partial?.length || 0}|${receiptSig}`, resetKey, opened.current.done ? replyAnchor : undefined, "start", memory);
   const { ref, onScroll } = follow;
   const segs = model.segs, from = Math.max(0, segs.length - segLimit.value);
+  const prependAnchorRef = useRef<{ turn: number; top: number; prevFirst: number } | null>(null);
+  const readAnchorRef = useRef<{ key: string; turn: number; top: number } | null>(null);
+  const firstTurnKey = segs.length > from ? segs[from]!.start + model.base : -1;
+  const measureTopSeg = (el: HTMLDivElement): { key: string; turn: number; top: number } | null => {
+    if (el.scrollTop <= 12) return null;
+    const elTop = el.getBoundingClientRect().top;
+    for (const seg of el.querySelectorAll<HTMLElement>(".nx-seg[data-turn]")) {
+      const r = seg.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > elTop + 8) {
+        const turn = Number(seg.getAttribute("data-turn"));
+        if (Number.isFinite(turn)) return { key: resetKey, turn, top: r.top - elTop };
+      }
+    }
+    return null;
+  };
+  // 顶部插入更早历史或顶部进行中卡高度变化时，主动补偿 scrollTop（兼容无 CSS overflow-anchor 的 iOS Safari；Chrome 若已原生锚定则 delta≈0 自动跳过）
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const snap = prependAnchorRef.current;
+    if (snap && firstTurnKey >= 0 && firstTurnKey !== snap.prevFirst) {
+      prependAnchorRef.current = null;
+      const target = el.querySelector<HTMLElement>(`.nx-seg[data-turn="${snap.turn}"]`);
+      if (target) {
+        const delta = target.getBoundingClientRect().top - el.getBoundingClientRect().top - snap.top;
+        if (Math.abs(delta) >= 1) el.scrollTop = Math.max(0, el.scrollTop + delta);
+      }
+      readAnchorRef.current = measureTopSeg(el);
+      return;
+    }
+    const anchor = readAnchorRef.current;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (anchor && anchor.key === resetKey && gap > 80) {
+      const target = el.querySelector<HTMLElement>(`.nx-seg[data-turn="${anchor.turn}"]`);
+      if (target) {
+        const delta = target.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+        if (Math.abs(delta) >= 1 && Math.abs(delta) < 1200) {
+          el.scrollTop = Math.max(0, el.scrollTop + delta);
+        }
+      }
+    }
+    readAnchorRef.current = measureTopSeg(el);
+  }, [resetKey, firstTurnKey, from, model.base, model.msgs.length, dev.partial?.length || 0, dev.turn]);
+  const loadEarlierWithAnchor = () => {
+    const el = ref.current;
+    if (el && firstTurnKey >= 0) {
+      const firstSeg = el.querySelector<HTMLElement>(`.nx-seg[data-turn="${firstTurnKey}"]`);
+      if (firstSeg) {
+        prependAnchorRef.current = {
+          turn: firstTurnKey,
+          top: firstSeg.getBoundingClientRect().top - el.getBoundingClientRect().top,
+          prevFirst: firstTurnKey,
+        };
+      }
+    }
+    showEarlier(segs.length);
+  };
   const lastKey = segs.length ? segs[segs.length - 1].start + model.base : model.base;
   const color = item?.who?.color && /^#[0-9a-f]{6}$/i.test(item.who.color) ? item.who.color : roleColor(item?.who?.roleName, item?.who?.project);
   const readOnlyAsk = !model.live || !sessionId || dev.operability === "read-only" || (dev.control ?? "ownward") !== "ownward";
@@ -192,11 +263,11 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
     return { ...(retry ? { retry } : {}), ...(newTask ? { newTask: () => void newTask() } : {}) };
   };
   return (
-    <div class="nx-chat nx-main" ref={ref} onScroll={onScroll} data-follow=""><div class="nx-chat-col nx-main-col">
+    <div class="nx-chat nx-main" ref={ref} onScroll={() => { onScroll(); readAnchorRef.current = ref.current ? measureTopSeg(ref.current) : null; }} data-follow=""><div class="nx-chat-col nx-main-col">
       {head}
       {error && <div class="nx-stale">{t("会话详情暂时无法载入，正在重试；下面是上一次拿到的内容")}</div>}
       {(from > 0 || (dev.omitted || 0) > 0 || model.truncated) && (
-        <div class="nx-more"><button type="button" class="nx-btn sm ghost" onClick={() => showEarlier(segs.length)}>{from ? t("显示更早的 {0} 段", from) : t("载入更早的消息")}</button></div>
+        <div class="nx-more"><button type="button" class="nx-btn sm ghost" onClick={loadEarlierWithAnchor}>{from ? t("显示更早的 {0} 段", from) : t("载入更早的消息")}</button></div>
       )}
       {!segs.length && <div class="nx-state">{t("这件事还没有对话")}</div>}
       {segs.slice(from).map((s, j) => {
@@ -205,15 +276,16 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
         const visibleMain = dockHandlingQuestion && k === segs.length - 1
           ? s.main.filter((i, idx) => !(idx === s.main.length - 1 && model.msgs[i]?.role === "tool" && (model.msgs[i]?.name === "AskUserQuestion" || model.msgs[i]?.name === "ask_question")))
           : s.main;
+        const { beforeProc, afterProc } = splitMainForProc(visibleMain, model.msgs);
         return (
           <div class="nx-seg" key={key} data-turn={key}>
-            {visibleMain.map((i, idx) => (
+            {beforeProc.map((i, idx) => (
               <MainMsg
                 key={i + model.base}
                 mi={i + model.base}
                 localIdx={i}
                 msgs={model.msgs}
-                prevRole={idx > 0 ? model.msgs[visibleMain[idx - 1]!]?.role : undefined}
+                prevRole={idx > 0 ? model.msgs[beforeProc[idx - 1]!]?.role : undefined}
                 m={model.msgs[i]!}
                 agent={agent}
                 color={color}
@@ -223,6 +295,21 @@ export function ChatView({ model, dev, agent, item, task, sessionId, activeTurn,
               />
             ))}
             {!s.running && s.process.length > 0 && <ProcEntry s={s} msgs={model.msgs} turnKey={key} active={activeTurn === key} />}
+            {afterProc.map((i) => (
+              <MainMsg
+                key={i + model.base}
+                mi={i + model.base}
+                localIdx={i}
+                msgs={model.msgs}
+                prevRole={undefined}
+                m={model.msgs[i]!}
+                agent={agent}
+                color={color}
+                fail={fail}
+                readOnlyAsk={readOnlyAsk}
+                onAskSubmit={submitAsk}
+              />
+            ))}
             {s.running && k === segs.length - 1 && <LiveEntry model={model} dev={dev} turnKey={lastKey} />}
           </div>
         );

@@ -6,6 +6,7 @@ import { parseSessionMigrationMode } from "./kernel/sessions/contracts.ts";
 import type { KernelSessionService } from "./kernel/sessions/service.ts";
 import { notify } from "./notify.ts";
 import { cfg, DATA, log, workbenchUrl } from "./util.ts";
+import { extractWorkbenchRoute } from "./notify-target.ts";
 
 export const LEGACY_BREAKER_ACTION = "heartbeat:breaker:paused";
 const prefix = `${LEGACY_BREAKER_ACTION}:`;
@@ -100,9 +101,12 @@ export function sweepBreakerNotices(linkForSession: (id: string) => string | und
     changed = true;
     // 推送和 feed 是尽力送达的观测层，崩溃后不重复发送。行动项已经持久化。
     if (!breaker.claimPausedNotice(incident.incidentId)) continue;
+    const affectedRoute = affected ? extractWorkbenchRoute(affected) : undefined;
     void notify(`${title}\n${reason}`, {
       source: "system", level: "act", key: actionId(incident.incidentId),
       link: affected ?? today,
+      route: affectedRoute ?? "/?tab=today",
+      ...(incident.sessionId && affectedRoute && !affectedRoute.includes("item=assistant") ? { sessionId: incident.sessionId } : {}),
       actions: [
         ...(affected ? [{ text: "打开受影响会话", url: affected, primary: true }] : []),
         { text: "在今日页处理", url: today, primary: !affected },

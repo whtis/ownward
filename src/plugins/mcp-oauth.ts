@@ -528,20 +528,22 @@ export async function beginMcpOAuthFlow(
     if (typeof regJson.client_secret === "string" && regJson.client_secret.trim()) {
       clientSecret = regJson.client_secret.trim();
     }
-    writeStoredMcpOAuth({
-      ...(existing ?? {}),
-      id: app.id,
-      mcpUrl: app.mcpUrl,
-      issuer: meta.issuer,
-      authorizationEndpoint: meta.authorizationEndpoint,
-      tokenEndpoint: meta.tokenEndpoint,
-      registrationEndpoint: meta.registrationEndpoint,
-      revocationEndpoint: meta.revocationEndpoint,
-      redirectUri,
-      clientId,
-      ...(clientSecret ? { clientSecret } : {}),
-      updatedAt: new Date(nowMs).toISOString(),
-    }, dataRoot);
+    // 初次注册可缓存；切换回调时，旧凭据必须和旧客户端配对，直到新授权换码成功。
+    if (!readStoredMcpOAuth(app.id, dataRoot)) {
+      writeStoredMcpOAuth({
+        id: app.id,
+        mcpUrl: app.mcpUrl,
+        issuer: meta.issuer,
+        authorizationEndpoint: meta.authorizationEndpoint,
+        tokenEndpoint: meta.tokenEndpoint,
+        registrationEndpoint: meta.registrationEndpoint,
+        revocationEndpoint: meta.revocationEndpoint,
+        redirectUri,
+        clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        updatedAt: new Date(nowMs).toISOString(),
+      }, dataRoot);
+    }
   }
 
   const state = randomBytes(16).toString("hex");
@@ -765,7 +767,13 @@ async function refreshTokenOnce(
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: form.toString(),
     });
-    if (!res.ok) {
+    const tok = res.ok ? await res.json() as Record<string, unknown> : null;
+    // 券商响应期间可能已从另一个入口完成重连，旧刷新结果不可覆盖新的授权。
+    const current = readStoredMcpOAuth(appId, opts.dataRoot);
+    if (!current?.accessToken) throw new Error(`应用 ${appId} 已断开连接`);
+    if (current.connectedAt !== stored.connectedAt || current.clientId !== stored.clientId
+      || current.refreshToken !== stored.refreshToken || current.accessToken !== stored.accessToken) return current.accessToken;
+    if (!tok) {
       const msg = `授权刷新失败 (HTTP ${res.status})，请重新连接`;
       writeStoredMcpOAuth({
         ...stored,
@@ -774,7 +782,6 @@ async function refreshTokenOnce(
       }, opts.dataRoot);
       throw new Error(msg);
     }
-    const tok = await res.json() as Record<string, unknown>;
     const accessToken = typeof tok.access_token === "string" ? tok.access_token.trim() : "";
     if (!accessToken) throw new Error(`应用 ${appId} 刷新令牌响应缺少 access_token`);
     const nextRefresh = typeof tok.refresh_token === "string" && tok.refresh_token.trim()

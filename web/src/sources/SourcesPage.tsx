@@ -1,6 +1,8 @@
 // 「来源」页（飞书 / 外部会话 / 通知流三个 tab）：外部终端 Claude/Codex 会话统一归入「来源 → 外部会话」，可只读追踪或接管进引擎。
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { effectivePaneWidth } from "../state/panes.ts";
 import { ObserveSidebar } from "../observe/ObserveSidebar.tsx";
 import { ObserveView } from "../observe/ObserveView.tsx";
 import { refreshCcSessions } from "../observe/store.ts";
@@ -16,8 +18,10 @@ function save(v: SourceTab) { try { localStorage.setItem(KEY, v); } catch { /* �
 
 function ExternalSessionsTab() {
   const [selected, setSelected] = useState<string | null>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
+  const srcW = effectivePaneWidth("sources");
   return (
-    <div class="nx-src-split">
+    <div ref={splitRef} class="nx-src-split" style={`--nx-src-list-w:${srcW}px`}>
       <aside class="nx-src-list" aria-label={t("外部会话")}>
         <div class="nx-src-tools">
           <span class="nx-dim">{t("本机 Claude / Codex / AGY 终端会话")}</span>
@@ -28,6 +32,15 @@ function ExternalSessionsTab() {
           <ObserveSidebar selected={selected} visible onOpen={(id) => setSelected(id)} />
         </div>
       </aside>
+      <SplitHandle
+        pane="sources"
+        side="left"
+        label={t("调整会话列表宽度")}
+        value={srcW}
+        cssVar="--nx-src-list-w"
+        targetRef={splitRef}
+        className="nx-split-hide-760"
+      />
       <div class="nx-src-obs-detail">
         {selected
           ? <ObserveView key={selected} itemId={selected} />

@@ -67,8 +67,9 @@ struct RootViewTests {
         ("ownward://item/20261104-abcd%232?view=conclusion", .item(id: "20261104-abcd#2", view: .conclusion)),
         // 中文 id（encodeURIComponent）
         ("ownward://item/%E4%BB%BB%E5%8A%A1-1?view=chat", .item(id: "任务-1", view: .chat)),
-        // 主助手的一问：as:<id> → 主助手页定位到那一块；PR 卡手机上没有页
+        // 主助手的一问：as:<id> → 主助手页定位到那一块；assistant → 主助手首页；PR 卡手机上没有页
         ("ownward://item/as%3Amw23gnnd-z3ogz?view=chat", .assistant(focus: "mw23gnnd-z3ogz")),
+        ("ownward://item/assistant?view=chat", .assistant(focus: nil)),
         ("ownward://item/pr%3Atis%2Fownward%2312?view=chat", nil),
         // 审批：decisionId = taskId:requestId，冒号编成 %3A；没编码的冒号也认；按第一个冒号拆（requestId 里可以再有冒号）
         ("ownward://decision/20261104-abcd%3Atoolu_01", .decision(taskId: "20261104-abcd", requestId: "toolu_01")),
@@ -104,6 +105,20 @@ struct RootViewTests {
         ("https://ownward.example/item/t-1", nil),
         ("ownward://item/a+b", .item(id: "a+b", view: .chat)),     // + 不当空格（encodeURIComponent 不产生 +）
     ]
+
+    @Test func 通知流条目优先解析站内路由() {
+        let taskEntry = FeedEntry(ts: "2026-12-07T10:00:00Z", kind: "notify", source: "dispatch", text: "任务完成", detail: nil, channels: ["macos"], link: nil, route: "/?tab=work&item=t-1", taskId: "t-1", chat_id: nil, mail_id: nil)
+        #expect(feedEntryRoute(taskEntry) == .item(id: "t-1", view: .chat))
+
+        let cardEntry = FeedEntry(ts: "2026-12-07T10:01:00Z", kind: "notify", source: "assistant", text: "已回复", detail: nil, channels: ["macos"], link: nil, route: "/?tab=work&item=as%3Au-9", threadId: "u-9", chat_id: nil, mail_id: nil)
+        #expect(feedEntryRoute(cardEntry) == .assistant(focus: "u-9"))
+
+        let decEntry = FeedEntry(ts: "2026-12-07T10:02:00Z", kind: "notify", source: "dispatch", text: "等待审批", detail: nil, channels: ["macos"], link: nil, taskId: "t-2", decisionId: "t-2:req-3", chat_id: nil, mail_id: nil)
+        #expect(feedEntryRoute(decEntry) == .decision(taskId: "t-2", requestId: "req-3"))
+
+        let extEntry = FeedEntry(ts: "2026-12-07T10:03:00Z", kind: "notify", source: "github", text: "PR", detail: nil, channels: ["lark"], link: "https://github.com/org/repo/pull/1", chat_id: nil, mail_id: nil)
+        #expect(feedEntryRoute(extEntry) == nil)
+    }
 
     @Test func 深链解析表() {
         for (url, want) in Self.linkTable {

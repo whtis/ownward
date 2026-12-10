@@ -367,10 +367,17 @@ describe("Claude Code Runner Provider contract", () => {
       const bodies = payloads(data, (await client.queryCommand("verify")).body.events as any[]);
       const v = bodies.find((b: any) => b?.role === "verification");
       expect(v?.results).toEqual([
-        { label: "bun test", scope: "bun test $PWD/src/a.test.ts", command: "bun test $PWD/src/a.test.ts", trust: "exit", ok: false },
-        { label: "verify.sh", scope: "./verify.sh", command: "./verify.sh 2>&1 | tail -20", trust: "none", ok: null },   // 输出里写着 FAIL 也不猜：退出码被管道吞了
-        { label: "tsc --noEmit", scope: "tsc --noEmit -p .", command: "bunx tsc --noEmit -p .", trust: "exit", ok: true },
-        { label: "go test", scope: "go test ./...", command: "go test ./...", trust: "exit", ok: null },   // 超时：没跑完，不算失败也不算通过
+        { callId: "tu-v1", label: "bun test", scope: "bun test $PWD/src/a.test.ts", command: "bun test $PWD/src/a.test.ts", trust: "exit", ok: false },
+        { callId: "tu-v2", label: "verify.sh", scope: "./verify.sh", command: "./verify.sh 2>&1 | tail -20", trust: "none", ok: null },   // 输出里写着 FAIL 也不猜：退出码被管道吞了
+        { callId: "tu-v3", label: "tsc --noEmit", scope: "tsc --noEmit -p .", command: "bunx tsc --noEmit -p .", trust: "exit", ok: true },
+        { callId: "tu-v7", label: "go test", scope: "go test ./...", command: "go test ./...", trust: "exit", ok: null },   // 超时：没跑完，不算失败也不算通过
+      ]);
+      // 同帧 3 条失败 tool_result 必须逐项拆分投影，保留各自 callId、工具名与 denied/error 分型
+      const errPayloads = bodies.filter((b: any) => b?.role === "tool" && b?.error === true);
+      expect(errPayloads.map((e: any) => ({ callId: e.callId, toolName: e.toolName, outcome: e.outcome }))).toEqual([
+        { callId: "tu-v1", toolName: "Bash", outcome: "error" },
+        { callId: "tu-v6", toolName: "Bash", outcome: "denied" },
+        { callId: "tu-v7", toolName: "Bash", outcome: "error" },
       ]);
     } finally { client.close(); server.stop(); }
   });

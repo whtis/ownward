@@ -1,20 +1,33 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
+import { pendingDecisions } from "../state/decisions.ts";
+import { roomsLabEnabled } from "../state/labs.ts";
 import { workError, workItems, workStale } from "../state/work.ts";
 import type { WorkItem } from "../types.ts";
 import { GroupBlock } from "./ListRows.tsx";
 import { sidebarGroups } from "./sidebar-groups-model.ts";
 import { isArchivedNow } from "../role-workspace/store.ts";
+import { loadListAux, pinned } from "./task-actions.ts";
+import { pendingRequestedAtMap } from "./triage-model.ts";
 
 export function SidebarGroups({ item, selected, onItem }: {
   item: WorkItem | null; selected: string | null;
   onItem: (it: WorkItem) => void;
 }) {
   const [groups, setGroups] = useState<Record<string, boolean>>({});
+  useEffect(() => { afterFirstScreen(() => void loadListAux()); }, []);
   const board = workItems.value;
   // 归档只隐藏入口；当前会话由 WorkPage 保留，不能因 selected 的兜底行又回到未归档列表。
   const visibleItem = (it: WorkItem) => !isArchivedNow(it.links?.sessionId || it.id, it.lastAt);
-  const list = sidebarGroups((board?.items || []).filter(visibleItem), item && visibleItem(item) ? item : null);
+  const reqAt = pendingRequestedAtMap(pendingDecisions.value);
+  const list = sidebarGroups(
+    (board?.items || []).filter(visibleItem),
+    item && visibleItem(item) ? item : null,
+    pinned.value,
+    reqAt,
+    { isArchived: isArchivedNow, roomsEnabled: roomsLabEnabled() },
+  );
   const toggle = (key: string, open: boolean) => setGroups((prev) => ({ ...prev, [key]: !open }));
   return <>
     <div role="status" aria-live="polite">

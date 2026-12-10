@@ -8,6 +8,8 @@ import type { OnboardingCard as OnboardingCardType } from "../onboarding/Onboard
 import { navigate, route } from "../router.ts";
 import { assistantName } from "../state/assistant-name.ts";
 import { pendingDecisions } from "../state/decisions.ts";
+import { effectivePaneWidth } from "../state/panes.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { isPhone } from "../viewport.ts";
 import { workItems } from "../state/work.ts";
 import { ASSISTANT, roleId, workspaceRoles } from "./model.ts";
@@ -119,7 +121,8 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
     navigate({ item: NEW_ROLE_ITEM, drawer: null, turn: null });
   }
   const name = items.find((role) => role.key === `role:${selected?.slice("role-chat:".length)}`)?.name;
-  return <main ref={page} class="nx-main nx-roles-page" data-selected={selected || managedItem || onboardingOpen ? "true" : undefined} aria-labelledby={managedItem ? "nx-item-title" : selected ? "nx-role-chat-title" : "nx-roles-title"}>
+  const rolesW = effectivePaneWidth("roles");
+  return <main ref={page} class="nx-main nx-roles-page" style={`--nx-roles-dir-w:${rolesW}px`} data-selected={selected || managedItem || onboardingOpen ? "true" : undefined} aria-labelledby={managedItem ? "nx-item-title" : selected ? "nx-role-chat-title" : "nx-roles-title"}>
     <aside class="nx-role-list nx-roles-directory" aria-labelledby="nx-roles-title">
       <header class="nx-rw-sidebar-head">
         <h1 id="nx-roles-title">{t("角色")}</h1>
@@ -144,6 +147,7 @@ function RoleDirectory({ selected, initial, rememberHistory, reloadRoles }: {
         {catalogReady && !matches.length && <div class="nx-grp-empty">{t("没有匹配的角色")}{searchMiss && <> <button type="button" class="nx-btn sm" data-act="create-role" disabled={managedItem === NEW_ROLE_ITEM} onClick={createRoleFromSearch}>{t("新建角色")}</button></>}</div>}
       </div>
     </aside>
+    <SplitHandle pane="roles" side="left" label={t("调整角色目录宽度")} value={rolesW} cssVar="--nx-roles-dir-w" targetRef={page} />
     <div class="nx-rw-center">
       {onboardingOpen ? <div class="nx-ob-page-wrap"><OnboardingPane mode="page" onDismiss={() => navigate({ tab: "roles", item: null })} /></div>
         : managedItem ? <RolesPane key={managedItem} itemId={managedItem} />

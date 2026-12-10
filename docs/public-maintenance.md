@@ -72,6 +72,12 @@ Before tagging a public release (`vX.Y.Z`):
    `https://github.com/whtis/ownward`, and `https://whtis.github.io/ownward/`
    unchanged across Settings footers and documentation (see
    `docs/app-guidelines.md` §3).
+5. **External PR attribution & closure**: when a release integrates an external
+   PR from `whtis/ownward`, pass `--co-author "Name <email>"` (repeatable) to
+   `scripts/public-release.sh` or `scripts/export-public.sh` so the exported
+   snapshot commit carries `Co-authored-by:` trailers, credit the contributor in
+   `CHANGELOG.md` and the GitHub Release notes, and comment on + close the PR
+   with the public commit SHA and release link once the tag is live.
 
 ### Automated desktop & Pages release
 
@@ -79,7 +85,7 @@ Use `scripts/public-release.sh` to run the full public export and release tag fl
 
 ```sh
 bash scripts/public-release.sh --target /path/to/public-ownward --dry-run
-bash scripts/public-release.sh --target /path/to/public-ownward [--with-android]
+bash scripts/public-release.sh --target /path/to/public-ownward [--with-android] [--co-author "Name <email>"]
 ```
 
 Pushing `vX.Y.Z` to `whtis/ownward` triggers `.github/workflows/macos-release.yml` (builds `Ownward-macOS-arm64.dmg`, `.sha256`, and `macos.json`, then creates/updates the `Latest` GitHub Release), which automatically triggers `.github/workflows/pages.yml` to refresh `site/macos.json` for desktop in-app update checks.

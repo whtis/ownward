@@ -1,6 +1,6 @@
 // 地址形状（drawer / turn 是 W1a 加的；W6 取消 view 三页签、面板四页 + drawer=off）与跳转合并规则：每一步都进历史，刷新能回到原处。
 import { describe, expect, test } from "bun:test";
-import { fromList, mergeRoute, nextWhence, parseRoute, placeOf, readWhence, resolveDrawer, routeToSearch, sameRoute } from "./route.ts";
+import { fromList, mergeRoute, nextWhence, parseRoute, placeOf, readWhence, resolveDrawer, routeToPathname, routeToSearch, routeToUrl, sameRoute } from "./route.ts";
 
 describe("drawer / turn", () => {
   test("只跟着 item；turn 只在面板过程页开着时有意义", () => {
@@ -103,6 +103,20 @@ describe("W4：笔记 path / 方案论证 vet", () => {
     expect(mergeRoute(r, { tab: "notes" }).vet).toBeNull();
     expect(mergeRoute(parseRoute("?tab=notes&path=a.md"), { path: "b.md" }).path).toBe("b.md");
   });
+  test("资料库 /library 路由与 /notes 兼容：notes / shares / id 往返稳定", () => {
+    expect(parseRoute("", "/library")).toMatchObject({ tab: "notes", path: null });
+    expect(parseRoute("", "/notes")).toMatchObject({ tab: "notes", path: null });
+    expect(parseRoute("?tab=shares", "/library")).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: null });
+    const sh = parseRoute("?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv", "/library");
+    expect(sh).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: "AbCdEfGhIjKlMnOpQrStUv" });
+    expect(routeToSearch(sh)).toBe("?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv");
+    expect(routeToPathname(sh, "/")).toBe("/library");
+    expect(routeToUrl(sh, "/")).toBe("/library?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv");
+    expect(routeToPathname(parseRoute("?tab=work"), "/library")).toBe("/");
+    expect(routeToPathname(parseRoute("?tab=today"), "/notes")).toBe("/");
+    expect(mergeRoute(sh, { libraryTab: null }).libraryTab).toBeUndefined();
+    expect(mergeRoute(parseRoute("?tab=notes&path=a.md"), { libraryTab: "shares", shareId: "tok123" })).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: "tok123", path: null });
+  });
 });
 
 describe("adjacentTabs（首屏后预取哪两页的 chunk）", () => {
@@ -135,7 +149,7 @@ describe("W10：来处（Whence，DESIGN §8 回退一条链）", () => {
   test("placeOf：工作页按中间栏画的是哪种页，别的 tab 就是 tab 名", () => {
     for (const [q, name] of [["?tab=work&item=assistant", "主助手"], ["?tab=work&item=as%3Ax", "主助手"], ["?tab=work&item=cc%3A1", "旁观"],
       ["?tab=work&item=roles", "角色"], ["?tab=work&item=role%3Ax", "角色"], ["?tab=work&item=new%3Adir", "新建"], ["?tab=work&item=pr%3Ar%231", "PR"],
-      ["?tab=work&item=t1", "收件箱"], ["?tab=work", "收件箱"], ["?tab=today", "今日"], ["?tab=notes", "笔记"], ["?tab=plugins", "插件"], ["?tab=sources", "来源"], ["?tab=portfolio", "资产"], ["?tab=insights", "洞察"]] as const) {
+      ["?tab=work&item=t1", "收件箱"], ["?tab=work", "收件箱"], ["?tab=today", "今日"], ["?tab=notes", "资料库"], ["?tab=shares", "资料库"], ["?tab=plugins", "插件"], ["?tab=sources", "来源"], ["?tab=portfolio", "资产"], ["?tab=insights", "洞察"]] as const) {
       expect({ q, name: placeOf(at(q)) }).toEqual({ q, name });
     }
   });
@@ -196,4 +210,11 @@ test("today report draft deep link round-trips and drops invalid keys", () => {
   expect(parseRoute(routeToSearch(r))).toEqual(r);
   expect(parseRoute("?tab=today&draft=../evil:2026-12-03").draft).toBeUndefined();
   expect(mergeRoute(r, { draft: null }).draft).toBeUndefined();
+});
+
+test("legacy session / threadId / roomId deep link params normalize to work item", () => {
+  expect(parseRoute("?tab=tasks&session=20261207-ab12")).toMatchObject({ tab: "work", item: "20261207-ab12" });
+  expect(parseRoute("?threadId=u-card-7")).toMatchObject({ tab: "work", item: "as:u-card-7" });
+  expect(parseRoute("?tab=work&item=assistant&threadId=u-card-8")).toMatchObject({ tab: "work", item: "as:u-card-8" });
+  expect(parseRoute("?roomId=rm-99")).toMatchObject({ tab: "work", item: "room:rm-99" });
 });

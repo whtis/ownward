@@ -1,5 +1,6 @@
 // 与 daemon 通信：JSON 请求 + SSE。错误按来源分类往上抛，不吞——界面要能说清是「连不上」还是「被拒」还是「服务端坏了」。
 import { sseRetryDelayMs } from "./backoff.ts";
+import { desktopBridge, isRemoteDesktopClient } from "./desktop-bridge.ts";
 
 export type ApiErrorKind =
   | "network"   // fetch 本身失败：daemon 没起、断网
@@ -35,6 +36,9 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
     let msg = text.slice(0, 300);
     try { const j = JSON.parse(text) as { msg?: string; error?: string }; msg = j.msg || j.error || msg; } catch { /* 非 JSON */ }
     const kind: ApiErrorKind = res.status === 401 || res.status === 403 ? "auth" : "http";
+    if (res.status === 401 && isRemoteDesktopClient()) {
+      desktopBridge()?.post?.("authExpired");
+    }
     throw new ApiError(kind, `${res.status} ${msg || res.statusText}`.trim(), res.status, path, text);
   }
   try {
@@ -51,18 +55,18 @@ export function getJSON<T>(path: string, init: RequestInit = {}): Promise<T> {
 export function postJSON<T>(path: string, body: unknown, init: RequestInit = {}): Promise<T> {
   return request<T>(path, {
     ...init,
-    method: "POST",
+    method: init.method || "POST",
     headers: { "Content-Type": "application/json", ...(init.headers || {}) },
-    body: JSON.stringify(body ?? {}),
+    ...(body === undefined ? {} : { body: JSON.stringify(body ?? {}) }),
   });
 }
 
-/** POST 的结果不抛：界面要的是「做成了没有、没做成为什么」，而服务端的拒绝（409 QUEUE_ITEM_GONE、403 输入权不在这）
+/** POST / PATCH / DELETE 的结果不抛：界面要的是「做成了没有、没做成为什么」，而服务端的拒绝（409 QUEUE_ITEM_GONE、403 输入权不在这）
  *  本来就带 JSON 信封 { ok:false, msg, errorCode }。网络断 / 不是 JSON 也折成同一个形状，msg 说人话（规则 9：不吞成「成功」）。 */
 export type PostResult<T> = (T & { ok: true }) | { ok: false; msg: string; errorCode?: string; code?: string; status: number };
-export async function postResult<T extends object = Record<string, unknown>>(path: string, body: unknown): Promise<PostResult<T>> {
+export async function postResult<T extends object = Record<string, unknown>>(path: string, body: unknown, method: "POST" | "PATCH" | "DELETE" = "POST"): Promise<PostResult<T>> {
   try {
-    const r = await postJSON<T & { ok?: boolean; msg?: string }>(path, body);
+    const r = await (method === "DELETE" ? request<T & { ok?: boolean; msg?: string }>(path, { method }) : postJSON<T & { ok?: boolean; msg?: string }>(path, body, { method }));
     if (r && (r as { ok?: boolean }).ok === false) return { ok: false, msg: String((r as { msg?: string }).msg || "没办成"), status: 200, errorCode: (r as { errorCode?: string }).errorCode, code: (r as { code?: string }).code };
     return { ...(r as T), ok: true } as T & { ok: true };
   } catch (e) {

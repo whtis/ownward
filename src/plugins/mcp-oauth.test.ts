@@ -9,6 +9,7 @@ import {
   loadPlugins,
   pluginSkillContextForRole,
   resetPluginsForTest,
+  routePlugins,
   runPluginMonitorsOnce,
   setPluginRuntimeForTest,
   togglePlugin,
@@ -16,12 +17,13 @@ import {
 } from "./loader.ts";
 import {
   addCustomMcpApp,
-  beginMcpOAuthFlow,
   callRemoteMcpTool,
   completeMcpOAuthCallback,
   disconnectMcpApp,
+  ensureValidAccessToken,
   listRemoteMcpAppStatuses,
   listRemoteMcpTools,
+  readStoredMcpOAuth,
   resetMcpOAuthRuntimeForTest,
 } from "./mcp-oauth.ts";
 import { isReadOnlyMcpTool, sanitizeMcpInputSchema } from "./schema-sanitize.ts";
@@ -85,8 +87,10 @@ describe("MCP OAuth 2.1 (DCR + PKCE) 与 Streamable HTTP 客户端", () => {
 
   test("完成自动发现、DCR 动态注册、PKCE 换令牌、SSE/JSON 工具调用、自动刷新与只读拦截", async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), "ownward-mcp-oauth-"));
+    const originalNotify = cfg.notify;
     try {
-      let registeredCount = 0;
+      const registeredUris: string[] = [];
+      let exchangedUri = "";
       let refreshCount = 0;
       let activeBearer = "tok-initial";
 
@@ -119,12 +123,16 @@ describe("MCP OAuth 2.1 (DCR + PKCE) 与 Streamable HTTP 客户端", () => {
           });
         }
         if (u.pathname === "/oauth2/register") {
-          registeredCount++;
-          return Response.json({ client_id: "dcr-client-001" });
+          const { redirect_uris } = JSON.parse(String(init?.body));
+          expect(redirect_uris).toHaveLength(1);
+          registeredUris.push(redirect_uris[0]);
+          return Response.json({ client_id: `dcr-client-${registeredUris.length}` });
         }
         if (u.pathname === "/oauth2/api/v1/token") {
           const body = new URLSearchParams(String(init?.body || ""));
           if (body.get("grant_type") === "authorization_code") {
+            exchangedUri = body.get("redirect_uri") || "";
+            activeBearer = `tok-${body.get("client_id")}`;
             expect(body.get("code")).toBe("auth-code-xyz");
             expect(body.get("code_verifier")?.length).toBeGreaterThan(30);
             return Response.json({
@@ -184,14 +192,23 @@ describe("MCP OAuth 2.1 (DCR + PKCE) 与 Streamable HTTP 客户端", () => {
         return new Response("unexpected", { status: 500 });
       }) as unknown as typeof fetch;
 
-      const flow = await beginMcpOAuthFlow("ibkr", {
-        callbackOrigin: "http://localhost:4517",
-        dataRoot,
-        fetchImpl: mockFetch,
-      });
-      expect(registeredCount).toBe(1);
+      const endpoint = "/api/plugins/oauth/start";
+      type Started = { authorizationUrl: string; state: string };
+      const routeOpts = { root: join(dataRoot, "plugins"), dataRoot, fetchImpl: mockFetch };
+      const start = async (origin: string) => {
+        const url = new URL(endpoint, origin);
+        const req = new Request(url.href, { method: "POST", body: JSON.stringify({ appId: "ibkr" }) });
+        return (await routePlugins(req, url, routeOpts))!;
+      };
+      const localUri = "http://localhost:4517/api/plugins/oauth/callback";
+      const publicOrigin = "https://workbench.example:8443";
+      const publicUri = publicOrigin + "/api/plugins/oauth/callback";
+      cfg.notify = { ...originalNotify, workbenchUrl: publicOrigin + "/" };
+      const flow = await (await start("http://127.0.0.1:4517")).json() as Started;
+      expect(registeredUris).toEqual([localUri]);
       const authUrl = new URL(flow.authorizationUrl);
-      expect(authUrl.searchParams.get("client_id")).toBe("dcr-client-001");
+      expect(authUrl.searchParams.get("client_id")).toBe("dcr-client-1");
+      expect(authUrl.searchParams.get("redirect_uri")).toBe(localUri);
       expect(authUrl.searchParams.get("scope")).toBe("mcp.read");
       expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
 
@@ -200,6 +217,7 @@ describe("MCP OAuth 2.1 (DCR + PKCE) 与 Streamable HTTP 客户端", () => {
         { fetchImpl: mockFetch },
       );
       expect(done.ok).toBe(true);
+      expect(exchangedUri).toBe(localUri);
       expect(listRemoteMcpAppStatuses(dataRoot).find((a) => a.id === "ibkr")?.status).toBe("connected");
 
       // tools/list 自动触发临期 refresh_token 刷新，并过滤掉 place_order
@@ -213,12 +231,38 @@ describe("MCP OAuth 2.1 (DCR + PKCE) 与 Streamable HTTP 客户端", () => {
       // 显式尝试调用写工具必须被硬性拦截
       await expect(callRemoteMcpTool("ibkr", "place_order", {}, { dataRoot, fetchImpl: mockFetch })).rejects.toThrow(/只读/);
 
+      const previous = readStoredMcpOAuth("ibkr", dataRoot);
+      const upstream = "http://workbench.example:8443";
+      const reconnect = await (await start(upstream)).json() as Started;
+      expect(registeredUris).toEqual([localUri, publicUri]);
+      expect(new URL(reconnect.authorizationUrl).searchParams.get("redirect_uri")).toBe(publicUri);
+      expect(readStoredMcpOAuth("ibkr", dataRoot)).toEqual(previous);
+      const callback = new URL(publicUri);
+      callback.search = new URLSearchParams({ state: reconnect.state, code: "auth-code-xyz" }).toString();
+      const delayed = Promise.withResolvers<Response>();
+      const oldRefresh = ensureValidAccessToken("ibkr", {
+        dataRoot, forceRefresh: true, fetchImpl: (() => delayed.promise) as unknown as typeof fetch,
+      });
+      const completed = await routePlugins(new Request(callback.href), callback, routeOpts);
+      delayed.resolve(new Response(null, { status: 400 }));
+      expect(await oldRefresh).toBe(activeBearer);
+      expect(completed?.status).toBe(200);
+      expect(await completed!.text()).toContain("ownward-oauth-complete");
+      expect(exchangedUri).toBe(publicUri);
+      const current = readStoredMcpOAuth("ibkr", dataRoot);
+      expect(current).toMatchObject({ redirectUri: publicUri, clientId: "dcr-client-2" });
+      expect(current?.lastError).toBeUndefined();
+      expect((await start(upstream)).status).toBe(200);
+      expect((await start("http://workbench.example:8444")).status).toBe(400);
+      expect(registeredUris).toEqual([localUri, publicUri]);
+
       // 自定义远程 MCP 连接器增删与断开授权
       const custom = addCustomMcpApp({ id: "stripe", name: "Stripe", mcpUrl: "https://mcp.stripe.com" }, dataRoot);
       expect(custom.id).toBe("stripe");
       await disconnectMcpApp("ibkr", { dataRoot, fetchImpl: mockFetch });
       expect(listRemoteMcpAppStatuses(dataRoot).find((a) => a.id === "ibkr")?.status).toBe("disconnected");
     } finally {
+      cfg.notify = originalNotify;
       rmSync(dataRoot, { recursive: true, force: true });
     }
   });

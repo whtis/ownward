@@ -45,7 +45,7 @@ struct ConclusionView: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(tr("我 · ", "Me · ") + TimeFormat.ago(iso: th.startedAt)).font(.owLabelS).foregroundStyle(OW.textDim)
-                Text(th.ask).listBody().textSelection(.enabled)
+                UserMessageContent(text: th.ask, compact: true).textSelection(.enabled)
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m))

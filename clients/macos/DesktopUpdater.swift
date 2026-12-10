@@ -707,7 +707,9 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         let notes = release.notes.isEmpty ? "" : "\n\n更新说明：\n\(release.notes)"
         a.messageText = "Ownward v\(release.versionName)\(buildText) 已准备就绪"
         if autoSwap {
-            a.informativeText = "安装包已在后台下载并完成签名与 SHA-256 校验。点击「重启并更新」将自动替换并重新打开；若暂不重启，退出应用时也会自动完成安装。\(notes)"
+            a.informativeText = ConnectionManager.shared.isRemote
+                ? "桌面客户端更新包已在后台下载并完成签名与 SHA-256 校验。点击「重启并更新」将自动替换本机桌面端并重新连接远程主机（不影响远端正在运行的任务）。\(notes)"
+                : "安装包已在后台下载并完成签名与 SHA-256 校验。点击「重启并更新」将自动替换并重新打开；若暂不重启，退出应用时也会自动完成安装。\(notes)"
             a.addButton(withTitle: "重启并更新")
             if !release.isMandatory(localBuild: localBuild) {
                 a.addButton(withTitle: "退出时再装")
@@ -1016,7 +1018,9 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             let a = NSAlert()
             a.alertStyle = .informational
             a.messageText = "安装包已就绪并打开"
-            a.informativeText = "已通过 SHA-256 校验并保存到「下载/\(dest.lastPathComponent)」。\n\n请在打开的 DMG 窗口中将 Ownward.app 拖入「应用程序」替换旧版并重新打开，后台服务会自动完成平滑升级并保留原有数据。"
+            a.informativeText = ConnectionManager.shared.isRemote
+                ? "已通过 SHA-256 校验并保存到「下载/\(dest.lastPathComponent)」。\n\n请在打开的 DMG 窗口中将 Ownward.app 拖入「应用程序」替换旧版并重新打开，原有远程主机连接配置会自动保留。"
+                : "已通过 SHA-256 校验并保存到「下载/\(dest.lastPathComponent)」。\n\n请在打开的 DMG 窗口中将 Ownward.app 拖入「应用程序」替换旧版并重新打开，后台服务会自动完成平滑升级并保留原有数据。"
             a.addButton(withTitle: "在访达中显示")
             a.addButton(withTitle: "好")
             if runAlert(a) == .alertFirstButtonReturn {
@@ -1060,8 +1064,15 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
     // MARK: Web bridge state snapshot
 
     func statePayloadJSON() -> String {
+        let cm = ConnectionManager.shared
         var dict: [String: Any] = [
             "isDesktop": true,
+            "mode": cm.mode.rawValue,
+            "isRemote": cm.isRemote,
+            "serverOrigin": cm.baseURL.absoluteString,
+            "serverLabel": cm.serverLabel,
+            "clientId": cm.clientId,
+            "localNotificationsEnabled": cm.localNotificationsEnabled,
             "version": Config.version,
             "build": localBuild,
             "installKind": installKind.rawValue,

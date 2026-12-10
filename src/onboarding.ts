@@ -20,7 +20,7 @@ import { isSkeletonReadme } from "./project-knowledge.ts";
 import { createProjectCandidate, ensureProjectHome } from "./project-memory.ts";
 import { ensureProjectOwner, findProjectOwner, isWithinRoleVault } from "./role-auto.ts";
 import { activeVault, listRoles } from "./roles.ts";
-import { DATA, fmt, log } from "./util.ts";
+import { cfg, DATA, fmt, log } from "./util.ts";
 
 import { indexImportedSessions } from "./onboarding-index.ts";
 
@@ -29,6 +29,7 @@ export type OnboardingDepth = "roles-only" | "distill" | "full";
 export interface OnboardingCliSpec {
   id: ProbedCliId;
   label: string;
+  enabled: boolean;
   installed: boolean;
   bin: string | null;
   canAutoInstall: boolean;
@@ -128,6 +129,14 @@ const CLI_DEFS: ReadonlyArray<{
     pkg: "@tencent-ai/codebuddy-code",
     installCmd: "npm install -g @tencent-ai/codebuddy-code",
     loginCmd: "codebuddy",
+  },
+  {
+    id: "pi",
+    label: "pi",
+    canAutoInstall: true,
+    pkg: "@earendil-works/pi-coding-agent",
+    installCmd: "npm install -g @earendil-works/pi-coding-agent",
+    loginCmd: "pi auth login",
   },
 ];
 
@@ -246,10 +255,20 @@ export function dismissOnboarding(): OnboardingPersistState {
   return writeOnboardingPersist({ dismissedAt: new Date().toISOString() });
 }
 
-export function buildCliSpecs(probe: CliProbeSnapshot = deps.probeClis()): OnboardingCliSpec[] {
+export function isOnboardingProviderEnabled(id: ProbedCliId, config: Record<string, any> = cfg): boolean {
+  if (id === "claude") return config?.providers?.["claude-code"]?.enabled !== false;
+  if (id === "codex") return config?.providers?.codex?.enabled !== false;
+  if (id === "agy") return config?.providers?.agy?.enabled === true;
+  if (id === "codebuddy") return config?.providers?.codebuddy?.enabled === true;
+  if (id === "pi") return config?.providers?.pi?.enabled === true;
+  return false;
+}
+
+export function buildCliSpecs(probe: CliProbeSnapshot = deps.probeClis(), config: Record<string, any> = cfg): OnboardingCliSpec[] {
   return CLI_DEFS.map((d) => ({
     id: d.id,
     label: d.label,
+    enabled: isOnboardingProviderEnabled(d.id, config),
     installed: !!probe[d.id]?.installed,
     bin: probe[d.id]?.bin ?? null,
     canAutoInstall: d.canAutoInstall,

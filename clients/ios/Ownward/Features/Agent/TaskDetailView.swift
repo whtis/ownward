@@ -6,6 +6,28 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
+/// 扁平化对话流行：使用跨分页稳定绝对 ID，避免省略窗口变化或加载更早消息时 SwiftUI 视图身份重建跳屏
+enum TaskStreamRow: Identifiable, Equatable {
+    case message(absIdx: Int, localIdx: Int, segIdx: Int)
+    case processEntry(absStart: Int, segStart: Int)
+
+    var id: String {
+        switch self {
+        case .message(let absIdx, _, _): return "m-\(absIdx)"
+        case .processEntry(let absStart, _): return "p-\(absStart)"
+        }
+    }
+}
+
+private struct TaskFollowKey: Equatable {
+    let lastRowId: String
+    let rowCount: Int
+    let optimisticCount: Int
+    let running: Bool
+    let partialTick: Int
+    let receiptHash: Int
+}
+
 @MainActor @Observable
 final class TaskSessionStore {
     let client: OwnwardClient
@@ -19,14 +41,20 @@ final class TaskSessionStore {
     var allowFullAccess = false
     /// 线程卡进来：这一问在会话全量消息里的下标
     var focusOrd: Int?
-    var focusId: Int?
+    var focusId: String?
+    /// 加载更早历史后用于锚定原先顶部第一条
+    var restoreAnchor: ScrollRestoreAnchor?
+    private var restoreAnchorToken = 0
     var sending = false
     static let msgPage = 400
     var msgTail = TaskSessionStore.msgPage
-    /// 预计算的分段与摘要：只在 state 变了时算一次，绝不放在 body 里每次重绘重算
+    /// 预计算的分段、扁平可见流与摘要：只在 state 变了时算一次，绝不放在 body 里每次重绘重算
     private(set) var segs: [Segment] = []
+    private(set) var streamRows: [TaskStreamRow] = []
     private(set) var summaries: [Int: SegmentSummary] = [:]
+    private(set) var alerts: [Int: TurnAlert] = [:]
     private(set) var recentErrors: Int = 0
+    private(set) var headerAlert: TurnAlert? = nil
     let partial = TypewriterBuffer()
     /// 乐观发送中的本地消息
     var optimisticSends: [OptimisticSend] = []
@@ -39,6 +67,14 @@ final class TaskSessionStore {
     var detail: WorkItemDetailResponse?
     var detailError: String?
     var markingSeen = false
+    var markingUnread = false
+    /// 进入详情页后至多自动消除一次普通未读；若用户在当前页主动点「标为未读」，则保护不再被轮询覆写
+    private var autoMarkedSeenForVisit = false
+    private var manualUnreadGuarded = false
+    var isPinned = false
+    var pinning = false
+    var isArchived = false
+    var archiving = false
     var timezone: String?
     let detailId: String
     /// 深链要优先展示的那张审批卡（requestId）
@@ -68,18 +104,54 @@ final class TaskSessionStore {
 
     private func recomputeDerived() {
         guard let s = state else {
-            segs = []; summaries = [:]; recentErrors = 0; return
+            segs = []; streamRows = []; summaries = [:]; alerts = [:]; recentErrors = 0; headerAlert = nil; return
         }
         let running = s.isRunning
         let paused = running && (!s.pending.isEmpty || bgWaiting(s.messages, turn: s.turn))
         let nextSegs = splitConversation(s.messages, running: running, paused: paused)
+        let dockHandlingQuestion = running && s.pending.contains { $0.kind == "question" || $0.toolName == "AskUserQuestion" }
         var nextSums: [Int: SegmentSummary] = [:]
-        for seg in nextSegs where !seg.process.isEmpty {
-            nextSums[seg.start] = segmentSummary(seg, msgs: s.messages)
+        var nextAlerts: [Int: TurnAlert] = [:]
+        var nextRows: [TaskStreamRow] = []
+        let omitted = s.omitted
+        for (segIdx, seg) in nextSegs.enumerated() {
+            let visibleMain: [Int] = {
+                if dockHandlingQuestion && segIdx == nextSegs.count - 1 {
+                    return seg.main.enumerated().compactMap { idx, msgIdx in
+                        if idx == seg.main.count - 1, msgIdx < s.messages.count, isAskToolMsg(s.messages[msgIdx]) { return nil }
+                        return msgIdx
+                    }
+                }
+                return seg.main
+            }()
+            let splitMain = splitMainForProc(visibleMain, msgs: s.messages)
+            for msgIdx in splitMain.beforeProc where msgIdx < s.messages.count {
+                nextRows.append(.message(absIdx: msgIdx + omitted, localIdx: msgIdx, segIdx: segIdx))
+            }
+            if !seg.process.isEmpty {
+                nextSums[seg.start] = segmentSummary(seg, msgs: s.messages)
+                let te = matchSegmentTurnEnd(s.messages, segs: nextSegs, k: segIdx, turnEnds: s.turnEnds)
+                if let al = segmentAlert(seg, msgs: s.messages, turnEnd: te) { nextAlerts[seg.start] = al }
+                if !seg.running {
+                    nextRows.append(.processEntry(absStart: seg.start + omitted, segStart: seg.start))
+                }
+            }
+            for msgIdx in splitMain.afterProc where msgIdx < s.messages.count {
+                nextRows.append(.message(absIdx: msgIdx + omitted, localIdx: msgIdx, segIdx: segIdx))
+            }
         }
         segs = nextSegs
+        streamRows = nextRows
         summaries = nextSums
+        alerts = nextAlerts
         recentErrors = latestErrors(nextSegs)
+        if let last = nextSegs.last {
+            let te = matchSegmentTurnEnd(s.messages, segs: nextSegs, k: nextSegs.count - 1, turnEnds: s.turnEnds)
+            let taskFailed = detail?.card?.failed == true || (detail?.item?.status == "exited" && (detail?.item?.exitCode ?? 0) != 0)
+            headerAlert = segmentAlert(last, msgs: s.messages, turnEnd: te, taskFailed: taskFailed)
+        } else {
+            headerAlert = nil
+        }
     }
 
     func refreshDetail() async {
@@ -90,22 +162,115 @@ final class TaskSessionStore {
                 SessionSnapshotCache.shared.put(taskId, state: state, detail: next, etag: etag, tail: msgTail)
             }
             detailError = nil
+            if !autoMarkedSeenForVisit, !manualUnreadGuarded, let card = next.card, canAutoMarkSeen(card) {
+                autoMarkedSeenForVisit = true
+                await markSeen(silent: true)
+            }
         } catch {
             detailError = error.userMessage
         }
     }
 
-    func markSeen() async {
-        guard let card = detail?.card, !card.seen, !markingSeen else { return }
+    func refreshPinState() async {
+        async let pins = try? client.pinnedSessions()
+        async let arch = try? client.archivedSessions()
+        if let res = await pins {
+            isPinned = res.pinned.contains { $0.kind == "task" && $0.ref == taskId }
+        }
+        if let res = await arch, res.ok {
+            isArchived = res.archived[taskId] != nil
+        }
+    }
+
+    func toggleArchive() async {
+        guard !archiving else { return }
+        let restore = isArchived
+        archiving = true
+        defer { archiving = false }
+        do {
+            _ = try await client.archiveSessions(ids: [taskId], restore: restore)
+            isArchived = !restore
+            Haptics.success()
+            notice = restore ? tr("已恢复到工作中", "Restored to active") : tr("已归档", "Archived")
+            await refreshDetail()
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+    }
+
+    func togglePin() async {
+        guard !pinning else { return }
+        let next = !isPinned
+        pinning = true
+        defer { pinning = false }
+        do {
+            _ = try await client.setSessionPinned(
+                kind: "task",
+                ref: taskId,
+                pin: next,
+                project: detail?.card?.who.project.isEmpty == false ? detail?.card?.who.project : nil,
+                title: detail?.card?.title.isEmpty == false ? detail?.card?.title : detail?.item?.title
+            )
+            isPinned = next
+            Haptics.success()
+            notice = next ? tr("已置顶到顶部", "Pinned to top") : tr("已取消置顶", "Unpinned")
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+    }
+
+    private func applyOptimisticCardSeen(_ seen: Bool) {
+        guard var d = detail, var card = d.card else { return }
+        card.seen = seen
+        card.fresh = !seen
+        card.manualUnread = seen ? nil : true
+        card.unreadCount = nil
+        d.card = card
+        detail = d
+        SessionSnapshotCache.shared.put(taskId, state: state, detail: d, etag: etag, tail: msgTail)
+    }
+
+    func markSeen(silent: Bool = false) async {
+        guard let card = detail?.card, (!card.seen || card.manualUnread == true), !markingSeen else { return }
         markingSeen = true
+        manualUnreadGuarded = false
+        autoMarkedSeenForVisit = true
+        applyOptimisticCardSeen(true)
         defer { markingSeen = false }
         do {
             _ = try await client.workItemsSeen(ids: [card.id])
-            Haptics.success()
-            notice = tr("已标为已读", "Marked as read")
+            if !silent {
+                Haptics.success()
+                notice = tr("已标为已读", "Marked as read")
+            }
         } catch let e as ApiError where e.errorCode == "WORK_ITEM_GONE" {
-            notice = tr("已标为已读", "Marked as read")
+            if !silent { notice = tr("已标为已读", "Marked as read") }
         } catch {
+            if !silent {
+                notice = error.userMessage
+                Haptics.error()
+            }
+        }
+        await refreshDetail()
+    }
+
+    func markUnread() async {
+        guard let card = detail?.card, canMarkUnread(card), !markingUnread else { return }
+        markingUnread = true
+        manualUnreadGuarded = true
+        autoMarkedSeenForVisit = true
+        applyOptimisticCardSeen(false)
+        defer { markingUnread = false }
+        do {
+            _ = try await client.workItemsUnread(ids: [card.id])
+            Haptics.success()
+            notice = tr("已标为未读", "Marked as unread")
+        } catch let e as ApiError where e.errorCode == "WORK_ITEM_GONE" {
+            notice = tr("已标为未读", "Marked as unread")
+        } catch {
+            manualUnreadGuarded = false
             notice = error.userMessage
             Haptics.error()
         }
@@ -156,12 +321,18 @@ final class TaskSessionStore {
     }
 
     func loadEarlier() async {
+        let prevOmitted = state?.omitted ?? 0
+        let anchorId = streamRows.first?.id
         msgTail += Self.msgPage
         etag = nil
         await refresh(force: true)
+        if let anchorId, (state?.omitted ?? prevOmitted) < prevOmitted {
+            restoreAnchorToken += 1
+            restoreAnchor = ScrollRestoreAnchor(id: anchorId, token: restoreAnchorToken)
+        }
     }
 
-    var pollInterval: Duration { state?.isRunning == true ? .milliseconds(2500) : .seconds(8) }
+    var pollInterval: Duration { (state?.isRunning == true || state?.hasActiveDeliveryReceipt == true) ? .milliseconds(2500) : .seconds(8) }
 
     func send(text: String, images: [OutImage], uploadScope: String? = nil, fileNames: [String] = [], retryOptId: String? = nil) async -> Bool {
         let cmid = retryOptId ?? "m-\(UUID().uuidString.lowercased())"
@@ -174,6 +345,7 @@ final class TaskSessionStore {
         defer { sending = false }
         do {
             _ = try await client.devSend(id: taskId, text: text, images: images, uploadScope: uploadScope, clientMutationId: cmid)
+            manualUnreadGuarded = false
             etag = nil
             await refresh(force: true)
             return true
@@ -191,6 +363,7 @@ final class TaskSessionStore {
     func sendAskAnswer(_ text: String) async -> Bool {
         do {
             _ = try await client.devSend(id: taskId, text: text, images: [])
+            manualUnreadGuarded = false
             etag = nil
             await refresh(force: true)
             return true
@@ -366,7 +539,7 @@ final class TaskSessionStore {
         }
         if let targetSeg = segs.first(where: { seg in seg.main.contains { $0 + s.omitted >= ord } }),
            let firstIdx = targetSeg.main.first {
-            focusId = firstIdx + s.omitted
+            focusId = "m-\(firstIdx + s.omitted)"
         }
         focusOrd = nil
     }
@@ -380,12 +553,16 @@ final class TaskSessionStore {
                         applyDecisionEvent(ev.data)
                         await refresh(force: true)
                     }
-                    if ev.event == "work",
-                       let payload = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)),
-                       let card = payload.items.first(where: { $0.id == detailId }) {
-                        let cur = detail?.card
-                        if cur == nil || card.lastAt != cur?.lastAt || card.column != cur?.column || card.pending != cur?.pending || card.collaboration != cur?.collaboration {
-                            await refreshDetail()
+                    if ev.event == "work" {
+                        if state?.hasActiveDeliveryReceipt == true {
+                            await refresh(force: true)
+                        }
+                        if let payload = try? JSONDecoder().decode(WorkItemsPayload.self, from: Data(ev.data.utf8)),
+                           let card = payload.items.first(where: { $0.id == detailId }) {
+                            let cur = detail?.card
+                            if cur == nil || card.lastAt != cur?.lastAt || card.column != cur?.column || card.pending != cur?.pending || card.collaboration != cur?.collaboration || card.seen != cur?.seen || card.manualUnread != cur?.manualUnread {
+                                await refreshDetail()
+                            }
                         }
                     }
                 }
@@ -463,16 +640,53 @@ struct TaskDetailView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if let card = store.detail?.card, canQuickMarkSeen(card) {
+                if let card = store.detail?.card {
+                    if canQuickMarkSeen(card) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                Haptics.tap()
+                                Task { await store.markSeen() }
+                            } label: {
+                                Image(systemName: "envelope.open").foregroundStyle(OW.accent)
+                            }
+                            .disabled(store.markingSeen)
+                            .accessibilityLabel(tr("标为已读", "Mark as read"))
+                        }
+                    } else if canMarkUnread(card) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                Haptics.tap()
+                                Task { await store.markUnread() }
+                            } label: {
+                                Image(systemName: "envelope.badge").foregroundStyle(OW.textDim)
+                            }
+                            .disabled(store.markingUnread)
+                            .accessibilityLabel(tr("标为未读", "Mark as unread"))
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Haptics.tap()
+                        Task { await store.togglePin() }
+                    } label: {
+                        Image(systemName: store.isPinned ? "pin.fill" : "pin")
+                            .foregroundStyle(store.isPinned ? OW.accent : OW.textDim)
+                    }
+                    .disabled(store.pinning)
+                    .accessibilityLabel(store.isPinned ? tr("取消置顶", "Unpin") : tr("置顶", "Pin"))
+                }
+                if store.isArchived || (!running && pendingList.isEmpty && (store.detail?.card.map(canArchiveMobileItem) ?? true)) {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             Haptics.tap()
-                            Task { await store.markSeen() }
+                            Task { await store.toggleArchive() }
                         } label: {
-                            Image(systemName: "checkmark.circle").foregroundStyle(OW.success)
+                            Image(systemName: store.isArchived ? "tray.and.arrow.up" : "archivebox")
+                                .foregroundStyle(store.isArchived ? OW.accent : OW.textDim)
                         }
-                        .disabled(store.markingSeen)
-                        .accessibilityLabel(tr("标为已读", "Mark as read"))
+                        .disabled(store.archiving)
+                        .accessibilityLabel(store.isArchived ? tr("恢复到工作中", "Restore to active") : tr("归档", "Archive"))
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -483,8 +697,8 @@ struct TaskDetailView: View {
                     } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "square.stack.3d.up")
-                            if store.recentErrors > 0 {
-                                Circle().fill(OW.danger).frame(width: 7, height: 7).offset(x: 3, y: -2)
+                            if let al = store.headerAlert, al.tone != "muted" {
+                                Circle().fill(al.tone == "warn" ? OW.warn : OW.danger).frame(width: 7, height: 7).offset(x: 3, y: -2)
                             }
                         }
                     }
@@ -540,6 +754,7 @@ struct TaskDetailView: View {
             .poll(id: "task-\(taskId)") { await store.refresh(); return store.pollInterval }
             .poll(id: "detail-\(store.detailId)") { await store.refreshDetail(); return running ? .seconds(10) : .seconds(30) }
             .task { await store.loadAux(threadIndex: threadIndex) }
+            .task { await store.refreshPinState() }
             .task { await store.listenDecisions() }
             .task {
                 #if DEBUG
@@ -593,13 +808,32 @@ struct TaskDetailView: View {
     /// 仅在存在真正需要用户注意的状态时渲染顶部告警/计划条；平时 0 占用
     @ViewBuilder
     private var alertStrips: some View {
+        let showArchived = store.isArchived
         let showDangerMode = state?.approvalMode == "all-access"
         let showPlan = running && !(state?.plan.isEmpty ?? true)
         let collab = store.detail?.collaboration
         let showStale = state?.stale == true
         let showErr = store.error != nil
-        if showDangerMode || showPlan || collab != nil || showStale || showErr {
+        if showArchived || showDangerMode || showPlan || collab != nil || showStale || showErr {
             VStack(alignment: .leading, spacing: 2) {
+                if showArchived {
+                    HStack(spacing: 8) {
+                        Image(systemName: "archivebox").font(.system(size: 12)).foregroundStyle(OW.textDim)
+                        Text(tr("这个会话已归档：对话保留，有新活动会自动回到工作中", "Archived session: history preserved, new activity restores it."))
+                            .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button(tr("恢复", "Restore")) {
+                            Haptics.tap()
+                            Task { await store.toggleArchive() }
+                        }
+                        .font(.owLabelS.weight(.semibold))
+                        .foregroundStyle(OW.accent)
+                        .buttonStyle(.plain)
+                        .disabled(store.archiving)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(OW.surface2.opacity(0.85))
+                }
                 if showDangerMode {
                     Button {
                         Haptics.tap()
@@ -688,20 +922,31 @@ struct TaskDetailView: View {
         }
     }
 
-    /// 干净的单流对话主体：仅渲染每段的 main（输入/输出/提问卡/真错误）+ 轻量过程入口 + 实时状态 + 乐观气泡
+    /// 干净的单流对话主体：扁平绝对 ID 列表 + 隔离流式打字机刷新，隐藏工具消息不触发跳屏
     private var chatBody: some View {
         let msgs = state?.messages ?? []
         let omitted = state?.omitted ?? 0
-        let total = omitted + msgs.count + store.optimisticSends.count
-        let partial = store.partial.displayed
         let segs = store.segs
+        let rows = store.streamRows
         let dockHandlingQuestion = running && pendingList.contains { $0.kind == "question" || $0.toolName == "AskUserQuestion" }
         let readOnlyAsk = !(state?.canInput ?? false) || dockHandlingQuestion
+        let receiptHash = msgs.filter(isDeliveryReceiptMsg).reduce(0) { acc, m in
+            acc &+ (m.receipt?.status.hashValue ?? 0) &+ (m.receipt?.phase?.hashValue ?? 0)
+        }
+        let followKey = TaskFollowKey(
+            lastRowId: rows.last?.id ?? "",
+            rowCount: rows.count,
+            optimisticCount: store.optimisticSends.count,
+            running: running,
+            partialTick: running ? store.partial.followTick : 0,
+            receiptHash: receiptHash
+        )
 
         return ConversationScroll(
-            followKey: total * 1000 + pendingList.count * 7 + partial.utf16.count / 40 + (running ? 1 : 0),
+            followKey: followKey,
             focusId: store.focusId,
-            scrollToBottomTrigger: store.scrollToBottomTrigger
+            scrollToBottomTrigger: store.scrollToBottomTrigger,
+            restoreAnchor: store.restoreAnchor
         ) {
             if omitted > 0 {
                 Button { Task { await store.loadEarlier() } } label: {
@@ -714,32 +959,19 @@ struct TaskDetailView: View {
                 EmptyHint(text: tr("这件事还没有对话", "No messages yet"))
             }
 
-            ForEach(Array(segs.enumerated()), id: \.element.start) { segIdx, seg in
-                let turnStart = seg.start + omitted
-                let visibleMain: [Int] = {
-                    if dockHandlingQuestion && segIdx == segs.count - 1 {
-                        return seg.main.enumerated().compactMap { idx, msgIdx in
-                            if idx == seg.main.count - 1, msgIdx < msgs.count, isAskToolMsg(msgs[msgIdx]) { return nil }
-                            return msgIdx
+            ForEach(rows) { row in
+                switch row {
+                case .message(_, let localIdx, let segIdx):
+                    if localIdx < msgs.count, segIdx < segs.count {
+                        mainMsgRow(msgs[localIdx], localIdx: localIdx, msgs: msgs, seg: segs[segIdx], readOnlyAsk: readOnlyAsk)
+                    }
+                case .processEntry(let absStart, let segStart):
+                    if let sum = store.summaries[segStart] {
+                        ProcEntryRow(summary: sum, alert: store.alerts[segStart]) {
+                            Haptics.selection()
+                            sheetTurnStart = absStart
+                            sheetTab = .process
                         }
-                    }
-                    return seg.main
-                }()
-
-                ForEach(visibleMain, id: \.self) { msgIdx in
-                    if msgIdx < msgs.count {
-                        let m = msgs[msgIdx]
-                        mainMsgRow(m, localIdx: msgIdx, msgs: msgs, seg: seg, readOnlyAsk: readOnlyAsk)
-                            .id(msgIdx + omitted)
-                    }
-                }
-
-                if !seg.running, !seg.process.isEmpty {
-                    let sum = store.summaries[seg.start] ?? segmentSummary(seg, msgs: msgs)
-                    ProcEntryRow(summary: sum) {
-                        Haptics.selection()
-                        sheetTurnStart = turnStart
-                        sheetTab = .process
                     }
                 }
             }
@@ -749,12 +981,13 @@ struct TaskDetailView: View {
                 let lastProc = lastSeg?.process.last.flatMap { $0 < msgs.count ? msgs[$0] : nil }
                 let nowText = liveNowDoing(plan: state?.plan ?? [], lastProcessMsg: lastProc)
                 LiveEntryCard(
-                    tools: lastSeg?.tools ?? 0,
+                    tools: lastSeg.map { $0.hasCallIds ? $0.toolCalls : $0.tools } ?? 0,
+                    hasCallIds: lastSeg?.hasCallIds ?? false,
                     errors: lastSeg?.errors ?? 0,
                     waiting: !pendingList.isEmpty,
                     bgWaiting: bgWaiting(msgs, turn: state?.turn),
                     nowDoing: nowText,
-                    partial: partial,
+                    partialBuffer: store.partial,
                     running: running
                 ) {
                     Haptics.selection()
@@ -790,6 +1023,7 @@ struct TaskDetailView: View {
             localIdx: localIdx,
             msgs: msgs,
             client: client,
+            timezone: store.timezone,
             readOnlyAsk: readOnlyAsk,
             onSubmitAsk: submitAskAction(readOnly: readOnlyAsk),
             onRetryFailure: retryAction(for: seg, msgs: msgs)
@@ -872,6 +1106,7 @@ private struct MainMsgRowView: View {
     let localIdx: Int
     let msgs: [DevMsg]
     let client: OwnwardClient
+    let timezone: String?
     let readOnlyAsk: Bool
     let onSubmitAsk: ((String) async -> Bool)?
     let onRetryFailure: (() -> Void)?
@@ -879,6 +1114,7 @@ private struct MainMsgRowView: View {
     private var dividerText: String {
         if !msg.text.isEmpty { return msg.text }
         if msg.name == "fork" { return tr("已从原会话分叉", "Forked from previous session") }
+        if msg.name == "compact" { return tr("系统自动压缩上下文", "System auto-compacted context") }
         return tr("已切换引擎，旧会话历史保留", "Engine switched, history preserved")
     }
 
@@ -887,12 +1123,14 @@ private struct MainMsgRowView: View {
             askRow
         } else if msg.role == "system", isFailureSystemMsgSplit(msg) {
             FailureMessageCard(text: msg.text, onRetry: onRetryFailure)
-        } else if msg.role == "system", msg.name == "handoff" || msg.name == "fork" {
+        } else if msg.role == "system", msg.name == "handoff" || msg.name == "fork" || msg.name == "compact" {
             RoleNoticeDivider(text: dividerText)
         } else if msg.role == "system", msg.name == "warning" || msg.name == "role-dirty" {
             warningRow
         } else if msg.role == "system", msg.name == "role-report" {
             reportRow
+        } else if msg.role == "system", msg.name == "delivery-receipt" {
+            DeliveryReceiptCardView(receipt: msg.receipt, fallbackText: msg.text, ts: msg.ts, timezone: timezone)
         } else {
             DevMessageRow(msg: msg, client: client)
         }
@@ -941,23 +1179,307 @@ private struct MainMsgRowView: View {
     }
 }
 
+/// 会话内交付 / 拍板回执卡（对齐 Web DeliveryReceiptCard 与 Android DeliveryReceiptCard）。
+struct DeliveryReceiptCardView: View {
+    let receipt: SessionReceipt?
+    let fallbackText: String
+    let ts: String
+    let timezone: String?
+
+    private var statusColor: Color {
+        switch receipt?.status {
+        case "running", "waiting_idle": return OW.accent
+        case "shipped", "staged", "pr_opened", "pushed": return OW.success
+        case "failed": return OW.danger
+        default: return OW.textDim
+        }
+    }
+
+    private var borderColor: Color {
+        switch receipt?.status {
+        case "running", "waiting_idle": return OW.accent.opacity(0.38)
+        case "shipped", "staged", "pr_opened", "pushed": return OW.success.opacity(0.35)
+        case "failed": return OW.danger.opacity(0.45)
+        default: return OW.outlineFaint
+        }
+    }
+
+    private var cardBg: Color {
+        receipt?.status == "failed" ? OW.danger.opacity(0.08) : OW.surface2
+    }
+
+    private var statusLabel: String {
+        guard let r = receipt else { return tr("交付回执", "Delivery receipt") }
+        switch r.status {
+        case "running": return tr("交付执行中", "Delivery in progress")
+        case "waiting_idle": return tr("等待 Runner 空闲升级生产", "Waiting for Runner idle to upgrade prod")
+        case "shipped": return tr("已上线生产", "Shipped to production")
+        case "staged": return tr("已放预发布", "Staged on preview")
+        case "pr_opened": return tr("已开 PR", "PR opened")
+        case "pushed": return tr("已推送分支", "Branch pushed")
+        case "skipped": return tr("已暂不发布", "Release skipped")
+        case "shelved": return r.kind == "delivery" ? tr("已暂不交付", "Delivery shelved") : tr("已搁置", "Shelved")
+        case "decided": return tr("已拍板", "Decided")
+        case "failed": return tr("交付失败", "Delivery failed")
+        default: return tr("交付回执", "Delivery receipt")
+        }
+    }
+
+    private var localizedChoice: String {
+        guard let r = receipt else { return "" }
+        switch r.action {
+        case "stage-ship": return tr("预发布并上线", "Stage & Ship")
+        case "stage": return tr("仅放预发布", "Stage only")
+        case "pr": return tr("提交并开 PR", "Commit & Open PR")
+        case "push": return tr("仅推送分支", "Push branch only")
+        case "skip": return r.status == "shelved" ? tr("暂不交付", "Skip delivery") : tr("暂不发布", "Skip release")
+        default: return r.choiceLabel
+        }
+    }
+
+    private var showChoice: Bool {
+        guard let r = receipt, !localizedChoice.isEmpty else { return false }
+        if r.status == "skipped" || (r.status == "shelved" && r.kind == "delivery") { return false }
+        return true
+    }
+
+    private var viaLabel: String {
+        switch receipt?.via {
+        case "web": return "Web"
+        case "mobile": return tr("手机", "Mobile")
+        case "lark": return tr("飞书", "Lark")
+        default: return ""
+        }
+    }
+
+    private func formatStamp(_ iso: String) -> String {
+        guard let d = TimeFormat.parse(iso) else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeFormat.zone(timezone)
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: d)
+    }
+
+    private var whenLabel: String {
+        let start = formatStamp(receipt?.actedAt.isEmpty == false ? receipt!.actedAt : ts)
+        guard !start.isEmpty else { return "" }
+        guard let endIso = receipt?.endedAt, !endIso.isEmpty else { return start }
+        let end = formatStamp(endIso)
+        if end.isEmpty || end == start { return start }
+        if start.prefix(5) == end.prefix(5) {
+            return "\(start) → \(end.dropFirst(6))"
+        }
+        return "\(start) → \(end)"
+    }
+
+    private func safeHTTPUrl(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        return url
+    }
+
+    private func prLinkText(_ raw: String) -> String {
+        if let range = raw.range(of: #"/(?:pull|merge_requests)/(\d+)\b"#, options: .regularExpression) {
+            let digits = raw[range].split(separator: "/").last.map(String.init) ?? ""
+            if !digits.isEmpty { return "PR #\(digits)" }
+        }
+        return tr("打开 PR", "Open PR")
+    }
+
+    private var factItems: [String] {
+        guard let r = receipt else { return [] }
+        var out: [String] = []
+        if r.kind == "signoff", !r.title.isEmpty { out.append(r.title) }
+        if r.pushed == true {
+            out.append(r.targetBranch == "master" ? tr("已推送 origin/master", "Pushed to origin/master") : tr("已推送远端", "Pushed to remote"))
+        } else if r.pushed == false, r.targetBranch == "master" {
+            out.append(tr("仅本地合入", "Merged locally only"))
+        }
+        if r.status == "shipped", r.deployed != false {
+            out.append(tr("生产服务已升级", "Production service upgraded"))
+        } else if r.status == "staged" {
+            out.append(tr("未合入主干（仅预发布）", "Not merged to master (preview only)"))
+        } else if r.status == "failed", r.targetBranch == "master", r.deployed == false {
+            out.append(tr("尚未升级生产", "Production not upgraded yet"))
+        } else if r.status == "skipped" || (r.status == "shelved" && r.kind == "delivery") {
+            out.append(tr("分支与工作区保留", "Branch and worktree kept"))
+        } else if r.status == "decided", r.kind == "delivery", let sum = r.summary, !sum.isEmpty {
+            out.append(sum)
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private var statusGlyph: some View {
+        switch receipt?.status {
+        case "running", "waiting_idle":
+            StatusDot(color: OW.accent)
+        case "shipped", "staged", "pr_opened", "pushed", "decided":
+            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(statusColor)
+        case "failed":
+            Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(statusColor)
+        default:
+            Image(systemName: "minus.circle").font(.system(size: 12)).foregroundStyle(statusColor)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(spacing: 5) {
+                    statusGlyph
+                    Text(statusLabel)
+                        .font(.owBodyS.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                }
+                if showChoice {
+                    Text("·").font(.owBodyS).foregroundStyle(OW.textDim)
+                    Text(tr("点选「\(localizedChoice)」", "Selected \"\(localizedChoice)\""))
+                        .font(.owBodyS.weight(.medium))
+                        .foregroundStyle(OW.text)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                let right = [viaLabel, whenLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !right.isEmpty {
+                    Text(right)
+                        .font(.owMonoS)
+                        .foregroundStyle(OW.textDim)
+                        .lineLimit(1)
+                }
+            }
+
+            if let r = receipt {
+                let branchFlow: String = {
+                    if let b = r.branch, !b.isEmpty, let tb = r.targetBranch, !tb.isEmpty, tb != b { return "\(b) → \(tb)" }
+                    return r.branch ?? r.targetBranch ?? ""
+                }()
+                let prUrl = safeHTTPUrl(r.prUrl)
+                let previewUrl = safeHTTPUrl(r.previewUrl)
+
+                if !branchFlow.isEmpty || (r.commitSha?.isEmpty == false) {
+                    HStack(spacing: 6) {
+                        if !branchFlow.isEmpty {
+                            Text(branchFlow)
+                                .font(.owMonoS)
+                                .foregroundStyle(OW.text)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(OW.surface3, in: RoundedRectangle(cornerRadius: OWRadius.xs))
+                                .lineLimit(1)
+                        }
+                        if let sha = r.commitSha, !sha.isEmpty {
+                            Text(sha)
+                                .font(.owMonoS)
+                                .foregroundStyle(OW.text)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(OW.surface3, in: RoundedRectangle(cornerRadius: OWRadius.xs))
+                        }
+                    }
+                }
+
+                if !factItems.isEmpty || prUrl != nil || previewUrl != nil {
+                    HStack(spacing: 8) {
+                        if !factItems.isEmpty {
+                            Text(factItems.joined(separator: " · "))
+                                .font(.owBodyS)
+                                .foregroundStyle(OW.textDim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let prUrl {
+                            Link("\(prLinkText(prUrl.absoluteString)) ↗", destination: prUrl)
+                                .font(.owBodyS.weight(.medium))
+                                .foregroundStyle(OW.accent)
+                        }
+                        if let previewUrl {
+                            Link(tr("打开预发布 ↗", "Open preview ↗"), destination: previewUrl)
+                                .font(.owBodyS.weight(.medium))
+                                .foregroundStyle(OW.accent)
+                        }
+                    }
+                }
+
+                if r.isActive, let phase = r.phase, !phase.isEmpty {
+                    Text(phase)
+                        .font(.owBodyS)
+                        .foregroundStyle(OW.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if r.status == "failed", (r.failureStage?.isEmpty == false || r.errorSummary?.isEmpty == false) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if let stage = r.failureStage, !stage.isEmpty {
+                            Text(tr("失败阶段：\(stage)", "Failed stage: \(stage)"))
+                                .font(.owLabelS.weight(.semibold))
+                                .foregroundStyle(OW.danger)
+                        }
+                        if let err = r.errorSummary, !err.isEmpty {
+                            Text(err)
+                                .font(.owBodyS)
+                                .foregroundStyle(OW.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(OW.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: OWRadius.s))
+                }
+
+                if r.status == "shelved", let reason = r.reason, !reason.isEmpty {
+                    Text(tr("理由：\(reason)", "Reason: \(reason)"))
+                        .font(.owBodyS)
+                        .foregroundStyle(OW.textDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if !fallbackText.isEmpty {
+                Text(fallbackText)
+                    .font(.owBodyS)
+                    .foregroundStyle(OW.textDim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(cardBg, in: RoundedRectangle(cornerRadius: OWRadius.m))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.m).strokeBorder(borderColor, lineWidth: 1))
+        .padding(.horizontal, 16).padding(.vertical, 5)
+        .copyOnLongPress(fallbackText)
+    }
+}
+
 private struct ProcEntryRow: View {
     let summary: SegmentSummary
+    var alert: TurnAlert? = nil
     let onTap: () -> Void
 
     var body: some View {
-        let parts: [String] = [
-            summary.tools > 0 ? tr("\(String(summary.tools)) 步", "\(String(summary.tools)) steps")
-                : (summary.thinking > 0 ? tr("思考 \(String(summary.thinking)) 次", "\(String(summary.thinking)) thoughts") : ""),
-            summary.edits > 0 ? tr("改 \(String(summary.edits)) 个文件", "\(String(summary.edits)) files") : "",
-            durationText(ms: summary.durationMs),
-        ].filter { !$0.isEmpty }
+        let countPart: String = {
+            if summary.tools > 0 {
+                return summary.hasCallIds
+                    ? tr("\(String(summary.toolCalls)) 次调用", "\(String(summary.toolCalls)) calls")
+                    : tr("工具记录 \(String(summary.tools)) 条", "\(String(summary.tools)) tool logs")
+            }
+            return summary.thinking > 0 ? tr("思考 \(String(summary.thinking)) 次", "\(String(summary.thinking)) thoughts") : ""
+        }()
+        let editPart: String = summary.edits > 0
+            ? (summary.editsProven
+                ? tr("改 \(String(summary.edits)) 个文件", "\(String(summary.edits)) files")
+                : tr("涉及 \(String(summary.edits)) 个文件", "\(String(summary.edits)) files touched"))
+            : ""
+        let parts: [String] = [countPart, editPart, durationText(ms: summary.durationMs)].filter { !$0.isEmpty }
         let label = parts.isEmpty ? tr("过程 \(String(summary.processCount)) 条", "\(String(summary.processCount)) events") : parts.joined(separator: " · ")
+        let ver = formatVerifySummary(summary.verifications)
+        let borderColor: Color = alert?.tone == "bad" ? OW.danger.opacity(0.35) : (alert?.tone == "warn" ? OW.warn.opacity(0.35) : OW.outlineFaint)
 
         Button(action: onTap) {
             HStack(spacing: 8) {
                 Text(label).font(.owMonoS).foregroundStyle(OW.textDim).lineLimit(1)
                 Spacer(minLength: 4)
+                if let ver {
+                    Text(ver.text)
+                        .font(.owLabelS.weight(.medium))
+                        .foregroundStyle(ver.tone == "ok" ? OW.success : (ver.tone == "bad" ? OW.danger : OW.textDim))
+                        .lineLimit(1)
+                }
                 if summary.errors > 0 {
                     Text(tr("⚠ \(String(summary.errors)) 出错", "⚠ \(String(summary.errors)) errors"))
                         .font(.owLabelS.weight(.semibold)).foregroundStyle(OW.danger)
@@ -966,7 +1488,7 @@ private struct ProcEntryRow: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(OW.surface2.opacity(0.75), in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(summary.errors > 0 ? OW.danger.opacity(0.35) : OW.outlineFaint, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(borderColor, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -976,17 +1498,21 @@ private struct ProcEntryRow: View {
 
 private struct LiveEntryCard: View {
     let tools: Int
+    var hasCallIds: Bool = false
     let errors: Int
     let waiting: Bool
     let bgWaiting: Bool
     let nowDoing: String
-    let partial: String
+    let partialBuffer: TypewriterBuffer
     let running: Bool
     let onOpenProcess: () -> Void
 
     var body: some View {
+        let countText = tools > 0
+            ? (hasCallIds ? tr("第 \(String(tools)) 次调用", "Call \(String(tools))") : tr("工具记录 \(String(tools)) 条", "\(String(tools)) tool logs"))
+            : ""
         let head = [
-            tools > 0 ? tr("第 \(String(tools)) 步", "Step \(String(tools))") : "",
+            countText,
             waiting ? tr("已暂停，等你处理", "Paused, waiting for you")
                 : (bgWaiting ? tr("等后台任务汇报", "Waiting for background task") : tr("进行中", "Working")),
             nowDoing,
@@ -1010,12 +1536,23 @@ private struct LiveEntryCard: View {
             }
             .buttonStyle(.plain)
 
-            if !partial.isEmpty {
-                StreamingMarkdown(text: partial, showCursor: running)
-                    .copyOnLongPress(partial)
-            }
+            LivePartialMarkdown(buffer: partialBuffer, running: running)
         }
         .padding(.horizontal, 16).padding(.vertical, 6)
+    }
+}
+
+/// 隔离 TypewriterBuffer.displayed 的 60fps 观察边界：流式吐字只重绘本行，不触发整页 TaskDetailView 重算
+private struct LivePartialMarkdown: View {
+    let buffer: TypewriterBuffer
+    let running: Bool
+
+    var body: some View {
+        let partial = buffer.displayed
+        if !partial.isEmpty {
+            StreamingMarkdown(text: partial, showCursor: running)
+                .copyOnLongPress(partial)
+        }
     }
 }
 

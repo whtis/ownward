@@ -306,7 +306,7 @@ async function callerFor(req: Request): Promise<ToolCaller | null> {
   if (!mainTask) return null;
   const kind: AgentSessionKind = mainTask.kind === "org-main" ? "org-main" : grantKind === "topic-master" ? "topic-master" : "task";
   const command = active.find((c) => c.taskId === mainTask.id);
-  return { mainTask, kind, sessionLive: !!command, ...(command ? { commandId: command.commandId, runId: command.runId } : {}) };
+  return { mainTask, kind, sessionId: session.id, sessionLive: !!command, ...(command ? { commandId: command.commandId, runId: command.runId } : {}) };
 }
 
 export async function handleAgentMcp(req: Request): Promise<Response> {

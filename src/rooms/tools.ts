@@ -301,7 +301,7 @@ registerAgentTool({
 
 registerAgentTool({
   name: "request_delivery",
-  description: "当你完成了代码修改、单测/验证并已 git commit，需要用户一键执行「预发布并上线 / 仅放预发布 / 提交并开 PR」时调用。会在请求坞挂出交付放行卡，用户点一下按钮即可完成，不必再进会话敲上线。",
+  description: "当你完成了代码修改、单测/验证并已 git commit，需要用户一键执行「预发布并上线 / 仅放预发布 / 提交并开 PR」时调用。会在请求坞挂出交付放行卡，用户点一下按钮即可完成，不必再进会话敲上线。若该分支尚未开 PR 且希望由用户通过放行卡一键开 PR，不要提前手工运行 gh pr create；若同协作树关联任务已为同分支挂卡或已开 PR，会自动去重复用。",
   kinds: ["task", "room-member"],
   inputSchema: {
     type: "object",
@@ -326,6 +326,9 @@ registerAgentTool({
       action_id: r.actionId,
       options: r.options,
       has_stage_ship: r.capability.hasStageShip,
+      ...(r.deduplicated ? { deduplicated: true } : {}),
+      ...(r.reusedFromTaskId ? { reused_from_task_id: r.reusedFromTaskId } : {}),
+      ...(r.prUrl ? { pr_url: r.prUrl } : {}),
     };
   },
 });

@@ -1,7 +1,7 @@
 // V4 统一宽侧栏事项区 DOM 冒烟测试（happy-dom）：
 // 1) 访问旧地址 ?tab=work&item=work-library 平滑规范化回 ?tab=work&item=assistant，左栏保持 wide（不缩成 slim），且无「事项库」跳页按钮；
-// 2) 状态视角：需要你置顶 + >10 条活跃人工项完整展开（不断头）+「已完成·更早」与「自动例行」默认折叠一行（首屏不拉 /api/dev/recent）；
-// 3) 点开「已完成·更早」按需请求 /api/dev/recent 合并 3 天前历史并支持分批「展开更多」，点开「自动例行」展示 Shift / 定时任务；
+// 2) 状态视角：需要你置顶 + >10 条活跃人工项完整展开（不断头）+「已读·更早」与「自动例行」默认折叠一行（首屏不拉 /api/dev/recent）；
+// 3) 点开「已读·更早」按需请求 /api/dev/recent 合并 3 天前历史并支持分批「展开更多」，点开「自动例行」展示 Shift / 定时任务；
 // 4) 点击视角切换「项目」及按 ⌘G 快捷键原地切换二级折叠组，点选任一事项右侧切会话，左栏全程保持 data-rail="wide"；
 // 5) 从深链 / ⌘K 跳入默认折叠组内的事项时，自动展开对应组并高亮当前激活行。
 import { afterAll, beforeAll, expect, test } from "bun:test";
@@ -20,7 +20,12 @@ const KEYS = [
 const saved: Record<string, unknown> = {};
 const calls: string[] = [];
 const seenPosts: string[][] = [];
+const unreadPosts: string[][] = [];
+const seenAllPosts: Array<{ ids?: string[] }> = [];
+const archivePosts: Array<{ ids?: string[]; id?: string; restore?: boolean }> = [];
 const markedSeen = new Set<string>();
+const markedUnread = new Set<string>();
+const archivedIds = new Set<string>(["arch-init"]);
 let h: any, render: any, act: any;
 
 const now = Date.now();
@@ -102,6 +107,24 @@ const RECENT_ITEMS = [
   },
 ];
 
+const ARCHIVED_INIT_ROW = {
+  id: "arch-init",
+  project: "internal",
+  title: "已归档历史调研",
+  askTitle: "已归档历史调研",
+  roleName: "ownward Owner",
+  roleId: "owner-internal",
+  providerId: "claude",
+  status: "exited",
+  exitCode: 0,
+  uncertain: false,
+  runnerState: { pending: [], turn: "idle" },
+  startedAt: "2026-11-01T08:00:00Z",
+  lastAt: now - 14 * 86_400_000,
+  msgs: 5,
+  last: "调研完成",
+};
+
 const sleep = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const until = async (pred: () => unknown) => {
   for (let i = 0; i < 120 && !pred(); i++) await act(async () => { await sleep(20); });
@@ -130,15 +153,78 @@ beforeAll(async () => {
       const body = JSON.parse(String(init.body || "{}"));
       const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
       seenPosts.push(ids);
-      for (const id of ids) markedSeen.add(id);
-      return new Response(JSON.stringify({ ok: true, count: ids.length }), { status: 200 });
+      for (const id of ids) { markedSeen.add(id); markedUnread.delete(id); }
+      return new Response(JSON.stringify({ ok: true, marked: ids, missing: [] }), { status: 200 });
+    }
+    if (path === "/api/work/items/unread" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
+      unreadPosts.push(ids);
+      for (const id of ids) { markedUnread.add(id); markedSeen.delete(id); }
+      return new Response(JSON.stringify({ ok: true, marked: ids, missing: [] }), { status: 200 });
+    }
+    if (path === "/api/work/items/seen-all" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      seenAllPosts.push(body);
+      const scopeIds = Array.isArray(body.ids) ? new Set<string>(body.ids) : null;
+      const marked: string[] = [];
+      let preservedActionCount = 0;
+      for (const it of BOARD_ITEMS) {
+        const isSeen = markedUnread.has(it.id) ? false : (markedSeen.has(it.id) ? true : Boolean(it.seen));
+        if (!isSeen && (it.column === "needs-you" || (it as any).failed === true)) { preservedActionCount++; continue; }
+        if (it.column !== "done" || (it as any).failed === true || (it as any).automated) continue;
+        if (!isSeen && (!scopeIds || scopeIds.has(it.id))) {
+          markedSeen.add(it.id);
+          markedUnread.delete(it.id);
+          marked.push(it.id);
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, marked, preservedActionCount }), { status: 200 });
+    }
+    if (path === "/api/sessions/archive" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      archivePosts.push(body);
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
+      for (const id of ids) {
+        if (body.restore) archivedIds.delete(id);
+        else archivedIds.add(id);
+      }
+      return new Response(JSON.stringify({ ok: true, count: ids.length, msg: body.restore ? "已恢复到工作中" : "已归档" }), { status: 200 });
     }
     if (path === "/api/work/items") {
-      const items = BOARD_ITEMS.map((it) => (markedSeen.has(it.id) ? { ...it, seen: true } : it));
-      return new Response(JSON.stringify({ items, columns: { "needs-you": 1, running: 5, done: 10 }, generatedAt: "" }), { status: 200 });
+      const items = BOARD_ITEMS.filter((it) => !archivedIds.has(it.id)).map((it) => {
+        if (markedUnread.has(it.id)) return { ...it, seen: false, fresh: true, manualUnread: true, acts: ["seen"] };
+        if (markedSeen.has(it.id)) return { ...it, seen: true, fresh: false, manualUnread: undefined };
+        return it;
+      });
+      return new Response(JSON.stringify({ items, columns: { "needs-you": 1, running: 5, done: 10 }, archivedCount: archivedIds.size, generatedAt: "" }), { status: 200 });
     }
     if (path === "/api/dev/recent") {
-      return new Response(JSON.stringify(RECENT_ITEMS), { status: 200 });
+      if (url.includes("archived=1")) {
+        const extraArchived = [
+          ...(archivedIds.has(ARCHIVED_INIT_ROW.id) ? [ARCHIVED_INIT_ROW] : []),
+          ...BOARD_ITEMS.filter((it) => archivedIds.has(it.id)).map((it) => ({
+            id: it.id,
+            project: it.who.project,
+            title: it.headline || it.title,
+            askTitle: it.headline || it.title,
+            roleName: it.who.roleName,
+            roleId: it.who.roleId,
+            providerId: "claude",
+            status: "exited",
+            exitCode: 0,
+            uncertain: false,
+            runnerState: { pending: [], turn: "idle" },
+            startedAt: "2026-11-12T08:00:00Z",
+            lastAt: it.lastAt,
+            msgs: 2,
+            last: "",
+          })),
+          ...RECENT_ITEMS.filter((it) => archivedIds.has(it.id)),
+        ];
+        return new Response(JSON.stringify(extraArchived), { status: 200 });
+      }
+      return new Response(JSON.stringify(RECENT_ITEMS.filter((it) => !archivedIds.has(it.id))), { status: 200 });
     }
     if (path === "/api/assistant") {
       return new Response(JSON.stringify({ messages: [] }), { status: 200 });
@@ -152,7 +238,14 @@ beforeAll(async () => {
       return new Response(JSON.stringify({ messages: [{ role: "user", text: "你好", ts: new Date(now).toISOString() }], turn: "idle", control: "ownward", backend: "claude", queued: [], pending: [] }), { status: 200 });
     }
     if (path === "/api/sessions/archived") {
-      return new Response(JSON.stringify({ ok: true, archived: {} }), { status: 200 });
+      const archived = Object.fromEntries([...archivedIds].map((id) => [id, new Date(now - 5_000).toISOString()]));
+      return new Response(JSON.stringify({ ok: true, archived, assistantArchived: {} }), { status: 200 });
+    }
+    if (path === "/api/sessions/pinned") {
+      return new Response(JSON.stringify({ ok: true, pinned: [] }), { status: 200 });
+    }
+    if (path === "/api/sessions/pin" && init?.method === "POST") {
+      return new Response(JSON.stringify({ ok: true, msg: "已置顶" }), { status: 200 });
     }
     if (path === "/api/roles") {
       return new Response(JSON.stringify({ ok: true, roles: [] }), { status: 200 });
@@ -172,8 +265,8 @@ afterAll(() => {
   win.close();
 });
 
-test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容跳回主对话、状态二级折叠按需拉取历史、状态/项目/旁观切换与深链保底展开", async () => {
-  // 模拟老用户 localStorage 里遗留已移除的 "role" 视角：首次加载 state/work.ts 自动平滑回退为 "status"
+test("V4 宽侧栏：顶栏四行 + 单行主对话入口、双行轻控视图/范围下拉、三分类统一分组头、原行稳态消未读与深链保底展开", async () => {
+  // 模拟老用户 localStorage 里遗留已移除的 "role" / "observe" 视角：首次加载 state/work.ts 自动平滑回退为 "status"
   localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
   const { App } = await import("../app.tsx");
   const router = await import("../router.ts");
@@ -181,91 +274,109 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(workState.groupMode.value).toBe("status");
   expect(workState.readGroupMode()).toBe("status");
   expect(workState.normalizeGroupMode("role")).toBe("status");
+  expect(workState.normalizeGroupMode("observe")).toBe("status");
   localStorage.setItem("ownward-next-work-group", JSON.stringify("project"));
   expect(workState.readGroupMode()).toBe("project");
   localStorage.setItem("ownward-next-work-group", JSON.stringify("role"));
   expect(workState.readGroupMode()).toBe("status");
   workState.resetRecentStateForTests();
   workState.setGroupMode("status");
+  workState.setSidebarScope("all");
+  workState.setSidebarKindFilter("all");
   workState.sidebarGroupsOpen.value = {};
+  workState.sidebarArchiveOpen.value = false;
   calls.length = 0;
 
   const root = document.createElement("div");
   document.body.appendChild(root);
+  try {
   await act(async () => { render(h(App, {}), root); await sleep(30); });
 
-  // 1. 旧地址 ?tab=work&item=work-library 平滑规范化回 ?tab=work&item=assistant，保持 wide 宽栏
+  // 1. 顶栏竖排四行（今日/角色与记忆/资料库/插件）+ 单行主对话入口（弃用「案头」、无副标题）；旧 ?tab=work&item=work-library 规范化回 assistant
   expect(router.route.value).toMatchObject({ tab: "work", item: "assistant" });
   expect(location.search).toBe("?tab=work&item=assistant");
   const shell = root.querySelector(".nx-shell")!;
   expect(shell.getAttribute("data-rail")).toBe("wide");
   expect(root.querySelector('[data-act="work-library"]')).toBeNull();
+  const topNavKeys = [...root.querySelectorAll<HTMLElement>(".nx-sidebar .nx-nav-top-vert > .nx-nav-item[data-nav-key]")].map((el) => el.dataset.navKey);
+  expect(topNavKeys).toEqual(["today", "roles", "notes", "plugins"]);
+  const mainEntry = root.querySelector('.nx-sidebar .nx-desk-entry[data-nav-key="work"]')!;
+  expect(mainEntry).not.toBeNull();
+  expect(mainEntry.textContent).toContain("主对话");
+  expect(mainEntry.textContent).not.toContain("案头");
+  expect(root.querySelector(".nx-sidebar .nx-desk-entry-sub")).toBeNull();
 
-  // 等待按需拆包的 SidebarMatters 与看板数据就绪
-  await until(() => root.querySelector('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="active"]'));
+  // 等待按需拆包的 SidebarMatters、看板数据与首屏后的 /api/dev/recent 合并就绪
+  await until(() => calls.includes("/api/dev/recent") && root.querySelectorAll('.nx-rail.nx-sidebar [data-work-sidebar] [data-group="working"] .nx-sb-matter').length === 20);
   const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
-  // 视角切换提供「状态 | 项目 | 旁观」，不再出现「角色」胶囊
-  expect([...sb.querySelectorAll<HTMLButtonElement>(".nx-sb-view-btn")].map((b) => b.dataset.view)).toEqual(["status", "project", "observe"]);
-  expect(sb.querySelector('[data-view="role"]')).toBeNull();
+  // 第 1 行为单一视图/范围下拉触发器（默认分组 ▾），不再出现旧分段槽与悬空文字版「全部已读」
+  const viewTrigger = sb.querySelector<HTMLButtonElement>('.nx-sb-view-trigger[data-act="sb-view-menu"]')!;
+  expect(viewTrigger).not.toBeNull();
+  expect(viewTrigger.textContent).toContain("默认分组");
+  expect(sb.querySelector(".nx-sb-views")).toBeNull();
+  expect(sb.querySelector(".nx-sb-readall-top")).toBeNull();
 
-  // 2. 状态视角：需要你与活跃事项共用统一可折叠组头且默认展开（1 条 + 12 条）、已完成·更早 与 自动例行 默认折叠且首屏不拉 /api/dev/recent
-  const needsToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="needs-you"]')!;
-  const activeToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="active"]')!;
-  expect(needsToggle.getAttribute("aria-expanded")).toBe("true");
-  expect(activeToggle.getAttribute("aria-expanded")).toBe("true");
-  expect(sb.querySelectorAll('[data-group="needs-you"] .nx-sb-matter').length).toBe(1);
-  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
+  // 2. 默认分组：统一「工作中」（默认展开，中性竖条非蓝条）与「自动例行」（默认折叠，同样中性竖条）
+  const workingToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="working"]')!;
+  const autoToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="auto"]')!;
+  expect(workingToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(autoToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(workingToggle.querySelector(".nx-sb-grp-bar")).not.toBeNull();
+  expect(workingToggle.querySelector(".nx-sb-grp-bar")?.getAttribute("data-tone")).toBeNull();
+  expect(autoToggle.querySelector(".nx-sb-grp-bar")).not.toBeNull();
+  expect(sb.querySelector('[data-group="needs-you"]')).toBeNull();
+  expect(sb.querySelector('[data-group="done"]')).toBeNull();
+  expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(0);
 
-  // 校验状态视角下阿柴图标与圆点前缀：TIS.ME 来源项渲染 .nx-sb-achai（随状态 data-tone 着色），非 TIS.ME 事项保留 .nx-sb-dot
+  // 校验阿柴图标与圆点前缀；全栏彻底无「有结果」
+  expect(sb.textContent).not.toContain("有结果");
   expect(sb.querySelector('.nx-sb-matter[data-id="need-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("warn");
+  expect(sb.querySelector('.nx-sb-matter[data-id="need-1"] .nx-sb-action-tag')?.textContent).toBe("待确认");
   expect(sb.querySelector('.nx-sb-matter[data-id="need-1"] .nx-sb-dot')).toBeNull();
   expect(sb.querySelector('.nx-sb-matter[data-id="act-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("accent");
-  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("ok");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("unread");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] svg.nx-sb-achai')?.getAttribute("data-checkable")).toBe("true");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"]')?.getAttribute("data-unread")).toBe("true");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] .nx-sb-unread-dot')).not.toBeNull();
   expect(sb.querySelector('.nx-sb-matter[data-id="act-2"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("accent");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-2"] svg.nx-sb-achai')).toBeNull();
-  expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("ok");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("unread");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-7"] svg.nx-sb-achai')).toBeNull();
-  // 点击「活跃事项」组头可折叠释放侧栏高度，再点恢复展开
-  await act(async () => { activeToggle.click(); await sleep(20); });
-  expect(activeToggle.getAttribute("aria-expanded")).toBe("false");
-  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(0);
-  await act(async () => { activeToggle.click(); await sleep(20); });
-  expect(activeToggle.getAttribute("aria-expanded")).toBe("true");
-  expect(sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length).toBe(12);
-  const doneToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="done"]')!;
-  const autoToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="auto"]')!;
-  expect(doneToggle.getAttribute("aria-expanded")).toBe("false");
-  expect(autoToggle.getAttribute("aria-expanded")).toBe("false");
-  expect(sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length).toBe(0);
-  expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(0);
-  expect(calls.includes("/api/dev/recent")).toBe(false);
-
-  // 3. 点开「已完成 · 更早」：按需拉取 /api/dev/recent 合并 22 条历史（共 24 条 → 先展示 20 条 + 展开更多）
-  await act(async () => { doneToggle.click(); await sleep(40); });
-  await until(() => calls.includes("/api/dev/recent") && sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length === 20);
-  expect(doneToggle.getAttribute("aria-expanded")).toBe("true");
-  const moreBtn = sb.querySelector<HTMLButtonElement>('[data-more="done"]')!;
-  expect(moreBtn).not.toBeNull();
-  expect(moreBtn.textContent).toContain("4");
-  await act(async () => { moreBtn.click(); await sleep(20); });
-  expect(sb.querySelectorAll('[data-group="done"] .nx-sb-matter').length).toBe(24);
-  expect(sb.querySelector('[data-more="done"]')).toBeNull();
-  // 更早历史中的 TIS.ME 事项（hist-1）渲染灰态阿柴图标，普通历史事项（done-1 / hist-2）保留灰态小圆点
-  expect(sb.querySelector('.nx-sb-matter[data-id="hist-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("muted");
   expect(sb.querySelector('.nx-sb-matter[data-id="done-1"] .nx-sb-dot')?.getAttribute("data-tone")).toBe("muted");
+  expect(sb.querySelector('.nx-sb-matter[data-id="act-6"] [data-act="sb-seen"]')?.getAttribute("aria-label")).toBe("标为已读");
+
+  // 点击「工作中」组头可折叠释放侧栏高度，再点恢复展开
+  await act(async () => { workingToggle.click(); await sleep(20); });
+  expect(workingToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(sb.querySelectorAll('[data-group="working"] .nx-sb-matter').length).toBe(0);
+  await act(async () => { workingToggle.click(); await sleep(20); });
+  expect(workingToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(sb.querySelectorAll('[data-group="working"] .nx-sb-matter').length).toBe(20);
+
+  // 3. 点击「工作中」展开更多：15 条看板 + 22 条历史 = 37 条（20 + 17）
+  const moreBtn = sb.querySelector<HTMLButtonElement>('[data-more="working"]')!;
+  expect(moreBtn).not.toBeNull();
+  expect(moreBtn.textContent).toContain("17");
+  await act(async () => { moreBtn.click(); await sleep(20); });
+  expect(sb.querySelectorAll('[data-group="working"] .nx-sb-matter').length).toBe(37);
+  expect(sb.querySelector('[data-more="working"]')).toBeNull();
+  expect(sb.querySelector('.nx-sb-matter[data-id="hist-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("muted");
   expect(sb.querySelector('.nx-sb-matter[data-id="done-1"] svg.nx-sb-achai')).toBeNull();
 
-  // 点开「自动例行」：合并展示看板与历史中的自动任务（即使不是 TIS.ME 也始终保留小圆点）
+  // 点开「自动例行」：合并展示看板与历史中的自动任务（始终保留小圆点）
   await act(async () => { autoToggle.click(); await sleep(20); });
   expect(autoToggle.getAttribute("aria-expanded")).toBe("true");
   expect(sb.querySelectorAll('[data-group="auto"] .nx-sb-matter').length).toBe(2);
   expect(sb.querySelector('.nx-sb-matter[data-id="auto-1"] .nx-sb-dot')).not.toBeNull();
   expect(sb.querySelector('.nx-sb-matter[data-id="auto-1"] svg.nx-sb-achai')).toBeNull();
 
-  // 4. 切换到「项目」视角（记住 localStorage）并验证二级组折叠/展开、点选事项主区切会话而左栏不缩窄
-  const projBtn = sb.querySelector<HTMLButtonElement>('[data-view="project"]')!;
-  await act(async () => { projBtn.click(); await sleep(20); });
+  // 4. 通过视图/范围下拉切换到「按项目」（记住 localStorage）并验证二级组折叠/展开、点选事项主区切会话而左栏不缩窄
+  await act(async () => { viewTrigger.click(); await sleep(15); });
+  const projOpt = sb.querySelector<HTMLButtonElement>('.nx-sb-view-menu [data-group-opt="project"]')!;
+  expect(projOpt).not.toBeNull();
+  await act(async () => { projOpt.click(); await sleep(20); });
+  expect(sb.querySelector(".nx-sb-view-menu")).toBeNull();
+  expect(viewTrigger.textContent).toContain("按项目");
   expect(JSON.parse(localStorage.getItem("ownward-next-work-group") || '""')).toBe("project");
   const projGroups = [...sb.querySelectorAll<HTMLElement>(".nx-sb-group")].map((el) => el.dataset.group);
   expect(projGroups).toEqual(["project:internal", "project:workspace", "project:archive-proj"]);
@@ -277,7 +388,6 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   await act(async () => { archToggle.click(); await sleep(20); });
   const intToggle = sb.querySelector<HTMLButtonElement>('[data-group-toggle="project:internal"]')!;
   await act(async () => { intToggle.click(); await sleep(20); });
-  // 项目视角下同样保持 TIS.ME 事项为阿柴轮廓 SVG、非 TIS.ME 事项为原小圆点
   expect(sb.querySelector('[data-group="project:internal"] .nx-sb-matter[data-id="need-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("warn");
   expect(sb.querySelector('[data-group="project:internal"] .nx-sb-matter[data-id="act-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("accent");
   expect(sb.querySelector('[data-group="project:archive-proj"] .nx-sb-matter[data-id="hist-1"] svg.nx-sb-achai')?.getAttribute("data-tone")).toBe("muted");
@@ -290,18 +400,28 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(shell.getAttribute("data-rail")).toBe("wide");
   expect(sb.querySelector('.nx-sb-matter[data-id="act-2"]')?.getAttribute("aria-current")).toBe("true");
 
-  // ⌘G 循环切换项目、旁观、状态。切标签保留主区会话。
+  // ⌘G 严格在「默认分组 ↔ 按项目」之间切换（不再误入外部旁观）；切入「外部旁观」后保留主区会话，按 ⌘G 退出旁观回到全部会话
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
     await sleep(20);
   });
-  expect(workState.groupMode.value).toBe("observe");
+  expect(workState.groupMode.value).toBe("status");
+  expect(workState.sidebarScope.value).toBe("all");
+  expect(router.route.value.item).toBe("act-2");
+
+  await act(async () => { viewTrigger.click(); await sleep(15); });
+  await act(async () => { sb.querySelector<HTMLButtonElement>('.nx-sb-view-menu [data-scope-opt="observe"]')!.click(); await sleep(20); });
+  expect(workState.sidebarScope.value).toBe("observe");
+  expect(viewTrigger.getAttribute("data-scoped")).toBe("true");
+  expect(sb.querySelector(".nx-sb-filter-bar")).toBeNull();
   expect(router.route.value.item).toBe("act-2");
   expect(calls).toContain("/api/cc/sessions");
+
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
     await sleep(20);
   });
+  expect(workState.sidebarScope.value).toBe("all");
   expect(workState.groupMode.value).toBe("status");
   await act(async () => {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "g", metaKey: true, bubbles: true, cancelable: true }));
@@ -320,24 +440,35 @@ test("V4 宽侧栏：旧 localStorage role 回退、旧 item=work-library 兼容
   expect(sb.querySelector('.nx-sb-matter[data-id="auto-hist-1"]')?.getAttribute("aria-current")).toBe("true");
   expect(shell.getAttribute("data-rail")).toBe("wide");
 
-  // 6. 左侧栏「有结果」一键标为已读 + 「全部已读」批量入口：点击 ✓ 不跳转会话，标完立即移出活跃组
+  // 6. 原行稳态消未读：点击 ✓ 不跳转、不移出「工作中」；「全部已读」原地清除普通未读并保留待处理项
   seenPosts.length = 0;
+  seenAllPosts.length = 0;
   markedSeen.clear();
+  markedUnread.clear();
   const prevItem = router.route.value.item;
   const oneCheck = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="act-6"] [data-act="sb-seen"]')!;
   expect(oneCheck).not.toBeNull();
   await act(async () => { oneCheck.click(); await sleep(30); });
   expect(seenPosts).toEqual([["act-6"]]);
   expect(router.route.value.item).toBe(prevItem);
-  await until(() => !sb.querySelector('[data-group="active"] .nx-sb-matter[data-id="act-6"]'));
+  await until(() => sb.querySelector('[data-group="working"] .nx-sb-matter[data-id="act-6"]')?.getAttribute("data-unread") === null);
+  // act-6 依然停留在「工作中」原地，没有跳出分类
+  expect(sb.querySelector('[data-group="working"] .nx-sb-matter[data-id="act-6"]')).not.toBeNull();
+
   const readAllBtn = sb.querySelector<HTMLButtonElement>('[data-act="sb-read-all"]')!;
   expect(readAllBtn).not.toBeNull();
+  expect(readAllBtn.classList.contains("nx-sb-readall-ic")).toBe(true);
   await act(async () => { readAllBtn.click(); await sleep(30); });
-  expect(seenPosts).toEqual([["act-6"], ["act-7", "act-8", "act-9", "act-10", "act-11", "act-12"]]);
-  await until(() => sb.querySelectorAll('[data-group="active"] .nx-sb-matter').length === 5);
-
-  render(null, root);
-  root.remove();
+  expect(seenAllPosts.length).toBe(1);
+  // 0 未读时不显示 0 数字，且 ✓✓ 按钮自动退场
+  await until(() => sb.querySelector('[data-kind-filter="unread"] .nx-sb-filter-count') === null);
+  expect(sb.querySelector('[data-act="sb-read-all"]')).toBeNull();
+  // 待处理项 need-1 原地保留「待确认」标
+  expect(sb.querySelector('[data-group="working"] .nx-sb-matter[data-id="need-1"] .nx-sb-action-tag')?.textContent).toBe("待确认");
+  } finally {
+    render(null, root);
+    root.remove();
+  }
 });
 
 test("TIS.ME 事卡（kind=ask）与失败态事项渲染 danger 着色阿柴轮廓 SVG，普通事项失败态保留 danger 圆点", async () => {
@@ -379,8 +510,9 @@ test("左侧事项栏直接展示父事项下的协作子任务：活跃/未读�
   const { SidebarMatters } = await import("./SidebarMatters.tsx");
   const workState = await import("../state/work.ts");
   const router = await import("../router.ts");
+  workState.resetRecentStateForTests();
   workState.setGroupMode("status");
-  workState.sidebarGroupsOpen.value = { done: true };
+  workState.sidebarGroupsOpen.value = {};
   router.navigate({ tab: "work", item: "parent-live" }, { replace: true });
 
   const liveCollab = { rootTaskId: "parent-live", total: 2, running: 1, needsAttention: 0, reported: 1 };
@@ -425,4 +557,882 @@ test("左侧事项栏直接展示父事项下的协作子任务：活跃/未读�
 
   render(null, root);
   root.remove();
+});
+
+test("侧边栏协作室区分与筛查：实验室关闭不露出筛查条，开启后仅以专属图标区分（不追加协作室文字标签）、支持只看协作室且默认展开已完成协作室", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  const { daemonState } = await import("../state.ts");
+  const router = await import("../router.ts");
+
+  const prevDaemon = daemonState.value;
+  workState.setGroupMode("status");
+  workState.setSidebarScope("all");
+  workState.setSidebarKindFilter("all");
+  workState.sidebarGroupsOpen.value = { done: false };
+  router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+
+  const roomRun = mkBoardItem("room:rm-run", "running", {
+    headline: "协作室研发中",
+    lastAt: now - 3_000,
+    room: { id: "rm-run", stage: "dev", status: "running", activeSeat: "dev", participantCount: 2, autoHops: 0, maxAutoHops: 6 },
+  }) as any;
+  const roomDone = mkBoardItem("room:rm-done", "done", {
+    seen: false,
+    acts: ["seen"],
+    headline: "已完成未读协作室",
+    lastAt: now - 30_000,
+    room: { id: "room:rm-done", stage: "done", status: "done", activeSeat: null, participantCount: 1, autoHops: 0, maxAutoHops: 6 },
+  }) as any;
+  const normalTask = mkBoardItem("plain-task", "running", {
+    headline: "普通任务",
+    lastAt: now - 4_000,
+  }) as any;
+
+  workState.workItems.value = {
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 0, running: 2, done: 1 },
+    items: [roomRun, normalTask, roomDone],
+  };
+
+  // 1. 实验室关闭时：筛选条为「全部 | 待处理 | 未读」（无零值），视图菜单不含「协作室」，协作室不显示
+  daemonState.value = { now: new Date(now).toISOString(), pid: 1, queue: 0, labs: { rooms: false } };
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(async () => { render(h(SidebarMatters, {}), root); await sleep(20); });
+  expect(root.querySelector(".nx-sb-filter-bar")).not.toBeNull();
+  expect(root.querySelector('[data-kind-filter="all"]')).not.toBeNull();
+  expect(root.querySelector('[data-kind-filter="pending"]')).not.toBeNull();
+  expect(root.querySelector('[data-kind-filter="unread"]')).not.toBeNull();
+  expect(root.querySelector('[data-kind-filter="room"]')).toBeNull();
+  const trigger = root.querySelector<HTMLButtonElement>('.nx-sb-view-trigger[data-act="sb-view-menu"]')!;
+  await act(async () => { trigger.click(); await sleep(15); });
+  expect(root.querySelector('.nx-sb-view-menu [data-scope-opt="room"]')).toBeNull();
+  await act(async () => { trigger.click(); await sleep(15); });
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-run"]')).toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="plain-task"]')).not.toBeNull();
+
+  // 2. 开启实验室协作室：仅用左侧专属图标 + 阶段状态 + hover title 区分，不再在标题后拼「协作室」文字标签；视图/范围菜单露出「协作室 2」
+  await act(async () => {
+    daemonState.value = { now: new Date(now).toISOString(), pid: 1, queue: 0, labs: { rooms: true } };
+    await sleep(20);
+  });
+  const filterBar = root.querySelector(".nx-sb-filter-bar");
+  expect(filterBar).not.toBeNull();
+
+  const runRow = root.querySelector<HTMLElement>('.nx-sb-matter[data-id="room:rm-run"][data-room="true"]')!;
+  expect(runRow).not.toBeNull();
+  expect(runRow.querySelector("svg.nx-sb-room-mark")?.getAttribute("data-tone")).toBe("accent");
+  expect(runRow.querySelector(".nx-sb-room-tag")).toBeNull();
+  expect(runRow.getAttribute("title")).toContain("协作室");
+  expect(runRow.querySelector(".nx-sb-matter-m")?.textContent).toBe("研发中");
+  // 普通任务无协作室标识
+  expect(root.querySelector('.nx-sb-matter[data-id="plain-task"]')?.getAttribute("data-room")).toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="plain-task"] .nx-sb-room-tag')).toBeNull();
+  // 全部视图下未归档协作室均在「工作中」可见
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-done"]')).not.toBeNull();
+
+  // 3. 在视图/范围菜单切到「协作室」：过滤掉普通任务，且与「未读」筛选正交组合
+  await act(async () => { trigger.click(); await sleep(15); });
+  const roomOpt = root.querySelector<HTMLButtonElement>('.nx-sb-view-menu [data-scope-opt="room"]')!;
+  expect(roomOpt.textContent).toContain("协作室");
+  expect(roomOpt.textContent).toContain("2");
+  await act(async () => { roomOpt.click(); await sleep(20); });
+  expect(trigger.getAttribute("data-scope")).toBe("room");
+  expect(trigger.getAttribute("data-scoped")).toBe("true");
+  expect(root.querySelector('.nx-sb-matter[data-id="plain-task"]')).toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-run"]')).not.toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-run"] .nx-sb-room-tag')).toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-done"]')).not.toBeNull();
+
+  // 正交组合：协作室范围下再点「未读」→ 仅保留未读协作室 room:rm-done
+  await act(async () => { root.querySelector<HTMLButtonElement>('[data-kind-filter="unread"]')!.click(); await sleep(20); });
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-done"]')).not.toBeNull();
+  expect(root.querySelector('.nx-sb-matter[data-id="room:rm-run"]')).toBeNull();
+  await act(async () => { root.querySelector<HTMLButtonElement>('[data-kind-filter="all"]')!.click(); await sleep(20); });
+
+  // 4. 跨 Tab 卸载侧栏后再跳回普通任务，重新挂载时依然自动退出「协作室」范围让普通任务高亮可见
+  await act(async () => {
+    router.navigate({ tab: "today", item: null }, { replace: true });
+    render(null, root);
+    await sleep(10);
+    router.navigate({ tab: "work", item: "plain-task" }, { replace: true });
+    render(h(SidebarMatters, {}), root);
+    await sleep(20);
+  });
+  expect(workState.sidebarScope.value).toBe("all");
+  expect(workState.sidebarKindFilter.value).toBe("all");
+  expect(root.querySelector('.nx-sb-matter[data-id="plain-task"][data-on="true"]')).not.toBeNull();
+
+  // 5. 无协作室时切到「协作室」范围给出空态与新建入口
+  await act(async () => {
+    workState.workItems.value = {
+      generatedAt: new Date(now).toISOString(),
+      columns: { "needs-you": 0, running: 1, done: 0 },
+      items: [normalTask],
+    };
+    workState.setSidebarScope("room");
+    await sleep(20);
+  });
+  expect(root.querySelector(".nx-sb-empty")?.textContent).toContain("暂无协作室");
+  expect(root.querySelector('[data-act="sb-new-room"]')).not.toBeNull();
+
+  workState.setSidebarScope("all");
+  workState.setSidebarKindFilter("all");
+  daemonState.value = prevDaemon;
+  render(null, root);
+  root.remove();
+});
+
+test("顶部置顶区、需要你双行原地 Peek 与悬停忽略、以及桌面窄轨角标归属修复", async () => {
+  const { App } = await import("../app.tsx");
+  const router = await import("../router.ts");
+  const workState = await import("../state/work.ts");
+  const { pinned } = await import("./task-actions.ts");
+
+  workState.resetRecentStateForTests();
+  workState.setGroupMode("status");
+  workState.sidebarGroupsOpen.value = {};
+  workState.closePeek();
+  seenPosts.length = 0;
+
+  const pinNeed = mkBoardItem("pin-need", "needs-you", { pending: 1, reason: "待批准", lastAt: now - 60_000 });
+  const failItem = mkBoardItem("fail-row", "needs-you", { failed: true, automated: true, reason: "定时巡检失败", acts: ["open", "seen"], lastAt: now - 30_000 });
+  const okRun = mkBoardItem("run-row", "running", { lastAt: now - 20_000 });
+
+  workState.setWorkItems({
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 2, running: 1, done: 0 },
+    items: [pinNeed, failItem, okRun],
+    pinned: [{ kind: "task", ref: "pin-need", title: "置顶审批", project: "internal", pinnedAt: now }],
+  });
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+  await act(async () => { render(h(App, {}), root); await sleep(40); });
+  await until(() => root.querySelector('.nx-rail.nx-sidebar [data-group="pinned"]'));
+
+  const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
+  // 1. 置顶组排在「工作中」上方，与「工作中」统一使用中性竖条（无图钉图标、无蓝条）、计数不用暖色，且 pin-need 不在下方「工作中」重复
+  const groupKeys = [...sb.querySelectorAll<HTMLElement>(".nx-sb-group")].map((el) => el.dataset.group);
+  expect(groupKeys.slice(0, 2)).toEqual(["pinned", "working"]);
+  expect(sb.querySelector('[data-group="needs-you"]')).toBeNull();
+  expect(sb.querySelector('[data-group="pinned"] .nx-sb-grp-bar')).not.toBeNull();
+  expect(sb.querySelector('[data-group="pinned"] svg.nx-sb-pin-hd-ic')).toBeNull();
+  expect(sb.querySelector('[data-group="working"] .nx-sb-grp-bar')?.getAttribute("data-tone")).toBeNull();
+  expect(sb.querySelector('[data-group="pinned"] .nx-sb-grp-count')?.getAttribute("data-tone")).toBeNull();
+  expect([...sb.querySelectorAll<HTMLElement>('[data-group="pinned"] .nx-sb-matter')].map((r) => r.dataset.id)).toEqual(["pin-need"]);
+  expect([...sb.querySelectorAll<HTMLElement>('[data-group="working"] .nx-sb-matter')].slice(0, 2).map((r) => r.dataset.id)).toEqual(["run-row", "fail-row"]);
+
+  // 2. 宽栏「今日」导航不再错挂工作待办角标；切到今日页窄轨后角标挂在「work」而非「today」
+  expect(root.querySelector('.nx-sidebar [data-nav-key="today"] .nx-rail-badge')).toBeNull();
+
+  // 3. 需要你行（含置顶区里的 needs-you 行）渲染紧凑双行、自动微标，点击第二行原地展开 Peek
+  const pinRow = sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="pin-need"]')!;
+  expect(pinRow.getAttribute("data-twoline")).toBe("true");
+  const peekBtn = pinRow.querySelector<HTMLButtonElement>('[data-act="sb-peek"]')!;
+  expect(peekBtn).not.toBeNull();
+  await act(async () => { peekBtn.click(); await sleep(20); });
+  expect(sb.querySelector('[data-group="pinned"] .nx-peek')).not.toBeNull();
+  // 再点一次收起 Peek
+  await act(async () => { peekBtn.click(); await sleep(20); });
+  expect(sb.querySelector(".nx-peek")).toBeNull();
+
+  // 4. 失败行带「自动」微标，点击悬停 × 忽略按钮触发 POST /api/work/items/seen
+  const failRow = sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="fail-row"]')!;
+  expect(failRow.querySelector(".nx-sb-auto-tag")?.textContent).toBe("自动");
+  const ignoreBtn = failRow.querySelector<HTMLButtonElement>('[data-act="sb-ignore"]')!;
+  expect(ignoreBtn).not.toBeNull();
+  await act(async () => { ignoreBtn.click(); await sleep(30); });
+  expect(seenPosts.some((ids) => ids.includes("fail-row"))).toBe(true);
+
+  // 5. 切到今日页后，窄轨（SlimRail）的角标挂在 work 上、today 上为无
+  await act(async () => {
+    router.navigate({ tab: "today", item: null }, { replace: true });
+    await sleep(30);
+  });
+  expect(root.querySelector('.nx-slim-rail [data-nav-key="work"] .nx-slim-badge')).not.toBeNull();
+  expect(root.querySelector('.nx-slim-rail [data-nav-key="today"] .nx-slim-badge')).toBeNull();
+
+  pinned.value = [];
+  render(null, root);
+  root.remove();
+});
+
+test("仿飞书四态未读体验：无「有结果」、点开自动消未读不消待处理、当前打开项标未读防覆写、右键菜单、未读筛选与置顶父子聚合", async () => {
+  const { App } = await import("../app.tsx");
+  const router = await import("../router.ts");
+  const workState = await import("../state/work.ts");
+  const { pinned } = await import("./task-actions.ts");
+  const { resetUnreadGuardForTests } = await import("./unread-actions.ts");
+  const { resetArchivedRecentForTests } = await import("../role-workspace/store.ts");
+
+  resetUnreadGuardForTests();
+  resetArchivedRecentForTests();
+  workState.resetRecentStateForTests();
+  workState.setGroupMode("status");
+  workState.setSidebarKindFilter("all");
+  workState.sidebarGroupsOpen.value = {};
+  workState.sidebarArchiveOpen.value = false;
+  localStorage.removeItem("ownward-v4-idle-archive-snooze-until");
+  workState.closePeek();
+  seenPosts.length = 0;
+  unreadPosts.length = 0;
+  seenAllPosts.length = 0;
+  archivePosts.length = 0;
+  markedSeen.clear();
+  markedUnread.clear();
+
+  const pinCollab = { rootTaskId: "pin-root", total: 4, running: 0, needsAttention: 1, reported: 2, ownColumn: "done" as const, ownFailed: false };
+  const customItems = [
+    mkBoardItem("pin-root", "needs-you", { seen: true, pending: 0, headline: "置顶主任务", collaboration: pinCollab, lastAt: now - 10_000 }),
+    mkBoardItem("pin-c-need", "needs-you", { pending: 1, reason: "待答复", headline: "待回答子任务", collaboration: pinCollab, lastAt: now - 11_000 }),
+    mkBoardItem("pin-c-unread", "done", { seen: false, unreadCount: 2, acts: ["seen"], headline: "新产出子任务", collaboration: pinCollab, lastAt: now - 12_000 }),
+    mkBoardItem("pin-c-read", "done", { seen: true, headline: "已读子任务", collaboration: pinCollab, lastAt: now - 13_000 }),
+    mkBoardItem("u-plain", "done", { seen: false, acts: ["seen"], headline: "普通未读单轮", lastAt: now - 20_000 }),
+    mkBoardItem("u-multi", "done", { seen: false, unreadCount: 3, acts: ["seen"], headline: "多轮未读任务", lastAt: now - 21_000 }),
+    mkBoardItem("r-read", "done", { seen: true, acts: ["seen"], headline: "已读留白任务", lastAt: now - 30_000 }),
+    mkBoardItem("n-err", "needs-you", { failed: true, reason: "失败", acts: ["open", "seen"], headline: "执行失败任务", lastAt: now - 15_000 }),
+    mkBoardItem("idle-old", "done", { seen: true, headline: "十天前闲置会话", lastAt: now - 10 * 86_400_000 }),
+  ];
+  const customPins = [{ kind: "task" as const, ref: "pin-root", title: "置顶主任务", pinnedAt: now }];
+
+  // 覆写 mock fetch 让本用例使用 customItems 并维持持久读写语义
+  const prevFetch = g.fetch;
+  const localSeen = new Set<string>(["pin-root", "pin-c-read", "r-read", "idle-old"]);
+  const localUnread = new Set<string>();
+  const localArchived = new Set<string>(["arch-init"]);
+  g.fetch = async (input: string, init?: RequestInit) => {
+    const url = String(input);
+    const path = url.split("?")[0]!;
+    if (path === "/api/work/items/seen" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
+      seenPosts.push(ids);
+      for (const id of ids) { localSeen.add(id); localUnread.delete(id); }
+      return new Response(JSON.stringify({ ok: true, marked: ids, missing: [] }), { status: 200 });
+    }
+    if (path === "/api/work/items/unread" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
+      unreadPosts.push(ids);
+      for (const id of ids) { localUnread.add(id); localSeen.delete(id); }
+      return new Response(JSON.stringify({ ok: true, marked: ids, missing: [] }), { status: 200 });
+    }
+    if (path === "/api/work/items/seen-all" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      seenAllPosts.push(body);
+      const marked: string[] = [];
+      let preservedActionCount = 0;
+      for (const it of customItems) {
+        if (localArchived.has(it.id)) continue;
+        const isSeen = localUnread.has(it.id) ? false : localSeen.has(it.id);
+        if (!isSeen && (it.column === "needs-you" || (it as any).failed === true)) { preservedActionCount++; continue; }
+        if (it.column !== "done" || (it as any).failed === true) continue;
+        if (!isSeen) { localSeen.add(it.id); localUnread.delete(it.id); marked.push(it.id); }
+      }
+      return new Response(JSON.stringify({ ok: true, marked, preservedActionCount }), { status: 200 });
+    }
+    if (path === "/api/sessions/archive" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body || "{}"));
+      archivePosts.push(body);
+      const ids: string[] = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
+      for (const id of ids) {
+        if (body.restore) localArchived.delete(id);
+        else localArchived.add(id);
+      }
+      return new Response(JSON.stringify({ ok: true, count: ids.length, msg: body.restore ? "已恢复到工作中" : "已归档" }), { status: 200 });
+    }
+    if (path === "/api/sessions/archived") {
+      const archived = Object.fromEntries([...localArchived].map((id) => [id, new Date(now - 2_000).toISOString()]));
+      return new Response(JSON.stringify({ ok: true, archived, assistantArchived: {} }), { status: 200 });
+    }
+    if (path === "/api/dev/recent") {
+      if (url.includes("archived=1")) {
+        const rows = [
+          ...(localArchived.has(ARCHIVED_INIT_ROW.id) ? [ARCHIVED_INIT_ROW] : []),
+          ...customItems.filter((it) => localArchived.has(it.id)).map((it) => ({
+            id: it.id,
+            project: it.who.project,
+            title: it.headline || it.title,
+            askTitle: it.headline || it.title,
+            roleName: it.who.roleName,
+            roleId: it.who.roleId,
+            providerId: "claude",
+            status: "exited",
+            exitCode: 0,
+            uncertain: false,
+            runnerState: { pending: [], turn: "idle" },
+            startedAt: "2026-11-12T08:00:00Z",
+            lastAt: it.lastAt,
+            msgs: 2,
+            last: "",
+          })),
+        ];
+        return new Response(JSON.stringify(rows), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (path === "/api/work/items") {
+      const items = customItems.filter((it) => !localArchived.has(it.id)).map((it) => {
+        if (localUnread.has(it.id)) return { ...it, seen: false, fresh: true, manualUnread: true, unreadCount: undefined, acts: ["seen"] };
+        if (localSeen.has(it.id)) return { ...it, seen: true, fresh: false, manualUnread: undefined, unreadCount: undefined };
+        return it;
+      });
+      return new Response(JSON.stringify({ items, columns: { "needs-you": 2, running: 0, done: 6 }, archivedCount: localArchived.size, generatedAt: new Date().toISOString(), pinned: customPins }), { status: 200 });
+    }
+    if (path === "/api/sessions/pinned") {
+      return new Response(JSON.stringify({ ok: true, pinned: customPins }), { status: 200 });
+    }
+    return prevFetch(input, init);
+  };
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  try {
+    router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+    workState.setWorkItems({ items: customItems as any, columns: { "needs-you": 2, running: 0, done: 6 }, archivedCount: localArchived.size, generatedAt: "", pinned: customPins });
+    await act(async () => { render(h(App, {}), root); await sleep(40); });
+    await until(() => root.querySelector('.nx-rail.nx-sidebar [data-group="pinned"]'));
+    const sb = root.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]")!;
+
+    // 1) 全栏绝不出现「有结果」；四态各自精确呈现
+    expect(sb.textContent).not.toContain("有结果");
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-multi"] .nx-sb-unread-badge')?.textContent).toBe("3");
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-plain"] .nx-sb-unread-dot')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"] .nx-sb-matter-m')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"] .nx-sb-action-tag')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"] .nx-sb-unread-slot')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="n-err"] .nx-sb-action-tag')?.textContent).toBe("出错");
+
+    // 2) 置顶父子任务：展开时父行留白，子行各自精确显示 待回复 / 未读 2 / 留白；折叠后父行向上透出 待回复（待处理优先于未读）
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-root"] .nx-sb-action-tag')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-need"] .nx-sb-action-tag')?.textContent).toBe("待回复");
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-unread"] .nx-sb-unread-badge')?.textContent).toBe("2");
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-read"] .nx-sb-unread-slot')).toBeNull();
+    const subToggle = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="pin-root"] [data-act="sb-sub-toggle"]')!;
+    await act(async () => { subToggle.click(); await sleep(20); });
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-root"] .nx-sb-action-tag')?.textContent).toBe("待回复");
+    await act(async () => { subToggle.click(); await sleep(20); });
+
+    // 3) 点开普通未读自动消未读；点开待处理不消待处理
+    seenPosts.length = 0;
+    await act(async () => { sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="u-plain"]')!.click(); await sleep(40); });
+    await until(() => seenPosts.some((ids) => ids.includes("u-plain")));
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-plain"]')?.getAttribute("data-unread")).toBeNull();
+
+    seenPosts.length = 0;
+    await act(async () => { sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="n-err"]')!.click(); await sleep(40); });
+    expect(seenPosts.some((ids) => ids.includes("n-err"))).toBe(false);
+    expect(sb.querySelector('.nx-sb-matter[data-id="n-err"] .nx-sb-action-tag')?.textContent).toBe("出错");
+
+    // 4) 对「当前正打开」的已读事项点击「标为未读」：立即变未读且严禁被当前页自动 markSeen 覆写（模拟刷新仍保持；切走再切回才消未读）
+    await act(async () => { sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="r-read"]')!.click(); await sleep(30); });
+    expect(router.route.value.item).toBe("r-read");
+    seenPosts.length = 0;
+    unreadPosts.length = 0;
+    const markUnreadBtn = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="r-read"] [data-act="sb-unread"]')!;
+    expect(markUnreadBtn).not.toBeNull();
+    await act(async () => { markUnreadBtn.click(); await sleep(40); });
+    expect(unreadPosts).toEqual([["r-read"]]);
+    expect(seenPosts.some((ids) => ids.includes("r-read"))).toBe(false);
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"]')?.getAttribute("data-unread")).toBe("true");
+    // 模拟浏览器刷新（sessionStorage 保留守卫，重新按当前路由挂载）：仍保持未读不被覆写
+    expect(JSON.parse(sessionStorage.getItem("ownward-v4-manual-unread-guard") || "[]")).toContain("r-read");
+    // 切走再切回 r-read → 自动消未读
+    await act(async () => { sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="n-err"]')!.click(); await sleep(30); });
+    await act(async () => { sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="r-read"]')!.click(); await sleep(40); });
+    await until(() => seenPosts.some((ids) => ids.includes("r-read")));
+
+    // 5) 右键菜单「标为未读」
+    unreadPosts.length = 0;
+    const readRow = sb.querySelector<HTMLElement>('.nx-sb-matter[data-id="r-read"]')!;
+    await act(async () => {
+      readRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 80, clientY: 160 }));
+      await sleep(20);
+    });
+    const ctxUnread = root.querySelector<HTMLButtonElement>('.nx-sb-ctx-menu [data-menu-act="mark-unread"]')!;
+    expect(ctxUnread).not.toBeNull();
+    await act(async () => { ctxUnread.click(); await sleep(40); });
+    expect(unreadPosts).toEqual([["r-read"]]);
+
+    // 6) 正交筛选：「待处理 N」与「未读 M」互不混杂；待处理页签隐藏 ✓✓，未读/全部页签在有普通未读时露出 ✓✓ + 一键撤销
+    const pendingTab = sb.querySelector<HTMLButtonElement>('[data-kind-filter="pending"]')!;
+    await act(async () => { pendingTab.click(); await sleep(20); });
+    expect(pendingTab.getAttribute("data-on")).toBe("true");
+    expect(sb.querySelector('[data-act="sb-read-all"]')).toBeNull();
+    expect(sb.querySelector('[data-group="working"] .nx-sb-grp-bar')?.getAttribute("data-tone")).toBe("warn");
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-need"]')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="n-err"]')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-multi"]')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"]')).toBeNull();
+
+    const unreadTab = sb.querySelector<HTMLButtonElement>('[data-kind-filter="unread"]')!;
+    await act(async () => { unreadTab.click(); await sleep(20); });
+    expect(unreadTab.getAttribute("data-on")).toBe("true");
+    // 未读筛选仅保留普通未读（含置顶里的未读子任务），排除待处理与已读
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-unread"]')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-need"]')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-read"]')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-multi"]')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"]')).not.toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="n-err"]')).toBeNull();
+
+    // 点击内联 ✓✓「全部已读」：清除 pin-c-unread / u-multi / r-read，严格保留待处理计数不变，0 未读时 ✓✓ 自动退场
+    seenAllPosts.length = 0;
+    const readAllTop = sb.querySelector<HTMLButtonElement>('[data-act="sb-read-all"]')!;
+    expect(readAllTop).not.toBeNull();
+    await act(async () => { readAllTop.click(); await sleep(40); });
+    expect(seenAllPosts.length).toBe(1);
+    expect(sb.querySelector('.nx-sb-matter[data-id="u-multi"]')).toBeNull();
+    expect(sb.querySelector('.nx-sb-matter[data-id="pin-c-unread"]')).toBeNull();
+    expect(sb.querySelector('[data-kind-filter="pending"] .nx-sb-filter-count')?.textContent).toBe("2");
+    expect(sb.querySelector('[data-kind-filter="unread"] .nx-sb-filter-count')).toBeNull();
+    expect(sb.querySelector('[data-act="sb-read-all"]')).toBeNull();
+    expect(sb.querySelector(".nx-sb-empty")?.textContent).toContain("已全部已读");
+    // Toast 提供一键撤销，点击后恢复未读
+    const undoBtn = root.querySelector<HTMLButtonElement>('[data-act="toast-action"]')!;
+    expect(undoBtn).not.toBeNull();
+    unreadPosts.length = 0;
+    await act(async () => { undoBtn.click(); await sleep(40); });
+    expect(unreadPosts[0]?.sort()).toEqual(["pin-c-unread", "r-read", "u-multi"]);
+
+    // 7) 回到全部视图，验证行内「归档」、底部 7 天闲置建议整理与底部「已归档 N」检索和恢复
+    await act(async () => { sb.querySelector<HTMLButtonElement>('[data-kind-filter="all"]')!.click(); await sleep(20); });
+    // 7a. 行内悬停归档按钮归档 r-read
+    archivePosts.length = 0;
+    const rowArchBtn = sb.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="r-read"] [data-act="sb-archive"]')!;
+    expect(rowArchBtn).not.toBeNull();
+    await act(async () => { rowArchBtn.click(); await sleep(40); });
+    expect(archivePosts.some((p) => Array.isArray(p.ids) && p.ids.includes("r-read") && !p.restore)).toBe(true);
+    await until(() => !sb.querySelector('.nx-sb-matter[data-id="r-read"]'));
+
+    // 7b. 7 天闲置建议条露出 idle-old（1 条），点「整理归档」弹出清单并批量归档
+    const idleBanner = sb.querySelector<HTMLElement>("[data-idle-banner]")!;
+    expect(idleBanner).not.toBeNull();
+    expect(idleBanner.textContent).toContain("1");
+    await act(async () => { sb.querySelector<HTMLButtonElement>('[data-act="open-idle"]')!.click(); await sleep(20); });
+    expect(sb.querySelector(".nx-idle-popover")).not.toBeNull();
+    archivePosts.length = 0;
+    await act(async () => { sb.querySelector<HTMLButtonElement>('[data-act="apply-idle-archive"]')!.click(); await sleep(40); });
+    expect(archivePosts.some((p) => Array.isArray(p.ids) && p.ids.includes("idle-old") && !p.restore)).toBe(true);
+    await until(() => !sb.querySelector('.nx-sb-matter[data-id="idle-old"]'));
+
+    // 7c. 底部「已归档 N」入口（3 条：arch-init + r-read + idle-old）：点开检索并一键恢复 idle-old
+    const archEntry = sb.querySelector<HTMLButtonElement>('[data-act="toggle-archived"]')!;
+    expect(archEntry.textContent).toContain("3");
+    await act(async () => { archEntry.click(); await sleep(40); });
+    await until(() => sb.querySelector('.nx-sb-arch-row[data-arch-id="idle-old"]'));
+    const searchInput = sb.querySelector<HTMLInputElement>("[data-arch-search]")!;
+    await act(async () => {
+      searchInput.value = "十天前";
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await sleep(20);
+    });
+    expect(sb.querySelectorAll(".nx-sb-arch-row").length).toBe(1);
+    archivePosts.length = 0;
+    await act(async () => { sb.querySelector<HTMLButtonElement>('.nx-sb-arch-row[data-arch-id="idle-old"] [data-act="arch-restore"]')!.click(); await sleep(40); });
+    expect(archivePosts.some((p) => Array.isArray(p.ids) && p.ids.includes("idle-old") && p.restore === true)).toBe(true);
+    await act(async () => { sb.querySelector<HTMLButtonElement>('[data-act="close-archived"]')!.click(); await sleep(20); });
+    await until(() => sb.querySelector('.nx-sb-matter[data-id="idle-old"]'));
+
+    // 8) 全部已读空态：清掉全部未读后，待处理与未读均不渲染零值计数、✓✓ 退场，未读筛选呈现「已全部已读 · 查看全部」，点击「查看全部」回到全部视图
+    await act(async () => {
+      workState.setWorkItems({
+        items: [mkBoardItem("r-read", "done", { seen: true, headline: "已读留白任务", lastAt: now - 30_000 }) as any],
+        columns: { "needs-you": 0, running: 0, done: 0 },
+        archivedCount: 0,
+        generatedAt: new Date().toISOString(),
+        pinned: [],
+      });
+      workState.setSidebarKindFilter("unread");
+      await sleep(20);
+    });
+    expect(sb.querySelector('[data-kind-filter="pending"] .nx-sb-filter-count')).toBeNull();
+    expect(sb.querySelector('[data-kind-filter="unread"] .nx-sb-filter-count')).toBeNull();
+    expect(sb.querySelector('[data-act="sb-read-all"]')).toBeNull();
+    expect(sb.querySelector(".nx-sb-empty")?.textContent).toContain("已全部已读");
+    const showAllBtn = sb.querySelector<HTMLButtonElement>('[data-act="sb-show-all"]')!;
+    expect(showAllBtn).not.toBeNull();
+    await act(async () => { showAllBtn.click(); await sleep(20); });
+    expect(workState.sidebarKindFilter.value).toBe("all");
+    expect(sb.querySelector('.nx-sb-matter[data-id="r-read"]')).not.toBeNull();
+  } finally {
+    g.fetch = prevFetch;
+    workState.setSidebarKindFilter("all");
+    workState.sidebarArchiveOpen.value = false;
+    localStorage.removeItem("ownward-v4-idle-archive-snooze-until");
+    pinned.value = [];
+    resetUnreadGuardForTests();
+    resetArchivedRecentForTests();
+    render(null, root);
+    root.remove();
+  }
+});
+
+test("子任务弹卡时侧边栏完整保留父子层级：精确区分父弹卡 vs 子弹卡、子行双行待确认与原地 Peek、折叠后父行聚合提示", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  const { pendingDecisions } = await import("../state/decisions.ts");
+  const router = await import("../router.ts");
+
+  const prevDecisions = pendingDecisions.value;
+  workState.setGroupMode("status");
+  workState.setSidebarKindFilter("all");
+  workState.sidebarGroupsOpen.value = {};
+  workState.closePeek();
+  router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+
+  const childOnlyCollab = {
+    rootTaskId: "audit-parent",
+    total: 4,
+    running: 1,
+    needsAttention: 1,
+    reported: 2,
+    ownColumn: "done" as const,
+    ownFailed: false,
+    ownSeen: true,
+  };
+  workState.workItems.value = {
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 2, running: 1, done: 1 },
+    items: [
+      mkBoardItem("audit-parent", "needs-you", {
+        automated: true,
+        pending: 0,
+        seen: false,
+        headline: "复核服务巡检并修Bug",
+        reason: "协作有 1 项需关注",
+        lastAt: now - 60_000,
+        collaboration: childOnlyCollab,
+      }) as any,
+      mkBoardItem("audit-c-pr", "needs-you", {
+        pending: 1,
+        headline: "修正巡检规则误判",
+        reason: "等你拍板：可交付放行",
+        who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+        lastAt: now - 50_000,
+        collaboration: childOnlyCollab,
+      }) as any,
+      mkBoardItem("audit-c-run", "running", {
+        headline: "修复日报漏发",
+        who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+        lastAt: now - 40_000,
+        collaboration: childOnlyCollab,
+      }) as any,
+      mkBoardItem("audit-c-done", "done", {
+        seen: true,
+        headline: "修复改期反馈残留",
+        who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+        lastAt: now - 30_000,
+        collaboration: childOnlyCollab,
+      }) as any,
+    ],
+  };
+  pendingDecisions.value = [{
+    id: "audit-c-pr:action:deliver:audit-c-pr",
+    taskId: "audit-c-pr",
+    sessionId: "audit-c-pr",
+    requestId: "action:deliver:audit-c-pr",
+    runId: "",
+    kind: "signoff",
+    origin: "action",
+    actionId: "deliver:audit-c-pr",
+    gate: "other",
+    subject: {
+      toolName: "拍板",
+      brief: "可交付放行：修正巡检规则误判",
+      question: "请确认是否提交并开 PR",
+      options: [{ label: "提交并开 PR" }, { label: "仅推送分支" }, { label: "暂不发布" }],
+    },
+    policy: null,
+    state: "pending",
+    requestedAt: new Date(now - 12 * 60_000).toISOString(),
+    rememberLimit: "none",
+  }];
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  try {
+    await act(async () => { render(h(SidebarMatters, {}), root); await sleep(25); });
+
+    // 1) 仅子任务弹卡时：「工作中」只出现 1 个父树根，父行不误挂待放行且自动展开子任务树；待处理筛选计数为 1
+    const workingGroup = root.querySelector<HTMLElement>('[data-group="working"]')!;
+    expect(workingGroup).not.toBeNull();
+    expect(root.querySelector('[data-kind-filter="pending"] .nx-sb-filter-count')?.textContent).toBe("1");
+    expect([...workingGroup.querySelectorAll<HTMLElement>(":scope > .nx-sb-matters-sub > .nx-sb-rowwrap > .nx-sb-matter")].map((el) => el.dataset.id)).toEqual(["audit-parent"]);
+
+    const parentRow = workingGroup.querySelector<HTMLElement>('.nx-sb-matter[data-id="audit-parent"]')!;
+    expect(parentRow.getAttribute("data-attention-container")).toBe("true");
+    expect(parentRow.getAttribute("data-twoline")).toBeNull();
+    expect(parentRow.querySelector(".nx-sb-action-tag")).toBeNull();
+    expect(parentRow.querySelector(".nx-sb-auto-tag")?.textContent).toBe("自动");
+    const toggle = parentRow.querySelector<HTMLButtonElement>('[data-act="sb-sub-toggle"]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.getAttribute("data-sub-tone")).toBe("warn");
+    expect(toggle.textContent).toContain("3");
+
+    // 2) 弹卡子任务缩进在 .nx-sb-children[data-has-attention="warn"] 内，呈双行 + 待放行标 + 原地 Peek，可直接点进处理
+    const childrenBox = workingGroup.querySelector<HTMLElement>('.nx-sb-children[data-has-attention="warn"]')!;
+    expect(childrenBox).not.toBeNull();
+    expect([...childrenBox.querySelectorAll<HTMLElement>('.nx-sb-matter[data-child="true"]')].map((el) => el.dataset.id)).toEqual([
+      "audit-c-pr",
+      "audit-c-run",
+      "audit-c-done",
+    ]);
+    const prChildRow = childrenBox.querySelector<HTMLElement>('.nx-sb-matter[data-id="audit-c-pr"][data-child="true"]')!;
+    expect(prChildRow.getAttribute("data-twoline")).toBe("true");
+    expect(prChildRow.querySelector(".nx-sb-action-tag")?.textContent).toBe("待放行");
+    expect(prChildRow.querySelector(".nx-sb-peek-txt")?.textContent).toContain("可交付放行");
+
+    // 点击子行第二行 Peek 按钮在子行下原地展开弹卡预览，点击子行本身直达子任务会话
+    const childPeekBtn = prChildRow.querySelector<HTMLButtonElement>('[data-act="sb-peek"]')!;
+    await act(async () => { childPeekBtn.click(); await sleep(20); });
+    expect(childrenBox.querySelector(".nx-peek")).not.toBeNull();
+    await act(async () => { prChildRow.click(); await sleep(20); });
+    expect(router.route.value.item).toBe("audit-c-pr");
+
+    // 3) 切走后手动折叠父任务：子列表收起，父行向上透出「待放行」提示不丢提醒
+    router.navigate({ tab: "work", item: "assistant" }, { replace: true });
+    await act(async () => { await sleep(15); });
+    await act(async () => { toggle.click(); await sleep(15); });
+    expect(workingGroup.querySelector(".nx-sb-children")).toBeNull();
+    expect(parentRow.querySelector(".nx-sb-action-tag")?.textContent).toBe("待放行");
+
+    // 4) 父任务自身也弹卡 + 两个子任务同时弹卡：父子仍在一棵树下，待处理筛选组头计数准确显示 3，各自精确显示双行待放行
+    await act(async () => { toggle.click(); await sleep(15); });
+    const bothCollab = { ...childOnlyCollab, needsAttention: 3, ownColumn: "needs-you" as const };
+    await act(async () => {
+      workState.workItems.value = {
+        generatedAt: new Date(now).toISOString(),
+        columns: { "needs-you": 3, running: 1, done: 0 },
+        items: [
+          mkBoardItem("audit-parent", "needs-you", {
+            automated: true,
+            pending: 1,
+            headline: "复核服务巡检并修Bug",
+            reason: "等你拍板：可交付放行",
+            lastAt: now - 60_000,
+            collaboration: bothCollab,
+          }) as any,
+          mkBoardItem("audit-c-pr", "needs-you", {
+            pending: 1,
+            headline: "修正巡检规则误判",
+            reason: "等你拍板：可交付放行",
+            who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+            lastAt: now - 50_000,
+            collaboration: bothCollab,
+          }) as any,
+          mkBoardItem("audit-c-done", "needs-you", {
+            pending: 1,
+            headline: "修复改期反馈残留",
+            reason: "等你拍板：可交付放行",
+            who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+            lastAt: now - 45_000,
+            collaboration: bothCollab,
+          }) as any,
+          mkBoardItem("audit-c-run", "running", {
+            headline: "修复日报漏发",
+            who: { roleId: "owner-worker-service", roleName: "协作者 Owner", project: "worker-service" },
+            lastAt: now - 40_000,
+            collaboration: bothCollab,
+          }) as any,
+        ],
+      };
+      await sleep(25);
+    });
+    expect(root.querySelector('[data-kind-filter="pending"] .nx-sb-filter-count')?.textContent).toBe("3");
+    await act(async () => { root.querySelector<HTMLButtonElement>('[data-kind-filter="pending"]')!.click(); await sleep(20); });
+    const pendingGroup = root.querySelector<HTMLElement>('[data-group="working"]')!;
+    expect(pendingGroup.querySelector(".nx-sb-grp-count")?.textContent).toBe("3");
+    expect([...pendingGroup.querySelectorAll<HTMLElement>(":scope > .nx-sb-matters-sub > .nx-sb-rowwrap > .nx-sb-matter")].map((el) => el.dataset.id)).toEqual(["audit-parent"]);
+    const pendingParentRow = pendingGroup.querySelector<HTMLElement>('.nx-sb-matter[data-id="audit-parent"]')!;
+    expect(pendingParentRow.getAttribute("data-twoline")).toBe("true");
+    expect(pendingParentRow.querySelector(".nx-sb-action-tag")?.textContent).toBe("待放行");
+    expect([...pendingGroup.querySelectorAll<HTMLElement>('.nx-sb-children .nx-sb-matter[data-child="true"][data-twoline="true"]')].map((el) => el.dataset.id)).toEqual([
+      "audit-c-pr",
+      "audit-c-done",
+    ]);
+    workState.setSidebarKindFilter("all");
+  } finally {
+    pendingDecisions.value = prevDecisions;
+    workState.closePeek();
+    render(null, root);
+    root.remove();
+  }
+});
+
+test("侧栏协作室行支持直接归档、发送 room:<id>（不误传 devTaskId）并在「已归档」列表展示协作室标签与一键恢复", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  const roleStore = await import("../role-workspace/store.ts");
+  const { daemonState } = await import("../state.ts");
+
+  const prevDaemon = daemonState.value;
+  const prevWork = workState.workItems.value;
+  const prevArchRecent = roleStore.archivedRecent.value;
+  const prevArchLoaded = roleStore.archivedRecentLoaded.value;
+  const prevArchiveOpen = workState.sidebarArchiveOpen.value;
+  const prevArchivePostLen = archivePosts.length;
+
+  daemonState.value = { ...(prevDaemon || { now: "", pid: 1, queue: 0 }), labs: { rooms: true } } as any;
+  const roomArchivableItem = mkBoardItem("room:rm-20261209-sb01", "done", {
+    headline: "侧栏可归档协作室",
+    seen: true,
+    links: { sessionId: "dev-seat-should-not-be-sent" },
+    room: { id: "rm-20261209-sb01", stage: "dev", status: "waiting_human", activeSeat: null, participantCount: 2, autoHops: 0, maxAutoHops: 6, devTaskId: "dev-seat-should-not-be-sent" },
+    lastAt: now - 30_000,
+  });
+  const roomRunningItem = mkBoardItem("room:rm-20261209-sbrun", "running", {
+    headline: "进行中协作室",
+    seen: false,
+    links: { sessionId: "dev-seat-running" },
+    room: { id: "rm-20261209-sbrun", stage: "dev", status: "running", activeSeat: "dev", participantCount: 2, autoHops: 1, maxAutoHops: 6 },
+    lastAt: now - 10_000,
+  });
+  workState.workItems.value = {
+    generatedAt: new Date(now).toISOString(),
+    columns: { "needs-you": 0, running: 1, done: 1 },
+    items: [roomRunningItem as any, roomArchivableItem as any],
+    archivedCount: 1,
+  };
+  roleStore.resetArchivedIndexForTests();
+
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  try {
+    await act(async () => { render(h(SidebarMatters, {}), root); await sleep(25); });
+
+    // 1. 进行中协作室：显示归档按钮但为禁用态并提示「进行中不可归档」
+    const runningRow = root.querySelector<HTMLElement>('.nx-sb-matter[data-id="room:rm-20261209-sbrun"]')!;
+    const runningArchBtn = runningRow.querySelector<HTMLButtonElement>('[data-act="sb-archive"]')!;
+    expect(runningArchBtn).not.toBeNull();
+    expect(runningArchBtn.disabled).toBe(true);
+    expect(runningArchBtn.title).toContain("进行中不可归档");
+
+    // 2. 可归档协作室：点击悬停归档按钮，必须发 room:<id> 而非 links.sessionId（devTaskId）
+    const okRow = root.querySelector<HTMLElement>('.nx-sb-matter[data-id="room:rm-20261209-sb01"]')!;
+    const okArchBtn = okRow.querySelector<HTMLButtonElement>('[data-act="sb-archive"]')!;
+    expect(okArchBtn).not.toBeNull();
+    expect(okArchBtn.disabled).toBe(false);
+    await act(async () => { okArchBtn.click(); await sleep(35); });
+    const post1 = archivePosts[prevArchivePostLen];
+    expect(post1).toEqual({ ids: ["room:rm-20261209-sb01"] });
+    // 归档后乐观从当前侧栏列表立即移除
+    expect(root.querySelector('.nx-sb-matter[data-id="room:rm-20261209-sb01"]')).toBeNull();
+
+    // 3. 切进「已归档」抽屉：展示协作室标签与恢复按钮，点击恢复发送 restore: true
+    roleStore.archivedRecent.value = [{
+      id: "room:rm-20261209-sb01",
+      kind: "room",
+      project: "internal",
+      title: "侧栏可归档协作室",
+      askTitle: "侧栏可归档协作室",
+      roleName: "ownward Owner",
+      providerId: "room",
+      status: "waiting_human",
+      uncertain: false,
+      runnerState: { pending: [], turn: "idle" },
+      startedAt: new Date(now - 60_000).toISOString(),
+      lastAt: now - 30_000,
+      msgs: 2,
+      last: "",
+    }];
+    roleStore.archivedRecentLoaded.value = true;
+    await act(async () => { workState.sidebarArchiveOpen.value = true; await sleep(25); });
+
+    const archRow = root.querySelector<HTMLElement>('.nx-sb-arch-row[data-arch-id="room:rm-20261209-sb01"]')!;
+    expect(archRow).not.toBeNull();
+    expect(archRow.querySelector(".nx-sb-arch-tag")?.textContent).toBe("协作室");
+    const restoreBtn = archRow.querySelector<HTMLButtonElement>('[data-act="arch-restore"]')!;
+    await act(async () => { restoreBtn.click(); await sleep(35); });
+    expect(archivePosts[prevArchivePostLen + 1]).toEqual({ ids: ["room:rm-20261209-sb01"], restore: true });
+  } finally {
+    archivedIds.delete("room:rm-20261209-sb01");
+    workState.sidebarArchiveOpen.value = prevArchiveOpen;
+    roleStore.archivedRecent.value = prevArchRecent;
+    roleStore.archivedRecentLoaded.value = prevArchLoaded;
+    roleStore.resetArchivedIndexForTests();
+    workState.workItems.value = prevWork;
+    daemonState.value = prevDaemon;
+    render(null, root);
+    root.remove();
+  }
+});
+
+test("侧边栏归档失败/中断会话并同步刷新主对话：failed=true 会话可归档，归档普通任务同步触发 /api/assistant 刷新", async () => {
+  const { SidebarMatters } = await import("./SidebarMatters.tsx");
+  const workState = await import("../state/work.ts");
+  const roleStore = await import("../role-workspace/store.ts");
+  const asStore = await import("../assistant/store.ts");
+
+  const prevWork = workState.workItems.value;
+  const prevAs = asStore.assistant.value;
+  const prevFetch = g.fetch;
+  let assistantPolls = 0;
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  const now = Date.now();
+  try {
+    asStore.assistant.value = { messages: [] } as any;
+    g.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://127.0.0.1:4517").pathname;
+      if (path === "/api/assistant") {
+        assistantPolls++;
+        return new Response(JSON.stringify({ messages: [], archivedThreads: { "u-synced": new Date(now).toISOString() } }), { status: 200 });
+      }
+      if (path === "/api/sessions/archive" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body || "{}"));
+        return new Response(JSON.stringify({ ok: true, ids: body.ids || [], syncedThreadIds: ["u-synced"], syncedTaskIds: [], syncedRoomIds: [], msg: "已归档" }), { status: 200 });
+      }
+      return prevFetch(input, init);
+    };
+
+    workState.workItems.value = {
+      items: [
+        {
+          id: "t-exit-130",
+          kind: "task",
+          fromAssistant: true,
+          title: "重构支持多用户自定义",
+          headline: "重构支持多用户自定义",
+          who: { roleName: "Owner", project: "cockpit" },
+          column: "needs-you",
+          failed: true,
+          reason: "失败",
+          pending: 0,
+          nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "failed" }],
+          conclusion: "",
+          lastAt: now - 10_000,
+          links: { sessionId: "t-exit-130" },
+          seen: false,
+          fresh: false,
+          acts: ["open", "seen"],
+        } as any,
+      ],
+      columns: { "needs-you": 1, running: 0, done: 0 },
+      archivedCount: 0,
+      generatedAt: new Date(now).toISOString(),
+      pinned: [],
+    };
+
+    await act(() => render(h(SidebarMatters, {}), root));
+    const btn = root.querySelector<HTMLButtonElement>('.nx-sb-matter[data-id="t-exit-130"] [data-act="sb-archive"]')!;
+    expect(btn).not.toBeNull();
+    expect(btn.disabled).toBe(false);
+
+    assistantPolls = 0;
+    await act(async () => { btn.click(); await sleep(40); });
+    expect(assistantPolls).toBeGreaterThanOrEqual(1);
+    expect(asStore.assistant.value?.archivedThreads?.["u-synced"]).toBeTruthy();
+  } finally {
+    g.fetch = prevFetch;
+    roleStore.resetArchivedIndexForTests();
+    workState.workItems.value = prevWork;
+    asStore.assistant.value = prevAs;
+    render(null, root);
+    root.remove();
+  }
 });

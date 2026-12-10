@@ -247,10 +247,25 @@ export class PiRunnerProvider implements RunnerProvider {
     if (type === "tool_execution_update" || type === "tool_execution_start") return;
     if (type === "tool_execution_end") {
       const name = typeof raw.toolName === "string" ? raw.toolName.slice(0, 80) : "tool";
+      const callId = typeof raw.toolCallId === "string" && raw.toolCallId.trim() ? raw.toolCallId.trim().slice(0, 128) : undefined;
       const text = toolResultText(raw);
-      if (raw.isError === true) { if (text) t.queue.push(this.event(c, "message-completed", { payload: JSON.stringify({ role: "tool", error: true, content: text }) })); return; }
+      if (raw.isError === true) {
+        t.queue.push(this.event(c, "message-completed", {
+          payload: JSON.stringify({
+            role: "tool",
+            error: true,
+            ...(callId ? { callId } : {}),
+            toolName: name,
+            outcome: "error",
+            content: text || "工具失败，未返回详情",
+          }),
+        }));
+        return;
+      }
       if (!text) return;
-      t.queue.push(this.event(c, "message-completed", { payload: JSON.stringify({ role: "tool-result", results: [{ name, content: text }] }) }));
+      t.queue.push(this.event(c, "message-completed", {
+        payload: JSON.stringify({ role: "tool-result", results: [{ ...(callId ? { callId } : {}), name, outcome: "ok", content: text }] }),
+      }));
       return;
     }
     if (type === "turn_end") {

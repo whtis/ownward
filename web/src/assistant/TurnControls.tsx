@@ -4,8 +4,10 @@ import { t } from "../i18n.ts";
 import { decisionsFor, refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
+import { formatTime } from "../time.ts";
 import type { AssistantControlRequest, AssistantState, AssistantTurnControl } from "../types.ts";
 import { refreshAssistant } from "./store.ts";
+import { activeTurnHeadline, activeTurnMeta, stepRowVerb } from "./turn-progress.ts";
 
 const WAIT_RETRY_MS = 5_000;
 
@@ -16,11 +18,23 @@ export function TurnControls({ state, control }: { state: AssistantState; contro
   const [pending, setPending] = useState(false);
   const [checkedKey, setCheckedKey] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const posting = useRef(false);
   const hasDecision = !!active?.sessionId && decisionsFor(active.sessionId).length > 0;
   const waitKey = active?.waiting && stopId !== active.commandId && !hasDecision
     ? `${active.commandId}:${active.sessionId || ""}`
     : "";
+  const activeTickKey = active && (active.startedAt || active.lastEventAt) ? active.commandId : "";
+  useEffect(() => {
+    if (!activeTickKey) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [activeTickKey]);
+  useEffect(() => {
+    setStepsOpen(false);
+  }, [active?.commandId]);
   useEffect(() => {
     if (!waitKey) { setCheckedKey(""); return; }
     let dead = false;
@@ -57,18 +71,86 @@ export function TurnControls({ state, control }: { state: AssistantState; contro
       setPending(false);
     }
   };
+  const stopping = !!active && stopId === active.commandId;
+  const headline = active ? activeTurnHeadline(active, stopping, t) : null;
+  const meta = active ? activeTurnMeta(active, now, t) : null;
+  const metaParts = meta ? [meta.elapsed, meta.steps, meta.heartbeat].filter(Boolean) : [];
+  const recentSteps = active?.recentSteps ?? [];
   return <>
-    {active && <div class="nx-composer-notice" data-kind="active-turn" data-missing-decision={missingDecision ? "true" : undefined}>
-      <span class="nx-composer-notice-text" role="status">
-        <b>{t(stopId === active.commandId ? "正在停止本轮…" : active.waiting ? "本轮等待你决定" : "本轮正在处理")}</b>
-        {missingDecision && <span>{t("审批卡尚未就绪（正在判定或同步延迟），可刷新同步或停止本轮")}</span>}
-      </span>
-      <span class="nx-composer-notice-actions">
-        {missingDecision && <button type="button" class="nx-btn sm ghost" disabled={pending || refreshing}
-          onClick={() => void retrySync()}>{t(refreshing ? "正在刷新…" : "刷新审批")}</button>}
-        <button type="button" class="nx-btn sm danger" disabled={pending || stopId === active.commandId}
-          onClick={() => void mutate({ action: "stop", target: active.commandId })}>{t("停止本轮")}</button>
-      </span>
+    {active && headline && meta && <div
+      class="nx-composer-notice nx-as-turn"
+      data-kind="active-turn"
+      data-phase={active.waiting ? "waiting" : active.phase || "starting"}
+      data-missing-decision={missingDecision ? "true" : undefined}
+    >
+      <div class="nx-as-turn-row">
+        <span class="nx-composer-notice-text" role="status">
+          <span class="nx-as-turn-head">
+            <span class="nx-as-turn-dot" data-state={active.waiting ? "ask" : "run"} aria-hidden="true" />
+            <b>{headline.title}</b>
+            {headline.detail && <span class="nx-as-turn-detail mono" title={headline.detail}>{headline.detail}</span>}
+          </span>
+          {missingDecision && <span>{t("审批卡尚未就绪（正在判定或同步延迟），可刷新同步或停止本轮")}</span>}
+          {(metaParts.length > 0 || meta.errors || meta.context) && (
+            <span class="nx-as-turn-meta">
+              {metaParts.map((part, i) => (
+                <span key={i} class={meta.heartbeatQuiet && part === meta.heartbeat ? "nx-as-turn-quiet" : undefined}>
+                  {i > 0 && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {part}
+                </span>
+              ))}
+              {meta.errors && (
+                <span class="nx-as-turn-err">
+                  {metaParts.length > 0 && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {meta.errors}
+                </span>
+              )}
+              {meta.context && (
+                <span class="nx-as-turn-ctx mono">
+                  {(metaParts.length > 0 || meta.errors) && <span class="nx-as-turn-sep" aria-hidden="true">·</span>}
+                  {meta.context}
+                </span>
+              )}
+            </span>
+          )}
+        </span>
+        <span class="nx-composer-notice-actions">
+          {missingDecision && <button type="button" class="nx-btn sm ghost" disabled={pending || refreshing}
+            onClick={() => void retrySync()}>{t(refreshing ? "正在刷新…" : "刷新审批")}</button>}
+          <button type="button" class="nx-btn sm danger" disabled={pending || stopping}
+            onClick={() => void mutate({ action: "stop", target: active.commandId })}>{t("停止本轮")}</button>
+        </span>
+      </div>
+      {active.partial && (
+        <div class="nx-as-turn-partial">{active.partial}</div>
+      )}
+      {recentSteps.length > 0 && (
+        <div class="nx-as-turn-trail">
+          <button
+            type="button"
+            class="nx-as-turn-toggle"
+            data-act="toggle-turn-steps"
+            aria-expanded={stepsOpen}
+            onClick={() => setStepsOpen((open) => !open)}
+          >
+            <span class="nx-as-turn-chev" data-open={stepsOpen ? "true" : undefined} aria-hidden="true">›</span>
+            <span>{stepsOpen ? t("收起过程") : t("查看本轮过程（{0} 步）", active.stepCount ?? recentSteps.length)}</span>
+            {!stepsOpen && meta.errors && <span class="nx-as-turn-err">· {meta.errors}</span>}
+          </button>
+          {stepsOpen && (
+            <ul class="nx-as-turn-steps">
+              {recentSteps.map((step, i) => (
+                <li key={`${step.at}-${step.tool}-${i}`} class="nx-as-turn-step" data-error={step.error ? "true" : undefined}>
+                  <span class="nx-as-turn-verb">{stepRowVerb(step, t)}</span>
+                  <span class="nx-as-turn-path mono" title={step.detail || step.tool}>{step.detail || step.tool}</span>
+                  {step.error && <span class="nx-as-turn-err">{t("出错")}</span>}
+                  <span class="nx-as-turn-time mono">{formatTime(step.at, "time")}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </div>}
     {queued.map(({ queueId, messageId }) => {
       const text = state.messages.find((m) => m.id === messageId)?.text.trim();

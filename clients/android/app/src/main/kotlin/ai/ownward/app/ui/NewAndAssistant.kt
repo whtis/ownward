@@ -9,11 +9,13 @@ import ai.ownward.app.data.AssistantActivity
 import ai.ownward.app.data.AssistantMsg
 import ai.ownward.app.data.AssistantResult
 import ai.ownward.app.data.AssistantState
+import ai.ownward.app.data.AssistantTurnControl
 import ai.ownward.app.data.AssistantUpload
 import ai.ownward.app.data.ImageEncoder
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ReadUploadResult
+import ai.ownward.app.data.SessionArchiveResult
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
 import ai.ownward.app.data.WorkItem
@@ -60,8 +62,10 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -75,8 +79,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -104,6 +110,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /* ---------------- 头像 ---------------- */
@@ -190,20 +199,101 @@ fun NewPickerSheet(client: OwnwardClient, onPick: (Contact) -> Unit, onDismiss: 
 @Composable
 fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String, onBack: () -> Unit, onSent: (String?) -> Unit) {
     var input by rememberSaveable { mutableStateOf("") }
+    var pendingImages by remember(target) { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
+    var uploadScope by remember(target) { mutableStateOf<String?>(null) }
+    var pendingUploads by remember(target) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
+    var uploadingCount by remember(target) { mutableStateOf(0) }
     var sending by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val roleId = target.removePrefix("role:")
     val isAssistant = target == "assistant"
+
+    val photoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(ImageEncoder.MAX_IMAGES),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val encoded = uris.mapNotNull { uri -> ImageEncoder.fromUri(context, uri)?.let { uri to it } }
+            pendingImages = (pendingImages + encoded).take(ImageEncoder.MAX_IMAGES)
+            if (encoded.size < uris.size) {
+                snackbar.showSnackbar(tr("部分图片读取失败或超过 5MB", "Some images could not be read or exceed 5 MB"))
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val activeScope = uploadScope ?: UploadLimits.newDraftScope().also { uploadScope = it }
+            uploadingCount += uris.size
+            try {
+                for (uri in uris) {
+                    try {
+                        val existingBytes = pendingUploads.sumOf { it.bytes }
+                        when (val read = UploadReader.fromUri(context, uri, pendingUploads.size, existingBytes)) {
+                            is ReadUploadResult.Error -> snackbar.showSnackbar(read.message)
+                            is ReadUploadResult.Ok -> {
+                                val res = client.uploadFile(activeScope, read.name, read.bytes)
+                                pendingUploads = pendingUploads.filterNot { it.name == res.name } + AssistantUpload(res.name, res.bytes)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        snackbar.showSnackbar(e.message ?: tr("附件上传失败", "Attachment upload failed"))
+                    } finally {
+                        uploadingCount = (uploadingCount - 1).coerceAtLeast(0)
+                    }
+                }
+            } catch (e: CancellationException) {
+                uploadingCount = 0
+                throw e
+            }
+        }
+    }
+
+    fun removeUpload(fileName: String) {
+        val sc = uploadScope ?: return
+        scope.launch {
+            runCatching { client.removeUpload(sc, fileName) }
+                .onSuccess { pendingUploads = pendingUploads.filterNot { it.name == fileName } }
+                .onFailure { snackbar.showSnackbar(it.message ?: tr("移除失败", "Failed to remove")) }
+        }
+    }
+
     fun send() {
         val text = input.trim()
-        if (text.isEmpty() || sending) return
+        val imgs = pendingImages.map { it.second }
+        val sc = uploadScope?.takeIf { pendingUploads.isNotEmpty() }
+        if ((text.isEmpty() && imgs.isEmpty() && sc == null) || sending || uploadingCount > 0) return
+        if (text.isEmpty()) {
+            scope.launch {
+                snackbar.showSnackbar(
+                    if (sc != null) tr("光有附件不知道要办什么：说一句话再发", "Add a short note with the files before sending")
+                    else tr("光有图不知道要办什么：说一句话再发", "Add a short note with the image before sending"),
+                )
+            }
+            return
+        }
         sending = true
         scope.launch {
             try {
-                val r: AssistantResult = if (isAssistant) client.assistantSend(text, "m-" + java.util.UUID.randomUUID()) else client.assistantDispatchRole(roleId, text)
+                val r: AssistantResult = if (isAssistant) {
+                    client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), images = imgs, uploadScope = sc)
+                } else {
+                    client.assistantDispatchRole(roleId, text, images = imgs, uploadScope = sc)
+                }
                 if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
-                else { input = ""; onSent(newCardId(target, r)) }
+                else {
+                    input = ""
+                    pendingImages = emptyList()
+                    pendingUploads = emptyList()
+                    uploadScope = null
+                    onSent(newCardId(target, r))
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 snackbar.showSnackbar(e.message ?: tr("没发出去", "Not sent"))
@@ -223,10 +313,19 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
         },
         bottomBar = {
             OwnwardComposer(
-                input = input, onInput = { input = it }, pendingImages = emptyList(), onRemoveImage = {}, onPickImages = null,
-                canSend = !sending, busy = sending,
+                input = input,
+                onInput = { input = it },
+                pendingImages = pendingImages,
+                onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
+                onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                canSend = !sending,
+                busy = sending,
                 placeholder = if (isAssistant) tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing") else tr("交给 $name 的事", "Something for $name"),
                 onSend = ::send,
+                pendingUploads = pendingUploads,
+                uploadingCount = uploadingCount,
+                onRemoveUpload = ::removeUpload,
+                onPickFiles = { filePicker.launch(arrayOf("*/*")) },
             )
         },
     ) { padding ->
@@ -283,11 +382,14 @@ fun AssistantScreen(
 ) {
     var st by remember { mutableStateOf<AssistantState?>(null) }
     var work by remember { mutableStateOf<List<WorkItem>>(emptyList()) }
+    var archivedSessionMap by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var topics by remember { mutableStateOf<List<ai.ownward.app.data.TopicView>>(emptyList()) }
     var assistantName by remember { mutableStateOf("Ownward") }
     var newEngine by rememberSaveable { mutableStateOf<ActiveEngineSpec?>(null) }
     var replyEngines by rememberSaveable { mutableStateOf(mapOf<String, ActiveEngineSpec>()) }
     var error by remember { mutableStateOf<String?>(null) }
+    var deskScopeRaw by rememberSaveable { mutableStateOf(DeskScope.ALL.raw) }
+    val deskScope = DeskScope.from(deskScopeRaw)
     var filter by rememberSaveable { mutableStateOf("all") }
     var showNewCard by rememberSaveable { mutableStateOf(false) }
     var showSettled by rememberSaveable { mutableStateOf(false) }
@@ -298,6 +400,8 @@ fun AssistantScreen(
     var replyAttachments by remember { mutableStateOf<Map<String, AssistantDraftAttachments>>(emptyMap()) }
     var pickTarget by remember { mutableStateOf<String?>(null) }
     var expandedKeys by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    var stoppingTargets by remember { mutableStateOf(setOf<String>()) }
+    var busyControlTargets by remember { mutableStateOf(setOf<String>()) }
     var sending by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
@@ -419,19 +523,49 @@ fun AssistantScreen(
     }
 
     suspend fun refresh() {
-        try { st = client.assistant(); error = null } catch (e: Exception) { if (e is CancellationException) throw e; error = e.message }
-        runCatching { client.workItems() }.onSuccess { work = it.items }
-        runCatching { client.topics() }.onSuccess { topics = it.topics }
-        runCatching { client.state() }.getOrNull()?.assistantName?.trim()?.takeIf { it.isNotEmpty() }?.let { assistantName = it }
+        coroutineScope {
+            val asJob = async { runCatching { client.assistant() } }
+            val wJob = async { runCatching { client.workItems() } }
+            val tpJob = async { runCatching { client.topics() } }
+            val stJob = async { runCatching { client.state() } }
+            val arJob = async { runCatching { client.archivedSessions() } }
+
+            asJob.await().fold(
+                onSuccess = { next ->
+                    if (next != st) st = next
+                    error = null
+                },
+                onFailure = { e ->
+                    if (e is CancellationException) throw e
+                    error = e.message
+                },
+            )
+            wJob.await().getOrNull()?.items?.let { next -> if (next != work) work = next }
+            tpJob.await().getOrNull()?.topics?.let { next -> if (next != topics) topics = next }
+            stJob.await().getOrNull()?.assistantName?.trim()?.takeIf { it.isNotEmpty() }?.let { next ->
+                if (next != assistantName) assistantName = next
+            }
+            arJob.await().getOrNull()?.takeIf { it.ok }?.archived?.let { next ->
+                if (next != archivedSessionMap) archivedSessionMap = next
+            }
+        }
     }
     Poller(key = "assistant") {
         refresh()
         val activeTopic = topics.any { it.status == "open" || it.status == "verifying" }
-        if (st?.busy?.isNotEmpty() == true || st?.activity?.any { it.state == "running" } == true || activeTopic) 1500L else 10_000L
+        val hasLiveCtrl = visibleTurnControls(st).isNotEmpty()
+        if (st?.busy?.isNotEmpty() == true || st?.activity?.any { it.state == "running" } == true || hasLiveCtrl || activeTopic) 1500L else 10_000L
     }
 
     val lookup = remember(work) { workTaskLookup(work) }
     val threads = remember(st) { asThreads(st) }
+    val turnControls = remember(st) { visibleTurnControls(st) }
+    val directRoles = remember(work, threads, archivedSessionMap) {
+        directRoleWorkItems(work, threads, archivedSessionMap)
+    }
+    val shownDirectRoles = remember(directRoles, filter) {
+        filteredDirectRoleItems(directRoles, filter)
+    }
     val unreadTaskMap = remember(work) {
         val map = LinkedHashMap<String, String>()
         for (it in work) {
@@ -445,14 +579,61 @@ fun AssistantScreen(
     val counts = remember(threads, st, lookup, unreadKeys) {
         st?.let { asHeroCounts(threads, it, lookup, unreadKeys) } ?: AsHeroCounts(0, 0, 0, 0)
     }
+    val displayCounts = remember(counts, deskScope, directRoles) {
+        if (deskScope == DeskScope.ALL) {
+            AsHeroCounts(
+                all = counts.all + directRoles.size,
+                ask = counts.ask + directRoles.count(::roleCardIsPending),
+                run = counts.run + directRoles.count(::roleCardIsRunning),
+                newCount = counts.newCount + directRoles.count(::roleCardIsUnread),
+            )
+        } else counts
+    }
     val shown = remember(threads, st, filter, lookup, unreadKeys) {
         st?.let { asBentoFiltered(threads, it, filter, lookup, unreadKeys) }.orEmpty()
     }
-    val bento = remember(shown, st, lookup, unreadKeys) {
+    val freshBento = remember(shown, st, lookup, unreadKeys) {
         st?.let { splitBentoThreads(shown, it, lookup, unreadKeys) } ?: AsBentoGroups(emptyList(), emptyList())
     }
+    var lockedActiveOrder by remember { mutableStateOf<List<String>>(emptyList()) }
+    var lockedSettledOrder by remember { mutableStateOf<List<String>>(emptyList()) }
+    var orderFilter by remember { mutableStateOf("all") }
+    var seededExpanded by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+    val activeLock = if (orderFilter == filter) lockedActiveOrder else emptyList()
+    val settledLock = if (orderFilter == filter) lockedSettledOrder else emptyList()
+    val stabilized = remember(freshBento, activeLock, settledLock) {
+        stabilizeBentoOrder(freshBento, activeLock, settledLock)
+    }
+    val bento = remember(stabilized) { AsBentoGroups(stabilized.active, stabilized.settled) }
+    val orderDrifted = filter == "all" && stabilized.orderDrifted
     val consults = remember(st) { activityByThread(st) }
     val asking = remember(st) { runningRoles(st) }
+
+    fun defaultExpanded(g: AsThread): Boolean {
+        if (consults.byThread[g.key].orEmpty().any { it.state == "running" }) return true
+        val s = st ?: return false
+        val k = asThreadState(g, s, lookup).key
+        return k == "ask" || k == "bad" || k == "warn"
+    }
+
+    LaunchedEffect(filter, stabilized.activeOrder, stabilized.settledOrder, threads) {
+        if (orderFilter != filter) orderFilter = filter
+        if (lockedActiveOrder != stabilized.activeOrder) lockedActiveOrder = stabilized.activeOrder
+        if (lockedSettledOrder != stabilized.settledOrder) lockedSettledOrder = stabilized.settledOrder
+        if (threads.any { it.key !in seededExpanded }) {
+            val nextSeeds = LinkedHashMap(seededExpanded)
+            for (g in threads) {
+                if (g.key !in nextSeeds) nextSeeds[g.key] = defaultExpanded(g)
+            }
+            seededExpanded = nextSeeds
+        }
+    }
+
+    fun resetCardOrder(nextFilter: String = filter) {
+        orderFilter = nextFilter
+        lockedActiveOrder = emptyList()
+        lockedSettledOrder = emptyList()
+    }
     val threadDispatchedIds = remember(threads) {
         threads.associate { g -> g.key to g.items.mapNotNull { it.dispatch?.taskId?.takeIf(String::isNotEmpty) }.toSet() }
     }
@@ -473,30 +654,32 @@ fun AssistantScreen(
     fun isCardExpanded(g: AsThread): Boolean {
         if (g.key == focusKey || g.key == continuingKey) return true
         expandedKeys[g.key]?.let { return it }
-        if (consults.byThread[g.key].orEmpty().any { it.state == "running" }) return true
-        val s = st ?: return false
-        val k = asThreadState(g, s, lookup).key
-        return k == "ask" || k == "bad"
+        seededExpanded[g.key]?.let { return it }
+        return defaultExpanded(g)
     }
 
     fun unreadBoardIds(g: AsThread): List<String> =
         threadTaskIds(g).mapNotNull { unreadTaskMap[it] }.distinct()
 
     var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(bento.active.size, bento.settled.size, focusKey) {
+    val hasScopeBar = directRoles.isNotEmpty()
+    val extraPrefix = (if (st?.breaker != null) 1 else 0) + (if (turnControls.isNotEmpty()) 1 else 0) + (if (hasScopeBar) 1 else 0)
+    LaunchedEffect(bento.active, bento.settled, focusKey, showNewEditor, asking.size, st?.busy?.size, filter, extraPrefix) {
         if (focused || focusKey.isNullOrEmpty()) return@LaunchedEffect
-        val ai = bento.active.indexOfFirst { it.key == focusKey }
-        if (ai >= 0) {
-            listState.scrollToItem(ai + 1)
-            focused = true
-        } else {
-            val si = bento.settled.indexOfFirst { it.key == focusKey }
-            if (si >= 0) {
-                showSettled = true
-                listState.scrollToItem(bento.active.size + si + 2)
-                focused = true
-            }
-        }
+        val target = assistantCardScrollIndex(
+            focusKey = focusKey,
+            activeKeys = bento.active.map { it.key },
+            settledKeys = bento.settled.map { it.key },
+            showNewEditor = showNewEditor,
+            hasAsking = asking.isNotEmpty(),
+            hasHint = st == null || (threads.isEmpty() && (deskScope != DeskScope.ALL || directRoles.isEmpty())) || (shown.isEmpty() && (deskScope != DeskScope.ALL || shownDirectRoles.isEmpty())),
+            hasBusy = st?.busy?.isNotEmpty() == true && turnControls.isEmpty() && st?.breaker == null,
+            filter = filter,
+            extraPrefix = extraPrefix,
+        ) ?: return@LaunchedEffect
+        if (target.second) showSettled = true
+        listState.scrollToItem(target.first)
+        focused = true
     }
 
     fun post(block: suspend () -> AssistantResult, okMsg: String) {
@@ -507,11 +690,31 @@ fun AssistantScreen(
         }
     }
 
-    fun markSeenSilent(ids: List<String>) {
-        if (ids.isEmpty()) return
+    fun runControl(action: String, target: String, confirm: String? = null) {
+        if (target.isEmpty() || target in busyControlTargets) return
+        busyControlTargets = busyControlTargets + target
+        if (action == "stop") stoppingTargets = stoppingTargets + target
         scope.launch {
-            runCatching { client.workItemsSeen(ids) }
-            refresh()
+            try {
+                val res = client.assistantControl(action, target, confirm)
+                if (!res.ok) {
+                    snackbar.showSnackbar(res.msg.ifBlank { tr("操作失败", "Action failed") })
+                } else {
+                    val okMsg = when (action) {
+                        "stop" -> tr("已发送停止信号", "Stop requested")
+                        "withdraw" -> tr("已撤回排队消息", "Queued message withdrawn")
+                        else -> tr("已结束异常等待", "Stalled turn resolved")
+                    }
+                    snackbar.showSnackbar(res.msg.ifBlank { okMsg })
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("操作失败", "Action failed"))
+            } finally {
+                busyControlTargets = busyControlTargets - target
+                if (action == "stop") stoppingTargets = stoppingTargets - target
+                refresh()
+            }
         }
     }
 
@@ -524,10 +727,47 @@ fun AssistantScreen(
         scope.launch {
             if (ids.isNotEmpty()) runCatching { client.workItemsSeen(ids) }
             val r = try { client.assistantArchive(g.key, archived) }
-                catch (e: ApiException) { AssistantResult(false, e.message ?: "") }
-                catch (e: Exception) { if (e is CancellationException) throw e; AssistantResult(false, e.message ?: "") }
-            if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("操作失败", "Action failed") })
+                catch (e: ApiException) { SessionArchiveResult(false, e.message ?: "") }
+                catch (e: Exception) { if (e is CancellationException) throw e; SessionArchiveResult(false, e.message ?: "") }
             refresh()
+            if (!r.ok) {
+                snackbar.showSnackbar(r.msg.ifBlank { tr("操作失败", "Action failed") })
+            } else if (archived) {
+                val act = snackbar.showSnackbar(
+                    message = tr("已归档", "Archived"),
+                    actionLabel = tr("撤销", "Undo"),
+                    duration = SnackbarDuration.Short,
+                )
+                if (act == SnackbarResult.ActionPerformed) {
+                    runCatching { client.assistantArchive(g.key, false) }
+                    refresh()
+                }
+            } else {
+                snackbar.showSnackbar(tr("已恢复到工作中", "Restored to active"))
+            }
+        }
+    }
+
+    fun archiveDirectRole(item: WorkItem) {
+        val targetId = mobileArchiveTargetId(item)
+        if (targetId.isEmpty()) return
+        scope.launch {
+            try {
+                client.archiveSessions(listOf(targetId), restore = false)
+                refresh()
+                val act = snackbar.showSnackbar(
+                    message = tr("已归档", "Archived"),
+                    actionLabel = tr("撤销", "Undo"),
+                    duration = SnackbarDuration.Short,
+                )
+                if (act == SnackbarResult.ActionPerformed) {
+                    runCatching { client.archiveSessions(listOf(targetId), restore = true) }
+                    refresh()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("归档失败", "Archive failed"))
+            }
         }
     }
 
@@ -643,16 +883,64 @@ fun AssistantScreen(
             item(key = "hero") {
                 ShopkeeperHeroCard(
                     name = assistantName,
-                    counts = counts,
-                    hasThreads = threads.isNotEmpty(),
+                    counts = displayCounts,
+                    hasThreads = threads.isNotEmpty() || directRoles.isNotEmpty(),
+                    orderDrifted = orderDrifted,
                     filter = filter,
-                    onFilter = { next -> filter = if (filter == next) "all" else next },
-                    onClearFilter = { filter = "all" },
+                    onFilter = { next ->
+                        val resolved = if (filter == next) "all" else next
+                        resetCardOrder(resolved)
+                        filter = resolved
+                    },
+                    onClearFilter = {
+                        resetCardOrder("all")
+                        filter = "all"
+                    },
+                    onReorder = { resetCardOrder(filter) },
                     onNewCard = {
                         continuingKey = null
                         showNewCard = true
                     },
                 )
+            }
+
+            if (hasScopeBar) {
+                item(key = "desk-scope") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = deskScope == DeskScope.ALL,
+                            onClick = { deskScopeRaw = DeskScope.ALL.raw },
+                            label = { Text(tr("全部工作中 (${bento.active.size + directRoles.size})", "All active (${bento.active.size + directRoles.size})")) },
+                        )
+                        FilterChip(
+                            selected = deskScope == DeskScope.ASSISTANT,
+                            onClick = { deskScopeRaw = DeskScope.ASSISTANT.raw },
+                            label = { Text(tr("仅主对话 (${bento.active.size})", "Main chat only (${bento.active.size})")) },
+                        )
+                    }
+                }
+            }
+
+            st?.breaker?.let { brk ->
+                item(key = "breaker") {
+                    AssistantBreakerBanner(brk)
+                }
+            }
+
+            if (turnControls.isNotEmpty()) {
+                item(key = "turn-controls") {
+                    AssistantTurnControlsSection(
+                        controls = turnControls,
+                        stoppingTargets = stoppingTargets,
+                        busyTargets = busyControlTargets,
+                        onStop = { runControl("stop", it) },
+                        onWithdraw = { runControl("withdraw", it) },
+                        onResolve = { runControl("resolve", it, "MARK_UNKNOWN_OUTCOME") },
+                    )
+                }
             }
 
             if (showNewEditor) {
@@ -696,17 +984,31 @@ fun AssistantScreen(
                 }
             }
 
-            if (st == null || threads.isEmpty() || shown.isEmpty()) {
+            val curSt = st
+            val curBreaker = curSt?.breaker
+            val hasDirectInView = deskScope == DeskScope.ALL && shownDirectRoles.isNotEmpty()
+            val hasAnyDirect = deskScope == DeskScope.ALL && directRoles.isNotEmpty()
+            if (curSt == null || (threads.isEmpty() && !hasAnyDirect) || (shown.isEmpty() && !hasDirectInView)) {
                 item(key = "hint") {
                     when {
-                        st == null -> Hint(error?.let { tr("主助手暂时无法载入：$it", "The assistant couldn't load: $it") } ?: tr("正在载入…", "Loading…"))
-                        threads.isEmpty() -> Hint(tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。", "Say what needs doing, e.g. “The recent-folder order in the dispatch dialog is wrong, fix it.” It hands it to the right role, and you can follow the dispatched tasks here."))
-                        shown.isEmpty() -> Hint(tr("这一类现在没有", "Nothing in this category right now"))
+                        curSt == null -> Hint(error?.let { tr("主对话暂时无法载入：$it", "Main chat couldn't load: $it") } ?: tr("正在载入…", "Loading…"))
+                        threads.isEmpty() && !hasAnyDirect -> Hint(
+                            if (curBreaker != null) {
+                                if (curBreaker.status == "paused") {
+                                    tr("后台 AI 恢复前暂无法派发新任务，请先处理上方提示的暂停原因。", "New tasks can't be dispatched while background AI is paused. Resolve the pause reason above first.")
+                                } else {
+                                    tr("后台 AI 暂时不可用，恢复后即可继续由主对话派发任务。", "Background AI is temporarily unavailable and will recover shortly.")
+                                }
+                            } else {
+                                tr("无需预先配置复杂角色：直接在主对话交代要做的事，支持附带图片和文件；它会交给合适的角色，拿不准找谁才问你。", "No upfront role setup needed: tell Main chat what you need, with images or files attached. It delegates to the right role and only asks when unsure.")
+                            },
+                        )
+                        shown.isEmpty() && !hasDirectInView -> Hint(tr("这一类现在没有", "Nothing in this category right now"))
                     }
                 }
             }
 
-            if (st?.busy?.isNotEmpty() == true) {
+            if (curSt?.busy?.isNotEmpty() == true && curBreaker == null && turnControls.isEmpty()) {
                 item(key = "busy") {
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         ThinkingDots()
@@ -740,12 +1042,10 @@ fun AssistantScreen(
                         sending = sending,
                         onToggleExpand = { pinOpen ->
                             val next = if (pinOpen) true else !isCardExpanded(g)
-                            if (next) markSeenSilent(unreadBoardIds(g))
                             expandedKeys = expandedKeys + (g.key to next)
                             if (!next && continuingKey == g.key) continuingKey = null
                         },
                         onStartContinue = {
-                            markSeenSilent(unreadBoardIds(g))
                             showNewCard = false
                             expandedKeys = expandedKeys + (g.key to true)
                             continuingKey = g.key
@@ -759,7 +1059,6 @@ fun AssistantScreen(
                             answer(askId, text, picks)
                         },
                         onOpenTask = { id ->
-                            markSeenSilent(unreadBoardIds(g))
                             onOpenTask(id)
                         },
                         onChoose = { askId, roleId ->
@@ -771,9 +1070,25 @@ fun AssistantScreen(
                     )
                 }
 
-                if (bento.active.isEmpty() && bento.settled.isNotEmpty() && filter == "all") {
+                if (deskScope == DeskScope.ALL && shownDirectRoles.isNotEmpty()) {
+                    item(key = "direct-role-hdr") {
+                        SectionHeader(tr("角色直派 (${shownDirectRoles.size})", "Direct role work (${shownDirectRoles.size})"))
+                    }
+                    items(shownDirectRoles.size, key = { "dr-" + shownDirectRoles[it].id }) { i ->
+                        DirectRoleWorkCard(
+                            item = shownDirectRoles[i],
+                            onOpen = {
+                                val targetId = shownDirectRoles[i].links.sessionId.ifEmpty { shownDirectRoles[i].id }
+                                onOpenTask(targetId)
+                            },
+                            onArchive = { archiveDirectRole(shownDirectRoles[i]) },
+                        )
+                    }
+                }
+
+                if (bento.active.isEmpty() && (!hasDirectInView) && bento.settled.isNotEmpty() && filter == "all") {
                     item(key = "desk-empty") {
-                        Hint(tr("案头已清空，需要时点「新开事卡」或展开下方已收口记录", "Desk cleared — tap New card or expand settled items below"))
+                        Hint(tr("工作中已清空，需要时点「新开事卡」或展开下方已归档记录", "Active desk cleared — tap New card or expand archived items below"))
                     }
                 }
 
@@ -794,7 +1109,7 @@ fun AssistantScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                tr("已收口委托（${bento.settled.size}）", "Settled (${bento.settled.size})"),
+                                tr("已归档事卡（${bento.settled.size}）", "Archived cards (${bento.settled.size})"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -879,9 +1194,11 @@ private fun ShopkeeperHeroCard(
     name: String,
     counts: AsHeroCounts,
     hasThreads: Boolean,
+    orderDrifted: Boolean = false,
     filter: String,
     onFilter: (String) -> Unit,
     onClearFilter: () -> Unit,
+    onReorder: () -> Unit = {},
     onNewCard: () -> Unit,
 ) {
     Surface(
@@ -916,7 +1233,7 @@ private fun ShopkeeperHeroCard(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        tr("掌柜案头 · 交办与拍板", "Shopkeeper desk · delegate & decide"),
+                        tr("主对话 · 交办与拍板", "Main chat · delegate & decide"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -951,6 +1268,11 @@ private fun ShopkeeperHeroCard(
                     if (filter != "all") {
                         TextButton(onClick = onClearFilter) {
                             Text(tr("看全部", "Show all"), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if (orderDrifted) {
+                        TextButton(onClick = onReorder) {
+                            Text(tr("按状态重排", "Sort by status"), style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -1139,30 +1461,40 @@ private fun AssistantMessageImages(msgId: String, count: Int, client: OwnwardCli
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AssistantMessageUploads(uploads: List<AssistantUpload>) {
     if (uploads.isEmpty()) return
-    FlowRow(
-        Modifier.padding(top = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    UserFileCards(
+        files = remember(uploads) { uploadsToAttachments(uploads) },
+        modifier = Modifier.padding(top = 4.dp),
+    )
+}
+
+@Composable
+private fun AssistantBreakerBanner(incident: ai.ownward.app.data.BreakerIncident) {
+    val paused = incident.status == "paused"
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ownwardColors.Warn.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, ownwardColors.Warn.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
-        uploads.forEach { file ->
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = ownwardColors.Surface2,
-                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(Icons.Outlined.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
-                    Text(file.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp))
-                    Text(UploadLimits.formatBytes(file.bytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                if (paused) tr("后台 AI 已暂停", "Background AI paused") else tr("后台 AI 暂时不可用", "Background AI temporarily unavailable"),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = ownwardColors.Warn,
+            )
+            if (incident.reason.isNotBlank()) {
+                Text(incident.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+            }
+            if (paused) {
+                Text(
+                    tr("先处理暂停原因并在工作台恢复后台 AI 后，即可继续派发新任务。", "Resolve the issue above and resume background AI in the workbench to continue dispatching."),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
@@ -1200,6 +1532,11 @@ private fun InlineNewCardComposer(
                     TextButton(onClick = onClose) { Text(tr("收起", "Close"), style = MaterialTheme.typography.labelSmall) }
                 }
             }
+            Text(
+                tr("交给 $assistantName 判断派发，支持添加图片和文件", "Send to $assistantName to route & dispatch; supports images and files"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             DraftAttachmentsStrip(attachments, onRemoveImage, onRemoveUpload)
             OutlinedTextField(
                 value = input,
@@ -1286,7 +1623,7 @@ private fun AsCardShell(
     onSelfDispatch: () -> Unit,
 ) {
     val s = asThreadState(g, st, lookup)
-    val tone = when (s.key) { "run" -> ownwardColors.Success; "ask" -> ownwardColors.Warn; "bad" -> ownwardColors.Danger; else -> MaterialTheme.colorScheme.onSurfaceVariant }
+    val tone = when (s.key) { "run" -> ownwardColors.Success; "ask", "warn" -> ownwardColors.Warn; "bad" -> ownwardColors.Danger; else -> MaterialTheme.colorScheme.onSurfaceVariant }
     val resolved = st.resolvedAsks.toSet()
     val turns = if (g.turns.isNotEmpty()) g.turns else listOf(AsTurn(g.key, g.user, g.items, g.lastTs))
     val title = threadBriefTitle(g)
@@ -1294,7 +1631,8 @@ private fun AsCardShell(
     val latestDispatch = g.items.lastOrNull { it.dispatch != null }?.dispatch
     val shiftTaskId = threadShiftTaskId(g)
     val archived = isThreadArchived(g, st)
-    val canArchive = !archived && (s.key == "done" || s.key == "bad")
+    val hasActiveLinked = hasActiveLinkedWork(g, work)
+    val canArchive = !archived && !hasActiveLinked && (s.key == "done" || s.key == "bad" || s.key == "warn")
 
     if (!expanded) {
         Surface(
@@ -1345,13 +1683,15 @@ private fun AsCardShell(
                     Spacer(Modifier.weight(1f))
                     if (canArchive) {
                         TextButton(onClick = { onArchive(true) }) {
-                            Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Outlined.Archive, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text(tr("完成", "Done"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                            Text(tr("归档", "Archive"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     } else if (archived) {
                         TextButton(onClick = { onArchive(false) }) {
-                            Text(tr("放回案头", "Restore"), style = MaterialTheme.typography.labelSmall)
+                            Icon(Icons.Outlined.Unarchive, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(tr("恢复到工作中", "Restore"), style = MaterialTheme.typography.labelSmall)
                         }
                     }
                     if (latestDispatch == null && shiftTaskId.isNotEmpty()) {
@@ -1371,10 +1711,11 @@ private fun AsCardShell(
         shape = RoundedCornerShape(14.dp),
         color = ownwardColors.Surface1,
         border = BorderStroke(
-            if (focus || s.key == "ask") 1.5.dp else 1.dp,
+            if (focus || s.key == "ask" || s.key == "warn") 1.5.dp else 1.dp,
             when {
                 focus -> MaterialTheme.colorScheme.primary
-                s.key == "ask" -> ownwardColors.Warn.copy(alpha = 0.65f)
+                s.key == "ask" || s.key == "warn" -> ownwardColors.Warn.copy(alpha = 0.65f)
+                s.key == "bad" -> ownwardColors.Danger.copy(alpha = 0.5f)
                 else -> ownwardColors.OutlineFaint
             },
         ),
@@ -1390,6 +1731,9 @@ private fun AsCardShell(
                 if (g.lastTs.isNotEmpty()) Text(timeAgoIso(g.lastTs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = { onToggleExpand(false) }) { Text(tr("收起", "Collapse"), style = MaterialTheme.typography.labelSmall) }
             }
+            if (g.user == null && g.items.any { it.shift != null } && title.isNotEmpty()) {
+                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            }
             if (consults.isNotEmpty()) ConsultCard(consults)
             topics.forEach { tp -> TopicCard(tp, work, onOpenTask) }
             turns.forEachIndexed { idx, turn ->
@@ -1402,9 +1746,9 @@ private fun AsCardShell(
                         if (u.text.isNotBlank()) {
                             Surface(shape = RoundedCornerShape(12.dp), color = ownwardColors.UserBubble) {
                                 SelectionContainer {
-                                    Text(
-                                        u.text,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                    UserMessageContent(
+                                        text = u.text,
+                                        compact = true,
                                         maxLines = if (longUser && !userOpen) 6 else Int.MAX_VALUE,
                                         overflow = if (longUser && !userOpen) TextOverflow.Ellipsis else TextOverflow.Clip,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1434,8 +1778,19 @@ private fun AsCardShell(
                     Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in the recent history)"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 turn.items.forEach { m ->
+                    val bodyText = if (m.shift != null) shiftMessageBody(m) else m.text
                     when {
-                        m.error -> Text(m.text, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
+                        isRealErrorMsg(m) -> Text(bodyText, style = MaterialTheme.typography.bodySmall, color = ownwardColors.Danger)
+                        isShiftAlertMsg(m) -> Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = ownwardColors.Warn.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, ownwardColors.Warn.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Box(Modifier.padding(10.dp)) {
+                                SelectionContainer { MarkdownText(bodyText) }
+                            }
+                        }
                         m.report != null -> AsReport(m, onOpenTask)
                         else -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1444,7 +1799,7 @@ private fun AsCardShell(
                             }
                             val askUser = m.askUser
                             if (askUser != null) AskUserCard(askUser) { text, picks -> onAnswer(askUser.id, text, picks) }
-                            else if (m.text.isNotBlank()) SelectionContainer { MarkdownText(m.text) }
+                            else if (bodyText.isNotBlank()) SelectionContainer { MarkdownText(bodyText) }
                             m.dispatch?.let { d -> AsDispatchRow(d, work, onOpenTask) }
                             m.ask?.let { a ->
                                 val done = m.id in resolved
@@ -1512,13 +1867,15 @@ private fun AsCardShell(
                 Spacer(Modifier.weight(1f))
                 if (canArchive) {
                     TextButton(onClick = { onArchive(true) }) {
-                        Icon(Icons.Filled.Check, contentDescription = null, tint = ownwardColors.Success, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Outlined.Archive, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(3.dp))
-                        Text(tr("完成", "Done"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Success)
+                        Text(tr("归档", "Archive"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else if (archived) {
                     TextButton(onClick = { onArchive(false) }) {
-                        Text(tr("放回案头", "Restore"), style = MaterialTheme.typography.labelSmall)
+                        Icon(Icons.Outlined.Unarchive, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text(tr("恢复到工作中", "Restore"), style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1536,10 +1893,190 @@ private fun AsDispatchRow(d: ai.ownward.app.data.AssistantDispatch, work: List<W
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(name + "  ·  " + if (d.mode == "follow") tr("追加到已有会话", "Added to an existing session") else tr("新任务", "New task"), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                if (card != null) StatusLine(itemStatus(card))
-                Text(card?.title ?: d.taskId, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (card != null) StatusLine(dispatchCardStatus(card))
+                Text(card?.let(::workHeadline) ?: d.taskId, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun AssistantTurnControlsSection(
+    controls: List<AssistantTurnControl>,
+    stoppingTargets: Set<String>,
+    busyTargets: Set<String>,
+    onStop: (String) -> Unit,
+    onWithdraw: (String) -> Unit,
+    onResolve: (String) -> Unit,
+) {
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(controls.isNotEmpty()) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        controls.forEach { ctrl ->
+            var stepsOpen by remember(ctrl.active?.commandId) { mutableStateOf(false) }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = ownwardColors.Surface1,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ctrl.active?.let { active ->
+                        val stopping = active.commandId in stoppingTargets
+                        val head = activeTurnHeadline(active, stopping)
+                        val meta = activeTurnMeta(active, nowMs)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ThinkingDots()
+                            Column(Modifier.weight(1f)) {
+                                Text(head.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (!head.detail.isNullOrBlank()) {
+                                    Text(head.detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (active.commandId.isNotEmpty()) {
+                                TextButton(
+                                    enabled = !stopping && active.commandId !in busyTargets,
+                                    onClick = { onStop(active.commandId) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text(if (stopping) tr("停止中…", "Stopping…") else tr("停止", "Stop"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Danger)
+                                }
+                            }
+                        }
+                        val metaParts = listOf(meta.elapsed, meta.steps, meta.errors, meta.heartbeat, meta.context).filter { it.isNotEmpty() }
+                        if (metaParts.isNotEmpty()) {
+                            Text(
+                                metaParts.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (meta.heartbeatQuiet) ownwardColors.Warn else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (!active.partial.isNullOrBlank()) {
+                            Text(
+                                active.partial.trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (active.recentSteps.isNotEmpty()) {
+                            TextButton(
+                                onClick = { stepsOpen = !stepsOpen },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text(
+                                    if (stepsOpen) tr("收起轨迹", "Hide steps") else tr("展开轨迹 (${active.recentSteps.size} 步)", "Show steps (${active.recentSteps.size})"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            if (stepsOpen) {
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(start = 6.dp)) {
+                                    active.recentSteps.takeLast(8).forEach { stp ->
+                                        val line = listOf(stepRowVerb(stp), stp.detail.orEmpty()).filter { it.isNotEmpty() }.joinToString(" · ")
+                                        Text(
+                                            (if (stp.error) "✕ " else "• ") + line,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (stp.error) ownwardColors.Danger else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ctrl.queued.forEach { q ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                tr("排队中 · 等待上一轮结束", "Queued · waiting for current turn"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (q.queueId.isNotEmpty()) {
+                                TextButton(
+                                    enabled = q.queueId !in busyTargets,
+                                    onClick = { onWithdraw(q.queueId) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text(tr("撤回", "Withdraw"), style = MaterialTheme.typography.labelSmall) }
+                            }
+                        }
+                    }
+                    ctrl.stalled?.let { stalled ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                tr("上一轮长时间无响应，可手动结束等待", "Previous turn stalled; you can resolve it manually"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ownwardColors.Warn,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (stalled.commandId.isNotEmpty()) {
+                                TextButton(
+                                    enabled = stalled.commandId !in busyTargets,
+                                    onClick = { onResolve(stalled.commandId) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text(tr("结束等待", "Resolve"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectRoleWorkCard(
+    item: WorkItem,
+    onOpen: () -> Unit,
+    onArchive: () -> Unit,
+) {
+    val st = dispatchCardStatus(item)
+    val who = whoName(item).ifEmpty { item.who.project }
+    val nowMs = System.currentTimeMillis()
+    val allowArchive = canArchiveMobileItem(item)
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ownwardColors.Surface1,
+        border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clickable(onClick = onOpen),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RoleAvatar(avatarText(item), itemColor(item), size = 28)
+                Column(Modifier.weight(1f)) {
+                    Text(workHeadline(item), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val meta = listOf(who, if (item.lastAt > 0L) ageText(item.lastAt, nowMs) else "").filter { it.isNotEmpty() }.joinToString(" · ")
+                    if (meta.isNotEmpty()) {
+                        Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                StatusLine(st)
+            }
+            if (item.conclusion.isNotBlank() && item.column == "done") {
+                Text(item.conclusion, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (allowArchive) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onArchive, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        Icon(Icons.Outlined.Archive, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.width(3.dp))
+                        Text(tr("归档", "Archive"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-import type { DevImage, DevMsg, AgentControl } from "./types.ts";
+import type { DevImage, DevMsg, AgentControl, TurnEnd } from "./types.ts";
 import type { SessionProviderId } from "../../sessions/repository.ts";
 
 export type SessionCapability = "stream" | "resume" | "interrupt" | "approval" | "images" | "tools" | "add-dir" | "set-access" | "set-options" | "new-session" | "fork";
@@ -25,7 +25,7 @@ export interface SessionLineageEntry {
   previousRefs?: { nativeRef: string; resume: { id: string; tool: string; cmd: string } }[];
 }
 export interface KernelSessionState {
-  messages: DevMsg[]; turn: string; alive: boolean; partial: string; pending: unknown[];
+  messages: DevMsg[]; turnEnds?: TurnEnd[]; turn: string; alive: boolean; partial: string; pending: unknown[];
   backend: SessionProviderId; providerId: SessionProviderId; control: AgentControl;
   resume: { id: string; tool: string; cmd: string } | null;
   queued?: unknown[]; plan?: unknown[]; tokens?: unknown; model?: string; effort?: string; commands?: string[];

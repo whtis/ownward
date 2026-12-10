@@ -103,9 +103,9 @@ export function inventoryLegacySessions(dataRoot: string, externalSessionRefs: R
   const pins: PinLite[] = Array.isArray(rawPins)
     ? rawPins.filter((p): p is PinLite => !!p && typeof p.kind === "string" && typeof p.ref === "string")
     : [];
-  for (const pin of pins) if (pin.kind !== "task" && pin.kind !== "cc" && pin.kind !== "codex") invalidFiles.push(`pinned-sessions.json#unknown-kind:${pin.kind}`);
+  for (const pin of pins) if (pin.kind !== "task" && pin.kind !== "cc" && pin.kind !== "codex" && pin.kind !== "room") invalidFiles.push(`pinned-sessions.json#unknown-kind:${pin.kind}`);
   const canonicalExternal=(ref:string)=>ref.split("/").filter(Boolean).at(-1)??ref,canonicalExternalRefs=new Set([...externalSessionRefs].map(canonicalExternal));
-  const danglingPins = pins.filter((p) => p.kind === "task" ? !byId.has(p.ref) : !canonicalExternalRefs.has(canonicalExternal(p.ref)));
+  const danglingPins = pins.filter((p) => p.kind === "room" ? false : p.kind === "task" ? !byId.has(p.ref) : !canonicalExternalRefs.has(canonicalExternal(p.ref)));
 
   return {
     taskCount: tasks.length,

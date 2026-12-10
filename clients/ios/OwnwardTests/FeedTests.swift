@@ -110,6 +110,42 @@ struct FeedTests {
         #expect(tool("⚠️ 出错", "boom").isToolError)
         #expect(tool("⛔ 已拒绝", "denied").isToolError)
         #expect(!tool("Edit", "a.ts").isToolError)
+        #expect(DevMsg(role: "tool", text: "boom", name: "⚠️ Bash", outcome: "error").isToolError)
+        #expect(DevMsg(role: "tool", text: "partial", name: "⚠️ apply_edits", outcome: "partial").isToolError)
+        #expect(DevMsg(role: "tool", text: "denied", name: "⛔ Write", outcome: "denied").isToolError)
+        #expect(!DevMsg(role: "tool", text: "ok", name: "$", outcome: "ok").isToolError)
+    }
+
+    @Test func countToolGroup与partitionErrorGroup三端同表() {
+        let withIds = [
+            DevMsg(role: "tool", text: "bun test", name: "Bash", callId: "c1"),
+            DevMsg(role: "tool", text: "pass", name: "↳ Bash", callId: "c1", outcome: "ok"),
+            DevMsg(role: "tool", text: "bun test", name: "验证", callId: "c1"),
+            DevMsg(role: "tool", text: "a.ts", name: "Read", callId: "c2"),
+        ]
+        #expect(countToolGroup(withIds) == ToolGroupCount(count: 2, hasCallIds: true))
+        #expect(countToolGroup([tool("Read"), tool("Edit")]) == ToolGroupCount(count: 2, hasCallIds: false))
+
+        let mixed = [
+            tool("Read", "1"), tool("Read", "2"), tool("Read", "3"), tool("Read", "4"),
+            DevMsg(role: "tool", text: "ENOENT", name: "⚠️ Read", outcome: "error"),
+            tool("Bash", "5"), tool("Bash", "6"), tool("Bash", "7"),
+        ]
+        let chunks = partitionErrorGroup(mixed)
+        let labels = chunks.map { ch -> String in
+            switch ch {
+            case .collapsed(_, let ms, let pos): "\(pos):\(ms.count)"
+            case .item(let offset, _): "err:\(offset)"
+            }
+        }
+        #expect(labels == ["before:4", "err:4", "after:3"])
+        let flat = chunks.flatMap { ch -> [DevMsg] in
+            switch ch {
+            case .collapsed(_, let ms, _): ms
+            case .item(_, let m): [m]
+            }
+        }
+        #expect(flat == mixed)
     }
 
     // 与 android 的 `空工具名当 tool` / web-feed.test.ts 同名用例配对：

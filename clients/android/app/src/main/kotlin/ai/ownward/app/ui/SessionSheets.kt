@@ -145,7 +145,8 @@ fun SessionDrawerSheet(
         if (tab == SessionSheetTab.TASK && infoRules == null) loadInfo()
     }
 
-    val errs = latestErrors(segs)
+    val selectedK = pickSegment(segs, state?.omitted ?: 0, turnStart)
+    val errs = if (selectedK in segs.indices) segs[selectedK].errors else 0
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -301,15 +302,27 @@ private fun ProcessSheetBody(
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
                     )
+                    val turnEnd = matchSegmentTurnEnd(msgs, segs, k, state.turnEnds)
+                    val alert = segmentAlert(seg, msgs, turnEnd)
+                    val statusLabel = when {
+                        seg.running -> tr("进行中", "In progress")
+                        alert != null -> alert.label
+                        else -> segmentStatus(seg)
+                    }
                     val metaParts = listOf(
-                        if (seg.running) tr("进行中", "In progress") else segmentStatus(seg),
+                        statusLabel,
                         durationText(sum.durationMs),
                     ).filter { it.isNotEmpty() }.joinToString(" · ")
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             metaParts,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (seg.running) ownwardColors.Success else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = when {
+                                seg.running -> ownwardColors.Success
+                                alert?.tone == "bad" -> ownwardColors.Danger
+                                alert?.tone == "warn" -> ownwardColors.Warn
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                         )
                         if (seg.errors > 0) {
                             Text(
@@ -361,7 +374,7 @@ private fun ProcessSheetBody(
                     is FeedItem.One -> {
                         val m = item.msg
                         when (m.role) {
-                            "tool" -> ToolRow(name = m.toolLabel(), text = m.text, initiallyOpen = m.isToolError(), isError = m.isToolError())
+                            "tool" -> ToolRow(name = m.toolDisplayName(), text = m.text, initiallyOpen = m.isToolError(), isError = m.isToolError())
                             "thinking" -> ThinkingProcessRow(m.text)
                             else -> DevMessageRow(msg = m, client = client, allMsgs = msgs, msgIndex = seg.process.getOrElse(item.index) { -1 }, readOnlyAsk = true)
                         }

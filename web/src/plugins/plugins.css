@@ -4,12 +4,28 @@
 .nx-plg {
   position: relative;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: var(--nx-plg-nav-w, 220px) minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   min-width: 0;
   background: var(--bg-canvas);
   overflow: hidden;
+}
+.nx-plg[data-nav-collapsed="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.nx-plg[data-nav-collapsed="true"] > .nx-plg-nav {
+  display: none;
+}
+.nx-plg[data-nav-snap="true"] > .nx-plg-nav {
+  opacity: 0.52;
+  transition: opacity 100ms ease;
+}
+.nx-plg[data-insp-open="true"][data-insp-mode="column"] {
+  grid-template-columns: var(--nx-plg-nav-w, 220px) minmax(0, 1fr) var(--nx-plg-insp-w, 420px);
+}
+.nx-plg[data-nav-collapsed="true"][data-insp-open="true"][data-insp-mode="column"] {
+  grid-template-columns: minmax(0, 1fr) var(--nx-plg-insp-w, 420px);
 }
 html[data-wp] .nx-plg {
   background: transparent;
@@ -50,10 +66,31 @@ html[data-wp] .nx-plg-nav {
 
 .nx-plg-nav-brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 10px 12px;
+  padding: 0 4px 12px 10px;
+}
+.nx-plg-nav-brand-l {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.nx-plg-nav-toggle {
+  width: 26px;
+  height: 26px;
+  color: var(--text-tertiary);
+  flex: none;
+}
+.nx-plg-nav-toggle:hover {
+  color: var(--text-primary);
+}
+.nx-plg-page-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .nx-plg-nav-title {
   font-size: 15px;
@@ -171,7 +208,7 @@ html[data-wp] .nx-plg-nav {
   gap: 18px;
 }
 .nx-plg-sheet.wide {
-  max-width: 1120px;
+  max-width: 1360px;
 }
 
 /* 页头：单行清晰标题 + 实时计数 + 唯一主操作按钮 */
@@ -777,34 +814,38 @@ textarea.nx-plg-input {
   margin: 0;
 }
 
-/* ============ 右侧滑出检查器抽屉 ============ */
-.nx-plg-insp-wrap {
-  position: fixed;
-  inset: 0;
-  z-index: 45;
-  display: flex;
-  justify-content: flex-end;
-}
+/* ============ 右侧插件检查器（宽屏自然停靠一列，窄屏舞台内浮层） ============ */
 .nx-plg-insp-backdrop {
   position: absolute;
   inset: 0;
+  z-index: 35;
   border: 0;
-  background: color-mix(in srgb, var(--text-primary) 26%, transparent);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--text-primary) 16%, transparent);
   cursor: default;
 }
 .nx-plg-insp {
   position: relative;
-  z-index: 1;
-  width: min(440px, 94vw);
+  min-width: 0;
+  min-height: 0;
   height: 100%;
-  background: var(--surface-popover);
-  border-left: 1px solid var(--border-default);
-  box-shadow: var(--shadow-popover);
+  background: var(--surface-1);
+  border-left: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+html[data-wp] .nx-plg-insp:not([data-overlay="true"]) {
+  background: transparent;
+}
+.nx-plg-insp[data-overlay="true"] {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 36;
+  width: min(var(--nx-plg-insp-w, 420px), 94%);
+  max-width: 100%;
+  background: var(--surface-popover);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-popover);
   animation: nx-sheet-left 160ms ease-out;
 }
 .nx-plg-insp-head {
@@ -1795,9 +1836,17 @@ html[data-wp] .nx-plg-view-head {
 }
 
 @media (max-width: 760px) {
-  .nx-plg {
+  .nx-plg,
+  .nx-plg[data-nav-collapsed="true"],
+  .nx-plg[data-insp-open="true"][data-insp-mode="column"] {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
+  }
+  .nx-plg[data-nav-collapsed="true"] > .nx-plg-nav {
+    display: flex;
+  }
+  .nx-plg-nav-toggle {
+    display: none;
   }
   .nx-plg-nav {
     flex-direction: row;
@@ -1853,8 +1902,8 @@ html[data-wp] .nx-plg-view-head {
   .nx-plg-search-kbd {
     display: none;
   }
-  .nx-plg-insp {
-    width: 100vw;
+  .nx-plg-insp[data-overlay="true"] {
+    width: 100%;
   }
 }
 

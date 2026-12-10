@@ -166,7 +166,11 @@ private fun QuestionBlock(ask: String, at: String) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Text(tr("我", "Me") + (if (at.isNotEmpty()) " · " + timeAgoIso(at) else ""), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Surface(shape = RoundedCornerShape(14.dp), color = ownwardColors.UserBubble, modifier = Modifier.padding(top = 4.dp)) {
-            Text(ask, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+            UserMessageContent(
+                text = ask,
+                compact = true,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
         }
     }
 }

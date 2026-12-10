@@ -73,6 +73,22 @@ struct MainShell: View {
         approvalCenter.pending.map { !$0.decision.sessionId.isEmpty ? $0.decision.sessionId : $0.taskId }
     }
 
+    private var pendingRequestedAt: [String: Int64] {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        var out: [String: Int64] = [:]
+        for p in approvalCenter.pending {
+            let date = iso.date(from: p.decision.requestedAt) ?? isoPlain.date(from: p.decision.requestedAt)
+            guard let date else { continue }
+            let ms = Int64(date.timeIntervalSince1970 * 1000)
+            for k in [p.decision.sessionId, p.taskId] where !k.isEmpty {
+                if let prev = out[k] { if ms < prev { out[k] = ms } } else { out[k] = ms }
+            }
+        }
+        return out
+    }
+
     var body: some View {
         tabShell
             .modifier(UpdateShellOverlay(
@@ -113,6 +129,7 @@ struct MainShell: View {
                             else { tab = .assistant; assistantPath = [] }
                         },
                         pendingSessionIds: pendingSessionIds,
+                        pendingRequestedAt: pendingRequestedAt,
                         focus: $workFocus
                     )
                     .navigationDestination(for: Route.self) { destination($0, path: $workPath) }
@@ -279,7 +296,8 @@ struct MainShell: View {
             SourcesView(
                 client: client,
                 openChat: { c in path.wrappedValue.append(.larkChat(id: c.chat_id, name: c.name)) },
-                openObserve: { ccId, taskId in path.wrappedValue.append(.observe(ccId: ccId, taskId: taskId)) }
+                openObserve: { ccId, taskId in path.wrappedValue.append(.observe(ccId: ccId, taskId: taskId)) },
+                openRoute: { r in open(r) }
             )
         case .larkChat(let id, let name):
             LarkChatView(client: client, chatId: id, name: name)
@@ -299,7 +317,11 @@ struct MainShell: View {
                 workFocus = focus
             }
         case .notes:
-            NotesView(client: client) { notePath in path.wrappedValue.append(.noteDetail(notePath)) }
+            NotesView(
+                client: client,
+                openNote: { notePath in path.wrappedValue.append(.noteDetail(notePath)) },
+                openRoute: { route in open(route) }
+            )
         case .noteDetail(let notePath):
             NoteDetailView(client: client, path: notePath)
         case .roleHub(let roleId):

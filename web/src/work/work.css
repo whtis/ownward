@@ -233,8 +233,8 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 .nx-capsule { display: none; }
 
 /* ============ 一件事 ============ */
-.nx-item-wrap { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 0; }
-.nx-item-wrap[data-drawer="true"] { grid-template-columns: minmax(0, 1fr) 360px; }
+.nx-item-wrap { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; min-height: 0; }
+.nx-item-wrap[data-drawer="true"]:not([data-drawer-mode="overlay"]) { grid-template-columns: minmax(0, 1fr) var(--nx-drawer-w, 420px); }
 .nx-item { --nx-conversation-width: 1440px; --nx-conversation-gutter: 20px; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: transparent; }
 .nx-empty { display: grid; place-items: center; }
 .nx-empty-inner { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 24px; }
@@ -253,6 +253,13 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
   flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
   background: var(--danger); color: var(--text-inverse); font: 600 10.5px/18px var(--font-ui); text-align: center; font-variant-numeric: tabular-nums;
 }
+.nx-head-st {
+  flex: none; height: 18px; padding: 0 6px; border-radius: 9px;
+  font: 600 10.5px/18px var(--font-ui); white-space: nowrap;
+}
+.nx-head-st[data-tone="bad"] { background: var(--danger-soft); color: var(--danger); }
+.nx-head-st[data-tone="warn"] { background: var(--attention-soft); color: var(--attention-ink); }
+.nx-head-st[data-tone="muted"] { background: var(--surface-3); color: var(--text-secondary); }
 
 /* 状态一句话：只有「要你做」才铺暖底；在办 / 办完 / 失败只是色点 + 文字（同 board.css .bdd-status） */
 .nx-status { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin: 0 24px 10px; font-size: 13.5px; color: var(--text-primary); min-width: 0; }
@@ -328,10 +335,14 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 }
 .nx-slash button { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px; background: none; color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .nx-slash button[data-on="true"], .nx-slash button:hover { background: var(--surface-active); }
-.nx-thumbs { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
+.nx-thumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 12px; }
 .nx-thumb { position: relative; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-subtle); }
 .nx-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .nx-thumb button { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border: 0; border-radius: 9px; background: #000a; color: #fff; font-size: 10px; cursor: pointer; }
+.nx-file-chip { max-width: 260px; }
+.nx-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-as-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.nx-file-ico { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; color: var(--text-tertiary); }
 .nx-queue, .nx-resume, .nx-pl-hint {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; border-radius: var(--radius-row);
   font-size: 12px; color: var(--text-secondary); background: var(--surface-1); border: 1px solid var(--border-subtle);
@@ -352,6 +363,32 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 .nx-composer-notice-text { flex: 1 1 180px; min-width: 0; display: grid; gap: 2px; }
 .nx-composer-notice-text > span { overflow-wrap: anywhere; }
 .nx-composer-notice-actions { display: flex; gap: 6px; }
+.nx-as-turn { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 9px 12px; }
+.nx-as-turn[data-phase="waiting"] { border-color: var(--attention); background: var(--attention-soft); }
+.nx-as-turn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.nx-as-turn-head { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.nx-as-turn-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); animation: nx-pulse 1.6s ease-in-out infinite; }
+.nx-as-turn-dot[data-state="ask"] { background: var(--attention); animation: none; }
+.nx-as-turn-detail { font-size: 11.5px; color: var(--text-secondary); max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-as-turn-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.nx-as-turn-sep { margin: 0 6px; color: var(--text-tertiary); }
+.nx-as-turn-ctx { color: var(--text-tertiary); }
+.nx-as-turn-quiet { color: var(--text-secondary); font-weight: 500; }
+.nx-as-turn-err { color: var(--danger); font-weight: 500; }
+.nx-as-turn-partial { padding: 6px 8px; border-left: 2px solid var(--border-default); background: var(--surface-2); border-radius: 4px; font-size: 12.5px; color: var(--text-secondary); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.nx-as-turn-trail { border-top: 1px solid var(--border-subtle); padding-top: 6px; display: grid; gap: 6px; }
+.nx-as-turn-toggle { display: inline-flex; align-items: center; gap: 5px; justify-self: start; padding: 0; border: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 11.5px; cursor: pointer; }
+.nx-as-turn-toggle:hover { color: var(--text-primary); }
+.nx-as-turn-chev { display: inline-block; transition: transform 140ms ease; color: var(--text-tertiary); }
+.nx-as-turn-chev[data-open="true"] { transform: rotate(90deg); }
+.nx-as-turn-steps { list-style: none; display: grid; gap: 3px; }
+.nx-as-turn-step { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 5px; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.nx-as-turn-step[data-error="true"] { background: var(--danger-soft); color: var(--danger); }
+.nx-as-turn-verb { flex: none; font-weight: 600; color: var(--text-primary); }
+.nx-as-turn-step[data-error="true"] .nx-as-turn-verb { color: var(--danger); }
+.nx-as-turn-path { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nx-as-turn-time { flex: none; font-size: 11px; color: var(--text-tertiary); }
+@media (prefers-reduced-motion: reduce) { .nx-as-turn-dot { animation: none; } .nx-as-turn-chev { transition: none; } }
 
 /* ============ 提示 / 弹窗 ============ */
 .nx-toast {
@@ -508,8 +545,8 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 }
 /* <1024：抽屉变浮层 */
 @media (max-width: 1023px) {
-  .nx-item-wrap[data-drawer="true"] { grid-template-columns: minmax(0, 1fr); }
-  .nx-drawer[data-overlay="true"] { position: fixed; top: 0; right: 0; bottom: 0; z-index: 30; width: min(400px, 100vw); box-shadow: var(--shadow-popover); background: var(--surface-popover); }
+  .nx-item-wrap[data-drawer="true"][data-drawer-mode="overlay"] { grid-template-columns: minmax(0, 1fr); }
+  .nx-drawer[data-overlay="true"] { position: absolute; top: 0; right: 0; bottom: 0; z-index: 35; width: min(var(--nx-drawer-w, 420px), 100%); box-shadow: var(--shadow-popover); background: var(--surface-popover); }
 }
 /* ≤ 640 手机：列表页 / 一件事页两级（返回键 = 回列表）；行 ≥ 56 高、底部发丝线；胶囊贴在底栏上方 */
 @media (max-width: 640px) {

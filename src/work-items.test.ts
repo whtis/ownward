@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  askText, buildAssistantOriginContext, classifyTaskAssistantOrigin, createThrottle, loadSeenStore, markSeen, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
+  askText, assistantGroups, assistantGroupState, buildAssistantOriginContext, classifyTaskAssistantOrigin, clearManualUnread, countUnreadConvoTurns, countUnreadRoomEvents, createThrottle, loadSeenStore, markSeen, markSeenAll, markUnread, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
   type ConvoMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
@@ -57,17 +57,19 @@ describe("搬自 旧 web/board.test.ts 的用例表", () => {
     expect(workColumns(items)["needs-you"]).toBe(2);
     expect(items.filter((x) => x.column === "done" && x.seen).length).toBe(2);
   });
-  test("PR：请你 review 的、自己的卡住了 / 可以合了进「等你」；等待中的不上", () => {
+  test("PR：全部移出「需要你」，统一落 done 且未忽略时标 aged=pr（供今日页安静展示）；等待中的不上", () => {
     const prs = [
       { repo: "o/r", number: 207, title: "Allow CORS", author: "xwl", updatedAt: iso(NOW - H), bucket: "review", ignored: false },
       { repo: "o/r", number: 8, title: "Mine red", updatedAt: iso(NOW - H), bucket: "mine", state: "ci-fail" },
+      { repo: "o/r", number: 11, title: "Mine ready", updatedAt: iso(NOW - H), bucket: "mine", state: "ready" },
       { repo: "o/r", number: 9, title: "Mine waiting", updatedAt: iso(NOW - H), bucket: "mine", state: "waiting" },
       { repo: "o/r", number: 10, title: "Ignored", updatedAt: iso(NOW - H), bucket: "review", ignored: true },
     ];
     const items = projectWorkItems(RECENT, null, prs, { since: 0, seen: {} }, NOW).filter((x) => x.kind === "pr");
-    expect(items.map((x) => ({ id: x.id, col: x.column, reason: x.reason }))).toEqual([
-      { id: "pr:o/r#207", col: "needs-you", reason: "请你 Review · xwl" },
-      { id: "pr:o/r#8", col: "needs-you", reason: "我的 PR：CI 没过" },
+    expect(items.map((x) => ({ id: x.id, col: x.column, aged: x.aged ?? "", reason: x.reason }))).toEqual([
+      { id: "pr:o/r#207", col: "done", aged: "pr", reason: "请你 Review · xwl" },
+      { id: "pr:o/r#8", col: "done", aged: "pr", reason: "我的 PR：CI 没过" },
+      { id: "pr:o/r#11", col: "done", aged: "pr", reason: "我的 PR：可以合了" },
     ]);
     expect(items[0].links).toEqual({ sessionId: "", url: "https://github.com/o/r/pull/207" });
   });
@@ -112,24 +114,32 @@ describe("需要你的老化", () => {
     expect(by["f-seen"]).toMatchObject({ column: "done", seen: true });
     expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 2 });
   });
-  test("主助手出错的问同样按 24h 老化", () => {
+  test("主助手出错的问同样按 24h 老化；Shift status=alert 判为 warn/定时告警而非出错了", () => {
     const st = (h: number) => ({ messages: [{ id: "u", role: "user", text: "查巡检", ts: iso(NOW - h * H) }, { id: "a", role: "assistant", replyTo: "u", text: "出错了", error: true, ts: iso(NOW - h * H) }] });
     expect(projectWorkItems([], st(2), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "needs-you" });
     expect(projectWorkItems([], st(30), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "done", seen: false });
+    const shiftSt = {
+      messages: [
+        { id: "sh-alert", role: "assistant", text: "运营日报提示异常", error: true, shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" as const }, ts: iso(NOW - H) },
+        { id: "sh-err", role: "assistant", text: "CLI 超时", error: true, shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh2", status: "error" as const }, ts: iso(NOW - H) },
+      ],
+    };
+    const groups = assistantGroups(shiftSt);
+    expect(assistantGroupState(groups.find((g) => g.key === "sh-alert")!, shiftSt, [])).toEqual({ key: "warn", label: "定时告警" });
+    expect(assistantGroupState(groups.find((g) => g.key === "sh-err")!, shiftSt, [])).toEqual({ key: "bad", label: "出错了" });
   });
-  test("PR：7 天内有动静才进需要你；更早的 done 列 aged=pr（「PR · n」组，不算待看计数、不被 3 天窗口裁掉）", () => {
-    // 预发布 4519 的样子：10 天到 315 天前的 7 条 PR 都在「需要你」
+  test("PR：无论新旧均不进需要你，全部落 done 且 aged=pr（不算待看与需要你计数、不被 3 天窗口裁掉）", () => {
     const prs = [
       { repo: "o/r", number: 1, title: "fresh", updatedAt: iso(NOW - 6 * 24 * H), bucket: "mine", state: "conflict" },
       { repo: "o/r", number: 2, title: "ten days", updatedAt: iso(NOW - 10 * 24 * H), bucket: "mine", state: "conflict" },
       { repo: "o/r", number: 3, title: "Enhance error handling", author: "DeeWooo", updatedAt: iso(NOW - 315 * 24 * H), bucket: "review" },
     ];
     const items = projectWorkItems([], null, prs, { since: 0, seen: {} }, NOW);
-    expect(items.map((x) => [x.id, x.column, x.seen, x.aged ?? ""])).toEqual([["pr:o/r#1", "needs-you", false, ""], ["pr:o/r#2", "done", false, "pr"], ["pr:o/r#3", "done", false, "pr"]]);
+    expect(items.map((x) => [x.id, x.column, x.seen, x.aged ?? ""])).toEqual([["pr:o/r#1", "done", false, "pr"], ["pr:o/r#2", "done", false, "pr"], ["pr:o/r#3", "done", false, "pr"]]);
     expect(items.every((x) => x.acts.includes("seen") && x.acts.includes("prLink") && !x.fresh && !x.failed)).toBe(true);
-    expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 0 });
+    expect(workColumns(items)).toEqual({ "needs-you": 0, running: 0, done: 0 });
   });
-  test("「不再提醒」（M5）：记 { at, reason }，只有理由变了才重新冒出来；CI 重跑 / 评论 / push（updatedAt 变了、理由没变）不冒", () => {
+  test("「不再提醒」（M5）：记 { at, reason }，只有理由变了才重新冒出来（回到 PR 静态组，不进需要你）；CI 重跑 / 评论 / push 理由没变不冒", () => {
     const pr = (o: any = {}) => [{ repo: "o/r", number: 2, title: "ten days", updatedAt: iso(NOW - 10 * 24 * H), bucket: "mine", state: "ci-fail", ...o }];
     const items = projectWorkItems([], null, pr(), { since: 0, seen: {} }, NOW);
     const r = markSeen({ since: 0, seen: {} }, items, ["pr:o/r#2"], NOW);
@@ -137,7 +147,7 @@ describe("需要你的老化", () => {
     const at = (o: any) => projectWorkItems([], null, pr(o), r.store, NOW)[0];
     expect(at({})).toMatchObject({ column: "done", seen: true });
     expect(at({ updatedAt: iso(NOW - H) })).toMatchObject({ column: "done", seen: true });               // 有新动静、理由没变：不冒
-    expect(at({ updatedAt: iso(NOW - H), state: "conflict" })).toMatchObject({ column: "needs-you", seen: false, reason: "我的 PR：有冲突" });   // 理由变了：冒
+    expect(at({ updatedAt: iso(NOW - H), state: "conflict" })).toMatchObject({ column: "done", seen: false, aged: "pr", reason: "我的 PR：有冲突" });   // 理由变了：回 PR 组，不进需要你
     expect(at({ state: "conflict" })).toMatchObject({ column: "done", seen: false, aged: "pr" });       // 理由变了但 7 天没动静：回 PR 组
   });
   test("H3：PR 缓存为空（daemon 刚重启）时别的卡「标记已读」，不会把 PR 的不再提醒 GC 掉", () => {
@@ -271,6 +281,17 @@ describe("标题规则（workItemTitle）", () => {
   test("投影里卡片标题走同一条规则", () => {
     const items = projectWorkItems([row({ id: "x1", title: "English title", task: "人写的派发原话", lastAt: NOW - H })], null, null, { since: 0, seen: {} }, NOW);
     expect(items[0].title).toBe("人写的派发原话");
+  });
+  test("派发原话带末尾 [附件] 清单时，标题不裸露本机绝对路径，纯附件回退到文件名", () => {
+    expect(workItemTitle({
+      task: "看看这个文件\n\n[附件]\n- /Users/dev/workspace/ownward/data/uploads/20261207-5puz/安全事件时间线报告.docx (434KB)",
+    })).toBe("看看这个文件");
+    expect(workItemTitle({
+      task: "\n\n[附件]\n- /Users/dev/data/uploads/20261207-5puz/安全事件时间线报告.docx (434KB)",
+    })).toBe("安全事件时间线报告.docx");
+    expect(workItemTitle({
+      task: "[附件]\n- /Users/dev/data/uploads/t1/方案.pdf (1.2MB)\n- /Users/dev/data/uploads/t1/数据.xlsx (40KB)",
+    })).toBe("方案.pdf (+1)");
   });
 });
 
@@ -542,7 +563,7 @@ describe("家族归并（withFamilies）", () => {
     expect(items.find((x) => x.id === "auto-1")?.automated).toBe(true);
   });
 
-  test("TIS.ME 未派工事卡：archivedThreads 同步标为已读收口；control.active 透出在跑；已派工卡在原卡追问处于在途/待答时补出 as: 卡不漏报", () => {
+  test("TIS.ME 未派工事卡：archivedThreads 移出活跃看板（与任务归档同口径）；control.active 透出在跑；已派工卡在原卡追问处于在途/待答时补出 as: 卡不漏报", () => {
     const state = {
       archivedThreads: { uDone: iso(NOW - H + 5_000) },
       control: { active: { messageId: "uRun", waiting: false }, queued: [] },
@@ -558,7 +579,7 @@ describe("家族归并（withFamilies）", () => {
     };
     const items = projectWorkItems([row({ id: "t-done", title: "重构侧栏", lastAt: NOW - 2 * H + 10_000 })], state, null, { since: 0, seen: {} }, NOW);
     const byId = Object.fromEntries(items.map((x) => [x.id, x]));
-    expect(byId["as:uDone"]).toMatchObject({ column: "done", seen: true, fresh: false, fromAssistant: true });
+    expect(byId["as:uDone"]).toBeUndefined();
     expect(byId["as:uRun"]).toMatchObject({ column: "running", reason: "本轮正在处理", fromAssistant: true });
     expect(byId["as:uDispatched"]).toMatchObject({ column: "needs-you", reason: "等你回答", fromAssistant: true });
     expect(byId["t-done"]?.fromAssistant).toBe(true);
@@ -628,7 +649,7 @@ describe("家族归并（withFamilies）", () => {
     expect(pById["pr:o/r#1"]?.fromAssistant).toBeUndefined();
   });
 
-  test("协作室投影：waiting_human 未读进 needs-you 且阶段节点为 waiting，标已读后收进 done", () => {
+  test("协作室投影：waiting_human 归入活跃待看（column=done, seen=false）不再抢占暖色审批位；ready_to_deliver / halted 保持 needs-you", () => {
     const baseRoom = {
       id: "rm-20261206-fbc818",
       title: "ownward主动提示更新",
@@ -651,19 +672,125 @@ describe("家族归并（withFamilies）", () => {
     };
 
     const unread = projectRoomCard(baseRoom, [], 0);
-    expect(unread.column).toBe("needs-you");
+    expect(unread.column).toBe("done");
     expect(unread.seen).toBe(false);
+    expect(unread.fresh).toBe(true);
     expect(unread.reason).toBe("等待你继续指示");
     expect(unread.nodes.find((n) => n.stage === "dev")?.state).toBe("waiting");
 
     const read = projectRoomCard(baseRoom, [], Date.parse("2026-12-06T10:09:00.000Z"));
     expect(read.column).toBe("done");
     expect(read.seen).toBe(true);
+    expect(read.fresh).toBe(false);
 
-    // ready_to_deliver 即使 seenAt 更新也保持 needs-you（待放行不可仅靠已读消掉）
+    // ready_to_deliver / halted 即使 seenAt 更新也保持 needs-you（硬阻塞不可仅靠已读消掉）
     const deliver = projectRoomCard({ ...baseRoom, stage: "deliver", status: "ready_to_deliver" }, [], Date.parse("2026-12-06T12:00:00.000Z"));
     expect(deliver.column).toBe("needs-you");
     expect(deliver.seen).toBe(false);
     expect(deliver.nodes.find((n) => n.stage === "deliver")?.state).toBe("waiting");
+
+    const halted = projectRoomCard({ ...baseRoom, status: "halted", lastError: "连续打回触发熔断" }, [], Date.parse("2026-12-06T12:00:00.000Z"));
+    expect(halted.column).toBe("needs-you");
+    expect(halted.failed).toBe(true);
+    expect(halted.seen).toBe(false);
+  });
+
+  test("手动标为未读、真实未读计数、/compact 不误触发未读与一键全部已读安全边界", async () => {
+    const { summarizeMessages } = await import("./session-index.ts");
+    const { withCollaboration } = await import("./collaboration-view.ts");
+    const root = mkdtempSync(join(tmpdir(), "ownward-unread-store-"));
+    try {
+      // 1) /compact 维护轮不推进 lastAt，也不增加 countUnreadConvoTurns
+      const t1 = NOW - 4 * H, t2 = NOW - 3 * H, t3 = NOW - 2 * H, tCompact = NOW - 10 * 60_000;
+      const summary = summarizeMessages([
+        { role: "user", text: "第一问", ts: iso(t1) },
+        { role: "assistant", text: "第一答", ts: iso(t2) },
+        { role: "system", name: "compact", text: "系统自动压缩上下文", ts: iso(tCompact) },
+      ]);
+      expect(summary.lastAt).toBe(t2);
+
+      const multiConvo = convoOf([
+        { ord: 0, role: "user", text: "第一问", ts: iso(t1) },
+        { ord: 1, role: "assistant", text: "第一答", ts: iso(t1 + 60_000) },
+        { ord: 2, role: "user", text: "第二问", ts: iso(t2) },
+        { ord: 3, role: "assistant", text: "第二答", ts: iso(t2 + 60_000) },
+        { ord: 4, role: "user", text: "第三问", ts: iso(t3) },
+        { ord: 5, role: "assistant", text: "第三答", ts: iso(t3 + 60_000) },
+        { ord: 6, role: "user", text: "/compact", ts: iso(tCompact - 1_000) },
+        { ord: 7, role: "assistant", text: "已压缩", ts: iso(tCompact) },
+      ]);
+      // 之前读到第一答，后续有 2 轮实质回复 + 1 轮 /compact → 真实未读计数为 2（不含 /compact）
+      expect(countUnreadConvoTurns(multiConvo, t1 + 60_000)).toBe(2);
+      // 已读到第三答，后续只有 /compact → 真实未读计数为 undefined（不误触发未读）
+      expect(countUnreadConvoTurns(multiConvo, t3 + 60_000)).toBeUndefined();
+
+      // 2) 多轮任务带真实 unreadCount；单轮任务不伪造 unreadCount；手动标未读保留历史水位且不伪造旧轮计数
+      const oldTask = row({ id: "old-5d", title: "五天前任务", lastAt: NOW - 5 * 24 * H });
+      const multiTask = row({ id: "multi-1", title: "多轮任务", lastAt: t3 + 60_000, userMsgs: 3, convo: multiConvo });
+      const singleTask = row({ id: "single-1", title: "单轮任务", lastAt: NOW - H });
+      const needTask = row({ id: "need-1", title: "待批准任务", lastAt: NOW - H, runnerState: { pending: [{ toolName: "Bash" }], turn: "running" } });
+      const failFresh = row({ id: "fail-1", title: "刚失败任务", lastAt: NOW - H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } });
+      const failAged = row({ id: "fail-old", title: "昨天失败任务", lastAt: NOW - 30 * H, status: "exited", exitCode: 1, runnerState: { pending: [], turn: "" } });
+      const autoTask = row({ id: "auto-1", title: "每日例行", automated: true, lastAt: NOW - H });
+
+      const initStore = { since: NOW - 10 * 24 * H, seen: { "multi-1": t1 + 60_000, "old-5d": NOW - 5 * 24 * H } };
+      const initial = projectWorkItems([oldTask, multiTask, singleTask, needTask, failFresh, failAged, autoTask], null, null, initStore, NOW);
+      const initById = Object.fromEntries(initial.map((x) => [x.id, x]));
+      expect(initById["old-5d"]).toBeUndefined(); // 超 3 天已读不在看板窗口
+      expect(initById["multi-1"]).toMatchObject({ seen: false, unreadCount: 2 });
+      expect(initById["single-1"]?.seen).toBe(false);
+      expect(initById["single-1"]?.unreadCount).toBeUndefined(); // 单轮不伪造数字
+
+      // 3) 手动标为未读：持久化落盘 + 超过 3 天历史任务重新浮现且不伪造 unreadCount
+      const unreadRes = markUnread(initStore, new Set(["old-5d", "multi-1"]), ["old-5d", "multi-1", "missing-id"], NOW);
+      expect(unreadRes.marked).toEqual(["old-5d", "multi-1"]);
+      expect(unreadRes.missing).toEqual(["missing-id"]);
+      saveSeenStore(unreadRes.store, root);
+      const reloaded = loadSeenStore(root, NOW);
+      expect(reloaded.unread).toEqual({ "old-5d": NOW, "multi-1": NOW });
+      expect(reloaded.seen["multi-1"]).toBe(t1 + 60_000); // 保留原 seen 水位
+
+      const afterManual = projectWorkItems([oldTask, multiTask, singleTask, needTask, failFresh, failAged, autoTask], null, null, reloaded, NOW);
+      const manualById = Object.fromEntries(afterManual.map((x) => [x.id, x]));
+      expect(manualById["old-5d"]).toMatchObject({ seen: false, fresh: true, manualUnread: true });
+      expect(manualById["old-5d"]?.unreadCount).toBeUndefined();
+      expect(manualById["multi-1"]).toMatchObject({ seen: false, manualUnread: true });
+      expect(manualById["multi-1"]?.unreadCount).toBeUndefined(); // 手动标未读后 watermark=NOW，不把旧轮次当新未读数
+
+      // 协作任务同样尊重 store.unread
+      const collabOut = withCollaboration(
+        [manualById["old-5d"]!],
+        [{ id: "old-5d", title: "父", task: "父", project: "p", projectDir: "/p", branch: "b", startedAt: iso(NOW - 5 * 24 * H), endedAt: iso(NOW - 5 * 24 * H), status: "exited", exitCode: 0 } as any,
+          { id: "sub-1", title: "子", task: "子", project: "p", projectDir: "/p", branch: "b", startedAt: iso(NOW - 5 * 24 * H), endedAt: iso(NOW - 5 * 24 * H), status: "exited", exitCode: 0, delegation: { parentTaskId: "old-5d", rootTaskId: "old-5d", purpose: "work" } } as any],
+        [],
+        reloaded,
+      );
+      expect(collabOut[0]).toMatchObject({ seen: false, manualUnread: true });
+
+      // 4) 一键「全部已读」：只清普通未读与手动未读，严格保留 needs-you、新鲜失败、老化失败与后台成功自动例行
+      const allRes = markSeenAll(reloaded, afterManual, NOW);
+      expect(allRes.marked.sort()).toEqual(["multi-1", "old-5d", "single-1"]);
+      expect(allRes.preservedActionCount).toBe(3); // need-1 + fail-1 + fail-old
+      const afterAll = projectWorkItems([oldTask, multiTask, singleTask, needTask, failFresh, failAged, autoTask], null, null, allRes.store, NOW);
+      const afterById = Object.fromEntries(afterAll.map((x) => [x.id, x]));
+      expect(afterById["single-1"]?.seen).toBe(true);
+      expect(afterById["multi-1"]?.seen).toBe(true);
+      expect(afterById["multi-1"]?.manualUnread).toBeUndefined();
+      expect(afterById["need-1"]).toMatchObject({ column: "needs-you", seen: false });
+      expect(afterById["fail-1"]).toMatchObject({ column: "needs-you", failed: true, seen: false });
+      expect(afterById["fail-old"]).toMatchObject({ column: "done", failed: true, aged: "failure", seen: false });
+      expect(afterById["auto-1"]?.seen).toBe(false); // 后台成功自动例行不受影响
+
+      // 5) 协作室真实未读条数统计与手动未读清除
+      expect(countUnreadRoomEvents([
+        { id: "e1", ts: iso(t1), roomId: "r1", type: "human", actor: { kind: "human", name: "我" }, text: "开始" },
+        { id: "e2", ts: iso(t2), roomId: "r1", type: "role_reply", actor: { kind: "role", name: "Dev" }, text: "方案 1" },
+        { id: "e3", ts: iso(t3), roomId: "r1", type: "artifact_update", actor: { kind: "role", name: "QA" }, text: "验收完成" },
+      ] as any, t1)).toBe(2);
+      expect(clearManualUnread(["old-5d"], root)).toBe(true);
+      expect(loadSeenStore(root, NOW).unread?.["old-5d"]).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

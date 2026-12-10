@@ -31,7 +31,7 @@ struct ProcessView: View {
                             ToolRunGroup(msgs: group, live: s.running && it.index == items.last?.index,
                                          initiallyOpen: group.contains(where: \.isToolError))
                         case .one(_, let m):
-                            if m.role == "tool" { ToolRow(name: m.toolLabel, text: m.text, initiallyOpen: m.isToolError) }
+                            if m.role == "tool" { ToolRow(name: m.toolDisplayName, text: m.text, initiallyOpen: m.isToolError, isError: m.isToolError) }
                             else { DevMessageRow(msg: m, client: client) }
                         }
                     }
@@ -39,7 +39,7 @@ struct ProcessView: View {
                 Spacer(minLength: 24)
             }
             .padding(.top, 4)
-            .id(k)   // 换一轮整页换掉：展开态跟着这一轮走，不串到下一轮
+            .id(k < 0 ? -1 : segs[k].start + state.omitted)   // 换一轮整页换掉：用绝对段首 ID，避免省略窗口变化重置展开态
         }
         .background(OW.bg)
     }

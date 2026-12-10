@@ -62,4 +62,13 @@ an at-most-once observation path.
 - Keep unrelated formatting and refactors out of the same pull request.
 - Do not weaken Host/Origin checks, vault path validation, type checking, or human approval gates.
 
+### How accepted PRs are integrated
+
+`whtis/ownward` is published as reviewed release snapshots from Ownward's primary development tree. Because public `main` is updated by snapshot export rather than direct branch merges, accepted external PRs are typically imported, audited, and adapted in the primary tree, then shipped in the next public release snapshot.
+
+When your PR is integrated this way, maintainers will:
+
+- Credit you via `Co-authored-by:` on the public release snapshot commit, `CHANGELOG.md`, and the corresponding GitHub Release notes.
+- Reply on your PR with the public commit SHA, release link, and a summary of any adaptations made during integration before closing the PR.
+
 By contributing, you agree that your contribution is licensed under Apache License 2.0.

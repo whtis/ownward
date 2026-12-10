@@ -658,7 +658,7 @@ export async function computeInsights(opts: {
   const mcpAggMap = new Map<string, { tool: string; callerKind: string; calls: number; errors: number; totalDurMs: number }>();
   const mcpCountByTool = new Map<string, number>();
   let readOnlyMcpCount = 0;
-  const READ_ONLY_TOOLS = new Set(["list_roles", "list_tasks", "list_topics", "read_delegations", "list_collaborators", "portfolio_overview", "ownward_insights", "list_shares", "git_hygiene_scan", "shift_list"]);
+  const READ_ONLY_TOOLS = new Set(["list_roles", "list_tasks", "list_topics", "read_delegations", "list_collaborators", "portfolio_overview", "ownward_insights", "list_shares", "git_hygiene_scan", "shift_list", "shift_history"]);
   for (const c of mcpCalls) {
     mcpCountByTool.set(c.tool, (mcpCountByTool.get(c.tool) ?? 0) + 1);
     if (READ_ONLY_TOOLS.has(c.tool) || c.tool.startsWith("list_") || c.tool.startsWith("read_") || c.tool.startsWith("get_")) {

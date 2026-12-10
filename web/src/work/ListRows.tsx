@@ -7,9 +7,9 @@ import { formatTime } from "../time.ts";
 import type { WorkItem } from "../types.ts";
 import { firstPendingFor } from "../state/decisions.ts";
 import { pendingSentence } from "./decision-model.ts";
-import { PinMark, pinEntry } from "./gaps.tsx";
+import { PinIcon, PinMark, pinEntry } from "./gaps.tsx";
 import { MoreMenu } from "../MoreMenu.tsx";
-import { dismissProject, isPinned } from "./task-actions.ts";
+import { dismissProject, isPinned, pinRefOfItem } from "./task-actions.ts";
 import { bucketOf, diffstatOf, familyCount, glyphOf, headlineOf, NO_PROJECT, relAge, roleColor, rowStatus, rowsOf, unseenDone, type Bucket, type Glyph, type Group, type WorkItemX } from "./list-model.ts";
 import { openItem, Peek } from "./Peek.tsx";
 import { assistantName } from "../state/assistant-name.ts";
@@ -43,6 +43,7 @@ type RowProps = {
   it: WorkItemX;
   on: boolean;
   sub?: boolean;
+  inPinnedGroup?: boolean;
   noProject?: boolean;
   searching?: boolean;
   onOpen?: (it: WorkItem) => void;
@@ -51,20 +52,22 @@ type RowProps = {
   onToggleSub?: () => void;
 };
 
-function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
+function Row({ it, on, sub, inPinnedGroup, noProject, searching, onOpen = openItem, peek, compact, subtasksCount = 0, subExpanded = false, onToggleSub }: RowProps & { peek: boolean; compact: boolean }) {
   const b = bucketOf(it);
   // 需要你那一行按第一条 pending Decision 的类别说（「需要你批准 Bash: git push …」「等你回答：…」）
   const d = b === "needs-you" && it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id) : null;
   const st = rowStatus(it, d ? pendingSentence(d, t) : "");
-  // 置顶按会话（task id）记：同一会话的几条线程一起标图钉；只标，不改排序
-  const sid = it.kind === "pr" || it.kind === "ask" ? "" : it.links?.sessionId || (it.kind === "task" ? it.id : "");
+  const pinRef = pinRefOfItem(it);
+  const pinnedRow = !!pinRef && isPinned(pinRef.kind, pinRef.ref);
   const n = sub || compact || searching ? 0 : familyCount(it);
   const fam = n ? it.family!.key : "";
   const expanded = !!fam && expandedFamilies.value.includes(fam);
-  const peekable = b === "needs-you";
+  const delegatedOnlyContainer = !sub && subtasksCount > 0 && it.pending === 0 && Boolean(it.collaboration?.ownColumn && it.collaboration.ownColumn !== "needs-you");
+  const peekable = b === "needs-you" && !delegatedOnlyContainer;
   // 待看里的普通结论：行首圆圈本身就是勾选框——悬停变勾、点了标看过（不再在右边另放一个「看过」按钮）
   const canSee = b === "review" && !it.failed && !it.seen && it.acts.includes("seen");
   const ds = compact ? null : diffstatOf(it);
+  const isRoom = Boolean(it.room) || it.id.startsWith("room:");
   const project = it.kind === "ask" ? assistantName() : it.who?.project || "";
   const role = it.who?.roleName && it.who.roleName !== project ? it.who.roleName : "";
   const timeText = it.lastAt ? ageOf(it.lastAt) : "";
@@ -78,7 +81,7 @@ function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compa
     ? <button key="s" type="button" class="nx-row-st" data-tone={st.tone} aria-expanded={peek} title={t("原地看（Space）")} onClick={(e) => { e.stopPropagation(); togglePeek(it.id, compact); }}>{t(st.text)}</button>
     : <span key="s" class="nx-row-st" data-tone={st.tone}>{t(st.text)}</span>);
   return (
-    <div class="nx-row" role="button" tabIndex={0} data-id={it.id} data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} data-bucket={b} data-col={it.column} data-kind={it.kind} data-sub={sub ? "true" : undefined}
+    <div class="nx-row" role="button" tabIndex={0} data-id={it.id} data-on={on ? "true" : undefined} aria-current={on ? "true" : undefined} data-bucket={b} data-col={it.column} data-kind={it.kind} data-room={isRoom ? "true" : undefined} data-sub={sub ? "true" : undefined}
       onClick={() => onOpen(it)} onKeyDown={(e) => { if (e.key === "Enter" && e.target === e.currentTarget) { e.preventDefault(); onOpen(it); } }}>
       {canSee
         ? <button type="button" class="nx-glyph-btn" data-act="seen" title={t("看过了：挪到已完成，有新动静会重新冒出来")} aria-label={t("看过了：挪到已完成，有新动静会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>
@@ -88,8 +91,10 @@ function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compa
         : <StatusGlyph it={it} />}
       <span class="nx-row-body">
         <span class="nx-row-l1">
-          {sid && isPinned("task", sid) && <PinMark />}
+          {!inPinnedGroup && pinnedRow && <PinMark />}
           <span class="nx-row-title" title={it.title}>{headlineOf(it)}</span>
+          {it.automated && b === "needs-you" && <span class="nx-fam">{t("自动")}</span>}
+          {isRoom && <span class="nx-fam">{t("协作室")}</span>}
           {n > 0 && <button type="button" class="nx-fam" aria-expanded={expanded} title={t("同一件事派了 {0} 次，点开看各次", n)} onClick={(e) => { e.stopPropagation(); toggleFamily(fam); }}>×{n}</button>}
           {!sub && subtasksCount > 0 && onToggleSub ? (
             <button type="button" class="nx-fam nx-sub-toggle" data-act="sub-toggle" aria-expanded={subExpanded} aria-label={t("{0} 个子任务", subtasksCount)} title={t("{0} 个子任务，点击展开或收起", subtasksCount)} onClick={(e) => { e.stopPropagation(); onToggleSub(); }}>↳ {subtasksCount}</button>
@@ -101,11 +106,10 @@ function Row({ it, on, sub, noProject, searching, onOpen = openItem, peek, compa
         <span class="nx-row-me">{me.map((el, i) => <Fragment key={i}>{i > 0 && <Sep />}{el}</Fragment>)}</span>
       </span>
       {ds && <span class="nx-ds" aria-label={t("改动 +{0} −{1}", ds.add, ds.del)}><span class="p">+{ds.add}</span> <span class="m">−{ds.del}</span></span>}
-      {/* 折起来的旧 PR：「不再提醒」= 对这张卡标看过（服务端 seen），之后只在已完成与「全部」里；PR 又有动静会重新冒出来 */}
-      {b === "pr" && <button type="button" class="nx-btn sm ghost nx-row-act" onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("不再提醒")}</button>}
-      {/* 失败的（需要你 / 超 24h 降到待看的）：「忽略」= 同一个 seen 机制，挪进已完成；再出错 lastAt 变了会重新冒出来。「全部标为看过」故意不收失败，只能逐条忽略 */}
+      {/* PR 行（「不再提醒」）与失败行（「忽略」）：同一 seen 机制，不进「全部标为看过」 */}
+      {it.kind === "pr" && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("不再提醒")}</button>}
       {it.failed && !it.seen && it.acts.includes("seen") && <button type="button" class="nx-btn sm ghost nx-row-act" title={t("不用再管：挪到已完成，再出错会重新冒出来")} onClick={(e) => { e.stopPropagation(); void markSeen([it.id]); }}>{t("忽略")}</button>}
-      {sid && <MoreMenu entries={[pinEntry({ kind: "task", ref: sid, project: it.who?.project, title: it.title })]} />}
+      {pinRef && <MoreMenu entries={[pinEntry(pinRef)]} />}
     </div>
   );
 }
@@ -150,7 +154,9 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
     <section class="nx-grp" data-key={g.key} data-bucket={g.bucket} data-project={g.project || undefined}>
       <header class="nx-grp-head">
         <button type="button" class="nx-grp-toggle" aria-expanded={open} onClick={disclosure?.toggle ?? (() => toggleGroup(g.key))}>
-          {g.project ? <span class="nx-grp-sq" aria-hidden="true" style={`--c:${roleColor(undefined, g.project)}`} /> : <span class="nx-grp-bar" aria-hidden="true" />}
+          {g.key === "pinned"
+            ? <PinIcon class="nx-pin-grp-ic" />
+            : g.project ? <span class="nx-grp-sq" aria-hidden="true" style={`--c:${roleColor(undefined, g.project)}`} /> : <span class="nx-grp-bar" aria-hidden="true" />}
           <span class="nx-grp-name">{t(g.label)}</span><span class="nx-grp-count mono">{g.count}</span>
           <span class="nx-spacer" />
           <span class="nx-grp-chev">{open ? t("收起") : t("展开 ›")}</span>
@@ -170,6 +176,7 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
                   it={it}
                   on={it.id === sel}
                   sub={sub}
+                  inPinnedGroup={g.key === "pinned"}
                   noProject={!!g.project}
                   onOpen={onOpen}
                   searching={searching}

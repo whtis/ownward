@@ -1,6 +1,8 @@
 // V4 角色主页（对齐桌面 RoleChat.tsx）：点角色不再盲跳新建表单，而是查看「正在推进横幅 + 最近会话 + 记忆摘要」，
 // 底部支持「续聊 | 新派」直接发话（续聊发给最近的非 role-main 会话并跳过去，新派建新任务并跳过去）。
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 private enum RoleHubTab: String, CaseIterable {
     case sessions, memory
@@ -36,6 +38,12 @@ struct RoleHubView: View {
     @State private var showArchived = false
     @State private var sendMode: RoleSendMode = .cont
     @State private var input = ""
+    @State private var pendingImages: [PendingImage] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var uploadScope: String?
+    @State private var pendingUploads: [AssistantUpload] = []
+    @State private var uploadingCount = 0
+    @State private var fileImporterPresented = false
     @State private var sending = false
     @State private var notice: String?
     @FocusState private var focused: Bool
@@ -107,9 +115,36 @@ struct RoleHubView: View {
                 composerBar
             }
         }
+        .onChange(of: pickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task {
+                let (imgs, failed) = await PendingImage.load(items)
+                withOWAnimation(.snappy) {
+                    pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
+                }
+                if failed > 0 {
+                    notice = tr("部分图片读取失败或超过 5MB", "Some images failed to load or exceeded 5MB")
+                    Haptics.error()
+                }
+                pickerItems = []
+            }
+        }
+        .fileImporter(
+            isPresented: $fileImporterPresented,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): handlePickedFiles(urls)
+            case .failure(let err): notice = err.localizedDescription; Haptics.error()
+            }
+        }
         .toast($notice)
         .refreshable { Haptics.tap(); await load() }
-        .task(id: roleId) { await load() }
+        .task(id: roleId) {
+            pendingImages = []; pendingUploads = []; uploadScope = nil
+            await load()
+        }
     }
 
     private var sessionsPane: some View {
@@ -274,34 +309,101 @@ struct RoleHubView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 6)
             }
-            PlainComposer(
+            ComposerBar(
                 text: $input,
-                placeholder: effectiveMode == .cont ? tr("继续在当前会话跟 \(roleName) 说…", "Continue chatting with \(roleName)…") : tr("派新事项给 \(roleName)…", "Dispatch new work to \(roleName)…"),
+                pendingImages: $pendingImages,
+                pickerItems: $pickerItems,
+                canSend: !sending,
                 busy: sending,
+                placeholder: effectiveMode == .cont ? tr("继续在当前会话跟 \(roleName) 说…", "Continue chatting with \(roleName)…") : tr("派新事项给 \(roleName)…", "Dispatch new work to \(roleName)…"),
+                onSend: { Task { await submit() } },
+                pendingUploads: pendingUploads,
+                uploadingCount: uploadingCount,
+                onRemoveUpload: { name in removeUpload(name) },
+                onPickFiles: { fileImporterPresented = true },
                 focused: $focused
-            ) {
-                Task { await submit() }
-            }
+            )
         }
         .background(.ultraThinMaterial)
     }
 
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let sc = uploadScope ?? UploadLimits.newDraftScope()
+        uploadScope = sc
+        uploadingCount += urls.count
+        Task {
+            for url in urls {
+                if pendingUploads.count >= UploadLimits.maxFiles {
+                    notice = tr("一次最多附带 \(String(UploadLimits.maxFiles)) 个文件", "Up to \(String(UploadLimits.maxFiles)) files per message")
+                    Haptics.error()
+                    uploadingCount = max(0, uploadingCount - 1)
+                    continue
+                }
+                let existingBytes = pendingUploads.reduce(Int64(0)) { $0 + $1.bytes }
+                switch await readFileForUpload(url: url, existingTotalBytes: existingBytes) {
+                case .fail(let msg):
+                    notice = msg; Haptics.error()
+                case .ok(let name, let data):
+                    do {
+                        let res = try await client.uploadFile(scope: sc, name: name, data: data)
+                        withOWAnimation(.snappy) {
+                            pendingUploads.removeAll { $0.name == res.name }
+                            pendingUploads.append(AssistantUpload(name: res.name, bytes: res.bytes))
+                        }
+                    } catch {
+                        notice = error.userMessage; Haptics.error()
+                    }
+                }
+                withOWAnimation(.snappy) {
+                    uploadingCount = max(0, uploadingCount - 1)
+                }
+            }
+        }
+    }
+
+    private func removeUpload(_ name: String) {
+        guard let sc = uploadScope else { return }
+        Task {
+            do {
+                let r = try await client.removeUpload(scope: sc, name: name)
+                if !r.ok {
+                    notice = r.msg.isEmpty ? tr("移除失败", "Failed to remove") : r.msg
+                    Haptics.error()
+                    return
+                }
+                withOWAnimation(.snappy) { pendingUploads.removeAll { $0.name == name } }
+            } catch {
+                notice = error.userMessage; Haptics.error()
+            }
+        }
+    }
+
     private func submit() async {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !sending else { return }
+        let imgs = pendingImages.map(\.payload)
+        let sc = pendingUploads.isEmpty ? nil : uploadScope
+        guard (!trimmed.isEmpty || !imgs.isEmpty || sc != nil), !sending, uploadingCount == 0 else { return }
+        if effectiveMode != .cont, trimmed.isEmpty {
+            notice = sc != nil
+                ? tr("光有附件不知道要办什么：说一句话再发", "Add a short note with the files before sending")
+                : tr("光有图不知道要办什么：说一句话再发", "Add a short note with the image before sending")
+            Haptics.warning()
+            return
+        }
         sending = true
         defer { sending = false }
         do {
             if effectiveMode == .cont, let cont = continuable {
-                let r = try await client.devSend(id: cont.id, text: trimmed)
+                let r = try await client.devSend(id: cont.id, text: trimmed, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
-                input = ""
+                input = ""; pendingImages = []; pendingUploads = []; uploadScope = nil
                 Haptics.success()
                 openTask(cont.id)
             } else {
-                let r = try await client.assistantDispatchRole(roleId: roleId, text: trimmed)
+                let r = try await client.assistantDispatchRole(roleId: roleId, text: trimmed, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没派出去", "Not dispatched") : r.msg) }
-                input = ""
+                input = ""; pendingImages = []; pendingUploads = []; uploadScope = nil
                 Haptics.success()
                 if let tid = r.taskId, !tid.isEmpty { openTask(tid) }
                 else { await load() }

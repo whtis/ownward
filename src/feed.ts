@@ -4,13 +4,24 @@ import { join } from "path";
 import { DATA, ensureDir } from "./util.ts";
 
 export interface FeedEntry {
+  id?: string;
   ts: string;
   kind: "notify" | "log";
-  source: string;          // lark | github | gmail | stock | dispatch | heartbeat | system
+  source: string;          // lark | github | gmail | stock | dispatch | heartbeat | system | shift | room | assistant
   text: string;
   detail?: string;
   channels?: string[];     // 实际送达的通道: macos / lark
-  link?: string;           // 可点开的 URL（github PR 等）
+  link?: string;           // 可点开的 URL（工作台或外部链接）
+  route?: string;          // 站内相对路由（/?tab=work&item=...），跨端统一跳转
+  taskId?: string;         // 目标任务 ID
+  sessionId?: string;      // 目标会话 ID
+  threadId?: string;       // 目标主助手事项卡片 ID（item=as:<threadId>）
+  roomId?: string;         // 目标协作室 ID（item=room:<roomId>）
+  decisionId?: string;     // 目标待审批 / 拍板 Decision ID
+  /** 仅当通知策略判定需走 macOS 原生横幅且存在在线桌面 App SSE 订阅时置 true，供 Ownward.app 发 UNUserNotificationCenter */
+  desktopNotify?: boolean;
+  /** 多台 Mac 同时在线时的定向通知目标 clientId 列表；缺省或空表示广播给全部在线桌面端 */
+  notifyTargetClientIds?: string[];
   chat_id?: string;        // lark 会话引用
   mail_id?: string;        // gmail 邮件引用
 }

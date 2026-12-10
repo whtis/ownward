@@ -13,12 +13,9 @@ enum PetConfig {
 
     static var baseURL: URL { Config.base }
 
-    static let apiToken: String? = {
-        if let t = arg("--token"), !t.isEmpty { return t }
-        if let t = ProcessInfo.processInfo.environment["OWNWARD_API_TOKEN"], !t.isEmpty { return t }
-        if let t = UserDefaults.standard.string(forKey: "token"), !t.isEmpty { return t }
-        return nil
-    }()
+    static var apiToken: String? {
+        ConnectionEndpointBox.shared.current().token
+    }
 
     static let customPetDir: URL? = {
         if let path = arg("--pet-dir"), !path.isEmpty {
@@ -207,7 +204,10 @@ struct WorkItemSummary: Identifiable {
 
 struct OwnwardSnapshot {
     var connected: Bool = false
+    var authFailed: Bool = false
+    var rateLimited: Bool = false
     var assistantName: String = "Ownward"
+    var hostName: String = ""
     var version: String = ""
     var waitingCount: Int = 0
     var failedCount: Int = 0
@@ -254,8 +254,15 @@ struct OwnwardSnapshot {
             case .failed: return "演示 · 1 件事出错"
             }
         }
+        if authFailed {
+            return "远程访问令牌失效（点击重新验证）"
+        }
+        if rateLimited {
+            return "远程验证次数过多，请稍后重试"
+        }
         if !connected {
-            return "未连上 Ownward（重连中）"
+            let ep = ConnectionEndpointBox.shared.current()
+            return ep.isRemote ? "未连上远程主机 \(ep.serverLabel)" : "未连上 Ownward（重连中）"
         }
         switch state {
         case .waiting:

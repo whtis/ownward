@@ -3,8 +3,9 @@
  * 右栏居中 820px 白底纸页容器（1px 发丝线无阴影），阅读/编辑无缝同框。颜色全部取 /style.css token。 */
 
 .nx-main.nx-notes {
+  position: relative;
   display: grid;
-  grid-template-columns: clamp(264px, 23vw, 312px) minmax(0, 1fr);
+  grid-template-columns: var(--nx-notes-side-w, 280px) minmax(0, 1fr);
   padding: 0;
   overflow: hidden;
   height: 100%;

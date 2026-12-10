@@ -38,7 +38,7 @@ export function roomsLabEnabled(): boolean {
   return isLabEnabled("rooms");
 }
 
-export function visibleWorkItems<T extends { room?: unknown }>(items: readonly T[] | null | undefined): T[] {
+export function visibleWorkItems<T extends { id?: string; room?: unknown }>(items: readonly T[] | null | undefined): T[] {
   const list = items ? [...items] : [];
-  return roomsLabEnabled() ? list : list.filter((it) => !it.room);
+  return roomsLabEnabled() ? list : list.filter((it) => !it.room && !it.id?.startsWith("room:"));
 }

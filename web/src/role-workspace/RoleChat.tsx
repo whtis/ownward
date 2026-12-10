@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { lazyPage } from "../lazy.tsx";
+import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor } from "../new/uploads.ts";
 import type { RolePage as RolePageType } from "../roles/RolePage.tsx";
 import { roleUsable } from "../roles/model.ts";
 import { roleById } from "../roles/store.ts";
@@ -10,6 +11,7 @@ import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
 import { RoleObservations } from "../observe/ObserveSidebar.tsx";
 import { BackButton } from "../work/BackButton.tsx";
+import { imageFits, prepareImage, type ComposerImage } from "../work/images.ts";
 import { avatarChar, headlineOf, recentAsItem } from "../work/list-model.ts";
 import { mergePages, newWorkItem, roleAvatarColor, roleKey } from "./model.ts";
 import { SessionRow } from "./SessionRow.tsx";
@@ -37,8 +39,12 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
     return "sessions";
   });
   const [quickText, setQuickText] = useState("");
+  const [quickImages, setQuickImages] = useState<ComposerImage[]>([]);
+  const [drag, setDrag] = useState(false);
   const [sendMode, setSendMode] = useState<"continue" | "new">("continue");
   const [sending, setSending] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const up = useMemo(() => uploadsFor(`role-quick:${roleId}`), [roleId]);
   const openSession = onOpen ?? ((id: string) => navigate({ item: id, drawer: null, turn: null }));
   const onEntry = (signal: AbortSignal) => !signal.aborted && route.value.tab === (onOpen ? "roles" : "work") && route.value.item === itemId;
 
@@ -47,6 +53,8 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
     if (req) { nextRoleTab.value = null; setTab(req); }
     else setTab("sessions");
     setQuickText("");
+    setQuickImages([]);
+    setDrag(false);
     setSendMode("continue");
     moreReq.current?.abort();
     setExtra(null);
@@ -113,16 +121,47 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
       ? { id: latestV4Row.id, title: (board.find((c) => c.id === latestV4Row.id && c.kind === "task") ? headlineOf(board.find((c) => c.id === latestV4Row.id && c.kind === "task")!) : "") || latestV4Row.title || latestV4Row.id }
       : null;
   const effMode = continuable && sendMode === "continue" ? "continue" : "new";
+  const quickFiles = up.files.value;
+  const quickUploading = up.uploading.value;
+  const hasQuickPayload = Boolean(quickText.trim() || quickImages.length || quickFiles.length);
+
+  async function addQuickFiles(list: File[]) {
+    if (!list.length) return;
+    const upTarget = up;
+    const imgs = list.filter(isImageFile);
+    const rest = list.filter((f) => !isImageFile(f));
+    const imgTask = (async () => {
+      for (const f of imgs) {
+        const r = await prepareImage(f);
+        if (!r.ok) { toast(t(...r.msg as [string, ...Array<string | number>]), "bad"); continue; }
+        if (r.note?.length) toast(t(...r.note as [string, ...Array<string | number>]));
+        setQuickImages((cur) => {
+          const bad = imageFits(cur, r.image.size);
+          if (bad.length) { toast(t(...bad as [string, ...Array<string | number>]), "bad"); return cur; }
+          return [...cur, r.image];
+        });
+      }
+    })();
+    const fileTask = rest.length ? addUploads(upTarget, rest) : Promise.resolve();
+    await Promise.all([imgTask, fileTask]);
+  }
 
   async function sendQuick() {
+    if (sending || !canCreate) return;
+    if (up.uploading.value > 0) { toast(t("文件还在上传，请稍候"), "bad"); return; }
     const text = quickText.trim();
-    if (!text || sending || !canCreate) return;
+    const uploadScope = up.files.value.length && up.scope ? up.scope : undefined;
+    if (!text && !quickImages.length && !uploadScope) return;
+    const wireImages = quickImages.map(({ media_type, data }) => ({ media_type, data }));
+    const upTarget = up;
     setSending(true);
     try {
       if (effMode === "continue" && continuable) {
         const r = await postResult<{ msg?: string }>("/api/dev/send", {
           id: continuable.id,
           text,
+          ...(wireImages.length ? { images: wireImages } : {}),
+          ...(uploadScope ? { uploadScope } : {}),
           clientMutationId: mutationId(),
         });
         if (!r.ok) {
@@ -130,17 +169,26 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
           return;
         }
         setQuickText("");
+        setQuickImages([]);
+        if (uploadScope) clearUploads(upTarget);
         toast(t("已发送到当前会话"));
         await refreshWork();
         openSession(continuable.id);
         return;
       }
-      const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", { roleId, text });
+      const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", {
+        roleId,
+        text,
+        ...(wireImages.length ? { images: wireImages } : {}),
+        ...(uploadScope ? { uploadScope } : {}),
+      });
       if (!r.ok) {
         toast(t(r.msg || "没派出去"), "bad");
         return;
       }
       setQuickText("");
+      setQuickImages([]);
+      if (uploadScope) clearUploads(upTarget);
       toast(t(r.msg || "已派出"));
       await refreshWork();
       if (r.taskId) openSession(r.taskId);
@@ -228,27 +276,63 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
         </div>
         {canCreate && (
           <div class="nx-rc-quick-wrap">
-            <form class="nx-rc-quick" onSubmit={(e) => { e.preventDefault(); void sendQuick(); }}>
-              {continuable && (
-                <div class="nx-rc-mode" role="group" aria-label={t("发送方式")}>
-                  <button type="button" class="nx-rc-mode-btn" data-on={effMode === "continue" ? "true" : undefined} title={continuable.title} onClick={() => setSendMode("continue")}>{t("续聊")}</button>
-                  <button type="button" class="nx-rc-mode-btn" data-on={effMode === "new" ? "true" : undefined} onClick={() => setSendMode("new")}>{t("新派")}</button>
+            <form
+              class="nx-rc-quick"
+              data-drag={drag ? "true" : undefined}
+              onSubmit={(e) => { e.preventDefault(); void sendQuick(); }}
+              onDragOver={(e) => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); setDrag(true); } }}
+              onDragLeave={() => setDrag(false)}
+              onDrop={(e) => { e.preventDefault(); setDrag(false); void addQuickFiles([...(e.dataTransfer?.files || [])]); }}
+            >
+              {(quickImages.length > 0 || quickFiles.length > 0 || quickUploading > 0) && (
+                <div class="nx-thumbs">
+                  {quickImages.map((im, i) => (
+                    <span class="nx-thumb" key={`i${i}`} title={`${Math.round(im.size / 1024)}KB`}>
+                      <img src={`data:${im.media_type};base64,${im.data}`} alt="" />
+                      <button type="button" aria-label={t("移除")} onClick={() => setQuickImages((cur) => cur.filter((_, j) => j !== i))}>✕</button>
+                    </span>
+                  ))}
+                  {quickFiles.map((f) => (
+                    <span key={f.name} class="nx-chip nx-chip-x nx-file-chip" title={f.name}>
+                      <span class="nx-file-name">{f.name}</span> <span class="nx-dim">{kb(f.bytes)}</span>
+                      <button type="button" aria-label={t("移除 {0}", f.name)} onClick={() => void removeUpload(up, f.name)}>✕</button>
+                    </span>
+                  ))}
+                  {quickUploading > 0 && <span class="nx-chip nx-dim">{t("正在上传 {0} 个文件…", quickUploading)}</span>}
                 </div>
               )}
-              <input
-                type="text"
-                class="nx-rc-quick-in"
-                value={quickText}
-                disabled={sending}
-                placeholder={effMode === "continue" && continuable
-                  ? t("接着「{0}」继续追问（Enter 发送）", continuable.title.slice(0, 28))
-                  : t("给 {0} 派一件新事（发送后创建新会话）", roleLabel)}
-                aria-label={t("给角色发消息")}
-                onInput={(e) => setQuickText((e.currentTarget as HTMLInputElement).value)}
-              />
-              <button type="submit" class={quickText.trim() && !sending ? "nx-btn sm primary nx-rc-send-btn" : "nx-btn sm nx-rc-send-btn"} disabled={sending || !quickText.trim()}>
-                {sending ? t("发送中…") : t(effMode === "continue" ? "续聊发送" : "新派任务")}
-              </button>
+              <div class="nx-rc-quick-row">
+                {continuable && (
+                  <div class="nx-rc-mode" role="group" aria-label={t("发送方式")}>
+                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "continue" ? "true" : undefined} title={continuable.title} onClick={() => setSendMode("continue")}>{t("续聊")}</button>
+                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "new" ? "true" : undefined} onClick={() => setSendMode("new")}>{t("新派")}</button>
+                  </div>
+                )}
+                <input ref={fileRef} type="file" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addQuickFiles([...(inp.files || [])]); inp.value = ""; }} />
+                <button type="button" class="nx-btn sm ghost nx-attach" disabled={sending} title={t("添加图片或文件（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
+                </button>
+                <input
+                  type="text"
+                  class="nx-rc-quick-in"
+                  value={quickText}
+                  disabled={sending}
+                  placeholder={effMode === "continue" && continuable
+                    ? t("接着「{0}」继续追问（Enter 发送）", continuable.title.slice(0, 28))
+                    : t("给 {0} 派一件新事（发送后创建新会话）", roleLabel)}
+                  aria-label={t("给角色发消息")}
+                  onInput={(e) => setQuickText((e.currentTarget as HTMLInputElement).value)}
+                  onPaste={(e) => {
+                    const pasted = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter((f): f is File => !!f);
+                    if (!pasted.length) return;
+                    e.preventDefault();
+                    void addQuickFiles(pasted);
+                  }}
+                />
+                <button type="submit" class={hasQuickPayload && !sending && quickUploading === 0 ? "nx-btn sm primary nx-rc-send-btn" : "nx-btn sm nx-rc-send-btn"} disabled={sending || quickUploading > 0 || !hasQuickPayload}>
+                  {sending ? t("发送中…") : t(effMode === "continue" ? "续聊发送" : "新派任务")}
+                </button>
+              </div>
             </form>
           </div>
         )}

@@ -18,7 +18,12 @@ export async function verifyImportedObservation(cdp: Cdp, base: string, roleId: 
   }
   const phone = viewport.width <= 640;
   await cdp.open(base + "/?tab=work" + (phone ? "" : "&item=assistant"), { ...viewport, waitMs: 100 });
-  await click(phone ? "#nx-rw-tab-observe" : '.nx-sb-view-btn[data-view="observe"]');
+  if (phone) {
+    await click("#nx-rw-tab-observe");
+  } else {
+    await click('.nx-rail.nx-sidebar .nx-sb-view-trigger[data-act="sb-view-menu"]');
+    await click('.nx-rail.nx-sidebar .nx-sb-view-menu [data-scope-opt="observe"]');
+  }
   await click((phone ? "#nx-rw-pane-observe " : ".nx-rail.nx-sidebar ") + row);
   await until(`${visible(".nx-observe .nx-chat")}?.textContent.includes("Import smoke conversation")`, "global observation lacks transcript");
   await cdp.open(base + "/?tab=roles&item=" + encodeURIComponent("role-chat:" + roleId), { ...viewport, waitMs: 100 });

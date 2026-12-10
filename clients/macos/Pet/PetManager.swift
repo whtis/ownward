@@ -146,10 +146,14 @@ final class OwnwardPetManager: NSObject {
 
     /// 跳转落地到 Ownward 主窗口（由 AppDelegate 注入）
     var onOpenRoute: ((String) -> Void)?
+    /// 透传 SSE feed 原始帧给原生通知管理器（由 AppDelegate 注入）
+    var onFeedData: ((Data) -> Void)?
     /// 开关变化通知（同步更新 Ownward 顶栏菜单勾选状态）
     var onEnabledChanged: ((Bool) -> Void)?
     /// 点击菜单栏更新提示时的回调（由 AppDelegate 注入）
     var onCheckUpdate: (() -> Void)?
+    /// 打开「连接与服务器」配置面板（由 AppDelegate 注入）
+    var onOpenConnectionSettings: (() -> Void)?
     private var availableUpdateLabel: String?
 
     private(set) var isPetEnabled: Bool {
@@ -198,7 +202,28 @@ final class OwnwardPetManager: NSObject {
             self?.snapshot = snap
             self?.syncUI()
         }
+        client.onFeedData = { [weak self] data in
+            self?.onFeedData?(data)
+        }
+        client.onAuthFailure = { code in
+            MainActor.assumeIsolated {
+                ConnectionManager.shared.reportAuthFailure(statusCode: code)
+            }
+        }
         client.start()
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleNetworkRecovered),
+            name: ConnectionManager.networkRecovered,
+            object: nil
+        )
 
         if isPetEnabled {
             petController.showPet()
@@ -206,7 +231,30 @@ final class OwnwardPetManager: NSObject {
         syncUI()
     }
 
+    func setNativeNotifyReady(_ ready: Bool) {
+        client.setNativeNotifyReady(ready)
+    }
+
+    func reconnectForConnectionChange() {
+        client.reconnectForConnectionChange()
+        syncUI()
+    }
+
+    func refreshConnectionMenu() {
+        statusItem?.menu = buildMenu()
+    }
+
+    @objc private func handleWillSleep() {
+        client.pauseForSleep()
+    }
+
+    @objc private func handleNetworkRecovered() {
+        client.resumeAfterRecovery()
+    }
+
     func stop() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
         client.stop()
         petController?.hidePet()
     }
@@ -267,6 +315,18 @@ final class OwnwardPetManager: NSObject {
         let statusLine = NSMenuItem(title: snapshot.hoverSummary(for: activeState, demo: demoState != nil), action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
+
+        let cm = ConnectionManager.shared
+        let connTitle = cm.isRemote ? "远程主机：\(cm.serverLabel)" : "连接模式：本机"
+        let connLine = NSMenuItem(title: connTitle, action: nil, keyEquivalent: "")
+        connLine.isEnabled = false
+        menu.addItem(connLine)
+
+        if snapshot.authFailed || snapshot.rateLimited {
+            let reauthItem = NSMenuItem(title: "重新验证远程令牌…", action: #selector(openConnectionSettings), keyEquivalent: "")
+            reauthItem.target = self
+            menu.addItem(reauthItem)
+        }
         if let label = availableUpdateLabel {
             let upItem = NSMenuItem(title: "\(label)…", action: #selector(triggerUpdate), keyEquivalent: "")
             upItem.target = self
@@ -293,6 +353,21 @@ final class OwnwardPetManager: NSObject {
         let openAssistant = NSMenuItem(title: "打开主助手对话", action: #selector(openAssistantRoute), keyEquivalent: "")
         openAssistant.target = self
         menu.addItem(openAssistant)
+
+        let canRemote = cm.canConnectRemote
+        let connSettings = NSMenuItem(
+            title: canRemote ? "连接与服务器…" : "连接与服务器（需先完成本机安装）",
+            action: canRemote ? #selector(openConnectionSettings) : nil,
+            keyEquivalent: ""
+        )
+        connSettings.target = self
+        connSettings.isEnabled = canRemote
+        menu.addItem(connSettings)
+
+        let localNotifyItem = NSMenuItem(title: "在此 Mac 接收系统通知", action: #selector(toggleLocalNotifications), keyEquivalent: "")
+        localNotifyItem.target = self
+        localNotifyItem.state = cm.localNotificationsEnabled ? .on : .off
+        menu.addItem(localNotifyItem)
 
         menu.addItem(.separator())
 
@@ -406,5 +481,14 @@ final class OwnwardPetManager: NSObject {
 
     @objc private func triggerUpdate() {
         onCheckUpdate?()
+    }
+
+    @objc private func openConnectionSettings() {
+        onOpenConnectionSettings?()
+    }
+
+    @objc private func toggleLocalNotifications() {
+        let cm = ConnectionManager.shared
+        cm.localNotificationsEnabled = !cm.localNotificationsEnabled
     }
 }

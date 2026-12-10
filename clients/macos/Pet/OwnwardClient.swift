@@ -1,9 +1,11 @@
 import Foundation
 
-// MARK: - Ownward 本机状态客户端（SSE /api/events 实时推送 + 断线重连 + 快捷派发给主助手）
+// MARK: - Ownward 状态客户端（SSE /api/events 实时推送 + 401/429 熔断 + 45s 心跳看护 + 休眠/切网恢复 + 快捷派发给主助手）
 
 final class OwnwardClient: NSObject, URLSessionDataDelegate {
     var onSnapshot: ((OwnwardSnapshot) -> Void)?
+    var onFeedData: ((Data) -> Void)?
+    var onAuthFailure: ((Int) -> Void)?
 
     private var snapshot = OwnwardSnapshot()
     private let queue = DispatchQueue(label: "ai.ownward.pet.client")
@@ -13,15 +15,76 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     private var sseBuffer = Data()
     private var currentEventName = "message"
     private var currentDataLines: [String] = []
+    private var lastSSEActivityAt = Date()
+    private var watchdogTimer: DispatchSourceTimer?
 
     private var retryDelay: TimeInterval = 1.5
     private var retryWorkItem: DispatchWorkItem?
     private var stopped = false
+    private var started = false
+    private var authTripped = false
+    private var nativeNotifyReady = false
 
     func start() {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopped = false
+            self.started = true
+            self.authTripped = false
+            self.fetchInitial()
+            self.connectSSE()
+        }
+    }
+
+    func setNativeNotifyReady(_ ready: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.nativeNotifyReady != ready else { return }
+            self.nativeNotifyReady = ready
+            if self.started && !self.stopped && !self.authTripped {
+                self.connectSSE()
+            }
+        }
+    }
+
+    func reconnectForConnectionChange() {
+        queue.async { [weak self] in
+            guard let self, self.started else { return }
+            self.stopped = false
+            self.authTripped = false
+            self.retryDelay = 1.5
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = nil
+            self.stopWatchdog()
+            self.sseTask?.cancel()
+            self.sseTask = nil
+            self.sseSession?.invalidateAndCancel()
+            self.sseSession = nil
+            self.snapshot = OwnwardSnapshot()
+            self.emit()
+            self.fetchInitial()
+            self.connectSSE()
+        }
+    }
+
+    func pauseForSleep() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = nil
+            self.stopWatchdog()
+            self.sseTask?.cancel()
+            self.sseTask = nil
+            self.sseSession?.invalidateAndCancel()
+            self.sseSession = nil
+        }
+    }
+
+    func resumeAfterRecovery() {
+        queue.async { [weak self] in
+            guard let self, self.started, !self.stopped, !self.authTripped else { return }
+            self.retryDelay = 1.5
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = nil
             self.fetchInitial()
             self.connectSSE()
         }
@@ -33,6 +96,7 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
             self.stopped = true
             self.retryWorkItem?.cancel()
             self.retryWorkItem = nil
+            self.stopWatchdog()
             self.sseTask?.cancel()
             self.sseTask = nil
             self.sseSession?.invalidateAndCancel()
@@ -42,54 +106,111 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
 
     func refreshNow() {
         queue.async { [weak self] in
-            self?.fetchInitial()
+            guard let self, !self.authTripped else { return }
+            self.fetchInitial()
         }
     }
 
-    private func makeRequest(_ path: String, method: String = "GET", timeout: TimeInterval = 10) -> URLRequest {
-        var req = URLRequest(url: PetConfig.url(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+    private func makeRequest(_ path: String, method: String = "GET", timeout: TimeInterval = 10, endpoint: ConnectionEndpointSnapshot? = nil) -> URLRequest {
+        let ep = endpoint ?? ConnectionEndpointBox.shared.current()
+        var req = URLRequest(url: ep.url(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
-        if let tok = PetConfig.apiToken, !tok.isEmpty {
+        if let tok = ep.token, !tok.isEmpty {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
         return req
     }
 
+    private func tripAuth(statusCode: Int, message: String) {
+        authTripped = true
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        stopWatchdog()
+        sseTask?.cancel()
+        sseTask = nil
+        sseSession?.invalidateAndCancel()
+        sseSession = nil
+        snapshot.connected = false
+        snapshot.authFailed = (statusCode == 401)
+        snapshot.rateLimited = (statusCode == 429)
+        snapshot.errorMessage = message
+        emit()
+        DispatchQueue.main.async { [weak self] in
+            self?.onAuthFailure?(statusCode)
+        }
+    }
+
+    private func startWatchdog() {
+        stopWatchdog()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 15, repeating: 15)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, !self.authTripped, self.sseTask != nil else { return }
+            // 服务端每 15s 推送一次 state 心跳；超过 45s 无任何字节到达判定为半死 TCP，主动断开重连
+            if Date().timeIntervalSince(self.lastSSEActivityAt) > 45 {
+                self.snapshot.connected = false
+                self.snapshot.errorMessage = "连接超时，正在重新建立实时流…"
+                self.emit()
+                self.retryDelay = 1.5
+                self.connectSSE()
+            }
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopWatchdog() {
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+    }
+
     // MARK: - 初始快照拉取
 
     private func fetchInitial() {
-        let stateReq = makeRequest("/api/state", timeout: 4)
+        guard !stopped, !authTripped else { return }
+        let ep = ConnectionEndpointBox.shared.current()
+        let stateReq = makeRequest("/api/state", timeout: 4, endpoint: ep)
         URLSession.shared.dataTask(with: stateReq) { [weak self] data, resp, err in
             guard let self else { return }
             self.queue.async {
+                guard !self.stopped, !self.authTripped else { return }
                 if let err {
                     self.snapshot.connected = false
                     self.snapshot.errorMessage = err.localizedDescription
                     self.emit()
                     return
                 }
-                if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-                    self.snapshot.connected = false
-                    self.snapshot.errorMessage = "需要访问令牌（--token 或 OWNWARD_API_TOKEN）"
-                    self.emit()
-                    return
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 401 {
+                        self.tripAuth(statusCode: 401, message: "访问令牌无效或已过期，请在「连接与服务器」中重新验证")
+                        return
+                    }
+                    if http.statusCode == 429 {
+                        self.tripAuth(statusCode: 429, message: "验证失败次数过多，主机已限流保护，请 10 分钟后再试")
+                        return
+                    }
                 }
                 if let data {
                     self.applyStateJSON(data)
                     self.snapshot.connected = true
+                    self.snapshot.authFailed = false
+                    self.snapshot.rateLimited = false
                     self.snapshot.errorMessage = nil
                     self.emit()
                 }
             }
         }.resume()
 
-        let workReq = makeRequest("/api/work/items", timeout: 5)
+        let workReq = makeRequest("/api/work/items", timeout: 5, endpoint: ep)
         URLSession.shared.dataTask(with: workReq) { [weak self] data, resp, _ in
             guard let self, let data,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
             self.queue.async {
+                guard !self.stopped, !self.authTripped else { return }
                 self.applyWorkJSON(data)
                 self.snapshot.connected = true
+                self.snapshot.authFailed = false
+                self.snapshot.rateLimited = false
                 self.snapshot.errorMessage = nil
                 self.emit()
             }
@@ -99,13 +220,17 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     // MARK: - SSE 实时流
 
     private func connectSSE() {
-        guard !stopped else { return }
+        guard !stopped, !authTripped else { return }
+        stopWatchdog()
         sseTask?.cancel()
+        sseTask = nil
         sseSession?.invalidateAndCancel()
+        sseSession = nil
         sseBuffer.removeAll()
         currentEventName = "message"
         currentDataLines.removeAll()
 
+        let ep = ConnectionEndpointBox.shared.current()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = TimeInterval(Int.max)
         cfg.timeoutIntervalForResource = TimeInterval(Int.max)
@@ -114,18 +239,34 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
         let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         self.sseSession = session
 
-        var req = makeRequest("/api/events", timeout: TimeInterval(Int.max))
+        var query = [
+            "client=macos-desktop",
+            "mode=\(ep.mode.rawValue)",
+        ]
+        if !ep.clientId.isEmpty {
+            query.append("clientId=\(NotificationRouteResolver.encodeQueryValue(ep.clientId))")
+        }
+        if !ep.clientLabel.isEmpty {
+            query.append("label=\(NotificationRouteResolver.encodeQueryValue(ep.clientLabel))")
+        }
+        if nativeNotifyReady {
+            query.append("nativeNotify=1")
+        }
+        let ssePath = "/api/events?\(query.joined(separator: "&"))"
+        var req = makeRequest(ssePath, timeout: TimeInterval(Int.max), endpoint: ep)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let task = session.dataTask(with: req)
         self.sseTask = task
+        self.lastSSEActivityAt = Date()
+        startWatchdog()
         task.resume()
     }
 
     private func scheduleReconnect() {
-        guard !stopped else { return }
+        guard !stopped, !authTripped else { return }
         retryWorkItem?.cancel()
         let delay = retryDelay
-        retryDelay = min(10.0, retryDelay * 1.6)
+        retryDelay = min(15.0, retryDelay * 1.6)
         let item = DispatchWorkItem { [weak self] in
             self?.fetchInitial()
             self?.connectSSE()
@@ -137,9 +278,12 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse, http.statusCode == 200 {
             queue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.sseTask === dataTask else { return }
                 self.retryDelay = 1.5
+                self.lastSSEActivityAt = Date()
                 self.snapshot.connected = true
+                self.snapshot.authFailed = false
+                self.snapshot.rateLimited = false
                 self.snapshot.errorMessage = nil
                 self.emit()
             }
@@ -147,11 +291,17 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
         } else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             queue.async { [weak self] in
-                guard let self else { return }
-                self.snapshot.connected = false
-                self.snapshot.errorMessage = code == 401 ? "需要访问令牌" : "SSE 状态码 \(code)"
-                self.emit()
-                self.scheduleReconnect()
+                guard let self, self.sseTask === dataTask else { return }
+                if code == 401 {
+                    self.tripAuth(statusCode: 401, message: "远程访问令牌无效或已失效，请在「连接与服务器」中重新验证")
+                } else if code == 429 {
+                    self.tripAuth(statusCode: 429, message: "验证失败次数过多，主机已限流保护，请 10 分钟后再试")
+                } else {
+                    self.snapshot.connected = false
+                    self.snapshot.errorMessage = "SSE 状态码 \(code)"
+                    self.emit()
+                    self.scheduleReconnect()
+                }
             }
             completionHandler(.cancel)
         }
@@ -159,7 +309,8 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.sseTask === dataTask else { return }
+            self.lastSSEActivityAt = Date()
             self.sseBuffer.append(data)
             self.drainSSELines()
         }
@@ -167,8 +318,9 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
+            guard let self, !self.stopped, !self.authTripped, self.sseTask === task else { return }
             if let nsErr = error as NSError?, nsErr.code == NSURLErrorCancelled { return }
+            self.stopWatchdog()
             self.snapshot.connected = false
             self.snapshot.errorMessage = error?.localizedDescription ?? "连接已断开"
             self.emit()
@@ -219,6 +371,11 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
         case "decision":
             // 审批决策刚发生变更，主动补拉一次 work 保持秒级同步
             fetchWorkOnly()
+        case "feed":
+            let feedData = data
+            DispatchQueue.main.async { [weak self] in
+                self?.onFeedData?(feedData)
+            }
         default:
             break
         }
@@ -245,6 +402,9 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
         }
         if let ver = obj["version"] as? String {
             snapshot.version = ver
+        }
+        if let h = obj["hostName"] as? String, !h.isEmpty {
+            snapshot.hostName = h
         }
     }
 
@@ -363,6 +523,14 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
                     completion(.success("已交给主助手"))
                     self.refreshNow()
                 } else {
+                    if code == 401 || code == 429 {
+                        self.queue.async {
+                            self.tripAuth(
+                                statusCode: code,
+                                message: code == 429 ? "验证失败次数过多，请稍后再试" : "远程访问令牌无效或已过期"
+                            )
+                        }
+                    }
                     var msg = "发送失败（HTTP \(code)）"
                     if let data,
                        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

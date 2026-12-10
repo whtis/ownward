@@ -45,6 +45,10 @@ struct ClientWireTests {
                 == #"{"answers":{"askId":"ask-1","picks":[{"id":"q1","labels":["只改网页"]},{"id":"q2","labels":["预发布","先不上"]}]},"clientMutationId":"m-ios-3","text":"我的选择：\n1. 范围？ → 只改网页"}"#)
         // POST /api/assistant/dispatch-role → 成功 {ok,msg,taskId}；失败 409 {"ok":false,"msg":"这个角色现在不可用（可能已归档）"}
         #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "手机端联调")) == #"{"roleId":"voice-bot","text":"手机端联调"}"#)
+        #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "看附件", images: [OutImage(media_type: "image/png", data: "AA==")], uploadScope: "draft-11111111-2222-3333-4444-555555555555"))
+                == #"{"images":[{"data":"AA==","media_type":"image/png"}],"roleId":"voice-bot","text":"看附件","uploadScope":"draft-11111111-2222-3333-4444-555555555555"}"#)
+        #expect(try wire(OwnwardClient.dispatchBody(dir: "/w/a", task: "按文件修", provider: "claude", worktree: true, model: nil, effort: nil, permission: "safe", images: [], role: nil, extraDirs: [], uploadScope: "draft-22222222-2222-3333-4444-555555555555"))
+                == #"{"bg":true,"dir":"/w/a","permission":"safe","provider":"claude","task":"按文件修","uploadScope":"draft-22222222-2222-3333-4444-555555555555","worktree":true}"#)
         // POST /api/assistant/choose → {"ok":true,"msg":"交给 ownward Owner"}；再点 409 {"ok":false,"msg":"这张卡已经处理过了"}
         #expect(try wire(OwnwardClient.assistantChooseBody(askId: "mw23gnwb-ij1cm", roleId: "ownward")) == #"{"askId":"mw23gnwb-ij1cm","roleId":"ownward"}"#)
     }
@@ -118,5 +122,10 @@ struct ClientWireTests {
         #expect(rules.map(\.sessionId) == ["20261104-ctap", nil])
         #expect(rules[1].hits == 3)
         #expect(try wire(OwnwardClient.vaultSaveBody(path: "/v/goals.md", text: "正文", baseMtime: 1796375571557)) == #"{"baseMtime":1796375571557,"content":"正文","path":"/v/goals.md"}"#)
+        #expect(try wire(OwnwardClient.workUnreadBody(ids: ["t1", "t2#1"])) == #"{"ids":["t1","t2#1"]}"#)
+        #expect(try wire(OwnwardClient.workSeenAllBody()) == #"{}"#)
+        #expect(try wire(OwnwardClient.workSeenAllBody(ids: ["t1"], includeAutomated: true)) == #"{"ids":["t1"],"includeAutomated":true}"#)
+        let seenAll = try JSONDecoder().decode(WorkSeenAllResult.self, from: Data(#"{"ok":true,"marked":["t1","t2"],"preservedActionCount":3}"#.utf8))
+        #expect(seenAll.ok && seenAll.marked == ["t1", "t2"] && seenAll.preservedActionCount == 3)
     }
 }

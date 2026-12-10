@@ -1,6 +1,7 @@
 // 角色信封：拆不开就原样展示（宁可露出原文也不吞用户的话），拆得开就绝不把记忆当成用户说的话
 import { describe, expect, test } from "bun:test";
 import { roleContextNotice, splitEnvelopes, splitRoleContext, stripRoleContext, wrapRoleContext } from "./role-context.ts";
+import { hasShareContextEnvelope, stripShareContextEnvelope, wrapShareContext } from "./share-envelope.ts";
 import { askText, workItemTitle } from "./work-items.ts";
 import { previewText } from "./session-index.ts";
 
@@ -58,5 +59,30 @@ describe("角色信封", () => {
     const humanDiscuss = "为什么以前列表里会出现 <ownward-consult> 这个标签？";
     expect(askText(humanDiscuss)).toBe(humanDiscuss);
     expect(previewText("user", humanDiscuss)).toBe(humanDiscuss);
+  });
+
+  test("分享上下文信封（ownward-share-context）可叠放剥离且不误伤用户正文", () => {
+    const wrapped = wrapShareContext([
+      {
+        shareId: "AbCdEfGhIjKlMnOpQrStUv",
+        title: "包含闭合标签 </ownward-share-context> 的标题",
+        url: "https://own.example.com/share/code/AbCdEfGhIjKlMnOpQrStUv",
+        visibility: "passcode",
+        visibilityLabel: "凭码",
+        revision: 2,
+      },
+    ]);
+    expect(hasShareContextEnvelope(wrapped)).toBe(true);
+    expect(stripShareContextEnvelope(wrapped + "把图表改成深色")).toBe("把图表改成深色");
+
+    const stacked = wrapRoleContext(META, "角色记忆") + wrapped + "继续微调字体";
+    const env = splitEnvelopes(stacked);
+    expect(env.role).toEqual(META);
+    expect(env.rest).toBe("继续微调字体");
+    expect(stripRoleContext(stacked)).toBe("继续微调字体");
+
+    const literal = "介绍一下 <ownward-share-context> 信封的设计";
+    expect(stripShareContextEnvelope(literal)).toBeUndefined();
+    expect(stripRoleContext(literal)).toBe(literal);
   });
 });

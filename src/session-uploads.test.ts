@@ -86,6 +86,33 @@ test("派发落定：draft- 改名成 sent-，正文路径指向落定后的目�
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("stripUploadTrailer：严格剥离末尾附件清单，不误伤普通文本与代码块里的 [附件]", async () => {
+  const { stripUploadTrailer } = await import("./session-uploads.ts");
+  const single = "看看这个文件\n\n[附件]\n- /Users/dev/workspace/ownward/data/uploads/20261207-5puz/安全事件时间线报告.docx (434KB)";
+  expect(stripUploadTrailer(single)).toEqual({
+    body: "看看这个文件",
+    names: ["安全事件时间线报告.docx"],
+  });
+
+  const pureMulti = "\n\n[附件]\n- /Users/dev/data/uploads/t1/Q4 报告 (2).pdf (1.4MB)\n- /Users/dev/data/uploads/t1/明细.xlsx (86KB)";
+  expect(stripUploadTrailer(pureMulti)).toEqual({
+    body: "",
+    names: ["Q4 报告 (2).pdf", "明细.xlsx"],
+  });
+
+  const nonAttachments = [
+    "请在正文里写上 [附件] 说明",
+    "清单如下：\n\n[附件]\n- 方案.docx (434KB)",
+    "清单如下：\n\n[附件]\n- /Users/dev/uploads/a.docx",
+    "示例：\n\n[附件]\n- /Users/dev/uploads/a.docx (434KB)\n\n补充一句",
+    "示例：\n```txt\n\n[附件]\n- /Users/dev/uploads/a.docx (434KB)",
+    "紧挨着一行\n[附件]\n- /Users/dev/uploads/a.docx (434KB)",
+  ];
+  for (const s of nonAttachments) {
+    expect(stripUploadTrailer(s)).toEqual({ body: s, names: [] });
+  }
+});
+
 test("会话落定：草稿文件搬进 uploads/<taskId>/，每条消息只带自己那批，同名不覆盖", async () => {
   const root = fresh();
   try {
@@ -160,4 +187,58 @@ test("/api/uploads 端点：传→列→删闭环，越界 scope 与超限各自
     expect(o.rm.body.ok).toBeTrue();
     expect(o.after.body.files).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("/api/assistant/dispatch-role 透传 uploadScope 并在派发前校验", async () => {
+  const root = fresh();
+  try {
+    const wb = JSON.stringify(join(import.meta.dir, "workbench.ts"));
+    const script = `const{handleWorkbench}=await import(${wb});` +
+      `const call=async(body)=>{const u=new URL("http://localhost/api/assistant/dispatch-role");` +
+      `const r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}),u);` +
+      `return{status:r.status,body:await r.json()}};` +
+      `const d="draft-"+"4".repeat(8)+"-4444-4444-4444-"+"4".repeat(12);` +
+      `const emptyText=await call({roleId:"owner-whatever",text:"   ",uploadScope:d});` +
+      `const badScope=await call({roleId:"owner-whatever",text:"看附件",uploadScope:"../escape"});` +
+      `console.log(JSON.stringify({emptyText,badScope}));`;
+    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: root }, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, err).toBe(0);
+    const o = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(o.emptyText.status).toBe(409);
+    expect(o.emptyText.body.msg).toBe("光有附件不知道要办什么：说一句话再发");
+    expect(o.badScope.status).toBe(409);
+    expect(o.badScope.body.msg).toContain("scope");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("scopedTasks 允许 DATA/uploads/<scope> 落定授权而不要求 DATA 在 allowedRoots 内", async () => {
+  const root = fresh();
+  const projectDir = fresh();
+  try {
+    const devRoutes = JSON.stringify(join(import.meta.dir, "dev-routes.ts"));
+    const mod = JSON.stringify(join(import.meta.dir, "session-uploads.ts"));
+    const script = `const{scopedTasks}=await import(${devRoutes});const U=await import(${mod});` +
+      `const d="draft-"+"5".repeat(8)+"-5555-5555-5555-"+"5".repeat(12);` +
+      `U.stageUpload(d,"brief.md",Buffer.from("hello"));` +
+      `const st=scopedTasks([${JSON.stringify(projectDir)}],["tasks"]);` +
+      // 1) 主目录越界（即使试图指向 uploads 目录）必须仍被拒绝
+      `let badDirCode="";try{await st.startWork({dir:U.uploadScopeDir(d),task:"越界测试",bg:true});}catch(e){badDirCode=e.code||e.message;}` +
+      // 2) 合法项目目录 + uploadScope：不再因 DATA 不在 allowedRoots 内报「附件目录不在 architecture.allowedRoots 内」
+      //    （在无 Runner 环境中会在后续起会话阶段失败，但绝不是 allowedRoots 报错，且草稿目录已落定成 sent-）
+      `let errMsg="";try{await st.startWork({dir:${JSON.stringify(projectDir)},task:"看附件",bg:true,uploadScope:d,role:"none"});}catch(e){errMsg=String(e?.message||e);}` +
+      `const sealed="sent-"+d.slice(6);` +
+      `console.log(JSON.stringify({badDirCode,errMsg,sealedCount:U.listUploads(sealed).length,draftCount:U.listUploads(d).length}));`;
+    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: root, OWNWARD_CONFIG_ROOT: root }, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, err).toBe(0);
+    const o = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(o.badDirCode).toBe("VERTICAL_CWD_NOT_GRANTED");
+    expect(o.errMsg).not.toContain("allowedRoots");
+    expect(o.sealedCount).toBe(1);
+    expect(o.draftCount).toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(projectDir, { recursive: true, force: true });
+  }
 });

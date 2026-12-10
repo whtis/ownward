@@ -11,10 +11,13 @@
 import type { FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { loadEnglishDictionary } from "../english-dictionary.ts";
 import { navigate, route } from "../router.ts";
+import { effectivePaneWidth } from "../state/panes.ts";
 import { lazyPage, type LazyComp } from "../lazy.tsx";
 import { daemonState } from "../state.ts";
+import { desktopBridge, isRemoteDesktopClient } from "../desktop-bridge.ts";
 import { ConfirmHost } from "./Confirm.tsx";
 import { ApplyBar, Blocks, ControlFields } from "./ControlFields.tsx";
 import { fieldLabel } from "./control-model.ts";
@@ -76,9 +79,15 @@ function useLocate(sec: SettingsSection, field: string | null | undefined, off: 
 export function Footer() {
   const st = daemonState.value as { version?: unknown; build?: unknown } | null;
   const v = typeof st?.version === "string" && st.version ? st.version : "", b = st?.build !== undefined && st?.build !== null && st?.build !== "" ? String(st.build) : "";
+  const desk = isRemoteDesktopClient() ? desktopBridge() : null;
+  const deskVer = desk?.version ? `v${desk.version}${desk.build ? ` (${desk.build})` : ""}` : "";
+  const hostVer = v ? `v${v}${b ? ` (${b})` : ""}` : "";
+  const line = desk
+    ? [deskVer ? t("桌面端 {0}", deskVer) : t("桌面端"), hostVer ? t("远端主机 {0}", hostVer) : ""].filter(Boolean).join(" · ")
+    : (v ? `Ownward v${v}${b ? ` (${b})` : ""}` : "Ownward");
   return (
     <footer class="nx-set-footer">
-      <div>{v ? `Ownward v${v}${b ? ` (${b})` : ""}` : "Ownward"}</div>
+      <div>{line}</div>
       <div class="nx-set-footer-c">© {String(new Date().getFullYear())} Tis Wu · Apache-2.0</div>
     </footer>
   );
@@ -114,7 +123,7 @@ export function SettingsPage() {
   const item = route.value.item, field = route.value.field;
   const sec = sectionOf(item), meta = SETTINGS_SECTIONS.find((s) => s.id === sec)!;
   const Body = BODY[sec];
-  const [q, setQ] = useState(""), box = useRef<HTMLInputElement>(null), nav = useRef<HTMLElement>(null), searching = q.trim() !== "";
+  const [q, setQ] = useState(""), box = useRef<HTMLInputElement>(null), nav = useRef<HTMLElement>(null), wrapRef = useRef<HTMLDivElement>(null), searching = q.trim() !== "";
   useEffect(() => { void loadControl(); guardUnload(); }, []);
   // 旧节 id（应用里别处还写着 item=run / usage 之类；首屏的旧地址 legacy-route.ts 已经换过）/ 认不得的 id：地址就地换成实际显示的那一节，不新增历史
   useEffect(() => {
@@ -142,8 +151,9 @@ export function SettingsPage() {
   }, []);
   const go = (id: SettingsSection, f?: string) => { setQ(""); navigate({ item: id, field: f ?? null }); };
   const n = draft.value.size;
+  const setW = effectivePaneWidth("settingsNav");
   return (
-    <div class="nx-set">
+    <div ref={wrapRef} class="nx-set" style={`--nx-set-nav-w:${setW}px`}>
       <nav ref={nav} class="nx-set-nav" aria-label={t("设置分节")}>
         <div class="nx-set-search" role="search">
           <input ref={box} class="nx-set-search-in" type="search" value={q} placeholder={t("搜索设置")} aria-label={t("搜索设置项")} aria-keyshortcuts="/ Meta+F"
@@ -163,6 +173,15 @@ export function SettingsPage() {
           </div>
         ))}
       </nav>
+      <SplitHandle
+        pane="settingsNav"
+        side="left"
+        label={t("调整设置目录宽度")}
+        value={setW}
+        cssVar="--nx-set-nav-w"
+        targetRef={wrapRef}
+        className="nx-split-hide-760"
+      />
       <main class="nx-set-main" aria-labelledby="nx-set-title">
         <header class="nx-set-head">
           {searching ? <><h1 id="nx-set-title">{t("搜索结果")}</h1><p class="nx-dim">{t("在全部分节里找「{0}」；Esc 清空回到「{1}」", q.trim(), t(meta.label))}</p></>

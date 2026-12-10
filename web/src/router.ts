@@ -2,12 +2,12 @@
 // W10（DESIGN §8 回退一条链）：「来处」记在 history.state（route.ts Whence）——每条历史各自带着「我是从哪进来的、进来后又 push 了几条」，
 // 浏览器前进后退、刷新都还原；goBack = history.go(-depth)，Esc / 头部「‹」/ 浏览器后退落到同一处。
 import { signal } from "@preact/signals";
-import { fromList, mergeRoute, nextWhence, parseRoute, readWhence, routeToSearch, sameRoute, type Route, type Whence } from "./route.ts";
+import { fromList, mergeRoute, nextWhence, parseRoute, readWhence, routeToPathname, routeToSearch, routeToUrl, sameRoute, type Route, type Whence } from "./route.ts";
 import { isPhone } from "./viewport.ts";
 
 export * from "./route.ts";
 
-export const route = signal<Route>(parseRoute(location.search));
+export const route = signal<Route>(parseRoute(location.search, location.pathname));
 /** 当前这条历史的来处（没有 = 刷新 / 直接打开 / 列表里点的） */
 export const whence = signal<Whence | null>(null);
 
@@ -17,8 +17,9 @@ export const whence = signal<Whence | null>(null);
 export function navigate(next: Partial<Route>, opts: { replace?: boolean; via?: string; fresh?: boolean } = {}) {
   const cur = route.value;
   const normalized = mergeRoute(cur, next);
-  if (sameRoute(normalized, cur)) return;
-  const url = location.pathname + routeToSearch(normalized);
+  const url = routeToUrl(normalized, location.pathname);
+  const curUrl = location.pathname + location.search;
+  if (sameRoute(normalized, cur) && url === curUrl) return;
   const w = opts.fresh ? null : nextWhence(cur, normalized, whence.value, !!opts.replace, opts.via);
   if (opts.replace) history.replaceState(w, "", url);
   else history.pushState(w, "", url);
@@ -55,6 +56,32 @@ export function closeCalendarDetail(): boolean {
   return true;
 }
 
+/** 直接按站内相对路径跳转（/?tab=... 或 ?tab=...）：供页内通知、浏览器 Notification 与 macOS 原生通知点击回调复用。
+ *  若已在同一路由，仍派发 nx-route-refocus 事件让目标会话/事卡立刻刷新并定位。 */
+export function navigateToPath(path: string, opts: { replace?: boolean; via?: string; fresh?: boolean } = {}): boolean {
+  const raw = String(path || "").trim();
+  if (!raw) return false;
+  const qIdx = raw.indexOf("?");
+  const rawPathname = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const search = qIdx >= 0 ? raw.slice(qIdx) : "";
+  const normPathname = rawPathname.replace(/\/+$/, "") || "/";
+  if (!search && normPathname !== "/library" && normPathname !== "/notes") return false;
+  const next = parseRoute(search, rawPathname || "/");
+  const cur = route.value;
+  const url = routeToUrl(next, location.pathname);
+  if (sameRoute(next, cur) && url === location.pathname + location.search) {
+    dispatchEvent(new CustomEvent("nx-route-refocus", { detail: next }));
+    return true;
+  }
+  const w = opts.fresh ? null : nextWhence(cur, next, whence.value, !!opts.replace, opts.via);
+  if (opts.replace) history.replaceState(w, "", url);
+  else history.pushState(w, "", url);
+  whence.value = w;
+  route.value = next;
+  dispatchEvent(new CustomEvent("nx-route-refocus", { detail: next }));
+  return true;
+}
+
 const onPop = (e: PopStateEvent) => { whence.value = readWhence(e.state); syncLocation(); };
 let popTarget: { removeEventListener: typeof removeEventListener } | null = null;
 
@@ -67,13 +94,19 @@ function init() {
   syncLocation();
   addEventListener("popstate", onPop);
   popTarget = { removeEventListener };
+  if (typeof window !== "undefined") {
+    (window as unknown as { __ownwardNavigate?: (path: string) => boolean }).__ownwardNavigate = (path: string) => navigateToPath(path);
+  }
 }
 
 function syncLocation() {
-  route.value = parseRoute(location.search);
+  route.value = parseRoute(location.search, location.pathname);
   // 规范化只改地址不改 state：刷新回来 history.state 里的来处要留着
+  const expectedPath = routeToPathname(route.value, location.pathname);
   const search = routeToSearch(route.value);
-  if (location.search !== search) history.replaceState(history.state, "", location.pathname + search);
+  if (location.pathname !== expectedPath || location.search !== search) {
+    history.replaceState(history.state, "", expectedPath + search);
+  }
 }
 init();
 export const resetRouteForTests = init;

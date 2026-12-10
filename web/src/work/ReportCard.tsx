@@ -3,7 +3,7 @@
 // 正文和下面对话里那条回复是同一段话时，卡里只放第一段 +「看完整答复 ↓」，全文只在对话里留一份（W17，2026-11-06 用户定）。
 import { useEffect, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
-import { segmentEdits } from "../conversation/split.ts";
+import { matchSegmentTurnEnd, segmentEdits } from "../conversation/split.ts";
 import { latestErrors, type ConvModel } from "../conversation/view-model.ts";
 import { parseStatLine } from "../conversation/diff.ts";
 import { t } from "../i18n.ts";
@@ -19,7 +19,7 @@ import { Md } from "./bits.tsx";
 import { allVerifications, duplicateReplyIndex, leadOf, outcomeOf, prMetric, testMetric, type Metric } from "./card-model.ts";
 import { focusComposer } from "./Composer.tsx";
 import { loadRepo, repoOf } from "./repo-state.ts";
-import { segLimit } from "../state/session.ts";
+import { refreshSession, segLimit, session } from "../state/session.ts";
 
 /** 汇报正文：服务端整理的 report / 最终答复 > 线程的回答 > 看板上的结论一句 */
 function bodyOf(item: WorkItem, data: WorkItemDetailResponse | null): string {
@@ -49,8 +49,9 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
     setDeliverBusy(true);
     const res = await deliverTaskApi(sessionId, action);
     setDeliverBusy(false);
-    if (!res.ok) { toast(res.msg, "bad"); return; }
+    if (!res.ok) { toast(res.msg, "bad"); refreshSession(); return; }
     toast(res.msg || t("已启动交付"), "info");
+    refreshSession();
     void fetchTaskDeliveryInfo(sessionId).then((r) => { if (r?.ok && r.capability) setDeliverInfo(r); }).catch(() => {});
     void loadRepo(sessionId, true);
     void refreshWork();
@@ -72,7 +73,18 @@ export function ReportCard({ item, data, model, sessionId }: { item: WorkItem; d
   const short = dup >= 0 ? leadOf(body) : null;
   const toReply = () => document.querySelector(`.nx-msg[data-mi="${dup + (model?.base || 0)}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" });
   const vs = allVerifications(model);
-  const outcome = outcomeOf({ status: task?.status, exitCode: task?.exitCode, hasConclusion: !!body, latestErrors: model ? latestErrors(model) : 0 }, t);
+  const dev = session.value?.id === sessionId ? session.value.dev : null;
+  const lastSeg = model?.segs.length ? model.segs[model.segs.length - 1] : null;
+  const lastTurnEnd = model && lastSeg ? matchSegmentTurnEnd(model.msgs, model.segs, model.segs.length - 1, dev?.turnEnds) : null;
+  const outcome = outcomeOf({
+    status: task?.status,
+    exitCode: task?.exitCode,
+    hasConclusion: !!body,
+    latestErrors: model ? latestErrors(model) : 0,
+    turnEndType: lastTurnEnd?.type ?? null,
+    systemErrors: lastSeg?.systemErrors,
+    failedVerifies: vs.filter((v) => v.ok === false).length,
+  }, t);
   const rounds = model?.segs.length || 0;
   const dur = task?.startedAt ? durationText((Date.parse(task.endedAt || "") || item.lastAt || 0) - Date.parse(task.startedAt), t) : "";
   const gates = vs.filter((v) => /verify|预发布|stag(e|ing)/i.test(`${v.label} ${v.scope}`));

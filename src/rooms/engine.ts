@@ -79,6 +79,13 @@ export interface RoomEngineDeps {
   gitHead: (cwd: string, baseSha?: string) => Promise<{ branch: string; sha: string; baseSha?: string; aheadCount?: number; dirty: number; diffStat: string; changedFiles: string[] } | null>;
   repoStatus: (taskId: string) => Promise<RepoStatus | null>;
   recordNotice: typeof recordNotice;
+  notifyRoom?: (input: {
+    roomId: string;
+    taskId?: string;
+    level: "act" | "fyi";
+    key: string;
+    text: string;
+  }) => void;
   log: (msg: string) => void;
 }
 
@@ -161,6 +168,20 @@ const realDeps: RoomEngineDeps = {
     try { return await repoStatus(taskId); } catch { return null; }
   },
   recordNotice,
+  notifyRoom: ({ roomId, taskId, level, key, text }) => {
+    if (process.env.NODE_ENV === "test") return;
+    const route = `/?tab=work&item=${encodeURIComponent(`room:${roomId}`)}`;
+    void import("../notify.ts")
+      .then((m) => m.notify(text, {
+        source: "room",
+        level,
+        key,
+        roomId,
+        ...(taskId ? { taskId } : {}),
+        route,
+      }))
+      .catch((e) => log(`room notify [${roomId}]: ${e instanceof Error ? e.message : e}`));
+  },
   log,
 };
 
@@ -605,6 +626,11 @@ export async function ingestRoomEvent(roomId: string, inbound: RoomInboundEvent)
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
   const text = (inbound.text || "").trim();
   if (!text) throw new Error("消息内容不能为空");
+  if (room.archived) {
+    room = updateRoom(room.id, (r) => { delete r.archived; delete r.archivedAt; }, deps.dataRoot);
+    const { syncMainCardsForTasks, taskIdsOfRoom } = await import("../archive-sync.ts");
+    await syncMainCardsForTasks(taskIdsOfRoom(room), false, deps.dataRoot).catch(() => {});
+  }
 
   const resolved = resolveHumanMentionTarget(room, text, {
     targetSeat: inbound.targetSeat,
@@ -763,6 +789,11 @@ export async function handoffRole(
   if (!room) throw new Error(`找不到协作室 ${roomId}`);
   const summary = input.summary.trim();
   if (!summary) throw new Error("handoff 需要非空的 summary");
+  if (room.archived) {
+    room = updateRoom(room.id, (r) => { delete r.archived; delete r.archivedAt; }, deps.dataRoot);
+    const { syncMainCardsForTasks, taskIdsOfRoom } = await import("../archive-sync.ts");
+    await syncMainCardsForTasks(taskIdsOfRoom(room), false, deps.dataRoot).catch(() => {});
+  }
 
   const fromP = callerTaskId ? room.participants.find((p) => p.taskId === callerTaskId) : undefined;
   if (callerTaskId && !fromP) throw new Error(`当前任务 ${callerTaskId} 不是协作室 ${roomId} 的成员`);
@@ -865,6 +896,15 @@ export async function handoffRole(
       emitRoomEvent({ type: "timeline", roomId: room.id, event: haltEv });
       const anchor = callerTaskId || room.activeTaskId || room.participants.find((p) => p.taskId)?.taskId || room.id;
       openRoomHaltCard(room.id, anchor, reason);
+      if (deps.dataRoot === DATA) {
+        deps.notifyRoom?.({
+          roomId: room.id,
+          taskId: callerTaskId || room.activeTaskId || undefined,
+          level: "act",
+          key: `room-halt:${room.id}:${room.budget.autoHops}`,
+          text: `⚠️ 协作室已熔断 · ${room.title}\n${reason.slice(0, 180)}`,
+        });
+      }
       return { room: haltedRoom, halted: true, msg: reason };
     }
   }
@@ -1002,6 +1042,15 @@ export async function requestRoomDecision(
     meta: { taskId: callerTaskId, actionId },
   }, deps.dataRoot);
   emitRoomEvent({ type: "delivery_card", roomId: room.id, event: ev, stage: nextRoom.stage, status: nextRoom.status });
+  if (deps.dataRoot === DATA && input.kind !== "deliver_branch") {
+    deps.notifyRoom?.({
+      roomId: room.id,
+      taskId: callerTaskId,
+      level: "fyi",
+      key: `room-decision:${actionId}`,
+      text: `🗳 协作室待拍板 · ${room.title}\n${input.summary.slice(0, 180)}`,
+    });
+  }
   return { room: nextRoom, actionId };
 }
 
@@ -1063,8 +1112,9 @@ export async function handleRoomDecisionChoice(
 export function updateRoomSettings(
   roomId: string,
   patch: { autoShipAfterQa?: boolean; archived?: boolean; status?: Room["status"]; addRoleId?: string; addSeat?: RoomSeat; ensureQa?: boolean },
+  dataRoot = deps.dataRoot,
 ): Room {
-  const cur = getRoom(roomId, deps.dataRoot);
+  const cur = getRoom(roomId, dataRoot);
   if (!cur) throw new Error(`找不到协作室 ${roomId}`);
   const cap = detectRepoDeliveryCapability(cur.repoDir);
 
@@ -1079,6 +1129,12 @@ export function updateRoomSettings(
     }
     if (!ensuredQaRole) throw new Error(`初始化 QA 角色 ${qaId} 后未找到该角色`);
   }
+
+  const archiveOnly = patch.archived !== undefined
+    && patch.autoShipAfterQa === undefined
+    && patch.status === undefined
+    && !patch.addRoleId
+    && !patch.ensureQa;
 
   const next = updateRoom(roomId, (r) => {
     if (ensuredQaRole && !r.participants.some((p) => p.seat === "qa" || p.roleId === ensuredQaRole!.id)) {
@@ -1116,7 +1172,15 @@ export function updateRoomSettings(
       }
       r.autoShipAfterQa = patch.autoShipAfterQa;
     }
-    if (patch.archived !== undefined) r.archived = patch.archived;
+    if (patch.archived !== undefined) {
+      if (patch.archived) {
+        r.archived = true;
+        r.archivedAt = new Date().toISOString();
+      } else {
+        delete r.archived;
+        delete r.archivedAt;
+      }
+    }
     if (patch.status && ["open", "paused", "done", "waiting_human"].includes(patch.status)) {
       r.status = patch.status;
       if (patch.status === "done") {
@@ -1126,18 +1190,24 @@ export function updateRoomSettings(
         r.stage = r.participants.some((p) => p.seat === "dev") ? "dev" : "spec";
       }
     }
-  }, deps.dataRoot);
+  }, dataRoot, { preserveUpdatedAt: archiveOnly });
   if (ensuredQaRole) {
     const ev = appendTimeline(next.id, {
       type: "status_change",
       actor: { kind: "system", name: "协作室" },
       text: `已补齐独立验收席位：${ensuredQaRole.name}（只读）。`,
       meta: { toSeat: "qa", toRoleId: ensuredQaRole.id, toRoleName: ensuredQaRole.name },
-    }, deps.dataRoot);
+    }, dataRoot);
     emitRoomEvent({ type: "timeline", roomId: next.id, event: ev });
   }
   emitRoomEvent({ type: "status", roomId: next.id, stage: next.stage, status: next.status });
   return next;
+}
+
+/** 统一协作室归档/恢复入口（保留原 updatedAt，不误触发未读与时间跳变） */
+export function setRoomArchived(roomId: string, archived: boolean, dataRoot = deps.dataRoot): Room | null {
+  if (!getRoom(roomId, dataRoot)) return null;
+  return updateRoomSettings(roomId, { archived }, dataRoot);
 }
 
 const MAX_TIMELINE_REPORT = 4000;
@@ -1251,6 +1321,15 @@ export async function sweepRoomTurns(): Promise<number> {
         }
       }, deps.dataRoot);
       emitRoomEvent({ type: "status", roomId: updated.id, stage: updated.stage, status: updated.status });
+      if (deps.dataRoot === DATA && updated.status === "waiting_human") {
+        deps.notifyRoom?.({
+          roomId: updated.id,
+          taskId: seat.taskId,
+          level: ok ? "fyi" : "act",
+          key: `room-turn:${updated.id}:${cmd.commandId}`,
+          text: `${ok ? "💬" : "⚠️"} 协作室 · ${updated.title}（${seat.roleName}）\n${(report || (ok ? "本轮已完成，等待你的指示。" : "本轮执行异常结束")).slice(0, 180)}`,
+        });
+      }
     }
   }
   return touched;

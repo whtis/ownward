@@ -11,7 +11,8 @@ import { notify } from "./notify.ts";
 import { CrashGuard } from "./crash-guard.ts";
 import { broadcastInbox, startServer } from "./server.ts";
 import { runTriage } from "./triage.ts";
-import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, updateState } from "./util.ts";
+import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, updateState, workbenchUrl } from "./util.ts";
+import { roomRoute, taskRoute } from "./notify-target.ts";
 import { ensureCompatibleSchema } from "./storage/schema.ts";
 import { recoverClaims } from "./spool.ts";
 import { reconcileLegacySessionsLogged } from "./sessions/reconcile-log.ts";
@@ -130,7 +131,7 @@ export async function requireRunnerStartupGate(
       client = new RunnerClient(dataRoot, 1_000);
       const reply = await client.request("ping", {});
       const health = parseRunnerHealth({ ok: true, ...reply.body }, {
-        expectedBuild: options.expectedBuild ?? process.env.OWNWARD_BUILD_IDENTITY,
+        expectedBuild: options.expectedBuild ?? (process.env.OWNWARD_RUNNER_BUILD_IDENTITY || process.env.OWNWARD_BUILD_IDENTITY),
         requiredProviders: options.requiredProviders ?? ["claude", "codex"],
       });
       if (health.draining) throw new Error("Runner draining");
@@ -251,7 +252,8 @@ async function main() {
             level: "act",
             key: `mcp-oauth-expired:${app.id}`,
             context: [app.lastError || "远程 MCP 访问令牌已过期"],
-            link: `${base.replace(/\/+$/, "")}/?tab=portfolio`,
+            route: "/?tab=plugins&item=portfolio",
+            link: `${base.replace(/\/+$/, "")}/?tab=plugins&item=portfolio`,
           });
         }
       } catch (e) {
@@ -275,9 +277,58 @@ async function main() {
       (await import("./kernel/sessions/service.ts")).onRunnerApprovalRequested((root) => { if (root === DATA) m.kickRunnerApprovalSweep(root); });
     }).catch((e) => log(`approval sweep disabled: ${e instanceof Error ? e.name : "unknown"}`));
   }
+  // 终态即时收尾（单飞串行，避免终态事件与定时 watchSec 竞态，消除 shift_history 已 ok 但 tasks.json 滞留 running 的 60s 窗口）
+  let reapKickRunning = false, reapKickDirty = false;
+  const kickReap = () => {
+    if (reapKickRunning) { reapKickDirty = true; return; }
+    reapKickRunning = true;
+    void (async () => {
+      try {
+        do {
+          reapKickDirty = false;
+          const reapOne = async (t: ReturnType<typeof reapExited>[number]): Promise<void> => {
+            if (t.kind === "org-main" || t.kind === "role-main") return;
+            try {
+              const { writeFlightRecord } = await import("./flight-record.ts");
+              await writeFlightRecord(t);
+            } catch (e) { log(`flight-record [${t.id}] failed: ${e}`); }
+
+            const { announceTaskEnd, taskEndLabel } = await import("./task-end-notice.ts");
+            const targetRoute = t.roomId ? roomRoute(t.roomId) : taskRoute(t.id);
+            const targetUrl = t.roomId ? workbenchUrl(targetRoute) : taskLink(t.id);
+            const targetMeta = { taskId: t.id, ...(t.roomId ? { roomId: t.roomId } : {}), route: targetRoute, link: targetUrl };
+            await announceTaskEnd(t, (ok) => notify(taskEndLabel(t, ok), ok
+              ? { source: "dispatch", level: "fyi", key: `task-end:${t.id}`, ...targetMeta }
+              : {
+                source: "dispatch", level: "act", key: `task-fail:${t.id}`, ...targetMeta,
+                context: [`项目：${t.project}`, `任务：${t.task.split("\n")[0].slice(0, 60)}`, `退出码 ${t.exitCode}${t.branch ? `，分支 ${t.branch}` : ""}`],
+                actions: [{ text: t.roomId ? "打开协作室" : "打开任务", url: targetUrl, primary: true }],
+              }), updateTask, { log });
+
+            if (applyTaskOutcome(t) === "interrupted") {
+              await notify(taskInterruptLabel(t), { source: "dispatch", level: "fyi", key: `task-end:${t.id}`, ...targetMeta }).catch((e) => log(`task-end [${t.id}] 中断播报失败：${e}`));
+            }
+            if (staging) return;
+            try {
+              const note = await harvestTask(t);
+              if (note) updateTask(t.id, { harvested: true, harvestedAt: new Date().toISOString() });
+            } catch (e) { log(`auto-harvest [${t.id}] failed: ${e}`); }
+          };
+          const finished = reapExited();
+          if (finished.length) {
+            void import("./work-items.ts").then((m) => m.notifyWorkChanged("reap")).catch(() => {});
+          }
+          for (const t of finished) {
+            try { await reapOne(t); } catch (e) { log(`reap [${t.id}] 收尾失败：${e instanceof Error ? e.message : e}`); }
+          }
+        } while (reapKickDirty);
+      } finally { reapKickRunning = false; }
+    })();
+  };
+
   if (sessionMode !== "off") {
-    // 任务 turn 到达终态立即保序唤醒：先让 sweepAgentLedger 把 outcome 落进台账，再让 sweepAssistantReports 投影回主对话；
-    // 10s 定时巡检照常保留作重启/遗漏兜底。
+    // 任务 turn 到达终态立即保序唤醒：同步收敛 tasks.json，并让 sweepAgentLedger 把 outcome 落进台账，再让 sweepAssistantReports 投影回主对话；
+    // 10s / watchSec 定时巡检照常保留作重启/遗漏兜底。
     let reportKickRunning = false, reportKickDirty = false;
     const kickReports = () => {
       if (reportKickRunning) { reportKickDirty = true; return; }
@@ -294,7 +345,13 @@ async function main() {
       })();
     };
     void import("./kernel/sessions/service.ts").then((m) => {
-      m.onRunnerTurnTerminal((root) => { if (root === DATA) kickReports(); });
+      m.onRunnerTurnTerminal((root) => {
+        if (root !== DATA) return;
+        kickReap(); kickReports();
+        void Promise.all([import("./delivery-actions.ts"), import("./work-items.ts")]).then(([d, { notifyWorkChanged }]) => {
+          if (d.reconcileDeliveryJobs(DATA, { startup: false })) notifyWorkChanged("room");
+        }).catch(() => {});
+      });
     }).catch((e) => log(`turn terminal hook: ${e}`));
     void import("./rooms/engine.ts").then(async (m) => {
       const { notifyWorkChanged } = await import("./work-items.ts");
@@ -317,7 +374,7 @@ async function main() {
       }
     }).catch((e) => log(`delivery reconcile: ${e}`));
     void import("./rooms/engine.ts").then(() => sweepDelivery(true)).catch(() => sweepDelivery(true));
-    setInterval(() => sweepDelivery(false), 10_000);
+    setInterval(() => sweepDelivery(false), 4_000);
   }
   if (cfg.assistant?.lark?.enabled === true) {
     void import("./assistant.ts").then(async (m) => {
@@ -326,7 +383,10 @@ async function main() {
     }).catch((e) => log(`assistant recover: ${e}`));
   }
   if (sessionMode !== "off" && !staging) {
-    void import("./shift/service.ts").then((m) => m.shiftService().start()).catch((e) => log(`shift service start failed: ${e}`));
+    void import("./shift/service.ts").then((m) => {
+      m.shiftService().setOnSettled(() => kickReap());
+      m.shiftService().start();
+    }).catch((e) => log(`shift service start failed: ${e}`));
   }
   if (sessionMode !== "off") setInterval(() => { import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`)); }, 10_000);
   if (sessionMode !== "off") setInterval(() => { import("./pr-watch-runner.ts").then((m) => m.sweepPrWatch()).catch((e) => log(`pr watch sweep: ${e}`)); }, 180_000);
@@ -369,37 +429,7 @@ async function main() {
     if (!staging) { setTimeout(sweep, 120_000); setInterval(sweep, 86_400_000); }
   }
 
-  setInterval(async () => {
-    const reapOne = async (t: ReturnType<typeof reapExited>[number]): Promise<void> => {
-      if (t.kind === "org-main" || t.kind === "role-main") return;
-      try {
-        const { writeFlightRecord } = await import("./flight-record.ts");
-        await writeFlightRecord(t);
-      } catch (e) { log(`flight-record [${t.id}] failed: ${e}`); }
-
-      const { announceTaskEnd, taskEndLabel } = await import("./task-end-notice.ts");
-      await announceTaskEnd(t, (ok) => notify(taskEndLabel(t, ok), ok
-        ? { source: "dispatch", level: "fyi", key: `task-end:${t.id}` }
-        : {
-          source: "dispatch", level: "act", key: `task-fail:${t.id}`,
-          context: [`项目：${t.project}`, `任务：${t.task.split("\n")[0].slice(0, 60)}`, `退出码 ${t.exitCode}${t.branch ? `，分支 ${t.branch}` : ""}`],
-          actions: [{ text: "打开任务", url: taskLink(t.id), primary: true }],
-        }), updateTask, { log });
-
-      if (applyTaskOutcome(t) === "interrupted") {
-        await notify(taskInterruptLabel(t), { source: "dispatch", level: "fyi", key: `task-end:${t.id}` }).catch((e) => log(`task-end [${t.id}] 中断播报失败：${e}`));
-      }
-      if (staging) return;
-      try {
-        const note = await harvestTask(t);
-        if (note) updateTask(t.id, { harvested: true, harvestedAt: new Date().toISOString() });
-      } catch (e) { log(`auto-harvest [${t.id}] failed: ${e}`); }
-    };
-    const finished = reapExited();
-    for (const t of finished) {
-      try { await reapOne(t); } catch (e) { log(`reap [${t.id}] 收尾失败：${e instanceof Error ? e.message : e}`); }
-    }
-  }, (cfg.dispatch?.watchSec || 60) * 1000);
+  setInterval(kickReap, (cfg.dispatch?.watchSec || 60) * 1000);
 
   setTimeout(() => { import("./session-index.ts").then((m) => m.sweepSessionIndex({ roots: cfg.architecture?.allowedRoots ?? [] })).catch((e) => log(`session index: ${e}`)); }, 15_000);
   setInterval(() => { import("./session-index.ts").then((m) => m.sweepSessionIndex({ maxAgeMs: 4_000, roots: cfg.architecture?.allowedRoots ?? [] })).catch((e) => log(`session index: ${e}`)); }, 5_000);

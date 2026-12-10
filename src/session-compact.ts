@@ -7,19 +7,27 @@ import { loadTasks, updateTask, type WorkTask } from "./dispatch.ts";
 import { appendCompactEvent } from "./insights/mcp-log.ts";
 
 export interface CompactConf { enabled: boolean; atTokens: number }
+/** 主会话只做路由与派发，上下文过重会让每轮推理明显变慢（实测 160k+ 叠 xhigh 耗时数分钟）；
+ *  因此主会话在全局阈值基础上收紧到最多 10 万 tokens 就空闲压缩（仍尊重 compactAtTokens=0 禁用或更小配置）。 */
+export const ORG_MAIN_COMPACT_AT_TOKENS = 100_000;
 export function compactConfig(raw: any): CompactConf {
   const n = Number(raw?.compactAtTokens);
   return { enabled: raw?.autoCompact !== false, atTokens: Number.isFinite(n) && n >= 0 ? n : 200_000 };
 }
+export function compactThresholdFor(t: Pick<WorkTask, "kind">, conf: CompactConf): number {
+  if (!conf.enabled || conf.atTokens <= 0) return 0;
+  return t.kind === "org-main" ? Math.min(conf.atTokens, ORG_MAIN_COMPACT_AT_TOKENS) : conf.atTokens;
+}
 const AGAIN_AFTER_MS = 15 * 60_000;
 export interface CompactState { turn?: string; queued?: unknown[]; pending?: unknown[]; ctxTokens?: number; control?: string; providerId?: string; commands?: string[] }
 /** 纯判定：这一刻该不该压 */
-export function shouldCompact(s: CompactState, t: Pick<WorkTask, "lastCompactAt" | "lastCompactCtx">, conf: CompactConf, now = Date.now()): boolean {
-  if (!conf.enabled || conf.atTokens <= 0) return false;
+export function shouldCompact(s: CompactState, t: Pick<WorkTask, "lastCompactAt" | "lastCompactCtx" | "kind">, conf: CompactConf, now = Date.now()): boolean {
+  const threshold = compactThresholdFor(t, conf);
+  if (threshold <= 0) return false;
   if ((s.control ?? "ownward") !== "ownward" || s.turn === "running" || (s.queued ?? []).length || (s.pending ?? []).length) return false;
   // agy 会话只在已宣告支持 compact 斜杠命令时才自动发 /compact
   if (s.providerId === "agy" && (!Array.isArray(s.commands) || !s.commands.includes("compact"))) return false;
-  if ((s.ctxTokens ?? 0) < conf.atTokens) return false;
+  if ((s.ctxTokens ?? 0) < threshold) return false;
   // 压完之后上下文数字不会马上变：/compact 那一轮不报新的用量，要等下一轮真对话才刷新（2026-11-03 实测）。
   // 数字还是压的时候那个 = 这之后没有新对话，不再压；不然空闲会话每 15 分钟就白压一次。
   // 容差：只跳过 [lastCompactCtx, lastCompactCtx×1.05] 这一段——agy 的 /compact 那一轮会再报一次压缩前的占用
@@ -68,7 +76,7 @@ export async function sweepCompaction(io?: { state(t: WorkTask): Promise<Compact
         updateTask(t.id, { lastCompactCtx: s.ctxTokens });
         appendCompactEvent({ at: new Date(now).toISOString(), taskId: t.id, ctxTokens: s.ctxTokens ?? 0, source: "auto" });
         n++;
-        log(`compact [${t.id}] 上下文 ${s.ctxTokens} ≥ ${conf.atTokens}，已发 /compact`);
+        log(`compact [${t.id}] 上下文 ${s.ctxTokens} ≥ ${compactThresholdFor(t, conf)}，已发 /compact`);
       }
       catch (e) { log(`compact [${t.id}] 没发出去：${e instanceof Error ? e.message : e}`); }
     }

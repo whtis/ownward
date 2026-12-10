@@ -1,6 +1,7 @@
 // fix2 工作区的几块界面：行 / 头部的「…」菜单（破坏性项页内确认，不用 confirm()）、抽屉任务页的补充操作、审批页的 Codex 沙箱开关。
 // 动作本身在 task-actions.ts；这里只管画与确认。通用的「…」菜单与页内确认在 ../MoreMenu.tsx（壳也用，随 main.js）。
 import { useEffect, useState } from "preact/hooks";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
 import { nextRoleTab } from "../role-workspace/store.ts";
@@ -9,7 +10,7 @@ import { safeUrl } from "../conversation/md.ts";
 import { DirPicker } from "../new/DirPicker.tsx";
 import type { ApprovalMode, DevMessages, WorkItem } from "../types.ts";
 import { MODES, modeAvailability } from "./decision-model.ts";
-import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome } from "./task-actions.ts";
+import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome, type PinnedKind } from "./task-actions.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { Entries, MoreMenu, type MenuEntry } from "../MoreMenu.tsx";
 
@@ -22,12 +23,21 @@ export function taskEntries(id: string): MenuEntry[] {
     out.push({ key: "adopt", label: "接管到引擎", run: () => adoptTerminal(id),
       confirm: "把这个 terminal 任务的 Claude 会话接管到引擎续聊？Terminal 里还开着会被拒绝（避免两端同时驱动），接管后原任务标为结束。" });
   }
-  if (f?.flightState === "written") out.push({ key: "flight", label: "飞行记录", run: () => openFlight(id) });
+  if (f?.flightState === "written" && !isRemoteSession()) out.push({ key: "flight", label: "飞行记录", run: () => openFlight(id) });
   return out;
 }
 
-export const pinEntry = (p: { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string }): MenuEntry =>
+export const pinEntry = (p: { kind: PinnedKind; ref: string; project?: string; title?: string; cwd?: string }): MenuEntry =>
   ({ key: "pin", label: isPinned(p.kind, p.ref) ? "取消置顶" : "置顶", run: () => togglePin(p) });
+
+/** 1.5px 线性图钉 SVG（替代 emoji，遵循 DESIGN.md §13） */
+export function PinIcon({ class: cls, filled = false }: { class?: string; filled?: boolean }) {
+  return (
+    <svg class={cls} viewBox="0 0 16 16" data-filled={filled ? "true" : undefined} aria-hidden="true">
+      <path d="M9.6 2.4 13.6 6.4 12.5 7.5l-.8-.2-2.5 2.5.4 2-1 1-2.4-2.4-3.3 3.3-.6-.6 3.3-3.3-2.4-2.4 1-1 2 .4 2.5-2.5-.2-.8Z" />
+    </svg>
+  );
+}
 
 /** 一件事的头部「…」：置顶 + 角色记忆与配置 + terminal 收尾 / 接管 + 飞行记录 */
 export function ItemMenu({ item, sessionId, roleId }: { item: WorkItem; sessionId: string; roleId?: string }) {
@@ -41,7 +51,7 @@ export function ItemMenu({ item, sessionId, roleId }: { item: WorkItem; sessionI
   return <MoreMenu entries={entries} />;
 }
 
-export const PinMark = () => <span class="nx-pin" title={t("已置顶")} aria-label={t("已置顶")}>📌</span>;
+export const PinMark = () => <span class="nx-pin" title={t("已置顶")} aria-label={t("已置顶")}><PinIcon class="nx-pin-ic" filled /></span>;
 
 /** 抽屉任务页的补充：追加可写目录、PR 订阅（退订）、terminal 收尾 / 接管、飞行记录 */
 export function TaskExtras({ dev, sessionId }: { dev: DevMessages & { threads?: DevThreadsView }; sessionId: string }) {

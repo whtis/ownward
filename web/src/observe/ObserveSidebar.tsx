@@ -1,12 +1,32 @@
+import { useEffect } from "preact/hooks";
+import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { tasks } from "../state.ts";
+import { loadListAux, pinKey, pinned } from "../work/task-actions.ts";
 import { observeRows } from "./all-model.ts";
 import { ConversationRow } from "./ConversationRow.tsx";
 import { ccSessions, ccSessionsError, refreshCcSessions, useCcSessions } from "./store.ts";
 
 export function ObserveSidebar({ selected, onOpen, visible, roleId }: { selected: string | null; onOpen: (id: string) => void; visible: boolean; roleId?: string }) {
   const sessions = ccSessions.value, error = ccSessionsError.value;
-  const rows = observeRows(roleId ? (sessions || []).filter((s) => s.roleId === roleId) : sessions || [], tasks.value);
+  useEffect(() => { afterFirstScreen(() => void loadListAux()); }, []);
+  const pinRank = new Map<string, number>();
+  for (const p of pinned.value) {
+    if (p.kind !== "cc") continue;
+    const k = pinKey("cc", p.ref);
+    if (!pinRank.has(k) || p.pinnedAt > pinRank.get(k)!) pinRank.set(k, p.pinnedAt);
+  }
+  const baseRows = observeRows(roleId ? (sessions || []).filter((s) => s.roleId === roleId) : sessions || [], tasks.value);
+  const rows = pinRank.size === 0
+    ? baseRows
+    : [...baseRows].sort((a, b) => {
+        const pa = pinRank.get(pinKey("cc", a.key.slice(3))) ?? -1;
+        const pb = pinRank.get(pinKey("cc", b.key.slice(3))) ?? -1;
+        if (pa >= 0 && pb >= 0) return pb - pa;
+        if (pa >= 0) return -1;
+        if (pb >= 0) return 1;
+        return 0;
+      });
   useCcSessions(visible);
 
   return <>

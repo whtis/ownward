@@ -77,7 +77,7 @@ describe("需要你的老化（W8 A2；判列在服务端，这里只认 failed 
     expect(unseenDone(g.find((x) => x.key === "review")!)).toEqual(["c"]);
     expect(needsYouCount([old, ask])).toBe(0);
   });
-  test("PR：needs-you 列 = 7 天内；aged=pr 没看过 =「PR」组（默认收起、空了不画、⑂ tertiary，不算需要你）；点过不再提醒 = 已完成", () => {
+  test("PR：全量不计入需要你件数；aged=pr 没看过 =「PR」组（默认收起、空了不画、⑂ tertiary）；点过不再提醒 = 已完成", () => {
     const fresh = item("pr:o/r#1", "needs-you", { kind: "pr", reason: "我的 PR：有冲突", lastAt: 9000 });
     const stale = item("pr:o/r#2", "done", { kind: "pr", reason: "我的 PR：有冲突", lastAt: 100, aged: "pr" });
     const stale2 = item("pr:o/r#3", "done", { kind: "pr", reason: "请你 Review · DeeWooo", lastAt: 200, aged: "pr" });
@@ -88,7 +88,7 @@ describe("需要你的老化（W8 A2；判列在服务端，这里只认 failed 
     ]);
     expect(glyphOf(stale)).toEqual({ glyph: "fork", tone: "tertiary" });
     expect(glyphOf(fresh)).toEqual({ glyph: "fork", tone: "attention" });
-    expect(needsYouCount([fresh, stale, stale2, gone])).toBe(1);
+    expect(needsYouCount([fresh, stale, stale2, gone])).toBe(0);
     expect(groupItems([fresh], [], F).map((x) => x.key)).toEqual(["needs-you", "running", "review", "done"]);   // 没有旧 PR：不画空的 PR 组
   });
 });
@@ -273,35 +273,54 @@ test("默认视图与输入对象：等你 / 在跑 → 对话，有结论 → �
 
 
 describe("Work sidebar", () => {
-  test("puts running first and keeps older work in an actionable bucket beside the latest dispatch", () => {
+  test("puts needs-you before running and keeps older work in an actionable bucket beside the latest dispatch", () => {
     const family = { key: "repeated", count: 2, ids: ["earlier", "latest"] };
     const running = item("earlier", "running", { family: { ...family, latest: false } });
     const done = item("latest", "done", { seen: true, family: { ...family, latest: true } });
     const groups = sidebarGroups([done, running], null);
-    expect(groups.map((g) => g.key)).toEqual(["running", "needs-you", "review", "done"]);
-    expect(groups[0]?.items.map((it) => it.id)).toEqual(["earlier"]);
+    expect(groups.map((g) => g.key)).toEqual(["needs-you", "running", "review", "done"]);
+    expect(groups[1]?.items.map((it) => it.id)).toEqual(["earlier"]);
     expect(groups[3]?.items.map((it) => it.id)).toEqual(["latest"]);
   });
   test("keeps each waiting decision in the sidebar and finds older family members by ID in the library", () => {
     const family = { key: "approval", count: 2, ids: ["older#2", "latest#1"] };
-    const older = item("older#2", "needs-you", { pending: 1, family: { ...family, latest: false } });
-    const latest = item("latest#1", "needs-you", { pending: 1, family: { ...family, latest: true } });
+    const older = item("older#2", "needs-you", { pending: 1, lastAt: 1000, family: { ...family, latest: false } });
+    const latest = item("latest#1", "needs-you", { pending: 1, lastAt: 2000, family: { ...family, latest: true } });
     const items = [latest, older];
-    expect(sidebarGroups(items, null).find((g) => g.key === "needs-you")?.items.map((it) => it.id)).toEqual(family.ids.toReversed());
+    // Tier 0 硬阻塞按等待最久升序：older#2（更早）排在 latest#1 前面
+    expect(sidebarGroups(items, null).find((g) => g.key === "needs-you")?.items.map((it) => it.id)).toEqual(["older#2", "latest#1"]);
     expect(groupByStatus(items, { ...F, query: older.id })[0]?.items.map((it) => it.id)).toEqual([older.id]);
   });
-  test("keeps a collaborator needing input separate from a running parent and mounts non-waiting children under root", () => {
+  test("keeps parent-child hierarchy intact in needs-you when a collaborator needs input and mounts all children under root", () => {
     const root = item("root", "running");
-    const collaboration = { rootTaskId: root.id, total: 2, running: 1, needsAttention: 1, reported: 0 };
-    const child = item("waiting#1", "needs-you", { collaboration });
+    const collaboration = { rootTaskId: root.id, total: 3, running: 1, needsAttention: 1, reported: 0 };
+    const child = item("waiting#1", "needs-you", { pending: 1, collaboration });
     const running = item("working#1", "running", { collaboration });
     const groups = sidebarGroups([root, child, running], null);
     expect(groups[0]?.items.map((it) => it.id)).toEqual([root.id]);
-    expect(groups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([running.id]);
-    expect(groups[1]?.items.map((it) => it.id)).toEqual([child.id]);
+    expect(groups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([child.id, running.id]);
+    expect(groups[0]?.count).toBe(1);
+    expect(groups[1]?.items).toEqual([]);
     const selectedGroups = sidebarGroups([root, child, running], running);
     expect(selectedGroups[0]?.items.map((it) => it.id)).toEqual([root.id]);
-    expect(selectedGroups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([running.id]);
+    expect(selectedGroups[0]?.childrenByRoot?.[root.id]?.map((it) => it.id)).toEqual([child.id, running.id]);
+  });
+  test("renders top pinned group with strict deduplication and nests waiting child under parent in needs-you", () => {
+    const collab = { rootTaskId: "p-root", total: 2, running: 0, needsAttention: 1, reported: 0, ownColumn: "done" as const, ownFailed: false };
+    const pRoot = item("p-root", "needs-you", { pending: 0, reason: "协作有 1 项需关注", seen: false, collaboration: collab, lastAt: 5000 });
+    const cWait = item("c-wait", "needs-you", { pending: 1, reason: "待批准", collaboration: collab, lastAt: 4000 });
+    const pinnedTask = item("pin-run", "running", { lastAt: 3000 });
+    const groups = sidebarGroups([pRoot, cWait, pinnedTask], null, [
+      { kind: "task", ref: "pin-run", title: "置顶运行中", pinnedAt: 9000 },
+      { kind: "task", ref: "old-pin", title: "3天前置顶", project: "internal", pinnedAt: 8000 },
+    ]);
+    expect(groups.map((g) => g.key)).toEqual(["pinned", "needs-you", "running", "review", "done"]);
+    expect(groups[0]?.items.map((it) => it.id)).toEqual(["pin-run", "old-pin"]);
+    expect(groups[1]?.items.map((it) => it.id)).toEqual(["p-root"]);
+    expect(groups[1]?.childrenByRoot?.["p-root"]?.map((it) => it.id)).toEqual(["c-wait"]);
+    expect(groups[1]?.count).toBe(1);
+    expect(groups[2]?.items).toEqual([]);
+    expect(groups[3]?.items).toEqual([]);
   });
   test("reveals an exact selected family member beyond the completed display cap", () => {
     const latest = item("main", "done", { seen: true, family: { key: "history", latest: true, count: 2, ids: ["main", "main#1"] } });
@@ -311,17 +330,25 @@ describe("Work sidebar", () => {
     expect(done?.items.at(-1)?.id).toBe("main#1");
     expect(done?.hidden).toBe(1);
   });
-  test("filters human vs automated items consistently across status and project group modes", () => {
+  test("filters human vs automated vs room items consistently across status and project group modes", () => {
     const human = item("h1", "done", { seen: false });
     const auto = item("a1", "done", { seen: false, automated: true });
-    const items = [human, auto];
+    const room = item("room:rm-1", "running", {
+      seen: false,
+      room: { id: "rm-1", stage: "dev", status: "running", activeSeat: "dev", participantCount: 1, autoHops: 0, maxAutoHops: 6 },
+    });
+    const items = [human, auto, room];
     for (const mode of ["status", "project"] as const) {
       const onlyHuman = groupItems(items, [], { ...F, source: "human" }, mode).flatMap((g) => g.items.map((x) => x.id));
       const onlyAuto = groupItems(items, [], { ...F, source: "auto" }, mode).flatMap((g) => g.items.map((x) => x.id));
+      const onlyRoom = groupItems(items, [], { ...F, source: "room" }, mode).flatMap((g) => g.items.map((x) => x.id));
       const all = groupItems(items, [], { ...F, source: "" }, mode).flatMap((g) => g.items.map((x) => x.id));
-      expect(onlyHuman).toEqual(["h1"]);
+      expect(onlyHuman).toEqual(["room:rm-1", "h1"]);
       expect(onlyAuto).toEqual(["a1"]);
-      expect(all).toEqual(["h1", "a1"]);
+      expect(onlyRoom).toEqual(["room:rm-1"]);
+      expect(all).toEqual(["room:rm-1", "h1", "a1"]);
     }
+    expect(matchesQuery(room, "协作室")).toBe(true);
+    expect(matchesQuery(human, "协作室")).toBe(false);
   });
 });

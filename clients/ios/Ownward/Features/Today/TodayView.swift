@@ -153,6 +153,8 @@ struct TodayView: View {
     @State private var toast: String?
     @State private var healthOpen = false
     @State private var shiftsExpanded = false
+    @State private var prsExpanded = false
+    @State private var dismissingPrIds: Set<String> = []
     @State private var activeDraft: ReportDraftDetail?
     @Environment(AppSettings.self) private var settings
     @Environment(ApprovalCenter.self) private var approvalCenter
@@ -163,8 +165,11 @@ struct TodayView: View {
     private var pendingCount: Int {
         todayPendingCount(actions: store.actions, attention: store.attention, pendingDrafts: store.reportDrafts.filter { $0.status == "pending" }.count, excluding: bridgedSignoffs)
     }
+    private var quietPrs: [WorkItem] {
+        quietPrItems(store.workItems).filter { !dismissingPrIds.contains($0.id) }
+    }
     private var isEmpty: Bool {
-        store.loadedOnce && !store.failed && visibleActions.isEmpty && store.attention.isEmpty && store.reportDrafts.isEmpty && store.activeShifts.isEmpty
+        store.loadedOnce && !store.failed && visibleActions.isEmpty && store.attention.isEmpty && store.reportDrafts.isEmpty && store.activeShifts.isEmpty && quietPrs.isEmpty
     }
 
     init(
@@ -397,6 +402,75 @@ struct TodayView: View {
                     .padding(.vertical, 4)
                     .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
                     .padding(.horizontal, 12).padding(.vertical, 3)
+                }
+
+                // 安静收拢的 GitHub PR 提醒（全部 PR 移出工作列表，在今日页按需展开）
+                let prs = quietPrs
+                if !prs.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button {
+                            Haptics.selection()
+                            withOWAnimation(.snappy) { prsExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: prsExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(OW.textDim)
+                                Text(tr("PR · \(String(prs.count))", "PRs · \(String(prs.count))"))
+                                    .font(.owBodyS.weight(.semibold))
+                                    .foregroundStyle(OW.text)
+                                Spacer()
+                                Text(prsExpanded ? tr("收起", "Collapse") : tr("展开查看", "Expand"))
+                                    .font(.owLabelS).foregroundStyle(OW.textDim)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if prsExpanded {
+                            Divider().padding(.horizontal, 12)
+                            ForEach(prs) { pr in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(workHeadline(pr))
+                                        .font(.owBodyS.weight(.medium))
+                                        .foregroundStyle(OW.text)
+                                        .lineLimit(2)
+                                    let meta = [pr.who.project, pr.reason, pr.lastAt > 0 ? TimeFormat.ago(epochMs: pr.lastAt) : ""]
+                                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                                    if !meta.isEmpty {
+                                        Text(meta).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                                    }
+                                    HStack(spacing: 14) {
+                                        if let u = pr.links.url, !u.isEmpty, let url = URL(string: u) {
+                                            Button(tr("打开 PR", "Open PR")) {
+                                                Haptics.tap()
+                                                openURL(url)
+                                            }
+                                            .font(.owLabel.weight(.semibold))
+                                            .foregroundStyle(OW.accent)
+                                            .buttonStyle(.plain)
+                                        }
+                                        Button(tr("不再提醒", "Dismiss")) {
+                                            Haptics.tap()
+                                            dismissingPrIds.insert(pr.id)
+                                            Task {
+                                                _ = try? await client.workItemsSeen(ids: [pr.id])
+                                                await store.refresh()
+                                                dismissingPrIds.remove(pr.id)
+                                            }
+                                        }
+                                        .font(.owLabel)
+                                        .foregroundStyle(OW.textDim)
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                            }
+                        }
+                    }
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m))
+                    .padding(.horizontal, 12).padding(.vertical, 6)
                 }
 
                 if isEmpty { EmptyHint(text: tr("都处理完了", "All caught up")) }

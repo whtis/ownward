@@ -698,7 +698,8 @@ export function DeclarativeView({
     if (typeof BroadcastChannel === "undefined") return;
     const ch = new BroadcastChannel("ownward-oauth");
     ch.onmessage = (ev) => {
-      if (ev?.data?.type === "ownward-mcp-oauth" && ev.data.ok) {
+      if (ev?.data?.type === "ownward-oauth-complete" && ev.data.ok && spec.connectors?.includes(ev.data.appId)) {
+        setManualCallbackFor((id) => id === ev.data.appId ? "" : id);
         toast(t("账户授权已完成，正在同步数据…"));
         void onReloadApps();
         void fetchViewData(true);

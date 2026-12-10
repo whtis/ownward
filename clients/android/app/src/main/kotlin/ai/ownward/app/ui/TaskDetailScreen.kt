@@ -13,6 +13,7 @@ import ai.ownward.app.data.PendingPerm
 import ai.ownward.app.data.ProviderUsage
 import ai.ownward.app.data.ProvidersUsage
 import ai.ownward.app.data.ReadUploadResult
+import ai.ownward.app.data.SessionReceipt
 import ai.ownward.app.data.UploadLimits
 import ai.ownward.app.data.UploadReader
 import ai.ownward.app.data.WorkItemDetailLite
@@ -51,9 +52,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.RemoveCircleOutline
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.MarkEmailRead
+import androidx.compose.material.icons.outlined.MarkEmailUnread
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,16 +79,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,6 +117,7 @@ private sealed class StreamRow(val key: String) {
         val seg: Segment,
         val turnStart: Int,
         val summary: SegmentSummary,
+        val alert: TurnAlert? = null,
     ) : StreamRow(segKey)
 }
 
@@ -188,18 +199,30 @@ fun TaskDetailScreen(
                     }
                 } else seg.main
 
-                visibleMain.forEach { msgIdx ->
+                val (beforeProc, afterProc) = splitMainForProc(visibleMain, msgs)
+                beforeProc.forEach { msgIdx ->
                     val m = msgs.getOrNull(msgIdx) ?: return@forEach
                     val fail = m.role == "system" && isFailureSystemMsgSplit(m)
                     add(StreamRow.Message("m-${msgIdx + omitted}", m, msgIdx, seg, fail))
                 }
                 if (!seg.running && seg.process.isNotEmpty()) {
-                    add(StreamRow.ProcEntry("p-$turnStart", seg, turnStart, segmentSummary(seg, msgs)))
+                    val te = matchSegmentTurnEnd(msgs, segs, segIdx, state?.turnEnds.orEmpty())
+                    add(StreamRow.ProcEntry("p-$turnStart", seg, turnStart, segmentSummary(seg, msgs), segmentAlert(seg, msgs, te)))
+                }
+                afterProc.forEach { msgIdx ->
+                    val m = msgs.getOrNull(msgIdx) ?: return@forEach
+                    add(StreamRow.Message("m-${msgIdx + omitted}", m, msgIdx, seg, false))
                 }
             }
         }
     }
-    val recentErrors = remember(segs) { latestErrors(segs) }
+    val headerAlert = remember(segs, state?.messages, state?.turnEnds, detail?.card?.failed, detail?.item?.status, detail?.item?.exitCode) {
+        val msgs = state?.messages.orEmpty()
+        val last = segs.lastOrNull() ?: return@remember null
+        val te = matchSegmentTurnEnd(msgs, segs, segs.lastIndex, state?.turnEnds.orEmpty())
+        val taskFailed = detail?.card?.failed == true || (detail?.item?.status == "exited" && (detail?.item?.exitCode ?: 0) != 0)
+        segmentAlert(last, msgs, te, taskFailed)
+    }
 
     suspend fun refreshSignoffs() {
         runCatching { client.decisions("pending", taskId = taskId) }.onSuccess { list ->
@@ -224,12 +247,36 @@ fun TaskDetailScreen(
         refreshSignoffs()
     }
 
+    var autoMarkedSeenForVisit by remember(cardId) { mutableStateOf(false) }
+    var manualUnreadGuarded by remember(cardId) { mutableStateOf(false) }
+    var markingUnread by remember(cardId) { mutableStateOf(false) }
+
+    fun applyOptimisticCardSeen(seen: Boolean) {
+        val cur = detail ?: return
+        val card = cur.card ?: return
+        val next = cur.copy(
+            card = card.copy(
+                seen = seen,
+                fresh = !seen,
+                manualUnread = !seen,
+                unreadCount = null,
+            ),
+        )
+        detail = next
+        SessionSnapshotCache.put(taskId, state, next, etag, msgTail)
+    }
+
     suspend fun refreshDetail() {
         try {
             val d = client.workItemDetail(cardId)
             if (d != detail) {
                 detail = d
                 SessionSnapshotCache.put(taskId, state, d, etag, msgTail)
+            }
+            if (!autoMarkedSeenForVisit && !manualUnreadGuarded && d.card != null && canAutoMarkSeen(d.card)) {
+                autoMarkedSeenForVisit = true
+                applyOptimisticCardSeen(true)
+                runCatching { client.workItemsSeen(listOf(d.card.id)) }
             }
             if (threadIndex != null && !focusDone && focusOrd == null) {
                 focusOrd = d.thread?.fromOrd
@@ -276,7 +323,7 @@ fun TaskDetailScreen(
 
     Poller(key = "task-$taskId") {
         refresh()
-        if (state?.turn == "running") 2500L else 8000L
+        if (state?.turn == "running" || state?.hasActiveDeliveryReceipt == true) 2500L else 8000L
     }
 
     LaunchedEffect(taskId) {
@@ -288,10 +335,13 @@ fun TaskDetailScreen(
                         refresh(force = true)
                     }
                     if (ev == "work") {
+                        if (state?.hasActiveDeliveryReceipt == true) {
+                            refresh(force = true)
+                        }
                         val card = runCatching { ai.ownward.app.data.AppJson.decodeFromString<ai.ownward.app.data.WorkItemsPayload>(data) }
                             .getOrNull()?.items?.firstOrNull { it.id == cardId }
                         val cur = detail?.card
-                        if (card != null && (cur == null || card.lastAt != cur.lastAt || card.column != cur.column || card.pending != cur.pending || card.collaboration != cur.collaboration)) {
+                        if (card != null && (cur == null || card.lastAt != cur.lastAt || card.column != cur.column || card.pending != cur.pending || card.collaboration != cur.collaboration || card.seen != cur.seen || card.manualUnread != cur.manualUnread)) {
                             refreshDetail()
                         }
                     }
@@ -303,17 +353,74 @@ fun TaskDetailScreen(
         }
     }
 
-    // 滚动状态：不抢手势，只在贴近底部且未在手动拖动时温和跟随
-    val isNearBottom by remember {
-        derivedStateOf {
-            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 120
+    // 滚动状态机（按 dp 缩放阈值 + 手势隔离）：仅用户拖动时更新贴底态，隐藏工具消息与流式 partial 增长绝不强抢滚动位置
+    val density = LocalDensity.current
+    val attachPx = with(density) { 24.dp.roundToPx() }
+    val detachPx = with(density) { 56.dp.roundToPx() }
+    val jumpButtonPx = with(density) { 120.dp.roundToPx() }
+    var scrollState by remember(taskId, threadIndex) {
+        mutableStateOf(ReverseScrollState(pinnedToBottom = threadIndex == null))
+    }
+    LaunchedEffect(listState, attachPx, detachPx, jumpButtonPx) {
+        var wasScrolling = false
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        }.collect { (idx, off, scrolling) ->
+            val active = scrolling || wasScrolling
+            scrollState = updateReverseScrollState(
+                current = scrollState,
+                firstVisibleItemIndex = idx,
+                firstVisibleItemScrollOffsetPx = off,
+                isUserScrolling = active,
+                attachPx = attachPx,
+                detachPx = detachPx,
+                jumpButtonPx = jumpButtonPx,
+            )
+            wasScrolling = scrolling
         }
     }
-    val streamVersion = (state?.omitted ?: 0) + (state?.messages?.size ?: 0) + optimisticSends.size
-    LaunchedEffect(streamVersion, state?.partial?.length ?: 0, running) {
-        if (focusDone && isNearBottom && !listState.isScrollInProgress) {
+
+    val bottomTailKey: String? = when {
+        optimisticSends.isNotEmpty() -> "opt-${optimisticSends.last().id}"
+        running -> "live-tail"
+        streamRows.isNotEmpty() -> streamRows.last().key
+        else -> null
+    }
+    var prevBottomTailKey by remember(taskId) { mutableStateOf<String?>(null) }
+    var prevRunning by remember(taskId) { mutableStateOf(running) }
+    var prevLastRowKey by remember(taskId) { mutableStateOf<String?>(streamRows.lastOrNull()?.key) }
+    LaunchedEffect(bottomTailKey, running, focusDone) {
+        val lastRowKey = streamRows.lastOrNull()?.key
+        val savedOffset = listState.firstVisibleItemScrollOffset
+        val savedIndex = listState.firstVisibleItemIndex
+        val hadNewMsg = lastRowKey != null && lastRowKey != prevLastRowKey
+        if (shouldPreserveOffsetOnLiveFinish(
+                wasRunning = prevRunning,
+                isRunning = running,
+                pinnedToBottom = scrollState.pinnedToBottom,
+                firstVisibleItemIndex = savedIndex,
+                firstVisibleItemScrollOffsetPx = savedOffset,
+                hadNewMessageAtBottom = hadNewMsg,
+            )
+        ) {
+            listState.scrollToItem(0, savedOffset)
+        } else if (shouldAutoScrollReverseBottom(
+                focusDone = focusDone,
+                pinnedToBottom = scrollState.pinnedToBottom,
+                isUserScrolling = listState.isScrollInProgress,
+                prevBottomTailKey = prevBottomTailKey,
+                nextBottomTailKey = bottomTailKey,
+            )
+        ) {
             listState.scrollToItem(0)
         }
+        prevBottomTailKey = bottomTailKey
+        prevRunning = running
+        prevLastRowKey = lastRowKey
     }
 
     // 线程卡定位：滚到对应那一段的首条消息
@@ -332,6 +439,7 @@ fun TaskDetailScreen(
         }
         if (targetIdx >= 0) {
             val tailExtra = optimisticSends.size + (if (running) 1 else 0)
+            scrollState = scrollState.copy(pinnedToBottom = false)
             listState.scrollToItem(tailExtra + streamRows.size - 1 - targetIdx)
         }
         focusDone = true
@@ -409,6 +517,7 @@ fun TaskDetailScreen(
             baseUserCount = baseUsers,
         )
         optimisticSends = optimisticSends.filterNot { it.id == cmid } + opt
+        scrollState = ReverseScrollState(pinnedToBottom = true, showJumpButton = false)
         sending = true
         scope.launch {
             runCatching { listState.animateScrollToItem(0) }
@@ -420,6 +529,7 @@ fun TaskDetailScreen(
                     uploadScope = draftUploadScope,
                     clientMutationId = cmid,
                 )
+                manualUnreadGuarded = false
                 etag = null
                 refresh(force = true)
             } catch (e: Exception) {
@@ -505,10 +615,66 @@ fun TaskDetailScreen(
     }
 
     var markingSeen by remember { mutableStateOf(false) }
+    var isPinned by remember { mutableStateOf(false) }
+    var pinning by remember { mutableStateOf(false) }
+    var isArchived by remember(taskId) { mutableStateOf(false) }
+    var archiving by remember(taskId) { mutableStateOf(false) }
+    LaunchedEffect(taskId) {
+        runCatching { client.pinnedSessions() }.onSuccess { res ->
+            isPinned = res.pinned.any { it.kind == "task" && it.ref == taskId }
+        }
+        runCatching { client.archivedSessions() }.onSuccess { res ->
+            if (res.ok) isArchived = taskId in res.archived
+        }
+    }
+    fun toggleArchive() {
+        if (archiving) return
+        val restore = isArchived
+        archiving = true
+        scope.launch {
+            try {
+                client.archiveSessions(listOf(taskId), restore = restore)
+                isArchived = !restore
+                snackbar.showSnackbar(if (restore) tr("已恢复到工作中", "Restored to active") else tr("已归档", "Archived"))
+                refreshDetail()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("操作失败", "Action failed"))
+            } finally {
+                archiving = false
+            }
+        }
+    }
+    fun togglePin() {
+        if (pinning) return
+        val next = !isPinned
+        pinning = true
+        scope.launch {
+            try {
+                client.setSessionPinned(
+                    kind = "task",
+                    ref = taskId,
+                    pin = next,
+                    project = detail?.card?.who?.project?.takeIf { it.isNotEmpty() },
+                    title = detail?.card?.title?.takeIf { it.isNotEmpty() } ?: detail?.item?.title?.takeIf { it.isNotEmpty() },
+                )
+                isPinned = next
+                snackbar.showSnackbar(if (next) tr("已置顶到顶部", "Pinned to top") else tr("已取消置顶", "Unpinned"))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                snackbar.showSnackbar(e.message ?: tr("置顶失败", "Pin failed"))
+            } finally {
+                pinning = false
+            }
+        }
+    }
     fun markSeen() {
         val card = detail?.card ?: return
-        if (card.seen || markingSeen) return
+        if ((card.seen && !card.manualUnread) || markingSeen) return
         markingSeen = true
+        manualUnreadGuarded = false
+        autoMarkedSeenForVisit = true
+        applyOptimisticCardSeen(true)
         scope.launch {
             try {
                 client.workItemsSeen(listOf(card.id))
@@ -521,6 +687,34 @@ fun TaskDetailScreen(
                 snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark read"))
             } finally {
                 markingSeen = false
+            }
+            refreshDetail()
+        }
+    }
+
+    fun markUnread() {
+        val card = detail?.card ?: return
+        if (!canMarkUnread(card) || markingUnread) return
+        markingUnread = true
+        manualUnreadGuarded = true
+        autoMarkedSeenForVisit = true
+        applyOptimisticCardSeen(false)
+        scope.launch {
+            try {
+                client.workItemsUnread(listOf(card.id))
+                snackbar.showSnackbar(tr("已标为未读", "Marked as unread"))
+            } catch (e: ApiException) {
+                if (e.errorCode == "WORK_ITEM_GONE") snackbar.showSnackbar(tr("已标为未读", "Marked as unread"))
+                else {
+                    manualUnreadGuarded = false
+                    snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark unread"))
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                manualUnreadGuarded = false
+                snackbar.showSnackbar(e.message ?: tr("标记失败", "Failed to mark unread"))
+            } finally {
+                markingUnread = false
             }
             refreshDetail()
         }
@@ -598,7 +792,27 @@ fun TaskDetailScreen(
                         val quickCard = detail?.card
                         if (quickCard != null && canQuickMarkSeen(quickCard)) {
                             IconButton(enabled = !markingSeen, onClick = { markSeen() }) {
-                                Icon(Icons.Filled.Check, tr("标为已读", "Mark as read"), tint = ownwardColors.Success)
+                                Icon(Icons.Outlined.MarkEmailRead, tr("标为已读", "Mark as read"), tint = ownwardColors.Accent)
+                            }
+                        } else if (quickCard != null && canMarkUnread(quickCard)) {
+                            IconButton(enabled = !markingUnread, onClick = { markUnread() }) {
+                                Icon(Icons.Outlined.MarkEmailUnread, tr("标为未读", "Mark as unread"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        IconButton(enabled = !pinning, onClick = { togglePin() }) {
+                            Icon(
+                                if (isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                if (isPinned) tr("取消置顶", "Unpin") else tr("置顶", "Pin"),
+                                tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (isArchived || (!running && pendingList.isEmpty() && (detail?.card?.let(::canArchiveMobileItem) ?: true))) {
+                            IconButton(enabled = !archiving, onClick = { toggleArchive() }) {
+                                Icon(
+                                    if (isArchived) Icons.Outlined.Unarchive else Icons.Outlined.Archive,
+                                    if (isArchived) tr("恢复到工作中", "Restore to active") else tr("归档", "Archive"),
+                                    tint = if (isArchived) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                         IconButton(
@@ -610,11 +824,11 @@ fun TaskDetailScreen(
                         ) {
                             Box {
                                 Icon(Icons.Filled.Layers, tr("过程与改动", "Process & Changes"))
-                                if (recentErrors > 0) {
+                                if (headerAlert != null && headerAlert.tone != "muted") {
                                     Box(
                                         Modifier
                                             .size(8.dp)
-                                            .background(ownwardColors.Danger, CircleShape)
+                                            .background(if (headerAlert.tone == "warn") ownwardColors.Warn else ownwardColors.Danger, CircleShape)
                                             .align(Alignment.TopEnd),
                                     )
                                 }
@@ -629,6 +843,31 @@ fun TaskDetailScreen(
                     },
                     colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = Color.Transparent),
                 )
+                if (isArchived) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(ownwardColors.Surface2)
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Outlined.Archive, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            tr("这个会话已归档：对话保留，有新活动会自动回到工作中", "Archived session: history preserved, new activity restores it."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            enabled = !archiving,
+                            onClick = { toggleArchive() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) {
+                            Text(tr("恢复", "Restore"), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 if (state?.approvalMode == "all-access") {
                     Row(
                         Modifier
@@ -762,6 +1001,20 @@ fun TaskDetailScreen(
         val allMsgs = state?.messages.orEmpty()
         val omitted = state?.omitted ?: 0
         val readOnlyAsk = state?.control != "ownward" || state?.operability == "read-only" || dockHandlingQuestion
+        val submitAskHandler: (suspend (String) -> Boolean)? = remember(taskId, readOnlyAsk) {
+            if (readOnlyAsk) null else { text ->
+                try {
+                    client.devSend(taskId, text, emptyList())
+                    etag = null
+                    refresh(force = true)
+                    true
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    snackbar.showSnackbar(e.message ?: tr("提交失败", "Submit failed"))
+                    false
+                }
+            }
+        }
 
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
@@ -795,7 +1048,8 @@ fun TaskDetailScreen(
                         val partial = state?.partial.orEmpty().trim()
                         val bgWait = bgWaiting(allMsgs, state?.turn)
                         LiveEntryCard(
-                            tools = lastSeg?.tools ?: 0,
+                            tools = lastSeg?.let { if (it.hasCallIds) it.toolCalls else it.tools } ?: 0,
+                            hasCallIds = lastSeg?.hasCallIds == true,
                             errors = lastSeg?.errors ?: 0,
                             waiting = pendingList.isNotEmpty(),
                             bgWaiting = bgWait,
@@ -815,6 +1069,7 @@ fun TaskDetailScreen(
                         is StreamRow.ProcEntry -> {
                             ProcEntryRow(
                                 summary = row.summary,
+                                alert = row.alert,
                                 onClick = {
                                     sheetTurnStart = row.turnStart
                                     sheetTab = SessionSheetTab.PROCESS
@@ -831,15 +1086,25 @@ fun TaskDetailScreen(
                                         { sendPayload(userAsk, emptyList(), null, emptyList()) }
                                     } else null,
                                 )
-                            } else if (row.msg.role == "system" && (row.msg.name == "handoff" || row.msg.name == "fork")) {
+                            } else if (row.msg.role == "system" && (row.msg.name == "handoff" || row.msg.name == "fork" || row.msg.name == "compact")) {
                                 DividerSystemRow(
                                     row.msg.text.ifBlank {
-                                        if (row.msg.name == "fork") tr("已从原会话分叉", "Forked from previous session")
-                                        else tr("已切换引擎，旧会话历史保留", "Engine switched, history preserved")
+                                        when (row.msg.name) {
+                                            "fork" -> tr("已从原会话分叉", "Forked from previous session")
+                                            "compact" -> tr("系统自动压缩上下文", "System auto-compacted context")
+                                            else -> tr("已切换引擎，旧会话历史保留", "Engine switched, history preserved")
+                                        }
                                     },
                                 )
                             } else if (row.msg.role == "system" && (row.msg.name == "warning" || row.msg.name == "role-dirty")) {
                                 WarningSystemCard(row.msg.text)
+                            } else if (row.msg.role == "system" && row.msg.name == "delivery-receipt") {
+                                DeliveryReceiptCard(
+                                    receipt = row.msg.receipt,
+                                    fallbackText = row.msg.text,
+                                    ts = row.msg.ts,
+                                    timezone = timezone,
+                                )
                             } else {
                                 DevMessageRow(
                                     msg = row.msg,
@@ -847,18 +1112,7 @@ fun TaskDetailScreen(
                                     allMsgs = allMsgs,
                                     msgIndex = row.localIdx,
                                     readOnlyAsk = readOnlyAsk,
-                                    onSubmitAsk = if (readOnlyAsk) null else { text ->
-                                        try {
-                                            client.devSend(taskId, text, emptyList())
-                                            etag = null
-                                            refresh(force = true)
-                                            true
-                                        } catch (e: Exception) {
-                                            if (e is CancellationException) throw e
-                                            snackbar.showSnackbar(e.message ?: tr("提交失败", "Submit failed"))
-                                            false
-                                        }
-                                    },
+                                    onSubmitAsk = submitAskHandler,
                                 )
                             }
                         }
@@ -898,7 +1152,7 @@ fun TaskDetailScreen(
 
             // 悬浮「↓ 最新」胶囊：上翻阅读历史时轻轻出现，点一下回到最新
             AnimatedVisibility(
-                visible = !isNearBottom,
+                visible = scrollState.showJumpButton,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
@@ -906,7 +1160,10 @@ fun TaskDetailScreen(
                     .padding(end = 16.dp, bottom = padding.calculateBottomPadding() + 12.dp),
             ) {
                 Surface(
-                    onClick = { scope.launch { listState.animateScrollToItem(0) } },
+                    onClick = {
+                        scrollState = ReverseScrollState(pinnedToBottom = true, showJumpButton = false)
+                        scope.launch { listState.animateScrollToItem(0) }
+                    },
                     shape = CircleShape,
                     color = ownwardColors.Surface2,
                     border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
@@ -968,20 +1225,37 @@ fun TaskDetailScreen(
 /* ---------------- 主流专用行组件 ---------------- */
 
 @Composable
-private fun ProcEntryRow(summary: SegmentSummary, onClick: () -> Unit) {
+private fun ProcEntryRow(summary: SegmentSummary, alert: TurnAlert? = null, onClick: () -> Unit) {
     val parts = buildList {
-        if (summary.tools > 0) add(tr("${summary.tools} 步", "${summary.tools} steps"))
-        else if (summary.thinking > 0) add(tr("思考 ${summary.thinking} 次", "${summary.thinking} thoughts"))
-        if (summary.edits > 0) add(tr("改 ${summary.edits} 个文件", "${summary.edits} files"))
+        if (summary.tools > 0) {
+            add(
+                if (summary.hasCallIds) tr("${summary.toolCalls} 次调用", "${summary.toolCalls} calls")
+                else tr("工具记录 ${summary.tools} 条", "${summary.tools} tool logs"),
+            )
+        } else if (summary.thinking > 0) {
+            add(tr("思考 ${summary.thinking} 次", "${summary.thinking} thoughts"))
+        }
+        if (summary.edits > 0) {
+            add(
+                if (summary.editsProven) tr("改 ${summary.edits} 个文件", "${summary.edits} files")
+                else tr("涉及 ${summary.edits} 个文件", "${summary.edits} files touched"),
+            )
+        }
         val dur = durationText(summary.durationMs)
         if (dur.isNotEmpty()) add(dur)
     }.ifEmpty { listOf(tr("过程 ${summary.processCount} 条", "${summary.processCount} events")) }
+    val ver = formatVerifySummary(summary.verifications)
+    val borderColor = when (alert?.tone) {
+        "bad" -> ownwardColors.Danger.copy(alpha = 0.35f)
+        "warn" -> ownwardColors.Warn.copy(alpha = 0.35f)
+        else -> ownwardColors.OutlineFaint
+    }
 
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(10.dp),
         color = ownwardColors.Surface2.copy(alpha = 0.7f),
-        border = BorderStroke(1.dp, if (summary.errors > 0) ownwardColors.Danger.copy(alpha = 0.35f) else ownwardColors.OutlineFaint),
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
     ) {
         Row(
@@ -997,6 +1271,20 @@ private fun ProcEntryRow(summary: SegmentSummary, onClick: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (ver != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    ver.text,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (ver.tone) {
+                        "ok" -> ownwardColors.Success
+                        "bad" -> ownwardColors.Danger
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
             if (summary.errors > 0) {
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -1020,6 +1308,7 @@ private fun ProcEntryRow(summary: SegmentSummary, onClick: () -> Unit) {
 @Composable
 private fun LiveEntryCard(
     tools: Int,
+    hasCallIds: Boolean = false,
     errors: Int,
     waiting: Boolean,
     bgWaiting: Boolean,
@@ -1042,7 +1331,7 @@ private fun LiveEntryCard(
                 if (!waiting) ThinkingDots() else StatusDot(ownwardColors.Warn)
                 Spacer(Modifier.width(10.dp))
                 val head = listOf(
-                    if (tools > 0) tr("第 $tools 步", "Step $tools") else "",
+                    if (tools > 0) (if (hasCallIds) tr("第 $tools 次调用", "Call $tools") else tr("工具记录 $tools 条", "$tools tool logs")) else "",
                     when {
                         waiting -> tr("已暂停，等你处理", "Paused, waiting for you")
                         bgWaiting -> tr("等后台任务汇报", "Waiting for background task")
@@ -1251,3 +1540,303 @@ fun sessionConfigIsNoop(
     model: String,
     effort: String,
 ): Boolean = currentProvider == provider && currentModel == model && currentEffort == effort
+
+private fun formatReceiptStamp(iso: String?, timezone: String?): String {
+    if (iso.isNullOrBlank()) return ""
+    val ms = ai.ownward.app.data.epochMsOf(kotlinx.serialization.json.JsonPrimitive(iso))
+    if (ms <= 0L) return ""
+    val zone = runCatching { timezone?.takeIf { it.isNotBlank() }?.let { java.time.ZoneId.of(it) } }.getOrNull()
+        ?: java.time.ZoneId.systemDefault()
+    return java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(zone)
+        .format(java.time.Instant.ofEpochMilli(ms))
+}
+
+private fun formatReceiptTimeRange(actedAt: String?, endedAt: String?, timezone: String?): String {
+    val start = formatReceiptStamp(actedAt, timezone)
+    if (start.isEmpty()) return ""
+    val end = formatReceiptStamp(endedAt, timezone)
+    if (end.isEmpty() || end == start) return start
+    return if (start.take(5) == end.take(5)) "$start → ${end.drop(6)}" else "$start → $end"
+}
+
+private fun safeHttpUrl(raw: String?): String? {
+    val u = raw?.trim() ?: return null
+    return if (u.startsWith("https://", ignoreCase = true) || u.startsWith("http://", ignoreCase = true)) u else null
+}
+
+private fun receiptPrLabel(url: String): String {
+    val m = Regex("/(?:pull|merge_requests)/(\\d+)\\b", RegexOption.IGNORE_CASE).find(url)
+    val n = m?.groupValues?.getOrNull(1)
+    return if (!n.isNullOrEmpty()) "PR #$n" else tr("打开 PR", "Open PR")
+}
+
+private fun receiptStatusText(r: SessionReceipt?): String = when (r?.status) {
+    "running" -> tr("交付执行中", "Delivery in progress")
+    "waiting_idle" -> tr("等待 Runner 空闲升级生产", "Waiting for Runner idle to upgrade prod")
+    "shipped" -> tr("已上线生产", "Shipped to production")
+    "staged" -> tr("已放预发布", "Staged on preview")
+    "pr_opened" -> tr("已开 PR", "PR opened")
+    "pushed" -> tr("已推送分支", "Branch pushed")
+    "skipped" -> tr("已暂不发布", "Release skipped")
+    "shelved" -> if (r.kind == "delivery") tr("已暂不交付", "Delivery shelved") else tr("已搁置", "Shelved")
+    "decided" -> tr("已拍板", "Decided")
+    "failed" -> tr("交付失败", "Delivery failed")
+    else -> tr("交付回执", "Delivery receipt")
+}
+
+private fun receiptChoiceText(r: SessionReceipt): String = when (r.action) {
+    "stage-ship" -> tr("预发布并上线", "Stage & Ship")
+    "stage" -> tr("仅放预发布", "Stage only")
+    "pr" -> tr("提交并开 PR", "Commit & Open PR")
+    "push" -> tr("仅推送分支", "Push branch only")
+    "skip" -> if (r.status == "shelved") tr("暂不交付", "Skip delivery") else tr("暂不发布", "Skip release")
+    else -> r.choiceLabel
+}
+
+/** 会话内交付 / 拍板回执卡（对齐 Web DeliveryReceiptCard 与 iOS DeliveryReceiptCardView）。 */
+@Composable
+fun DeliveryReceiptCard(
+    receipt: SessionReceipt?,
+    fallbackText: String,
+    ts: String,
+    timezone: String?,
+) {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    val status = receipt?.status ?: "decided"
+    val statusColor = when (status) {
+        "running", "waiting_idle" -> ownwardColors.Accent
+        "shipped", "staged", "pr_opened", "pushed" -> ownwardColors.Success
+        "failed" -> ownwardColors.Danger
+        else -> ownwardColors.TextDim
+    }
+    val borderColor = when (status) {
+        "running", "waiting_idle" -> ownwardColors.Accent.copy(alpha = 0.38f)
+        "shipped", "staged", "pr_opened", "pushed" -> ownwardColors.Success.copy(alpha = 0.35f)
+        "failed" -> ownwardColors.Danger.copy(alpha = 0.45f)
+        else -> ownwardColors.OutlineFaint
+    }
+    val containerColor = if (status == "failed") ownwardColors.Danger.copy(alpha = 0.08f) else ownwardColors.Surface2
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 5.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            // 头行：状态 + 点选动作 + 右侧渠道与时间
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                when (status) {
+                    "running", "waiting_idle" -> Box(
+                        Modifier.size(8.dp).background(ownwardColors.Accent, CircleShape),
+                    )
+                    "shipped", "staged", "pr_opened", "pushed", "decided" -> Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    "failed" -> Icon(
+                        Icons.Filled.Close,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    else -> Icon(
+                        Icons.Filled.RemoveCircleOutline,
+                        contentDescription = null,
+                        tint = statusColor,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                Text(
+                    receiptStatusText(receipt),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                )
+                if (receipt != null) {
+                    val choice = receiptChoiceText(receipt)
+                    val hideChoice = choice.isEmpty() || status == "skipped" || (status == "shelved" && receipt.kind == "delivery")
+                    if (!hideChoice) {
+                        Text("·", style = MaterialTheme.typography.labelSmall, color = ownwardColors.TextDim)
+                        Text(
+                            tr("点选「$choice」", "Selected \"$choice\""),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ownwardColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                val via = when (receipt?.via) {
+                    "web" -> "Web"
+                    "mobile" -> tr("手机", "Mobile")
+                    "lark" -> tr("飞书", "Lark")
+                    else -> ""
+                }
+                val whenStr = formatReceiptTimeRange(receipt?.actedAt?.ifBlank { ts } ?: ts, receipt?.endedAt, timezone)
+                val right = listOf(via, whenStr).filter { it.isNotEmpty() }.joinToString(" · ")
+                if (right.isNotEmpty()) {
+                    Text(
+                        right,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = ownwardColors.TextDim,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            if (receipt != null) {
+                val branchFlow = when {
+                    !receipt.branch.isNullOrBlank() && !receipt.targetBranch.isNullOrBlank() && receipt.targetBranch != receipt.branch ->
+                        "${receipt.branch} → ${receipt.targetBranch}"
+                    !receipt.branch.isNullOrBlank() -> receipt.branch
+                    !receipt.targetBranch.isNullOrBlank() -> receipt.targetBranch
+                    else -> ""
+                }
+                if (branchFlow.isNotEmpty() || !receipt.commitSha.isNullOrBlank()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (branchFlow.isNotEmpty()) {
+                            Text(
+                                branchFlow,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = ownwardColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .background(ownwardColors.Surface3, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        receipt.commitSha?.takeIf { it.isNotBlank() }?.let { sha ->
+                            Text(
+                                sha,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = ownwardColors.Text,
+                                modifier = Modifier
+                                    .background(ownwardColors.Surface3, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+
+                val facts = buildList {
+                    if (receipt.kind == "signoff" && receipt.title.isNotBlank()) add(receipt.title)
+                    if (receipt.pushed == true) {
+                        add(if (receipt.targetBranch == "master") tr("已推送 origin/master", "Pushed to origin/master") else tr("已推送远端", "Pushed to remote"))
+                    } else if (receipt.pushed == false && receipt.targetBranch == "master") {
+                        add(tr("仅本地合入", "Merged locally only"))
+                    }
+                    when {
+                        receipt.status == "shipped" && receipt.deployed != false -> add(tr("生产服务已升级", "Production service upgraded"))
+                        receipt.status == "staged" -> add(tr("未合入主干（仅预发布）", "Not merged to master (preview only)"))
+                        receipt.status == "failed" && receipt.targetBranch == "master" && receipt.deployed == false -> add(tr("尚未升级生产", "Production not upgraded yet"))
+                        receipt.status == "skipped" || (receipt.status == "shelved" && receipt.kind == "delivery") -> add(tr("分支与工作区保留", "Branch and worktree kept"))
+                        receipt.status == "decided" && receipt.kind == "delivery" && !receipt.summary.isNullOrBlank() -> add(receipt.summary)
+                    }
+                }
+                val prHref = safeHttpUrl(receipt.prUrl)
+                val previewHref = safeHttpUrl(receipt.previewUrl)
+                if (facts.isNotEmpty() || prHref != null || previewHref != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (facts.isNotEmpty()) {
+                            Text(
+                                facts.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ownwardColors.TextDim,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        if (prHref != null) {
+                            Text(
+                                "${receiptPrLabel(prHref)} ↗",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = ownwardColors.Accent,
+                                modifier = Modifier.clickable { runCatching { uriHandler.openUri(prHref) } },
+                            )
+                        }
+                        if (previewHref != null) {
+                            Text(
+                                tr("打开预发布 ↗", "Open preview ↗"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = ownwardColors.Accent,
+                                modifier = Modifier.clickable { runCatching { uriHandler.openUri(previewHref) } },
+                            )
+                        }
+                    }
+                }
+
+                if (receipt.isActive && !receipt.phase.isNullOrBlank()) {
+                    Text(
+                        receipt.phase,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ownwardColors.TextDim,
+                    )
+                }
+
+                if (receipt.status == "failed" && (!receipt.failureStage.isNullOrBlank() || !receipt.errorSummary.isNullOrBlank())) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ownwardColors.Danger.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        receipt.failureStage?.takeIf { it.isNotBlank() }?.let { st ->
+                            Text(
+                                tr("失败阶段：$st", "Failed stage: $st"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ownwardColors.Danger,
+                            )
+                        }
+                        receipt.errorSummary?.takeIf { it.isNotBlank() }?.let { err ->
+                            Text(
+                                err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ownwardColors.Danger,
+                            )
+                        }
+                    }
+                }
+
+                if (receipt.status == "shelved" && !receipt.reason.isNullOrBlank()) {
+                    Text(
+                        tr("理由：${receipt.reason}", "Reason: ${receipt.reason}"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ownwardColors.TextDim,
+                    )
+                }
+            } else if (fallbackText.isNotBlank()) {
+                Text(
+                    fallbackText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ownwardColors.TextDim,
+                )
+            }
+        }
+    }
+}

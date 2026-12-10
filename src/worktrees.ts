@@ -211,6 +211,10 @@ export async function removeWorktree(name: string, opts: { force?: boolean; keep
     dismissProject(name);
     const { archiveSession } = await import("./archived-sessions.ts");
     for (const t of linkedTasks) archiveSession(t.id);
+    if (linkedTasks.length) {
+      const { syncMainCardsForTasks } = await import("./archive-sync.ts");
+      await syncMainCardsForTasks(linkedTasks.map((t) => t.id), true).catch(() => {});
+    }
     // 轮次树快照（turn-snapshots.ts）跟着目录走：工作区没了，「本轮」的 diff 也不再有人看
     const { removeTurnSnapshots } = await import("./turn-snapshots.ts"), { DATA } = await import("./util.ts");
     for (const t of linkedTasks) removeTurnSnapshots(DATA, t.id);

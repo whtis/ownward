@@ -25,8 +25,9 @@ function write(root: string, value: BridgeFile): void { mkdirSync(root, { recurs
  *
  * 四条保留口径，后三条都有明确调用方依赖，别当冗余删掉：
  *  ① 未终结：还在跑，动不得
- *  ② clientMutationId 以 `handoff:` 开头：会话历史靠这批 commandId 把接力产生的内部消息
- *     藏起来（service.ts 里的 internalIds）。剪掉老的接力命令 = 那些内部消息突然在历史里显形
+ *  ② clientMutationId 以 `handoff:` 或 `compact:` 开头：会话历史靠这批 commandId 把接力内部消息
+ *     藏起来（service.ts 里的 internalIds），并把后台自动压缩识别为轻量系统提示（不还原成用户 `/compact`
+ *     气泡、也不推进业务 lastAt）。剪掉老记录 = 那些内部消息突然在历史里显形
  *  ③ 每个会话最新的一条：send() 用 `list(sessionId).length` 判断「这会话有没有过命令」，
  *     剪到空会让老会话重新去走 rejectLiveLegacyOwner
  *  ④ 窗口内：留给排查
@@ -53,7 +54,7 @@ export function pruneBridgeCommands(dataRoot: string, opts: { retentionDays?: nu
       const pending = queue.pendingBatch(sessionId);
       if (pending) pinned.add(pending.commandId);
     }
-    const keep = store.commands.filter((c) => !c.terminal || c.clientMutationId?.startsWith("handoff:") || pinned.has(c.commandId) || (Date.parse(c.createdAt) || 0) >= cutoff);
+    const keep = store.commands.filter((c) => !c.terminal || c.clientMutationId?.startsWith("handoff:") || c.clientMutationId?.startsWith("compact:") || pinned.has(c.commandId) || (Date.parse(c.createdAt) || 0) >= cutoff);
     const pruned = store.commands.length - keep.length;
     if (!pruned) return { pruned: 0, kept: keep.length };
     write(dataRoot, { ...store, commands: keep });

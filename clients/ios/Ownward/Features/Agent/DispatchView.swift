@@ -11,6 +11,7 @@
 // 问一句要不要建跨项目角色。规则在 UI/Roles.swift（与 web / android 同一张预期表）。
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 
 /// /api/work 只认这三个引擎（src/verticals.ts 白名单）；chat 的 codex-alt 之类第二账号键派任务不可用
 let workEngines: [(key: String, label: String)] = [
@@ -151,6 +152,10 @@ struct DispatchView: View {
     @State private var creatingCross = false
     @State private var pendingImages: [PendingImage] = []
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var uploadScope: String?
+    @State private var pendingUploads: [AssistantUpload] = []
+    @State private var uploadingCount = 0
+    @State private var fileImporterPresented = false
     @State private var viewer: ImageViewerRequest?   // 点附图全屏看
     @State private var submitting = false
     @State private var error: String?
@@ -293,6 +298,7 @@ struct DispatchView: View {
                 TextField("要做什么？留空=先开一个待命会话，进会话再说", text: $task, axis: .vertical)
                     .font(.owBody).lineLimit(4...12)
                 imageRow
+                fileRow
             }
             Section {
                 Button {
@@ -305,7 +311,7 @@ struct DispatchView: View {
                         Spacer()
                     }
                 }
-                .disabled(submitting || dir.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(submitting || uploadingCount > 0 || dir.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .scrollContentBackground(.hidden)
@@ -335,6 +341,16 @@ struct DispatchView: View {
                 pendingImages = Array((pendingImages + imgs).prefix(ImageEncoder.maxImages))
                 if failed > 0 { error = "部分图片读取失败或超过 5MB" }
                 pickerItems = []
+            }
+        }
+        .fileImporter(
+            isPresented: $fileImporterPresented,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls): handlePickedFiles(urls)
+            case .failure(let err): error = err.localizedDescription; Haptics.error()
             }
         }
     }
@@ -510,6 +526,111 @@ struct DispatchView: View {
         .imageViewer($viewer, client: nil)
     }
 
+    private var fileRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !pendingUploads.isEmpty || uploadingCount > 0 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pendingUploads) { file in
+                            HStack(spacing: 4) {
+                                Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(OW.textDim)
+                                Text("\(file.name) · \(UploadLimits.formatBytes(file.bytes))")
+                                    .font(.owLabelS).foregroundStyle(OW.text).lineLimit(1)
+                                Button {
+                                    Haptics.selection()
+                                    removeUpload(file.name)
+                                } label: {
+                                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(OW.textDim)
+                                        .frame(width: 22, height: 22).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(tr("移除附件", "Remove file"))
+                            }
+                            .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 4)
+                            .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+                        }
+                        if uploadingCount > 0 {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text(tr("上传中…", "Uploading…")).font(.owLabelS).foregroundStyle(OW.textDim)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.tap()
+                    fileImporterPresented = true
+                } label: {
+                    Label(tr("添加文件", "Add files"), systemImage: "paperclip")
+                        .font(.owLabel)
+                }
+                .disabled(submitting || pendingUploads.count >= UploadLimits.maxFiles)
+                Spacer(minLength: 0)
+                if !pendingUploads.isEmpty {
+                    Text(tr("\(String(pendingUploads.count)) 个文件", "\(String(pendingUploads.count)) file(s)")).caption()
+                }
+            }
+        }
+    }
+
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let sc = uploadScope ?? UploadLimits.newDraftScope()
+        uploadScope = sc
+        uploadingCount += urls.count
+        Task {
+            for url in urls {
+                if pendingUploads.count >= UploadLimits.maxFiles {
+                    error = tr("一次最多附带 \(String(UploadLimits.maxFiles)) 个文件", "Up to \(String(UploadLimits.maxFiles)) files per message")
+                    Haptics.error()
+                    uploadingCount = max(0, uploadingCount - 1)
+                    continue
+                }
+                let existingBytes = pendingUploads.reduce(Int64(0)) { $0 + $1.bytes }
+                switch await readFileForUpload(url: url, existingTotalBytes: existingBytes) {
+                case .fail(let msg):
+                    error = msg; Haptics.error()
+                case .ok(let name, let data):
+                    do {
+                        let res = try await client.uploadFile(scope: sc, name: name, data: data)
+                        withOWAnimation(.snappy) {
+                            pendingUploads.removeAll { $0.name == res.name }
+                            pendingUploads.append(AssistantUpload(name: res.name, bytes: res.bytes))
+                        }
+                    } catch {
+                        self.error = error.userMessage; Haptics.error()
+                    }
+                }
+                withOWAnimation(.snappy) {
+                    uploadingCount = max(0, uploadingCount - 1)
+                }
+            }
+        }
+    }
+
+    private func removeUpload(_ name: String) {
+        guard let sc = uploadScope else { return }
+        Task {
+            do {
+                let r = try await client.removeUpload(scope: sc, name: name)
+                if !r.ok {
+                    error = r.msg.isEmpty ? tr("移除失败", "Failed to remove") : r.msg
+                    Haptics.error()
+                    return
+                }
+                withOWAnimation(.snappy) { pendingUploads.removeAll { $0.name == name } }
+            } catch {
+                self.error = error.userMessage; Haptics.error()
+            }
+        }
+    }
+
     private func load() async {
         if let p = try? await client.projects() { projects = p }
         if let p = try? await client.providerCatalogModels() { providers = p }
@@ -579,9 +700,11 @@ struct DispatchView: View {
                 permission: permission,
                 images: pendingImages.map(\.payload),
                 role: role,
-                extraDirs: extraDirs.filter { $0 != d }
+                extraDirs: extraDirs.filter { $0 != d },
+                uploadScope: pendingUploads.isEmpty ? nil : uploadScope
             )
             guard r.ok else { error = r.msg.isEmpty ? "派发失败" : r.msg; Haptics.error(); return }
+            pendingUploads = []; uploadScope = nil
             if let id = r.taskId { Haptics.success(); onDispatched(id) } else { dismiss() }
         } catch {
             self.error = error.userMessage; Haptics.error()

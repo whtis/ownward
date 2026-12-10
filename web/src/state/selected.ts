@@ -12,14 +12,14 @@ import { recent, workItems } from "./work.ts";
 export const selectedItem = computed<WorkItem | null>(() => {
   const id = route.value.item;
   if (route.value.tab !== "work" || !id) return null;
-  const onBoard = workItems.value?.items.find((x) => x.id === id);
+  const onBoard = workItems.value?.items.find((x) => x.id === id || x.links?.sessionId === id);
   if (onBoard) return onBoard;
   const row = recent.value.find((x) => x.id === id);
   if (row) return recentAsItem(row);
   const card = detail.value?.id === id ? detail.value.data?.card : null;
   if (card) return card;
   const it = detail.value?.id === id ? detail.value.data?.item : null;
-  if (it) return { id, kind: "task", title: it.task || it.title, who: { roleName: it.roleName, roleId: it.roleId, project: it.project }, column: it.turn === "running" ? "running" : "done", reason: "", pending: it.pending, nodes: [], conclusion: "", lastAt: Date.parse(it.endedAt || it.startedAt) || 0, startedAt: it.startedAt, links: { sessionId: it.id }, seen: true, fresh: false, acts: [] };
+  if (it) return { id: it.id || id, kind: "task", title: it.task || it.title, who: { roleName: it.roleName, roleId: it.roleId, project: it.project }, column: it.turn === "running" ? "running" : "done", reason: "", pending: it.pending, nodes: [], conclusion: "", lastAt: Date.parse(it.endedAt || it.startedAt) || 0, startedAt: it.startedAt, links: { sessionId: it.id }, seen: true, fresh: false, acts: [] };
   return null;
 });
 
@@ -64,7 +64,7 @@ export function startSelected() {
       return;
     }
     const id = r.item || "";
-    const card = workItems.value?.items.find((x) => x.id === id);
+    const card = workItems.value?.items.find((x) => x.id === id || x.links?.sessionId === id);
     const sig = cardSig(card);
     // 草稿 / 主助手 / 随便问 / 旁观（new/route-kinds.ts）不是看板上的一件事，没有详情可拉；ask 卡（as:）照旧拉
     if (!id || (paneKind(id) && !id.startsWith("as:"))) { lastId = ""; lastSig = ""; return; }

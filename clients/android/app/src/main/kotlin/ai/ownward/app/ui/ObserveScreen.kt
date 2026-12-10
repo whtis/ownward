@@ -33,9 +33,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.ownward.app.data.DevMsg
@@ -117,10 +119,48 @@ fun ObserveScreen(
         if (meta?.active == true || grewLast) 2500L else 8000L
     }
 
-    // 列表 reverseLayout 锚定底部（index 0 = 最新）：进会话直接落在最后一条；贴近底部才自动跟随，上翻不抢滚动位置
-    // （之前按 layoutInfo.totalItemsCount 算目标：effect 跑在布局之前，首帧时 total 还是 0，从不滚动）
-    LaunchedEffect(msgs.size) {
-        if (listState.firstVisibleItemIndex <= 2) listState.scrollToItem(0)
+    val feed = remember(msgs) { foldToolRuns(msgs) }
+    val density = LocalDensity.current
+    val attachPx = with(density) { 24.dp.roundToPx() }
+    val detachPx = with(density) { 56.dp.roundToPx() }
+    val jumpButtonPx = with(density) { 120.dp.roundToPx() }
+    var scrollState by remember(ccId, taskId) { mutableStateOf(ReverseScrollState(pinnedToBottom = true)) }
+    LaunchedEffect(listState, attachPx, detachPx, jumpButtonPx) {
+        var wasScrolling = false
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        }.collect { (idx, off, scrolling) ->
+            val active = scrolling || wasScrolling
+            scrollState = updateReverseScrollState(
+                current = scrollState,
+                firstVisibleItemIndex = idx,
+                firstVisibleItemScrollOffsetPx = off,
+                isUserScrolling = active,
+                attachPx = attachPx,
+                detachPx = detachPx,
+                jumpButtonPx = jumpButtonPx,
+            )
+            wasScrolling = scrolling
+        }
+    }
+    val bottomTailKey = feed.lastOrNull()?.index?.toString()
+    var prevBottomTailKey by remember(ccId, taskId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(bottomTailKey) {
+        if (shouldAutoScrollReverseBottom(
+                focusDone = true,
+                pinnedToBottom = scrollState.pinnedToBottom,
+                isUserScrolling = listState.isScrollInProgress,
+                prevBottomTailKey = prevBottomTailKey,
+                nextBottomTailKey = bottomTailKey,
+            )
+        ) {
+            listState.scrollToItem(0)
+        }
+        prevBottomTailKey = bottomTailKey
     }
 
     fun adopt() {
@@ -238,7 +278,6 @@ fun ObserveScreen(
             // reverseLayout：先写的在底部——消息倒序、截断提示写在最后（视觉上在顶部）；key 用正序下标，增量追加时旧项不换位
             // 连续工具调用折成一组（foldToolRuns，和任务会话同一套）：旁观的是别人正在跑的会话，
             // 工具流只会更长。这里没有 turn 状态可判，一律按「已执行」收起。
-            val feed = foldToolRuns(msgs)
             items(feed.size, key = { feed[feed.size - 1 - it].index }) { i ->
                 val item = feed[feed.size - 1 - i]
                 FeedRow(item, live = false, client = client, allMsgs = msgs, msgIndex = item.index, readOnlyAsk = true)

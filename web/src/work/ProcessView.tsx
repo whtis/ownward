@@ -3,9 +3,9 @@
 // 失败行整行 --danger-soft 并默认展开错误摘录；思考折成一行「思考 · 4 秒 ›」。
 // 规则 12：连续工具调用折成一组（foldToolRuns），收起态只说跑到第几步、有没有出错；**有错的组默认展开**，出错数常驻标题。
 // 一轮动辄几百次调用：默认只铺最后 150 项，点了才铺全（每条一个 <pre>，全铺会把节点数撑爆）。
-import { useState } from "preact/hooks";
-import { feedWindow, foldToolRuns, isToolError, toolRunSubtitle, type Msg } from "../conversation/fold.ts";
-import { segmentSummary } from "../conversation/split.ts";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { countToolGroup, feedWindow, foldToolRuns, isToolError, partitionErrorGroup, toolDisplayName, toolRunSubtitle, type Msg } from "../conversation/fold.ts";
+import { matchSegmentTurnEnd, segmentAlert, segmentSummary } from "../conversation/split.ts";
 import type { ConvModel } from "../conversation/view-model.ts";
 import { t } from "../i18n.ts";
 import { durationText, formatTime } from "../time.ts";
@@ -16,11 +16,19 @@ const SEG_ITEM_CAP = 150;
 const oneLine = (s: unknown, n: number) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
 const gap = (a?: string, b?: string) => { const ms = (Date.parse(b || "") || 0) - (Date.parse(a || "") || 0); return Number.isFinite(ms) && ms >= 1000 ? ms : 0; };
 
-/** 工具行右侧的结果：verify 字段说了算（✓ 6 passed 这类只有服务端投影才有）；出错 ✗；其余 ✓ */
+/** 工具行右侧的结果：只有明确证据才画 ✓ / ✗（verify、结构化 outcome 或旧日志非零 exit）；普通调用行与无 outcome 回包绝不画假绿勾 */
 function toolResult(m: Msg): { text: string; tone: "ok" | "bad" | "none" } {
   const v = m.verify;
   if (v && typeof v.label === "string") return v.ok === true ? { text: `✓ ${v.label}`, tone: "ok" } : v.ok === false ? { text: `✗ ${v.label}`, tone: "bad" } : { text: `? ${v.label}`, tone: "none" };
-  return isToolError(m) ? { text: "✗", tone: "bad" } : { text: "✓", tone: "ok" };
+  if (isToolError(m)) {
+    if (m.outcome === "denied") return { text: "⛔", tone: "bad" };
+    if (m.outcome === "partial") return { text: "⚠", tone: "bad" };
+    return { text: "✗", tone: "bad" };
+  }
+  if (m.outcome === "ok") return { text: "✓", tone: "ok" };
+  // 旧日志里 Codex 命令非零退出（正文带 (exit N)）但缺 outcome：绝不画绿勾
+  if (m.name === "$" && /\(exit\s+(?!0\b)-?\d+\)\s*$/.test(String(m.text || ""))) return { text: "✗", tone: "bad" };
+  return { text: "", tone: "none" };
 }
 
 function ToolRow({ m }: { m: Msg }) {
@@ -29,12 +37,13 @@ function ToolRow({ m }: { m: Msg }) {
   const [open, setOpen] = useState(err);
   const r = toolResult(m);
   const lines = String(m.text || "").split("\n");
+  const label = err ? (m.toolName?.trim() || (m.name || "").replace(/^(⚠️|⛔)\s*/, "").trim() || "✗") : toolDisplayName(m);
   return (
     <div class="nx-tool" data-err={err ? "true" : undefined} data-open={open ? "true" : undefined}>
       <button type="button" class="nx-tool-main" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span class="nx-tool-k">{err ? (m.name || "").replace(/^(⚠️|⛔)\s*/, "") || "✗" : m.name || "tool"}</span>
+        <span class="nx-tool-k" title={label}>{label}</span>
         <span class="nx-tool-p">{oneLine(lines[0], 160)}</span>
-        <span class="nx-tool-r" data-tone={r.tone}>{r.text}</span>
+        {r.text && <span class="nx-tool-r" data-tone={r.tone}>{r.text}</span>}
       </button>
       {open && (lines.length > 1 || err || m.images?.length) && <><pre class="nx-tool-body">{err ? m.text : lines.slice(1).join("\n")}</pre><MsgImages urls={m.images} /></>}
     </div>
@@ -44,15 +53,57 @@ function ToolRow({ m }: { m: Msg }) {
 /** keys：组内每条在全量会话里的下标——展开态跟着消息走，不跟着位置走 */
 function ToolGroup({ msgs, keys, live }: { msgs: Msg[]; keys: number[]; live: boolean }) {
   const errors = msgs.filter(isToolError).length;
+  const userToggled = useRef(false);
   const [open, setOpen] = useState(errors > 0);
+  const [expandedGaps, setExpandedGaps] = useState<Set<number>>(() => new Set());
+  // 规则 12：运行中首次出现错误时自动展开；一旦用户手动收起/展开则尊重用户选择，不再被新事件强行掀开
+  useEffect(() => {
+    if (errors > 0 && !userToggled.current) setOpen(true);
+  }, [errors]);
+  const toggleGroup = () => { userToggled.current = true; setOpen(!open); };
+  const toggleGap = (offset: number) => {
+    setExpandedGaps((prev) => {
+      const next = new Set(prev);
+      if (next.has(offset)) next.delete(offset); else next.add(offset);
+      return next;
+    });
+  };
+  const { count, hasCallIds } = countToolGroup(msgs);
+  const headText = live
+    ? (hasCallIds ? t("正在执行 · 第 {0} 次调用", count) : t("正在执行 · 工具记录 {0} 条", count))
+    : (hasCallIds ? t("{0} 次调用", count) : t("工具记录 {0} 条", count));
+  const useErrorPartition = open && errors > 0 && msgs.length > 6;
+  const chunks = useErrorPartition ? partitionErrorGroup(msgs) : null;
+  const gapLabel = (pos: "before" | "between" | "after", n: number) =>
+    pos === "before" ? t("前 {0} 条记录 · 展开", n) : pos === "after" ? t("后 {0} 条记录 · 展开", n) : t("中间 {0} 条记录 · 展开", n);
   return (
     <div class="nx-tool-group" data-err={errors ? "true" : undefined} data-open={open ? "true" : undefined}>
-      <button type="button" class="nx-tool-main" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" class="nx-tool-main" aria-expanded={open} onClick={toggleGroup}>
         <span class="nx-tool-k">{live ? "⚙" : "›"}</span>
-        <span class="nx-tool-p"><b>{live ? t("正在执行 · 第 {0} 步", msgs.length) : t("{0} 步", msgs.length)}</b> · {toolRunSubtitle(msgs, live)}</span>
+        <span class="nx-tool-p"><b>{headText}</b> · {toolRunSubtitle(msgs, live)}</span>
         <span class="nx-tool-r" data-tone={errors ? "bad" : "none"}>{errors ? t("⚠ {0} 出错", errors) : open ? "⌄" : "›"}</span>
       </button>
-      {open && <div class="nx-tool-group-body">{msgs.map((m, i) => <ToolRow key={keys[i]} m={m} />)}</div>}
+      {open && (
+        <div class="nx-tool-group-body">
+          {chunks
+            ? chunks.map((ch) => ch.kind === "item"
+              ? <ToolRow key={keys[ch.offset]} m={ch.msg} />
+              : expandedGaps.has(ch.offset)
+                ? ch.msgs.map((m, j) => <ToolRow key={keys[ch.offset + j]} m={m} />)
+                : (
+                  <button
+                    key={`gap-${keys[ch.offset]}`}
+                    type="button"
+                    class="nx-tool-fold-gap"
+                    data-gap-pos={ch.position}
+                    onClick={() => toggleGap(ch.offset)}
+                  >
+                    {gapLabel(ch.position, ch.msgs.length)}
+                  </button>
+                ))
+            : msgs.map((m, i) => <ToolRow key={keys[i]} m={m} />)}
+        </div>
+      )}
     </div>
   );
 }
@@ -102,7 +153,12 @@ export function ProcessView({ model, dev, k, onPick, compact, foot }: { model: C
   const live = s.running;
   const all = [...s.main, ...s.process], endI = all.length ? Math.max(...all) : s.start;
   const span = [formatTime(msgs[s.start]?.ts, "time"), live ? "" : formatTime(msgs[endI]?.ts, "time")].filter(Boolean).join("–");
-  const status = live ? t("进行中") : [sum.tools ? t("{0} 步", sum.tools) : "", durationText(sum.durationMs, t), t("已完成")].filter(Boolean).join(" · ");
+  const turnEnd = matchSegmentTurnEnd(msgs, segs, k, dev.turnEnds);
+  const alert = segmentAlert({ seg: s, msgs, turnEnd });
+  const endLabel = live ? t("进行中") : alert ? t(alert.label) : t("已结束");
+  const countLabel = sum.tools ? (sum.hasCallIds ? t("{0} 次调用", sum.toolCalls) : t("工具记录 {0} 条", sum.tools)) : "";
+  const status = live ? endLabel : [countLabel, durationText(sum.durationMs, t), endLabel].filter(Boolean).join(" · ");
+  const sepTone = live ? "run" : alert?.tone === "bad" ? "bad" : alert?.tone === "warn" ? "warn" : "ok";
   return (
     <section class="nx-process" data-compact={compact ? "true" : undefined} data-running={live ? "true" : undefined}>
       <nav class="nx-turn-nav" aria-label={t("切换轮次")}>
@@ -110,7 +166,7 @@ export function ProcessView({ model, dev, k, onPick, compact, foot }: { model: C
         <span class="nx-turn-pos mono">{t("第 {0} 轮 / {1}", k + 1, segs.length)}{span ? ` · ${span}` : ""}</span>
         <button type="button" class="nx-btn sm ghost" disabled={isLatest} onClick={() => onPick(segs[k + 1].start + model.base)}>{t("下一轮 ›")}</button>
       </nav>
-      <div class="nx-turn-sep mono" data-st={live ? "run" : s.errors ? "bad" : "ok"}>
+      <div class="nx-turn-sep mono" data-st={sepTone}>
         <span>{status}{s.errors > 0 && <span class="nx-err"> · ⚠ {t("{0} 出错", s.errors)}</span>}</span>
       </div>
       <div class="nx-turn-q mono" title={title}>{title}</div>

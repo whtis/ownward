@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
@@ -41,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
@@ -67,15 +70,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.ownward.app.data.AgentRole
+import ai.ownward.app.data.AssistantUpload
 import ai.ownward.app.data.ImageEncoder
 import ai.ownward.app.data.FsDirListing
 import ai.ownward.app.data.OutImage
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ProjectDir
+import ai.ownward.app.data.ReadUploadResult
 import ai.ownward.app.data.RoleCross
 import ai.ownward.app.data.RolePreview
+import ai.ownward.app.data.UploadLimits
+import ai.ownward.app.data.UploadReader
 import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -217,6 +225,9 @@ fun DispatchScreen(
     var worktree by rememberSaveable { mutableStateOf(true) }
     var defaultsApplied by rememberSaveable { mutableStateOf(!initialDir.isNullOrBlank()) } // 旋转/返回不重复覆盖用户已改的值
     var pendingImages by remember { mutableStateOf<List<Pair<Uri, OutImage>>>(emptyList()) }
+    var uploadScope by remember { mutableStateOf<String?>(null) }
+    var pendingUploads by remember { mutableStateOf<List<AssistantUpload>>(emptyList()) }
+    var uploadingCount by remember { mutableStateOf(0) }
     var viewingImage by remember { mutableStateOf<Int?>(null) }
     viewingImage?.let { start -> ImageViewer(pendingImages.map { it.first }, start, null) { viewingImage = null } }
     var modelMenu by remember { mutableStateOf(false) }
@@ -362,6 +373,47 @@ fun DispatchScreen(
         }
     }
 
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val activeScope = uploadScope ?: UploadLimits.newDraftScope().also { uploadScope = it }
+            uploadingCount += uris.size
+            try {
+                for (uri in uris) {
+                    try {
+                        val existingBytes = pendingUploads.sumOf { it.bytes }
+                        when (val read = UploadReader.fromUri(context, uri, pendingUploads.size, existingBytes)) {
+                            is ReadUploadResult.Error -> error = read.message
+                            is ReadUploadResult.Ok -> {
+                                val res = client.uploadFile(activeScope, read.name, read.bytes)
+                                pendingUploads = pendingUploads.filterNot { it.name == res.name } + AssistantUpload(res.name, res.bytes)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        error = e.message ?: tr("附件上传失败", "Attachment upload failed")
+                    } finally {
+                        uploadingCount = (uploadingCount - 1).coerceAtLeast(0)
+                    }
+                }
+            } catch (e: CancellationException) {
+                uploadingCount = 0
+                throw e
+            }
+        }
+    }
+
+    fun removeUpload(name: String) {
+        val sc = uploadScope ?: return
+        scope.launch {
+            runCatching { client.removeUpload(sc, name) }
+                .onSuccess { pendingUploads = pendingUploads.filterNot { it.name == name } }
+                .onFailure { error = it.message ?: tr("移除失败", "Failed to remove") }
+        }
+    }
+
     fun submit() {
         val d = dir.trim()
         if (d.isBlank()) { error = "先选项目目录"; return }
@@ -377,7 +429,7 @@ fun DispatchScreen(
             }
             is RoleSubmit.Send -> s.role
         }
-        if (submitting) return
+        if (submitting || uploadingCount > 0) return
         submitting = true
         error = null
         scope.launch {
@@ -393,9 +445,12 @@ fun DispatchScreen(
                     images = pendingImages.map { it.second },
                     role = role,
                     extraDirs = extraDirs.filter { it != d },
+                    uploadScope = uploadScope?.takeIf { pendingUploads.isNotEmpty() },
                 )
                 if (!r.ok) error = r.msg.ifBlank { "派发失败" }
                 else {
+                    pendingUploads = emptyList()
+                    uploadScope = null
                     val id = r.taskId()
                     if (id != null) onDispatched(id) else onBack()
                 }
@@ -432,7 +487,7 @@ fun DispatchScreen(
             ) {
                 Button(
                     onClick = ::submit,
-                    enabled = !submitting && dir.isNotBlank(),
+                    enabled = !submitting && uploadingCount == 0 && dir.isNotBlank(),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {
                     if (submitting) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -731,6 +786,77 @@ fun DispatchScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (pendingUploads.isNotEmpty() || uploadingCount > 0) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    pendingUploads.forEach { file ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ownwardColors.Surface2,
+                            border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+                        ) {
+                            Row(
+                                Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.AttachFile, null, tint = ownwardColors.TextDim, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    "${file.name} · ${UploadLimits.formatBytes(file.bytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                IconButton(
+                                    onClick = { removeUpload(file.name) },
+                                    modifier = Modifier.size(22.dp),
+                                ) {
+                                    Icon(Icons.Filled.Close, tr("移除附件", "Remove file"), modifier = Modifier.size(12.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (uploadingCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ownwardColors.Surface2,
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                                Text(tr("上传中…", "Uploading…"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.TextDim)
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    enabled = !submitting && pendingUploads.size < UploadLimits.MAX_FILES,
+                ) {
+                    Icon(Icons.Filled.AttachFile, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(tr("添加文件", "Add files"))
+                }
+                if (pendingUploads.isNotEmpty()) {
+                    Text(
+                        tr("${pendingUploads.size} 个文件", "${pendingUploads.size} file(s)"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             Spacer(Modifier.height(24.dp))
         }

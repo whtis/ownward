@@ -40,8 +40,21 @@ beforeAll(async () => {
   for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
   saved.fetch = g.fetch;
   g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify(reply(String(url).split("?")[0] === "/api/work/items" ? "/api/work/items" : String(url))), { status: 200 });
+    const u = String(url);
+    if (u.startsWith("/api/uploads?") && init?.method === "POST") {
+      const qs = new URLSearchParams(u.split("?")[1] || "");
+      const name = qs.get("name") || "upload";
+      const scope = qs.get("scope") || "";
+      const bytes = init.body instanceof Blob ? init.body.size : String(init.body || "").length;
+      calls.push({ url: u, body: { scope, name, bytes } });
+      return new Response(JSON.stringify({ ok: true, name, bytes }), { status: 200 });
+    }
+    if (u.startsWith("/api/uploads?")) {
+      calls.push({ url: u, body: null });
+      return new Response(JSON.stringify({ ok: true, files: [] }), { status: 200 });
+    }
+    calls.push({ url: u, body: init?.body ? JSON.parse(String(init.body)) : null });
+    return new Response(JSON.stringify(reply(u.split("?")[0] === "/api/work/items" ? "/api/work/items" : u)), { status: 200 });
   };
   ({ h, render } = await import("preact"));
   ({ act } = await import("preact/test-utils"));
@@ -82,6 +95,33 @@ test("角色草稿：写一句发送 → POST /api/assistant/dispatch-role {role
   expect(calls.find((c) => c.url === "/api/assistant/dispatch-role")?.body).toEqual({ roleId: "erp", text: "给客户列表加分页" });
   expect(location.search).toBe("?tab=work&item=20261104-newt");
   expect((root.querySelector(".nx-input") as HTMLTextAreaElement | null)?.value || "").toBe("");
+  render(null, root);
+});
+
+test("角色草稿支持上传任意文件：文件选择器不限 accept，上传后带 uploadScope 派发并清理草稿 scope", async () => {
+  const { Draft } = await import("./Draft.tsx");
+  const root = await mount(h(Draft, { itemId: "new:role:erp" }));
+  const fileInput = root.querySelector('input[type="file"]') as HTMLInputElement;
+  expect(fileInput).not.toBeNull();
+  expect(fileInput.getAttribute("accept")).toBeNull();
+  calls.length = 0;
+  const pdf = new File(["pdf-bytes"], "spec.pdf", { type: "application/pdf" });
+  Object.defineProperty(fileInput, "files", { value: [pdf], configurable: true });
+  await act(async () => {
+    fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    await sleep(40);
+  });
+  const uploadCall = calls.find((c) => c.url.startsWith("/api/uploads?"));
+  expect(uploadCall?.body.name).toBe("spec.pdf");
+  expect(uploadCall?.body.scope).toMatch(/^draft-/);
+  expect(root.querySelector(".nx-file-chip")?.textContent).toContain("spec.pdf");
+  await act(async () => {
+    setVal(root.querySelector(".nx-input"), "按这份 PDF 实现");
+    (root.querySelector(".nx-composer .nx-btn.primary") as HTMLElement).click();
+    await sleep(40);
+  });
+  const dispatchCall = calls.find((c) => c.url === "/api/assistant/dispatch-role");
+  expect(dispatchCall?.body).toEqual({ roleId: "erp", text: "按这份 PDF 实现", uploadScope: uploadCall!.body.scope });
   render(null, root);
 });
 

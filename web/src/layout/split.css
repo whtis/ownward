@@ -1,0 +1,92 @@
+/* 全站统一可拖拽分割条（web/DESIGN.md）：10px 隐形热区 + 2px 悬停/拖拽指示线，零阴影、零硬编码色值。 */
+
+.nx-split-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  z-index: 12;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: transparent;
+  outline: none;
+}
+
+.nx-split-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease 60ms, background-color 120ms ease;
+}
+
+.nx-split-handle:hover::after {
+  opacity: 0.72;
+}
+
+.nx-split-handle:focus-visible::after {
+  opacity: 1;
+  transition-delay: 0ms;
+}
+
+.nx-split-handle[data-dragging="true"]::after {
+  opacity: 1;
+  transition-delay: 0ms;
+}
+
+.nx-split-handle[data-snap="true"]::after {
+  opacity: 1;
+  background: var(--text-tertiary);
+  transition-delay: 0ms;
+}
+
+.nx-split-handle[data-overlay="true"] {
+  z-index: 38;
+}
+
+/* 外壳左栏与圆角主舞台之间的分割条：上下对齐 .nx-stage 的 6px 内边距 */
+.nx-split-shell {
+  top: 6px;
+  bottom: 6px;
+  z-index: 16;
+}
+
+/* 拖拽期间锁全局鼠标手势并屏蔽 iframe 抢夺 pointer 事件 */
+html[data-nx-resizing="true"],
+html[data-nx-resizing="true"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+html[data-nx-resizing="true"] iframe {
+  pointer-events: none !important;
+}
+
+@media (max-width: 1200px) {
+  .nx-split-hide-1200 { display: none !important; }
+}
+
+@media (max-width: 960px) {
+  .nx-split-hide-960 { display: none !important; }
+}
+
+@media (max-width: 760px) {
+  .nx-split-hide-760 { display: none !important; }
+}
+
+@media (max-width: 640px) {
+  .nx-split-handle { display: none !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nx-split-handle::after { transition: none; }
+}

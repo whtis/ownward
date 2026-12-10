@@ -55,5 +55,8 @@ test("pickSegment：地址里的轮次对得上就用，对不上 / 没给就看
 test("过程入口的计数：思考 / 步数 / 改文件 / 用时 / 出错", () => {
   const list = [u("改", "2026-11-04T10:00:00Z"), { role: "thinking", text: "想" }, tool("Edit", "a.ts"), tool("Edit", "a.ts"), tool("⚠️ 出错", "x"), a("好了", "2026-11-04T10:02:05Z")];
   const m = conversationModel({ messages: list, turn: "idle" });
-  expect(segmentSummary(m.segs[0], m.msgs)).toEqual({ thinking: 1, tools: 3, edits: 1, durationMs: 125_000, errors: 1, processCount: 4 });
+  expect(segmentSummary(m.segs[0], m.msgs)).toEqual({
+    thinking: 1, tools: 3, toolCalls: 3, hasCallIds: false, edits: 1, editsProven: false,
+    durationMs: 125_000, errors: 1, systemErrors: 0, toolErrors: 1, processCount: 4, verifications: [],
+  });
 });

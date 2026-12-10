@@ -1,5 +1,7 @@
 package ai.ownward.app.ui
 
+import ai.ownward.app.AppRoute
+import ai.ownward.app.feedEntryAppRoute
 import ai.ownward.app.data.FeedEntry
 import ai.ownward.app.data.LarkChat
 import ai.ownward.app.data.LarkMessage
@@ -68,6 +70,7 @@ fun SourcesScreen(
     client: OwnwardClient,
     onBack: (() -> Unit)? = null,
     onOpenObserve: (ccId: String?, taskId: String?) -> Unit = { _, _ -> },
+    onOpenRoute: (AppRoute) -> Unit = {},
 ) {
     var tab by remember { mutableStateOf(0) }
     var timezone by remember { mutableStateOf<String?>(null) }
@@ -100,7 +103,7 @@ fun SourcesScreen(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
             when (tab) {
-                0 -> FeedTab(client, timezone)
+                0 -> FeedTab(client, timezone, onOpenRoute = onOpenRoute)
                 1 -> LarkTab(client, timezone, onOpen = { openChat = it })
                 else -> ExternalSessionsTab(client, onOpenObserve = onOpenObserve)
             }
@@ -110,7 +113,7 @@ fun SourcesScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FeedTab(client: OwnwardClient, timezone: String?) {
+private fun FeedTab(client: OwnwardClient, timezone: String?, onOpenRoute: (AppRoute) -> Unit) {
     var list by remember { mutableStateOf<List<FeedEntry>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var loaded by remember { mutableStateOf(false) }
@@ -162,7 +165,7 @@ private fun FeedTab(client: OwnwardClient, timezone: String?) {
                 Text(if (list.isEmpty()) tr("还没有通知", "No notifications yet") else tr("没有符合筛选的通知", "No notifications match the filter"), style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(32.dp))
             }
-            items(shown.size, key = { i -> feedKey(shown[i]) }) { i -> FeedRow(shown[i], now, timezone) }
+            items(shown.size, key = { i -> feedKey(shown[i]) }) { i -> FeedRow(shown[i], now, timezone, onOpenRoute) }
         }
     }
 }
@@ -187,15 +190,26 @@ private fun SourceBadge(src: String) {
     }
 }
 
-/** 一行 = 来源图标 · 时间 · 一句话 · 已通知 / 仅记录标；有链接的整行可点 */
+/** 一行 = 来源图标 · 时间 · 一句话 · 已通知 / 仅记录标；有站内目标或链接的整行可点 */
 @Composable
-private fun FeedRow(e: FeedEntry, now: Long, timezone: String?) {
+private fun FeedRow(e: FeedEntry, now: Long, timezone: String?, onOpenRoute: (AppRoute) -> Unit) {
     val uriHandler = LocalUriHandler.current
     val flag = feedFlag(e)
-    val link = e.link?.takeIf { it.startsWith("http") }
+    val inAppRoute = feedEntryAppRoute(e)
+    val link = if (inAppRoute == null) e.link?.takeIf { it.startsWith("http") } else null
+    val clickable = inAppRoute != null || link != null
     Row(
         Modifier.fillMaxWidth()
-            .then(if (link != null) Modifier.clickable { runCatching { uriHandler.openUri(link) } } else Modifier)
+            .then(
+                if (clickable) {
+                    Modifier.clickable {
+                        if (inAppRoute != null) onOpenRoute(inAppRoute)
+                        else if (link != null) runCatching { uriHandler.openUri(link) }
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -210,7 +224,13 @@ private fun FeedRow(e: FeedEntry, now: Long, timezone: String?) {
                 Spacer(Modifier.width(8.dp))
                 Text(flag.text, style = MaterialTheme.typography.labelSmall,
                     color = if (flag.notified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                if (link != null) { Spacer(Modifier.width(8.dp)); Text(tr("打开链接 ›", "Open link ›"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+                if (inAppRoute != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(tr("查看 ›", "Open ›"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                } else if (link != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(tr("打开链接 ›", "Open link ›"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
             }
         }
     }

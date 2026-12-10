@@ -32,9 +32,9 @@ BUILD="$(awk '/versionCode = [0-9]+/ {print $3; exit}' "$ROOT/clients/android/ap
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 echo "== 编译（${VERSION} / ${BUILD}）"
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
-  -framework Cocoa -framework WebKit -framework Carbon -framework QuartzCore -framework CryptoKit \
+  -framework Cocoa -framework WebKit -framework Carbon -framework QuartzCore -framework CryptoKit -framework UserNotifications -framework Security -framework Network \
   -file-prefix-map "$ROOT"=. \
-  "$HERE/AppMain.swift" "$HERE/Ownward.swift" "$HERE/DesktopSetup.swift" "$HERE/DesktopUpdater.swift" \
+  "$HERE/AppMain.swift" "$HERE/ConnectionManager.swift" "$HERE/ConnectPanel.swift" "$HERE/Ownward.swift" "$HERE/NotificationRouter.swift" "$HERE/DesktopSetup.swift" "$HERE/DesktopUpdater.swift" \
   "$HERE/Pet/PetModels.swift" \
   "$HERE/Pet/PetRenderer.swift" \
   "$HERE/Pet/OwnwardClient.swift" \

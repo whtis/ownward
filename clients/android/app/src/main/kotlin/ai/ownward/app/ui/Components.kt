@@ -56,6 +56,15 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.Slideshow
+import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -80,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -418,9 +428,8 @@ fun DevMessageRow(
             horizontalAlignment = Alignment.End,
         ) {
             Surface(shape = RoundedCornerShape(20.dp), color = ownwardColors.UserBubble, modifier = copy) {
-                Text(
-                    msg.text,
-                    style = MaterialTheme.typography.bodyLarge,
+                UserMessageContent(
+                    text = msg.text,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
@@ -460,6 +469,121 @@ fun DevMessageRow(
         )
     }
     MsgImages(msg.images, client, alignEnd = msg.role == "user") // 用户消息带附件时，缩略图跟在气泡下、同样靠右
+}
+
+/** 文件类型图标：全部采用 Material Outlined 线框图标，不使用 emoji */
+private fun fileKindIcon(kind: UserFileKind): ImageVector = when (kind) {
+    UserFileKind.DOC -> Icons.Outlined.Description
+    UserFileKind.SHEET -> Icons.Outlined.TableChart
+    UserFileKind.SLIDE -> Icons.Outlined.Slideshow
+    UserFileKind.CODE -> Icons.Outlined.Code
+    UserFileKind.ARCHIVE -> Icons.Outlined.FolderZip
+    UserFileKind.IMAGE -> Icons.Outlined.Image
+    UserFileKind.MEDIA -> Icons.Outlined.PlayCircle
+    UserFileKind.FILE -> Icons.AutoMirrored.Outlined.InsertDriveFile
+}
+
+/** 结构化文件附件卡片列表：只展类型图标、文件名（单行省略）与弱化格式/大小，隐藏本机绝对路径 */
+@Composable
+fun UserFileCards(files: List<UserFileAttachment>, modifier: Modifier = Modifier) {
+    if (files.isEmpty()) return
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        files.forEach { file ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = ownwardColors.Surface2,
+                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+            ) {
+                Row(
+                    Modifier.padding(start = 8.dp, end = 11.dp, top = 7.dp, bottom = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(ownwardColors.Surface3),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            fileKindIcon(file.kind),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            file.name,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            file.subtitle,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 解析后的用户消息内容：分离 📎×N 计数徽标、正文与末尾 [附件] 文件卡片 */
+@Composable
+fun UserMessageContent(
+    text: String,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    val parsed = remember(text) { parseUserMessage(text) }
+    val hasBody = parsed.body.isNotBlank()
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (parsed.attachments > 0) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = ownwardColors.Surface2,
+                border = BorderStroke(1.dp, ownwardColors.OutlineFaint),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.AttachFile,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        tr("附件 ×${parsed.attachments}", "Attachment ×${parsed.attachments}"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        if (hasBody) {
+            Text(
+                parsed.body,
+                style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                maxLines = maxLines,
+                overflow = overflow,
+            )
+        }
+        if (parsed.files.isNotEmpty()) {
+            UserFileCards(parsed.files)
+        }
+    }
 }
 
 /** 「已带上角色「X」的记忆」：两侧细线夹一行小字，跟 web 的 handoff-divider 一个样子 */
@@ -502,11 +626,13 @@ private fun MsgImages(images: List<String>?, client: OwnwardClient, alignEnd: Bo
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         urls.forEachIndexed { i, url ->
+            val req = remember(url, auth) { ownwardImageRequest(context, url, auth).build() }
             coil.compose.AsyncImage(
-                model = ownwardImageRequest(context, url, auth).build(),
+                model = req,
                 contentDescription = null,
                 modifier = Modifier
-                    .heightIn(max = 240.dp)
+                    .heightIn(min = 120.dp, max = 240.dp)
+                    .widthIn(min = 120.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .viewerThumb(i, urls.size) { viewing = i },
@@ -551,12 +677,25 @@ fun FeedRow(
  */
 @Composable
 fun ToolRunGroup(msgs: List<DevMsg>, live: Boolean, initiallyOpen: Boolean = false) {
-    // 过程页：失败的组默认展开（initiallyOpen）；对话里照旧收起
+    // 过程页：失败的组默认展开（initiallyOpen）；运行中新出错自动展开，用户手动切换后尊重用户选择（规则 12）
+    var userToggled by rememberSaveable { mutableStateOf(false) }
     var open by rememberSaveable { mutableStateOf(initiallyOpen) }
+    val expandedGaps = remember { mutableStateOf(emptySet<Int>()) }
     val errors = msgs.count { it.isToolError() }
+    LaunchedEffect(errors) {
+        if (errors > 0 && !userToggled) open = true
+    }
+    val groupCount = countToolGroup(msgs)
     val subtitle = toolRunSubtitle(msgs, live)
+    val headText = if (live) {
+        if (groupCount.hasCallIds) tr("⚙ 正在执行 · 第 ${groupCount.count} 次调用", "⚙ Running · call ${groupCount.count}")
+        else tr("⚙ 正在执行 · 工具记录 ${groupCount.count} 条", "⚙ Running · ${groupCount.count} tool logs")
+    } else {
+        if (groupCount.hasCallIds) tr("⚙ 执行了 ${groupCount.count} 次调用", "⚙ Ran ${groupCount.count} calls")
+        else tr("⚙ 工具记录 ${groupCount.count} 条", "⚙ ${groupCount.count} tool logs")
+    }
     // 点开/收起；长按复制整段明细（收起状态下也能复制，不用先展开）
-    val copy = copyOnLongPress(onClick = { open = !open }, indicate = true) {
+    val copy = copyOnLongPress(onClick = { userToggled = true; open = !open }, indicate = true) {
         msgs.joinToString("\n") { "${it.toolLabel()} ${it.text}".trim() }
     }
     Surface(
@@ -568,7 +707,7 @@ fun ToolRunGroup(msgs: List<DevMsg>, live: Boolean, initiallyOpen: Boolean = fal
         Column(Modifier.then(copy).padding(horizontal = 12.dp, vertical = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (live) tr("⚙ 正在执行 · 第 ${msgs.size} 步", "⚙ Running · step ${msgs.size}") else tr("⚙ 执行了 ${msgs.size} 步", "⚙ Ran ${msgs.size} steps"),
+                    headText,
                     style = MaterialTheme.typography.bodySmall,
                     color = ownwardColors.TextDim,
                 )
@@ -602,8 +741,44 @@ fun ToolRunGroup(msgs: List<DevMsg>, live: Boolean, initiallyOpen: Boolean = fal
             }
         }
     }
-    // 明细走原来的 ToolRow：每条仍可单独展开看完整输出，出错条默认展开标红
-    if (open) msgs.forEach { ToolRow(name = it.toolLabel(), text = it.text, initiallyOpen = it.isToolError(), isError = it.isToolError()) }
+    // 明细走原来的 ToolRow：失败组超 6 条时原序折叠非错行，立即露出失败行与原因（规则 12）
+    if (open) {
+        if (errors > 0 && msgs.size > 6) {
+            for (chunk in partitionErrorGroup(msgs)) {
+                when (chunk) {
+                    is ErrorGroupChunk.Item -> {
+                        val m = chunk.msg
+                        ToolRow(name = m.toolDisplayName(), text = m.text, initiallyOpen = m.isToolError(), isError = m.isToolError())
+                    }
+                    is ErrorGroupChunk.Collapsed -> {
+                        if (expandedGaps.value.contains(chunk.offset)) {
+                            chunk.msgs.forEach { m ->
+                                ToolRow(name = m.toolDisplayName(), text = m.text, initiallyOpen = m.isToolError(), isError = m.isToolError())
+                            }
+                        } else {
+                            val gapLabel = when (chunk.position) {
+                                "before" -> tr("前 ${chunk.msgs.size} 条记录 · 展开", "${chunk.msgs.size} earlier logs · Expand")
+                                "after" -> tr("后 ${chunk.msgs.size} 条记录 · 展开", "${chunk.msgs.size} later logs · Expand")
+                                else -> tr("中间 ${chunk.msgs.size} 条记录 · 展开", "${chunk.msgs.size} logs between · Expand")
+                            }
+                            Text(
+                                gapLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = ownwardColors.TextDim,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { expandedGaps.value = expandedGaps.value + chunk.offset }
+                                    .padding(horizontal = 24.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            msgs.forEach { ToolRow(name = it.toolDisplayName(), text = it.text, initiallyOpen = it.isToolError(), isError = it.isToolError()) }
+        }
+    }
 }
 
 @Composable

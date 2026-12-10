@@ -5,7 +5,9 @@
 // 改调度（POST /api/schedules/update）：只对 editable 的 LaunchAgent（间隔 / 每天 / 每周三种，不是 cron；crontab 条目服务端不让改）。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
+import { maybeRequestBrowserNotifyPermission } from "../notify/notify.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
@@ -61,6 +63,7 @@ function Usage() {
 
 function QuickActions() {
   const [busy, setBusy] = useState("");
+  const remote = isRemoteSession();
   const act = async (key: string, run: () => Promise<{ ok: boolean; msg?: string }>) => {
     setBusy(key);
     try { const r = await run(); toast(r.msg || (r.ok ? t("已触发") : t("没办成")), r.ok ? "info" : "bad"); } finally { setBusy(""); }
@@ -72,10 +75,10 @@ function QuickActions() {
     <div class="nx-set-acts">
       <B k="heartbeat" label="立即心跳" run={action("heartbeat")} />
       <B k="triage" label="立即分流" run={action("triage")} />
-      <B k="test-notify" label="发测试通知" run={action("test-notify")} />
-      <B k="open-vault" label="在 Obsidian 打开今日" run={action("open-vault")} />
+      <B k="test-notify" label="发测试通知" run={() => { maybeRequestBrowserNotifyPermission(); return action("test-notify")(); }} />
+      {!remote && <B k="open-vault" label="在 Obsidian 打开今日" run={action("open-vault")} />}
       <B k="breaker-reset" label="恢复后台 AI" run={action("breaker-reset")} />
-      <button type="button" class="nx-btn sm danger" disabled={!!busy} onClick={() => void restart(setBusy)}>{busy === "restart" ? t("重启中…") : t("重启 daemon")}</button>
+      {!remote && <button type="button" class="nx-btn sm danger" disabled={!!busy} onClick={() => void restart(setBusy)}>{busy === "restart" ? t("重启中…") : t("重启 daemon")}</button>}
     </div>
   );
 }

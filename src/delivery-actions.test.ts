@@ -9,12 +9,16 @@ import type { WorkTask } from "./dispatch.ts";
 import {
   buildDeliveryLaunchdPlist,
   buildDeliveryWrapperScript,
+  DELIVER_OPTS_EXISTING_PR_SYNCED,
+  DELIVER_OPTS_EXISTING_PR_UPDATE,
   DELIVER_OPTS_GIT,
   DELIVER_OPTS_STAGE,
+  DELIVER_OPTS_STAGE_WITH_PR,
   DELIVERY_LAUNCHD_PREFIX,
   deliveryArtifactPaths,
   extractDeliveryFailureHint,
   listDeliveryJobs,
+  mapOptionToDeliveryKind,
   onDeliveryRoomEvent,
   openDeliveryCard,
   openRoomHaltCard,
@@ -25,6 +29,8 @@ import {
   runDeliveryAction,
   useDeliveryDepsForTest,
 } from "./delivery-actions.ts";
+import { extractExistingPrUrl, type RepoStatus } from "./repo-panel.ts";
+import { listSessionReceipts } from "./session-receipts.ts";
 import { getRoom, readTimeline, saveRoom } from "./rooms/store.ts";
 import type { Room, RoomOutboundEvent } from "./rooms/types.ts";
 
@@ -913,5 +919,289 @@ describe("交付动作卡与一键发布执行器", () => {
     // abort 后 dev 工作区必须干净（不留未合并冲突态）
     const status = Bun.spawnSync(["git", "-C", devRepo, "status", "--short"], { stdout: "pipe" });
     expect(Buffer.from(status.stdout).toString("utf8").trim()).toBe("");
+  });
+
+  test("已有打开的 PR 时：openDeliveryCard 自动切换选项，runDeliveryAction 幂等推送并复用 PR 不再报 already exists", async () => {
+    expect(extractExistingPrUrl(
+      'a pull request for branch "fix/dev/daily-audit-20261208-inspection-fixes" into branch "main" already exists:\nhttps://github.com/example/service-standard/pull/251\n',
+    )).toBe("https://github.com/example/service-standard/pull/251");
+    expect(extractExistingPrUrl("normal error without already-exists marker https://github.com/a/b/pull/1")).toBeNull();
+    expect(mapOptionToDeliveryKind("更新已有 PR")).toBe("pr");
+    expect(mapOptionToDeliveryKind("确认已有 PR")).toBe("pr");
+
+    const prUrl = "https://github.com/example/service-standard/pull/251";
+    const subscribed: Array<{ taskId: string; url: string }> = [];
+    let curPr: { number: number; state: string; url: string; isDraft: boolean; title: string } | null = {
+      number: 251,
+      state: "OPEN",
+      url: prUrl,
+      isDraft: false,
+      title: "fix: 巡检规则修复",
+    };
+    let curAhead = 0;
+    let curUpstream = true;
+    let curDirty = 0;
+    let prActThrow = false;
+
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => tasks.find((t) => t.id === id),
+      tasks: () => tasks,
+      repoStatus: async (id) => {
+        const t = tasks.find((x) => x.id === id)!;
+        return {
+          branch: t.branch || "main",
+          dirty: curDirty,
+          ahead: curAhead,
+          behind: 0,
+          statusShort: curDirty ? " M a.go" : "",
+          diffStat: "2 files changed, 20 insertions(+)",
+          recentLog: "15dbb87f fix: guard",
+          isWorktree: true,
+          gitOk: true,
+          upstream: curUpstream,
+          pr: curPr,
+        };
+      },
+      repoAct: async (id, action, msg) => {
+        repoActs.push({ id, action, msg });
+        if (action === "pr" && prActThrow) {
+          throw new Error(`a pull request for branch "fix/dev/daily-audit-20261208-inspection-fixes" into branch "main" already exists:\n${prUrl}\n`);
+        }
+        return action === "pr" ? prUrl : `已推送 ${id}`;
+      },
+      openAction: (a: any) => { actions.push(a); },
+      subscribePr: (taskId, url) => { subscribed.push({ taskId, url }); },
+      recordNotice: () => null,
+      log: () => {},
+    });
+
+    // 1. 纯 Git 仓已有 OPEN PR 且已全部推送：openDeliveryCard 给出「确认已有 PR / 暂不发布」并附 PR 提示
+    const cardSynced = await openDeliveryCard("t-git");
+    expect(cardSynced.ok).toBe(true);
+    if (cardSynced.ok) {
+      expect(cardSynced.options).toEqual([...DELIVER_OPTS_EXISTING_PR_SYNCED]);
+      expect(cardSynced.prUrl).toBe(prUrl);
+    }
+    expect(actions.at(-1)?.reason).toContain("PR #251");
+
+    // 2. 纯 Git 仓已有 OPEN PR 但仍有未推送提交：给出「更新已有 PR / 仅推送分支 / 暂不发布」
+    curAhead = 2;
+    const cardUpdate = await openDeliveryCard("t-git");
+    expect(cardUpdate.ok).toBe(true);
+    if (cardUpdate.ok) expect(cardUpdate.options).toEqual([...DELIVER_OPTS_EXISTING_PR_UPDATE]);
+
+    // 3. 含 scripts/stage.sh 的仓已有 OPEN PR：保留预发布上线并把 PR 按钮切换为「更新已有 PR」
+    const cardStagePr = await openDeliveryCard("t-stage");
+    expect(cardStagePr.ok).toBe(true);
+    if (cardStagePr.ok) expect(cardStagePr.options).toEqual([...DELIVER_OPTS_STAGE_WITH_PR]);
+
+    // 4. 点选旧卡上的「提交并开 PR」且分支已干净同步：无需调 gh pr create，直接幂等复用 PR #251 并落盘成功回执
+    curAhead = 0;
+    curDirty = 0;
+    curUpstream = true;
+    repoActs.length = 0;
+    const reuseClean = await runDeliveryAction({
+      taskId: "t-git",
+      action: "pr",
+      via: "web",
+      choiceLabel: "提交并开 PR",
+      decisionId: "t-git:action:deliver:t-git",
+      actionId: "deliver:t-git",
+    });
+    expect(reuseClean.ok).toBe(true);
+    if (reuseClean.ok) {
+      expect(reuseClean.url).toBe(prUrl);
+      expect(reuseClean.msg).toContain("已复用已有 PR");
+    }
+    expect(repoActs).toEqual([]);
+    expect(subscribed).toEqual([{ taskId: "t-git", url: prUrl }]);
+    const receipt = listSessionReceipts({ taskIds: ["t-git"], dataRoot: root }).at(-1)!;
+    expect(receipt.status).toBe("pr_opened");
+    expect(receipt.prUrl).toBe(prUrl);
+
+    // 5. 已有 OPEN PR 且工作区仍有未提交改动：自动 commit + push 更新原 PR 并复用链接
+    curDirty = 1;
+    curAhead = 0;
+    repoActs.length = 0;
+    const reuseDirty = await runDeliveryAction({ taskId: "t-git", action: "pr", via: "web", choiceLabel: "更新已有 PR" });
+    expect(reuseDirty.ok).toBe(true);
+    expect(repoActs.map((x) => x.action)).toEqual(["commit", "push"]);
+
+    // 6. 竞态兜底：repoStatus 未查到 PR，但 repoAct("pr") 抛出 GitHub already exists 报错 → 自动补推并幂等复用 PR
+    curPr = null;
+    curDirty = 0;
+    curAhead = 1;
+    prActThrow = true;
+    repoActs.length = 0;
+    const raceRecover = await runDeliveryAction({ taskId: "t-git", action: "pr", via: "web", choiceLabel: "提交并开 PR" });
+    expect(raceRecover.ok).toBe(true);
+    if (raceRecover.ok) {
+      expect(raceRecover.url).toBe(prUrl);
+      expect(raceRecover.job.status).toBe("succeeded");
+    }
+    expect(repoActs.map((x) => x.action)).toEqual(["pr", "push"]);
+  });
+
+  test("父子协作任务同仓同分支交付卡去重与联动收敛；不同仓库分支互不误伤；父任务空分支拒挂重复卡", async () => {
+    const otherRepo = join(root, "other-repo");
+    mkdirSync(join(otherRepo, ".git"), { recursive: true });
+    const sharedBranch = "fix/dev/shared-fix";
+    const parentTask: WorkTask = {
+      id: "t-parent",
+      project: "ordinary",
+      projectDir: gitRepo,
+      cwd: join(root, "wt-parent"),
+      branch: sharedBranch,
+      task: "父任务巡检修Bug",
+      title: "父任务巡检修Bug",
+      mode: "agy-bg",
+      startedAt: new Date().toISOString(),
+      status: "exited",
+      exitCode: 0,
+    };
+    const childSameBranch: WorkTask = {
+      id: "t-child-same",
+      project: "ordinary",
+      projectDir: gitRepo,
+      cwd: join(root, "wt-child-same"),
+      branch: sharedBranch,
+      task: "子任务同分支修Bug",
+      title: "子任务同分支修Bug",
+      mode: "agy-bg",
+      startedAt: new Date().toISOString(),
+      status: "exited",
+      exitCode: 0,
+      delegation: { parentTaskId: "t-parent", rootTaskId: "t-parent", depth: 1, purpose: "work" },
+    };
+    const childOtherRepo: WorkTask = {
+      id: "t-child-other",
+      project: "other-repo",
+      projectDir: otherRepo,
+      cwd: join(root, "wt-child-other"),
+      branch: "ownward/t-child-other",
+      task: "跨仓子任务修Bug",
+      title: "跨仓子任务修Bug",
+      mode: "agy-bg",
+      startedAt: new Date().toISOString(),
+      status: "exited",
+      exitCode: 0,
+      delegation: { parentTaskId: "t-parent", rootTaskId: "t-parent", depth: 1, purpose: "work" },
+    };
+    const familyTasks = [parentTask, childSameBranch, childOtherRepo];
+    const openActs: Action[] = [];
+    const resolvedActs: Array<{ id: string; resolution: string }> = [];
+    const notices: Array<{ taskId: string | null; text: string }> = [];
+    const statusByTask = new Map<string, RepoStatus>([
+      ["t-parent", {
+        branch: sharedBranch, dirty: 0, ahead: 1, behind: 0, statusShort: "", diffStat: "1 file changed", recentLog: "aaa1111 fix",
+        isWorktree: true, gitOk: true, upstream: false, localAhead: 1, pr: null,
+      }],
+      ["t-child-same", {
+        branch: sharedBranch, dirty: 0, ahead: 1, behind: 0, statusShort: "", diffStat: "1 file changed", recentLog: "aaa1111 fix",
+        isWorktree: true, gitOk: true, upstream: false, localAhead: 1, pr: null,
+      }],
+      ["t-child-other", {
+        branch: "ownward/t-child-other", dirty: 0, ahead: 1, behind: 0, statusShort: "", diffStat: "2 files changed", recentLog: "bbb2222 fix",
+        isWorktree: true, gitOk: true, upstream: false, localAhead: 1, pr: null,
+      }],
+    ]);
+
+    useDeliveryDepsForTest({
+      dataRoot: root,
+      task: (id) => familyTasks.find((t) => t.id === id),
+      tasks: () => familyTasks,
+      repoStatus: async (id) => statusByTask.get(id)!,
+      repoAct: async (id, action) => (action === "pr"
+        ? (id === "t-child-other" ? "https://github.com/org/other/pull/99" : "https://github.com/org/ordinary/pull/251")
+        : `已推送 ${id}`),
+      openAction: (a: any) => {
+        const next: Action = {
+          ...a,
+          state: "open",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        const idx = openActs.findIndex((x) => x.id === next.id);
+        if (idx >= 0) openActs[idx] = next;
+        else openActs.push(next);
+      },
+      listActions: () => openActs.filter((a) => a.state === "open"),
+      resolveAction: (id, resolution) => {
+        const hit = openActs.find((x) => x.id === id && x.state === "open");
+        if (!hit) return false;
+        hit.state = "resolved";
+        hit.resolution = resolution;
+        resolvedActs.push({ id, resolution });
+        return true;
+      },
+      recordNotice: (n: any) => { notices.push({ taskId: n.taskId, text: n.text }); return null; },
+      log: () => {},
+    });
+
+    // 1. 子任务先挂出交付卡 → 父任务对同仓同分支再调 openDeliveryCard 时自动去重复用子任务卡，不建第二张卡
+    const childCard = await openDeliveryCard("t-child-same");
+    expect(childCard.ok).toBe(true);
+    expect(openActs.filter((a) => a.state === "open").map((a) => a.id)).toEqual(["deliver:t-child-same"]);
+
+    const dupParentCard = await openDeliveryCard("t-parent");
+    expect(dupParentCard.ok).toBe(true);
+    if (dupParentCard.ok) {
+      expect(dupParentCard.deduplicated).toBe(true);
+      expect(dupParentCard.actionId).toBe("deliver:t-child-same");
+      expect(dupParentCard.reusedFromTaskId).toBe("t-child-same");
+    }
+    expect(openActs.filter((a) => a.state === "open").map((a) => a.id)).toEqual(["deliver:t-child-same"]);
+
+    // 2. 假设历史状态或并发下父/子/跨仓子同时各挂了一张 open 卡：
+    //    在子任务上执行「提交并开 PR」后，同仓同分支的父任务卡自动 synced-pr 收敛，跨仓子任务卡不受影响
+    openActs.push({
+      id: "deliver:t-parent",
+      kind: "decide",
+      source: "delivery",
+      title: "可交付放行：父任务巡检修Bug",
+      reason: "test",
+      ref: { task_id: "t-parent" },
+      options: [...DELIVER_OPTS_GIT],
+      state: "open",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    await openDeliveryCard("t-child-other");
+    expect(openActs.filter((a) => a.state === "open").map((a) => a.id).sort()).toEqual([
+      "deliver:t-child-other",
+      "deliver:t-child-same",
+      "deliver:t-parent",
+    ]);
+
+    const childPr = await runDeliveryAction({ taskId: "t-child-same", action: "pr", via: "web", choiceLabel: "提交并开 PR" });
+    expect(childPr.ok).toBe(true);
+    expect(resolvedActs).toEqual([{ id: "deliver:t-parent", resolution: "synced-pr" }]);
+    expect(openActs.find((a) => a.id === "deliver:t-child-other")?.state).toBe("open");
+    expect(notices.some((n) => n.taskId === "t-parent" && n.text.includes("pull/251"))).toBe(true);
+
+    // 3. 子任务已开完 PR 且父任务同分支无新增本地改动：父任务再调 openDeliveryCard 直接去重跳过
+    openActs.forEach((a) => { if (a.id === "deliver:t-child-same") a.state = "resolved"; });
+    statusByTask.set("t-parent", {
+      branch: sharedBranch, dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "1 file changed", recentLog: "aaa1111 fix",
+      isWorktree: true, gitOk: true, upstream: true, localAhead: 1,
+      pr: { number: 251, state: "OPEN", url: "https://github.com/org/ordinary/pull/251", isDraft: false, title: "fix" },
+    });
+    const afterDoneParent = await openDeliveryCard("t-parent");
+    expect(afterDoneParent.ok).toBe(true);
+    if (afterDoneParent.ok) {
+      expect(afterDoneParent.deduplicated).toBe(true);
+      expect(afterDoneParent.options).toEqual([]);
+      expect(afterDoneParent.prUrl).toBe("https://github.com/org/ordinary/pull/251");
+    }
+
+    // 4. 父任务自己在独立空分支完全无代码改动（而跨仓子任务有交付卡）：拒绝在父任务挂空卡
+    statusByTask.set("t-parent", {
+      branch: "ownward/t-parent", dirty: 0, ahead: 0, behind: 0, statusShort: "", diffStat: "", recentLog: "0000000 base",
+      isWorktree: true, gitOk: true, upstream: true, localAhead: 0, pr: null,
+    });
+    const emptyParent = await openDeliveryCard("t-parent");
+    expect(emptyParent.ok).toBe(false);
+    if (!emptyParent.ok) expect((emptyParent as { ok: false; msg: string }).msg).toContain("无独立代码改动");
   });
 });

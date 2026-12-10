@@ -1,7 +1,7 @@
-# Ownward for iOS 4.8.0
+# Ownward for iOS 4.9.0
 
-Build 202612071.
+Build 202612101.
 
-- Adds non-intrusive silent auto-updates: 12-hour throttled background checks comparing public and daemon builds, a one-time 5s idle bottom pill per build (hidden when an approval bar is visible), a More-tab indicator/row, and an update detail sheet with per-build dismiss.
-- Adds nested collaborative subtask hierarchy in the work list and a direct collaboration jump bar in task detail views.
-- Replaces generic default reasoning-effort labels with real per-engine effort identifiers.
+- Main chat upgrades: adds live turn progress and control cards (phase, live timer, step trail, partial preview, Stop / Withdraw queued / Resolve stalled), the All active / Main chat only dual-view with direct role cards, and concise dispatch card status badges.
+- Unified work list, archive & search: adds orthogonal Action / Unread filters, 5-tag action signals (Error / Release / Decide / Reply / Confirm), full collaborative subtask hierarchy, archive/restore with Undo, archived session recovery, full-text archive search, and quiet collapsible PRs in Today.
+- Upgrades Notes to Library (Notes + Shares): adds cross-tab search, 3-tier share visibility (Private / Passcode / Link) with passcode & expiry management, browser preview, copy link/bundle, revision rollback, and duplicate share cleanup.

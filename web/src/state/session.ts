@@ -36,13 +36,20 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   }, true);
 }
 
+export function hasActiveDeliveryReceipt(dev: DevMessages | null | undefined): boolean {
+  return (dev?.messages || []).some((m) =>
+    m.role === "system" && m.name === "delivery-receipt" && (m.receipt?.status === "running" || m.receipt?.status === "waiting_idle"),
+  );
+}
+
 function schedule() {
   clearTimeout(timer);
   if (!curId) return;
   const dev = session.value?.dev, running = dev?.turn === "running";
-  // 有一条还没判完的审批（decisionId 还是空的）：每 2s 跟一次，判完就能答（不管轮次在不在跑）
+  // 有一条还没判完的审批（decisionId 还是空的）或交付流水线正在执行：每 2s 跟一次，及时刷新终态
   const judging = (dev?.pending || []).some((p) => !p.decisionId);
-  timer = setTimeout(() => void poll(false), running || judging ? 2_000 : (typeof document !== "undefined" && document.hidden) ? 30_000 : 10_000);
+  const delivering = hasActiveDeliveryReceipt(dev);
+  timer = setTimeout(() => void poll(false), running || judging || delivering ? 2_000 : (typeof document !== "undefined" && document.hidden) ? 30_000 : 10_000);
 }
 
 async function poll(force: boolean) {
@@ -100,6 +107,11 @@ export function watchSession(id: string) {
 
 /** 自己刚做完一个动作（发送 / 撤回 / 中断 / 接管 / 作答），或 SSE decision 说这个会话的审批变了：立刻拉一次，不等下一轮 */
 export function refreshSession() { if (curId) void poll(true); }
+
+/** SSE work 到达时，若当前会话有正在进行的交付回执，立刻拉取最新终态 */
+export function refreshSessionIfDelivering() {
+  if (curId && hasActiveDeliveryReceipt(session.peek()?.dev)) void poll(true);
+}
 
 /** 主对话往前翻：先铺手里已有但没铺的段，不够了再向服务端多要一页消息 */
 export function showEarlier(totalSegs: number) {

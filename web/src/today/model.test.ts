@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ActionView, DecisionView, RoutineCard, StewardView } from "../types.ts";
 import {
   actionStateBody, activeShiftRows, adoptMessage, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, draftCards, familyCount, investigable, isFamilyLatest, isTaskClass,
-  itemHeadline, mailRef, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, overdueCount, proactiveStats, projectParts, projectRows, prunePicked, routineAct, signoffActionIds, routineDue, routineRef,
+  itemHeadline, mailRef, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, overdueCount, personalNeeds, proactiveStats, projectParts, projectRows, prunePicked, routineAct, signoffActionIds, routineDue, routineRef,
   routineStatus, scheduleRows, shelfExpiry, snoozeUntilTomorrowMin, stageBadge, stageOutcome, stageSendPlan, todayActions, tzCity, vetRef, type WorkItemX,
 } from "./model.ts";
 import { needsYouCount } from "../work/list-model.ts";
@@ -85,8 +85,8 @@ describe("需要你：workItems × pendingDecisions × 行动项 合并去重", 
     ];
     const actions = [A({ id: "vet:v1", kind: "decide", source: "vet" }), A({ id: "routine:daily:2026-11-04", kind: "decide" }), A({ id: "memory:goals:2026-W45", kind: "decide" }), A({ id: "lark:oc1" }), A({ id: "perm:t:1", kind: "approve" })];
     const cards = needsYou(items, decisions, actions);
-    expect(cards.map((c) => c.key)).toEqual(["d:20261104-gh:r1", "d:20261104-ab:r1", "w:20261104-cd", "w:pr:o/r#1", "a:vet:v1", "a:lark:oc1"]);
-    expect(cards.map((c) => c.kind)).toEqual(["decision", "decision", "item", "pr", "action", "action"]);
+    expect(cards.map((c) => c.key)).toEqual(["d:20261104-gh:r1", "d:20261104-ab:r1", "w:20261104-cd", "a:vet:v1", "a:lark:oc1"]);
+    expect(cards.map((c) => c.kind)).toEqual(["decision", "decision", "item", "action", "action"]);
     expect((cards[0] as { item: unknown }).item).toBeNull();
     expect((cards[1] as { item: WorkItemX }).item.id).toBe("20261104-ab");
     expect(needsYou(null, [], [])).toEqual([]);
@@ -141,12 +141,15 @@ describe("需要你的计数口径（W8 A3）", () => {
       A({ id: "memory:goals:2026-W34", kind: "decide", source: "dispatch", updatedAt: "2026-08-20T00:00:00Z" }),   // 周目标在「待你审的草稿」，两边都不算
     ];
     const s = needsSummary(items, [], actions, NOW);
-    expect(s.cards.map((c) => c.key)).toEqual(["w:20261104-ab", "w:pr:o/r#1", "a:lark:c1", "a:vet:v1"]);
+    expect(s.cards.map((c) => c.key)).toEqual(["w:20261104-ab", "a:lark:c1", "a:vet:v1"]);
+    expect(s.prs.map((x) => x.id)).toEqual(["pr:o/r#1"]);
     expect(s.older.map((a) => a.id)).toEqual(["connector-projection:x", "vet:v0"]);
-    expect([s.work, s.actions, s.vets]).toEqual([2, 1, 1]);
+    expect([s.work, s.actions, s.vets]).toEqual([1, 1, 1]);
     expect(s.work + s.actions + s.vets).toBe(s.cards.length);
-    expect(needsBreakdown(s)).toEqual([["工作 {0}", 2], ["行动项 {0}", 1], ["论证 {0}", 1]]);
+    expect(needsBreakdown(s)).toEqual([["工作 {0}", 1], ["行动项 {0}", 1], ["论证 {0}", 1]]);
     expect(needsBreakdown({ work: 3, actions: 0, vets: 0 })).toEqual([["工作 {0}", 3]]);
+    // 独立今日总览保留静默折叠的 PR 列表，不混入工作待处理卡
+    expect(personalNeeds(s).prs.map((x) => x.id)).toEqual(["pr:o/r#1"]);
   });
   test("「工作 a」= 工作页需要你的数（和轨徽标同一个数）：降到待看的失败、7 天没动静的 PR 都不算；旧 PR 单独给「PR」组", () => {
     const items = [

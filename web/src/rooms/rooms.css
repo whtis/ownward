@@ -12,7 +12,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 46px;
+  min-height: 48px;
   padding: 6px 16px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-1);
@@ -48,6 +48,8 @@
 .nx-rm-stage[data-st="running"] { color: var(--accent); font-weight: 600; }
 .nx-rm-stage[data-st="wait"] { color: var(--attention-ink); font-weight: 600; }
 .nx-rm-stage[data-st="halted"] { color: var(--danger); font-weight: 600; }
+.nx-rm-meta { font-size: 12px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.nx-rm-hops[data-warn="true"] { color: var(--attention-ink); }
 
 .nx-rm-subbar {
   display: flex;
@@ -96,6 +98,7 @@
 .nx-rm-dot[data-st="failed"] { background: var(--danger); }
 
 .nx-rm-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -260,6 +263,11 @@
   flex-shrink: 0;
 }
 
+.nx-rm-archived {
+  max-width: var(--nx-conversation-width, 1440px);
+  margin: 0 auto 8px;
+}
+
 .nx-rm-composer {
   max-width: var(--nx-conversation-width, 1440px);
   margin: 0 auto;
@@ -318,8 +326,8 @@
 
 /* 右侧黑板抽屉 */
 .nx-rm-board {
-  width: 360px;
-  max-width: 44vw;
+  width: var(--nx-room-board-w, 360px);
+  max-width: 55%;
   border-left: 1px solid var(--border-subtle);
   background: var(--surface-1);
   display: flex;
@@ -327,6 +335,7 @@
   min-height: 0;
   flex-shrink: 0;
 }
+html[data-wp] .nx-rm-board { background: transparent; }
 
 .nx-rm-board-tabs {
   display: flex;
@@ -534,12 +543,13 @@
 @media (max-width: 960px) {
   .nx-rm-board {
     position: absolute;
-    top: 46px;
+    top: 0;
     right: 0;
     bottom: 0;
-    width: min(360px, 92vw);
+    width: min(var(--nx-room-board-w, 360px), 92vw);
     max-width: 92vw;
     z-index: 20;
+    background: var(--surface-popover);
     box-shadow: var(--shadow-popover);
   }
 }

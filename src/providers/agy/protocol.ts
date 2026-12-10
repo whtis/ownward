@@ -174,6 +174,63 @@ export function normalizeAgyToolCall(rawName: unknown, rawArgs: unknown, rawKind
     return { toolName: "AskUserQuestion", input: args, approvalPayload: { kind: "question", question, options } };
   }
 
+  // Ownward 直连 MCP 工具（mcp_ownward_* / mcp__ownward__* / ownward/* / mcp(ownward/*)）必须排在 kind === "execute" 之前，
+  // 避免 agy ACP 把 MCP 工具标记为 kind="execute" 时误归类为 Bash。
+  const ownwardMcp = /^(?:mcp_ownward_|mcp__ownward__|ownward\/)([a-z][a-z0-9_]{1,63})$/.exec(name)
+    ?? /^mcp\(ownward\/([a-z][a-z0-9_]{1,63})\)$/.exec(name);
+  if (ownwardMcp) {
+    const toolName = `mcp__ownward__${ownwardMcp[1]}`;
+    return { toolName, input: args, approvalPayload: { kind: "tool", toolName, input: args } };
+  }
+
+  // Antigravity 懒加载 MCP 代理 call_mcp_tool({ ServerName, ToolName, Arguments })：
+  // 服务重启恢复历史会话时 agy CLI 会把 MCP 降级为 call_mcp_tool 且 kind="execute"（部分 ACP 帧可能省略 name 仅带 rawInput）。
+  // 只有 ServerName==="ownward" 且 ToolName 合法才归一为 mcp__ownward__<tool> 交由正常审批自动放行；
+  // 第三方 MCP 归一为 mcp__<server>__<tool>（非法参数退回 call_mcp_tool），在 noShell 下严格拦截且不误报为 Bash。
+  const callMcpKeys = new Set(["ServerName", "ToolName", "Arguments", "serverName", "toolName", "arguments", "server", "tool", "args"]);
+  const argKeys = Object.keys(args);
+  const isUnnamedCallMcp = name === "unknown-tool"
+    && argKeys.length > 0
+    && (typeof args.ServerName === "string" || typeof args.serverName === "string")
+    && (typeof args.ToolName === "string" || typeof args.toolName === "string")
+    && argKeys.every((k) => callMcpKeys.has(k));
+  if (name === "call_mcp_tool" || isUnnamedCallMcp) {
+    const server = (
+      typeof args.ServerName === "string" ? args.ServerName
+        : typeof args.serverName === "string" ? args.serverName
+          : typeof args.server === "string" ? args.server : ""
+    ).trim();
+    const tool = (
+      typeof args.ToolName === "string" ? args.ToolName
+        : typeof args.toolName === "string" ? args.toolName
+          : typeof args.tool === "string" ? args.tool : ""
+    ).trim();
+    const rawInner = args.Arguments ?? args.arguments ?? args.args;
+    let innerInput: Record<string, unknown> = args;
+    if (plain(rawInner)) {
+      innerInput = structuredClone(rawInner);
+    } else if (typeof rawInner === "string" && rawInner.trim()) {
+      try {
+        const parsed = JSON.parse(rawInner);
+        if (plain(parsed)) innerInput = parsed;
+      } catch { /* 非 JSON 字符串保留原始 args */ }
+    }
+    if (server === "ownward" && /^[a-z][a-z0-9_]{1,63}$/.test(tool)) {
+      const toolName = `mcp__ownward__${tool}`;
+      return { toolName, input: innerInput, approvalPayload: { kind: "tool", toolName, input: innerInput } };
+    }
+    if (/^[A-Za-z0-9._-]{1,64}$/.test(server) && /^[A-Za-z0-9._-]{1,64}$/.test(tool)) {
+      const toolName = `mcp__${server}__${tool}`;
+      return { toolName, input: innerInput, approvalPayload: { kind: "tool", toolName, input: innerInput } };
+    }
+    return { toolName: "call_mcp_tool", input: args, approvalPayload: { kind: "tool", toolName: "call_mcp_tool", input: args } };
+  }
+
+  // 其他第三方直连 MCP 工具同样不得因 kind="execute" 被误判为 Bash
+  if (/^mcp_/.test(name)) {
+    return { toolName: name, input: args, approvalPayload: { kind: "tool", toolName: name, input: args } };
+  }
+
   if (name === "run_command" || kind === "execute") {
     const cmd = typeof args.CommandLine === "string" ? args.CommandLine : typeof args.command === "string" ? args.command : "";
     const input = { ...args, command: cmd };
@@ -228,11 +285,6 @@ export function normalizeAgyToolCall(rawName: unknown, rawArgs: unknown, rawKind
   }
   if (name === "invoke_subagent" || name === "send_message" || name === "manage_subagents" || name === "define_subagent") {
     return { toolName: "Agent", input: args, approvalPayload: { kind: "tool", toolName: "Agent", input: args } };
-  }
-  const ownwardMcp = /^mcp_ownward_([a-z][a-z0-9_]{1,63})$/.exec(name);
-  if (ownwardMcp) {
-    const toolName = `mcp__ownward__${ownwardMcp[1]}`;
-    return { toolName, input: args, approvalPayload: { kind: "tool", toolName, input: args } };
   }
 
   return { toolName: name, input: args, approvalPayload: { kind: "tool", toolName: name, input: args } };

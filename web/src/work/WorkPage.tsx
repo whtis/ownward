@@ -4,9 +4,11 @@ import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { panelOpen, toggleDrawer } from "../state/drawer.ts";
 import { detail, selectedItem, startSelected } from "../state/selected.ts";
-import { session, watchSession } from "../state/session.ts";
+import { refreshPending } from "../state/decisions.ts";
+import { refreshSession, session, watchSession } from "../state/session.ts";
 import { firstScreenDone } from "../first-screen.ts";
 import { closePeek, listOpen, refreshWork, workItems } from "../state/work.ts";
+import { autoMarkItemSeen, shouldAutoMarkSeenOnEntry, syncManualUnreadGuardOnRoute } from "./unread-actions.ts";
 import { SpecialPane, paneKind } from "../new/pane.tsx";
 import { lazyPage } from "../lazy.tsx";
 import type { Item as ItemView } from "./Item.tsx";
@@ -51,14 +53,45 @@ export function WorkPage() {
   wRef.current = listW;
 
   useEffect(() => { startSelected(); startUsage(); if (!workItems.value) void refreshWork(); }, []);
+  // 通知点击或桌面端唤醒落在工作页（含同路由重聚焦）：立刻刷新看板、待审与当前会话，确保最新回复/审批坞立即可见
+  useEffect(() => {
+    const onRefocus = () => {
+      if (route.value.tab !== "work") return;
+      void refreshWork();
+      void refreshPending();
+      refreshSession();
+    };
+    addEventListener("nx-route-refocus", onRefocus);
+    return () => removeEventListener("nx-route-refocus", onRefocus);
+  }, []);
   // 选中会话才轮询；离开「工作」页（组件卸载）就停
   useEffect(() => { watchSession(sid); }, [sid]);
   useEffect(() => () => watchSession(""), []);
   // 首屏主数据到了（看板 + 选中的会话），次要请求（额度 / 扩展入口 / 置顶）才放行（first-screen.ts）
   const sess = session.value, boardIn = !!data;   // 在渲染里读：signal 变了这一页才重画、下面的 effect 才再判一次
   useEffect(() => { if (boardIn && (!sid || sess?.dev || sess?.error)) firstScreenDone(); });
-  // 换了一件事：peek 属于上一行，收起
-  useEffect(() => { closePeek(); }, [r.item]);
+  // 换了一件事：peek 属于上一行，收起；并同步手动未读保护守卫（离开原事项即解除守卫，刷新当前项则保持守卫）
+  const activeMatterId = r.tab === "work" && r.item && (!paneKind(r.item) || r.item.startsWith("as:") || r.item.startsWith("room:")) ? r.item : null;
+  const settledVisitRef = useRef<string>("");
+  useEffect(() => {
+    closePeek();
+    syncManualUnreadGuardOnRoute(activeMatterId);
+    if (settledVisitRef.current !== (activeMatterId || "")) settledVisitRef.current = "";
+  }, [activeMatterId]);
+  useEffect(() => () => { syncManualUnreadGuardOnRoute(null); }, []);
+  // 真正进入并打开某事项时，自动消除普通未读（点开即消）；严禁消除待处理（needs-you / 失败 / PR）或刚手动标为未读的当前项
+  const entryItem = activeMatterId
+    ? (workItems.value?.items.find((x) => x.id === activeMatterId || x.links?.sessionId === activeMatterId) ?? null)
+    : null;
+  useEffect(() => {
+    if (!activeMatterId || !entryItem) return;
+    if (settledVisitRef.current === activeMatterId) return;
+    settledVisitRef.current = activeMatterId;
+    const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    if (shouldAutoMarkSeenOnEntry(entryItem, { activeItemId: entryItem.id, hidden })) {
+      autoMarkItemSeen(entryItem.id);
+    }
+  }, [activeMatterId, entryItem?.id, Boolean(entryItem)]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && (e.key === "j" || e.key === "J")) { if (target.kind === "session") { e.preventDefault(); toggleDrawer(); } return; }

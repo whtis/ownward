@@ -1,0 +1,424 @@
+// 资料库（笔记 + 分享）DOM 冒烟（happy-dom）：
+// ① 顶部双 Tab（笔记 / 分享）+ 统一搜索 + 跨 Tab 命中一键切换；
+// ② 分享列表筛选（权限 + 隐藏已过期）、详情三档权限实时切换、显示/隐藏/重置访问码、设为永久；
+// ③ 来源溯源芯片跳回原会话、站内沙箱 iframe（严格不含 allow-same-origin）、纸墨二次确认删除。
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Window } from "happy-dom";
+
+const win = new Window({ url: "http://127.0.0.1:4517/library?tab=notes" });
+const g = globalThis as any;
+const KEYS = [
+  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
+  "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
+  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "PopStateEvent",
+  "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame",
+  "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement",
+];
+const saved: Record<string, unknown> = {};
+let h: any, render: any, act: any;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const until = async (ok: () => boolean) => { for (let i = 0; i < 60 && !ok(); i++) await act(async () => { await sleep(20); }); };
+
+const SHARE_1 = "ShareTokenOne1234567890";
+const SHARE_2 = "ShareTokenTwo1234567890";
+let shareDb: any[] = [];
+const requests: { method: string; url: string; body: any }[] = [];
+
+function resetDb() {
+  shareDb = [
+    {
+      id: SHARE_1,
+      token: SHARE_1,
+      title: "Q4 竞品价格分析",
+      summary: "含最新价格对比表",
+      slug: "q4-pricing",
+      visibility: "passcode",
+      visibilityLabel: "凭码",
+      url: `http://127.0.0.1:4517/share/code/${SHARE_1}`,
+      path: `/share/code/${SHARE_1}`,
+      previewPath: `/share/code/${SHARE_1}?preview=1`,
+      isDir: false,
+      hasPasscode: true,
+      passcode: "K7M9P2",
+      passcodeVersion: 1,
+      source: { taskId: "task-pricing-1", roleId: "owner-internal", roleName: "ownward Owner" },
+      createdAt: "2026-12-08T09:00:00Z",
+      updatedAt: "2026-12-08T09:30:00Z",
+      expiresAt: "2027-01-07T09:00:00Z",
+      expired: false,
+      bytes: 14336,
+      storageBytes: 24576,
+      revision: 2,
+      changeNote: "补齐暗色表格样式",
+      revisions: [
+        {
+          revision: 1,
+          archivedAt: "2026-12-08T09:30:00Z",
+          createdAt: "2026-12-08T09:00:00Z",
+          bytes: 10240,
+          isDir: false,
+          changeNote: "初版",
+        },
+      ],
+    },
+    {
+      id: SHARE_2,
+      token: SHARE_2,
+      title: "历史过期简报",
+      summary: "",
+      slug: "old-brief",
+      visibility: "link",
+      visibilityLabel: "免登",
+      url: `http://127.0.0.1:4517/share/link/${SHARE_2}`,
+      path: `/share/link/${SHARE_2}`,
+      previewPath: `/share/link/${SHARE_2}?preview=1`,
+      isDir: false,
+      hasPasscode: false,
+      passcode: null,
+      passcodeVersion: 0,
+      source: null,
+      createdAt: "2026-10-01T09:00:00Z",
+      expiresAt: "2026-11-01T09:00:00Z",
+      expired: true,
+      bytes: 4096,
+    },
+  ];
+}
+
+beforeAll(async () => {
+  resetDb();
+  for (const k of KEYS) {
+    saved[k] = g[k];
+    const v = (win as any)[k];
+    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
+  }
+  saved.fetch = g.fetch;
+  g.fetch = async (url: string, init?: RequestInit) => {
+    const method = (init?.method || "GET").toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    requests.push({ method, url: String(url), body });
+    const p = String(url).split("?")[0]!;
+    if (p === "/api/vault/list") return new Response(JSON.stringify({ root: "/v", dirs: ["notes"], files: [[0, "roadmap", 1]] }), { status: 200 });
+    if (p === "/api/vault/prefs") return new Response(JSON.stringify({ ok: true, recent: [], pinned: [] }), { status: 200 });
+    if (p === "/api/vault/search") return new Response(JSON.stringify({ ok: true, hits: [], total: 0, skipped: 0, truncated: false }), { status: 200 });
+    if (p === "/api/shares" && method === "GET") {
+      return new Response(JSON.stringify({ ok: true, shares: shareDb }), { status: 200 });
+    }
+    if (p === "/api/shares/batch-delete" && method === "POST") {
+      const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
+      const idSet = new Set(ids);
+      let freedBytes = 0;
+      const deletedIds: string[] = [];
+      shareDb = shareDb.filter((x) => {
+        if (idSet.has(x.token)) {
+          deletedIds.push(x.token);
+          freedBytes += x.storageBytes ?? x.bytes ?? 0;
+          return false;
+        }
+        return true;
+      });
+      return new Response(JSON.stringify({ ok: true, deletedIds, notFoundIds: [], freedBytes, msg: `已删除 ${deletedIds.length} 份分享` }), { status: 200 });
+    }
+    if (p.startsWith("/api/shares/") && p.endsWith("/rollback") && method === "POST") {
+      const id = decodeURIComponent(p.slice("/api/shares/".length, -"/rollback".length));
+      const idx = shareDb.findIndex((x) => x.token === id);
+      if (idx < 0) return new Response(JSON.stringify({ ok: false, msg: "分享不存在" }), { status: 404 });
+      const cur = { ...shareDb[idx] };
+      const targetRev = Number(body?.revision);
+      const snap = (cur.revisions || []).find((r: any) => r.revision === targetRev);
+      if (!snap) return new Response(JSON.stringify({ ok: false, msg: "未找到历史快照" }), { status: 404 });
+      const nextRev = Math.max(cur.revision || 1, ...(cur.revisions || []).map((r: any) => r.revision)) + 1;
+      const prevArchived = {
+        revision: cur.revision || 1,
+        archivedAt: "2026-12-08T10:00:00Z",
+        createdAt: cur.updatedAt || cur.createdAt,
+        bytes: cur.bytes,
+        isDir: cur.isDir,
+        changeNote: cur.changeNote,
+      };
+      cur.revisions = [prevArchived, ...(cur.revisions || []).filter((r: any) => r.revision !== targetRev)].slice(0, 3);
+      cur.revision = nextRev;
+      cur.restoredFromRevision = targetRev;
+      cur.changeNote = `回滚至 v${targetRev}`;
+      cur.bytes = snap.bytes;
+      cur.updatedAt = "2026-12-08T10:00:00Z";
+      shareDb[idx] = cur;
+      return new Response(JSON.stringify({ ok: true, share: cur, rolledBackTo: targetRev, revision: nextRev }), { status: 200 });
+    }
+    if (p.startsWith("/api/shares/") && method === "PATCH") {
+      const id = decodeURIComponent(p.slice("/api/shares/".length));
+      const idx = shareDb.findIndex((x) => x.token === id);
+      if (idx < 0) return new Response(JSON.stringify({ ok: false, msg: "分享不存在" }), { status: 404 });
+      const cur = { ...shareDb[idx] };
+      let generatedPasscode = false;
+      if (body.title) cur.title = body.title;
+      if (body.visibility) {
+        cur.visibility = body.visibility;
+        cur.visibilityLabel = body.visibility === "passcode" ? "凭码" : body.visibility === "link" ? "免登" : "私密";
+        cur.path = `/share/${body.visibility === "passcode" ? "code" : body.visibility}/${cur.token}`;
+        cur.url = `http://127.0.0.1:4517${cur.path}`;
+        cur.previewPath = `${cur.path}?preview=1`;
+        if (body.visibility === "passcode" && !cur.passcode) {
+          cur.passcode = "N8Q4W5";
+          cur.hasPasscode = true;
+          cur.passcodeVersion++;
+          generatedPasscode = true;
+        }
+      }
+      if (body.resetPasscode) {
+        cur.passcode = "R5T9Y2";
+        cur.hasPasscode = true;
+        cur.passcodeVersion++;
+        generatedPasscode = true;
+      }
+      if (body.permanent) {
+        cur.expiresAt = null;
+        cur.expired = false;
+      }
+      shareDb[idx] = cur;
+      return new Response(JSON.stringify({ ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) }), { status: 200 });
+    }
+    if (p.startsWith("/api/shares/") && method === "DELETE") {
+      const id = decodeURIComponent(p.slice("/api/shares/".length));
+      shareDb = shareDb.filter((x) => x.token !== id);
+      return new Response(JSON.stringify({ ok: true, msg: "分享已删除" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  ({ h, render } = await import("preact"));
+  ({ act } = await import("preact/test-utils"));
+  (await import("../router.ts")).resetRouteForTests();
+});
+
+afterAll(() => {
+  for (const k of Object.keys(saved)) g[k] = saved[k];
+  win.close();
+});
+
+const mount = async (node: unknown) => {
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  await act(() => render(node, root));
+  return root;
+};
+
+const findBtn = (root: Element, text: string) =>
+  [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+
+test("资料库双 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永久/溯源/沙箱预览与删除确认", async () => {
+  resetDb();
+  requests.length = 0;
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", "/notes");
+  router.resetRouteForTests();
+  // /notes 路由归一化到 /library?tab=notes
+  expect(location.pathname).toBe("/library");
+  expect(location.search).toBe("?tab=notes");
+
+  const root = await mount(h(LibraryPage, {}));
+  await until(() => root.querySelectorAll(".lib-tabs button").length === 2 && root.querySelector('[data-lib-tab="shares"] .lib-tab-cnt')?.textContent === "2");
+
+  // 1. 统一搜索：在笔记 Tab 搜「竞品」→ 出现跨 Tab 提示「分享命中 1 →」，点击一键切到分享 Tab
+  const searchIn = root.querySelector(".lib-search-in") as HTMLInputElement;
+  expect(searchIn).toBeTruthy();
+  await act(async () => {
+    searchIn.value = "竞品";
+    searchIn.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(30);
+  });
+  const crossBtn = root.querySelector('.lib-cross-hit[data-cross-tab="shares"]') as HTMLButtonElement;
+  expect(crossBtn).toBeTruthy();
+  expect(crossBtn.textContent).toContain("分享命中 1");
+
+  await act(async () => { crossBtn.click(); await sleep(40); });
+  expect(location.pathname).toBe("/library");
+  expect(location.search).toBe("?tab=shares");
+  expect(root.querySelectorAll(".lib-sh-row").length).toBe(1);
+
+  // 清空搜索看到全部 2 条分享；勾选「隐藏已过期」只剩 1 条
+  await act(async () => { (root.querySelector(".lib-search-clear") as HTMLButtonElement).click(); await sleep(30); });
+  expect(root.querySelectorAll(".lib-sh-row").length).toBe(2);
+  const hideExp = root.querySelector(".lib-check input") as HTMLInputElement;
+  await act(async () => { hideExp.checked = true; hideExp.dispatchEvent(new Event("change", { bubbles: true })); await sleep(20); });
+  expect(root.querySelectorAll(".lib-sh-row").length).toBe(1);
+
+  // 2. 详情区：显示访问码、重置码、设为永久、沙箱 iframe 无 allow-same-origin
+  expect(root.querySelector(".lib-code-val")?.textContent).toBe("••••••");
+  await act(async () => { findBtn(root, "显示")!.click(); await sleep(20); });
+  expect(root.querySelector(".lib-code-val")?.textContent).toBe("K7M9P2");
+
+  await act(async () => { findBtn(root, "重置码")!.click(); await sleep(40); });
+  expect(root.querySelector(".lib-code-val")?.textContent).toBe("R5T9Y2");
+
+  await act(async () => { findBtn(root, "设为永久")!.click(); await sleep(40); });
+  expect(requests.some((r) => r.method === "PATCH" && r.body?.permanent === true)).toBe(true);
+  expect(root.querySelector(".lib-validity")?.textContent).toContain("永久");
+
+  const iframe = root.querySelector("iframe.lib-sh-iframe") as HTMLIFrameElement;
+  expect(iframe).toBeTruthy();
+  expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-popups allow-downloads");
+  expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
+  expect(iframe.getAttribute("src")).toContain(`/share/code/${SHARE_1}?preview=1`);
+
+  // 3. 三档权限实时切换为「私密」
+  const privBtn = [...root.querySelectorAll(".lib-vis-seg button")].find((b) => b.textContent?.includes("私密")) as HTMLButtonElement;
+  await act(async () => { privBtn.click(); await sleep(40); });
+  expect(requests.some((r) => r.method === "PATCH" && r.body?.visibility === "private")).toBe(true);
+  expect(root.querySelector(".lib-code-val")).toBeNull();
+
+  // 4. 来源溯源芯片跳回原任务会话
+  const srcChip = root.querySelector(".lib-src-chip") as HTMLButtonElement;
+  expect(srcChip?.textContent).toContain("ownward Owner");
+  await act(async () => { srcChip.click(); await sleep(20); });
+  expect(router.route.value).toMatchObject({ tab: "work", item: "task-pricing-1" });
+  expect(location.pathname).toBe("/");
+
+  // 返回分享详情并触发纸墨二次确认删除弹窗
+  await act(async () => {
+    router.navigate({ tab: "notes", libraryTab: "shares", shareId: SHARE_1 });
+    await sleep(40);
+  });
+  expect(location.pathname).toBe("/library");
+  expect(location.search).toBe(`?tab=shares&id=${SHARE_1}`);
+
+  const delBtn = root.querySelector(".lib-sh-del-btn") as HTMLButtonElement;
+  await act(async () => { delBtn.click(); await sleep(20); });
+  const dialog = root.querySelector("dialog.lib-confirm-dialog") as HTMLDialogElement;
+  expect(dialog?.textContent).toContain("确认彻底删除「Q4 竞品价格分析」");
+  await act(async () => { findBtn(dialog, "确认删除")!.click(); await sleep(40); });
+  expect(requests.some((r) => r.method === "DELETE" && r.url === `/api/shares/${SHARE_1}`)).toBe(true);
+
+  render(null, root);
+  resetSharesStore();
+  resetNotes();
+});
+
+test("版本展示、历史快照一键回滚与同来源重复分组快捷清理", async () => {
+  resetDb();
+  const DUP_1 = "ShareDupOldOne1234567890";
+  const DUP_2 = "ShareDupOldTwo1234567890";
+  shareDb.push(
+    {
+      id: DUP_1,
+      token: DUP_1,
+      title: "Q4 竞品价格分析（草稿 1）",
+      summary: "",
+      slug: "q4-pricing-1",
+      visibility: "passcode",
+      visibilityLabel: "凭码",
+      url: `http://127.0.0.1:4517/share/code/${DUP_1}`,
+      path: `/share/code/${DUP_1}`,
+      previewPath: `/share/code/${DUP_1}?preview=1`,
+      isDir: false,
+      hasPasscode: true,
+      passcode: "A2B3C4",
+      passcodeVersion: 1,
+      source: { taskId: "task-pricing-1", roleId: "owner-internal", roleName: "ownward Owner" },
+      createdAt: "2026-12-08T08:00:00Z",
+      expiresAt: "2027-01-07T08:00:00Z",
+      expired: false,
+      bytes: 5120,
+      storageBytes: 5120,
+      revision: 1,
+      revisions: [],
+    },
+    {
+      id: DUP_2,
+      token: DUP_2,
+      title: "Q4 竞品价格分析（草稿 2）",
+      summary: "",
+      slug: "q4-pricing-2",
+      visibility: "passcode",
+      visibilityLabel: "凭码",
+      url: `http://127.0.0.1:4517/share/code/${DUP_2}`,
+      path: `/share/code/${DUP_2}`,
+      previewPath: `/share/code/${DUP_2}?preview=1`,
+      isDir: false,
+      hasPasscode: true,
+      passcode: "D5E6F7",
+      passcodeVersion: 1,
+      source: { taskId: "task-pricing-1", roleId: "owner-internal", roleName: "ownward Owner" },
+      createdAt: "2026-12-08T08:30:00Z",
+      expiresAt: "2027-01-07T08:30:00Z",
+      expired: false,
+      bytes: 6144,
+      storageBytes: 6144,
+      revision: 1,
+      revisions: [],
+    },
+  );
+  requests.length = 0;
+
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", `/library?tab=shares&id=${SHARE_1}`);
+  router.resetRouteForTests();
+
+  const root = await mount(h(LibraryPage, {}));
+  await until(() => root.querySelector(".lib-ver-chip")?.textContent === "v2");
+
+  // 1. 展示当前版本号 v2、历史版本 v1 与回滚入口，确认回滚后切到 v3 并刷新预览 iframe
+  expect(root.querySelector(".lib-ver-chip")?.textContent).toBe("v2");
+  expect(root.querySelector(".lib-sh-updated")).toBeTruthy();
+  const rbBtn = root.querySelector('[data-rollback-rev="1"]') as HTMLButtonElement;
+  expect(rbBtn).toBeTruthy();
+  await act(async () => { rbBtn.click(); await sleep(20); });
+  const rbDialog = root.querySelector("dialog.lib-rollback-dialog") as HTMLDialogElement;
+  expect(rbDialog?.textContent).toContain("回滚至 v1");
+  await act(async () => { findBtn(rbDialog, "确认回滚")!.click(); await sleep(40); });
+
+  expect(requests.some((r) => r.method === "POST" && r.url === `/api/shares/${SHARE_1}/rollback` && r.body?.revision === 1)).toBe(true);
+  expect(root.querySelector(".lib-ver-chip")?.textContent).toBe("v3");
+  expect(root.querySelector('[data-snapshot-rev="2"]')).toBeTruthy();
+  const iframeAfterRb = root.querySelector("iframe.lib-sh-iframe") as HTMLIFrameElement;
+  expect(iframeAfterRb.getAttribute("src")).toContain("_rev=3");
+
+  // 2. 同来源重复识别：出现重复提示条与分组视角，点「清理旧版」默认勾选 2 条旧副本、取消勾选 1 条后仅清理所选 1 条
+  expect(root.querySelector(".lib-dup-banner")?.textContent).toContain("发现 1 组同来源重复");
+  const dupToggle = root.querySelector('[data-dup-toggle="true"]') as HTMLButtonElement;
+  expect(dupToggle).toBeTruthy();
+  await act(async () => { dupToggle.click(); await sleep(20); });
+  expect(root.querySelector('[data-dup-group="task:task-pricing-1"]')).toBeTruthy();
+
+  const cleanBtn = root.querySelector('[data-cleanup-group="task:task-pricing-1"]') as HTMLButtonElement;
+  await act(async () => { cleanBtn.click(); await sleep(20); });
+  const cleanDialog = root.querySelector("dialog.lib-cleanup-dialog") as HTMLDialogElement;
+  expect(cleanDialog).toBeTruthy();
+
+  const latestCb = cleanDialog.querySelector(`[data-cleanup-token="${SHARE_1}"]`) as HTMLInputElement;
+  const dup1Cb = cleanDialog.querySelector(`[data-cleanup-token="${DUP_1}"]`) as HTMLInputElement;
+  const dup2Cb = cleanDialog.querySelector(`[data-cleanup-token="${DUP_2}"]`) as HTMLInputElement;
+  expect(latestCb.checked).toBe(false);
+  expect(dup1Cb.checked).toBe(true);
+  expect(dup2Cb.checked).toBe(true);
+
+  // 手动取消勾选 DUP_2，只删除 DUP_1
+  await act(async () => { dup2Cb.click(); await sleep(20); });
+  expect(dup2Cb.checked).toBe(false);
+
+  const confirmClean = [...cleanDialog.querySelectorAll("button")].find((b) => b.textContent?.includes("确认清理 (1)")) as HTMLButtonElement;
+  expect(confirmClean).toBeTruthy();
+  await act(async () => { confirmClean.click(); await sleep(40); });
+
+  const batchReq = requests.find((r) => r.method === "POST" && r.url === "/api/shares/batch-delete");
+  expect(batchReq?.body).toEqual({ ids: [DUP_1] });
+  // DUP_1 被删，SHARE_1 与未勾选的 DUP_2 完好保留
+  expect(root.querySelector(`[data-share-id="${DUP_1}"]`)).toBeNull();
+  expect(root.querySelector(`[data-share-id="${DUP_2}"]`)).toBeTruthy();
+  expect(root.querySelector(`[data-share-id="${SHARE_1}"]`)).toBeTruthy();
+
+  render(null, root);
+  resetSharesStore();
+  resetNotes();
+});

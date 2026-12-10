@@ -61,6 +61,7 @@ export interface Room {
   createdBy: "human" | "assistant" | "upgrade";
   sourceTaskId?: string;
   archived?: boolean;
+  archivedAt?: string;
   lastError?: string;
   lastDeliveryActionId?: string;
   summary?: string;
@@ -83,6 +84,7 @@ export interface RoomSummary {
   maxRejectLoops: number;
   autoShipAfterQa: boolean;
   archived?: boolean;
+  archivedAt?: string;
   updatedAt: string;
   createdAt: string;
   summary?: string;
@@ -186,6 +188,23 @@ export interface RepoDeliveryCapability {
 
 export type DeliveryActionKind = "pr" | "push" | "stage" | "stage-ship";
 
+export interface DeliveryConflictInfo {
+  branch: string;
+  masterSha: string;
+  files: string[];
+  repoRoot: string;
+}
+
+export interface DeliveryConflictResolveState {
+  attempt: number;
+  maxAttempts: number;
+  masterSha: string;
+  files: string[];
+  commandId?: string;
+  prevHeadSha?: string;
+  startedAt: string;
+}
+
 export interface DeliveryJob {
   id: string;
   taskId: string;
@@ -200,7 +219,28 @@ export interface DeliveryJob {
   logPath?: string;
   resultPath?: string;
   launchdLabel?: string;
+  /** 共享发布列车 launchd label（ai.ownward.delivery.train-<repoHash>）；单任务收口时不得卸载共享列车 */
+  trainLabel?: string;
+  /** 对应 git 主仓库根目录（用于合车队列同仓归并） */
+  repoRoot?: string;
   via: NoticeSource;
+  /** 关联的请求坞拍板元数据（用于会话回执去重与溯源） */
+  decisionId?: string;
+  actionId?: string;
+  choiceLabel?: string;
+  title?: string;
+  /** 结构化交付结果字段（合入分支/SHA、推送/上线状态、预发布地址、失败阶段与摘要） */
+  targetBranch?: string;
+  commitSha?: string;
+  pushed?: boolean;
+  deployed?: boolean;
+  previewUrl?: string;
+  failureStage?: string;
+  errorSummary?: string;
+  /** 本次交付已自动触发的冲突解决轮次（上限防循环） */
+  conflictResolveAttempts?: number;
+  /** 当前正在由原任务会话自动解决代码冲突的状态（job.status 保持 running，daemon 重启后可续监） */
+  conflictResolve?: DeliveryConflictResolveState;
 }
 
 /** 通道无关入站事件：Web API、未来飞书群连接器统一转换成此形状送进 RoomEngine。 */

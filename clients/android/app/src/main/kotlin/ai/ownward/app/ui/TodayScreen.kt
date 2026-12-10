@@ -30,6 +30,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.foundation.verticalScroll
@@ -94,6 +96,8 @@ private class TodayState {
     var reportDrafts by mutableStateOf<List<ReportDraftSummary>>(emptyList())
     var busyShiftIds by mutableStateOf(setOf<String>())
     var shiftsExpanded by mutableStateOf(false)
+    var prsExpanded by mutableStateOf(false)
+    var dismissingPrIds by mutableStateOf(setOf<String>())
     var activeDraft by mutableStateOf<ReportDraftDetail?>(null)
     var draftBusy by mutableStateOf(false)
     var draftEditMode by mutableStateOf(false)
@@ -543,7 +547,8 @@ fun TodayScreen(
                 }
             }
 
-            if (st.loadedOnce && !st.offline && st.reportDrafts.isEmpty() && activeShifts.isEmpty() && st.attention.isEmpty() && actions.isEmpty() && st.errors.isEmpty()) {
+            val quietPrs = quietPrItems(st.workItems).filter { it.id !in st.dismissingPrIds }
+            if (st.loadedOnce && !st.offline && st.reportDrafts.isEmpty() && activeShifts.isEmpty() && st.attention.isEmpty() && actions.isEmpty() && quietPrs.isEmpty() && st.errors.isEmpty()) {
                 item {
                     Text(
                         tr("都处理完了", "All caught up"),
@@ -571,6 +576,85 @@ fun TodayScreen(
                 }
                 items(split.shown.size, key = { i -> "steward-" + split.shown[i].id }) { i -> StewardRow(split.shown[i]) }
                 if (split.rest.isNotEmpty()) item { HealthRest(split.rest) }
+            }
+
+            // 8. 安静收拢的 GitHub PR 提醒（全部 PR 移出工作列表，在今日页按需展开）
+            if (quietPrs.isNotEmpty()) {
+                item(key = "quiet-prs") {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ownwardColors.Surface1,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { st.prsExpanded = !st.prsExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    if (st.prsExpanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    tr("PR · ${quietPrs.size}", "PRs · ${quietPrs.size}"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    if (st.prsExpanded) tr("收起", "Collapse") else tr("展开查看", "Expand"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (st.prsExpanded) {
+                                val nowMs = System.currentTimeMillis()
+                                quietPrs.forEach { pr ->
+                                    Column(
+                                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Text(workHeadline(pr), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        val meta = listOfNotNull(
+                                            pr.who.project.takeIf { it.isNotBlank() },
+                                            pr.reason.takeIf { it.isNotBlank() },
+                                            if (pr.lastAt > 0L) ageText(pr.lastAt, nowMs) else null,
+                                        ).joinToString(" · ")
+                                        if (meta.isNotEmpty()) {
+                                            Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val prUrl = pr.links.url?.takeIf { it.isNotBlank() } ?: pr.links.prUrl?.takeIf { it.isNotBlank() }
+                                            if (prUrl != null) {
+                                                TextButton(
+                                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                                    onClick = { runCatching { uriHandler.openUri(prUrl) } },
+                                                ) { Text(tr("打开 PR", "Open PR"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold) }
+                                            }
+                                            TextButton(
+                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                                                onClick = {
+                                                    st.dismissingPrIds = st.dismissingPrIds + pr.id
+                                                    scope.launch {
+                                                        runCatching { client.workItemsSeen(listOf(pr.id)) }
+                                                        refreshSide()
+                                                        st.dismissingPrIds = st.dismissingPrIds - pr.id
+                                                    }
+                                                },
+                                            ) { Text(tr("不再提醒", "Dismiss"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         }

@@ -6,6 +6,7 @@ import { t } from "../i18n.ts";
 import { refreshSession } from "../state/session.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
+import { clearManualUnreadGuard } from "./unread-actions.ts";
 import type { ComposerImage } from "./images.ts";
 import type { EngineTuple } from "../EngineTuplePicker.tsx";
 import { assistantName } from "../state/assistant-name.ts";
@@ -14,9 +15,12 @@ export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string };
 
 /** 发到会话。忙时服务端入队（queued=true），不是失败。
  *  cmid：调用方（Composer）把它和那份原文绑在一起，失败后原样重发时复用——服务端按它去重，不会入队两条（规则 11 / 评审 M2） */
-export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId()): Promise<SendOutcome> {
+export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId(), uploadScope?: string): Promise<SendOutcome> {
   const r = await postResult<{ queued?: boolean; msg?: string }>("/api/dev/send", {
-    id, text, ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}), clientMutationId: cmid,
+    id, text,
+    ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
+    ...(uploadScope ? { uploadScope } : {}),
+    clientMutationId: cmid,
   });
   refreshSession();
   if (!r.ok) {
@@ -24,6 +28,7 @@ export async function sendToSession(id: string, text: string, images: ComposerIm
     return { ok: false, msg: r.msg };
   }
   if (r.queued) toast(t("agent 忙，已入队（本轮结束自动发出）"));
+  clearManualUnreadGuard([id]);
   void refreshWork();
   return { ok: true, queued: !!r.queued };
 }
@@ -36,15 +41,17 @@ export async function reconfigure(id: string, patch: { model?: string; effort?: 
   return r.ok;
 }
 
-export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple): Promise<SendOutcome> {
+export async function sendToAssistant(text: string, cmid = mutationId(), images: { media_type: string; data: string }[] = [], threadId?: string, engine?: EngineTuple, uploadScope?: string): Promise<SendOutcome> {
   const r = await postResult<{ msg?: string }>("/api/assistant/send", {
     text, clientMutationId: cmid,
     ...(threadId ? { threadId } : {}),
     ...(engine ? { engine } : {}),
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
+    ...(uploadScope ? { uploadScope } : {}),
   });
   if (!r.ok) { toast(t(r.msg || "没发出去"), "bad"); return { ok: false }; }
   toast(threadId ? t("已接着发送给 {0}", assistantName()) : t("已交给 {0}，它会派给合适的角色", assistantName()));
+  if (threadId) clearManualUnreadGuard([`as:${threadId}`]);
   void refreshWork();
   return { ok: true };
 }

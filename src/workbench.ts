@@ -89,7 +89,7 @@ export function createAsyncSnapshotCache<T>(ttlMs:number,now:()=>number=Date.now
 export async function recentSessionRows(options: { includeEmpty?: boolean } = {}) {
   const snapshot = await recentSessionsSnapshot(async()=>{
     // 读数全部来自派生索引：扫描只重投影签名变了的会话（没事发生时就是几十次 stat），不再把 100 个会话各重放一遍
-    const { sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
+    const { normalizeLegacySessionState, sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
     await sweepSessionIndex({ maxAgeMs: 2_000, roots: cfg.architecture?.allowedRoots ?? [] });
     const { SessionRepository } = await import("./sessions/repository.ts");
     // Ownward 主会话（org-main）不是一件事：它的对话就是主助手那条线（/api/assistant），不进最近会话与看板
@@ -141,6 +141,9 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
         const automated = !!(t.automation || t.kind === "routine" || t.shiftJobId || shiftTaskIds.has(t.id));
         const sRec = sessionRecByTask.get(t.id);
         const origin = classifyTaskAssistantOrigin(t, { automated, sessionSource: sRec?.source, sessionFork: sRec?.fork }, originCtx);
+        const runnerState = row?.kind === "legacy"
+          ? normalizeLegacySessionState(t, { turn: row.turn, pending: row.pending })
+          : { pending: row?.pending ?? [], turn: row?.turn ?? "" };
         return { id: t.id, project: t.project, title: t.title || String(t.task || "").slice(0, 80), askTitle: workItemTitle(t, asks.get(t.id)?.ask),
           ...(t.roleName ? { roleName: t.roleName } : {}),   // 接这个任务的角色（派发时定死，见 dispatch.ts）
           ...(t.roleId ? { roleId: t.roleId } : {}), ...(t.modelInput ? { modelInput: true as const } : {}), task: String(t.task || ""),
@@ -149,7 +152,7 @@ export async function recentSessionRows(options: { includeEmpty?: boolean } = {}
           ...(origin.fromAssistant ? { fromAssistant: true as const } : {}),
           ...(origin.excluded ? { nonAssistant: true as const } : {}),
           mode: t.mode, backend: provider, providerId: provider, status: t.status, exitCode: t.exitCode, uncertain: !!t.uncertain,
-          runnerState: { pending: row?.pending ?? [], turn: row?.turn ?? "" }, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key };
+          runnerState, startedAt: t.startedAt, lastAt, msgs: row?.msgs ?? 0, userMsgs: row?.userMsgs ?? 0, last: row?.lastText ?? "", dk, ik: row?.key };
       })
       .sort((a, b) => b.lastAt - a.lastAt || (+new Date(b.startedAt) || 0) - (+new Date(a.startedAt) || 0) || (a.id < b.id ? 1 : -1));
     return list;
@@ -756,8 +759,9 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
 
   if (req.method === "POST" && p === "/api/presence") {
     const { markPresence, presenceState } = await import("./presence.ts");
-    const body = await req.json().catch(() => ({})) as { client?: string };
-    markPresence(String(body.client || "web").slice(0, 20));
+    const body = await req.json().catch(() => ({})) as { client?: string; clientId?: string };
+    const clientId = typeof body.clientId === "string" ? body.clientId.trim().slice(0, 80) : "";
+    markPresence(String(body.client || "web").slice(0, 32), Date.now(), clientId || undefined);
     return json({ ok: true, ...presenceState() });
   }
 
@@ -934,30 +938,145 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const wantArchived = url.searchParams.get("archived") === "1";
     const { isArchived } = await import("./archived-sessions.ts");
     const { isRoomsLabEnabled } = await import("./labs.ts");
-    const { hiddenRoomTaskIds } = await import("./rooms/store.ts");
-    const hiddenTasks = hiddenRoomTaskIds(DATA, isRoomsLabEnabled());
-    const all = (await recentSessionRows()).filter((s) => !hiddenTasks.has(s.id));
+    const { foldedRoomTaskIds, listRoomSummaries } = await import("./rooms/store.ts");
+    const roomsOn = isRoomsLabEnabled();
+    const foldedTasks = foldedRoomTaskIds(DATA, roomsOn);
+    const all = (await recentSessionRows()).filter((s) => !foldedTasks.has(s.id));
     // 归档判据带 lastAt：归档后又有新活动的会话自动回到「最近」，不需要用户去恢复
-    const rows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).slice(0, 100).map(({ ik, task, modelInput, nonAssistant, ...s }) => s);
+    const taskRows = all.filter((s) => isArchived(s.id, s.lastAt) === wantArchived).map(({ ik, task, modelInput, nonAssistant, ...s }) => s);
+    const roomRows = wantArchived && roomsOn
+      ? listRoomSummaries({ includeArchived: true, dataRoot: DATA })
+        .filter((r) => r.archived)
+        .map((r) => {
+          const primary = r.seats.find((s) => s.seat === "dev") ?? r.seats[0];
+          const lastAt = Date.parse(r.updatedAt) || Date.parse(r.createdAt) || 0;
+          return {
+            id: `room:${r.id}`,
+            kind: "room" as const,
+            project: r.project || "协作室",
+            title: r.title || r.id,
+            askTitle: r.title || r.id,
+            roleName: primary?.roleName || "协作室",
+            ...(primary?.roleId ? { roleId: primary.roleId } : {}),
+            providerId: "room",
+            status: r.status,
+            uncertain: false,
+            runnerState: { pending: [], turn: "idle" },
+            startedAt: r.createdAt,
+            lastAt,
+            msgs: r.participantCount,
+            last: r.summary || "",
+          };
+        })
+      : [];
+    const rows: Array<(typeof taskRows)[number] | (typeof roomRows)[number]> = [...taskRows, ...roomRows]
+      .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))
+      .slice(0, 100);
     // 角色色与看板 who.color 同一算法（work-items.ts roleColorLookup），移动端 / 旧 web 不改也能用
     const W = await import("./work-items.ts");
     return json(W.withRowRoleColors(rows, await W.roleColors()));
   }
 
-  // ---- 跨会话全文搜索：读派生索引，不打开任何会话 ----
+  // ---- 跨会话全文搜索：读派生索引（含已归档任务、主助手话题与协作室），不打开任何会话 ----
   if (p === "/api/search") {
     const q = (url.searchParams.get("q") || "").trim(), limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 30));
     if (!q) return json({ ok: true, q, hits: [] });
     const { sessionIndex, sweepSessionIndex } = await import("./session-index.ts");
     const { isRoomsLabEnabled } = await import("./labs.ts");
-    const { hiddenRoomTaskIds } = await import("./rooms/store.ts");
+    const { foldedRoomTaskIds, listRooms, readTimeline } = await import("./rooms/store.ts");
+    const { isArchived } = await import("./archived-sessions.ts");
+    const { assistantState, assistantName } = await import("./assistant.ts");
+    const { assistantGroups } = await import("./work-items.ts");
     await sweepSessionIndex({ maxAgeMs: 5_000, roots: cfg.architecture?.allowedRoots ?? [] });
-    const hiddenTasks = hiddenRoomTaskIds(DATA, isRoomsLabEnabled());
+    const roomsOn = isRoomsLabEnabled();
+    const foldedTasks = foldedRoomTaskIds(DATA, roomsOn);
     const tasks = new Map(loadTasks().map((t) => [t.id, t]));
-    const hits = sessionIndex().search(q, limit + hiddenTasks.size)
-      .filter((h) => !hiddenTasks.has(h.taskId))
-      .slice(0, limit)
-      .map((h) => { const t = tasks.get(h.taskId); return { ...h, project: t?.project ?? "", title: t?.title || String(t?.task || "").slice(0, 80), mode: t?.mode ?? "", archived: !t }; });
+    const taskHits = sessionIndex().search(q, limit + foldedTasks.size)
+      .filter((h) => !foldedTasks.has(h.taskId))
+      .map((h) => {
+        const t = tasks.get(h.taskId);
+        const lastAt = h.lastAt || (t?.endedAt ? Date.parse(t.endedAt) || 0 : 0) || (t?.startedAt ? Date.parse(t.startedAt) || 0 : 0);
+        return {
+          ...h,
+          project: t?.project ?? "",
+          title: t?.title || String(t?.task || "").slice(0, 80),
+          mode: t?.mode ?? "",
+          archived: !t || isArchived(h.taskId, lastAt),
+        };
+      });
+    // 同时检索未派发主助手事卡（含已归档），确保主对话与历史归档均可经 ⌘K 找回
+    const qLower = q.toLowerCase();
+    const st = assistantState();
+    const asLabel = assistantName();
+    const asHits: Array<{ taskId: string; sessionId: string; key: string; ord: number; role: string; name: string; ts: string; snippet: string; lastAt: number; project: string; title: string; mode: string; archived: boolean }> = [];
+    for (const g of assistantGroups(st as any)) {
+      if (!g.user || g.items.some((m) => m.dispatch)) continue;
+      const title = String(g.user.text || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      const msgs = [g.user, ...g.items];
+      const matchMsg = msgs.find((m) => String(m.text || "").toLowerCase().includes(qLower));
+      if (!matchMsg) continue;
+      const lastAt = Date.parse(g.lastTs || g.user.ts || "") || 0;
+      const archIso = st.archivedThreads?.[g.key];
+      const archived = !!archIso && (!g.lastTs || g.lastTs <= archIso);
+      const raw = String(matchMsg.text || "").replace(/\s+/g, " ").trim();
+      const idx = raw.toLowerCase().indexOf(qLower);
+      const start = Math.max(0, idx - 24);
+      const snippet = (start > 0 ? "…" : "") + raw.slice(start, start + 110) + (start + 110 < raw.length ? "…" : "");
+      asHits.push({
+        taskId: `as:${g.key}`,
+        sessionId: "",
+        key: `as:${g.key}`,
+        ord: 0,
+        role: matchMsg.role || "user",
+        name: "",
+        ts: matchMsg.ts || g.lastTs || "",
+        snippet,
+        lastAt,
+        project: asLabel,
+        title: title || `as:${g.key}`,
+        mode: "assistant",
+        archived,
+      });
+    }
+    const roomHits: typeof asHits = [];
+    if (roomsOn) {
+      const clipSnippet = (text: string) => {
+        const raw = text.replace(/\s+/g, " ").trim();
+        const idx = raw.toLowerCase().indexOf(qLower);
+        const start = idx >= 0 ? Math.max(0, idx - 24) : 0;
+        return (start > 0 ? "…" : "") + raw.slice(start, start + 110) + (start + 110 < raw.length ? "…" : "");
+      };
+      for (const r of listRooms({ includeArchived: true, dataRoot: DATA })) {
+        const metaTexts = [r.title, r.goal, r.summary || "", r.project || "", r.id, ...r.participants.map((x) => x.roleName)];
+        let matchedText = metaTexts.find((s) => s && s.toLowerCase().includes(qLower)) || "";
+        let matchEv: import("./rooms/types.ts").RoomTimelineEvent | undefined;
+        if (!matchedText) {
+          const timeline = readTimeline(r.id, { dataRoot: DATA });
+          matchEv = timeline.find((ev) => String(ev.text || "").toLowerCase().includes(qLower));
+          if (matchEv) matchedText = matchEv.text;
+        }
+        if (!matchedText) continue;
+        const lastAt = Date.parse(r.updatedAt || r.createdAt || "") || 0;
+        roomHits.push({
+          taskId: `room:${r.id}`,
+          sessionId: "",
+          key: `room:${r.id}`,
+          ord: 0,
+          role: matchEv?.actor.kind === "human" ? "user" : "assistant",
+          name: matchEv?.actor.name || "",
+          ts: matchEv?.ts || r.updatedAt || r.createdAt || "",
+          snippet: clipSnippet(matchedText),
+          lastAt,
+          project: r.project || "协作室",
+          title: r.title || `room:${r.id}`,
+          mode: "room",
+          archived: r.archived === true,
+        });
+      }
+    }
+    const hits = [...taskHits, ...asHits, ...roomHits]
+      .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))
+      .slice(0, limit);
     return json({ ok: true, q, hits });
   }
   if (p === "/api/index/status") {
@@ -1009,13 +1128,25 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       const state = url.searchParams.get("refresh")==="1"?await service.refreshHistory(id):await service.state(id);
       const task = loadTasks().find((t) => t.id === id) as any;
       let cwd = task?.cwd || task?.projectDir || "", extraDirs = task?.extraDirs ?? [];
+      let session: import("./sessions/repository.ts").SessionRecord | null = null;
       try {
         const { SessionRepository } = await import("./sessions/repository.ts");
-        const session = new SessionRepository(DATA).getByTaskId(id);
+        const repo = new SessionRepository(DATA);
+        session = repo.getByTaskId(id) ?? repo.getById(id);
         if (session) { cwd = session.cwd; extraDirs = session.extraDirs ?? []; }
       } catch { /* 旧数据或仓库暂不可读时使用任务快照 */ }
-      // 主会话：任务结论是显示项，不是命令（不花 token）；按时间并进去
+      // 显示层投影（不进 Runner journal、不污染模型上下文）：将交付/拍板回执按真实时间戳稳定并入展示流
       let shown = state as any;
+      try {
+        const { mergeReceiptsIntoMessages, projectSessionReceipts } = await import("./session-receipts.ts");
+        const taskIds = [...new Set([id, ...(session?.taskIds ?? [])])];
+        const sessionIds = [...new Set([
+          ...(session ? [session.id] : []),
+          ...(Array.isArray(state.lineage) ? state.lineage.map((l) => l.sessionId) : []),
+        ])];
+        const receipts = projectSessionReceipts({ taskIds, sessionIds, dataRoot: DATA });
+        if (receipts.length) shown = { ...shown, messages: mergeReceiptsIntoMessages(shown.messages ?? [], receipts) };
+      } catch { /* 回执投影容错：不影响主会话消息展示 */ }
       if (task?.subscriptions?.length || task?.threadInbox?.length) shown = { ...shown, threads: { keys: task.subscriptions ?? [], inbox: (task.threadInbox ?? []).length } };
       const breaker = state.control === "ownward" && state.operability !== "read-only"
         ? (await import("./heartbeat-breaker.ts")).getBreakerIncident()
@@ -1044,6 +1175,23 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const r = await (await import("./work-items.ts")).markWorkItemsSeen(ids);
     // 一张都没对上（卡已经不在看板上）要说出来，不回假 ok（规则 9）
     if (!r.marked.length) return json({ ok: false, errorCode: "WORK_ITEM_GONE", msg: "这些卡已经不在看板上", ...r }, 409);
+    return json({ ok: true, ...r });
+  }
+  if (p === "/api/work/items/unread") {
+    if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);
+    const body = await req.json().catch(() => null) as { ids?: unknown } | null;
+    const ids = Array.isArray(body?.ids) ? body!.ids.filter((x): x is string => typeof x === "string" && !!x).slice(0, 500) : [];
+    if (!ids.length) return json({ ok: false, msg: "缺 ids" }, 400);
+    const r = await (await import("./work-items.ts")).markWorkItemsUnread(ids);
+    if (!r.marked.length) return json({ ok: false, errorCode: "WORK_ITEM_GONE", msg: "找不到可标为未读的事项", ...r }, 409);
+    return json({ ok: true, ...r });
+  }
+  if (p === "/api/work/items/seen-all") {
+    if (req.method !== "POST") return json({ ok: false, msg: "方法不支持" }, 405);
+    const body = await req.json().catch(() => ({})) as { ids?: unknown; includeAutomated?: unknown } | null;
+    const ids = Array.isArray(body?.ids) ? body!.ids.filter((x): x is string => typeof x === "string" && !!x).slice(0, 500) : undefined;
+    const includeAutomated = body?.includeAutomated === true;
+    const r = await (await import("./work-items.ts")).markAllWorkItemsSeen({ ids, includeAutomated });
     return json({ ok: true, ...r });
   }
   // 对这件事补一句（不当作追问发出去）：只记成一条 notice，agent 下一轮开头读到。P2「对这件事补一句」输入框的后端
@@ -1131,9 +1279,17 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
         if (files.length) {
           uploadTrailerText = U.uploadTrailer(files);
           const dir = U.uploadScopeDir(scope);
+          let realDir = dir;
+          try { realDir = realpathSync(dir); } catch { /* 刚落盘，兜底原路径 */ }
           const { SessionRepository } = await import("./sessions/repository.ts");
-          const granted = new Set(new SessionRepository(DATA).getByTaskId(body.id)?.extraDirs ?? []);
-          if (!granted.has(dir)) await (await sessionService(body.id)).service.addDirectory(body.id, dir);
+          const { PROVIDER_CAPABILITIES } = await import("./kernel/sessions/runner-consumer.ts");
+          const session = new SessionRepository(DATA).getByTaskId(body.id);
+          const granted = new Set(session?.extraDirs ?? []);
+          const supportsAddDir = !session || PROVIDER_CAPABILITIES[session.providerId].has("add-dir");
+          if (supportsAddDir && !granted.has(dir) && !granted.has(realDir)) {
+            // 只额外放行这一个经 session-uploads 校验后的 uploads/<taskId>/ 目录，不放宽 architecture.allowedRoots
+            await createSessionService(body.id, [...(cfg.architecture?.allowedRoots ?? []), realDir]).addDirectory(body.id, realDir);
+          }
         }
       } catch (e) { return sessionError(e); }
     }
@@ -1172,6 +1328,8 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
       if (!r?.queued) sent();
       collaborationSent();
       if (ordinary) (await import("./pr-watch-runner.ts")).acknowledgeThreadInbox(ordinary.id, inboxKeys);
+      (await import("./work-items.ts")).clearManualUnread([body.id]);
+      await (await import("./archive-sync.ts")).restoreTaskAndLinkedThreads(body.id).catch(() => {});
       return json({ ok: true, queued: r?.queued ?? false, msg: r?.queued ? "已加入队列，本轮结束自动发送" : "已发送", ...(r?.commandId ? { commandId: r.commandId, runId: r.runId } : {}) });
     } catch (e) { return sessionError(e); }
   }
@@ -1361,6 +1519,7 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     const threadId = typeof body.threadId === "string" ? body.threadId : undefined;
     // answers：ask_user 卡上点「提交」发的（{ askId, picks }）；同一张卡再交回原来那句，不再发给主会话
     const r = assistantSend(text, typeof body.clientMutationId === "string" ? body.clientMutationId : undefined, undefined, body.images, assistantImagesOf(resendOf), body.answers, resendOf, threadId, engine, uploadScope, assistantUploadsOf(resendOf));
+    if (r.ok && threadId) (await import("./work-items.ts")).clearManualUnread([`as:${threadId}`]);
     return json(r, r.ok ? 200 : 400);
   }
   if (req.method === "POST" && p === "/api/assistant/new") {
@@ -1371,12 +1530,13 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
   if (req.method === "POST" && p === "/api/assistant/dispatch-role") {
     const got = await readAssistantBody();
     if (got instanceof Response) return got;
-    const body = got as { roleId?: unknown; text?: unknown; images?: unknown };
+    const body = got as { roleId?: unknown; text?: unknown; images?: unknown; uploadScope?: unknown };
     if (typeof body.roleId !== "string" || typeof body.text !== "string") return json({ ok: false, msg: "缺 roleId / text" }, 400);
+    const uploadScope = typeof body.uploadScope === "string" && body.uploadScope.trim() ? body.uploadScope.trim() : undefined;
     const { dispatchToRole, assistantEngine } = await import("./assistant.ts");
     let engine;
     try { engine = assistantEngine(got.engine); } catch (e) { return json({ ok: false, msg: (e as Error).message }, 400); }
-    const r = await dispatchToRole(body.roleId, body.text, body.images, engine);
+    const r = await dispatchToRole(body.roleId, body.text, body.images, engine, uploadScope);
     return json(r, r.ok ? 200 : 409);
   }
   if (req.method === "POST" && p === "/api/assistant/role-proposal") {
@@ -1394,11 +1554,17 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json(r, r.ok ? 200 : 409);
   }
   if (req.method === "POST" && p === "/api/assistant/archive") {
-    const body = await req.json().catch(() => ({})) as { threadId?: unknown; archived?: unknown };
+    const body = await req.json().catch(() => ({})) as { threadId?: unknown; archived?: unknown; taskIds?: unknown; roomIds?: unknown };
     if (typeof body.threadId !== "string") return json({ ok: false, msg: "缺 threadId" }, 400);
-    const { setThreadArchived } = await import("./assistant.ts");
-    const r = setThreadArchived(body.threadId, body.archived !== false);
-    return json(r, r.ok ? 200 : 400);
+    const taskIds = Array.isArray(body.taskIds) ? body.taskIds.filter((x): x is string => typeof x === "string" && !!x.trim()) : undefined;
+    const roomIds = Array.isArray(body.roomIds) ? body.roomIds.filter((x): x is string => typeof x === "string" && !!x.trim()) : undefined;
+    const { syncArchiveThread } = await import("./archive-sync.ts");
+    const r = await syncArchiveThread(body.threadId, body.archived !== false, {
+      ...(taskIds !== undefined ? { taskIds } : {}),
+      ...(roomIds !== undefined ? { roomIds } : {}),
+    });
+    const { status, ...payload } = r;
+    return json(payload, status);
   }
 
   // ---- 自动批准规则（三态审批的「总是批准」记忆管理） ----
@@ -1521,25 +1687,48 @@ export async function handleWorkbench(req: Request, url: URL): Promise<Response 
     return json({ ok: true, pinned: listPinned() });
   }
   if (req.method === "POST" && p === "/api/sessions/pin") {
-    const body = await req.json() as { kind: "task" | "cc"; ref: string; project?: string; title?: string; cwd?: string; pin: boolean };
+    const body = await req.json() as { kind: "task" | "cc" | "room"; ref: string; project?: string; title?: string; cwd?: string; pin: boolean };
+    if (!body?.ref || typeof body.ref !== "string" || (body.kind !== "task" && body.kind !== "cc" && body.kind !== "room")) {
+      return json({ ok: false, msg: "置顶参数不合法" }, 400);
+    }
     const { pinSession, unpinSession } = await import("./pinned-sessions.ts");
-    if (body.pin) { pinSession({ kind: body.kind, ref: body.ref, project: body.project, title: body.title, cwd: body.cwd }); return json({ ok: true, msg: "已置顶" }); }
+    const { invalidateWorkItemsCache, notifyWorkChanged } = await import("./work-items.ts");
+    if (body.pin) {
+      pinSession({ kind: body.kind, ref: body.ref, project: body.project, title: body.title, cwd: body.cwd });
+      invalidateWorkItemsCache();
+      notifyWorkChanged("pin");
+      return json({ ok: true, msg: "已置顶" });
+    }
     unpinSession(body.kind, body.ref);
+    invalidateWorkItemsCache();
+    notifyWorkChanged("pin");
     return json({ ok: true, msg: "已取消置顶" });
   }
 
-  // ---- 会话归档（最近会话「归档」：从列表隐藏，不删任何东西，有新活动自动回来） ----
+  // ---- 会话归档（最近会话「归档」：从列表隐藏，不删任何东西，有新活动自动回来；支持单条与批量及 as:<key> 主助手事卡 / room:<id> 协作室） ----
   if (p === "/api/sessions/archived") {
     const { archivedSessions } = await import("./archived-sessions.ts");
-    return json({ ok: true, archived: archivedSessions() });
+    const { assistantState, readArchivedThreads } = await import("./assistant.ts");
+    const { isRoomsLabEnabled } = await import("./labs.ts");
+    const roomsArchived: Record<string, number> = {};
+    if (isRoomsLabEnabled()) {
+      const { listRoomSummaries } = await import("./rooms/store.ts");
+      for (const r of listRoomSummaries({ includeArchived: true, dataRoot: DATA })) {
+        if (r.archived) roomsArchived[r.id] = Date.parse(r.archivedAt || r.updatedAt || r.createdAt || "") || 1;
+      }
+    }
+    const assistantArchived = assistantState().archivedThreads ?? readArchivedThreads();
+    return json({ ok: true, archived: archivedSessions(), assistantArchived, roomsArchived });
   }
   if (req.method === "POST" && p === "/api/sessions/archive") {
-    const body = await req.json() as { id?: string; restore?: boolean };
-    if (!body.id || typeof body.id !== "string") return json({ ok: false, msg: "缺会话 id" }, 400);
-    const { archiveSession, restoreSession } = await import("./archived-sessions.ts");
-    if (body.restore) { restoreSession(body.id); return json({ ok: true, msg: "已恢复到最近会话" }); }
-    archiveSession(body.id);
-    return json({ ok: true, msg: "已归档（会话保留，有新活动会自动回来）" });
+    const body = await req.json().catch(() => ({})) as { id?: unknown; ids?: unknown; restore?: unknown };
+    const rawIds = Array.isArray(body.ids)
+      ? body.ids.filter((x): x is string => typeof x === "string" && !!x.trim()).slice(0, 200)
+      : (typeof body.id === "string" && body.id.trim() ? [body.id.trim()] : []);
+    const { syncArchiveSessions } = await import("./archive-sync.ts");
+    const r = await syncArchiveSessions(rawIds, body.restore === true);
+    const { status, ...payload } = r;
+    return json(payload, status);
   }
 
   // ---- 项目隐藏（任务列「删除项目」：隐藏组，不删会话，有新活动自动回来） ----

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON } from "../api.ts";
 import { t, locale } from "../i18n.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { closeCalendarDetail, navigate, route } from "../router.ts";
+import { effectivePaneWidth } from "../state/panes.ts";
 import { currentTimeZone, formatTime } from "../time.ts";
 import { CalendarDetail, CalendarEntry, DisabledSchedules, IssueRow } from "./bits.tsx";
 import { addDays, dayKey, moveDate, rangeFor } from "./model.ts";
@@ -187,7 +189,7 @@ export function CalendarPage() {
     ) : !data ? <p class="nx-state">{t(loading ? "正在载入角色安排…" : "暂时无法读取角色安排")}</p> : <>
       {issues.length > 0 && <section class="nx-cal-alerts" aria-label={t("需要关注的定时任务")}><h2>{t("需要关注")} <span>{issues.length}</span></h2>{issues.map((i) => <IssueRow key={i.id} issue={i} onClick={(event) => choose(i.id, event.currentTarget)} />)}</section>}
       {!data.rules.length && !formOpen && <p class="nx-state">{t("暂无角色定时任务")} <button class="nx-link" type="button" onClick={() => openCreate()}>{t("新建 Shift")}</button></p>}
-      <div class="nx-cal-body" ref={detail} data-detail={selected || issue ? "true" : undefined}>
+      <div class="nx-cal-body" ref={detail} style={selected || issue ? `--nx-cal-detail-w:${effectivePaneWidth("calDetail")}px` : undefined} data-detail={selected || issue ? "true" : undefined}>
         <div class="nx-cal-primary">
           {gridView === "week" && <p class="nx-cal-swipe">{t("左右滑动查看本周其他日期")}</p>}
           <div class={`nx-cal-grid ${gridView}`} aria-label={t(gridView === "week" ? "本周角色安排" : "本月角色安排")}>
@@ -200,6 +202,18 @@ export function CalendarPage() {
           <section class="nx-cal-day-list"><h2>{dateLabel(day, { month: "long", day: "numeric", weekday: "long" })} <span>{t("{0} 项", forDay.length)}</span></h2>{forDay.length ? forDay.map((e) => <CalendarEntry key={e.id} entry={e} data={data} onClick={(event) => choose(e.id, event.currentTarget)} />) : <p class="nx-dim">{t("这一天没有已记录或待执行的角色任务")}</p>}</section>
           <DisabledSchedules rules={data.rules.filter((r) => !r.enabled && matches(r))} data={data} timezone={timezone} onReload={refreshAll} onEdit={(id) => openEdit(id)} />
         </div>
+        {(selected || issue) && (
+          <SplitHandle
+            pane="calDetail"
+            side="right"
+            offsetPx={10}
+            label={t("调整日程详情宽度")}
+            value={effectivePaneWidth("calDetail")}
+            cssVar="--nx-cal-detail-w"
+            targetRef={detail}
+            className="nx-split-hide-1200"
+          />
+        )}
         <CalendarDetail entry={selected} issue={issue} data={data} onClose={closeCalendarDetail} onReload={() => void refreshAll()} onEdit={(id) => openEdit(id)} />
       </div>
     </>}

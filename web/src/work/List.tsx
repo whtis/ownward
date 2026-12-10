@@ -3,7 +3,7 @@ import { useEffect } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { route } from "../router.ts";
 import { groupMode, listFilter, recent, setFilter, setGroupMode, refreshRecent, workError, workItems, workStale } from "../state/work.ts";
-import { visibleWorkItems } from "../state/labs.ts";
+import { roomsLabEnabled, visibleWorkItems } from "../state/labs.ts";
 import { pendingDecisions } from "../state/decisions.ts";
 import { ExtraSections } from "../observe/AllList.tsx";
 import { Entries } from "../MoreMenu.tsx";
@@ -15,10 +15,12 @@ import { refreshAllExtras } from "../observe/store.ts";
 
 export function List() {
   const data = workItems.value, f = listFilter.value, sel = route.value.item, mode = groupMode.value === "project" ? "project" : "status";
+  const roomsOn = roomsLabEnabled();
+  const effectiveFilter = !roomsOn && f.source === "room" ? { ...f, source: "" as const } : f;
   const board = visibleWorkItems(data?.items as WorkItemX[] | undefined);
   // 含更早的：看板只收最近 3 天，打开「含更早」（或有搜索词）就把没上看板的会话也并进来，同一套分组
-  const searching = !!f.query.trim();
-  const history = f.mode === "all" || searching;
+  const searching = !!effectiveFilter.query.trim();
+  const history = effectiveFilter.mode === "all" || searching;
   const merged = (history ? mergeAll(board, recent.value) : board) as WorkItemX[];
   const items = visibleForList(merged, mode);
   // 隐藏的项目（按项目分组时可隐藏；组内最新动静不比隐藏时刻新就不显示，有新活动自动回来）
@@ -26,12 +28,13 @@ export function List() {
   for (const it of items) { const p = it.who?.project; if (p && it.kind !== "ask") latest.set(p, Math.max(latest.get(p) || 0, it.lastAt || 0)); }
   const hiddenProjects = mode === "project" ? [...latest.keys()].filter((p) => dismissed.value[p] && (latest.get(p) || 0) <= dismissed.value[p]) : [];
   const shown = hiddenProjects.length ? items.filter((it) => !hiddenProjects.includes(it.who?.project || "")) : items;
-  const groups = groupItems(shown, [], { ...f, mode: "inbox" }, mode);
+  const groups = groupItems(shown, [], { ...effectiveFilter, mode: "inbox" }, mode);
   const visibleGroups = groups.some((g) => g.count > 0) ? groups.filter((g) => g.count > 0) : groups;
   const n = needsYouCount(board, pendingDecisions.value);
   const projects = filterOptions(merged, "project"), roles = filterOptions(merged, "role");
   useEffect(() => { afterFirstScreen(() => { void loadListAux(); void refreshAllExtras(); }); }, []);
   useEffect(() => { if (history) void refreshRecent(); }, [history]);
+  useEffect(() => { if (!roomsOn && listFilter.value.source === "room") setFilter({ source: "" }); }, [roomsOn]);
   return (
     <section class="nx-list" aria-label={t("工作列表")}>
       <div class="nx-list-top">
@@ -54,10 +57,11 @@ export function List() {
         </div>
         {/* 筛选：下拉选项目 / 角色，不用靠折叠别的组来找；选中后芯片可一键清掉 */}
         <div class="nx-list-filters nx-filter-row">
-          <select class="nx-select" aria-label={t("按来源筛选")} value={f.source || ""} onChange={(e) => setFilter({ source: (e.target as HTMLSelectElement).value as "" | "human" | "auto" })}>
+          <select class="nx-select" aria-label={t("按来源筛选")} value={effectiveFilter.source || ""} onChange={(e) => setFilter({ source: (e.target as HTMLSelectElement).value as "" | "human" | "auto" | "room" })}>
             <option value="">{t("全部来源")}</option>
             <option value="human">{t("人工交办")}</option>
             <option value="auto">{t("自动运行")}</option>
+            {roomsOn && <option value="room">{t("协作室")}</option>}
           </select>
           <select class="nx-select" aria-label={t("只看某个项目")} value={f.project || ""} onChange={(e) => setFilter({ project: (e.target as HTMLSelectElement).value })}>
             <option value="">{t("全部项目")}</option>
@@ -67,7 +71,7 @@ export function List() {
             <option value="">{t("全部角色")}</option>
             {roles.map((o) => <option key={o.name} value={o.name}>{o.name} · {o.count}</option>)}
           </select>
-          {(f.project || f.role || f.source) && <button type="button" class="nx-fam nx-role-filter" title={t("清除筛选")} onClick={() => setFilter({ project: "", role: "", source: "" })}>{t("清除筛选")} ✕</button>}
+          {(effectiveFilter.project || effectiveFilter.role || effectiveFilter.source) && <button type="button" class="nx-fam nx-role-filter" title={t("清除筛选")} onClick={() => setFilter({ project: "", role: "", source: "" })}>{t("清除筛选")} ✕</button>}
         </div>
       </div>
       {/* 看板过期提示：live region 常驻（内容进出才会被读出来），没过期时是空的 */}

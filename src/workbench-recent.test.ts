@@ -130,8 +130,244 @@ describe("recent Ownward sessions", () => {
       expect(recent.some((r: any) => archived.some((a: any) => a.id === r.id))).toBeFalse();
       // 归档的行还是完整的会话行，不是残缺骨架——点进去要能打开
       expect(archived[0]).toMatchObject({ id: "gone", msgs: 2, last: "答 gone", project: "project" });
-      // 归档只改「最近」列表的可见性，全文搜索必须照样搜得到：归档不是删除
-      expect(search.hits.some((h: any) => h.taskId === "gone")).toBeTrue();
+      // 归档只改「最近」列表的可见性，全文搜索必须照样搜得到且正确标出 archived: true
+      const goneHit = search.hits.find((h: any) => h.taskId === "gone");
+      expect(goneHit).toBeDefined();
+      expect(goneHit.archived).toBeTrue();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("批量归档 /api/sessions/archive 同时支持普通任务与 as:<key> 主助手事卡，且 /api/search 可搜已归档主助手事卡", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-batch-archive-")), data = join(root, "data"), cwd = join(root, "project");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true }); mkdirSync(join(data, "assistant"), { recursive: true });
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "t-batch", project: "project", cwd, task: "七天前的老任务", mode: "claude-bg", engine: true, startedAt: "2026-08-10T08:00:00.000Z", status: "exited", exitCode: 0 },
+      ]));
+      writeFileSync(join(data, "tasks/t-batch.session.json"), JSON.stringify({ messages: [{ role: "user", text: "老任务" }, { role: "assistant", text: "完成" }], lastActivityAt: 1786348800000 }));
+      writeFileSync(join(data, "assistant/thread.jsonl"), [
+        JSON.stringify({ id: "u-arch", role: "user", text: "对比飞书与未读归档方案", ts: "2026-08-10T09:00:00.000Z" }),
+        JSON.stringify({ id: "a-arch", role: "assistant", replyTo: "u-arch", text: "已整理好对比结论", ts: "2026-08-10T09:01:00.000Z" }),
+      ].join("\n") + "\n");
+      const script = `
+        const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        const post = async (path, body) => {
+          const u = new URL("http://localhost" + path);
+          const r = await handleWorkbench(new Request(u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), u);
+          return await r.json();
+        };
+        const get = async (path) => {
+          const u = new URL("http://localhost" + path);
+          const r = await handleWorkbench(new Request(u), u);
+          return await r.json();
+        };
+        const archivedRes = await post("/api/sessions/archive", { ids: ["t-batch", "as:u-arch"] });
+        const searchRes = await get("/api/search?q=" + encodeURIComponent("对比飞书"));
+        const restoredRes = await post("/api/sessions/archive", { ids: ["t-batch", "as:u-arch"], restore: true });
+        const searchAfter = await get("/api/search?q=" + encodeURIComponent("对比飞书"));
+        console.log(JSON.stringify({ archivedRes, searchRes, restoredRes, searchAfter }));
+      `;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const res = JSON.parse(out.trim().split("\n").at(-1)!);
+      expect(res.archivedRes.ok).toBeTrue();
+      expect(res.archivedRes.ids.sort()).toEqual(["as:u-arch", "t-batch"]);
+      const asHit = res.searchRes.hits.find((h: any) => h.taskId === "as:u-arch");
+      expect(asHit).toMatchObject({ taskId: "as:u-arch", archived: true });
+      expect(res.restoredRes.ok).toBeTrue();
+      const asHitAfter = res.searchAfter.hits.find((h: any) => h.taskId === "as:u-arch");
+      expect(asHitAfter).toMatchObject({ taskId: "as:u-arch", archived: false });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("协作室归档闭环：/api/sessions/archive 支持 room:<id>、不漏出席位任务、进 archived=1 与 /api/search、保留 updatedAt 并可一键恢复", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-room-archive-")), data = join(root, "data"), cwd = join(root, "project");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true });
+      const roomUpdatedAt = "2026-08-10T09:30:00.000Z";
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "t-normal", project: "project", cwd, task: "普通独立任务", mode: "claude-bg", engine: true, startedAt: "2026-08-10T08:00:00.000Z", status: "exited", exitCode: 0 },
+        { id: "room-dev-seat", project: "project", cwd, task: "协作室研发底层席位任务", mode: "claude-bg", engine: true, startedAt: "2026-08-10T08:30:00.000Z", status: "exited", exitCode: 0 },
+        { id: "room-qa-seat", project: "project", cwd, task: "协作室验收底层席位任务", mode: "claude-bg", engine: true, startedAt: "2026-08-10T08:40:00.000Z", status: "exited", exitCode: 0 },
+      ]));
+      writeFileSync(join(data, "tasks/t-normal.session.json"), JSON.stringify({ messages: [{ role: "user", text: "普通独立任务" }, { role: "assistant", text: "完成" }], lastActivityAt: 1786348800000 }));
+      writeFileSync(join(data, "tasks/room-dev-seat.session.json"), JSON.stringify({ messages: [{ role: "user", text: "席位研发" }, { role: "assistant", text: "完成" }], lastActivityAt: 1786350600000 }));
+      writeFileSync(join(data, "tasks/room-qa-seat.session.json"), JSON.stringify({ messages: [{ role: "user", text: "席位验收" }, { role: "assistant", text: "通过" }], lastActivityAt: 1786351200000 }));
+      writeFileSync(join(data, "pinned-sessions.json"), JSON.stringify([
+        { kind: "room", ref: "rm-20261209-arc001", project: "project", title: "双端协议联调协作室", pinnedAt: 1786352000000 },
+      ]));
+      const script = `
+        const { cfg } = await import(${JSON.stringify(join(import.meta.dir, "util.ts"))});
+        cfg.labs = { rooms: true };
+        if (cfg.sources?.github) cfg.sources.github.enabled = false;
+        const { saveRoom, appendTimeline, getRoom } = await import(${JSON.stringify(join(import.meta.dir, "rooms/store.ts"))});
+        const { listPinned } = await import(${JSON.stringify(join(import.meta.dir, "pinned-sessions.ts"))});
+        const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        saveRoom({
+          id: "rm-20261209-arc001",
+          title: "双端协议联调协作室",
+          goal: "对齐 iOS 与 Android 推送协议",
+          scope: "private",
+          project: "project",
+          repoDir: ${JSON.stringify(cwd)},
+          stage: "dev",
+          status: "waiting_human",
+          deliveryPolicy: "gated",
+          autoShipAfterQa: false,
+          participants: [
+            { seat: "dev", roleId: "owner-proj", roleName: "项目研发", mode: "rw", taskId: "room-dev-seat", status: "done" },
+            { seat: "qa", roleId: "qa-verifier", roleName: "独立验收", mode: "ro", taskId: "room-qa-seat", status: "done" },
+          ],
+          activeSeat: null,
+          budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+          channels: [{ kind: "ownward-web" }],
+          createdAt: "2026-08-10T08:20:00.000Z",
+          updatedAt: ${JSON.stringify(roomUpdatedAt)},
+          createdBy: "human",
+          summary: "协议字段已定稿",
+        });
+        appendTimeline("rm-20261209-arc001", {
+          type: "role_reply",
+          actor: { kind: "role", roleId: "owner-proj", name: "项目研发", seat: "dev" },
+          text: "已在协作室确认推送信封字段加密方案",
+        });
+        const post = async (path, body) => {
+          const u = new URL("http://localhost" + path);
+          const r = await handleWorkbench(new Request(u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), u);
+          return { status: r.status, body: await r.json() };
+        };
+        const get = async (path) => {
+          const u = new URL("http://localhost" + path);
+          const r = await handleWorkbench(new Request(u), u);
+          return await r.json();
+        };
+        const recentBefore = await get("/api/dev/recent");
+        const workBefore = await get("/api/work/items");
+        const archiveRes = await post("/api/sessions/archive", { ids: ["room:rm-20261209-arc001"] });
+        const roomAfterArchive = getRoom("rm-20261209-arc001");
+        const pinnedAfterArchive = listPinned();
+        const workAfterArchive = await get("/api/work/items");
+        const recentAfterArchive = await get("/api/dev/recent");
+        const archivedList = await get("/api/dev/recent?archived=1");
+        const archivedIdx = await get("/api/sessions/archived");
+        const searchTitle = await get("/api/search?q=" + encodeURIComponent("双端协议联调"));
+        const searchTimeline = await get("/api/search?q=" + encodeURIComponent("信封字段加密"));
+        const restoreRes = await post("/api/sessions/archive", { ids: ["room:rm-20261209-arc001"], restore: true });
+        const roomAfterRestore = getRoom("rm-20261209-arc001");
+        const archivedListAfterRestore = await get("/api/dev/recent?archived=1");
+        const workAfterRestore = await get("/api/work/items");
+        console.log("__ROOM_ARCHIVE_RES__" + JSON.stringify({
+          recentBefore, workBefore, archiveRes, roomAfterArchive, pinnedAfterArchive,
+          workAfterArchive, recentAfterArchive, archivedList, archivedIdx,
+          searchTitle, searchTimeline, restoreRes, roomAfterRestore,
+          archivedListAfterRestore, workAfterRestore,
+        }));
+        process.exit(0);
+      `;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const line = out.split("\n").find((l) => l.startsWith("__ROOM_ARCHIVE_RES__")) || "";
+      const res = JSON.parse(line.slice("__ROOM_ARCHIVE_RES__".length));
+
+      // 归档前：协作室席位不漏出到 /api/dev/recent，看板出现协作室卡
+      expect(res.recentBefore.map((x: any) => x.id)).toEqual(["t-normal"]);
+      expect(res.workBefore.items.some((x: any) => x.id === "room:rm-20261209-arc001")).toBeTrue();
+
+      // 归档后：room.archived=true 且保留原 updatedAt，同步解除置顶
+      expect(res.archiveRes.status).toBe(200);
+      expect(res.archiveRes.body.ok).toBeTrue();
+      expect(res.archiveRes.body.ids).toEqual(["room:rm-20261209-arc001"]);
+      expect(res.roomAfterArchive.archived).toBeTrue();
+      expect(res.roomAfterArchive.updatedAt).toBe(roomUpdatedAt);
+      expect(res.pinnedAfterArchive).toEqual([]);
+
+      // 归档后：看板移出协作室且不漏出底层席位任务，archivedCount 计入该协作室
+      expect(res.workAfterArchive.items.some((x: any) => x.id === "room:rm-20261209-arc001")).toBeFalse();
+      expect(res.workAfterArchive.items.some((x: any) => x.id === "room-dev-seat" || x.id === "room-qa-seat")).toBeFalse();
+      expect(res.workAfterArchive.archivedCount).toBe(1);
+      expect(res.recentAfterArchive.map((x: any) => x.id)).toEqual(["t-normal"]);
+
+      // 已归档列表、归档索引与全文搜索均可见并标 archived: true
+      expect(res.archivedList).toHaveLength(1);
+      expect(res.archivedList[0]).toMatchObject({ id: "room:rm-20261209-arc001", kind: "room", title: "双端协议联调协作室", project: "project" });
+      expect(res.archivedIdx.roomsArchived["rm-20261209-arc001"]).toBeGreaterThan(0);
+      expect(res.searchTitle.hits.find((h: any) => h.taskId === "room:rm-20261209-arc001")).toMatchObject({ taskId: "room:rm-20261209-arc001", archived: true, mode: "room" });
+      expect(res.searchTimeline.hits.find((h: any) => h.taskId === "room:rm-20261209-arc001")).toMatchObject({ taskId: "room:rm-20261209-arc001", archived: true });
+
+      // 恢复后：archived 清除、原 updatedAt 仍保持不误变未读、从已归档列表移出并回到看板
+      expect(res.restoreRes.body.ok).toBeTrue();
+      expect(res.roomAfterRestore.archived).toBeUndefined();
+      expect(res.roomAfterRestore.updatedAt).toBe(roomUpdatedAt);
+      expect(res.archivedListAfterRestore).toEqual([]);
+      expect(res.workAfterRestore.items.some((x: any) => x.id === "room:rm-20261209-arc001")).toBeTrue();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("HTTP 端到端双向归档同步：/api/assistant/archive 联动侧边栏，/api/sessions/archive 联动主对话事卡", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-bidir-archive-")), data = join(root, "data"), cwd = join(root, "project");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true }); mkdirSync(join(data, "assistant"), { recursive: true });
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "t-sync-1", project: "project", cwd, task: "排查归档同步", mode: "claude-bg", engine: true, startedAt: "2026-12-10T08:00:00.000Z", endedAt: "2026-12-10T08:20:00.000Z", status: "exited", exitCode: 0 },
+      ]));
+      writeFileSync(join(data, "tasks/t-sync-1.session.json"), JSON.stringify({
+        messages: [{ role: "user", text: "排查归档同步", ts: "2026-12-10T08:00:00.000Z" }, { role: "assistant", text: "已修好", ts: "2026-12-10T08:20:00.000Z" }],
+        lastActivityAt: Date.parse("2026-12-10T08:20:00.000Z"),
+      }));
+      writeFileSync(join(data, "assistant/thread.jsonl"), [
+        JSON.stringify({ id: "u-sync-1", role: "user", text: "排查归档同步", ts: "2026-12-10T08:00:00.000Z" }),
+        JSON.stringify({ id: "a-sync-1", role: "assistant", replyTo: "u-sync-1", text: "已派发", ts: "2026-12-10T08:00:05.000Z", dispatch: { taskId: "t-sync-1", mode: "new" } }),
+        JSON.stringify({ id: "r-sync-1", role: "assistant", replyTo: "u-sync-1", reportFor: "a-sync-1", text: "已修好", ts: "2026-12-10T08:20:00.000Z", report: { taskId: "t-sync-1", outcome: "done" } }),
+      ].join("\n") + "\n");
+      const script = `
+        const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        const post = async (path, body) => {
+          const u = new URL("http://localhost" + path);
+          const r = await handleWorkbench(new Request(u, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), u);
+          return { status: r.status, body: await r.json() };
+        };
+        const get = async (path) => {
+          const u = new URL("http://localhost" + path);
+          return await (await handleWorkbench(new Request(u), u)).json();
+        };
+        // 1) 主卡片归档 -> 侧边栏任务同步消失并进入已归档
+        const cardArch = await post("/api/assistant/archive", { threadId: "u-sync-1", archived: true });
+        const recent1 = await get("/api/dev/recent");
+        const archived1 = await get("/api/dev/recent?archived=1");
+        const as1 = await get("/api/assistant");
+        // 2) 侧边栏恢复任务 -> 主卡片同步恢复
+        const sessRest = await post("/api/sessions/archive", { ids: ["t-sync-1"], restore: true });
+        const recent2 = await get("/api/dev/recent");
+        const as2 = await get("/api/assistant");
+        // 3) 侧边栏归档任务 -> 主卡片同步归档
+        const sessArch = await post("/api/sessions/archive", { ids: ["t-sync-1"] });
+        const as3 = await get("/api/assistant");
+        const archIdx3 = await get("/api/sessions/archived");
+        console.log("__BIDIR__" + JSON.stringify({ cardArch, recent1, archived1, as1, sessRest, recent2, as2, sessArch, as3, archIdx3 }));
+      `;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const line = out.split("\n").find((l) => l.startsWith("__BIDIR__")) || "";
+      const res = JSON.parse(line.slice("__BIDIR__".length));
+
+      expect(res.cardArch.status).toBe(200);
+      expect(res.cardArch.body).toMatchObject({ ok: true, syncedTaskIds: ["t-sync-1"] });
+      expect(res.recent1).toEqual([]);
+      expect(res.archived1.map((x: any) => x.id)).toEqual(["t-sync-1"]);
+      expect(res.as1.archivedThreads["u-sync-1"]).toBeTruthy();
+
+      expect(res.sessRest.status).toBe(200);
+      expect(res.sessRest.body).toMatchObject({ ok: true, syncedThreadIds: ["u-sync-1"] });
+      expect(res.recent2.map((x: any) => x.id)).toEqual(["t-sync-1"]);
+      expect(res.as2.archivedThreads?.["u-sync-1"]).toBeUndefined();
+
+      expect(res.sessArch.status).toBe(200);
+      expect(res.sessArch.body).toMatchObject({ ok: true, syncedThreadIds: ["u-sync-1"] });
+      expect(res.as3.archivedThreads["u-sync-1"]).toBeTruthy();
+      expect(res.archIdx3.assistantArchived["u-sync-1"]).toBeTruthy();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

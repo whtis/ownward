@@ -181,7 +181,7 @@ private fun MainShell(
 
     val updateState by app.updater.state.collectAsState()
     val tabs = listOf(
-        Tab("assistant", tr("主对话", "Assistant")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
+        Tab("assistant", tr("主对话", "Main chat")) { Icon(Icons.AutoMirrored.Filled.Chat, null) },
         Tab("work", tr("事项", "Work")) {
             BadgedBox(badge = { if (totalNeeds > 0) Badge { Text(totalNeeds.toString()) } }) {
                 Icon(Icons.Filled.Work, null)
@@ -203,16 +203,19 @@ private fun MainShell(
 
     var pendingDraftKey by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(link) {
-        val l = link ?: return@LaunchedEffect
-        val parsed = parseAppLink(l)
+    val navigateAppRoute: (AppRoute) -> Unit = { parsed ->
         if (parsed is AppRoute.TodayDraft) pendingDraftKey = parsed.draftKey
-        val route = parsed?.let(::appRouteNav)
-        if (route in TAB_ROUTES) nav.navigate(route!!) {
+        val route = appRouteNav(parsed)
+        if (route in TAB_ROUTES) nav.navigate(route) {
             popUpTo(graphRoot) { saveState = true }
             launchSingleTop = true
             restoreState = true
-        } else if (route != null) nav.navigate(route)
+        } else nav.navigate(route)
+    }
+
+    LaunchedEffect(link) {
+        val l = link ?: return@LaunchedEffect
+        parseAppLink(l)?.let(navigateAppRoute)
         onLinkConsumed()
     }
 
@@ -353,12 +356,26 @@ private fun MainShell(
                                 )
                             }
                             composable("work") {
+                                val pendingReqAt = remember(approvalCenter.pending) {
+                                    buildMap<String, Long> {
+                                        for (d in approvalCenter.pending) {
+                                            val ms = runCatching { java.time.Instant.parse(d.requestedAt).toEpochMilli() }.getOrNull() ?: continue
+                                            for (k in listOf(d.sessionId, d.taskId)) {
+                                                if (k.isNotEmpty()) {
+                                                    val prev = this[k]
+                                                    if (prev == null || ms < prev) this[k] = ms
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 WorkScreen(
                                     client = client,
                                     onOpenTask = { nav.navigate("task/$it") },
                                     onNewTask = { showNewSheet = true },
                                     onOpenAssistant = { key -> nav.navigate(if (key.isEmpty()) "assistant" else "assistant?focus=" + navEnc(key)) },
                                     pendingSessionIds = pendingSessionIds,
+                                    pendingRequestedAt = pendingReqAt,
                                     highlightId = focusWorkId,
                                     onHighlightShown = { focusWorkId = null },
                                     onOpenThread = { id, n -> nav.navigate("task/$id?thread=$n") },
@@ -387,6 +404,7 @@ private fun MainShell(
                                     client = client,
                                     onBack = { nav.popBackStack() },
                                     onOpenNote = { p -> nav.navigate("noteDetail?path=" + Uri.encode(p)) },
+                                    onOpenRoute = navigateAppRoute,
                                 )
                             }
                             composable(
@@ -410,6 +428,7 @@ private fun MainShell(
                                         }.joinToString("&")
                                         nav.navigate("observe" + if (q.isEmpty()) "" else "?$q")
                                     },
+                                    onOpenRoute = navigateAppRoute,
                                 )
                             }
                             composable("roles") {

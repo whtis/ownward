@@ -261,19 +261,223 @@ struct AssistantModelTests {
         #expect(threadSummaryText(g4) == "改日报编号")
     }
 
-    @Test func Shift定时异常卡_解码元数据_bad置顶且可取执行会话ID() throws {
-        let raw = #"{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"#
+    @Test func Shift定时异常与业务告警卡_分态展示_去重标题且置顶可收口() throws {
+        let raw = #"{"messages":[{"id":"sh-err-1","role":"assistant","text":"⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时","ts":"2026-11-04T11:54:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）","taskId":"20261205-sh9","status":"error"}},{"id":"sh-alert-1","role":"assistant","text":"⚠️ 定时告警 · 记忆整理员（工作）｜每日归档与日会周表草稿\n飞书授权已过期，无法拉取昨日会议纪要。","ts":"2026-11-04T11:57:00.000Z","error":true,"shift":{"jobId":"work-daily-curator","jobName":"记忆整理员（工作）｜每日归档与日会周表草稿","taskId":"20261208-jaew","status":"alert"}}],"busy":[],"orphans":[],"resolvedAsks":[]}"#
         let decoded = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
-        let msg = try #require(decoded.messages.first)
-        #expect(msg.shift == AssistantShiftMeta(jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error"))
-        var combined = ST; combined.messages.append(msg)
+        let errMsg = try #require(decoded.messages.first { $0.id == "sh-err-1" })
+        let alertMsg = try #require(decoded.messages.first { $0.id == "sh-alert-1" })
+        #expect(errMsg.shift == AssistantShiftMeta(jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "20261205-sh9", status: "error"))
+        #expect(alertMsg.shift == AssistantShiftMeta(jobId: "work-daily-curator", jobName: "记忆整理员（工作）｜每日归档与日会周表草稿", taskId: "20261208-jaew", status: "alert"))
+        #expect(isRealErrorMsg(errMsg))
+        #expect(!isShiftAlertMsg(errMsg))
+        #expect(isShiftAlertMsg(alertMsg))
+        #expect(!isRealErrorMsg(alertMsg))
+
+        var combined = ST; combined.messages.append(contentsOf: [errMsg, alertMsg])
         let th = asThreads(combined)
-        let card = try #require(th.first { $0.key == "sh-err-1" })
-        #expect(asThreadState(card, combined) == ThreadState(key: .bad, label: "出错了"))
-        #expect(threadShiftTaskId(card) == "20261205-sh9")
-        #expect(threadTaskIds(card).isEmpty)
-        let split = splitBentoThreads(th, combined, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["20261205-sh9"])
-        #expect(Array(split.active.prefix(2).map(\.key)) == ["u4", "sh-err-1"])
+        let errCard = try #require(th.first { $0.key == "sh-err-1" })
+        let alertCard = try #require(th.first { $0.key == "sh-alert-1" })
+
+        #expect(asThreadState(errCard, combined) == ThreadState(key: .bad, label: "出错了"))
+        #expect(threadBriefTitle(errCard) == "记忆整理员（工作）")
+        #expect(shiftMessageBody(errMsg) == "CLI 连接超时")
+        #expect(threadSummaryText(errCard) == "CLI 连接超时")
+        #expect(threadShiftTaskId(errCard) == "20261205-sh9")
+        #expect(threadTaskIds(errCard).isEmpty)
+
+        #expect(asThreadState(alertCard, combined) == ThreadState(key: .warn, label: "定时告警"))
+        #expect(threadBriefTitle(alertCard) == "记忆整理员（工作）｜每日归档与日会周表草稿")
+        #expect(shiftMessageBody(alertMsg) == "飞书授权已过期，无法拉取昨日会议纪要。")
+        #expect(threadSummaryText(alertCard) == "飞书授权已过期，无法拉取昨日会议纪要。")
+        #expect(threadShiftTaskId(alertCard) == "20261208-jaew")
+
+        let split = splitBentoThreads(th, combined, task: { $0 == "run1" ? "running" : "" }, unreadTaskIds: ["20261205-sh9", "20261208-jaew"])
+        #expect(Array(split.active.prefix(3).map(\.key)) == ["u4", "sh-alert-1", "sh-err-1"])
+
+        var archivedSt = combined; archivedSt.archivedThreads["sh-alert-1"] = iso(NOW)
+        let splitArch = splitBentoThreads(th, archivedSt, task: { $0 == "run1" ? "running" : "" })
+        #expect(splitArch.settled.contains { $0.key == "sh-alert-1" })
+    }
+
+    // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
+    // 停留期间卡片顺序锁定（stabilizeBentoOrder）
+    @Test func stabilizeBentoOrder_停留期间锁序_新卡置顶_归档复活正常迁移() {
+        func mk(_ key: String, _ min: Double) -> AssistantThread {
+            let u = m(key, "user", NOW + min * 60_000)
+            return AssistantThread(
+                key: key,
+                user: u,
+                items: [],
+                lastTs: iso(NOW + min * 60_000),
+                turns: [AssistantTurn(key: key, user: u, items: [], lastTs: iso(NOW + min * 60_000))]
+            )
+        }
+        let a = mk("a", 1), b = mk("b", 2), c = mk("c", 3), d = mk("d", 4), s1 = mk("s1", -10)
+
+        let r0 = stabilizeBentoOrder(AssistantBentoGroups(active: [a, b, c], settled: [s1]), prevActiveOrder: [], prevSettledOrder: [])
+        #expect(r0.activeOrder == ["a", "b", "c"])
+        #expect(r0.settledOrder == ["s1"])
+        #expect(r0.orderDrifted == false)
+
+        let r1 = stabilizeBentoOrder(AssistantBentoGroups(active: [c, b, a], settled: [s1]), prevActiveOrder: r0.activeOrder, prevSettledOrder: r0.settledOrder)
+        #expect(r1.active.map(\.key) == ["a", "b", "c"])
+        #expect(r1.orderDrifted == true)
+
+        let r2 = stabilizeBentoOrder(AssistantBentoGroups(active: [d, c, b, a], settled: [s1]), prevActiveOrder: r1.activeOrder, prevSettledOrder: r1.settledOrder)
+        #expect(r2.active.map(\.key) == ["d", "a", "b", "c"])
+        #expect(r2.orderDrifted == true)
+
+        let r3 = stabilizeBentoOrder(AssistantBentoGroups(active: [d, c, a], settled: [b, s1]), prevActiveOrder: r2.activeOrder, prevSettledOrder: r2.settledOrder)
+        #expect(r3.active.map(\.key) == ["d", "a", "c"])
+        #expect(r3.settled.map(\.key) == ["b", "s1"])
+
+        let r4 = stabilizeBentoOrder(AssistantBentoGroups(active: [s1, d, a, c], settled: [b]), prevActiveOrder: r3.activeOrder, prevSettledOrder: r3.settledOrder)
+        #expect(r4.active.map(\.key) == ["s1", "d", "a", "c"])
+        #expect(r4.settled.map(\.key) == ["b"])
+        #expect(r4.orderDrifted == false)
+    }
+
+    @Test func 后台AI暂停熔断_解码breaker且busy事卡标记为异常暂停() throws {
+        let raw = #"{"messages":[{"id":"u-brk","role":"user","text":"检查构建","ts":"2026-12-08T03:00:00.000Z"}],"busy":["u-brk"],"orphans":[],"resolvedAsks":[],"breaker":{"status":"paused","incidentId":"inc-1","reason":"登录认证失效","retryAt":null}}"#
+        let decoded = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        #expect(decoded.breaker == BreakerIncident(status: "paused", incidentId: "inc-1", reason: "登录认证失效", retryAt: nil))
+        let th = asThreads(decoded)
+        let card = try #require(th.first { $0.key == "u-brk" })
+        #expect(asThreadState(card, decoded) == ThreadState(key: .bad, label: "后台 AI 已暂停"))
+    }
+
+    @Test func 主对话实时进度控制_双视图直派角色与归档联动守卫() throws {
+        let raw = #"""
+        {
+          "messages": [
+            {"id":"u-live","role":"user","text":"排查构建问题","ts":"2026-12-10T01:00:00.000Z"}
+          ],
+          "busy": ["u-live"],
+          "controls": [{
+            "active": {
+              "commandId": "cmd-1",
+              "messageId": "u-live",
+              "sessionId": "as-main",
+              "waiting": false,
+              "startedAt": "2026-12-10T01:00:00.000Z",
+              "lastEventAt": "2026-12-10T01:00:12.000Z",
+              "model": "sonnet",
+              "phase": "tool",
+              "stepCount": 3,
+              "contextTokens": 12000,
+              "currentTool": {"tool": "Bash", "detail": "bun test"},
+              "recentSteps": [{"tool": "Bash", "detail": "bun test", "at": "2026-12-10T01:00:01.000Z"}]
+            },
+            "queued": [{"queueId": "q-1", "messageId": "u-q1"}],
+            "stalled": null
+          }]
+        }
+        """#
+        let decoded = try JSONDecoder().decode(AssistantState.self, from: Data(raw.utf8))
+        let controls = visibleTurnControls(decoded)
+        #expect(controls.count == 1)
+        let active = try #require(controls.first?.active)
+        let headline = activeTurnHeadline(active)
+        #expect(headline.title.contains("Bash"))
+        #expect(headline.detail == "bun test")
+        let checkNowMs = try #require(TimeFormat.parse("2026-12-10T01:00:15.000Z")).timeIntervalSince1970 * 1000
+        let meta = activeTurnMeta(active, nowMs: checkNowMs)
+        #expect(meta.steps == "第 3 步")
+        #expect(meta.context.contains("12k"))
+        #expect(compactTokenText(12_000) == "12k")
+        #expect(activeTurnCompactSummary(active, nowMs: checkNowMs).contains("Bash"))
+
+        let runningCard = WorkItem(
+            id: "run1", kind: "task", title: "主对话已覆盖",
+            who: WorkWho(roleId: "erp", roleName: "ERP", project: "erp", color: nil),
+            column: "running", reason: "", pending: 0, nodes: [], conclusion: "", lastAt: 2100,
+            startedAt: nil, links: WorkLinks(sessionId: "run1", threadIndex: nil, prUrl: nil, url: nil),
+            seen: false, fresh: true
+        )
+        let doneCard = WorkItem(
+            id: "run1", kind: "task", title: "主对话已覆盖",
+            who: WorkWho(roleId: "erp", roleName: "ERP", project: "erp", color: nil),
+            column: "done", reason: "", pending: 0, nodes: [], conclusion: "很长的结论文本不应放进短标", lastAt: 2100,
+            startedAt: nil, links: WorkLinks(sessionId: "run1", threadIndex: nil, prUrl: nil, url: nil),
+            seen: false, fresh: true
+        )
+        let waitCard = WorkItem(
+            id: "w-1", kind: "task", title: "待放行",
+            who: WorkWho(roleId: "erp", roleName: "ERP", project: "erp", color: nil),
+            column: "needs-you", reason: "可交付放行", pending: 1, nodes: [], conclusion: "", lastAt: 2100,
+            startedAt: nil, links: WorkLinks(sessionId: "w-1", threadIndex: nil, prUrl: nil, url: nil),
+            seen: false, fresh: true
+        )
+        #expect(dispatchCardStatus(runningCard) == ItemStatus(tone: "run", text: "进行中"))
+        #expect(dispatchCardStatus(doneCard) == ItemStatus(tone: "done", text: "有结论"))
+        #expect(dispatchCardStatus(waitCard) == ItemStatus(tone: "wait", text: "待放行"))
+
+        let th = asThreads(ST)
+        let u1 = try #require(th.first { $0.key == "u1" })
+        #expect(hasActiveLinkedWork(u1, work: [runningCard]))
+        #expect(!hasActiveLinkedWork(u1, work: [doneCard]))
+
+        let directItem = WorkItem(
+            id: "direct-1", kind: "task", title: "直派角色任务",
+            who: WorkWho(roleId: "erp", roleName: "ERP", project: "erp", color: nil),
+            column: "running", reason: "", pending: 0, nodes: [], conclusion: "", lastAt: 2000,
+            startedAt: nil, links: WorkLinks(sessionId: "direct-1", threadIndex: nil, prUrl: nil, url: nil),
+            seen: false, fresh: true
+        )
+        let prItem = WorkItem(
+            id: "pr:o/r#1", kind: "pr", title: "PR",
+            who: WorkWho(roleId: nil, roleName: "", project: "o/r", color: nil),
+            column: "needs-you", reason: "CI", pending: 0, nodes: [], conclusion: "", lastAt: 2200,
+            startedAt: nil, links: WorkLinks(sessionId: "", threadIndex: nil, prUrl: nil, url: nil),
+            seen: false, fresh: true
+        )
+        let directs = directRoleWorkItems(work: [directItem, runningCard, prItem], threads: th)
+        #expect(directs.map(\.id) == ["direct-1"])
+    }
+
+    @Test func 资料库分享模型_筛选重复检测有效期与打包文案() throws {
+        let json = #"""
+        {
+          "ok": true,
+          "shares": [
+            {
+              "id": "sh-new", "token": "tok1", "title": "架构评审报告", "summary": "最新版", "slug": "arch-v2",
+              "visibility": "passcode", "visibilityLabel": "凭码访问", "url": "https://example.com/share/code/tok1",
+              "path": "/share/code/tok1", "previewPath": "/share/preview/sh-new", "isDir": false,
+              "hasPasscode": true, "passcode": "654321", "passcodeVersion": 1,
+              "source": {"taskId": "t-100", "roleName": "架构师"},
+              "createdAt": "2026-12-10T02:00:00.000Z", "updatedAt": "2026-12-10T03:00:00.000Z",
+              "expiresAt": "2026-12-12T03:00:00.000Z", "expired": false, "bytes": 2048, "storageBytes": 4096,
+              "revision": 2, "revisions": []
+            },
+            {
+              "id": "sh-old", "token": "tok0", "title": "架构评审草稿", "summary": "旧版", "slug": "arch-v1",
+              "visibility": "link", "visibilityLabel": "免登外发", "url": "https://example.com/share/link/tok0",
+              "path": "/share/link/tok0", "previewPath": "/share/preview/sh-old", "isDir": false,
+              "hasPasscode": false, "passcodeVersion": 0,
+              "source": {"taskId": "t-100", "roleName": "架构师"},
+              "createdAt": "2026-12-09T02:00:00.000Z", "expired": true, "bytes": 1024, "storageBytes": 1024,
+              "revision": 1, "revisions": []
+            }
+          ]
+        }
+        """#
+        let resp = try JSONDecoder().decode(SharesListResponse.self, from: Data(json.utf8))
+        #expect(resp.shares.count == 2)
+        #expect(filterShares(resp.shares, hideExpired: true).map(\.id) == ["sh-new"])
+        #expect(filterShares(resp.shares, query: "架构师", visibility: .passcode).map(\.id) == ["sh-new"])
+        let dups = findDuplicateShareGroups(resp.shares)
+        #expect(dups.count == 1)
+        #expect(dups[0].latest.id == "sh-new")
+        #expect(dups[0].older.map(\.id) == ["sh-old"])
+        #expect(dups[0].olderBytes == 1024)
+        let nowMs = Int64((try #require(TimeFormat.parse("2026-12-10T03:00:00.000Z")).timeIntervalSince1970 * 1000).rounded())
+        #expect(shareValidityInfo(resp.shares[0], nowMs: nowMs).tone == "soon")
+        #expect(shareValidityInfo(resp.shares[1], nowMs: nowMs).tone == "expired")
+        let bundle = formatShareCopyBundle(resp.shares[0])
+        #expect(bundle.contains("架构评审报告"))
+        #expect(bundle.contains("654321"))
+        #expect(formatShareBytes(2048) == "2.0 KB")
     }
 }
 

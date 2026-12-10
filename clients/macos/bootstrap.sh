@@ -17,8 +17,34 @@ fi
 step() { printf 'OWNWARD_STEP %s\n' "$1"; }
 start_existing() {
   local label="$1" plist="$agents/$1.plist"
-  launchctl print "$domain/$label" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$plist"
+  # 切到远程模式时会 disable + bootout 本机服务；切回本机时必须先 enable 再 bootstrap
+  launchctl enable "$domain/$label" 2>/dev/null || true
+  if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+    local ok=0
+    for _ in 1 2 3 4 5; do
+      if launchctl print "$domain/$label" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$plist" 2>/dev/null; then
+        ok=1
+        break
+      fi
+      sleep 1
+    done
+    [ "$ok" = 1 ] || launchctl bootstrap "$domain" "$plist"
+  fi
   launchctl kickstart "$domain/$label"  # no -k; preserve running sessions
+}
+wait_runner_ready() {
+  local plist="$1" source_dir="$2" bun_bin data_root
+  bun_bin="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null || true)"
+  data_root="$(plutil -extract EnvironmentVariables.OWNWARD_DATA_ROOT raw -o - "$plist" 2>/dev/null || true)"
+  [ -n "$data_root" ] || data_root="$source_dir/data"
+  [ -x "$bun_bin" ] && [ -f "$source_dir/src/runner/health.ts" ] || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if (cd "$source_dir" && OWNWARD_DATA_ROOT="$data_root" "$bun_bin" src/runner/health.ts >/dev/null 2>&1); then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 0
 }
 foreign=0
 for label in "$runner" "$daemon"; do
@@ -28,6 +54,9 @@ for label in "$runner" "$daemon"; do
   case "$source_dir" in "$desktop/releases/"*) ;; *) foreign=1 ;; esac
   step '正在检查已有服务…'
   start_existing "$label"
+  if [ "$label" = "$runner" ]; then
+    wait_runner_ready "$plist" "$source_dir"
+  fi
 done
 if [ "$foreign" = 1 ] || [ ! -f "$resources/runtime.tar.gz" ]; then
   if [ -f "$agents/$runner.plist" ] && [ -f "$agents/$daemon.plist" ]; then exit 0; fi

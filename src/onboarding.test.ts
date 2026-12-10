@@ -6,6 +6,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { routeConfig } from "./config/routes.ts";
 import {
+  buildCliSpecs,
   onboardingProgress,
   startOnboardingImports,
   dismissOnboarding,
@@ -107,6 +108,35 @@ describe("V4 Onboarding backend", () => {
     ]);
     expect(st.projects[0]?.providers).toEqual(["agy", "codex"]);
     expect(st.projects[0]?.sampleTitles).toEqual(["实现双令牌滑动轮换", "补充限流中间件单测"]);
+  });
+
+  test("buildCliSpecs 覆盖全部五家引擎并按 providers.<id>.enabled 输出真实启用态", () => {
+    const probe = {
+      agy: { id: "agy" as const, installed: true, bin: "/usr/local/bin/agy" },
+      claude: { id: "claude" as const, installed: true, bin: "/usr/local/bin/claude" },
+      codex: { id: "codex" as const, installed: false, bin: null },
+      codebuddy: { id: "codebuddy" as const, installed: true, bin: "/usr/local/bin/codebuddy" },
+      pi: { id: "pi" as const, installed: true, bin: "/usr/local/bin/pi" },
+      installedProviders: ["claude" as const, "agy" as const, "pi" as const],
+      recommendedProvider: "claude" as const,
+      probedAt: new Date().toISOString(),
+    };
+    const specs = buildCliSpecs(probe, {
+      providers: {
+        "claude-code": { enabled: false },
+        codex: { enabled: true },
+        agy: { enabled: true },
+        codebuddy: { enabled: false },
+        pi: { enabled: true },
+      },
+    });
+    expect(specs.map((s) => ({ id: s.id, enabled: s.enabled, installed: s.installed }))).toEqual([
+      { id: "agy", enabled: true, installed: true },
+      { id: "claude", enabled: false, installed: true },
+      { id: "codex", enabled: true, installed: false },
+      { id: "codebuddy", enabled: false, installed: true },
+      { id: "pi", enabled: true, installed: true },
+    ]);
   });
 
   test("installOnboardingCli 严格校验白名单，支持 bun 失败后自动回退到 ~/.npm-global", async () => {

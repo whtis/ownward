@@ -39,10 +39,28 @@ export function steps(nodes: WorkNode[] | undefined | null): Step[] {
 /* ---------------- 汇报卡头行 ---------------- */
 export type Outcome = { glyph: "ok" | "bad" | "wait"; text: string };
 
-/** 头行的结果：看退出码与最近一轮有没有出错 */
-export function outcomeOf(input: { status?: string; exitCode?: number; hasConclusion: boolean; latestErrors: number }, tr: Tr = fill): Outcome {
+/** 头行的结果：优先看显式轮次终态与退出码；仅有普通过程工具试错而本轮正常收口时不误判失败 */
+export function outcomeOf(
+  input: {
+    status?: string;
+    exitCode?: number;
+    hasConclusion: boolean;
+    latestErrors: number;
+    turnEndType?: string | null;
+    systemErrors?: number;
+    failedVerifies?: number;
+  },
+  tr: Tr = fill,
+): Outcome {
   if (input.status === "exited" && input.exitCode !== undefined && input.exitCode !== 0) return { glyph: "bad", text: tr("失败：退出码 {0}", input.exitCode) };
-  if (!input.hasConclusion && input.latestErrors > 0) return { glyph: "bad", text: tr("失败：最近一轮 {0} 处出错", input.latestErrors) };
+  if (input.turnEndType === "unknown-outcome") return { glyph: "wait", text: tr("结果待核实") };
+  if (input.turnEndType === "failed") return { glyph: "bad", text: tr("失败：本轮异常退出") };
+  if (input.turnEndType === "interrupted") return { glyph: "wait", text: tr("已中断") };
+  if (!input.hasConclusion) {
+    if ((input.systemErrors || 0) > 0) return { glyph: "bad", text: tr("失败：最近一轮 {0} 处出错", input.systemErrors!) };
+    if ((input.failedVerifies || 0) > 0) return { glyph: "bad", text: tr("验证未通过") };
+    if (input.systemErrors === undefined && input.latestErrors > 0) return { glyph: "bad", text: tr("失败：最近一轮 {0} 处出错", input.latestErrors) };
+  }
   return { glyph: "ok", text: tr("已答") };
 }
 

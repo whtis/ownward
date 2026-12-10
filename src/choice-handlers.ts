@@ -167,7 +167,16 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
         }
         const roomNote = typeof a.ref?.note === "string" && a.ref.note.startsWith("room:") ? a.ref.note.slice("room:".length) : undefined;
         const exec = d.runDelivery ?? runDeliveryAction;
-        const res = await exec({ taskId: id, action: kind, via: ctx.via, ...(roomNote ? { roomId: roomNote } : {}) });
+        const res = await exec({
+          taskId: id,
+          action: kind,
+          via: ctx.via,
+          decisionId: `${id}:action:${a.id}`,
+          actionId: a.id,
+          choiceLabel: option,
+          title: a.title,
+          ...(roomNote ? { roomId: roomNote } : {}),
+        });
         if (res.ok) return ok(res.msg);
         const err = res as { ok: false; msg: string; status?: number };
         return fail(err.msg, err.status ?? 409);

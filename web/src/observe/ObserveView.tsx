@@ -5,15 +5,18 @@ import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { getJSON, postResult, type ApiError } from "../api.ts";
 import { foldToolRuns } from "../conversation/fold.ts";
+import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { formatImportError } from "../lazy.tsx";
 import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
-import { groupMode, refreshWork, setGroupMode } from "../state/work.ts";
+import { refreshWork, setSidebarScope, sidebarScope } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { CcRead } from "../types.ts";
 import { Md, MsgImages, UserText } from "../work/bits.tsx";
+import { PinIcon } from "../work/gaps.tsx";
 import { roleColor } from "../work/list-model.ts";
+import { isPinned, loadListAux, togglePin } from "../work/task-actions.ts";
 import { RoleAv } from "../roles/bits.tsx";
 import { DraftHead } from "../new/Draft.tsx";
 import { JumpLatest, useFollow } from "../work/follow.tsx";
@@ -33,7 +36,7 @@ function loadObserveAskCard() {
 
 type M = CcRead["messages"][number];
 function Msg({ m, idx, all }: { m: M; idx: number; all: M[] }) {
-  if (m.role === "user") return <div class="nx-msg" data-role="user"><div class="nx-msg-who">{t("我")} <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><UserText text={m.text} /></div>;
+  if (m.role === "user") return <div class="nx-msg" data-role="user"><div class="nx-cv-body nx-cv-mine"><div class="nx-msg-who">{t("我")} <span class="mono">{m.ts ? formatTime(m.ts, "short") : ""}</span></div><UserText text={m.text} /></div></div>;
   if (m.role === "tool") {
     if (m.name === "image") return <MsgImages urls={m.images} />;
     if (m.askUser?.questions?.length) {
@@ -56,7 +59,9 @@ export function ObserveView({ itemId }: { itemId: string }) {
   const [loaded, setLoaded] = useState(false);
   const accRef = useRef(acc);
   const meta = ccSessions.value?.find((x) => x.id === id);
+  const pinnedCc = isPinned("cc", id);
   useCcSessions();
+  useEffect(() => { afterFirstScreen(() => void loadListAux()); }, [id]);
   useEffect(() => {
     let live = true, timer: ReturnType<typeof setTimeout> | undefined;
     accRef.current = CC_EMPTY; setAcc(CC_EMPTY); setErr(""); setLoaded(false);
@@ -103,7 +108,7 @@ export function ObserveView({ itemId }: { itemId: string }) {
       if (!r.ok || !r.task?.id) { toast(t(r.msg && !r.ok ? r.msg : "接管失败"), "bad"); return; }
       toast(t(r.msg || "已接管"), "info");
       if ((route.value.tab === "work" && route.value.item === itemId) || route.value.tab === "plugins") {
-        if (groupMode.value === "observe") setGroupMode("status");
+        if (sidebarScope.value === "observe") setSidebarScope("all");
         navigate({ tab: "work", item: r.task.id, view: "chat", turn: null });
       }
       void refreshWork();
@@ -123,6 +128,17 @@ export function ObserveView({ itemId }: { itemId: string }) {
         <span class="nx-status-acts">
           <button type="button" class="nx-btn sm" disabled={adopting} onClick={() => void adopt()}>{adopting ? t("正在接管…") : meta?.roleName ? t("由 {0} 接管", meta.roleName) : t("接管到引擎")}</button>
           <button type="button" class="nx-btn sm ghost" onClick={() => void harvest()}>{t("收割成日志")}</button>
+          <button
+            type="button"
+            class="nx-btn sm ghost nx-pin-btn"
+            data-act="observe-pin"
+            data-pinned={pinnedCc ? "true" : undefined}
+            aria-pressed={pinnedCc}
+            onClick={() => void togglePin({ kind: "cc", ref: id, project: meta?.project, title: meta?.title || meta?.project, cwd: meta?.cwd })}
+          >
+            <PinIcon class="nx-pin-btn-ic" filled={pinnedCc} />
+            <span>{t(pinnedCc ? "取消置顶" : "置顶")}</span>
+          </button>
         </span>
       </div>
       <div class="nx-chat nx-main" ref={follow.ref} onScroll={follow.onScroll} data-follow="">

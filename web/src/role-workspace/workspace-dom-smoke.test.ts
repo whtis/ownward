@@ -220,7 +220,7 @@ const dynamicMedia = (query: string) => {
   return { matches, addEventListener() {}, removeEventListener() {} };
 };
 
-test("running first in the Work sidebar, and the right matters column has its own entry", async () => {
+test("needs-you first in the Work sidebar, and the right matters column has its own entry", async () => {
   await mount("a2");
   await until(() => mattersToggle());
   expect(panel()).toBeNull();
@@ -229,7 +229,7 @@ test("running first in the Work sidebar, and the right matters column has its ow
   expect(root.querySelector(".nx-role-list .nx-rw-section-head")).toBeNull();
   await until(() => root.querySelector('[data-work-sidebar] [data-key="running"]'));
   const sidebar = root.querySelector("[data-work-sidebar]")!;
-  expect([...sidebar.querySelectorAll(".nx-grp")].map((group) => group.getAttribute("data-key"))).toEqual(["running", "needs-you", "review", "done"]);
+  expect([...sidebar.querySelectorAll(".nx-grp")].map((group) => group.getAttribute("data-key"))).toEqual(["needs-you", "running", "review", "done"]);
   expect(sidebar.querySelector(".nx-rw-roles, .nx-rw-sidebar-footer")).toBeNull();
   expect(sidebar.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe("会话");
   expect(sidebar.querySelectorAll(".nx-rw-assistant .nx-rw-role")).toHaveLength(1);
@@ -1625,4 +1625,50 @@ test("single-line session header unites process and matters toggles with mutual 
   await click(root.querySelector(".nx-head-bar [data-act='crumb-role']"));
   expect((await import("../router.ts")).route.value.item).toBe("role-chat:a");
   render(null, root);
+});
+
+test("wide desktop docks both process drawer and matters aside with unified resizable split handles", async () => {
+  const state = await import("../state/work.ts");
+  const panes = await import("../state/panes.ts");
+  state.v4ShellActive.value = true;
+  panes.setRailCollapsed(false);
+  panes.resetPaneWidth("rail");
+  panes.resetPaneWidth("drawer");
+  panes.resetPaneWidth("matters");
+  resizeTo(1440, 900);
+  try {
+    await mount("a2");
+    await openProcessFromMenu();
+    await until(() => root.querySelector(".nx-drawer"));
+    expect(root.querySelector(".nx-item-wrap")?.getAttribute("data-drawer-mode")).toBe("column");
+    expect(root.querySelector(".nx-drawer")?.getAttribute("data-overlay")).toBeNull();
+    expect(root.querySelector(".nx-rw-drawer-backdrop")).toBeNull();
+    expect(root.querySelector('.nx-split-handle[data-split-pane="drawer"]')).not.toBeNull();
+
+    // 切到右侧会话栏：同样自然停靠且带分割条
+    await openMatters();
+    await until(() => panel());
+    expect(root.querySelector(".nx-role-layout")?.getAttribute("data-matters-mode")).toBe("column");
+    expect(root.querySelector('.nx-split-handle[data-split-pane="matters"]')).not.toBeNull();
+    expect(root.querySelector(".nx-drawer")).toBeNull();
+
+    // 缩窄到 1024px（248px 宽栏下舞台 770px < 480 + 320）：两者自动降级为浮层
+    resizeTo(1024, 768);
+    await act(sleep);
+    expect(root.querySelector(".nx-role-layout")?.getAttribute("data-matters-mode")).toBe("overlay");
+    await openProcessFromMenu();
+    await until(() => root.querySelector(".nx-drawer"));
+    expect(root.querySelector(".nx-item-wrap")?.getAttribute("data-drawer-mode")).toBe("overlay");
+    expect(root.querySelector(".nx-drawer")?.getAttribute("data-overlay")).toBe("true");
+    expect(root.querySelector(".nx-rw-drawer-backdrop")).not.toBeNull();
+
+    // 在 1024px 下手动收起左侧导航栏为 56px 窄轨：舞台释放到 962px，过程面板自动升级回停靠列
+    await act(async () => { panes.setRailCollapsed(true); await sleep(); });
+    expect(root.querySelector(".nx-item-wrap")?.getAttribute("data-drawer-mode")).toBe("column");
+    expect(root.querySelector(".nx-drawer")?.getAttribute("data-overlay")).toBeNull();
+  } finally {
+    panes.setRailCollapsed(false);
+    state.v4ShellActive.value = false;
+    render(null, root);
+  }
 });

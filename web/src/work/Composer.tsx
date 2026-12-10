@@ -10,8 +10,9 @@ import { signal } from "@preact/signals";
 import { BreakerNotice } from "./BreakerNotice.tsx";
 import { refreshSession } from "../state/session.ts";
 import type { BreakerIncident } from "../types.ts";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { mutationId } from "../api.ts";
+import { splitUserText } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
@@ -20,6 +21,7 @@ import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
 import { caps, modelDisplayName, refreshCatalog } from "../new/catalog.ts";
+import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor, type Upload } from "../new/uploads.ts";
 import { control, interrupt, reconfigure, removeQueued, sendToAssistant, sendToSession } from "./actions.ts";
 import { modeLabel } from "./decision-model.ts";
 import { dockBusy } from "./Dock.tsx";
@@ -81,7 +83,8 @@ function takePics(key: string): ComposerImage[] { const v = pendingPics.get(key)
 /** 每件事「上一次没发出去的那一条」：clientMutationId 和它发出去时的原文 + 图片签名绑在一起（评审 M2）。
  *  失败放回原文时保留 id，人原样再按一次 Enter 就复用它（服务端已经收到、只是回包丢了的那种，不会入队第二条）；改了字就是新的一条 */
 const retryIds = new Map<string, { sig: string; cmid: string }>();
-export const sendSig = (text: string, pics: ComposerImage[]) => `${text}\u0000${pics.map((p) => `${p.media_type}:${p.data.length}:${p.data.slice(-24)}`).join("|")}`;
+export const sendSig = (text: string, pics: ComposerImage[], uploadScope = "", files: readonly Upload[] = []) =>
+  `${text}\u0000${pics.map((p) => `${p.media_type}:${p.data.length}:${p.data.slice(-24)}`).join("|")}\u0000${uploadScope}:${files.map((f) => `${f.name}:${f.bytes}`).join("|")}`;
 function strand(key: string, pics: ComposerImage[]) { stranded.set(key, [...pics, ...(stranded.get(key) || [])]); }
 function takeStranded(key: string): ComposerImage[] { const v = stranded.get(key) || []; stranded.delete(key); return v; }
 
@@ -90,7 +93,7 @@ function takeStranded(key: string): ComposerImage[] { const v = stranded.get(key
 /** onSend / placeholder（W2）：草稿态（＋ 新建选了对象、还没有会话）、主助手视图、随便问借这个输入框，发到哪由调用方定；
  *  返回 true = 发出去了（清草稿、记历史），false = 没发出去（原样放回）。不给就按 target 走原来的路。
  *  above：输入框上方的附加行（角色工作区的「当前上下文快捷切换」/ 已归档说明），跟着同一列宽走。 */
-export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple) => Promise<boolean>;
+export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple, uploadScope?: string) => Promise<boolean>;
 export function Composer({ item, target, dev, task, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession }: {
   item: WorkItem; target: ComposeTarget; dev: DevMessages | null; task: WorkItemDetail | null;
   onSend?: ComposerSend; placeholder?: string; busy?: boolean;
@@ -103,6 +106,9 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
   const chipRef = useRef<HTMLButtonElement>(null), approvalPopRef = useRef<HTMLSpanElement>(null);
   const hist = useRef({ i: -1, stash: "", mute: false });
   const draftKey = item.id;
+  const up = useMemo(() => uploadsFor(draftKey), [draftKey]);
+  const uploads = up.files.value;
+  const uploading = up.uploading.value;
   const [choice, setChoice] = useState<{ key: string; engine: EngineTuple } | null>(null);
   const engine = choice?.key === draftKey ? choice.engine : undefined;
   const histKey = target.kind === "session" ? `task:${target.sessionId}` : target.kind === "assistant" ? "assistant" : "";
@@ -169,24 +175,36 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
     stashPics(key, [...pending, image]);
   };
   const addFiles = async (files: File[]) => {
+    if (!files.length) return;
     const key = draftKey;
-    for (const f of files) {
-      const r = await prepareImage(f);
-      if (!r.ok) { toast(t(...r.msg as [string, ...Array<string | number>]), "bad"); continue; }
-      ownImage(key, r.image, r.note);
-    }
+    const upTarget = up;
+    const imgs = files.filter(isImageFile);
+    const rest = files.filter((f) => !isImageFile(f));
+    const imgTask = (async () => {
+      for (const f of imgs) {
+        const r = await prepareImage(f);
+        if (!r.ok) { toast(t(...r.msg as [string, ...Array<string | number>]), "bad"); continue; }
+        ownImage(key, r.image, r.note);
+      }
+    })();
+    const fileTask = rest.length ? addUploads(upTarget, rest) : Promise.resolve();
+    await Promise.all([imgTask, fileTask]);
   };
 
   const send = async () => {
     const el = ref.current; if (!el || sending || busy || breaker) return;
+    if (up.uploading.value > 0) { toast(t("文件还在上传，请稍候"), "bad"); return; }
     const snapshot = el.value, text = snapshot.trim();
-    if (!text && !images.length) return;
+    const curFiles = up.files.value;
+    const uploadScope = curFiles.length && up.scope ? up.scope : undefined;
+    if (!text && !images.length && !uploadScope) return;
     if (!canInput) { toast(t("输入权不在 Ownward，先点「接管输入」"), "bad"); return; }
     if (agyPendingAsk && images.length) {
       toast(t("当前有未回答的提问卡，Antigravity 暂不支持带图片回答；请先在上方卡片选择或用纯文字回复，再发送图片"), "bad");
       return;
     }
-    const pics = images, key = draftKey, sig = sendSig(text, pics) + (engine ? JSON.stringify(engine) : "");
+    const pics = images, key = draftKey, upTarget = up;
+    const sig = sendSig(text, pics, uploadScope || "", curFiles) + (engine ? JSON.stringify(engine) : "");
     const prev = retryIds.get(key), cmid = prev && prev.sig === sig ? prev.cmid : mutationId();
     // 发送途中就登记：回包前人又原样发一遍（切走再切回来）也带同一个 id
     retryIds.set(key, { sig, cmid });
@@ -195,21 +213,21 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
     el.value = ""; grow(); commit([]); setMenu([]); setSending(true); setDraft(key, "");
     let ok = false;
     try {
-      if (onSend) ok = await onSend(text, pics, cmid, engine);
-      else if (target.kind === "assistant") ok = (await sendToAssistant(text, cmid, pics, undefined, engine)).ok;
+      if (onSend) ok = await onSend(text, pics, cmid, engine, uploadScope);
+      else if (target.kind === "assistant") ok = (await sendToAssistant(text, cmid, pics, undefined, engine, uploadScope)).ok;
       else {
         const local = text.match(/^\/(model|effort)(?:\s+(\S+))?$/);
-        if (local && !pics.length) {
+        if (local && !pics.length && !uploadScope) {
           if (!local[2]) {
             if (local[1] === "model") toast(t("当前模型：{0}", dev?.model || t("Provider 默认")));
             else toast(dev?.effort ? t("当前思考深度：{0}", dev.effort) : t("当前未指定思考深度"));
             el.value = snapshot; setDraft(key, snapshot); grow(); return;
           }
           ok = await reconfigure(target.sessionId, { [local[1]]: local[2] });
-        } else ok = (await sendToSession(target.sessionId, text, pics, cmid)).ok;
+        } else ok = (await sendToSession(target.sessionId, text, pics, cmid, uploadScope)).ok;
       }
     } finally { setSending(false); }
-    if (ok) { if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
+    if (ok) { if (uploadScope) clearUploads(upTarget); if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
     // 没发出去：原话只回到它自己那件事（评审 H1）。等回包的这段时间人可能已经切到别的事——这个输入框（或它的 DOM）
     // 已经属于另一件事，往里写就是把 A 的话塞进 B、再按 Enter 就发错会话。那时只写回 A 的草稿存储，图片暂存等 A 再打开时领回
     if (liveKey.current === key && ref.current === el) {
@@ -274,11 +292,22 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
       {queued.length > 0 && (
         <div class="nx-queue" aria-label={t("排队中的消息")}>
           <span class="nx-dim">{t("排队中：")}</span>
-          {queued.map((q, i) => (
-            <span class="nx-queue-item" key={q.id || i}><span>{String(q.text || "").slice(0, 40)}{q.images ? ` 🖼×${q.images}` : ""}</span>
-              {/* 撤回按 q.id 走，绝不按下标——这里的队列是轮询快照，下标随时会错位（规则 11）。没带 id 的就不画 ✕：撤不了就别摆按钮 */}
-              {q.id && <button type="button" title={t("撤回这条")} aria-label={t("撤回这条")} onClick={() => void removeQueued(sessionId, q.id!)}>✕</button>}</span>
-          ))}
+          {queued.map((q, i) => {
+            const p = splitUserText(q.text);
+            const label = p.body.trim()
+              ? p.body.trim().slice(0, 40)
+              : p.files.length === 1
+                ? p.files[0]!.name
+                : p.files.length > 1
+                  ? `${p.files[0]!.name} (+${p.files.length - 1})`
+                  : "";
+            const fileSuffix = p.body.trim() && p.files.length ? ` · ${p.files[0]!.name}${p.files.length > 1 ? ` (+${p.files.length - 1})` : ""}` : "";
+            return (
+              <span class="nx-queue-item" key={q.id || i}><span>{label}{fileSuffix}{q.images ? ` 🖼×${q.images}` : ""}</span>
+                {/* 撤回按 q.id 走，绝不按下标——这里的队列是轮询快照，下标随时会错位（规则 11）。没带 id 的就不画 ✕：撤不了就别摆按钮 */}
+                {q.id && <button type="button" title={t("撤回这条")} aria-label={t("撤回这条")} onClick={() => void removeQueued(sessionId, q.id!)}>✕</button>}</span>
+            );
+          })}
         </div>
       )}
       {target.kind === "session" && dev?.control === "observing" && (
@@ -291,30 +320,33 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
       <div class="nx-composer-box" data-disabled={usable ? undefined : "true"} data-drag={drag ? "true" : undefined}
         onDragOver={(e) => { if (usable && e.dataTransfer?.types.includes("Files")) { e.preventDefault(); setDrag(true); } }}
         onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); if (!usable) return; void addFiles([...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith("image/") || /\.hei[cf]$/i.test(f.name))); }}>
+        onDrop={(e) => { e.preventDefault(); setDrag(false); if (!usable) return; void addFiles([...(e.dataTransfer?.files || [])]); }}>
         {menu.length > 0 && (
           <div class="nx-slash" role="listbox">
             {menu.map((c, i) => <button key={c.name} type="button" role="option" aria-selected={i === menuSel} data-on={i === menuSel ? "true" : undefined}
               onMouseDown={(e) => { e.preventDefault(); setVal(`/${c.name} `, false); setMenu([]); ref.current?.focus(); }}><span class="mono">/{c.name}</span>{c.desc && <span class="nx-dim">{t(c.desc)}</span>}</button>)}
           </div>
         )}
-        {images.length > 0 && (
+        {(images.length > 0 || uploads.length > 0 || uploading > 0) && (
           <div class="nx-thumbs">
-            {images.map((im, i) => <span class="nx-thumb" key={i} title={`${Math.round(im.size / 1024)}KB`}><img src={`data:${im.media_type};base64,${im.data}`} alt="" />
+            {images.map((im, i) => <span class="nx-thumb" key={`i${i}`} title={`${Math.round(im.size / 1024)}KB`}><img src={`data:${im.media_type};base64,${im.data}`} alt="" />
               <button type="button" aria-label={t("移除")} onClick={() => commit(picsRef.current.filter((_, j) => j !== i))}>✕</button></span>)}
+            {uploads.map((f) => <span key={f.name} class="nx-chip nx-chip-x nx-file-chip" title={f.name}><span class="nx-file-name">{f.name}</span> <span class="nx-dim">{kb(f.bytes)}</span>
+              <button type="button" aria-label={t("移除 {0}", f.name)} onClick={() => void removeUpload(up, f.name)}>✕</button></span>)}
+            {uploading > 0 && <span class="nx-chip nx-dim">{t("正在上传 {0} 个文件…", uploading)}</span>}
           </div>
         )}
         <textarea ref={ref} rows={1} class="nx-input" placeholder={placeholder} disabled={!usable} aria-label={t("输入")}
           onInput={() => { const v = ref.current!.value; setDraft(draftKey, v); grow(); if (!hist.current.mute) hist.current.i = -1; hist.current.mute = false; setMenuSel(0); setMenu(slashMatches(v, commands)); }}
           onKeyDown={onKey} onBlur={() => setMenu([])}
           onPaste={(e) => {
-            const files = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file" && it.type.startsWith("image/")).map((it) => it.getAsFile()).filter((f): f is File => !!f);
+            const files = [...(e.clipboardData?.items || [])].filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter((f): f is File => !!f);
             if (!files.length) return;
             e.preventDefault(); void addFiles(files);
           }} />
         <div class="nx-composer-bar">
-          <input ref={fileRef} type="file" accept="image/*,.heic,.heif" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addFiles([...(inp.files || [])]); inp.value = ""; }} />
-          <button type="button" class="nx-btn sm ghost nx-attach" disabled={!usable} title={t("附图（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
+          <input ref={fileRef} type="file" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addFiles([...(inp.files || [])]); inp.value = ""; }} />
+          <button type="button" class="nx-btn sm ghost nx-attach" disabled={!usable} title={t("添加图片或文件（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
           </button>
           {target.kind === "session" && dev && (() => {
@@ -400,7 +432,7 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
           {ctx && <span class="nx-ctx mono" data-tone={ctx.tone || undefined} title={t(ctx.title)}>{t("上下文")} {ctx.text.replace(/^ctx\s*/, "")}</span>}
           {!canInput && target.kind === "session" && <button type="button" class="nx-btn sm" onClick={() => void control(sessionId, "take")}>{t("接管输入")}</button>}
           {running && target.kind === "session" && <button type="button" class="nx-btn sm danger nx-stop" title={t("中断本轮（正在生成的这轮停下，会话不结束）")} aria-label={t("中断本轮")} onClick={() => void interrupt(sessionId)}>■</button>}
-          <button type="button" class="nx-btn sm primary nx-send" disabled={!usable || sending || busy || !!breaker} onClick={() => void send()}>{t(running ? "排队" : "发送")} <kbd>⏎</kbd></button>
+          <button type="button" class="nx-btn sm primary nx-send" disabled={!usable || sending || busy || !!breaker || uploading > 0} onClick={() => void send()}>{t(running ? "排队" : "发送")} <kbd>⏎</kbd></button>
         </div>
       </div>
     </div>

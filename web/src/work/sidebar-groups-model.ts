@@ -1,6 +1,8 @@
-// 窄屏侧栏（SidebarGroups.tsx）的按状态分组与协作子任务挂载逻辑：
+// 窄屏侧栏（SidebarGroups.tsx）的按状态分组、顶部置顶区与协作子任务挂载逻辑：
 // 独立于 list-model.ts 拆成按需文件，避免主壳 app.tsx 静态引入 list-model.ts 时把本模块打进 main.js（SELF.md 分块规则）。
-import { BUCKETS, bucketOf, DONE_SHOWN, visibleForList, type Bucket, type Group, type WorkItemX } from "./list-model.ts";
+import { BUCKETS, DONE_SHOWN, visibleForList, type Bucket, type Group, type WorkItemX } from "./list-model.ts";
+import type { PinnedView } from "./task-types.ts";
+import { compareNeedsYou, delegatedOnlyParentIds, effectiveBucket, resolvePinnedItems } from "./triage-model.ts";
 
 const RANK: Record<Bucket, number> = { "needs-you": 0, running: 1, review: 2, pr: 3, done: 4 };
 const byTime = (a: WorkItemX, b: WorkItemX) => (b.lastAt || 0) - (a.lastAt || 0);
@@ -10,6 +12,7 @@ function statusGroup(
   list: WorkItemX[],
   selected?: string | null,
   childrenByRoot?: Record<string, WorkItemX[]>,
+  countOverride?: number,
 ): Group {
   if (b.key === "done" || b.key === "pr") list.sort(byTime);
   const shown = b.key === "done" ? list.slice(0, DONE_SHOWN) : list;
@@ -23,21 +26,53 @@ function statusGroup(
     label: b.label,
     bucket: b.key,
     items: shown,
-    count: list.length,
+    count: countOverride ?? list.length,
     hidden: list.length - shown.length,
     ...(filteredChildren && Object.keys(filteredChildren).length > 0 ? { childrenByRoot: filteredChildren } : {}),
   };
 }
 
-/** 侧栏按状态独立归并，并将非待处理的协作子任务挂载在可见父行下；needs-you 子任务仍独立置顶。 */
-export function sidebarGroups(items: WorkItemX[], selected: WorkItemX | null): Group[] {
+function needsYouRep(
+  root: WorkItemX,
+  children: readonly WorkItemX[] | undefined,
+  eff: (it: WorkItemX) => Bucket,
+  pendingRequestedAt?: ReadonlyMap<string, number>,
+): WorkItemX {
+  const waiting: WorkItemX[] = [];
+  if (eff(root) === "needs-you") waiting.push(root);
+  if (children?.length) {
+    for (const c of children) {
+      if (eff(c) === "needs-you") waiting.push(c);
+    }
+  }
+  if (waiting.length <= 1) return waiting[0] ?? root;
+  waiting.sort((a, b) => compareNeedsYou(a, b, pendingRequestedAt));
+  return waiting[0]!;
+}
+
+/** 窄屏侧栏按状态分组：顶部「置顶」（0 条隐藏）→「需要你」（两级分层 + 保留父子层级树）→「在跑」→「待看」→「PR」→「已完成」。 */
+export function sidebarGroups(
+  items: WorkItemX[],
+  selected: WorkItemX | null,
+  pinnedList?: readonly PinnedView[],
+  pendingRequestedAt?: ReadonlyMap<string, number>,
+  opts: { isArchived?: (id: string, lastAt: number) => boolean; roomsEnabled?: boolean } = {},
+): Group[] {
   const board = visibleForList(items, "status");
   if (selected && !board.some((it) => it.id === selected.id)) board.push(selected);
-  const byUrgency = (a: WorkItemX, b: WorkItemX) => RANK[bucketOf(a)] - RANK[bucketOf(b)] || byTime(a, b);
+  const boardIds = new Set(board.map((it) => it.id));
+  const delegatedParents = delegatedOnlyParentIds(board);
+  const eff = (it: WorkItemX) => effectiveBucket(it, delegatedParents);
+  const byUrgency = (a: WorkItemX, b: WorkItemX) => {
+    const ba = eff(a), bb = eff(b);
+    if (ba !== bb) return RANK[ba] - RANK[bb];
+    if (ba === "needs-you") return compareNeedsYou(a, b, pendingRequestedAt);
+    return byTime(a, b);
+  };
   const poolChildren = new Map<string, WorkItemX[]>();
   for (const it of board) {
     const rootId = it.collaboration?.rootTaskId;
-    if (!rootId || rootId === it.id || bucketOf(it) === "needs-you") continue;
+    if (!rootId || rootId === it.id || !boardIds.has(rootId)) continue;
     let list = poolChildren.get(rootId);
     if (!list) { list = []; poolChildren.set(rootId, list); }
     list.push(it);
@@ -58,18 +93,61 @@ export function sidebarGroups(items: WorkItemX[], selected: WorkItemX | null): G
     return Object.keys(out).length > 0 ? out : undefined;
   };
 
-  // 优先按紧迫度归属子任务（needs-you → running → review → done → pr），避免活跃子任务被吸进默认折叠的 done/pr 组
-  const buildOrder = ["needs-you", "running", "review", "done", "pr"] as const;
+  const pinnedGroups: Group[] = [];
+  const { items: pinnedItems, claimedIds: pinnedClaimed } = resolvePinnedItems(board, pinnedList, {
+    includeCc: true,
+    roomsEnabled: opts.roomsEnabled,
+    isArchived: opts.isArchived,
+  });
+  if (pinnedItems.length > 0) {
+    for (const id of pinnedClaimed) claimed.add(id);
+    const childrenByRoot = attach(pinnedItems);
+    pinnedGroups.push({
+      key: "pinned",
+      label: "置顶",
+      items: pinnedItems,
+      count: pinnedItems.length,
+      hidden: 0,
+      ...(childrenByRoot ? { childrenByRoot } : {}),
+    });
+  }
+
+  // 优先按紧迫度归属子任务（needs-you → running → review → pr → done），避免活跃子任务被吸进默认折叠的 done/pr 组
+  const buildOrder = ["needs-you", "running", "review", "pr", "done"] as const;
   const built = new Map<Bucket, Group>();
   for (const key of buildOrder) {
     const bucket = BUCKETS.find((b) => b.key === key)!;
-    const members = board.filter((it) => bucketOf(it) === key && !claimed.has(it.id));
     if (key === "needs-you") {
-      for (const it of members) claimed.add(it.id);
-      const childrenByRoot = attach(members);
-      built.set(key, statusGroup(bucket, members, selected?.id, childrenByRoot));
+      const unclaimedIds = new Set(board.filter((it) => !claimed.has(it.id)).map((it) => it.id));
+      const parentsWithNeedsChild = new Set<string>();
+      for (const [rootId, kids] of poolChildren) {
+        if (!unclaimedIds.has(rootId)) continue;
+        if (kids.some((c) => !claimed.has(c.id) && eff(c) === "needs-you")) parentsWithNeedsChild.add(rootId);
+      }
+      const needsRoots = board.filter((it) => {
+        if (claimed.has(it.id)) return false;
+        if (parentsWithNeedsChild.has(it.id)) return true;
+        if (eff(it) !== "needs-you") return false;
+        const rootId = it.collaboration?.rootTaskId;
+        if (rootId && rootId !== it.id && unclaimedIds.has(rootId)) return false;
+        return true;
+      });
+      for (const it of needsRoots) claimed.add(it.id);
+      const childrenByRoot = attach(needsRoots);
+      needsRoots.sort((a, b) =>
+        compareNeedsYou(
+          needsYouRep(a, childrenByRoot?.[a.id], eff, pendingRequestedAt),
+          needsYouRep(b, childrenByRoot?.[b.id], eff, pendingRequestedAt),
+          pendingRequestedAt,
+        ),
+      );
+      const childList = childrenByRoot ? Object.values(childrenByRoot).flat() : [];
+      const attentionCount = needsRoots.filter((it) => eff(it) === "needs-you").length
+        + childList.filter((c) => eff(c) === "needs-you").length;
+      built.set(key, statusGroup(bucket, needsRoots, selected?.id, childrenByRoot, attentionCount));
       continue;
     }
+    const members = board.filter((it) => eff(it) === key && !claimed.has(it.id));
     const families = new Map<string, WorkItemX>();
     for (const it of members) {
       if (!it.family) continue;
@@ -81,7 +159,7 @@ export function sidebarGroups(items: WorkItemX[], selected: WorkItemX | null): G
     const visible = reps.filter((it) => !it.collaboration || it.collaboration.rootTaskId === it.id || !ids.has(it.collaboration.rootTaskId));
     for (const it of visible) claimed.add(it.id);
     const allowChild = key === "done" || key === "pr"
-      ? (c: WorkItemX) => bucketOf(c) === "done" || bucketOf(c) === "pr"
+      ? (c: WorkItemX) => eff(c) === "done" || eff(c) === "pr"
       : () => true;
     const childrenByRoot = attach(visible, allowChild);
     const current = members.find((it) => it.id === selected?.id);
@@ -93,6 +171,7 @@ export function sidebarGroups(items: WorkItemX[], selected: WorkItemX | null): G
     built.set(key, statusGroup(bucket, visible, selected?.id, childrenByRoot));
   }
 
-  const displayOrder = ["running", "needs-you", "review", "done", "pr"] as const;
-  return displayOrder.map((key) => built.get(key)!).filter((g) => g.key !== "pr" || g.count > 0);
+  // 与桌面侧栏及 iOS / Android 统一：需要你置前于在跑
+  const displayOrder = ["needs-you", "running", "review", "pr", "done"] as const;
+  return [...pinnedGroups, ...displayOrder.map((key) => built.get(key)!).filter((g) => g.key !== "pr" || g.count > 0)];
 }

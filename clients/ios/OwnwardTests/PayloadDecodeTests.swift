@@ -230,5 +230,13 @@ struct PayloadDecodeTests {
         #expect(shift.nextRunAtMs == 1796375571557)
         #expect(shift.runningAtMs == nil)
         #expect(shift.lastRunAtMs == 1796375571558)
+
+        let unreadItem = try dec.decode(WorkItem.self, from: Data(#"{"id":"u1","column":"done","seen":false,"manualUnread":true,"unreadCount":4,"collaboration":{"rootTaskId":"u1","total":2,"running":0,"needsAttention":0,"reported":1,"ownColumn":"done","ownFailed":false,"ownSeen":true}}"#.utf8))
+        #expect(unreadItem.manualUnread == true)
+        #expect(unreadItem.unreadCount == 4)
+        #expect(unreadItem.collaboration?.ownSeen == true)
+        let legacyItem = try dec.decode(WorkItem.self, from: Data(#"{"id":"l1","column":"done","seen":true}"#.utf8))
+        #expect(legacyItem.manualUnread == nil)
+        #expect(legacyItem.unreadCount == nil)
     }
 }

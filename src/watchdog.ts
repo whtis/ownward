@@ -159,7 +159,14 @@ function realIO(): WatchdogIO {
         const title = stuckTitle(t as any, verdict);
         // 「中断本轮」= /api/dev/interrupt 同一条；「再等等」关卡并刷新冷却——escalatedAt 已记，一小时内 nextMove 不会再找人（choice-handlers.ts）
         openAction({ id: `watchdog:${t.id}`, kind: "decide", source: "dispatch", title, reason: `${why} · 要不要中断这一轮`, ref: { task_id: t.id }, options: optionsOf(TASK_STUCK) } as any, { revive: true });
-        await notify(`⏳ ${title}\n${why}`, { source: "dispatch", level: "act", key: `watchdog:${t.id}`, link: taskLink(t.id) } as any);
+        await notify(`⏳ ${title}\n${why}`, {
+          source: "dispatch",
+          level: "act",
+          key: `watchdog:${t.id}`,
+          taskId: t.id,
+          ...(t.roomId ? { roomId: t.roomId, route: `/?tab=work&item=${encodeURIComponent(`room:${t.roomId}`)}` } : { route: `/?tab=work&item=${encodeURIComponent(t.id)}` }),
+          link: t.roomId ? `${taskLink(t.id).split("?")[0]}?tab=work&item=${encodeURIComponent(`room:${t.roomId}`)}` : taskLink(t.id),
+        });
       })().catch((e) => log(`watchdog escalate [${t.id}]: ${e}`));
     },
     patch: (id, p) => { updateTask(id, p); },

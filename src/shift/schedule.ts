@@ -145,6 +145,31 @@ export function listOccurrencesInRange(
   return out;
 }
 
+/** 计算周期/多点调度相邻触发的最小间隔（毫秒）；一次性 `at` 或不足 2 次未来触发返回 null。 */
+export function minScheduleIntervalMs(schedule: ShiftSchedule, nowMs = Date.now()): number | null {
+  if (schedule.kind === "at") return null;
+  if (schedule.kind === "every") return Math.max(MIN_EVERY_MS, Math.floor(schedule.everyMs));
+  if (schedule.kind === "dates") {
+    const ts = schedule.dates
+      .map((d) => Date.parse(d))
+      .filter((n) => Number.isFinite(n))
+      .sort((a, b) => a - b);
+    if (ts.length < 2) return null;
+    let min = Infinity;
+    for (let i = 1; i < ts.length; i++) min = Math.min(min, ts[i]! - ts[i - 1]!);
+    return Number.isFinite(min) ? min : null;
+  }
+  const tz = schedule.tz || defaultTimeZone();
+  const cron = new Cron(schedule.expr, { timezone: tz, paused: true });
+  const runs = cron.nextRuns(6, new Date(nowMs));
+  if (runs.length < 2) return null;
+  let min = Infinity;
+  for (let i = 1; i < runs.length; i++) {
+    min = Math.min(min, runs[i]!.getTime() - runs[i - 1]!.getTime());
+  }
+  return Number.isFinite(min) ? min : null;
+}
+
 /** 连续失败指数退避（30s -> 1m -> 5m -> 15m -> 60m）。 */
 export function applyFailureBackoff(naturalNextMs: number | null, consecutiveErrors: number, nowMs = Date.now()): number | null {
   if (naturalNextMs === null) return null;

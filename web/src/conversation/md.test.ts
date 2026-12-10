@@ -65,10 +65,99 @@ describe("mdHtml", () => {
 
 describe("splitUserText", () => {
   test("拆出带图消息开头的 📎×N 前缀并清掉紧跟的空行；普通消息与正文内符号原样保留", () => {
-    expect(splitUserText("📎×1 背景：修复排期卡片")).toEqual({ attachments: 1, body: "背景：修复排期卡片" });
-    expect(splitUserText("📎 ×2\n\n## 目标\n- 第一项")).toEqual({ attachments: 2, body: "## 目标\n- 第一项" });
-    expect(splitUserText("📎×3")).toEqual({ attachments: 3, body: "" });
-    expect(splitUserText("普通短消息，文中提到 📎×1 不拆")).toEqual({ attachments: 0, body: "普通短消息，文中提到 📎×1 不拆" });
+    expect(splitUserText("📎×1 背景：修复排期卡片")).toEqual({ attachments: 1, body: "背景：修复排期卡片", files: [] });
+    expect(splitUserText("📎 ×2\n\n## 目标\n- 第一项")).toEqual({ attachments: 2, body: "## 目标\n- 第一项", files: [] });
+    expect(splitUserText("📎×3")).toEqual({ attachments: 3, body: "", files: [] });
+    expect(splitUserText("普通短消息，文中提到 📎×1 不拆")).toEqual({ attachments: 0, body: "普通短消息，文中提到 📎×1 不拆", files: [] });
+  });
+
+  test("拆出末尾 [附件] 绝对路径清单：支持中文/空格/括号文件名、多附件、无扩展名与类型归类", () => {
+    const single = "看看这个文件\n\n[附件]\n- /Users/dev/workspace/ownward/data/uploads/20261207-5puz/安全事件时间线报告.docx (434KB)";
+    expect(splitUserText(single)).toEqual({
+      attachments: 0,
+      body: "看看这个文件",
+      files: [{
+        path: "/Users/dev/workspace/ownward/data/uploads/20261207-5puz/安全事件时间线报告.docx",
+        name: "安全事件时间线报告.docx",
+        size: "434 KB",
+        ext: "DOCX",
+        kind: "doc",
+      }],
+    });
+
+    const multi = [
+      "请对比下面几份材料",
+      "",
+      "[附件]",
+      "- /Users/dev/data/uploads/sent-1/Q4 报告 (终稿) (2).pdf (1.4MB)",
+      "- /Users/dev/data/uploads/sent-1/营收明细.xlsx (86KB)",
+      "- /Users/dev/data/uploads/sent-1/deploy.ts (12KB)",
+      "- /Users/dev/data/uploads/sent-1/logs.tar.gz (5.0MB)",
+      "- /Users/dev/data/uploads/sent-1/Makefile (1KB)",
+    ].join("\n");
+    const parsed = splitUserText(multi);
+    expect(parsed.body).toBe("请对比下面几份材料");
+    expect(parsed.files.map((f) => [f.name, f.size, f.ext, f.kind])).toEqual([
+      ["Q4 报告 (终稿) (2).pdf", "1.4 MB", "PDF", "doc"],
+      ["营收明细.xlsx", "86 KB", "XLSX", "sheet"],
+      ["deploy.ts", "12 KB", "TS", "code"],
+      ["logs.tar.gz", "5.0 MB", "GZ", "archive"],
+      ["Makefile", "1 KB", "", "file"],
+    ]);
+  });
+
+  test("兼容纯附件消息与图片+文件混发（含纯图片+文件无正文）", () => {
+    expect(splitUserText("\n\n[附件]\n- /Users/dev/data/uploads/t1/演示.pptx (2.3MB)")).toEqual({
+      attachments: 0,
+      body: "",
+      files: [{
+        path: "/Users/dev/data/uploads/t1/演示.pptx",
+        name: "演示.pptx",
+        size: "2.3 MB",
+        ext: "PPTX",
+        kind: "slide",
+      }],
+    });
+
+    expect(splitUserText("📎×2 结合截图看报告\n\n[附件]\n- /Users/dev/data/uploads/t1/报告.docx (434KB)")).toEqual({
+      attachments: 2,
+      body: "结合截图看报告",
+      files: [{
+        path: "/Users/dev/data/uploads/t1/报告.docx",
+        name: "报告.docx",
+        size: "434 KB",
+        ext: "DOCX",
+        kind: "doc",
+      }],
+    });
+
+    expect(splitUserText("📎×1 \n\n[附件]\n- /Users/dev/data/uploads/t1/demo.mp4 (12.0MB)")).toEqual({
+      attachments: 1,
+      body: "",
+      files: [{
+        path: "/Users/dev/data/uploads/t1/demo.mp4",
+        name: "demo.mp4",
+        size: "12.0 MB",
+        ext: "MP4",
+        kind: "media",
+      }],
+    });
+  });
+
+  test("防误判：手写 [附件]、相对路径、缺大小、代码块内、非末尾或无空行分隔均保持原文", () => {
+    const cases = [
+      "请在邮件末尾注明 [附件]",
+      "内容如下\n\n[附件]\n- 需求文档.docx (434KB)",
+      "内容如下\n\n[附件]\n- /Users/dev/data/uploads/t1/需求文档.docx",
+      "内容如下\n\n[附件]\n- /Users/dev/data/uploads/t1/a.docx (434KB)\n- 普通条目",
+      "截图现象：\n\n[附件]\n- /Users/dev/data/uploads/t1/a.docx (434KB)\n\n这个能优化一下吗",
+      "示例：\n```txt\n[附件]\n- /Users/dev/data/uploads/t1/a.docx (434KB)\n```",
+      "未闭合示例：\n```txt\n\n[附件]\n- /Users/dev/data/uploads/t1/a.docx (434KB)",
+      "紧挨上一行\n[附件]\n- /Users/dev/data/uploads/t1/a.docx (434KB)",
+    ];
+    for (const c of cases) {
+      expect(splitUserText(c)).toEqual({ attachments: 0, body: c, files: [] });
+    }
   });
 });
 

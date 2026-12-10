@@ -57,11 +57,15 @@ final class AssistantStore {
     let client: OwnwardClient
     var state: AssistantState?
     var work: [WorkItem] = []
+    var archivedSessions: [String: Int64] = [:]
     var topics: [TopicView] = []
     var assistantName: String = "Ownward"
     var error: String?
     var notice: String?
+    var actionToast: ActionToast?
     var sending = false
+    var controlBusy = false
+    var stoppingCommandId: String? = nil
     /// ask_user 卡：每张卡本地选了什么（没动过 = 推荐项）、正在提交的、已提交还没轮询到 answer 的
     var askPicks: [String: [String: [String]]] = [:]
     var askSending: Set<String> = []
@@ -99,24 +103,60 @@ final class AssistantStore {
     }
 
     func refresh() async {
-        do {
-            let next = try await client.assistant()
+        async let assistantTask: Result<AssistantState, Error> = {
+            do { return .success(try await client.assistant()) }
+            catch { return .failure(error) }
+        }()
+        async let workTask = try? client.workItems()
+        async let archivedTask = try? client.archivedSessions()
+        async let topicsTask = try? client.topics()
+        async let stateTask = try? client.state()
+
+        let (assistantRes, workRes, archivedRes, topicsRes, stateRes) = await (assistantTask, workTask, archivedTask, topicsTask, stateTask)
+        switch assistantRes {
+        case .success(let next):
             if next != state { state = next }
+            if let sid = stoppingCommandId, !visibleTurnControls(next).contains(where: { $0.active?.commandId == sid }) {
+                stoppingCommandId = nil
+            }
             error = nil
-        } catch { self.error = error.userMessage }
-        if let w = try? await client.workItems() { work = w.items }
-        if let tp = try? await client.topics() { topics = tp.topics }
-        if let snap = try? await client.state(), let name = snap.assistantName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        case .failure(let err):
+            self.error = err.userMessage
+        }
+        if let w = workRes, w.items != work { work = w.items }
+        if let arch = archivedRes, arch.ok, arch.archived != archivedSessions { archivedSessions = arch.archived }
+        if let tp = topicsRes, tp.topics != topics { topics = tp.topics }
+        if let snap = stateRes,
+           let name = snap.assistantName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty,
+           name != assistantName {
             assistantName = name
         }
     }
 
-    /// 正在安排、或有角色在答（了解情况在跑）时 1.5s，平时 10s（和 web / Android 一致）
+    /// 正在安排、有实时轮次控制、或有角色在答（了解情况在跑）时 1.5s，平时 10s（和 web / Android 一致）
     var pollInterval: Duration {
         let busy = !(state?.busy.isEmpty ?? true)
+            || !visibleTurnControls(state).isEmpty
             || (state?.activity.contains { $0.state == "running" } ?? false)
             || topics.contains { $0.status == "open" || $0.status == "verifying" }
         return busy ? .milliseconds(1500) : .seconds(10)
+    }
+
+    func controlTurn(action: String, target: String, confirm: String? = nil) async {
+        guard !controlBusy else { return }
+        controlBusy = true
+        defer { controlBusy = false }
+        do {
+            let r = try await client.assistantControl(action: action, target: target, confirm: confirm)
+            if r.ok && action == "stop" { stoppingCommandId = target }
+            notice = r.msg.isEmpty ? (r.ok ? tr("已处理", "Done") : tr("没办成", "Failed")) : r.msg
+            if r.ok { Haptics.success() } else { Haptics.error() }
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+        await refresh()
     }
 
     func send(_ text: String, cid: String, resendOf: String? = nil, threadId: String? = nil, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) async -> Bool {
@@ -185,13 +225,7 @@ final class AssistantStore {
         if notice == nil { notice = tr("已重发", "Resent") }
     }
 
-    func markSeenSilent(_ ids: [String]) async {
-        guard !ids.isEmpty else { return }
-        _ = try? await client.workItemsSeen(ids: ids)
-        await refresh()
-    }
-
-    func archive(threadId: String, archived: Bool, unreadIds: [String] = []) async {
+    func archive(threadId: String, title: String = "", archived: Bool, unreadIds: [String] = []) async {
         if archived && !unreadIds.isEmpty {
             _ = try? await client.workItemsSeen(ids: unreadIds)
         }
@@ -202,6 +236,55 @@ final class AssistantStore {
                 Haptics.error()
             } else {
                 Haptics.success()
+                let label = String((title.isEmpty ? threadId : title).prefix(16))
+                if archived {
+                    actionToast = ActionToast(
+                        message: tr("已归档「\(label)」", "Archived “\(label)”"),
+                        actionLabel: tr("撤销", "Undo")
+                    ) { [weak self] in
+                        Task { await self?.archive(threadId: threadId, title: title, archived: false) }
+                    }
+                } else {
+                    notice = tr("已恢复到工作中", "Restored to working")
+                }
+            }
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+        await refresh()
+    }
+
+    func markRoleCardSeen(_ it: WorkItem) async {
+        do {
+            _ = try await client.workItemsSeen(ids: [it.id])
+            Haptics.success()
+        } catch {
+            notice = error.userMessage
+            Haptics.error()
+        }
+        await refresh()
+    }
+
+    func archiveRoleCard(_ it: WorkItem) async {
+        let targetId = mobileArchiveTargetId(it)
+        let label = String(workHeadline(it).prefix(16))
+        do {
+            let r = try await client.archiveSessions(ids: [targetId], restore: false)
+            if !r.ok {
+                notice = r.msg.isEmpty ? tr("没归档成", "Archive failed") : r.msg
+                Haptics.error()
+            } else {
+                Haptics.success()
+                actionToast = ActionToast(
+                    message: tr("已归档「\(label)」", "Archived “\(label)”"),
+                    actionLabel: tr("撤销", "Undo")
+                ) { [weak self] in
+                    Task {
+                        _ = try? await self?.client.archiveSessions(ids: [targetId], restore: true)
+                        await self?.refresh()
+                    }
+                }
             }
         } catch {
             notice = error.userMessage
@@ -220,6 +303,7 @@ struct AssistantView: View {
     var openNew: (() -> Void)? = nil
 
     @State private var store: AssistantStore
+    @AppStorage("ownward.v4DeskScope") private var deskScopeRaw: String = DeskScope.all.rawValue
     @State private var filter: AssistantFilter = .all
     @State private var showNewCard = false
     @State private var showSettled = false
@@ -229,6 +313,12 @@ struct AssistantView: View {
     @State private var replyText = ""
     @State private var replyCid = mutationId()
     @State private var expandedKeys: [String: Bool] = [:]
+    @State private var roleExpandedKeys: [String: Bool] = [:]
+    /// 停留期间锁定卡片顺序与每张卡的初始展开态，避免后台轮询/标已读把正在读的卡原地踢走或自动折起
+    @State private var lockedActiveOrder: [String] = []
+    @State private var lockedSettledOrder: [String] = []
+    @State private var orderFilter: AssistantFilter = .all
+    @State private var seededExpanded: [String: Bool] = [:]
     @State private var scrolledToFocus = false
     @State private var newEngine: ActiveEngineSpec?
     @State private var replyEngines: [String: ActiveEngineSpec] = [:]
@@ -238,6 +328,8 @@ struct AssistantView: View {
     @State private var fileImporterTarget: String? = nil
     @FocusState private var newFocused: Bool
     @FocusState private var replyFocused: Bool
+
+    private var deskScope: DeskScope { DeskScope(rawValue: deskScopeRaw) ?? .all }
 
     init(client: OwnwardClient, focusKey: String = "", isRootTab: Bool = false, openItem: @escaping (String) -> Void, openDispatch: @escaping () -> Void = {}, openNew: (() -> Void)? = nil) {
         self.client = client; self.focusKey = focusKey; self.isRootTab = isRootTab; self.openItem = openItem; self.openDispatch = openDispatch; self.openNew = openNew
@@ -346,21 +438,72 @@ struct AssistantView: View {
             uniquingKeysWith: { a, _ in a }
         )
         let unreadKeys = Set(unreadTaskMap.keys)
-        let counts = st.map { asHeroCounts(threads, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantHeroCounts(all: 0, ask: 0, run: 0, newCount: 0)
+        let asCounts = st.map { asHeroCounts(threads, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantHeroCounts(all: 0, ask: 0, run: 0, newCount: 0)
+        let directRoleItems = directRoleWorkItems(work: store.work, threads: threads, archivedSessions: store.archivedSessions)
+        let filteredRoleItems = deskScope == .all ? filteredDirectRoleItems(directRoleItems, filter: filter) : []
+        let counts: AssistantHeroCounts = deskScope == .all
+            ? AssistantHeroCounts(
+                all: asCounts.all + directRoleItems.count,
+                ask: asCounts.ask + directRoleItems.filter(roleCardIsPending).count,
+                run: asCounts.run + directRoleItems.filter(roleCardIsRunning).count,
+                newCount: asCounts.newCount + directRoleItems.filter(roleCardIsUnread).count
+            )
+            : asCounts
         let shown = st.map { asFilteredThreads(threads, $0, filter: filter, task: lookup, unreadTaskIds: unreadKeys) } ?? []
-        let bento = st.map { splitBentoThreads(shown, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantBentoGroups(active: [], settled: [])
+        let freshBento = st.map { splitBentoThreads(shown, $0, task: lookup, unreadTaskIds: unreadKeys) } ?? AssistantBentoGroups(active: [], settled: [])
+        let activeLock = orderFilter == filter ? lockedActiveOrder : []
+        let settledLock = orderFilter == filter ? lockedSettledOrder : []
+        let stabilized = stabilizeBentoOrder(freshBento, prevActiveOrder: activeLock, prevSettledOrder: settledLock)
+        let bento = AssistantBentoGroups(active: stabilized.active, settled: stabilized.settled)
+        let allWorkingScopeCount = bento.active.count + directRoleItems.count
+        let hasAnyDeskCards = !threads.isEmpty || (deskScope == .all && !directRoleItems.isEmpty)
+        let hasAnyFilteredCards = !shown.isEmpty || !filteredRoleItems.isEmpty
+        let controls = visibleTurnControls(st)
+        let hasTurnControl = !controls.isEmpty
+        let orderDrifted = filter == .all && stabilized.orderDrifted
+        let orderSyncKey = "\(filter.rawValue)|\(freshBento.active.map(\.key).joined(separator: ","))|\(freshBento.settled.map(\.key).joined(separator: ","))"
         let focusInSettled = !focusKey.isEmpty && bento.settled.contains { $0.key == focusKey }
         let continuingInSettled = continuingKey.map { ck in bento.settled.contains { $0.key == ck } } ?? false
         let settledVisible = filter != .all || showSettled || focusInSettled || continuingInSettled
-        let showNewEditor = showNewCard || (st != nil && threads.isEmpty)
+        let showNewEditor = showNewCard || (st != nil && !hasAnyDeskCards)
+        let scopeBinding = Binding<DeskScope>(
+            get: { deskScope },
+            set: { deskScopeRaw = $0.rawValue }
+        )
+
+        func defaultExpanded(_ g: AssistantThread) -> Bool {
+            if (consults.byThread[g.key] ?? []).contains(where: { $0.state == "running" }) { return true }
+            guard let st else { return false }
+            let k = asThreadState(g, st, task: lookup).key
+            return k == .ask || k == .bad || k == .warn
+        }
 
         func isExpanded(_ g: AssistantThread) -> Bool {
             if g.key == focusKey || g.key == continuingKey { return true }
             if let manual = expandedKeys[g.key] { return manual }
-            if (consults.byThread[g.key] ?? []).contains(where: { $0.state == "running" }) { return true }
-            guard let st else { return false }
-            let k = asThreadState(g, st, task: lookup).key
-            return k == .ask || k == .bad
+            if let seeded = seededExpanded[g.key] { return seeded }
+            return defaultExpanded(g)
+        }
+
+        func syncOrderAndSeeds() {
+            if orderFilter != filter {
+                orderFilter = filter
+            }
+            if lockedActiveOrder != stabilized.activeOrder {
+                lockedActiveOrder = stabilized.activeOrder
+            }
+            if lockedSettledOrder != stabilized.settledOrder {
+                lockedSettledOrder = stabilized.settledOrder
+            }
+            for g in threads where seededExpanded[g.key] == nil {
+                seededExpanded[g.key] = defaultExpanded(g)
+            }
+        }
+
+        func resetCardOrder() {
+            lockedActiveOrder = []
+            lockedSettledOrder = []
+            orderFilter = filter
         }
 
         func unreadBoardIds(for g: AssistantThread) -> [String] {
@@ -378,8 +521,16 @@ struct AssistantView: View {
                         name: store.assistantName,
                         simpleMode: st?.mode == "simple",
                         counts: counts,
-                        hasThreads: !threads.isEmpty,
+                        hasThreads: hasAnyDeskCards,
+                        allWorkingCount: allWorkingScopeCount,
+                        mainChatCount: bento.active.count,
+                        orderDrifted: orderDrifted,
+                        deskScope: scopeBinding,
                         filter: $filter,
+                        onReorder: {
+                            Haptics.selection()
+                            withOWAnimation(.snappy) { resetCardOrder() }
+                        },
                         onNewCard: {
                             Haptics.tap()
                             continuingKey = nil
@@ -392,6 +543,24 @@ struct AssistantView: View {
                     )
                     .id("top")
 
+                    if let brk = st?.breaker {
+                        AssistantBreakerBanner(incident: brk)
+                    }
+
+                    if let st, hasTurnControl {
+                        ForEach(Array(controls.enumerated()), id: \.offset) { _, ctrl in
+                            AssistantTurnControlsCard(
+                                state: st,
+                                control: ctrl,
+                                busy: store.controlBusy,
+                                stoppingCommandId: store.stoppingCommandId,
+                                onStop: { cid in Task { await store.controlTurn(action: "stop", target: cid) } },
+                                onWithdraw: { qid in Task { await store.controlTurn(action: "withdraw", target: qid) } },
+                                onResolve: { cid in Task { await store.controlTurn(action: "resolve", target: cid, confirm: "MARK_UNKNOWN_OUTCOME") } }
+                            )
+                        }
+                    }
+
                     if showNewEditor {
                         InlineNewCardComposer(
                             assistantName: store.assistantName,
@@ -399,7 +568,7 @@ struct AssistantView: View {
                             text: $newText,
                             attachments: newAttachments,
                             busy: store.sending,
-                            canCollapse: !threads.isEmpty,
+                            canCollapse: hasAnyDeskCards,
                             focused: $newFocused,
                             onAddImages: { items in handlePickedImages(pickTargetNew, items: items) },
                             onPickFiles: {
@@ -439,7 +608,7 @@ struct AssistantView: View {
                         )
                     }
 
-                    ErrorBanner(message: st == nil ? store.error.map { tr("主助手暂时无法载入：", "The assistant couldn't load: ") + $0 } : store.error.map { tr("刷新失败，下面是上一次拿到的内容：", "Refresh failed. Showing the last loaded content: ") + $0 })
+                    ErrorBanner(message: st == nil ? store.error.map { tr("主对话暂时无法载入：", "Main chat couldn't load: ") + $0 } : store.error.map { tr("刷新失败，下面是上一次拿到的内容：", "Refresh failed. Showing the last loaded content: ") + $0 })
 
                     if !asking.isEmpty {
                         HStack(spacing: 8) {
@@ -456,11 +625,15 @@ struct AssistantView: View {
                     if st == nil && store.error == nil {
                         HStack(spacing: 8) { ProgressView(); Text(tr("正在载入…", "Loading…")).caption() }
                             .padding(.horizontal, 16)
-                    } else if let st, threads.isEmpty {
-                        Text(tr("说一句要办的事，比如「派发弹窗的最近目录排序不对，改一下」。它会交给对应的角色，派出去的任务在这里能看到进展。", "Say what needs doing, e.g. “The recent-folders order in the dispatch dialog is wrong, fix it.” It hands the work to the right role, and you can follow dispatched tasks here."))
+                    } else if let st, !hasAnyDeskCards {
+                        Text(st.breaker != nil
+                            ? (st.breaker?.status == "paused"
+                                ? tr("后台 AI 恢复前暂无法派发新任务，请先处理上方提示的暂停原因。", "New tasks can't be dispatched while background AI is paused. Resolve the pause reason above first.")
+                                : tr("后台 AI 暂时不可用，恢复后即可继续由主对话派发任务。", "Background AI is temporarily unavailable and will recover shortly."))
+                            : tr("无需预先配置复杂角色：直接告诉主对话你要做什么，支持附带图片和文件；它会交给合适的角色，拿不准找谁才问你。", "No upfront role setup needed: tell Main chat what you need, with images or files attached. It delegates to the right role and only asks when unsure."))
                             .caption().padding(.horizontal, 16)
                         let _ = st
-                    } else if let st, shown.isEmpty {
+                    } else if let st, !hasAnyFilteredCards {
                         Text(tr("这一类现在没有", "Nothing in this category right now"))
                             .caption().padding(.horizontal, 16)
                         let _ = st
@@ -476,7 +649,7 @@ struct AssistantView: View {
                         })
                         let orphanTopics = store.topics.filter { $0.status != "done" && !matchedTopicIds.contains($0.id) }
 
-                        if !st.busy.isEmpty {
+                        if !st.busy.isEmpty && !hasTurnControl && st.breaker == nil {
                             HStack(spacing: 10) {
                                 ThinkingDots()
                                 Text(tr("正在安排 · 看看交给谁", "Arranging · deciding who takes it")).caption()
@@ -512,10 +685,6 @@ struct AssistantView: View {
                                 onToggleExpand: { pinOpen in
                                     let cur = isExpanded(g)
                                     let next = pinOpen ? true : !cur
-                                    if next {
-                                        let ids = unreadBoardIds(for: g)
-                                        if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
-                                    }
                                     withOWAnimation(.snappy) {
                                         expandedKeys[g.key] = next
                                         if !next && continuingKey == g.key { continuingKey = nil }
@@ -523,8 +692,6 @@ struct AssistantView: View {
                                 },
                                 onStartContinue: {
                                     Haptics.tap()
-                                    let ids = unreadBoardIds(for: g)
-                                    if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
                                     showNewCard = false
                                     withOWAnimation(.snappy) {
                                         expandedKeys[g.key] = true
@@ -573,11 +740,9 @@ struct AssistantView: View {
                                         }
                                     }
                                     let ids = archived ? unreadBoardIds(for: g) : []
-                                    Task { await store.archive(threadId: g.key, archived: archived, unreadIds: ids) }
+                                    Task { await store.archive(threadId: g.key, title: threadBriefTitle(g), archived: archived, unreadIds: ids) }
                                 },
                                 openItem: { id in
-                                    let ids = unreadBoardIds(for: g)
-                                    if !ids.isEmpty { Task { await store.markSeenSilent(ids) } }
                                     openItem(id)
                                 },
                                 openDispatch: openDispatch,
@@ -587,8 +752,34 @@ struct AssistantView: View {
                             .id(g.key)
                         }
 
-                        if bento.active.isEmpty && !bento.settled.isEmpty && filter == .all {
-                            Text(tr("案头已清空，需要时点「新开事卡」或展开下方已收口记录", "Desk cleared — tap New card or expand settled items below"))
+                        if !filteredRoleItems.isEmpty {
+                            ForEach(filteredRoleItems) { item in
+                                let isExp = roleExpandedKeys[item.id] ?? roleCardIsPending(item)
+                                DirectRoleWorkCard(
+                                    item: item,
+                                    expanded: isExp,
+                                    onToggleExpand: {
+                                        Haptics.tap()
+                                        withOWAnimation(.snappy) { roleExpandedKeys[item.id] = !isExp }
+                                    },
+                                    onOpen: {
+                                        Haptics.tap()
+                                        openItem(item.id)
+                                    },
+                                    onMarkSeen: {
+                                        Haptics.tap()
+                                        Task { await store.markRoleCardSeen(item) }
+                                    },
+                                    onArchive: {
+                                        Haptics.tap()
+                                        Task { await store.archiveRoleCard(item) }
+                                    }
+                                )
+                            }
+                        }
+
+                        if bento.active.isEmpty && filteredRoleItems.isEmpty && !bento.settled.isEmpty && filter == .all {
+                            Text(tr("主对话已清空，需要时点「新开事卡」或展开下方已归档记录", "Main chat is clear — tap New card or expand archived cards below"))
                                 .caption()
                                 .padding(.horizontal, 16).padding(.vertical, 10)
                         }
@@ -602,7 +793,7 @@ struct AssistantView: View {
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .semibold))
                                         .rotationEffect(.degrees(settledVisible ? 90 : 0))
-                                    Text(tr("已收口委托（\(bento.settled.count)）", "Settled (\(bento.settled.count))"))
+                                    Text(tr("已归档事卡（\(String(bento.settled.count))）", "Archived cards (\(String(bento.settled.count)))"))
                                         .font(.owLabelS)
                                     Rectangle().fill(OW.outlineFaint).frame(height: 1)
                                 }
@@ -690,7 +881,7 @@ struct AssistantView: View {
                                         }
                                     },
                                     onArchive: { archived in
-                                        Task { await store.archive(threadId: g.key, archived: archived) }
+                                        Task { await store.archive(threadId: g.key, title: threadBriefTitle(g), archived: archived) }
                                     },
                                     openItem: openItem,
                                     openDispatch: openDispatch,
@@ -715,6 +906,9 @@ struct AssistantView: View {
                 .padding(.vertical, 10)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onAppear { syncOrderAndSeeds() }
+            .onChange(of: orderSyncKey) { syncOrderAndSeeds() }
+            .onChange(of: filter) { resetCardOrder() }
             .onChange(of: threads.count) {
                 if !focusKey.isEmpty, !scrolledToFocus, threads.contains(where: { $0.key == focusKey }) {
                     scrolledToFocus = true
@@ -727,6 +921,7 @@ struct AssistantView: View {
         }
         .background(OW.bg)
         .toast($store.notice)
+        .actionToast($store.actionToast)
         .fileImporter(
             isPresented: $fileImporterPresented,
             allowedContentTypes: [.item],
@@ -752,18 +947,26 @@ struct AssistantView: View {
                 }
             }
         }
-        .refreshable { await store.refresh() }
+        .refreshable {
+            resetCardOrder()
+            await store.refresh()
+        }
         .poll(id: "assistant") { await store.refresh(); return store.pollInterval }
     }
 }
 
-/// 掌柜案头与「新开事卡」入口
+/// 主对话头牌与「全部工作中 | 仅主对话」双视图切换 +「新开事卡」入口
 private struct ShopkeeperHeroCard: View {
     let name: String
     let simpleMode: Bool
     let counts: AssistantHeroCounts
     let hasThreads: Bool
+    let allWorkingCount: Int
+    let mainChatCount: Int
+    var orderDrifted: Bool = false
+    @Binding var deskScope: DeskScope
     @Binding var filter: AssistantFilter
+    var onReorder: () -> Void = {}
     let onNewCard: () -> Void
 
     var body: some View {
@@ -777,7 +980,7 @@ private struct ShopkeeperHeroCard: View {
                         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(OW.outline, lineWidth: 1))
                     if counts.ask > 0 {
-                        Text("\(counts.ask)")
+                        Text(String(counts.ask))
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 5).padding(.vertical, 1)
@@ -789,27 +992,45 @@ private struct ShopkeeperHeroCard: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(name).font(.owTitleS).foregroundStyle(OW.text).lineLimit(1)
+                        Text(tr("\(name) 主对话", "\(name) Main chat")).font(.owTitleS).foregroundStyle(OW.text).lineLimit(1)
                         if simpleMode { SimpleModeChip() }
                     }
-                    Text(tr("掌柜案头 · 交办与拍板", "Shopkeeper desk · delegate & decide"))
+                    Text(deskScope == .all ? tr("全部工作中总览", "All working") : tr("仅主对话事卡", "Main chat only"))
                         .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
                 }
                 Spacer(minLength: 4)
             }
 
+            HStack(spacing: 6) {
+                scopePill(
+                    title: tr("全部工作中 (\(String(allWorkingCount)))", "All working (\(String(allWorkingCount)))"),
+                    active: deskScope == .all
+                ) {
+                    Haptics.selection()
+                    withOWAnimation(.snappy) { deskScope = .all }
+                }
+                scopePill(
+                    title: tr("仅主对话 (\(String(mainChatCount)))", "Main chat (\(String(mainChatCount)))"),
+                    active: deskScope == .assistant
+                ) {
+                    Haptics.selection()
+                    withOWAnimation(.snappy) { deskScope = .assistant }
+                }
+                Spacer(minLength: 0)
+            }
+
             if hasThreads {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        HeroStatPill(label: tr("\(counts.ask) 件等你拍板", "\(counts.ask) waiting"), tone: counts.ask > 0 ? OW.warn : OW.textDim, active: filter == .ask, disabled: counts.ask == 0 && filter != .ask) {
+                        HeroStatPill(label: tr("\(String(counts.ask)) 件待处理", "\(String(counts.ask)) pending"), tone: counts.ask > 0 ? OW.warn : OW.textDim, active: filter == .ask, disabled: counts.ask == 0 && filter != .ask) {
                             Haptics.selection()
                             withOWAnimation(.snappy) { filter = filter == .ask ? .all : .ask }
                         }
-                        HeroStatPill(label: tr("\(counts.run) 件进行中", "\(counts.run) running"), tone: counts.run > 0 ? OW.success : OW.textDim, active: filter == .run, disabled: counts.run == 0 && filter != .run) {
+                        HeroStatPill(label: tr("\(String(counts.run)) 件进行中", "\(String(counts.run)) running"), tone: counts.run > 0 ? OW.success : OW.textDim, active: filter == .run, disabled: counts.run == 0 && filter != .run) {
                             Haptics.selection()
                             withOWAnimation(.snappy) { filter = filter == .run ? .all : .run }
                         }
-                        HeroStatPill(label: tr("\(counts.newCount) 件未读新结论", "\(counts.newCount) unread"), tone: counts.newCount > 0 ? OW.accent : OW.textDim, active: filter == .new, disabled: counts.newCount == 0 && filter != .new) {
+                        HeroStatPill(label: tr("\(String(counts.newCount)) 件未读新结论", "\(String(counts.newCount)) unread"), tone: counts.newCount > 0 ? OW.accent : OW.textDim, active: filter == .new, disabled: counts.newCount == 0 && filter != .new) {
                             Haptics.selection()
                             withOWAnimation(.snappy) { filter = filter == .new ? .all : .new }
                         }
@@ -819,6 +1040,12 @@ private struct ShopkeeperHeroCard: View {
                                 withOWAnimation(.snappy) { filter = .all }
                             }
                             .font(.owLabelS).buttonStyle(.borderless).padding(.horizontal, 4)
+                        }
+                        if orderDrifted {
+                            Button(tr("按状态重排", "Sort by status")) {
+                                onReorder()
+                            }
+                            .font(.owLabelS).foregroundStyle(OW.accent).buttonStyle(.borderless).padding(.horizontal, 4)
                         }
                     }
                 }
@@ -839,6 +1066,284 @@ private struct ShopkeeperHeroCard: View {
         .padding(14)
         .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+        .padding(.horizontal, 12)
+    }
+
+    private func scopePill(title: String, active: Bool, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            Text(title)
+                .font(.owLabelS.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? OW.accent : OW.textDim)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(active ? OW.accent.opacity(0.14) : OW.surface2, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 主对话实时轮次控制卡（对应 web/src/assistant/TurnControls.tsx）：活跃进度 + 1s 计时 + 可展开步骤轨迹 + 停止 / 撤回 / 结束卡死等待
+private struct AssistantTurnControlsCard: View {
+    let state: AssistantState
+    let control: AssistantTurnControl
+    let busy: Bool
+    let stoppingCommandId: String?
+    let onStop: (String) -> Void
+    let onWithdraw: (String) -> Void
+    let onResolve: (String) -> Void
+    @State private var stepsOpen = false
+    @State private var confirmStalledId: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let active = control.active {
+                let stopping = stoppingCommandId == active.commandId
+                let head = activeTurnHeadline(active, stopping: stopping)
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    let nowMs = context.date.timeIntervalSince1970 * 1000
+                    let meta = activeTurnMeta(active, nowMs: nowMs)
+                    let metaParts = [meta.elapsed, meta.steps, meta.heartbeat].filter { !$0.isEmpty }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
+                            StatusDot(color: active.waiting ? OW.warn : OW.success, size: 7)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(head.title).font(.owLabel).foregroundStyle(OW.text).lineLimit(1)
+                                    if let d = head.detail, !d.isEmpty {
+                                        Text(d).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                                    }
+                                }
+                                if !metaParts.isEmpty || !meta.errors.isEmpty || !meta.context.isEmpty {
+                                    HStack(spacing: 4) {
+                                        Text(metaParts.joined(separator: " · "))
+                                            .font(.owLabelS)
+                                            .foregroundStyle(meta.heartbeatQuiet ? OW.warn : OW.textDim)
+                                            .lineLimit(1)
+                                        if !meta.errors.isEmpty {
+                                            Text("· " + meta.errors).font(.owLabelS).foregroundStyle(OW.danger)
+                                        }
+                                    }
+                                    if !meta.context.isEmpty {
+                                        Text(meta.context).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                Haptics.action()
+                                onStop(active.commandId)
+                            } label: {
+                                Text(tr("停止本轮", "Stop turn"))
+                                    .font(.owLabelS.weight(.semibold))
+                                    .foregroundStyle(OW.danger)
+                                    .padding(.horizontal, 9).padding(.vertical, 5)
+                                    .background(OW.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busy || stopping)
+                        }
+
+                        if let partial = active.partial?.trimmingCharacters(in: .whitespacesAndNewlines), !partial.isEmpty {
+                            Text(partial)
+                                .font(.owBodyS)
+                                .foregroundStyle(OW.text)
+                                .lineLimit(4)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(OW.bg, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
+                        }
+
+                        if !active.recentSteps.isEmpty {
+                            let stepTotal = active.stepCount ?? active.recentSteps.count
+                            Button {
+                                Haptics.selection()
+                                withOWAnimation(.snappy) { stepsOpen.toggle() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .rotationEffect(.degrees(stepsOpen ? 90 : 0))
+                                    Text(stepsOpen ? tr("收起过程", "Hide steps") : tr("查看本轮过程（\(String(stepTotal)) 步）", "Show steps (\(String(stepTotal)))"))
+                                        .font(.owLabelS)
+                                    if !stepsOpen && !meta.errors.isEmpty {
+                                        Text("· " + meta.errors).font(.owLabelS).foregroundStyle(OW.danger)
+                                    }
+                                    Spacer()
+                                }
+                                .foregroundStyle(OW.textDim)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if stepsOpen {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(Array(active.recentSteps.enumerated()), id: \.offset) { _, step in
+                                        HStack(spacing: 6) {
+                                            Text(stepRowVerb(step))
+                                                .font(.owLabelS.weight(.medium))
+                                                .foregroundStyle(step.error == true ? OW.danger : OW.text)
+                                            Text(step.detail?.isEmpty == false ? step.detail! : step.tool)
+                                                .font(.owLabelS)
+                                                .foregroundStyle(OW.textDim)
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if step.error == true {
+                                                Text(tr("出错", "Error")).font(.owLabelS).foregroundStyle(OW.danger)
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder((active.waiting ? OW.warn : OW.success).opacity(0.45), lineWidth: 1))
+                }
+            }
+
+            ForEach(control.queued) { q in
+                let preview = state.messages.first(where: { $0.id == q.messageId })?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("消息排队中", "Message queued")).font(.owLabel).foregroundStyle(OW.text)
+                        if !preview.isEmpty {
+                            Text(String(preview.prefix(80))).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Button(tr("撤回排队消息", "Withdraw")) {
+                        Haptics.tap()
+                        onWithdraw(q.queueId)
+                    }
+                    .font(.owLabelS)
+                    .buttonStyle(.bordered)
+                    .disabled(busy)
+                }
+                .padding(10)
+                .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
+            }
+
+            if let stalled = control.stalled {
+                let confirming = confirmStalledId == stalled.commandId
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(tr("有一轮卡在等待结果", "A turn is stalled waiting for a result"))
+                        .font(.owLabel).foregroundStyle(OW.warn)
+                    if confirming {
+                        Text(tr("结束等待会保留会话记录，但这轮可能执行过。请先核对结果再重发。", "Ending the wait keeps history, though the turn may have run. Check results before resending."))
+                            .font(.owLabelS).foregroundStyle(OW.textDim)
+                    }
+                    HStack(spacing: 8) {
+                        Spacer()
+                        if confirming {
+                            Button(tr("取消", "Cancel")) { confirmStalledId = nil }
+                                .font(.owLabelS).buttonStyle(.borderless).disabled(busy)
+                            Button(tr("确认结束等待", "Confirm end wait")) {
+                                Haptics.action()
+                                confirmStalledId = nil
+                                onResolve(stalled.commandId)
+                            }
+                            .font(.owLabelS).buttonStyle(.borderedProminent).disabled(busy)
+                        } else {
+                            Button(tr("结束等待", "End wait")) {
+                                Haptics.tap()
+                                confirmStalledId = stalled.commandId
+                            }
+                            .font(.owLabelS).buttonStyle(.bordered).disabled(busy)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(OW.warn.opacity(0.08), in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.warn.opacity(0.4), lineWidth: 1))
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+}
+
+/// 方案 B+ 「全部工作中」视图中的直派角色会话卡片（对应 web WorkBentoCard）
+private struct DirectRoleWorkCard: View {
+    let item: WorkItem
+    let expanded: Bool
+    let onToggleExpand: () -> Void
+    let onOpen: () -> Void
+    let onMarkSeen: () -> Void
+    let onArchive: () -> Void
+
+    var body: some View {
+        let st = dispatchCardStatus(item)
+        let tone: Color = switch st.tone { case "run": OW.success; case "wait": OW.warn; case "bad": OW.danger; default: OW.textDim }
+        let unread = roleCardIsUnread(item)
+        let archivable = canArchiveMobileItem(item)
+        let title = workHeadline(item)
+        let roleLabel = item.who.roleName.isEmpty ? (item.who.project.isEmpty ? tr("角色会话", "Role session") : item.who.project) : item.who.roleName
+        let color = Color(hexString: itemColor(item))
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                StatusDot(color: tone)
+                Text(st.text).font(.owLabelS).foregroundStyle(tone)
+                if unread {
+                    Text(tr("新结论", "New")).font(.owLabelS).foregroundStyle(OW.accent)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(OW.accent.opacity(0.12), in: Capsule())
+                }
+                Spacer(minLength: 4)
+                if item.lastAt > 0 {
+                    Text(TimeFormat.ago(epochMs: item.lastAt)).font(.owLabelS).foregroundStyle(OW.textDim)
+                }
+            }
+
+            Button(action: onToggleExpand) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(expanded ? 4 : 2)
+                    if !item.conclusion.isEmpty {
+                        Text(item.conclusion).font(.owBodyS).foregroundStyle(OW.textDim).lineLimit(expanded ? 12 : 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 6) {
+                Text(tr("角色直派", "Direct"))
+                    .font(.owLabelS).foregroundStyle(OW.textDim)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(OW.surface2, in: Capsule())
+                HStack(spacing: 4) {
+                    Circle().fill(color).frame(width: 6, height: 6)
+                    Text(roleLabel).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                }
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(OW.surface2, in: Capsule())
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 12) {
+                Button(expanded ? tr("收起", "Collapse") : tr("展开详情", "Expand"), action: onToggleExpand)
+                    .font(.owLabelS).buttonStyle(.borderless)
+                Button(tr("进入会话 ›", "Open session ›"), action: onOpen)
+                    .font(.owLabelS).foregroundStyle(OW.accent).buttonStyle(.borderless)
+                Spacer()
+                if unread {
+                    Button(tr("标为已读", "Mark read"), action: onMarkSeen)
+                        .font(.owLabelS).buttonStyle(.borderless)
+                }
+                if archivable {
+                    Button(action: onArchive) {
+                        Label(tr("归档", "Archive"), systemImage: "archivebox")
+                            .font(.owLabelS).foregroundStyle(OW.textDim)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+        .padding(12)
+        .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(st.tone == "wait" ? OW.warn.opacity(0.55) : (st.tone == "bad" ? OW.danger.opacity(0.5) : OW.outlineFaint), lineWidth: 1))
         .padding(.horizontal, 12)
     }
 }
@@ -990,36 +1495,40 @@ private struct AssistantCardImagesStrip: View {
     }
 }
 
-/// 已发送主助手消息里的文件附件芯片条
+/// 已发送主助手消息里的文件附件卡片条（与会话气泡文件卡片同口径）
 private struct AssistantCardUploadsStrip: View {
     let uploads: [AssistantUpload]
 
     var body: some View {
         if !uploads.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(uploads) { file in
-                        HStack(spacing: 4) {
-                            Image(systemName: "paperclip")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(OW.textDim)
-                            Text(file.name)
-                                .font(.owLabelS)
-                                .foregroundStyle(OW.text)
-                                .lineLimit(1)
-                                .frame(maxWidth: 180, alignment: .leading)
-                            Text(UploadLimits.formatBytes(file.bytes))
-                                .font(.owLabelS)
-                                .foregroundStyle(OW.textDim)
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous).strokeBorder(OW.outlineFaint, lineWidth: 1))
-                    }
-                }
+            UserFileCards(files: UserMessageParser.fromUploads(uploads))
                 .padding(.top, 2)
+        }
+    }
+}
+
+/// 后台 AI 熔断 / 暂停横幅（与 web BreakerNotice 同口径，避免空态误导用户）
+private struct AssistantBreakerBanner: View {
+    let incident: BreakerIncident
+
+    var body: some View {
+        let paused = incident.status == "paused"
+        VStack(alignment: .leading, spacing: 4) {
+            Text(paused ? tr("后台 AI 已暂停", "Background AI paused") : tr("后台 AI 暂时不可用", "Background AI temporarily unavailable"))
+                .font(.owLabel).foregroundStyle(OW.warn)
+            if !incident.reason.isEmpty {
+                Text(incident.reason).font(.owBodyS).foregroundStyle(OW.text)
+            }
+            if paused {
+                Text(tr("先处理暂停原因并在工作台恢复后台 AI 后，即可继续派发新任务。", "Resolve the issue above and resume background AI in the workbench to continue dispatching."))
+                    .font(.owLabelS).foregroundStyle(OW.textDim)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(OW.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.warn.opacity(0.45), lineWidth: 1))
+        .padding(.horizontal, 12)
     }
 }
 
@@ -1054,6 +1563,8 @@ private struct InlineNewCardComposer: View {
                         .font(.owLabelS).buttonStyle(.borderless)
                 }
             }
+            Text(tr("交给 \(assistantName) 判断派发，支持添加图片和文件", "Send to \(assistantName) to route & dispatch; supports images and files"))
+                .font(.owLabelS).foregroundStyle(OW.textDim)
             AssistantDraftAttachmentsStrip(
                 attachments: attachments,
                 onRemoveImage: onRemoveImage,
@@ -1157,14 +1668,16 @@ private struct AssistantCardShell: View {
     @State private var replyPickerItems: [PhotosPickerItem] = []
 
     var body: some View {
-        let tone: Color = switch state.key { case .run: OW.success; case .ask: OW.warn; case .bad: OW.danger; case .done: OW.textDim }
+        let tone: Color = switch state.key { case .run: OW.success; case .ask, .warn: OW.warn; case .bad: OW.danger; case .done: OW.textDim }
         let turns = g.turns.isEmpty ? [AssistantTurn(key: g.key, user: g.user, items: g.items, lastTs: g.lastTs)] : g.turns
         let title = threadBriefTitle(g)
         let role = threadPrimaryRole(g)
         let latestDispatch = g.items.last(where: { $0.dispatch != nil })?.dispatch
         let shiftTaskId = threadShiftTaskId(g)
         let archived = isThreadArchived(g, st)
-        let canArchive = !archived && (state.key == .done || state.key == .bad)
+        let canArchive = !archived && (state.key == .done || state.key == .bad || state.key == .warn) && !hasActiveLinkedWork(g, work: work)
+        let turnKeys = Set(turns.map(\.key))
+        let activeTurn = visibleTurnControls(st, turnIds: turnKeys).compactMap(\.active).first
 
         if !expanded {
             VStack(alignment: .leading, spacing: 8) {
@@ -1179,13 +1692,17 @@ private struct AssistantCardShell: View {
                                     .background(OW.accent.opacity(0.12), in: Capsule())
                             }
                             if turns.count > 1 {
-                                Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim)
+                                Text(tr("\(String(turns.count)) 轮", "\(String(turns.count)) turns")).font(.owLabelS).foregroundStyle(OW.textDim)
                             }
                             Spacer(minLength: 4)
                             Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
                         }
                         Text(title.isEmpty ? tr("较早的一问", "Earlier question") : title)
                             .font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text).lineLimit(2)
+                        if let activeTurn {
+                            Text(activeTurnCompactSummary(activeTurn))
+                                .font(.owLabelS).foregroundStyle(OW.success).lineLimit(1)
+                        }
                         let summary = threadSummaryText(g)
                         if !summary.isEmpty && summary != title {
                             Text(summary).font(.owBodyS).foregroundStyle(OW.textDim).lineLimit(2)
@@ -1212,16 +1729,16 @@ private struct AssistantCardShell: View {
                             Haptics.tap()
                             onArchive(true)
                         } label: {
-                            Label(tr("完成", "Done"), systemImage: "checkmark.circle")
-                                .font(.owLabelS).foregroundStyle(OW.success)
+                            Label(tr("归档", "Archive"), systemImage: "archivebox")
+                                .font(.owLabelS).foregroundStyle(OW.textDim)
                         }
                         .buttonStyle(.borderless)
                     } else if archived {
-                        Button(tr("放回案头", "Restore")) {
+                        Button(tr("恢复到工作中", "Restore to working")) {
                             Haptics.tap()
                             onArchive(false)
                         }
-                        .font(.owLabelS).buttonStyle(.borderless)
+                        .font(.owLabelS).foregroundStyle(OW.accent).buttonStyle(.borderless)
                     }
                     if latestDispatch == nil && !shiftTaskId.isEmpty {
                         Button(tr("打开会话", "Open session")) { Haptics.tap(); openItem(shiftTaskId) }
@@ -1244,11 +1761,14 @@ private struct AssistantCardShell: View {
                 HStack(spacing: 6) {
                     StatusDot(color: tone)
                     Text(state.label).font(.owLabelS).foregroundStyle(tone)
-                    if turns.count > 1 { Text(tr("\(turns.count) 轮", "\(turns.count) turns")).font(.owLabelS).foregroundStyle(OW.textDim) }
+                    if turns.count > 1 { Text(tr("\(String(turns.count)) 轮", "\(String(turns.count)) turns")).font(.owLabelS).foregroundStyle(OW.textDim) }
                     Spacer()
                     Text(TimeFormat.ago(iso: g.lastTs)).font(.owLabelS).foregroundStyle(OW.textDim)
                     Button(tr("收起", "Collapse")) { Haptics.tap(); onToggleExpand(false) }
                         .font(.owLabelS).buttonStyle(.borderless)
+                }
+                if g.user == nil && g.items.contains(where: { $0.shift != nil }) && !title.isEmpty {
+                    Text(title).font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text)
                 }
                 if !consults.isEmpty { ConsultCard(list: consults) }
                 ForEach(topics) { tp in
@@ -1260,7 +1780,7 @@ private struct AssistantCardShell: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(tr("我", "Me")).font(.owLabelS).foregroundStyle(OW.textDim)
                             if !u.text.isEmpty {
-                                Text(u.text).listBody().lineLimit(8).textSelection(.enabled)
+                                UserMessageContent(text: u.text, compact: true, lineLimit: 8).textSelection(.enabled)
                             }
                             if !u.images.isEmpty {
                                 AssistantCardImagesStrip(msgId: u.id, count: u.images.count, client: client)
@@ -1279,13 +1799,21 @@ private struct AssistantCardShell: View {
                         Text(tr("较早的一问（已不在最近的记录里）", "An earlier question (no longer in recent history)")).caption()
                     }
                     ForEach(turn.items) { m in
-                        if m.error == true {
+                        let bodyText = m.shift != nil ? shiftMessageBody(m) : m.text
+                        if isRealErrorMsg(m) {
                             HStack(alignment: .firstTextBaseline) {
-                                Text(m.text).font(.owBodyS).foregroundStyle(OW.danger)
-                                if let u = turn.user, m.id == turn.items.last(where: { $0.error == true })?.id {
+                                Text(bodyText).font(.owBodyS).foregroundStyle(OW.danger)
+                                if let u = turn.user, m.id == turn.items.last(where: isRealErrorMsg)?.id {
                                     Button(tr("重发", "Resend")) { Haptics.action(); resend(u) }.font(.owLabel).buttonStyle(.bordered)
                                 }
                             }
+                        } else if isShiftAlertMsg(m) {
+                            MarkdownText(text: bodyText)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(OW.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: OWRadius.m, style: .continuous).strokeBorder(OW.warn.opacity(0.45), lineWidth: 1))
                         } else if let r = m.report {
                             ReportBlock(m: m, r: r, openItem: openItem)
                         } else {
@@ -1298,7 +1826,7 @@ private struct AssistantCardShell: View {
                                     AskUserCard(card: card, picks: store.picks(for: card), sending: store.askSending.contains(card.id), sent: store.askSent.contains(card.id),
                                                 toggle: { q, l in onToggleExpand(true); store.togglePick(card, q, l) },
                                                 submit: { onToggleExpand(true); Task { await store.answer(card) } })
-                                } else if !m.text.isEmpty { MarkdownText(text: m.text).textSelection(.enabled) }
+                                } else if !bodyText.isEmpty { MarkdownText(text: bodyText).textSelection(.enabled) }
                                 if let d = m.dispatch { DispatchCard(d: d, work: work) { openItem(d.taskId) } }
                                 if let ask = m.ask { AskCard(m: m, ask: ask, resolved: st.resolvedAsks.contains(m.id), choose: { a, r in onToggleExpand(true); choose(a, r) }, openDispatch: openDispatch) }
                             }
@@ -1394,29 +1922,29 @@ private struct AssistantCardShell: View {
                             Haptics.tap()
                             onArchive(true)
                         } label: {
-                            Label(tr("完成", "Done"), systemImage: "checkmark.circle")
-                                .font(.owLabelS).foregroundStyle(OW.success)
+                            Label(tr("归档", "Archive"), systemImage: "archivebox")
+                                .font(.owLabelS).foregroundStyle(OW.textDim)
                         }
                         .buttonStyle(.borderless)
                     } else if archived {
-                        Button(tr("放回案头", "Restore")) {
+                        Button(tr("恢复到工作中", "Restore to working")) {
                             Haptics.tap()
                             onArchive(false)
                         }
-                        .font(.owLabelS).buttonStyle(.borderless)
+                        .font(.owLabelS).foregroundStyle(OW.accent).buttonStyle(.borderless)
                     }
                 }
                 .padding(.top, 2)
             }
             .padding(12)
             .background(OW.surface1, in: RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(focused ? OW.accent : (state.key == .ask ? OW.warn.opacity(0.6) : OW.outlineFaint), lineWidth: focused || state.key == .ask ? 1.5 : 1))
+            .overlay(RoundedRectangle(cornerRadius: OWRadius.l, style: .continuous).strokeBorder(focused ? OW.accent : ((state.key == .ask || state.key == .warn) ? OW.warn.opacity(0.6) : (state.key == .bad ? OW.danger.opacity(0.5) : OW.outlineFaint)), lineWidth: focused || state.key == .ask || state.key == .warn ? 1.5 : 1))
             .padding(.horizontal, 12)
         }
     }
 }
 
-/// Ownward 的派发卡：派给了谁、那件事现在怎样（读看板那张卡的一句状态），点进那件事
+/// Ownward 的派发卡：派给了谁、短状态标签（绝不把整段 conclusion 塞进状态位），点进那件事
 private struct DispatchCard: View {
     let d: AssistantDispatch
     let work: [WorkItem]
@@ -1424,7 +1952,10 @@ private struct DispatchCard: View {
 
     var body: some View {
         let it = work.first { $0.id == d.taskId || $0.links.sessionId == d.taskId }
+        let st = it.map(dispatchCardStatus)
+        let stColor: Color = switch st?.tone { case "run": OW.success; case "wait": OW.warn; case "bad": OW.danger; default: OW.textDim }
         let name = d.roleName.flatMap { $0.isEmpty ? nil : $0 } ?? d.project.flatMap { $0.isEmpty ? nil : $0 } ?? tr("任务", "Tasks")
+        let title = it.map(workHeadline) ?? d.taskId
         let c = Color(hexString: roleColor(d.roleName, d.project))
         Button { Haptics.tap(); open() } label: {
             HStack(spacing: 10) {
@@ -1435,7 +1966,16 @@ private struct DispatchCard: View {
                         Text(name).font(.owLabel).foregroundStyle(OW.text)
                         Text(d.mode == "follow" ? tr("追加到已有会话", "Appended to an existing session") : tr("新任务", "New task")).font(.owLabelS).foregroundStyle(OW.textDim)
                     }
-                    Text(it.map { itemStatus($0).text } ?? d.taskId).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let st {
+                            HStack(spacing: 4) {
+                                StatusDot(color: stColor, size: 6)
+                                Text(st.text).font(.owLabelS.weight(.medium)).foregroundStyle(stColor)
+                            }
+                            .fixedSize()
+                        }
+                        Text(title).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(OW.textDim)

@@ -13,7 +13,15 @@
 .nx-row .nx-more { align-self: center; opacity: 0; transition: opacity .12s; }
 .nx-row:hover .nx-more, .nx-row:focus-within .nx-more, .nx-row[data-on="true"] .nx-more, .nx-more:has([aria-expanded="true"]) { opacity: 1; }
 @media (hover: none) { .nx-row .nx-more { opacity: 1; } }
-.nx-pin { font-size: 11px; flex: none; }
+.nx-pin { display: inline-flex; align-items: center; justify-content: center; color: var(--text-tertiary); flex: none; }
+.nx-pin-ic, .nx-pin-grp-ic, .nx-pin-btn-ic {
+  width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round;
+}
+.nx-pin-ic[data-filled="true"], .nx-pin-btn-ic[data-filled="true"] { fill: currentColor; }
+.nx-pin-grp-ic { color: var(--text-tertiary); }
+.nx-pin-btn { display: inline-flex; align-items: center; gap: 4px; }
+.nx-pin-btn[data-pinned="true"] { color: var(--text-primary); }
 .nx-gaps { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .nx-task-role-skill { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--border-subtle); font-size: 13px; overflow-wrap: anywhere; }
 .nx-task-role-skill p, .nx-task-role-skill .nx-pane-sec { margin: 0; }

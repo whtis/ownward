@@ -172,7 +172,7 @@ const VIEWS_FIXTURE = () => ({
         },
         {
           id: "orchestrator-actions",
-          title: "总管与编排动作分布",
+          title: "主助手与编排动作分布",
           type: "bar-list",
           span: "half",
           rowsPath: "orchestration.actions",
@@ -363,29 +363,57 @@ test("插件中心「已安装」展示渠道/连接器/本地插件与检查器
   expect(ownupRow?.textContent).toContain("2 个 MCP 工具");
   expect(ownupRow?.textContent).not.toContain("~/workspace/private/ownup");
 
-  // 点击插件行打开侧滑检查器抽屉，完整展示 MCP 工具、角色与安装路径
+  // 点击插件行打开检查器：1024px 空间不足时舞台内浮层，扩至 1440px 宽屏自动升级为右侧停靠列并带可拖拽分割条
+  expect(root.querySelector('.nx-split-handle[data-split-pane="pluginsNav"]')).not.toBeNull();
   await act(async () => { ownupRow!.click(); });
   const insp = root.querySelector(".nx-plg-insp");
   expect(insp).not.toBeNull();
+  expect(root.querySelector(".nx-plg")?.getAttribute("data-insp-mode")).toBe("overlay");
+  expect(insp?.getAttribute("data-overlay")).toBe("true");
+  expect(root.querySelector('.nx-split-handle[data-split-pane="pluginInspector"]')).not.toBeNull();
+  await act(async () => {
+    win.happyDOM.setViewport({ width: 1440, height: 900 });
+    window.dispatchEvent(new Event("resize"));
+  });
+  expect(root.querySelector(".nx-plg")?.getAttribute("data-insp-mode")).toBe("column");
+  expect(root.querySelector(".nx-plg-insp")?.getAttribute("data-overlay")).toBeNull();
   expect(insp?.textContent).toContain("ownup_signals");
   expect(insp?.textContent).toContain("ownup_option_walls");
   expect(insp?.textContent).toContain("domain-invest-life");
   expect(insp?.textContent).toContain("~/workspace/private/ownup");
 
-  // 按 Escape 关闭检查器抽屉
+  // 按 Escape 关闭检查器
   await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
   expect(root.querySelector(".nx-plg-insp")).toBeNull();
 
-  // 点击左侧目录「资产总览」视图标签，切换至通用声明式看板渲染器
+  // 点击左侧目录「资产总览」视图标签，切换至通用声明式看板渲染器，并支持收起/展开目录释放横向空间
   const portfolioTab = root.querySelector('[data-view-tab="portfolio"]') as HTMLElement | null;
   expect(portfolioTab).not.toBeNull();
   await act(async () => { portfolioTab!.click(); });
   await until(() => root.textContent?.includes("$268,000.00") === true);
 
+  const collapseNav = root.querySelector('[data-act="collapse-plugins-nav"]') as HTMLElement | null;
+  expect(collapseNav).not.toBeNull();
+  await act(async () => { collapseNav!.click(); });
+  expect(root.querySelector(".nx-plg")?.getAttribute("data-nav-collapsed")).toBe("true");
+  const expandNav = root.querySelector('[data-act="expand-plugins-nav"]') as HTMLElement | null;
+  expect(expandNav).not.toBeNull();
+  await act(async () => { expandNav!.click(); });
+  expect(root.querySelector(".nx-plg")?.getAttribute("data-nav-collapsed")).toBeNull();
+
   expect(root.textContent).toContain("NVDA.US");
   expect(root.textContent).toContain("$150,000.00");
   expect(root.textContent).toContain("56.0%");
   expect(root.textContent).toContain("0.6%");
+
+  const callbackChannel = new BroadcastChannel("ownward-oauth");
+  try {
+    callbackChannel.postMessage({ type: "ownward-oauth-complete", ok: true, appId: "ibkr" });
+    await until(() => fetchedUrls.includes("/api/portfolio?refresh=1"));
+    expect(fetchedUrls).toContain("/api/portfolio?refresh=1");
+  } finally {
+    callbackChannel.close();
+  }
 
   // 点击「固定到左侧栏」后，全局 pinnedViews 信号同步更新
   expect(pinnedViews.value).toEqual([]);

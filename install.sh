@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 . launchd/lib-msg.sh
 
 REPAIR_ARGS=()
+FORCE_RUNNER=0
 NO_LAUNCHD=0
 UI=app
 BUNDLED=0
@@ -17,21 +18,22 @@ while [ "$#" -gt 0 ]; do
       ;;
     --browser|--no-app) UI=browser; shift ;;
     --bundled) BUNDLED=1; UI=none; shift ;;
+    --force-runner) FORCE_RUNNER=1; shift ;;
     --repair)
       if [ "${2:-}" = "CONFIRM_NO_ACTIVE_RUNNER" ]; then
         REPAIR_ARGS=(--repair CONFIRM_NO_ACTIVE_RUNNER)
         shift 2
       else
-        echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+        echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--force-runner] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
         exit 64
       fi
       ;;
     -h|--help)
-      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]"
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--force-runner] [--repair CONFIRM_NO_ACTIVE_RUNNER]"
       exit 0
       ;;
     *)
-      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
+      echo "Usage: bash install.sh [--no-launchd|--build-only] [--browser|--no-app] [--force-runner] [--repair CONFIRM_NO_ACTIVE_RUNNER]" >&2
       exit 64
       ;;
   esac
@@ -185,13 +187,47 @@ if [ "$NO_LAUNCHD" = 1 ]; then
   exit 0
 fi
 
-# ── 5. 先安装/升级独立 Runner，再安装/重启 daemon ─────────────
+# ── 5. 按需安装/升级独立 Runner，再安装/重启 daemon ──────────
 : "${OWNWARD_OBSERVATION_SEC:=3}"
 export OWNWARD_OBSERVATION_SEC
-[ "$BUNDLED" = 0 ] || echo "OWNWARD_STEP 正在启动 Runner…"
-bash launchd/install-runner.sh ${REPAIR_ARGS[@]+"${REPAIR_ARGS[@]}"}
+RUNNER_BUILD_IDENTITY="$(OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" bun src/runner/build-identity.ts "$(pwd)")"
+DAEMON_BUILD_IDENTITY="$(OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" bun src/runner/build-identity.ts --daemon "$(pwd)")"
+RUNNER_NEEDS_INSTALL=1
+if [ "${#REPAIR_ARGS[@]}" -eq 0 ] && [ "$FORCE_RUNNER" = 0 ] && [ "${OWNWARD_FORCE_RUNNER_RESTART:-0}" != 1 ]; then
+  RUNNER_PLIST="$AGENT_DIR/${RUNNER_LABEL}.plist"
+  if [ -f "$RUNNER_PLIST" ]; then
+    CUR_SRC="$(ownward_realpath "$(pwd)")"
+    PLIST_SRC="$(ownward_plist_env "$RUNNER_PLIST" OWNWARD_SOURCE_ROOT bun)"
+    [ -n "$PLIST_SRC" ] || PLIST_SRC="$(ownward_plist_workdir "$RUNNER_PLIST" bun)"
+    PLIST_DATA="$(ownward_plist_env "$RUNNER_PLIST" OWNWARD_DATA_ROOT bun)"
+    PLIST_CFG="$(ownward_plist_env "$RUNNER_PLIST" OWNWARD_CONFIG_ROOT bun)"
+    PLIST_V4_OV="$(ownward_plist_env "$RUNNER_PLIST" OWNWARD_V4_OVERLAY bun)"
+    PLIST_CFG_OV="$(ownward_plist_env "$RUNNER_PLIST" OWNWARD_CONFIG_OVERLAY bun)"
+    if [ "$(ownward_realpath "$PLIST_SRC")" = "$CUR_SRC" ] \
+      && [ "$(ownward_realpath "$PLIST_DATA")" = "$(ownward_realpath "$DATA_ROOT")" ] \
+      && [ "$(ownward_realpath "$PLIST_CFG")" = "$(ownward_realpath "$CONFIG_ROOT")" ] \
+      && [ "$PLIST_V4_OV" = "${OWNWARD_V4_OVERLAY:-}" ] \
+      && [ "$PLIST_CFG_OV" = "${OWNWARD_CONFIG_OVERLAY:-}" ]; then
+      REQ_PROVS="$(OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" bun -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))' 2>/dev/null || printf 'claude codex')"
+      HEALTH_ARGS=(--expected-build "$RUNNER_BUILD_IDENTITY")
+      for p in $REQ_PROVS; do HEALTH_ARGS+=(--required-provider "$p"); done
+      if RUNNER_HEALTH_JSON="$(OWNWARD_DATA_ROOT="$DATA_ROOT" bun src/runner/health.ts "${HEALTH_ARGS[@]}" 2>/dev/null)" \
+        && bun -e 'const x=JSON.parse(process.argv[1]);process.exit(x.ok===true&&x.draining===false?0:1)' "$RUNNER_HEALTH_JSON" 2>/dev/null; then
+        RUNNER_NEEDS_INSTALL=0
+      fi
+    fi
+  fi
+fi
+
+if [ "$RUNNER_NEEDS_INSTALL" = 1 ]; then
+  [ "$BUNDLED" = 0 ] || echo "OWNWARD_STEP 正在启动 Runner…"
+  OWNWARD_RUNNER_BUILD_IDENTITY="$RUNNER_BUILD_IDENTITY" bash launchd/install-runner.sh ${REPAIR_ARGS[@]+"${REPAIR_ARGS[@]}"}
+else
+  msg "⏭ Runner build unchanged (${RUNNER_BUILD_IDENTITY:0:12}); skipping Runner restart (active runs untouched)" \
+      "⏭ Runner 构建指纹未变化（${RUNNER_BUILD_IDENTITY:0:12}），跳过 Runner 重启（不中断在跑任务）"
+fi
 [ "$BUNDLED" = 0 ] || echo "OWNWARD_STEP 正在启动工作台服务…"
-bash launchd/install.sh
+OWNWARD_BUILD_IDENTITY="$DAEMON_BUILD_IDENTITY" OWNWARD_RUNNER_BUILD_IDENTITY="$RUNNER_BUILD_IDENTITY" bash launchd/install.sh
 
 echo
 msg "🚀 Ownward is installed. The workbench service is ready." "🚀 装好了。工作台服务已就绪"
@@ -207,7 +243,16 @@ if [ "$UI" != none ]; then
   URL="http://127.0.0.1:$PORT"
   if [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] && [ "$(stat -f %Su /dev/console)" = "$(id -un)" ]; then
     if [ "$UI" = app ]; then
-      bash clients/macos/build.sh --install --url "$URL"
+      MACOS_BUILD_IDENTITY="$(bun src/runner/build-identity.ts --macos "$(pwd)" 2>/dev/null || true)"
+      MACOS_STAMP="$DATA_ROOT/macos-app.build-identity"
+      INSTALLED_MACOS_IDENTITY="$(cat "$MACOS_STAMP" 2>/dev/null || true)"
+      if [ "${OWNWARD_FORCE_MACOS_BUILD:-0}" != 1 ] && [ -n "$MACOS_BUILD_IDENTITY" ] && [ "$INSTALLED_MACOS_IDENTITY" = "$MACOS_BUILD_IDENTITY" ] && [ -d "$HOME/Applications/Ownward.app" ]; then
+        msg "⏭ Ownward.app unchanged (${MACOS_BUILD_IDENTITY:0:12}); skipping macOS client rebuild" \
+            "⏭ Ownward.app 源码未变化（${MACOS_BUILD_IDENTITY:0:12}），跳过 macOS 客户端重编"
+      else
+        bash clients/macos/build.sh --install --url "$URL"
+        [ -z "$MACOS_BUILD_IDENTITY" ] || { printf '%s\n' "$MACOS_BUILD_IDENTITY" > "$MACOS_STAMP"; chmod 600 "$MACOS_STAMP" 2>/dev/null || true; }
+      fi
     else
       open "$URL"
     fi

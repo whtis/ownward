@@ -6,10 +6,17 @@ import Observation
 @MainActor @Observable
 final class TypewriterBuffer {
     private(set) var displayed: String = ""
+    /// 粗粒度跟随刻度（每 ~60 UTF-16 字符更新一次）：供外层 ConversationScroll 跟随而不引发 60fps 整页重绘
+    private(set) var followTick: Int = 0
     private var target: String = ""
     private var pump: Task<Void, Never>?
 
     var isCatchingUp: Bool { displayed.count < target.count }
+
+    private func syncFollowTick() {
+        let next = displayed.isEmpty ? 0 : (displayed.utf16.count / 60) + 1
+        if next != followTick { followTick = next }
+    }
 
     /// 更新目标文本。新文本不是旧显示的延续（服务端重置/替换）时回退到公共前缀再继续。
     func set(_ text: String) {
@@ -18,6 +25,7 @@ final class TypewriterBuffer {
         if !text.hasPrefix(displayed) {
             let common = zip(displayed, text).prefix(while: { $0 == $1 }).count
             displayed = String(text.prefix(common))
+            syncFollowTick()
         }
         start()
     }
@@ -26,11 +34,13 @@ final class TypewriterBuffer {
     func flush() {
         pump?.cancel(); pump = nil
         displayed = target
+        syncFollowTick()
     }
 
     func reset() {
         pump?.cancel(); pump = nil
         displayed = ""; target = ""
+        syncFollowTick()
     }
 
     private func start() {
@@ -45,6 +55,7 @@ final class TypewriterBuffer {
                 // 只用 target 自己的索引（String.Index 不能跨串用），按 Character 偏移不会切开 emoji
                 let end = target.index(target.startIndex, offsetBy: shown + step)
                 displayed = String(target[..<end])
+                syncFollowTick()
                 try? await Task.sleep(for: .milliseconds(16))
             }
             self?.pump = nil

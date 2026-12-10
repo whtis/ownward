@@ -144,6 +144,26 @@ export async function turnChanges(cwd: string, base: string): Promise<string | n
 
 export type RepoAction = "commit" | "push" | "pr" | "clean";
 
+/** 从 gh pr create 的「already exists」报错输出中提取已存在的 PR/MR 链接；仅匹配明确已存在文案，避免误抓无关链接。 */
+export function extractExistingPrUrl(output: string | undefined): string | null {
+  if (!output || !/already exists/i.test(output)) return null;
+  const m = /(https:\/\/[^\s)\]>]+(?:\/pull\/\d+|\/merge_requests\/\d+))/i.exec(output);
+  return m?.[1] ?? null;
+}
+
+async function findOpenPrUrlForBranch(cwd: string, branch: string): Promise<string | null> {
+  const viewR = await run(["gh", "pr", "view", branch, "--json", "number,state,url"], { timeoutMs: 10_000, cwd }).catch(() => null);
+  if (viewR?.code === 0) {
+    try {
+      const j = JSON.parse(viewR.stdout);
+      if (String(j?.state || "").toUpperCase() === "OPEN" && typeof j?.url === "string" && /^https:\/\//.test(j.url)) {
+        return j.url;
+      }
+    } catch { /* 非法 JSON 回退继续创建 */ }
+  }
+  return null;
+}
+
 export async function repoAct(id: string, action: RepoAction, msg?: string): Promise<string> {
   const { cwd, projectDir } = taskCwd(id);
   const g = (args: string[], t = 30_000) => run(["git", "-C", cwd, ...args], { timeoutMs: t });
@@ -163,10 +183,24 @@ export async function repoAct(id: string, action: RepoAction, msg?: string): Pro
   }
   if (action === "pr") {
     const branch = (await g(["branch", "--show-current"])).stdout.trim();
-    await g(["push", "-u", "origin", branch], 60_000); // pr 前确保远端有分支
+    const pushR = await g(["push", "-u", "origin", branch], 60_000); // pr 前确保远端已同步最新提交
+    if (pushR.code !== 0) {
+      throw new Error((pushR.stderr || pushR.stdout).slice(0, 300) || `推送分支 ${branch} 失败`);
+    }
+    const existingOpen = await findOpenPrUrlForBranch(cwd, branch);
+    if (existingOpen) {
+      log(`pr reused: ${existingOpen}`);
+      void Promise.all([import("./pr-watch-runner.ts"), import("./pr-watch.ts")]).then(([w, k]) => w.subscribe(id, k.prThreadKey(existingOpen))).catch(() => {});
+      return existingOpen;
+    }
     const r = await run(["gh", "pr", "create", "--fill", "--head", branch], { timeoutMs: 60_000, cwd });
     if (r.code !== 0) {
-      // 已存在 PR 时 gh 会报错并带 URL，透传给用户
+      const existingUrl = extractExistingPrUrl(`${r.stderr}\n${r.stdout}`);
+      if (existingUrl) {
+        log(`pr reused (already exists): ${existingUrl}`);
+        void Promise.all([import("./pr-watch-runner.ts"), import("./pr-watch.ts")]).then(([w, k]) => w.subscribe(id, k.prThreadKey(existingUrl))).catch(() => {});
+        return existingUrl;
+      }
       throw new Error((r.stderr || r.stdout).slice(0, 300));
     }
     const url = r.stdout.trim().split("\n").pop() || "";

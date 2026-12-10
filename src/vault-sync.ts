@@ -44,6 +44,7 @@ export async function syncRepo(repo: string, reason: string): Promise<void> {
       const { notify } = await import("./notify.ts");
       notify("⚠️ vault 工作区有未解决的合并冲突，自动同步已暂停", {
         source: "system", level: "act", key: "vault-unmerged",
+        route: "/?tab=settings&item=vault",
         context: [`仓库：${repo}`, "处理：解决冲突文件后 git add + git rebase --continue（或 git merge --continue）"],
       }).catch(() => {});
     }
@@ -85,6 +86,7 @@ export async function syncRepo(repo: string, reason: string): Promise<void> {
       const { notify } = await import("./notify.ts");
       notify("⚠️ vault 与另一台机器改了同一处，自动同步停在这里", {
         source: "system", level: "act", key: "vault-conflict",
+        route: "/?tab=settings&item=vault",
         context: [`仓库：${repo}`, `git 说：${why.split("\n").pop()?.slice(0, 80) || "rebase 失败"}`,
           "处理：在该目录跑 git rebase --rebase-merges @{upstream}，解决冲突后 git rebase --continue"],
       }).catch(() => {});

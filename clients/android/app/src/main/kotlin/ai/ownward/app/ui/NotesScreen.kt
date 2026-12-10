@@ -5,12 +5,17 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -23,14 +28,22 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -50,13 +63,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ai.ownward.app.AppRoute
 import ai.ownward.app.data.OwnwardClient
+import ai.ownward.app.data.ShareAdminItem
+import ai.ownward.app.data.ShareRevisionItem
 import ai.ownward.app.data.VaultNoteFile
 import ai.ownward.app.data.VaultSearchHit
 import ai.ownward.app.ui.theme.ownwardColors
@@ -65,6 +84,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,7 +94,9 @@ fun NotesScreen(
     client: OwnwardClient,
     onBack: () -> Unit,
     onOpenNote: (String) -> Unit,
+    onOpenRoute: (AppRoute) -> Unit = {},
 ) {
+    var activeTab by rememberSaveable { mutableStateOf("notes") } // notes | shares
     var files by remember { mutableStateOf<List<VaultNoteFile>>(emptyList()) }
     var pinned by remember { mutableStateOf<List<String>>(emptyList()) }
     var recentPaths by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -82,7 +106,20 @@ fun NotesScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    suspend fun load() = coroutineScope {
+    var shares by remember { mutableStateOf<List<ShareAdminItem>>(emptyList()) }
+    var shareVisRaw by rememberSaveable { mutableStateOf(ShareVisibilityFilter.ALL.raw) }
+    val shareVis = ShareVisibilityFilter.entries.firstOrNull { it.raw == shareVisRaw } ?: ShareVisibilityFilter.ALL
+    var hideExpired by rememberSaveable { mutableStateOf(false) }
+    var sharesLoaded by remember { mutableStateOf(false) }
+    var sharesError by remember { mutableStateOf<String?>(null) }
+    var selectedShare by remember { mutableStateOf<ShareAdminItem?>(null) }
+    var pendingCleanGroup by remember { mutableStateOf<ShareDuplicateGroup?>(null) }
+    var cleaningDups by remember { mutableStateOf(false) }
+
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    suspend fun loadVault() = coroutineScope {
         loading = true
         val pDef = async { runCatching { client.vaultPrefs() }.getOrNull() }
         try {
@@ -99,7 +136,29 @@ fun NotesScreen(
         loading = false
     }
 
-    LaunchedEffect(Unit) { load() }
+    suspend fun loadShares() {
+        try {
+            val res = client.shares(includeExpired = true)
+            if (res.ok) {
+                shares = res.shares
+                sharesError = null
+            } else {
+                sharesError = tr("分享列表加载失败", "Failed to load shares")
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            sharesError = e.message
+        }
+        sharesLoaded = true
+    }
+
+    LaunchedEffect(Unit) {
+        coroutineScope {
+            val v = async { loadVault() }
+            val s = async { loadShares() }
+            v.await(); s.await()
+        }
+    }
 
     val q = query.trim()
     LaunchedEffect(q) {
@@ -128,23 +187,53 @@ fun NotesScreen(
         recentPaths.filter { it !in pinSet }.mapNotNull { byPath[it] }.take(8)
     }
     val nameFiltered = remember(files, q) { noteNameMatches(files, q) }
+    val filteredShares = remember(shares, q, shareVis, hideExpired) {
+        filterShares(shares, q, shareVis, hideExpired)
+    }
+    val shareQueryHits = remember(shares, q) {
+        if (q.isEmpty()) 0 else filterShares(shares, q, ShareVisibilityFilter.ALL, false).size
+    }
+    val noteQueryHits = remember(q, nameFiltered, searchHits) {
+        if (q.isEmpty()) 0 else maxOf(nameFiltered.size, searchHits.size)
+    }
+    val dupGroups = remember(shares) { findDuplicateShareGroups(shares) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             Column(Modifier.glassBar()) {
                 TopAppBar(
-                    title = { Text(tr("笔记库", "Notes"), fontWeight = FontWeight.Bold) },
+                    title = { Text(tr("资料库", "Library"), fontWeight = FontWeight.Bold) },
                     navigationIcon = {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                 )
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                ) {
+                    SegmentedButton(
+                        selected = activeTab == "notes",
+                        onClick = { activeTab = "notes" },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    ) { Text(tr("笔记 (${files.size})", "Notes (${files.size})")) }
+                    SegmentedButton(
+                        selected = activeTab == "shares",
+                        onClick = { activeTab = "shares" },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    ) { Text(tr("分享 (${shares.size})", "Shares (${shares.size})")) }
+                }
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     singleLine = true,
-                    placeholder = { Text(tr("搜索笔记标题或正文…", "Search note titles or content…")) },
+                    placeholder = {
+                        Text(
+                            if (activeTab == "notes") tr("搜索笔记标题、正文或分享…", "Search notes or shares…")
+                            else tr("搜索分享标题、来源或笔记…", "Search shares, source or notes…"),
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Filled.Search, null) },
                     trailingIcon = {
                         if (query.isNotEmpty()) {
@@ -154,11 +243,11 @@ fun NotesScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 )
-                ErrorBanner(error)
+                ErrorBanner(if (activeTab == "notes") error else sharesError)
             }
         },
     ) { padding ->
-        if (loading && files.isEmpty()) {
+        if (activeTab == "notes" && loading && files.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
@@ -168,69 +257,515 @@ fun NotesScreen(
             Modifier.fillMaxSize().hazeContent(),
             contentPadding = PaddingValues(top = padding.calculateTopPadding() + 4.dp, bottom = padding.calculateBottomPadding() + 24.dp),
         ) {
-            if (q.isEmpty()) {
-                if (pinnedFiles.isNotEmpty()) {
-                    item(key = "hdr-pin") { SectionHeader(tr("已收藏", "Pinned")) }
-                    items(pinnedFiles, key = { "pin-" + it.path }) { f ->
-                        NoteFileRow(f, isPinned = true) { onOpenNote(f.path) }
+            if (q.isNotEmpty()) {
+                if (activeTab == "notes" && shareQueryHits > 0) {
+                    item(key = "cross-shares") {
+                        TextButton(
+                            onClick = { activeTab = "shares" },
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) { Text(tr("分享命中 $shareQueryHits 项 →", "$shareQueryHits share matches →")) }
+                    }
+                } else if (activeTab == "shares" && noteQueryHits > 0) {
+                    item(key = "cross-notes") {
+                        TextButton(
+                            onClick = { activeTab = "notes" },
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) { Text(tr("笔记命中 $noteQueryHits 项 →", "$noteQueryHits note matches →")) }
                     }
                 }
-                if (recentFiles.isNotEmpty()) {
-                    item(key = "hdr-rec") { SectionHeader(tr("最近打开", "Recent")) }
-                    items(recentFiles, key = { "rec-" + it.path }) { f ->
-                        NoteFileRow(f, isPinned = false) { onOpenNote(f.path) }
+            }
+
+            if (activeTab == "notes") {
+                if (q.isEmpty()) {
+                    if (pinnedFiles.isNotEmpty()) {
+                        item(key = "hdr-pin") { SectionHeader(tr("已收藏", "Pinned")) }
+                        items(pinnedFiles, key = { "pin-" + it.path }) { f ->
+                            NoteFileRow(f, isPinned = true) { onOpenNote(f.path) }
+                        }
                     }
-                }
-                item(key = "hdr-all") { SectionHeader(tr("全部笔记 (${files.size})", "All notes (${files.size})")) }
-                items(files.take(120), key = { "all-" + it.path }) { f ->
-                    NoteFileRow(f, isPinned = f.path in pinned) { onOpenNote(f.path) }
-                }
-            } else {
-                if (nameFiltered.isNotEmpty()) {
-                    item(key = "hdr-name") { SectionHeader(tr("文件名匹配 (${nameFiltered.size})", "Title matches (${nameFiltered.size})")) }
-                    items(nameFiltered.take(40), key = { "nm-" + it.path }) { f ->
+                    if (recentFiles.isNotEmpty()) {
+                        item(key = "hdr-rec") { SectionHeader(tr("最近打开", "Recent")) }
+                        items(recentFiles, key = { "rec-" + it.path }) { f ->
+                            NoteFileRow(f, isPinned = false) { onOpenNote(f.path) }
+                        }
+                    }
+                    item(key = "hdr-all") { SectionHeader(tr("全部笔记 (${files.size})", "All notes (${files.size})")) }
+                    items(files.take(120), key = { "all-" + it.path }) { f ->
                         NoteFileRow(f, isPinned = f.path in pinned) { onOpenNote(f.path) }
                     }
+                } else {
+                    if (nameFiltered.isNotEmpty()) {
+                        item(key = "hdr-name") { SectionHeader(tr("文件名匹配 (${nameFiltered.size})", "Title matches (${nameFiltered.size})")) }
+                        items(nameFiltered.take(40), key = { "nm-" + it.path }) { f ->
+                            NoteFileRow(f, isPinned = f.path in pinned) { onOpenNote(f.path) }
+                        }
+                    }
+                    if (q.length >= 2) {
+                        item(key = "hdr-ft") {
+                            SectionHeader(
+                                if (searchingFullText) tr("正在全文搜索…", "Searching full text…")
+                                else tr("正文命中 (${searchHits.size})", "Content matches (${searchHits.size})"),
+                            )
+                        }
+                        items(searchHits, key = { "ft-" + it.path }) { hit ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = ownwardColors.Surface1,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).clickable { onOpenNote(hit.path) },
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(hit.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        if (hit.dir.isNotEmpty()) {
+                                            Text(hit.dir, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                        }
+                                    }
+                                    hit.matches.take(2).forEach { m ->
+                                        Text("L${m.line}: ${m.text}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (nameFiltered.isEmpty() && !searchingFullText && searchHits.isEmpty()) {
+                        item(key = "empty-q") {
+                            Text(
+                                tr("没有找到匹配「$q」的笔记", "No notes match \"$q\""),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(24.dp),
+                            )
+                        }
+                    }
                 }
-                if (q.length >= 2) {
-                    item(key = "hdr-ft") {
-                        SectionHeader(
-                            if (searchingFullText) tr("正在全文搜索…", "Searching full text…")
-                            else tr("正文命中 (${searchHits.size})", "Content matches (${searchHits.size})")
+            } else {
+                item(key = "shares-filters") {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ShareVisibilityFilter.entries.forEach { f ->
+                            FilterChip(
+                                selected = shareVis == f,
+                                onClick = { shareVisRaw = f.raw },
+                                label = { Text(f.label) },
+                            )
+                        }
+                        FilterChip(
+                            selected = hideExpired,
+                            onClick = { hideExpired = !hideExpired },
+                            label = { Text(tr("隐藏过期", "Hide expired")) },
                         )
                     }
-                    items(searchHits, key = { "ft-" + it.path }) { hit ->
+                }
+                if (dupGroups.isNotEmpty()) {
+                    item(key = "hdr-dups") {
+                        SectionHeader(tr("同源重复分享 (${dupGroups.size} 组)", "Duplicate source groups (${dupGroups.size})"))
+                    }
+                    items(dupGroups, key = { "dup-" + it.key }) { g ->
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = ownwardColors.Surface1,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).clickable { onOpenNote(hit.path) },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
                         ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(hit.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    if (hit.dir.isNotEmpty()) {
-                                        Text(hit.dir, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                    }
+                            Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(g.label, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        tr("共 ${g.items.size} 条 · 可清理 ${g.older.size} 条 (${formatShareBytes(g.olderBytes)})", "${g.items.size} total · ${g.older.size} older (${formatShareBytes(g.olderBytes)})"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
-                                hit.matches.take(2).forEach { m ->
-                                    Text("L${m.line}: ${m.text}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                TextButton(enabled = !cleaningDups, onClick = { pendingCleanGroup = g }) {
+                                    Text(tr("清理旧版", "Clean"), color = ownwardColors.Warn)
                                 }
                             }
                         }
                     }
                 }
-                if (nameFiltered.isEmpty() && !searchingFullText && searchHits.isEmpty()) {
-                    item(key = "empty-q") {
-                        Text(
-                            tr("没有找到匹配「$q」的笔记", "No notes match \"$q\""),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(24.dp),
-                        )
+                if (filteredShares.isEmpty()) {
+                    if (sharesLoaded && sharesError == null) {
+                        item(key = "shares-empty") {
+                            Text(
+                                if (q.isEmpty()) tr("还没有发布 HTML 分享", "No HTML shares published yet")
+                                else tr("没有找到匹配「$q」的分享", "No shares match \"$q\""),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(24.dp),
+                            )
+                        }
+                    }
+                } else {
+                    item(key = "hdr-shares") {
+                        SectionHeader(tr("分享列表 (${filteredShares.size})", "Shares (${filteredShares.size})"))
+                    }
+                    items(filteredShares, key = { "sh-" + it.id }) { item ->
+                        ShareItemRow(item) { selectedShare = item }
                     }
                 }
             }
         }
+    }
+
+    selectedShare?.let { share ->
+        ShareDetailDialog(
+            client = client,
+            share = share,
+            onDismiss = { selectedShare = null },
+            onOpenRoute = { route ->
+                selectedShare = null
+                onOpenRoute(route)
+            },
+            onUpdated = { updated ->
+                shares = shares.map { if (it.id == updated.id) updated else it }
+                selectedShare = updated
+            },
+            onDeleted = { deletedId ->
+                shares = shares.filterNot { it.id == deletedId }
+                selectedShare = null
+                scope.launch { snackbar.showSnackbar(tr("已删除分享", "Share deleted")) }
+            },
+        )
+    }
+
+    pendingCleanGroup?.let { g ->
+        AlertDialog(
+            onDismissRequest = { if (!cleaningDups) pendingCleanGroup = null },
+            title = { Text(tr("清理同源旧版分享？", "Clean older duplicate shares?")) },
+            text = {
+                Text(
+                    tr("将保留「${g.latest.title}」，删除同源的 ${g.older.size} 个旧分享链接（释放 ${formatShareBytes(g.olderBytes)}）。",
+                        "Keeps \"${g.latest.title}\" and deletes ${g.older.size} older links (${formatShareBytes(g.olderBytes)})."),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = !cleaningDups,
+                    colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Danger),
+                    onClick = {
+                        cleaningDups = true
+                        scope.launch {
+                            try {
+                                val res = client.batchDeleteShares(g.older.map { it.id })
+                                if (res.ok) {
+                                    val delSet = res.deletedIds.toSet()
+                                    shares = shares.filterNot { it.id in delSet }
+                                    snackbar.showSnackbar(tr("已清理 ${res.deletedIds.size} 条旧版 (${formatShareBytes(res.freedBytes)})", "Cleaned ${res.deletedIds.size} older (${formatShareBytes(res.freedBytes)})"))
+                                } else {
+                                    snackbar.showSnackbar(res.msg.ifBlank { tr("清理失败", "Cleanup failed") })
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                snackbar.showSnackbar(e.message ?: tr("清理失败", "Cleanup failed"))
+                            } finally {
+                                cleaningDups = false
+                                pendingCleanGroup = null
+                            }
+                        }
+                    },
+                ) { Text(tr("确认清理", "Clean")) }
+            },
+            dismissButton = { TextButton(onClick = { pendingCleanGroup = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
+}
+
+@Composable
+private fun ShareItemRow(item: ShareAdminItem, onClick: () -> Unit) {
+    val valInfo = shareValidityInfo(item)
+    val rev = shareRevisionOf(item)
+    val src = shareSourceLabel(item.source)
+    val valColor = when (valInfo.tone) {
+        "expired" -> ownwardColors.Danger
+        "soon" -> ownwardColors.Warn
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ownwardColors.Surface1,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp).clickable(onClick = onClick),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    item.title.ifBlank { item.slug },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = if (item.expired) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(shape = RoundedCornerShape(999.dp), color = ownwardColors.Surface2) {
+                    Text(
+                        shareVisibilityShortLabel(item.visibility),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = when (item.visibility) {
+                            "link" -> ownwardColors.Warn
+                            "passcode" -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (item.summary.isNotBlank()) {
+                Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("v$rev", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("·", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(valInfo.text, style = MaterialTheme.typography.labelSmall, color = valColor)
+                if (src.isNotEmpty()) {
+                    Text("·", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(src, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                }
+                Spacer(Modifier.weight(1f))
+                Text(formatShareBytes(shareStorageBytes(item)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ShareDetailDialog(
+    client: OwnwardClient,
+    share: ShareAdminItem,
+    onDismiss: () -> Unit,
+    onOpenRoute: (AppRoute) -> Unit,
+    onUpdated: (ShareAdminItem) -> Unit,
+    onDeleted: (String) -> Unit,
+) {
+    var item by remember(share.id) { mutableStateOf(share) }
+    var titleDraft by remember(share.id) { mutableStateOf(share.title) }
+    var editingTitle by remember(share.id) { mutableStateOf(false) }
+    var showPasscode by remember(share.id) { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var pendingRollback by remember { mutableStateOf<ShareRevisionItem?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+
+    fun patch(body: JsonObject, onDone: () -> Unit = {}) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val res = client.updateShare(item.id, body)
+                if (res.ok && res.share != null) {
+                    item = res.share
+                    titleDraft = res.share.title
+                    onUpdated(res.share)
+                    feedback = if (res.generatedPasscode == true) tr("已更新并生成新访问码", "Updated with new passcode") else tr("已更新", "Updated")
+                    onDone()
+                } else {
+                    feedback = res.msg.ifBlank { tr("更新失败", "Update failed") }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                feedback = e.message ?: tr("更新失败", "Update failed")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val valInfo = shareValidityInfo(item)
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = {
+            if (editingTitle) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(value = titleDraft, onValueChange = { titleDraft = it }, singleLine = true, modifier = Modifier.weight(1f))
+                    TextButton(
+                        enabled = !busy && titleDraft.trim().isNotEmpty(),
+                        onClick = { patch(buildJsonObject { put("title", titleDraft.trim()) }) { editingTitle = false } },
+                    ) { Text(tr("保存", "Save")) }
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(item.title.ifBlank { item.slug }, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { titleDraft = item.title; editingTitle = true }) { Text(tr("改名", "Rename"), style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+        },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (!feedback.isNullOrBlank()) {
+                    Text(feedback.orEmpty(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                if (item.summary.isNotBlank()) {
+                    Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(
+                    "v${shareRevisionOf(item)} · ${formatShareBytes(shareStorageBytes(item))} · ${valInfo.text}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(onClick = {
+                        val target = if (item.previewPath.isNotBlank()) client.absUrl(item.previewPath) else item.url
+                        runCatching { uriHandler.openUri(target) }
+                    }) { Text(tr("预览", "Preview"), style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(item.url))
+                        feedback = tr("已复制链接", "Link copied")
+                    }) { Text(tr("复制链接", "Copy link"), style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(formatShareCopyBundle(item)))
+                        feedback = tr("已复制分享文案", "Share bundle copied")
+                    }) { Text(tr("复制文案", "Copy bundle"), style = MaterialTheme.typography.labelSmall) }
+                    item.source?.taskId?.takeIf { it.isNotBlank() }?.let { tid ->
+                        OutlinedButton(onClick = { onOpenRoute(AppRoute.Item(tid, "chat")) }) {
+                            Text(tr("原会话", "Source"), style = MaterialTheme.typography.labelSmall)
+                        }
+                    } ?: item.source?.threadId?.takeIf { it.isNotBlank() }?.let { th ->
+                        OutlinedButton(onClick = { onOpenRoute(AppRoute.Item("as:$th", "chat")) }) {
+                            Text(tr("原主对话", "Main chat"), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+                HorizontalDivider()
+                Text(tr("可见性", "Visibility"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        "private" to tr("私密", "Private"),
+                        "passcode" to tr("凭码", "Passcode"),
+                        "link" to tr("免登", "Link"),
+                    ).forEach { (vis, label) ->
+                        FilterChip(
+                            selected = item.visibility == vis,
+                            enabled = !busy,
+                            onClick = { if (item.visibility != vis) patch(buildJsonObject { put("visibility", vis) }) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                if (item.visibility == "passcode") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(tr("访问码：", "Passcode: "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val code = item.passcode.orEmpty()
+                        if (code.isNotEmpty()) {
+                            Text(if (showPasscode) code else "••••••", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { showPasscode = !showPasscode }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                Text(if (showPasscode) tr("隐藏", "Hide") else tr("显示", "Show"), style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(code))
+                                feedback = tr("已复制访问码", "Passcode copied")
+                            }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text(tr("复制", "Copy"), style = MaterialTheme.typography.labelSmall) }
+                        }
+                        TextButton(enabled = !busy, onClick = { patch(buildJsonObject { put("resetPasscode", true) }) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                            Text(tr("重置", "Reset"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
+                        }
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("extendDays", 7) }) }) { Text(tr("+7 天", "+7d"), style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("extendDays", 30) }) }) { Text(tr("+30 天", "+30d"), style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(enabled = !busy, onClick = { patch(buildJsonObject { put("permanent", true) }) }) { Text(tr("设为永久", "Permanent"), style = MaterialTheme.typography.labelSmall) }
+                }
+                if (item.revisions.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text(tr("历史版本 (${item.revisions.size})", "Revisions (${item.revisions.size})"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    item.revisions.forEach { rev ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("v${rev.revision} · ${formatShareBytes(rev.bytes)}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                if (!rev.changeNote.isNullOrBlank()) {
+                                    Text(rev.changeNote, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
+                                }
+                            }
+                            TextButton(enabled = !busy, onClick = { pendingRollback = rev }) {
+                                Text(tr("回滚", "Rollback"), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(tr("完成", "Done")) } },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { confirmDelete = true }) {
+                Text(tr("删除", "Delete"), color = ownwardColors.Danger)
+            }
+        },
+    )
+
+    pendingRollback?.let { rev ->
+        AlertDialog(
+            onDismissRequest = { if (!busy) pendingRollback = null },
+            title = { Text(tr("确认回滚到 v${rev.revision}？", "Rollback to v${rev.revision}?")) },
+            confirmButton = {
+                Button(enabled = !busy, onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            val res = client.rollbackShare(item.id, rev.revision)
+                            if (res.ok && res.share != null) {
+                                item = res.share
+                                titleDraft = res.share.title
+                                onUpdated(res.share)
+                                feedback = tr("已回滚到 v${rev.revision}", "Rolled back to v${rev.revision}")
+                            } else {
+                                feedback = res.msg.ifBlank { tr("回滚失败", "Rollback failed") }
+                            }
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            feedback = e.message ?: tr("回滚失败", "Rollback failed")
+                        } finally {
+                            busy = false
+                            pendingRollback = null
+                        }
+                    }
+                }) { Text(tr("回滚", "Rollback")) }
+            },
+            dismissButton = { TextButton(onClick = { pendingRollback = null }) { Text(tr("取消", "Cancel")) } },
+        )
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { if (!busy) confirmDelete = false },
+            title = { Text(tr("确定删除这个分享吗？", "Delete this share?")) },
+            text = { Text(tr("删除后原链接与历史快照都会失效，无法恢复。", "The link and snapshots will be permanently removed.")) },
+            confirmButton = {
+                Button(
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(containerColor = ownwardColors.Danger),
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                val res = client.deleteShare(item.id)
+                                if (res.ok) {
+                                    confirmDelete = false
+                                    onDeleted(item.id)
+                                } else {
+                                    feedback = res.msg.ifBlank { tr("删除失败", "Delete failed") }
+                                    confirmDelete = false
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                feedback = e.message ?: tr("删除失败", "Delete failed")
+                                confirmDelete = false
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                ) { Text(tr("删除", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(tr("取消", "Cancel")) } },
+        )
     }
 }
 

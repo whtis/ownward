@@ -2,6 +2,7 @@
 // 左侧 220px 目录导航（管理：已安装 / 自定义功能；工作区视图：资产总览 / 消息与外部会话 / 插件面板）+ 右侧清爽列表与侧滑检查器抽屉。
 import { useEffect, useRef, useState } from "preact/hooks";
 import { safeUrl } from "../conversation/md.ts";
+import { isLoopbackUrl, isRemoteSession } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { rawGet, rawPost } from "../settings/net.ts";
@@ -9,7 +10,10 @@ import { SOURCE_NAMES, sourceHealth } from "../settings/run-model.ts";
 import { SourcesPage } from "../sources/SourcesPage.tsx";
 import { daemonState } from "../state.ts";
 import { applyPinnedViews, viewIconPath, type PinnedViewItem } from "../state/pinned-views.ts";
+import { CHAT_MIN_W, effectivePaneWidth, fitsRightColumn, PLUGIN_INSP_FIT_W, pluginsNavCollapsed, setPluginsNavCollapsed, SHELL_PAD_W, SHELL_SLIM_W } from "../state/panes.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { toast } from "../state/toast.ts";
+import { isPhone } from "../viewport.ts";
 import { ageText } from "../time.ts";
 import { DeclarativeView, type CustomViewSpec, type RemoteAppStatus } from "./DeclarativeView.tsx";
 import { PluginInspector, type InspectorTarget } from "./PluginInspector.tsx";
@@ -60,6 +64,9 @@ function displayHost(rawUrl: string): string {
 export function PluginsPage() {
   const curItem = route.value.item;
   const searchRef = useRef<HTMLInputElement>(null);
+  const plgRef = useRef<HTMLElement>(null);
+  const [winW, setWinW] = useState(() => (typeof window !== "undefined" && window.innerWidth) || 1440);
+  const [navSnap, setNavSnap] = useState(false);
 
   const [q, setQ] = useState("");
   const [cat, setCat] = useState<CategoryFilter>("all");
@@ -118,6 +125,9 @@ export function PluginsPage() {
     void loadApps();
     void loadPlugins(false);
     void loadViews();
+    const syncWin = () => setWinW(window.innerWidth || 1440);
+    addEventListener("resize", syncWin);
+    return () => removeEventListener("resize", syncWin);
   }, []);
 
   // 按 `/` 快捷聚焦搜索框
@@ -412,14 +422,55 @@ export function PluginsPage() {
   };
 
   const isEmbeddedStage = activeMode === "custom" && (activeView?.kind === "sources" || activeView?.kind === "iframe");
+  const phone = isPhone();
+  const navHidden = pluginsNavCollapsed.value && winW > 760;
+  const plgAvailW = Math.max(0, winW - (phone ? 0 : SHELL_SLIM_W + SHELL_PAD_W));
+  const navW = effectivePaneWidth("pluginsNav", plgAvailW);
+  const stageAvailW = Math.max(0, plgAvailW - (navHidden || winW <= 760 ? 0 : navW));
+  const inspDocked = !phone && winW > 760 && fitsRightColumn(stageAvailW, PLUGIN_INSP_FIT_W, CHAT_MIN_W);
+  const inspOverlay = Boolean(inspectorTarget) && !inspDocked;
+  const inspW = effectivePaneWidth("pluginInspector", stageAvailW, inspOverlay);
+  const expandNavBtn = navHidden ? (
+    <button
+      type="button"
+      class="nx-icon-btn nx-plg-nav-toggle"
+      data-act="expand-plugins-nav"
+      title={t("展开插件目录")}
+      aria-label={t("展开插件目录")}
+      onClick={() => setPluginsNavCollapsed(false)}
+    >
+      <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
+    </button>
+  ) : null;
 
   return (
-    <main class="nx-plg" aria-labelledby="nx-plg-title">
-      {/* 左侧目录导航（与设置页 .nx-set-nav 同构，充分利用 56px 图标轨释放出的桌面宽度；窄屏自动折叠为顶部横条） */}
+    <main
+      ref={plgRef}
+      class="nx-plg"
+      style={`--nx-plg-nav-w:${navW}px;--nx-plg-insp-w:${inspW}px`}
+      data-nav-collapsed={pluginsNavCollapsed.value ? "true" : undefined}
+      data-nav-snap={navSnap ? "true" : undefined}
+      data-insp-open={inspectorTarget ? "true" : undefined}
+      data-insp-mode={inspectorTarget ? (inspDocked ? "column" : "overlay") : undefined}
+      aria-labelledby="nx-plg-title"
+    >
+      {/* 左侧目录导航（与设置页 .nx-set-nav 同构，支持拖拽调宽与手动收起，窄屏自动折叠为顶部横条） */}
       <nav class="nx-plg-nav" role="tablist" aria-label={t("插件分区")}>
         <div class="nx-plg-nav-brand">
-          <span class="nx-plg-nav-title">{t("插件")}</span>
-          <span class="nx-plg-nav-total mono">{activeCount}/{totalInstalled}</span>
+          <div class="nx-plg-nav-brand-l">
+            <span class="nx-plg-nav-title">{t("插件")}</span>
+            <span class="nx-plg-nav-total mono">{activeCount}/{totalInstalled}</span>
+          </div>
+          <button
+            type="button"
+            class="nx-icon-btn nx-plg-nav-toggle"
+            data-act="collapse-plugins-nav"
+            title={t("收起插件目录")}
+            aria-label={t("收起插件目录")}
+            onClick={() => setPluginsNavCollapsed(true)}
+          >
+            <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
+          </button>
         </div>
 
         <div class="nx-plg-nav-group">
@@ -475,6 +526,21 @@ export function PluginsPage() {
         )}
       </nav>
 
+      {!navHidden && (
+        <SplitHandle
+          pane="pluginsNav"
+          side="left"
+          label={t("调整插件目录宽度")}
+          value={navW}
+          cssVar="--nx-plg-nav-w"
+          targetRef={plgRef}
+          containerWidth={plgAvailW}
+          className="nx-split-hide-760"
+          onSnapCollapse={() => { setNavSnap(false); setPluginsNavCollapsed(true); }}
+          onPreview={(_, snap) => setNavSnap(snap)}
+        />
+      )}
+
       {/* 右侧内容舞台 */}
       <div class="nx-plg-stage" data-mode={activeMode} data-embedded={isEmbeddedStage ? "true" : undefined}>
         {activeMode === "installed" && (
@@ -482,7 +548,10 @@ export function PluginsPage() {
             <div class="nx-plg-sheet">
               <header class="nx-plg-page-head">
                 <div class="nx-plg-page-title">
-                  <h1 id="nx-plg-title">{t("已安装")}</h1>
+                  <div class="nx-plg-page-title-row">
+                    {expandNavBtn}
+                    <h1 id="nx-plg-title">{t("已安装")}</h1>
+                  </div>
                   <p class="nx-plg-summary">
                     <span>{t("{0} 项运行中", activeCount)}</span>
                     {pendingConnectCount > 0 && (
@@ -915,7 +984,10 @@ export function PluginsPage() {
             <div class="nx-plg-sheet">
               <header class="nx-plg-page-head">
                 <div class="nx-plg-page-title">
-                  <h1 id="nx-plg-title">{t("自定义功能")}</h1>
+                  <div class="nx-plg-page-title-row">
+                    {expandNavBtn}
+                    <h1 id="nx-plg-title">{t("自定义功能")}</h1>
+                  </div>
                   <p class="nx-plg-summary">{t("用声明式数据看板或本地 Web 页面组合连接器能力，常用视图可固定到左侧主导航栏")}</p>
                 </div>
                 <div class="nx-plg-page-acts">
@@ -1025,6 +1097,7 @@ export function PluginsPage() {
             <div class="nx-plg-view-shell">
               <header class="nx-plg-view-head">
                 <div class="nx-plg-view-head-l">
+                  {expandNavBtn}
                   <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">
                     <path d={viewIconPath(activeView.icon)} />
                   </svg>
@@ -1060,11 +1133,17 @@ export function PluginsPage() {
                 </div>
               ) : activeView.kind === "iframe" ? (
                 <div class="nx-plg-iframe-wrap">
-                  <iframe
-                    class="nx-plg-iframe"
-                    title={activeView.name}
-                    src={activeView.iframeUrl?.startsWith("/api/plugins/") ? activeView.iframeUrl : (safeUrl(activeView.iframeUrl) || "about:blank")}
-                  />
+                  {isRemoteSession() && !activeView.iframeUrl?.startsWith("/api/plugins/") && isLoopbackUrl(activeView.iframeUrl) ? (
+                    <div class="nx-state" data-remote-loopback-iframe="true">
+                      {t("该嵌入视图指向宿主机本机地址（{0}），在远程客户端上无法直接访问。", activeView.iframeUrl || "")}
+                    </div>
+                  ) : (
+                    <iframe
+                      class="nx-plg-iframe"
+                      title={activeView.name}
+                      src={activeView.iframeUrl?.startsWith("/api/plugins/") ? activeView.iframeUrl : (safeUrl(activeView.iframeUrl) || "about:blank")}
+                    />
+                  )}
                 </div>
               ) : (
                 <div class="nx-plg-scroll">
@@ -1078,9 +1157,23 @@ export function PluginsPage() {
         )}
       </div>
 
+      {inspectorTarget && !phone && (
+        <SplitHandle
+          pane="pluginInspector"
+          side="right"
+          label={t("调整插件详情面板宽度")}
+          value={inspW}
+          cssVar="--nx-plg-insp-w"
+          targetRef={plgRef}
+          containerWidth={stageAvailW}
+          overlay={inspOverlay}
+        />
+      )}
+
       {inspectorTarget && (
         <PluginInspector
           target={inspectorTarget}
+          overlay={inspOverlay}
           appBusy={appBusy}
           pluginBusy={pluginBusy}
           manualAppId={manualAppId}

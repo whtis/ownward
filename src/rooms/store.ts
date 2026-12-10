@@ -80,6 +80,7 @@ export function summarizeRoom(room: Room): RoomSummary {
     maxRejectLoops: room.budget.maxRejectLoops,
     autoShipAfterQa: room.autoShipAfterQa,
     ...(room.archived ? { archived: true } : {}),
+    ...(room.archivedAt ? { archivedAt: room.archivedAt } : {}),
     updatedAt: room.updatedAt,
     createdAt: room.createdAt,
     ...(room.summary ? { summary: room.summary } : {}),
@@ -149,12 +150,17 @@ export function getRoom(roomId: string, dataRoot = DATA): Room | null {
   }
 }
 
-export function updateRoom(roomId: string, mutate: (room: Room) => void, dataRoot = DATA): Room {
+export function updateRoom(
+  roomId: string,
+  mutate: (room: Room) => void,
+  dataRoot = DATA,
+  opts: { preserveUpdatedAt?: boolean } = {},
+): Room {
   const cur = getRoom(roomId, dataRoot);
   if (!cur) throw new Error(`找不到协作室: ${roomId}`);
   const next = structuredClone(cur);
   mutate(next);
-  next.updatedAt = new Date().toISOString();
+  if (!opts.preserveUpdatedAt) next.updatedAt = new Date().toISOString();
   return saveRoom(next, dataRoot);
 }
 
@@ -207,6 +213,22 @@ export function hiddenRoomTaskIds(dataRoot = DATA, roomsEnabled?: boolean): Set<
     for (const p of r.participants) {
       if (p.taskId && p.taskId !== r.sourceTaskId) out.add(p.taskId);
     }
+  }
+  return out;
+}
+
+/** 常规列表 / 历史 / 搜索中应被协作室收口的席位任务 id：
+ *  协作室关闭时等同 hiddenRoomTaskIds（保留升级前的 sourceTaskId）；
+ *  协作室开启时收口全部活跃及已归档协作室名下的席位任务，避免归档后子任务散落漏出。 */
+export function foldedRoomTaskIds(dataRoot = DATA, roomsEnabled?: boolean): Set<string> {
+  const enabled = roomsEnabled ?? false;
+  if (!enabled) return hiddenRoomTaskIds(dataRoot, false);
+  const out = new Set<string>();
+  for (const r of listRooms({ includeArchived: true, dataRoot })) {
+    for (const p of r.participants) {
+      if (p.taskId) out.add(p.taskId);
+    }
+    if (r.activeTaskId) out.add(r.activeTaskId);
   }
   return out;
 }

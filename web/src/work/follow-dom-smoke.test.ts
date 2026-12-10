@@ -224,3 +224,51 @@ test("memory：有记住的位置时不再被首开 anchor 拉走；没有记住
     render(null, r2);
   } finally { P.scrollIntoView = orig; }
 });
+
+test("移动端触摸拖拽中（touchstart 未结束）：新消息流式增长绝不抢滚回底部", async () => {
+  const root = mount();
+  await show(root, 10);
+  const el = main(root);
+  expect(el.scrollTop).toBe(bottom(el));
+  // 手指按下开始上滑，即使此刻仍在底部附近，只要尚未松手，流式输出新增内容绝不强制拉回底部
+  await act(async () => {
+    el.dispatchEvent(new Event("touchstart", { bubbles: true }));
+    el.scrollTop = bottom(el) - 30;
+    metrics(el).sh = 3400;
+    render(h(View, { n: 11, k: "a" }), root);
+    await flush();
+  });
+  expect(el.scrollTop).toBe(2470); // 原先 bottom=2500，上滑 30px 后保持 2470，没被拽到 2900
+  // 松手且远离底部后，新消息也不再拽回
+  await act(async () => {
+    el.scrollTop = 1800;
+    window.dispatchEvent(new Event("touchend"));
+    metrics(el).sh = 3800;
+    render(h(View, { n: 12, k: "a" }), root);
+    await flush();
+  });
+  expect(el.scrollTop).toBe(1800);
+  render(null, root);
+});
+
+test("移动端软键盘或请求坞收起导致视口变高（clientHeight 变大）：上翻阅读态不会被误判回贴底", async () => {
+  const root = mount();
+  await show(root, 10);
+  const el = main(root);
+  // 模拟移动端软键盘弹出时视口较小（ch=300），用户上翻 120px（离底 > NEAR=80，离开贴底态）
+  metrics(el).sh = 2000;
+  metrics(el).ch = 300;
+  await scrollTo(el, 1580); // gap = 2000 - 1580 - 300 = 120 > 80 => atBottom = false
+  // 软键盘收起：视口高度瞬间增大到 500，浏览器触发 scroll 且新 gap = 2000 - 1580 - 500 = -80（夹到 1500，gap=0）
+  await act(async () => {
+    metrics(el).ch = 500;
+    el.scrollTop = 1500; // 浏览器自动 clamp 到新的 maxScrollTop
+    el.dispatchEvent(new Event("scroll"));
+    await flush();
+  });
+  // 之后后台有新消息进入（sh 增长到 2600）：不能因为刚才高度变化误把人拽回 2100
+  metrics(el).sh = 2600;
+  await show(root, 11);
+  expect(el.scrollTop).toBe(1500);
+  render(null, root);
+});

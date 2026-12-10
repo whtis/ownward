@@ -18,7 +18,7 @@ import { splitEnvelopes } from "./role-context.ts";
 import { DATA, log } from "./util.ts";
 import { askText } from "./work-items.ts";
 
-export const SESSION_INDEX_SCHEMA = 2;
+export const SESSION_INDEX_SCHEMA = 3;
 export type IndexKind = "runner" | "legacy" | "codex";
 export type PendingBrief = { toolName?: string; brief?: string };
 export type SessionIndexRow = {
@@ -88,7 +88,12 @@ export function previewText(role: string, text: string): string | null {
 /** 从一份消息列表推出侧栏要的读数——与原 /api/dev/recent 的 derive() 同口径。末句跳过斜杠命令、信封、系统行，往前找最后一句真话；全是这些就空串。 */
 export function summarizeMessages(messages: readonly DevMsg[]): { msgs: number; userMsgs: number; lastText: string; lastRole: string; lastAt: number } {
   let userMsgs = 0, lastAt = 0;
-  for (const m of messages) { if (m.role === "user") userMsgs++; lastAt = Math.max(lastAt, Date.parse(m.ts || "") || 0); }
+  for (const m of messages) {
+    // 后台自动压缩维护提示（role=system, name=compact）不推进业务 lastAt，避免改乱相对时间或反向冲掉已读态
+    if (m.role === "system" && m.name === "compact") continue;
+    if (m.role === "user") userMsgs++;
+    lastAt = Math.max(lastAt, Date.parse(m.ts || "") || 0);
+  }
   const last = lastPreview([...messages].reverse());
   return { msgs: messages.length, userMsgs, ...last, lastAt };
 }
@@ -138,6 +143,14 @@ export class SessionIndexStore {
 
   get(key: string): SessionIndexRow | null { const row = this.db.query("select * from sessions where key = ?").get(key) as any; return row ? rowOf(this.healPreview(row)) : null; }
   list(): SessionIndexRow[] { return (this.db.query("select * from sessions").all() as any[]).map((r) => rowOf(this.healPreview(r))); }
+  /** 轻量查询各 taskId 的最新活跃时刻（归档联动对账用，不反序列化消息与 pending） */
+  taskLastAts(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const row of this.db.query<{ task_id: string; last_at: number }, []>("select task_id, max(last_at) as last_at from sessions group by task_id").all()) {
+      if (row.task_id) out.set(row.task_id, row.last_at || 0);
+    }
+    return out;
+  }
   /** 一个会话最近 PREVIEW_TAIL_LIMIT 条 user / assistant 消息（新在前），给 lastPreview 挑末句用。
    *  一次 all() 取回，不用 iterate()：bun:sqlite 的 query() 按 SQL 缓存语句，iterate() 半途 return 会让语句停在步进中，
    *  下一次同一语句再 iterate() 或对同表 UPDATE 就报 SQLITE_MISUSE（W8 预发布 /api/dev/recent 500 的根因）。 */
@@ -298,6 +311,20 @@ const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const fileSignature = (file: string): string | null => { try { const st = statSync(file); return `${st.size}:${st.mtimeMs}`; } catch { return null; } };
 const CODEX_ROLLOUT_QUIET_MS = 120_000;   // 正在被 codex 写的 rollout（几十 MB）别每次都整份重解析，等它安静下来
 
+/** 收敛历史 legacy `.session.json` 中因异常退出/中断残留的运行态（V4 已无 legacy 写链，任务已 exited/done 时不可能仍在运行或待审批）。 */
+export function normalizeLegacySessionState(
+  task: { status?: string; exitCode?: number | null; endedAt?: string },
+  raw: { turn?: unknown; pending?: unknown; pendingPerms?: unknown },
+): { turn: string; pending: PendingBrief[] } {
+  const ended = task.status === "exited" || task.status === "done";
+  const rawTurn = typeof raw.turn === "string" ? raw.turn : "";
+  const rawPending = ((raw.pending ?? raw.pendingPerms ?? []) as any[]).map((p) => ({ toolName: p?.toolName, brief: p?.brief }));
+  if (!ended) return { turn: rawTurn, pending: rawPending };
+  const turn = rawTurn === "running" ? "idle" : rawTurn;
+  const clearPending = task.status === "done" || task.exitCode != null || Boolean(task.endedAt) || rawTurn === "running";
+  return { turn, pending: clearPending ? [] : rawPending };
+}
+
 /** 扫一遍所有来源，把变了的会话重新入库。maxAgeMs 内扫过就直接复用上次结果；并发调用合并成一次。 */
 export async function sweepSessionIndex(opts: { dataRoot?: string; maxAgeMs?: number; roots?: string[]; force?: boolean } = {}): Promise<SweepReport> {
   const dataRoot = opts.dataRoot ?? DATA, slot = sweeps.get(dataRoot) ?? {}; sweeps.set(dataRoot, slot);
@@ -365,13 +392,15 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
     if (legacySig !== null) {
       const key = `legacy:${t.id}`;
       seen.add(key);
-      if (!force && known.get(key) === `legacy:${legacySig}`) continue;
+      const legacyIndexSig = `legacy:v2:${legacySig}:${t.status}:${t.exitCode ?? ""}:${t.endedAt ? 1 : 0}`;
+      if (!force && known.get(key) === legacyIndexSig) continue;
       try {
         const s = JSON.parse(readFileSync(legacyFile, "utf8"));
         const messages: DevMsg[] = Array.isArray(s.messages) ? s.messages.filter((m: any) => m && typeof m.text === "string") : [];
         const summary = summarizeMessages(messages);
-        store.upsert({ key, kind: "legacy", sessionId: t.id, taskId: t.id, providerId: t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : t.mode === "pi-bg" ? "pi" : "claude", signature: `legacy:${legacySig}`, source: legacyFile,
-          ...summary, lastAt: s.lastActivityAt || summary.lastAt, turn: s.turn || "", pending: ((s.pending ?? s.pendingPerms ?? []) as any[]).map((p) => ({ toolName: p?.toolName, brief: p?.brief })) }, messages);
+        const normalized = normalizeLegacySessionState(t, s);
+        store.upsert({ key, kind: "legacy", sessionId: t.id, taskId: t.id, providerId: t.mode === "codex-bg" ? "codex" : t.mode === "codebuddy-bg" ? "codebuddy" : t.mode === "agy-bg" ? "agy" : t.mode === "pi-bg" ? "pi" : "claude", signature: legacyIndexSig, source: legacyFile,
+          ...summary, lastAt: s.lastActivityAt || summary.lastAt, turn: normalized.turn, pending: normalized.pending }, messages);
         report.updated++; report.legacy++;
       } catch (error) { report.errors.push(`${key}: ${error instanceof Error ? error.message : error}`); }
       continue;

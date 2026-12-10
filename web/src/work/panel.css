@@ -2,16 +2,15 @@
  * 过程页工具行 mono 12（动词 34px 定宽 600、路径省略、结果右对齐，失败行整行 --danger-soft）；改动页按文件 diffstat + diff 块；任务页读数与操作。
  * 类名沿用 nx-drawer（app.css / work.css 的浮层 / sheet 规则还认它），新东西都带 nx-panel / nx-p 前缀。像素照 Main.dc.html / Work-Approval.dc.html。 */
 
-@media (min-width: 1024px) {
-  .nx-item-wrap[data-drawer="true"][data-panel="true"] { grid-template-columns: minmax(480px, 1fr) minmax(320px, min(384px, 45vw)); }
-}
-.nx-panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; max-width: 50vw; background: var(--surface-1); border-left: 1px solid var(--border-subtle); }
-.nx-panel[data-overlay="true"] { max-width: none; }
+.nx-panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--surface-1); border-left: 1px solid var(--border-subtle); }
+html[data-wp] .nx-panel:not([data-overlay="true"]) { background: transparent; }
 .nx-panel-tabs { flex: none; display: flex; align-items: flex-end; gap: 0; padding: 4px 10px 0; border-bottom: 1px solid var(--border-subtle); }
+.nx-panel > .nx-panel-tabs { height: 48px; min-height: 48px; box-sizing: border-box; padding: 0 10px; align-items: stretch; }
 .nx-ptab {
   position: relative; display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent;
   background: transparent; color: var(--text-secondary); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap;
 }
+.nx-panel > .nx-panel-tabs .nx-ptab { height: 100%; }
 .nx-ptab:hover { color: var(--text-primary); }
 .nx-ptab[aria-selected="true"] { color: var(--text-primary); font-weight: 600; border-bottom-color: var(--text-primary); }
 .nx-ptab:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; border-radius: 4px; }
@@ -19,6 +18,7 @@
 .nx-ptab-trail.nx-err-badge { margin-left: 0; }
 .nx-ptab-trail[data-ok="true"] { color: var(--success); }
 .nx-panel-close { align-self: center; margin-bottom: 2px; }
+.nx-panel > .nx-panel-tabs .nx-panel-close { margin-bottom: 0; }
 .nx-panel-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 
 /* ============ 过程页 ============ */
@@ -29,6 +29,8 @@
 .nx-turn-sep::before, .nx-turn-sep::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
 .nx-turn-sep > span { white-space: nowrap; }
 .nx-turn-sep[data-st="run"] { color: var(--accent); }
+.nx-turn-sep[data-st="bad"] { color: var(--danger); }
+.nx-turn-sep[data-st="warn"] { color: var(--attention-ink); }
 .nx-turn-q { padding: 2px 8px; font-size: 11.5px; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nx-turn-body { display: flex; flex-direction: column; gap: 1px; }
 .nx-plan { margin: 2px 6px; padding: 8px 10px; list-style: none; border-radius: var(--radius-row); background: var(--surface-2); border: 1px solid var(--border-subtle); font-size: 12.5px; display: flex; flex-direction: column; gap: 3px; }
@@ -53,6 +55,12 @@
 .nx-tool[data-err="true"] .nx-tool-main, .nx-tool[data-err="true"] .nx-tool-k, .nx-tool[data-err="true"] .nx-tool-p { color: var(--danger); }
 .nx-tool-group[data-err="true"] > .nx-tool-main .nx-tool-r { color: var(--danger); }
 .nx-tool-group-body { display: flex; flex-direction: column; gap: 1px; padding: 0 0 4px 10px; }
+.nx-tool-fold-gap {
+  display: flex; align-items: center; width: 100%; min-height: 24px; padding: 2px 8px 2px 42px; border: 0; border-radius: var(--radius-control);
+  background: transparent; color: var(--text-tertiary); font: 11px/1.4 var(--font-mono); text-align: left; cursor: pointer;
+}
+.nx-tool-fold-gap:hover { background: var(--surface-hover); color: var(--text-secondary); }
+.nx-tool-fold-gap:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .nx-tool-body {
   margin: 0 8px 6px 42px; max-height: 320px; overflow: auto; padding: 8px 10px; border-radius: var(--radius-control);
   background: var(--surface-2); border: 1px solid var(--border-subtle); font: 12px/1.5 var(--font-mono); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere;

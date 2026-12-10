@@ -1,9 +1,11 @@
 // 笔记 tab（左轨「笔记」）：左边目录（收藏 / 最近打开 / 最近更新 / 全部 + 名字过滤与全文搜索），
 // 右边一篇笔记（居中白底纸页阅读 / 编辑，自动保存，冲突横幅，大纲，反向链接）。状态与动作在 store.ts，纯函数在 model.ts。
 // 深链：?tab=notes&path=<vault 相对路径>（route.ts 的 path）。窄屏（<760px）目录与编辑器只显示一个。
-import type { JSX } from "preact";
+import type { JSX, RefObject } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
+import { SplitHandle } from "../layout/SplitHandle.tsx";
+import { effectivePaneWidth } from "../state/panes.ts";
 import { ListSkeleton } from "../skeleton.tsx";
 import { route } from "../router.ts";
 import { daemonState } from "../state.ts";
@@ -502,25 +504,28 @@ function Editor() {
   );
 }
 
-export function NotesPage() {
+export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
   const [form, setForm] = useState<"" | "new" | "quick">("");
   const [q, setQ] = useState(query.value);
   const r = route.value, root = String(daemonState.value?.vaultRoot || "");
 
   const booted = useRef(false);
+  const wrapRef = useRef<HTMLElement>(null);
+  const notesW = effectivePaneWidth("notes");
   useEffect(() => { void Promise.all([loadList(), loadPrefs()]); }, []);
   useEffect(() => {
     if (booted.current || !root || !listLoaded.value) return;
+    if (r.libraryTab === "shares") return;
     booted.current = true;
     const target = r.path || r.item;
     if (target) openFromRoute(target);
     else if (!sel.value && !opening.value && prefs.value.recent[0]) void openNote(prefs.value.recent[0].path, { quiet: true, replace: true });
-  }, [root, listLoaded.value]);
+  }, [root, listLoaded.value, r.libraryTab]);
   useEffect(() => {
-    if (!booted.current) return;
+    if (!booted.current || r.libraryTab === "shares") return;
     const target = r.path || r.item;
     if (target) openFromRoute(target);
-  }, [r.path, r.item]);
+  }, [r.path, r.item, r.libraryTab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -544,11 +549,11 @@ export function NotesPage() {
     };
   }, []);
 
-  return (
-    <main class="nx-main nx-notes" data-mobile-view={sel.value ? mobileView.value : "list"} aria-label={t("笔记")}>
+  const body = (
+    <>
       <aside class="nt-side">
         <div class="nt-side-head">
-          <h1>{t("笔记")}</h1>
+          {embedded ? <span class="nt-side-sub">{t("笔记目录")}</span> : <h1>{t("笔记")}</h1>}
           <div class="nt-side-acts">
             <button type="button" class="nx-btn sm ghost" data-on={form === "quick" ? "true" : undefined} title={t("记一条到今天的 Ownward 流水（不进日报）")} onClick={() => setForm(form === "quick" ? "" : "quick")}>{t("随手记")}</button>
             <button type="button" class="nx-btn sm" data-on={form === "new" ? "true" : undefined} onClick={() => setForm(form === "new" ? "" : "new")}>{t("新建")}</button>
@@ -558,30 +563,54 @@ export function NotesPage() {
           </div>
         </div>
         {form && <SideForm key={form} kind={form} onDone={() => setForm("")} />}
-        <label class="nt-search-box">
-          <Ic d={IC_SEARCH} size={14} cls="nt-search-ic" />
-          <input class="nx-search nt-q" type="search" value={q} placeholder={t("搜索笔记名或正文")} aria-label={t("搜索笔记")} spellcheck={false} autocomplete="off" enterkeyhint="search"
-            onInput={(e) => { const v = (e.target as HTMLInputElement).value; setQ(v); if (!(e as InputEvent).isComposing) setQuery(v); }}
-            onCompositionEnd={(e) => setQuery((e.target as HTMLInputElement).value)}
-            onKeyDown={(e) => {
-              if (e.isComposing) return;
-              if (e.key === "Escape" && q) { e.preventDefault(); setQ(""); setQuery(""); }
-              else if (e.key === "Enter") {
-                e.preventDefault();
-                const first = nameMatches(files.value, query.value)[0] || search.value?.hits[0];
-                if (first) void openNote(first.path, { reveal: query.value.split(/\s+/)[0] || "" });
-              }
-            }} />
-          {q && (
-            <button type="button" class="nt-search-clear" aria-label={t("清空搜索")} onClick={() => { setQ(""); setQuery(""); }}>×</button>
-          )}
-        </label>
+        {!embedded && (
+          <label class="nt-search-box">
+            <Ic d={IC_SEARCH} size={14} cls="nt-search-ic" />
+            <input class="nx-search nt-q" type="search" value={q} placeholder={t("搜索笔记名或正文")} aria-label={t("搜索笔记")} spellcheck={false} autocomplete="off" enterkeyhint="search"
+              onInput={(e) => { const v = (e.target as HTMLInputElement).value; setQ(v); if (!(e as InputEvent).isComposing) setQuery(v); }}
+              onCompositionEnd={(e) => setQuery((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.isComposing) return;
+                if (e.key === "Escape" && q) { e.preventDefault(); setQ(""); setQuery(""); }
+                else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const first = nameMatches(files.value, query.value)[0] || search.value?.hits[0];
+                  if (first) void openNote(first.path, { reveal: query.value.split(/\s+/)[0] || "" });
+                }
+              }} />
+            {q && (
+              <button type="button" class="nt-search-clear" aria-label={t("清空搜索")} onClick={() => { setQ(""); setQuery(""); }}>×</button>
+            )}
+          </label>
+        )}
         <div class="nt-tree"><Side /></div>
       </aside>
+      <SplitHandle
+        pane="notes"
+        side="left"
+        label={t("调整笔记目录宽度")}
+        value={notesW}
+        cssVar="--nx-notes-side-w"
+        targetRef={wrapRef}
+        className="nx-split-hide-760"
+      />
       <section class="nt-main">
         {sel.value ? <Editor key={sel.value} />
           : <div class="nx-state" data-state={opening.value ? "loading" : undefined}>{opening.value ? t("正在打开…") : t("选一篇笔记，或点「新建」")}</div>}
       </section>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <div ref={wrapRef as RefObject<HTMLDivElement>} class="nx-notes lib-notes-pane" style={`--nx-notes-side-w:${notesW}px`} data-mobile-view={sel.value ? mobileView.value : "list"}>
+        {body}
+      </div>
+    );
+  }
+  return (
+    <main ref={wrapRef} class="nx-main nx-notes" style={`--nx-notes-side-w:${notesW}px`} data-mobile-view={sel.value ? mobileView.value : "list"} aria-label={t("笔记")}>
+      {body}
     </main>
   );
 }

@@ -52,13 +52,14 @@ function appLinksOn(): boolean { return cfg.notify?.appLinks !== false; }
 
 /** 审批 / 提问卡的「在 App 打开」：单独一行放在回调按钮下面——提问卡已经是 4 个选项 + 跳过，
  *  再挤进同一行会把选项按钮压得更窄，回调按钮才是这张卡的主操作 */
-function decisionAppRow(taskId: string, requestId: string, reminder = false): object[] {
+function decisionAppRow(taskId: string, requestId: string, reminder = false, itemId?: string): object[] {
   if (!appLinksOn()) return [];
-  // 等了 10 分钟的提醒卡（DESIGN.md §9.8）：深链指向那件事 ownward://item/<taskId>——坞就在那件事页底部
+  // 等了 10 分钟的提醒卡（DESIGN.md §9.8）或非普通任务目标（主助手事卡 / 协作室）：深链指向目标 item
+  if (itemId && itemId !== taskId) return [urlButton("在 App 打开", appLink("item", itemId))];
   return [urlButton("在 App 打开", reminder ? appLink("item", taskId) : appLink("decision", `${taskId}:${requestId}`))];
 }
-/** reminder：pending 超过 10 分钟还没通知到手机时补发的那一张——标题写明在等多久了 */
-export interface DecisionCardOpts { reminder?: boolean }
+/** reminder：pending 超过 10 分钟还没通知到手机时补发的那一张——标题写明在等多久了；itemId 可覆盖深链目标（如 room:<id> 或 as:<threadId>） */
+export interface DecisionCardOpts { reminder?: boolean; itemId?: string }
 const remindTitle = (title: string, o?: DecisionCardOpts) => o?.reminder ? `⏰ 还在等你 · ${title.replace(/^\S+\s/, "")}` : title;
 
 // ---- 发卡（各决策点调用）----
@@ -71,7 +72,7 @@ export function buildPermCard(taskId: string, requestId: string, brief: string, 
   return card(remindTitle("🔐 等待审批", opts), "orange", `任务 \`${taskId}\`\n${brief}${why ? `\n**为什么问你**：${why}` : ""}`, [
     button("批准", { t: "perm", taskId, requestId, allow: true }, "primary"),
     button("拒绝", { t: "perm", taskId, requestId, allow: false }, "danger"),
-  ], decisionAppRow(taskId, requestId, !!opts?.reminder));
+  ], decisionAppRow(taskId, requestId, !!opts?.reminder, opts?.itemId));
 }
 
 /** 任务提问卡（AskUserQuestion，选项各一个按钮 + 跳过） */
@@ -81,7 +82,7 @@ export function sendQuestionCard(taskId: string, requestId: string, question: st
 export function buildQuestionCard(taskId: string, requestId: string, question: string, options: string[], opts?: DecisionCardOpts) {
   const btns = options.slice(0, 4).map((o) => button(o, { t: "perm", taskId, requestId, answer: o }));
   btns.push(button("跳过", { t: "perm", taskId, requestId, answer: "" }));
-  return card(remindTitle("❓ 任务提问", opts), "blue", question, btns, decisionAppRow(taskId, requestId, !!opts?.reminder));
+  return card(remindTitle("❓ 任务提问", opts), "blue", question, btns, decisionAppRow(taskId, requestId, !!opts?.reminder, opts?.itemId));
 }
 
 /** 拍板提醒卡（kind = signoff，等了 10 分钟还没通知到手机）：拍板是人工门，卡上不放回调按钮，只放去那件事的链接——
@@ -90,8 +91,9 @@ export function sendSignoffCard(taskId: string, brief: string, reason: string, o
   return sendCardResult(buildSignoffCard(taskId, brief, reason, options, opts));
 }
 export function buildSignoffCard(taskId: string, brief: string, reason: string, options: string[], opts?: DecisionCardOpts) {
+  const targetId = opts?.itemId || taskId;
   const body = `任务 \`${taskId}\`\n**${brief}**${reason ? `\n为什么问你：${reason}` : ""}${options.length ? `\n选项：${options.join(" / ")}` : ""}`;
-  const btns = [urlButton("打开工作台", workbenchUrl(`/?item=${encodeURIComponent(taskId)}`), "primary"), ...(appLinksOn() ? [urlButton("在 App 打开", appLink("item", taskId))] : [])];
+  const btns = [urlButton("打开工作台", workbenchUrl(`/?tab=work&item=${encodeURIComponent(targetId)}`), "primary"), ...(appLinksOn() ? [urlButton("在 App 打开", appLink("item", targetId))] : [])];
   return card(remindTitle("🗳 等你拍板", opts), "orange", body, btns);
 }
 

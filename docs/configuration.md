@@ -19,7 +19,7 @@
 | `notify.lark` / `notify.larkUserId` | `false` / `""` | 飞书 DM 兜底通知（人不在电脑前）；larkUserId 是自己的 open_id（`ou_` 开头）|
 | `notify.suppressWhenActive` | `true` | 工作台窗口正聚焦时不推横幅/飞书（人就在看 feed）；客户端每 30s 上报一次聚焦态 |
 | `notify.cooldownMin` | `30` | 同一件事（同 key）的推送冷却，防多轮接力任务反复播报 |
-| `notify.workbenchUrl` | `""` | 飞书卡片按钮里的工作台地址（手机点得开的外网/内网地址）；留空用 `http://localhost:<port>` |
+| `notify.workbenchUrl` | `""` | 飞书卡片按钮里的工作台地址，留空用 `http://localhost:<port>`。经反代从公网授权 IBKR 时，填浏览器使用的 HTTPS 根地址（含非默认端口），反代须保留该 Host。 |
 | `notify.appLinks` | `true` | 飞书卡片上加「在 App 打开」按钮（`ownward://` 深链，格式见 `src/app-links.ts`）：审批 / 提问卡单独一行放在回调按钮下面，通知卡紧跟在指向某件事或今日页的工作台按钮后面；没装移动端 App 时关掉（桌面点了没反应）|
 
 > **通知分级**（`src/notify-policy.ts`）：`act` = 需要你决定或动手 → 飞书卡片（标题说事 + 上下文行 + 可点按钮）；
@@ -53,7 +53,7 @@
 | `approval.precheck` | 关 / `codex` / `45` | Codex 预审：`{enabled, engine, timeoutSec}`，请求到人之前先让 Codex 判一次风险，结果进坞的「为什么问你」。引擎目前只认 `codex`，超时 1–600 秒 |
 | `approval.mobileQuickAllow` | `true` | 手机胶囊「允许一次」：只对策略判「问」且非高危（`rememberLimit = any`）的请求开放；`false` 时胶囊只给「看」。网页端 `capsuleFor()`（`web/src/work/list-model.ts`）读 `/api/state.approval` |
 | `approval.oneAtATime` | `true` | 请求坞同一件事同时只显示一个待处理请求，其余排队；`false` 时同一件事的请求一起列出 |
-| `share` | `~/.ownward/share` / `link` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，按可见性生成不可猜测的高熵链接——免登为 `https://<workbenchUrl>/share/link/<token>`，需令牌为 `https://<workbenchUrl>/share/auth/<token>`（向下兼容既有旧链接 `/share/<token>` 及其子路径）；严格按记录真实 `visibility` 鉴权（`auth` 分享即使手工拼成 `/share/link/<token>` 也强制返回 401 受限提示，鉴权通过后或 `link` 误拼 `/share/auth/` 时 302 规范化跳转）；目录型静态站点自动补末尾斜杠重定向并保留无 `allow-same-origin` 的沙箱 CSP 隔离同源 Cookie；`defaultVisibility` 可选 `link`（免登）或 `auth`（需令牌）；`defaultExpireDays` 为 0 表示永久，支持 `GET /api/shares` 查询与工作台 `DELETE /api/shares/:token` 手动撤销 |
+| `share` | `~/.ownward/share` / `passcode` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，与 Ownward 主 Token 彻底解耦，提供三档权限——凭码访问 `https://<workbenchUrl>/share/code/<token>`（默认，自动生成 6 位去歧义码、单页 `HttpOnly` 签名 Cookie 与 `IP + token` 退避限速）、持链免登 `/share/link/<token>`、私密仅本人 `/share/private/<token>`（向下兼容历史 `/share/auth/<token>`、`/share/<token>` 与 `visibility="auth"`，fail-closed 自动映射为 `private`）；严格保留无 `allow-same-origin` 的沙箱 CSP 与 SVG 禁脚本策略，目录型分享通过短期签名子资源前缀完整加载独立 CSS/JS/图片；支持传 `share_id` 原子原地更新（复用原 URL、权限、访问码与访客 Cookie，每个分享最多保留最近 3 版历史快照并支持 `POST /api/shares/:id/rollback` 一键回滚）；`defaultExpireDays` 为 0 表示永久有效（`expiresAt: null`，免受 30 天自动清理），并支持工作台「资料库 → 分享」（含同来源重复分组与显式确认清理旧版）及 `GET/PATCH/DELETE /api/shares`、`POST /api/shares/batch-delete`、`own shares` 全生命周期管理 |
 | `gitHygiene` | 开 / 每日 `23:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；按状态指纹去重冷却（默认 3 天），含 P1 时自动生成 Share HTML 清单并经飞书卡片（`quietExempt` 不受 23:00 静默时段误吞）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
 | `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
@@ -161,30 +161,37 @@ GitHub 的 `connectors.github`（兼容未配置 canonical 时的 `sources.githu
 memory 目录 LLM 只能写 `_candidates/` 候选，正式记忆由人合并——不要绕过这个门。
 项目决策有一个例外：自己开发记录里来的直接记入 decisions.md，可撤销（见 [AGENTS.md](../AGENTS.md) 红线第 4 条）。
 
-## Skill 提升（项目级 → 全局）
+## Skill 跨引擎同步
 
-`own skills adopt <skill目录> [--only claude,codex,codebuddy] [--keep-source|--link-source]` 只登记意向
-（数据根下 `skills/adopt-requests.json`，同一目录再登记是原地更新），不改文件系统。设置页 → Skills 顶部出现「待批准的提升请求」，
-点「审阅并批准」才现场扫描（请求所在项目临时并入扫描根，须在 `architecture.allowedRoots` 内）、生成 adopt 方案、
-走原有的浏览器会话 + 本机在场审批与事务：内容进 `~/.ownward/skills/managed/<uuid>`，各引擎用户目录建链接。
-被 git 跟踪的 skill 默认 `keepSource`（仓库原件不动，免得把指向本机的软链提交上去），否则原件换成受管链接。
-存意向而不存计划：计划绑定可写根指纹、10 分钟过期，CLI 下单与人去点之间隔多久都不该失效。
-`own skills requests` 列出待批准项，最后一行 `去批准 <url>`（`~/.local/bin/skill-promote` 用 awk 取第二列，别改格式）；`own skills dismiss <id>` 撤回。
+V4 极简 Skill 同步服务将受管目录 `~/.ownward/skills/<name>` 与 `claude` / `codex` / `agents` 的用户 Skill 目录做符号链接同步：
+
+```bash
+own skills list                  # 列出本地及受管 Skills 与同步状态
+own skills sync <name>           # 纳管并同步软链到各引擎目录
+own skills unlink <name>         # 解除同步链接
+```
 
 ## 排班与定时职责（Shift）
 
-V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at` / `dates`，持久化在 `data/shifts.json`，最近 30 条运行记录，连续失败 5 次自动暂停），旧 `role-automations` 与 `routines` 子系统已统一收口到 Shift。
+V4 统一使用 Shift 排班调度器（`src/shift/`，支持 `cron` / `every` / `at` / `dates`，持久化在 `data/shifts.json`，最近 30 条运行记录，连续失败 5 次自动暂停），旧 `role-automations` 与 `routines` 子系统已统一收口到 Shift。支持 Web 界面、MCP 工具（`shift_*`）及 `own shift <list|run|history|enable|disable>` 轻量运维。
 
 ## 运维
 
 > 版本线：历史版本分别冻结在 tag `v1-final`、`v2-final`、`v3-final`；当前唯一研发与生产主干是 **`master`**（架构见 `ARCHITECTURE.md`）。macOS 常驻服务使用 `ai.ownward.v4.runner` 与 `ai.ownward.v4.daemon`。
 
 ```bash
-bin/own status / logs / tasks         # 状态 / 日志尾部 / 任务列表
+own status / doctor                   # 服务、Runner、生效引擎、CLI 与连接器诊断
+own logs [-n 100] [-f] [--runner]     # 查看或跟踪 daemon / Runner 日志
+own ask "<一句话>" [--wait]           # 向主助手发消息（可选阻塞等待回复）
+own work <目录> "<任务>" [--bg] [--engine agy|claude|codex] [--model <m>] [--effort <e>] [--role <id>]
+own tasks [--running] [--role <id>]   # 列出任务（详情/追问/中断用 own task show|send|stop <id>）
+own roles [--all]                     # 列出角色与绑定目录
+own engine [show|set <p>|reset]       # 查看或热切换全局活跃引擎
+own shift <list|run|history|enable|disable>  # Shift 定时排班轻量管理
+own shares <list|publish|update|rollback|visibility|reset-code|delete>  # 分享全生命周期管理
 own stage --ship --ref <分支>         # 默认自动发布：合入 ../dev → verify.sh → 4519 预发布 + Chrome 冒烟 → 自动 promote 上生产
 own stage --ref <分支>                # 仅预发布留守 4519 供人工点检（随后 own stage promote 上生产，own stage stop 停止）
 own stage status                      # 查看生产 master、dev 待发布队列、互斥锁与 4519 运行状态
-bin/own skills adopt <项目>/.claude/skills/<名>   # 登记「提成全局」请求 → 设置页 Skills 顶部审阅批准（requests / dismiss <id>）
 bash install.sh                       # 仅改配置或手工重装时用：bun install + build:web + 配对重启 Runner 与 daemon
 ./verify.sh                           # 验证门：build + tsc + 单测 + daemon 冒烟 + API 探活 + web 资产
 tail -f data/logs/daemon-v4.log       # V4 daemon 实时日志（runner 日志为 data/logs/runner-v4.log）
@@ -199,17 +206,20 @@ GitHub 侧是 repo secrets `ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD 
 若本机已安装的 `ai.ownward.v4.daemon.plist` 指向另一源码目录（例如在隔离 worktree 误跑 `install.sh`），脚本会默认拒绝覆盖（显式迁移源码目录需传 `OWNWARD_ALLOW_SWITCH_SOURCE=1`）。
 
 - 状态与队列都在 `data/`（gitignored，或通过 `OWNWARD_DATA_ROOT` 指向外部数据根）：`state.json`、`queue.jsonl`、`events/`、`tasks/`、`runner/`
-- 自演进：`own evolve "<需求>"` 派 agent 在隔离 worktree 改 Ownward 自己 → verify → 人工审阅后上线
+- 详细 CLI 用法随时可运行 `own --help` 或 `own help <子命令>` 查看。
 
-预发布通过后，`promote` 会等待生产 Runner 空闲。若由生产 Runner 或生产 daemon 进程树内直接发起，系统把升级移交给独立的 `ai.ownward.staging.promote` launchd 任务，避免等待自身退出或被 `bootout` 误杀。工作台交付卡触发的 `stage` / `stage --ship` 在 macOS 上会通过独立 `ai.ownward.delivery.*` launchd 一次性任务执行，退出码原子落盘并由重启后的 daemon 自动回写状态与协作室时间线。安装完成后自动停止 `:4519`。
+预发布通过后，`promote` 会按**双构建指纹**决定是否需要重启 Runner：
+- `runnerBuildIdentity` 仅覆盖 `src/runner/entry.ts` 的真实静态依赖闭包 + `providers` 配置段；`daemonBuildIdentity` 覆盖全仓 `src/` + `web/`；`macosBuildIdentity` 覆盖 `clients/macos/` + 版本号。
+- 若线上 Runner 构建指纹未变（绝大多数 Web / daemon / assistant / 移动端 / 业务逻辑改动），`promote` 与 `install.sh` **跳过 Runner 排空与重启**，在数秒内直接热切 daemon/Web（且 macOS 源码未变时跳过 `Ownward.app` 重编），正在运行的长任务完全零中断。
+- 若 Runner/Provider 代码确有变动且当前 Runner 忙碌或属于进程树自调用，系统**立即释放预发布锁**并把目标提交登记到 `$DEV/data/staging/rollout.json`，移交单例 `ai.ownward.staging.promote` 后台生效器（绝不 `bootout` 踩踏运行中的升级，并在最终生效后把并车等待的所有历史日志统一收敛为 `INSTALL_EXIT 0`）。
 
 ## 多分支并发发布
 
-当同时并行推进多个特性或修复时，遵循「**开发期多 worktree 完全隔离 + 预发布期单通道自动排队**」策略：
+当同时并行推进多个特性或修复时，遵循「**开发期多 worktree 隔离 + 工作台持久化合车列车（Batch Merge Train）+ 合入与生产切换解耦**」策略：
 
 1. **开发期互不干扰**：每个 feature 独占一个 worktree 与分支（`feat/a`、`feat/b`），各自跑单测与 `./verify.sh`（随机临时端口，零端口冲突）。
-2. **并发提交自动排队（互斥锁）**：多个 Agent 同时调用 `own stage --ship --ref ...` 时，`$DEV/data/staging/.stage.lock` 会自动让后到者排队等待（最长 15 分钟，死进程锁自动回收），不会互相踩踏 `../dev` 或 `:4519`。
-3. **并行分支免手工 Rebase 自动合流**：若 `feat/a` 先通过 `--ship` 合入了 `master`，排在后面的 `feat/b` 醒来时，`stage.sh` 检测到 `dev` 无未发布残留，会自动把 `dev` 对齐到最新 `master` 再合并 `feat/b` 做联合验证并快进上线；只有两分支改了同一处产生真实代码冲突时才中断提示 `git rebase master`。
+2. **工作台批量合车队列（无 900s 抢锁超时）**：在桌面/手机端连续点击多个交付卡的「预发布并上线」时，所有分支写入持久化队列 `data/rooms/release-queue.json`，由每仓库唯一的独立 launchd worker（`ai.ownward.delivery.train-<repoHash>`）成批拉齐最新 `master` 合并验证——整班车**只跑 1 次** `verify.sh` + `:4519` + Chrome 冒烟；遇到单个分支代码冲突或语义测试失败时自动隔离/二分定位坏分支，好分支照常上线。
+3. **CLI 互斥锁与自动合流**：CLI 直接调用 `own stage --ship --ref ...` 时，`$DEV/data/staging/.stage.lock` 与合车器互斥协调（默认等待 30 分钟，死进程锁自动回收），并行分支无冲突时免手工 rebase 自动合入最新 `master` 验证上线。
 4. **集成列车 vs 独立快车道（`--reset`）**：
-   - **集成列车（默认）**：若 `feat/a` 跑了 `own stage --ref feat/a` 停在 `:4519` 等待人工审阅，此时 `feat/b` 跑 `own stage --ref feat/b` 会叠加合入 `dev` 一起预览验证，`promote` 时一并上线。
+   - **仅放预发布（preview）**：`stage` 预览任务不会混入 `stage-ship` 批次被顺带发生产。
    - **独立紧急快车道（`--reset`）**：若 `feat/a` 还在预发布打磨暂不上线，而紧急修复 `fix/urgent` 需要单独先发生产，执行 `own stage --ship --reset --ref fix/urgent`——`--reset` 会将 `dev` 重置回最新生产 `master` 仅验证并发布 `fix/urgent`，原 `feat/a` 分支毫发无损，稍后重跑 `own stage --ref feat/a` 即可。

@@ -55,7 +55,7 @@ fun TopicCard(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
-    val masterName = masterCard?.who?.roleName?.takeIf { it.isNotEmpty() } ?: tr("操盘角色", "Lead role")
+    val masterName = masterCard?.who?.roleName?.takeIf { it.isNotEmpty() } ?: tr("统筹角色", "Lead role")
     val workerDigest = if (topic.workerTaskIds.isEmpty()) {
         when (topic.status) {
             "verifying" -> tr("$masterName 核验中", "$masterName verifying")

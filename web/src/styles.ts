@@ -21,6 +21,7 @@ import "./palette/palette.css";
 import "./notify/notify.css";
 import "./sources/sources.css";
 import "./notes/notes.css";
+import "./library/library.css";
 import "./pr/pr.css";
 import "./roles/roles.css";
 
@@ -28,4 +29,5 @@ import "./role-workspace/workspace.css";
 import "./assistant/assistant-today.css";
 import "./plugins/plugins.css";
 import "./rooms/rooms.css";
+import "./layout/split.css";
 import "./v4-polish.css";

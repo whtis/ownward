@@ -36,13 +36,82 @@ function listLine(s: string) {
   return m ? { indent: m[1].replace(/\t/g, "  ").length, ordered: /^\d/.test(m[2]), start: parseInt(m[2], 10) || 1, body: m[3] } : null;
 }
 
-/** 拆出服务端给带图用户消息前置的「📎×N」标记，让界面单独渲染附件元信息行并与正文留出层次间距 */
-const ATTACH_PREFIX_RE = /^📎\s*×\s*(\d+)(?:[ \t]+|\r?\n|$)/;
-export function splitUserText(raw: unknown): { attachments: number; body: string } {
-  const s = String(raw ?? "");
-  const m = ATTACH_PREFIX_RE.exec(s);
-  if (!m) return { attachments: 0, body: s };
-  return { attachments: Number(m[1]) || 0, body: s.slice(m[0].length).replace(/^(?:[ \t]*\r?\n)+/, "") };
+export type UserFileKind = "doc" | "sheet" | "slide" | "code" | "archive" | "image" | "media" | "file";
+export type UserFileAttachment = { path: string; name: string; size: string; ext: string; kind: UserFileKind };
+
+const EXT_KIND: Record<string, UserFileKind> = {
+  pdf: "doc", doc: "doc", docx: "doc", rtf: "doc", pages: "doc", txt: "doc", md: "doc", markdown: "doc",
+  xls: "sheet", xlsx: "sheet", csv: "sheet", tsv: "sheet", numbers: "sheet",
+  ppt: "slide", pptx: "slide", key: "slide",
+  ts: "code", tsx: "code", js: "code", jsx: "code", mjs: "code", cjs: "code",
+  py: "code", rb: "code", go: "code", rs: "code", swift: "code", kt: "code", java: "code",
+  c: "code", cpp: "code", h: "code", hpp: "code", cs: "code", sh: "code", bash: "code", zsh: "code",
+  sql: "code", html: "code", css: "code", scss: "code", xml: "code", yaml: "code", yml: "code",
+  toml: "code", json: "code", jsonl: "code", ini: "code", conf: "code", env: "code", log: "code", diff: "code", patch: "code",
+  zip: "archive", tar: "archive", gz: "archive", tgz: "archive", bz2: "archive", xz: "archive", "7z": "archive", rar: "archive", dmg: "archive",
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", heic: "image", heif: "image", bmp: "image", ico: "image", tiff: "image", avif: "image",
+  mp3: "media", wav: "media", m4a: "media", flac: "media", aac: "media", ogg: "media", mp4: "media", mov: "media", mkv: "media", webm: "media", avi: "media",
+};
+
+/** 从文件名提取简短格式标识与图标分类（无扩展名或过长后缀归入通用 file） */
+export function fileMeta(name: string): { ext: string; kind: UserFileKind } {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return { ext: "", kind: "file" };
+  const raw = name.slice(dot + 1);
+  if (!/^[A-Za-z0-9]{1,8}$/.test(raw)) return { ext: "", kind: "file" };
+  const lower = raw.toLowerCase();
+  return { ext: raw.toUpperCase(), kind: EXT_KIND[lower] ?? "file" };
+}
+
+/** 拆出服务端给带图用户消息前置的「📎×N」标记与末尾由 session-uploads.uploadTrailer 拼接的「[附件]」清单 */
+const ATTACH_PREFIX_RE = /^📎[ \t]*×[ \t]*(\d+)(?:[ \t]+|\r?\n|$)/;
+const FILE_HEADER_RE = /^\[附件\][ \t]*$/;
+const FILE_ITEM_RE = /^- (\/(?:[^\n/]+\/)+[^\n/]+|[A-Za-z]:\\(?:[^\n\\]+\\)+[^\n\\]+) \((\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\)$/i;
+
+export function splitUserText(raw: unknown): { attachments: number; body: string; files: UserFileAttachment[] } {
+  const orig = String(raw ?? "");
+  let attachments = 0;
+  let rest = orig;
+  const pm = ATTACH_PREFIX_RE.exec(rest);
+  if (pm) {
+    attachments = Number(pm[1]) || 0;
+    rest = rest.slice(pm[0].length).replace(/^(?:[ \t]*\r?\n)+/, "");
+  }
+
+  const norm = rest.replace(/\r\n?/g, "\n");
+  const lines = norm.split("\n");
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end]!.trim()) end--;
+  if (end < 1) return { attachments, body: rest, files: [] };
+
+  const files: UserFileAttachment[] = [];
+  let i = end;
+  while (i >= 0) {
+    const fm = FILE_ITEM_RE.exec(lines[i]!);
+    if (!fm) break;
+    const path = fm[1]!;
+    const name = path.split(/[\\/]/).pop()?.trim() || "";
+    if (!name || name === "." || name === "..") return { attachments, body: rest, files: [] };
+    const { ext, kind } = fileMeta(name);
+    files.push({ path, name, size: `${fm[2]} ${fm[3]!.toUpperCase()}`, ext, kind });
+    i--;
+  }
+  if (!files.length || i < 0 || !FILE_HEADER_RE.test(lines[i]!)) return { attachments, body: rest, files: [] };
+
+  const before = lines.slice(0, i);
+  const hasBefore = before.some((l) => l.trim().length > 0);
+  if (hasBefore) {
+    if (lines[i - 1]!.trim().length > 0) return { attachments, body: rest, files: [] };
+    let fences = 0;
+    for (const l of before) if (/^\s*```/.test(l)) fences++;
+    if (fences % 2 === 1) return { attachments, body: rest, files: [] };
+  }
+
+  files.reverse();
+  let bodyEnd = before.length - 1;
+  while (bodyEnd >= 0 && !before[bodyEnd]!.trim()) bodyEnd--;
+  const body = bodyEnd >= 0 ? before.slice(0, bodyEnd + 1).join("\n") : "";
+  return { attachments, body, files };
 }
 
 /** 覆盖：粗斜体、行内代码、链接、围栏代码块（没闭合就吃到结尾——流式输出常见半截块）、表格、有序/无序及嵌套列表、标题、分隔线、引用 */
@@ -106,11 +175,7 @@ export function mdHtml(src: unknown): string {
   return `<div class="md">${out.join("")}</div>`;
 }
 
-/** 外部可控 URL 只放行 http(s)（同 旧 web/app.js safeUrl） */
-export function safeUrl(u: unknown): string {
-  const s = String(u || "").trim();
-  return /^https?:\/\//i.test(s) ? s : "";
-}
+export { safeUrl } from "../safe-url.ts";
 
 /** 会话图片只能来自 daemon 自己的两个只读图片仓（同 旧 web/image-viewer.js safeTaskImageUrl） */
 export function safeTaskImageUrl(value: unknown): string {

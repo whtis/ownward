@@ -13,7 +13,7 @@ import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { notify } from "./notify.ts";
 import { isWithin } from "./path-within.ts";
 import { listRoles, type Role } from "./roles.ts";
-import { publishShare, shareVisibilityLabel, type ShareVisibility } from "./share.ts";
+import { normalizeShareVisibility, publishShare, shareVisibilityLabel, type ShareVisibility } from "./share.ts";
 import { cfg, DATA, ensureDir, expandHome, fmt, log, run, TZ, workbenchUrl } from "./util.ts";
 import { listWorktrees, worktreeRoot, type WorktreeEntry } from "./worktrees.ts";
 
@@ -106,7 +106,7 @@ export interface GitHygieneDeps {
   tasks?: () => WorkTask[];
   worktrees?: () => Promise<{ root: string; entries: WorktreeEntry[]; totalKb: number }>;
   notifyFn?: typeof notify;
-  postAssistant?: (text: string, dataRoot: string) => Promise<void> | void;
+  postAssistant?: (text: string, dataRoot: string) => Promise<string | void> | string | void;
   publishHtml?: (title: string, html: string) => { url: string; localPath: string; visibility?: ShareVisibility } | null;
 }
 
@@ -808,7 +808,7 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
     if (deps.publishHtml) {
       const pub = deps.publishHtml(title, html);
       shareUrl = pub?.url;
-      if (pub?.visibility === "auth" || pub?.visibility === "link") shareVisibility = pub.visibility;
+      if (pub?.visibility) shareVisibility = normalizeShareVisibility(pub.visibility);
     } else {
       const pub = publishShare(
         { title, html, slug: "git-hygiene", visibility: "link", expiresDays: 7 },
@@ -827,6 +827,22 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
     { text: "打开工作台", url: workbenchUrl("/?tab=today"), primary: !shareUrl },
   ];
 
+  let assistantThreadId: string | undefined;
+  if (config.postToAssistant) {
+    try {
+      if (deps.postAssistant) {
+        const res = await deps.postAssistant(assistantMarkdown, dataRoot);
+        if (typeof res === "string" && res.trim()) assistantThreadId = res.trim();
+      } else {
+        const { appendAssistantNotice } = await import("./assistant.ts");
+        assistantThreadId = appendAssistantNotice(assistantMarkdown, dataRoot).id;
+      }
+    } catch (e) {
+      log(`git-hygiene: postAssistant failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  const targetRoute = assistantThreadId ? `/?tab=work&item=${encodeURIComponent(`as:${assistantThreadId}`)}` : "/?tab=today";
   // quietExempt: true 保证每晚 23:00 的定时提醒不会被 23:00 开始的 quietHours 静默吞掉
   await (deps.notifyFn ?? notify)(headline, {
     source: "git-hygiene",
@@ -834,22 +850,12 @@ export async function runGitHygieneCheck(opts: { force?: boolean; deps?: GitHygi
     key: `git-hygiene:${clock.date}`,
     context,
     actions,
+    route: targetRoute,
+    ...(assistantThreadId ? { threadId: assistantThreadId } : {}),
+    link: shareUrl || workbenchUrl(targetRoute),
     quietExempt: true,
     ...(opts.force ? { force: true } : {}),
   });
-
-  if (config.postToAssistant) {
-    try {
-      if (deps.postAssistant) {
-        await deps.postAssistant(assistantMarkdown, dataRoot);
-      } else {
-        const { appendAssistantNotice } = await import("./assistant.ts");
-        appendAssistantNotice(assistantMarkdown, dataRoot);
-      }
-    } catch (e) {
-      log(`git-hygiene: postAssistant failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
 
   // 记录已提醒指纹，同时清理 30 天前的旧记录
   const nowIso = new Date(nowMs).toISOString();

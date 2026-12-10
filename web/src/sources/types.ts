@@ -29,6 +29,9 @@ export interface StageArtifact { actionId: string; kind: string; body: string; c
 
 /** /api/feed 与 SSE feed 一条（src/feed.ts FeedEntry） */
 export interface FeedEntry {
+  id?: string;
   ts: string; kind: "notify" | "log" | string; source: string; text: string;
-  detail?: string; channels?: string[]; link?: string; chat_id?: string; mail_id?: string;
+  detail?: string; channels?: string[]; link?: string;
+  route?: string; taskId?: string; sessionId?: string; threadId?: string; roomId?: string; decisionId?: string;
+  chat_id?: string; mail_id?: string;
 }

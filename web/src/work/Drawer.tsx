@@ -10,8 +10,9 @@ import { useEffect, useState } from "preact/hooks";
 import { getJSON, type ApiError } from "../api.ts";
 import { diffStatOf, parseStatLine, parseUnifiedDiff, quoteLine, repoSlugOf, type DiffFile, type DiffHunk, type DiffLine } from "../conversation/diff.ts";
 import { safeUrl } from "../conversation/md.ts";
+import { isRemoteSession } from "../desktop-bridge.ts";
 import { segmentEdits } from "../conversation/split.ts";
-import { pickSegment, latestErrors, type ConvModel } from "../conversation/view-model.ts";
+import { pickSegment, type ConvModel } from "../conversation/view-model.ts";
 import { t } from "../i18n.ts";
 import { toastImportError } from "../lazy.tsx";
 import { navigate, route, type DrawerTab } from "../router.ts";
@@ -241,7 +242,7 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
           {SCOPES.map((s) => <button key={s.key} type="button" data-on={scope === s.key ? "true" : undefined} data-scope={s.key} onClick={() => setScope(s.key)}>{t(s.label)}</button>)}
         </div>
         <span class="nx-spacer" />
-        <button type="button" class="nx-btn sm ghost" data-act="repo-open" title={t("在 daemon 那台机器上用 VSCode 打开任务目录（worktree 任务开的是 worktree）")} onClick={() => void openRepo(sessionId)}>{t("在编辑器打开")}</button>
+        {!isRemoteSession() && <button type="button" class="nx-btn sm ghost" data-act="repo-open" title={t("在 daemon 那台机器上用 VSCode 打开任务目录（worktree 任务开的是 worktree）")} onClick={() => void openRepo(sessionId)}>{t("在编辑器打开")}</button>}
       </div>
       {repo && (
         <div class="nx-repo-line mono">
@@ -267,18 +268,20 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
 /* ---------------- 面板 ---------------- */
 const TABS: { key: DrawerTab; label: string }[] = [{ key: "process", label: "过程" }, { key: "changes", label: "改动" }, { key: "task", label: "任务" }];
 
-export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forceOverlay = false }: { forceOverlay?: boolean; item: WorkItem; model: ConvModel | null; dev: DevMessages | null; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string; tab?: DrawerTab }) {
+export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forceOverlay = false, overlay }: { forceOverlay?: boolean; overlay?: boolean; item: WorkItem; model: ConvModel | null; dev: DevMessages | null; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string; tab?: DrawerTab }) {
   const r = route.value, cur: DrawerTab = tab || panelTab.value || "process";
-  const errs = model ? latestErrors(model) : 0;
+  const selectedK = model ? pickSegment(model, r.turn) : -1;
+  const errs = model && selectedK >= 0 ? model.segs[selectedK]!.errors : 0;
   useEffect(() => { if (sessionId) void loadRepo(sessionId); }, [sessionId]);
   const repo = repoOf(sessionId)?.status || null;
   // 改动页的范围放在面板这一层：切到别的页签再回来不丢；「本轮」且对上了精确的那一轮时，页签尾随显示这一轮的 diffstat
   const [scope, setScope] = useState<Scope>("task");
-  const tv = scope === "turn" && model ? turnViewFor(model.msgs, model.segs, pickSegment(model, r.turn), sessionId) : null;
+  const tv = scope === "turn" && model ? turnViewFor(model.msgs, model.segs, selectedK, sessionId) : null;
   const stat = tv?.mode === "exact" ? { add: tv.turn.add, del: tv.turn.del } : repo ? parseStatLine(repo.diffStat) : null;
   const foot = dev ? [sessionId ? t("任务号 {0}", sessionId) : "", dev.cwd || "", dev.approvalMode ? t("审批 {0}", t(modeLabel(dev.approvalMode))) : ""].filter(Boolean).join(" · ") : "";
+  const isOverlay = overlay !== undefined ? overlay : (forceOverlay || !wide.value);
   return (
-    <aside class="nx-drawer nx-panel" data-overlay={forceOverlay || !wide.value ? "true" : undefined} aria-label={t("面板")}>
+    <aside class="nx-drawer nx-panel" data-overlay={isOverlay ? "true" : undefined} aria-label={t("面板")}>
       <div class="nx-panel-tabs" role="tablist">
         {TABS.map((x, i) => (
           <button key={x.key} type="button" role="tab" class="nx-ptab" data-tab={x.key} aria-selected={cur === x.key} title={`⌘⇧${i + 1}`} onClick={() => openDrawer(x.key)}>
@@ -292,7 +295,7 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
       </div>
       <div class="nx-panel-body">
         {!dev || !model ? <div class="nx-state">{t("正在载入…")}</div>
-          : cur === "process" ? <ProcessView model={model} dev={dev} k={pickSegment(model, r.turn)} onPick={(turn) => navigate({ turn })} compact foot={foot} />
+          : cur === "process" ? <ProcessView model={model} dev={dev} k={selectedK} onPick={(turn) => navigate({ turn })} compact foot={foot} />
           : cur === "changes" ? <ChangesPane model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
           : <TaskPane item={item} dev={dev} task={task} roleSkill={roleSkill} sessionId={sessionId} />}
       </div>

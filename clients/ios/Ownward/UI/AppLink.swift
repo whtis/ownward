@@ -53,7 +53,7 @@ enum AppTab: String, Hashable, CaseIterable {
     case assistant, work, today, more
     var title: String {
         switch self {
-        case .assistant: tr("主对话", "Assistant")
+        case .assistant: tr("主对话", "Main chat")
         case .work: tr("事项", "Work")
         case .today: tr("今日", "Today")
         case .more: tr("更多", "More")
@@ -92,12 +92,90 @@ struct AppTabPreference {
     }
 }
 
-/// 一件事的 id → 路由：`任务号#n` 是线程卡，`as:<id>` 是主助手的一问，`pr:` 卡在手机上没有页（外链），其余是任务
+/// 一件事的 id → 路由：`任务号#n` 是线程卡，`as:<id>` 是主助手的一问，`assistant` 是主助手首页，`pr:` 卡在手机上没有页（外链），其余是任务
 func itemRoute(_ id: String, view: ItemView) -> Route? {
     if id.isEmpty { return nil }
+    if id == "assistant" { return .assistant(focus: nil) }
     if id.hasPrefix("as:") { return .assistant(focus: String(id.dropFirst(3))) }
     if id.hasPrefix("pr:") { return nil }
     return .item(id: id, view: view)
+}
+
+/// 从站内相对路由（/?tab=...）或工作台 http(s) 链接解析 App 内路由（供通知流点击站内直达会话/事卡）
+func routeFromWorkbenchQuery(_ query: String) -> Route? {
+    let q = query.hasPrefix("/?") ? String(query.dropFirst(2)) : (query.hasPrefix("?") ? String(query.dropFirst()) : query)
+    guard !q.isEmpty else { return nil }
+    func param(_ name: String) -> String? {
+        for kv in q.split(separator: "&") {
+            guard let eq = kv.firstIndex(of: "="), kv[..<eq] == name else { continue }
+            return strictPercentDecode(String(kv[kv.index(after: eq)...]))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+    if let item = param("item") ?? param("session"), !item.isEmpty {
+        let view = param("view").flatMap(ItemView.init(rawValue:)) ?? (param("drawer") == "process" ? .process : .chat)
+        return itemRoute(item, view: view)
+    }
+    if let roomId = param("roomId"), !roomId.isEmpty { return itemRoute("room:\(roomId)", view: .chat) }
+    if let threadId = param("threadId"), !threadId.isEmpty { return .assistant(focus: threadId) }
+    let tab = param("tab") ?? ""
+    if tab == "today" {
+        if let rawDraft = param("draft"), !rawDraft.isEmpty, let colon = rawDraft.lastIndex(of: ":") {
+            let jobId = String(rawDraft[..<colon]), date = String(rawDraft[rawDraft.index(after: colon)...])
+            let okJob = !jobId.isEmpty && jobId.count <= 64 && jobId.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+            let okDate = date.count == 10 && date.split(separator: "-").map(\.count) == [4, 2, 2]
+            if okJob && okDate { return .todayDraft(jobId: jobId, date: date) }
+        }
+        return .today
+    }
+    if tab == "roles" { return .roles }
+    if tab == "notes" { return .notes }
+    if tab == "settings" { return .settings }
+    return nil
+}
+
+/// 通知流一条记录 → 优先站内 Route（命中具体会话、审批、主助手事卡或今日草稿）；纯外链返回 nil 交系统浏览器打开
+func feedEntryRoute(_ e: FeedEntry) -> Route? {
+    if let decisionId = e.decisionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+       let colon = decisionId.firstIndex(of: ":") {
+        let taskId = String(decisionId[..<colon]), reqId = String(decisionId[decisionId.index(after: colon)...])
+        if !taskId.isEmpty, !reqId.isEmpty, e.threadId == nil, e.roomId == nil {
+            return .decision(taskId: taskId, requestId: reqId)
+        }
+    }
+    if let route = e.route?.trimmingCharacters(in: .whitespacesAndNewlines),
+       route.hasPrefix("/?") || route.hasPrefix("?"),
+       let r = routeFromWorkbenchQuery(route) {
+        return r
+    }
+    if let roomId = e.roomId?.trimmingCharacters(in: .whitespacesAndNewlines), !roomId.isEmpty {
+        return itemRoute("room:\(roomId)", view: .chat)
+    }
+    if let threadId = e.threadId?.trimmingCharacters(in: .whitespacesAndNewlines), !threadId.isEmpty {
+        return .assistant(focus: threadId)
+    }
+    if let taskId = e.taskId?.trimmingCharacters(in: .whitespacesAndNewlines), !taskId.isEmpty {
+        return itemRoute(taskId, view: .chat)
+    }
+    if let sessionId = e.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty {
+        return itemRoute(sessionId, view: .chat)
+    }
+    if let rawLink = e.link?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLink.isEmpty {
+        if rawLink.hasPrefix("/?") || rawLink.hasPrefix("?") {
+            return routeFromWorkbenchQuery(rawLink)
+        }
+        if rawLink.lowercased().hasPrefix("ownward://") {
+            return parseAppLink(rawLink)
+        }
+        if let u = URL(string: rawLink),
+           let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https",
+           u.path.isEmpty || u.path == "/" || u.path == "/index.html",
+           let q = u.query, !q.isEmpty,
+           let r = routeFromWorkbenchQuery(q) {
+            return r
+        }
+    }
+    return nil
 }
 
 /// `任务号#n` → (任务号, n)；不是线程 id 是 nil（与服务端 /^(.+)#(\d+)$/ 同口径）

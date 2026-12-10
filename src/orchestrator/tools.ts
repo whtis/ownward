@@ -31,7 +31,7 @@ export interface OrchestratorToolDeps {
   grantMaster: (taskId: string) => Promise<void>;
   startWorker: (input: { dir: string; prompt: string; role?: string; engine?: "agy" | "claude" | "codex"; model?: string; effort?: string; mainRequestId: string; parentTaskId: string }) => Promise<WorkTask>;
   sendToTask: (taskId: string, text: string, mutationId: string) => Promise<{ queued?: boolean }>;
-  postAssistantNotice: (text: string) => Promise<void>;
+  postAssistantNotice: (text: string) => Promise<string | void>;
   debateDeps?: DebateDeps;
 }
 
@@ -86,7 +86,7 @@ const realDeps = (): OrchestratorToolDeps => ({
   },
   postAssistantNotice: async (text) => {
     const { appendAssistantNotice } = await import("../assistant.ts");
-    appendAssistantNotice(text, DATA);
+    return appendAssistantNotice(text, DATA).id;
   },
 });
 
@@ -328,7 +328,16 @@ export async function reportTopicTool(c: ToolCaller, args: Record<string, unknow
   updateTopic(topic.id, { status, summary }, deps.root);
   const badge = status === "done" ? "✅ 专题结案" : status === "blocked" ? "⚠️ 专题需拍板" : "🔄 专题进展";
   const notice = `### ${badge} · ${topic.title} (\`${topic.id}\`)\n${summary}`;
-  await deps.postAssistantNotice(notice);
+  const threadId = await deps.postAssistantNotice(notice) || undefined;
+  if (deps.root === DATA && process.env.NODE_ENV !== "test") {
+    void import("../notify.ts").then((m) => m.notify(`${badge} · ${topic.title}\n${summary.slice(0, 200)}`, {
+      source: "assistant",
+      level: status === "blocked" ? "act" : "fyi",
+      key: `topic-report:${topic.id}:${status}`,
+      taskId: c.mainTask.id,
+      ...(threadId ? { threadId, route: `/?tab=work&item=${encodeURIComponent(`as:${threadId}`)}` } : { route: `/?tab=work&item=${encodeURIComponent(c.mainTask.id)}` }),
+    })).catch(() => {});
+  }
   if (status === "done") {
     updateTask(c.mainTask.id, { title: `[已结案] ${topic.title}`.slice(0, 60) });
   }

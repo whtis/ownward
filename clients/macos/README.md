@@ -31,9 +31,17 @@ DMG 内的 Ownward.app 可拖至「应用程序」。第一次打开会在窗口
 
 发布者可设置 `OWNWARD_SIGN_IDENTITY` 为 Developer ID Application 签名身份，设置 `OWNWARD_NOTARY_PROFILE` 为 `xcrun notarytool store-credentials` 保存的钥匙串配置名。脚本会等待公证、装订凭证，生成 DMG 和对应的 .sha256 文件。
 
-## 连哪个 daemon
+## 本机模式与远程客户端模式
 
-默认 `http://127.0.0.1:4517`（`dashboard.port` 的默认值）。连预发布：
+支持两种运行模式。首次打开默认直接在本机安装并启动 Ownward；本机安装完成后，可随时通过顶栏菜单 `Ownward → 连接与服务器…`（`⇧⌘,`）、菜单栏阿柴菜单或工作台「设置 → 通用 → 关于与更新」切换连接远程主机：
+
+- **本机模式**（默认）：连接 `http://127.0.0.1:<servicePort>`（默认 `4517`）；DMG 安装时自动初始化并维护本机后台服务，从远程切回本机时会自动重新拉起本机服务并保留原有数据。
+- **远程客户端模式**：第二台 Mac 在完成本机安装后可切换为纯原生桌面远程客户端连接主机 Mac 的 Ownward（保留独立窗口、快捷键、阿柴桌宠与 `UNUserNotificationCenter` 原生通知），并在切换到远程时自动禁用并停止本机 `daemon` 与 `runner`（不删数据，避免副机后台空转）。
+  - 主机需开启远程访问（`dashboard.listen: "all"`），访问令牌取自主机 `data/secrets/api-token.txt`，保存在客户端本机 macOS 钥匙串（Keychain），并通过 `POST /api/auth/session` 换取 HttpOnly Cookie（绝不将令牌拼入 URL）。
+  - 遵循严格 ATS 策略：公网与 Tailscale（`100.x`）连接请使用 HTTPS（如 Tailscale Serve / Cloudflare Tunnel / Nginx），局域网 RFC 1918 IP 与 `.local` 允许 HTTP。
+  - 多台 Mac 同时在线时，服务端按最近 15 分钟活跃设备优先路由原生通知，且每台 Mac 可独立开关「在此 Mac 上接收系统通知」。
+
+命令行临时覆盖或连预发布：
 
 ```bash
 defaults write ai.ownward.desktop url http://127.0.0.1:4519   # 改回去：defaults delete ai.ownward.desktop url
