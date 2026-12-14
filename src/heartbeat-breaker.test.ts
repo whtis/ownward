@@ -220,7 +220,7 @@ describe("熔断行为", () => {
       expect(b.state().runner.attempts).toBe(1);
       expect(b.incident("runner")).toMatchObject({ status, reason, sessionId: "session", commandId: "command" });
       expect((await client.request("submit", first)).body).toMatchObject({ commandId: "command", appended: false });
-      await expect(client.request("submit", { ...first, commandId: "second" })).rejects.toMatchObject({ code: "RUNNER_BREAKER_PAUSED" });
+      expect(await client.request("submit", { ...first, commandId: "second" }).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_BREAKER_PAUSED" });
     } finally { client.close(); server.stop(); }
   });
 

@@ -229,11 +229,11 @@ describe("runner 熔断守卫", () => {
       const service = new KernelSessionService(r, {});
       await service.send("task", { text: "上一轮结果未知" });
       const handoff = () => service.handoff("task", { providerId: "codex" });
-      await expect(handoff()).rejects.toMatchObject({ code: "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED" });
+      expect(await handoff().then(() => null, (err) => err)).toMatchObject({ code: "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED" });
       breaker.noteFailure("runner", "401 unauthorized");
-      await expect(service.send("task", { text: "没被 Runner 接收的追问" })).rejects.toMatchObject({ code: "RUNNER_BREAKER_PAUSED" });
+      expect(await service.send("task", { text: "没被 Runner 接收的追问" }).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_BREAKER_PAUSED" });
       breaker.reset();
-      await expect(handoff()).rejects.toMatchObject({ code: "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED" });
+      expect(await handoff().then(() => null, (err) => err)).toMatchObject({ code: "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED" });
     } finally { server.stop(); }
   });
 

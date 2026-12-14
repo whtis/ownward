@@ -89,12 +89,13 @@ describe("Runner Unix IPC", () => {
     expect((await client.request("submit", submit("one"))).body).toMatchObject({ commandId: "one", appended: true });
     expect(readFileSync(join(r, "runner", "commands.jsonl"), "utf8")).toContain('"commandId":"one"');
     expect((await client.request("submit", submit("one"))).body).toMatchObject({ appended: false });
-    await expect(client.request("submit", submit("one", { input: "changed" }))).rejects.toThrow("冲突"); client.close();
+    const conflictErr = await client.request("submit", submit("one", { input: "changed" })).then(() => null, (err) => err);
+    expect(String((conflictErr as Error)?.message ?? "")).toContain("冲突"); client.close();
   });
 
   test("quiesce 原子关闭新命令入口并保持 health 可查询", async () => {
     const r = root(), server = new RunnerServer(r, () => ({ async *execute() {} } as any)); server.start(); const client = new RunnerClient(r);
-    try { expect((await client.request("quiesce", {})).body).toMatchObject({ draining: true, activeRuns: [] }); expect((await client.request("ping", {})).body).toMatchObject({ runnerApiVersion: 1, capabilities: ["quiesce", "resume"], draining: true, activeRuns: [] }); await expect(client.request("submit", submit("after-quiesce"))).rejects.toMatchObject({ code: "RUNNER_DRAINING" }); expect((await client.request("resume", {})).body).toMatchObject({ draining: false }); expect(await client.request("submit", submit("after-resume"))).toMatchObject({ kind: "accepted" }); }
+    try { expect((await client.request("quiesce", {})).body).toMatchObject({ draining: true, activeRuns: [] }); expect((await client.request("ping", {})).body).toMatchObject({ runnerApiVersion: 1, capabilities: ["quiesce", "resume"], draining: true, activeRuns: [] }); expect(await client.request("submit", submit("after-quiesce")).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_DRAINING" }); expect((await client.request("resume", {})).body).toMatchObject({ draining: false }); expect(await client.request("submit", submit("after-resume"))).toMatchObject({ kind: "accepted" }); }
     finally { client.close(); server.stop(); }
   });
 
@@ -109,16 +110,16 @@ describe("Runner Unix IPC", () => {
     const r = root(), server = new RunnerServer(r, () => ({ async *execute() {} } as any)); server.start(); const client = new RunnerClient(r), runner = join(r, "runner");
     try {
       const commandLock = join(runner, "commands.jsonl.write.lock"); writeFileSync(commandLock, JSON.stringify({ pid: process.pid, token: "held-command", at: Date.now() }), { mode: 0o600 });
-      await expect(client.request("submit", submit("busy-command"))).rejects.toMatchObject({ code: "RUNNER_COMMAND_JOURNAL_BUSY" }); unlinkSync(commandLock);
+      expect(await client.request("submit", submit("busy-command")).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_COMMAND_JOURNAL_BUSY" }); unlinkSync(commandLock);
       const eventLock = join(runner, "events.jsonl.write.lock"); writeFileSync(eventLock, JSON.stringify({ pid: process.pid, token: "held-event", at: Date.now() }), { mode: 0o600 });
-      await expect(client.request("submit", submit("busy-dispatch"))).rejects.toMatchObject({ code: "RUNNER_DISPATCH_JOURNAL_BUSY" }); unlinkSync(eventLock); client.close();
+      expect(await client.request("submit", submit("busy-dispatch")).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_DISPATCH_JOURNAL_BUSY" }); unlinkSync(eventLock); client.close();
     } finally { server.stop(); }
   });
 
   test("dispatching journal 硬闸失败时分类报错且绝不调用 Provider", async () => {
     const r = root(); let executed = 0;
     const server = new RunnerServer(r, () => ({ async *execute() { executed++; yield undefined as never; } }), { beforeDispatchAppend: () => { throw Object.assign(new Error("disk unavailable"), { code: "EIO" }); } }); server.start();
-    try { const client = new RunnerClient(r); await expect(client.request("submit", submit("dispatch-fail"))).rejects.toMatchObject({ code: "RUNNER_DISPATCH_JOURNAL_UNAVAILABLE" }); await Bun.sleep(20); expect(executed).toBe(0); expect((await client.queryCommand("dispatch-fail")).body.events).toEqual([]); client.close(); }
+    try { const client = new RunnerClient(r); expect(await client.request("submit", submit("dispatch-fail")).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_DISPATCH_JOURNAL_UNAVAILABLE" }); await Bun.sleep(20); expect(executed).toBe(0); expect((await client.queryCommand("dispatch-fail")).body.events).toEqual([]); client.close(); }
     finally { server.stop(); }
   });
 
@@ -135,9 +136,9 @@ describe("Runner Unix IPC", () => {
     const unauthorized = new RunnerClient(r), client = new RunnerClient(r), again = new RunnerClient(r);
     (unauthorized as any).capability = "0".repeat(64);
     try {
-      await expect(unauthorized.request("ping", {})).rejects.toMatchObject({ code: "RUNNER_UNAUTHORIZED" });
+      expect(await unauthorized.request("ping", {}).then(() => null, (err) => err)).toMatchObject({ code: "RUNNER_UNAUTHORIZED" });
       const body = { ...submit("slow"), providerId: "custom", input: JSON.stringify({ prompt: "controlled disconnect" }) };
-      await expect(client.request("submit", body)).resolves.toMatchObject({ kind: "accepted" });
+      expect(await client.request("submit", body)).toMatchObject({ kind: "accepted" });
       const journal = new RunnerCommandJournal(r), accepted = journal.find(body.commandId), { input, ...identity } = body;
       expect(accepted).toMatchObject(identity);
       expect(journal.readInput(accepted!)).toBe(input);
@@ -259,7 +260,7 @@ describe("Runner Unix IPC", () => {
   test("shutdown unknown append 与 completed 竞态时把 durable terminal 视为成功", async () => {
     const r = root(), events = new RunnerEventJournal(r); let raced = false;
     const server = new RunnerServer(r, () => ({ async *execute(command) { yield { eventId: `${command.commandId}:started`, type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; await Bun.sleep(80); } }), { beforeShutdownUnknownAppend: () => { if (raced) return; raced = true; events.append({ eventId: "shutdown-race:completed", type: "completed", at: new Date().toISOString(), commandId: "shutdown-race", runId: "run-shutdown-race", sessionId: "session-shutdown-race", providerId: "custom" }); throw new Error("terminal won race"); } }); server.start();
-    const client = new RunnerClient(r); await client.request("submit", { ...submit("shutdown-race"), providerId: "custom" }); await Bun.sleep(15); await expect(server.shutdown(5)).resolves.toBeUndefined(); expect(events.readStrict().at(-1)?.type).toBe("completed"); client.close();
+    const client = new RunnerClient(r); await client.request("submit", { ...submit("shutdown-race"), providerId: "custom" }); await Bun.sleep(15); expect(await server.shutdown(5)).toBeUndefined(); expect(events.readStrict().at(-1)?.type).toBe("completed"); client.close();
   });
 
   test("client timeout 明确声明不等于取消", async () => {

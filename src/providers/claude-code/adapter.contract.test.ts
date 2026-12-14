@@ -201,7 +201,9 @@ describe("Claude Code Runner Provider contract", () => {
       expect(approval?.approvalRequestId).toBe("approval-1"); expect((await client.queryCommand("approval-turn")).body.events).not.toContainEqual(expect.objectContaining({ type: "completed" }));
       await client.request("approval-response", { commandId: "approve-command", runId: "run-approval-turn", sessionId: "approval-session", providerId: "claude", approvalRequestId: "approval-1", input: JSON.stringify({ targetRunId: "run-approval-turn", response: "allow", remember: "global" }) });
       expect((await waitTerminal(client, "approve-command")).at(-1)?.type).toBe("completed"); const turn = await waitTerminal(client, "approval-turn"); expect(turn.at(-1)?.type).toBe("completed"); expect(JSON.stringify(payloads(data, turn))).toContain("approval:allow");
-      await expect(client.request("approval-response", { commandId: "stale", runId: "run-approval-turn", sessionId: "approval-session", providerId: "claude", approvalRequestId: "approval-1", input: JSON.stringify({ targetRunId: "run-approval-turn", response: "allow" }) })).resolves.toMatchObject({ kind: "accepted" });
+      // Windows libuv IOCP：bun:test 的 expect(p).resolves/.rejects 在 C++ 层同步调 waitForPromise（重入 uv_run），
+      // 若外层 uv__process_reqs 同批还有待处理的 AF_UNIX push/pipe 完成包会卡满 5s client timeout；统一走原生 await。
+      expect(await client.request("approval-response", { commandId: "stale", runId: "run-approval-turn", sessionId: "approval-session", providerId: "claude", approvalRequestId: "approval-1", input: JSON.stringify({ targetRunId: "run-approval-turn", response: "allow" }) })).toMatchObject({ kind: "accepted" });
       expect((await waitTerminal(client, "stale")).at(-1)).toMatchObject({ type: "failed", reason: "approval_stale" });
     } finally { client.close(); server.stop(); }
   });
@@ -630,7 +632,8 @@ describe("Claude Code Runner Provider contract", () => {
     const { server, client } = await fixture(); try {
       await client.request("submit", startBody("eof", "EOF", "eof-session")); expect((await waitTerminal(client, "eof")).at(-1)).toMatchObject({ type: "failed", reason: "provider_exit", exitCode: 7 });
       await client.request("submit", startBody("malformed", "MALFORMED", "bad-session")); expect((await waitTerminal(client, "malformed")).at(-1)).toMatchObject({ type: "failed", reason: "provider_protocol_error" });
-      await expect(client.request("submit", { ...startBody("unknown", "x"), providerId: "codex" })).rejects.toMatchObject({ code: "RUNNER_PROVIDER_UNAVAILABLE" });
+      const unknownErr = await client.request("submit", { ...startBody("unknown", "x"), providerId: "codex" }).then(() => null, (err) => err);
+      expect(unknownErr).toMatchObject({ code: "RUNNER_PROVIDER_UNAVAILABLE" });
     } finally { client.close(); server.stop(); }
   });
 
