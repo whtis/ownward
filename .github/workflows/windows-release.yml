@@ -32,6 +32,8 @@ jobs:
       contents: read
     env:
       RELEASE: ${{ github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - name: Enable Git longpaths on Windows
         run: git config --global core.longpaths true
@@ -133,8 +135,11 @@ jobs:
             meta["updateSha256"] = update_sha
           if update_size > 0:
             meta["updateSizeBytes"] = update_size
+          if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
           print(json.dumps(meta, ensure_ascii=False))
           WINDOWS_META_PY
+          RESOLVED_NOTES=$(python -c 'import json,pathlib; print(json.loads(pathlib.Path("dist/windows.json").read_text(encoding="utf-8")).get("notes",""))')
           {
             echo "### Windows Desktop (x64 / Windows 10 2004+ & Windows 11)"
             echo
@@ -149,7 +154,7 @@ jobs:
           {
             echo "## Ownward $NAME ($BUILD)"
             echo
-            if [ -n "$NOTES" ]; then echo "$NOTES"; echo; fi
+            if [ -n "$RESOLVED_NOTES" ]; then echo "$RESOLVED_NOTES"; echo; fi
             cat dist/WINDOWS_SECTION.md
           } > dist/WINDOWS_RELEASE_NOTES.md
 
@@ -256,7 +261,7 @@ jobs:
             gh release edit "$TAG" "${EDIT_ARGS[@]}"
           else
             ARGS=(--title "$TITLE" --notes-file dist/WINDOWS_RELEASE_NOTES.md)
-            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]] || git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
               ARGS+=(--verify-tag)
             else
               ARGS+=(--target "$GITHUB_SHA")

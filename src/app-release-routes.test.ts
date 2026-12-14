@@ -531,19 +531,22 @@ describe("Windows 桌面端更新分发链路（工作流 + Pages 元数据 + �
     try {
       writeFileSync(
         join(work, "CHANGELOG.md"),
-        "# Changelog\n\n## [4.9.0] — 2026-12-14\n\n- 新增 Windows 原生桌面客户端与静默自更新\n",
+        "# Changelog\n\n## [4.9.0] — 2026-12-14\n\n- 新增 Windows 原生桌面客户端与 ⌘ / Ctrl+ 跨平台快捷键提示\n",
       );
       const sha = "1".repeat(64);
       const zipSha = "2".repeat(64);
-      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.9.0", "202612141", "x64", "Ownward 4.9.0", sha, zipSha, "46137344"], { cwd: work });
+      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.9.0", "202612141", "x64", "Ownward 4.9.0", sha, zipSha, "46137344"], {
+        cwd: work,
+        env: { ...process.env, PYTHONIOENCODING: "cp1252" },
+      });
       expect(proc.exitCode, proc.stderr.toString()).toBe(0);
-      expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
+      expect(JSON.parse(proc.stdout.toString("utf8").trim())).toEqual({
         ok: true,
         versionName: "4.9.0",
         build: 202612141,
         arch: "x64",
         minWindows: "10.0.19041",
-        notes: "- 新增 Windows 原生桌面客户端与静默自更新",
+        notes: "- 新增 Windows 原生桌面客户端与 ⌘ / Ctrl+ 跨平台快捷键提示",
         sha256: sha,
         updateSha256: zipSha,
         updateSizeBytes: 46137344,
