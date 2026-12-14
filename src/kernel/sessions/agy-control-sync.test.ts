@@ -15,9 +15,11 @@ const cleanups: Array<() => Promise<void> | void> = [];
 const fresh = (prefix: string) => { const d = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), prefix))); roots.push(d); return d; };
 
 afterEach(async () => {
-  process.env.HOME = ORIGINAL_HOME;
+  if (ORIGINAL_HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = ORIGINAL_HOME;
   for (const fn of cleanups.splice(0).reverse()) await fn();
-  for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true });
+  Bun.gc(true);
+  for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 async function until(pred: () => Promise<boolean> | boolean, timeout = 3_000): Promise<boolean> {

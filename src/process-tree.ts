@@ -52,15 +52,18 @@ export function descendantPidsPosix(root: number): number[] {
 export async function killProcessTree(proc: Bun.Subprocess): Promise<void> {
   if (process.platform === "win32") {
     const pid = proc.pid;
-    if (pid) {
+    if (pid && proc.exitCode === null) {
       try {
-        Bun.spawnSync([resolveTaskkillBin(), ...buildTaskkillArgs(pid, true)], {
+        const killer = Bun.spawn([resolveTaskkillBin(), ...buildTaskkillArgs(pid, true)], {
           stdout: "ignore",
           stderr: "ignore",
         });
+        await killer.exited.catch(() => -1);
       } catch {}
     }
-    try { proc.kill(); } catch {}
+    if (proc.exitCode === null) {
+      try { proc.kill(); } catch {}
+    }
     await proc.exited.catch(() => -1);
     return;
   }
@@ -127,7 +130,16 @@ export function signalProcessTree(proc: Bun.Subprocess | undefined, signal: Node
 export function killProcessByTimeout(proc: Bun.Subprocess | undefined): void {
   if (!proc) return;
   if (process.platform === "win32") {
-    signalProcessTree(proc, "SIGKILL");
+    const pid = proc.pid;
+    if (pid && proc.exitCode === null) {
+      try {
+        Bun.spawn([resolveTaskkillBin(), ...buildTaskkillArgs(pid, true)], {
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+      } catch {}
+    }
+    try { proc.kill(); } catch {}
     return;
   }
   try { proc.kill("SIGKILL"); } catch {}

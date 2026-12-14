@@ -90,6 +90,36 @@ const response = (request: RunnerEnvelope, kind: "accepted" | "command-status" |
   runnerApiVersion: RUNNER_API_VERSION, envelope: "response", requestId: request.requestId, capability: request.capability, kind, body,
 });
 
+function removeRunnerSocketFile(socketPath: string, strictRejectNonSocket: boolean): void {
+  let stat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    stat = lstatSync(socketPath);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return;
+    if (process.platform === "win32" && (err?.code === "EACCES" || err?.code === "EPERM")) {
+      // Windows AF_UNIX 套接字（IO_REPARSE_TAG_AF_UNIX）在进程被 TerminateProcess 强杀后，
+      // lstatSync 会返回 EACCES，但可直接 unlinkSync 清理遗留端点。
+      for (let i = 0; i < 5; i++) {
+        try { unlinkSync(socketPath); return; }
+        catch (uErr: any) {
+          if (uErr?.code === "ENOENT") return;
+          if (i < 4) Bun.sleepSync(20);
+          else if (strictRejectNonSocket) throw uErr;
+        }
+      }
+      return;
+    }
+    if (strictRejectNonSocket) throw err;
+    return;
+  }
+  const isSocketLike = stat.isSocket() || (process.platform === "win32" && !stat.isFile() && !stat.isDirectory() && !stat.isSymbolicLink());
+  if (!isSocketLike) {
+    if (strictRejectNonSocket) throw new Error("拒绝清理非 socket 的 runner.sock");
+    return;
+  }
+  try { unlinkSync(socketPath); } catch (uErr: any) { if (uErr?.code !== "ENOENT" && strictRejectNonSocket) throw uErr; }
+}
+
 export class RunnerServer {
   private listener?: Bun.UnixSocketListener<Connection>;
   private capability = "";
@@ -110,10 +140,10 @@ export class RunnerServer {
   start(): void {
     const paths = runnerPaths(this.dataRoot);
     this.instanceLock = acquireRunnerInstanceLock(this.dataRoot);
-    try { this.capability = ensureRunnerCapability(this.dataRoot); const recovery = reconcileRunnerStartup(this.dataRoot); if (recovery.diagnostics.acceptedWithoutDispatch || recovery.diagnostics.recoveredUnknownOutcome) emitCoreLog({event:"runner-startup-reconcile",moduleType:"runner",moduleId:"session-runner",operation:"recovery",msg:`acceptedWithoutDispatch=${recovery.diagnostics.acceptedWithoutDispatch} recoveredUnknownOutcome=${recovery.diagnostics.recoveredUnknownOutcome}`}); if (existsSync(paths.socket)) { const stat = lstatSync(paths.socket); if (!stat.isSocket()) throw new Error("拒绝清理非 socket 的 runner.sock"); unlinkSync(paths.socket); } }
+    try { this.capability = ensureRunnerCapability(this.dataRoot); const recovery = reconcileRunnerStartup(this.dataRoot); if (recovery.diagnostics.acceptedWithoutDispatch || recovery.diagnostics.recoveredUnknownOutcome) emitCoreLog({event:"runner-startup-reconcile",moduleType:"runner",moduleId:"session-runner",operation:"recovery",msg:`acceptedWithoutDispatch=${recovery.diagnostics.acceptedWithoutDispatch} recoveredUnknownOutcome=${recovery.diagnostics.recoveredUnknownOutcome}`}); removeRunnerSocketFile(paths.socket, true); }
     catch (error) {
       this.listener?.stop(true); this.listener = undefined;
-      if (existsSync(paths.socket) && lstatSync(paths.socket).isSocket()) unlinkSync(paths.socket);
+      removeRunnerSocketFile(paths.socket, false);
       this.instanceLock.release(); this.instanceLock = undefined; throw error;
     }
     const owner = this;
@@ -127,7 +157,7 @@ export class RunnerServer {
       },
       drain(socket) { owner.flush(socket.data); }, close(socket) { owner.connections.delete(socket.data); }, error(socket) { owner.connections.delete(socket.data); socket.close(); },
     }}); if (process.platform !== "win32") chmodSync(paths.socket, 0o600); }
-    catch (error) { this.listener?.stop(true); this.listener = undefined; if (existsSync(paths.socket) && lstatSync(paths.socket).isSocket()) unlinkSync(paths.socket); this.instanceLock.release(); this.instanceLock = undefined; throw error; }
+    catch (error) { this.listener?.stop(true); this.listener = undefined; removeRunnerSocketFile(paths.socket, false); this.instanceLock.release(); this.instanceLock = undefined; throw error; }
   }
   stop(): void { this.listener?.stop(true); this.listener = undefined; this.cleanupSocketAndLock(); }
   async shutdown(timeoutMs = 5_000): Promise<void> {
@@ -151,7 +181,7 @@ export class RunnerServer {
     if (failures.length) throw Object.assign(new Error(`shutdown unknown-outcome 持久化失败: ${failures.join(",")}`), { code: "RUNNER_SHUTDOWN_JOURNAL_FAILED", commandIds: failures });
     emitCoreLog({ event: "runner-shutdown-completed", moduleType: "runner", moduleId: "session-runner", operation: "shutdown", msg: "runner shutdown completed" });
   }
-  private cleanupSocketAndLock(): void { const socket = runnerPaths(this.dataRoot).socket; if (existsSync(socket) && lstatSync(socket).isSocket()) unlinkSync(socket); this.instanceLock?.release(); this.instanceLock = undefined; }
+  private cleanupSocketAndLock(): void { removeRunnerSocketFile(runnerPaths(this.dataRoot).socket, false); this.instanceLock?.release(); this.instanceLock = undefined; }
   private write(connection: Connection, envelope: RunnerEnvelope, bestEffort = false): boolean {
     try {
       const frame = encodeRunnerFrame(envelope); if (connection.queuedBytes + frame.byteLength > RUNNER_MAX_OUTGOING_BYTES) { if (bestEffort) return false; connection.socket.close(); return false; }

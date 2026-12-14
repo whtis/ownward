@@ -234,12 +234,13 @@ export class DurableJsonlJournal<T> {
   private readCached(): JournalRead<T> {
     if (!existsSync(this.file)) return { records: [], diagnostics: [] };
     const st = statSync(this.file, { bigint: true }), cached = journalCaches.get(this.file);
-    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size === cached.size && st.mtimeNs === cached.mtimeNs && st.ctimeNs === cached.ctimeNs && (st.ino !== 0n || this.matchesCachedAnchors(cached)))
+    const needAnchorCheck = process.platform === "win32" || st.ino === 0n;
+    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size === cached.size && st.mtimeNs === cached.mtimeNs && st.ctimeNs === cached.ctimeNs && (!needAnchorCheck || this.matchesCachedAnchors(cached)))
       return { records: cached.records as T[], diagnostics: [] };
     // 增量尾读：journal 是 append-only（改写一律 tmp+rename 换 inode），同 dev/ino 且只增长时
     // 只读新增字节、只解析新行——跨进程读者（daemon 对着 runner 在写的 events.jsonl 50ms 轮询）
-    // 不再每次全文件重读重解析。Windows 上 Bun stat.ino 恒为 0n，额外校验首尾锚点防同 tick 重写。
-    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size > cached.size && (st.ino !== 0n || this.matchesCachedAnchors(cached))) {
+    // 不再每次全文件重读重解析。Windows 上 NTFS 15.6ms 时间粒度 + 同 FileIndex 原地覆盖不会变 ino/mtimeNs，额外校验首尾锚点。
+    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size > cached.size && (!needAnchorCheck || this.matchesCachedAnchors(cached))) {
       const appended = this.readRange(Number(cached.size), Number(st.size));
       if (appended !== null && appended.endsWith("\n")) {
         const tail = this.parseSnapshot(appended);
@@ -261,6 +262,8 @@ export class DurableJsonlJournal<T> {
     if (!parsed.diagnostics.length) {
       const anchors = sampleAnchors(rawBuf);
       journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: BigInt(rawBuf.byteLength), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, headSample: anchors.headSample, tailSample: anchors.tailSample, records: parsed.records, identities: new Map(parsed.records.map((r) => [this.identity(r), r])) });
+    } else {
+      journalCaches.delete(this.file);
     }
     return parsed;
   }

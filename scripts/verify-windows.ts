@@ -153,7 +153,7 @@ async function main() {
       if (srv.exitCode !== 0) {
         const stderrText = new TextDecoder().decode(srv.stderr);
         const onlyFails = stderrText.split("\n").filter((l) => l.includes("(fail)"));
-        const errLines = stderrText.split("\n").filter((l) => l.includes("error:"));
+        const errLines = stderrText.split("\n").filter((l) => /(?:error:|::error |Error:)/.test(l));
         console.error("=== FAILING TESTS ===");
         console.error(onlyFails.join("\n"));
         console.error("=== ERROR DETAILS (first 120) ===");

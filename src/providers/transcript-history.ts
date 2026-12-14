@@ -107,7 +107,7 @@ function oneFile(root: string, accept: (path: string) => boolean): string {
 }
 export function readClaudeTranscript(nativeRef: string, home = homedir()): RunnerHistoryMessage[] {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(nativeRef)) throw new Error("Claude nativeRef 非法");
-  try { const path = oneFile(join(home, ".claude", "projects"), (p) => p.endsWith(`/${nativeRef}.jsonl`)); const out: RunnerHistoryMessage[] = []; let invalid = 0;
+  try { const path = oneFile(join(home, ".claude", "projects"), (p) => p.endsWith(`/${nativeRef}.jsonl`) || p.endsWith(`\\${nativeRef}.jsonl`)); const out: RunnerHistoryMessage[] = []; let invalid = 0;
     for (const line of boundedLines(path)) { let e: any; try { e = JSON.parse(line); } catch { invalid++; continue; } if (e.isSidechain || e.parent_tool_use_id || e.isMeta) continue; const raw = text(e.message?.content).trim(), value = e.type === "user" ? stripRoleContext(raw) : raw; if ((e.type === "user" || e.type === "assistant") && value) out.push({ role: e.type, text: value.slice(0, MAX_TEXT), ...(typeof e.timestamp === "string" ? { ts: e.timestamp } : {}) }); }
     if (!out.length) return marker(invalid ? "⚠️ Claude 历史记录损坏，未能恢复可显示消息" : "Claude 历史记录中没有可显示消息"); return trimHistoryByBytes(out);
   } catch (error) { return marker(`⚠️ Claude 历史读取失败：${error instanceof Error ? error.message : "未知错误"}`); }

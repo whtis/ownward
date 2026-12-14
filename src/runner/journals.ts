@@ -320,7 +320,7 @@ export function auditRunnerBlobs(dataRoot: string): RunnerBlobAudit {
   }
   const blobs = [...blobSet];
   const otherRunnerFiles = existsSync(runner) ? readdirSync(runner) : [];
-  const materialized = join(runner, "tmp"), crashMaterialized = existsSync(materialized) ? (readdirSync(materialized, { recursive: true }) as string[]).map((f) => `tmp/${f}`) : [];
+  const materialized = join(runner, "tmp"), crashMaterialized = existsSync(materialized) ? (readdirSync(materialized, { recursive: true }) as string[]).map((f) => `tmp/${f.replace(/\\/g, "/")}`) : [];
   return { referenced: [...referenced].sort(), orphans: blobs.filter((f) => !referenced.has(f)).sort(), temporary: [...tempFiles, ...otherRunnerFiles.filter((f) => f.includes(".tmp")), ...crashMaterialized].sort(), backups: otherRunnerFiles.filter((f) => f.includes(".backup.")).sort() };
 }
 

@@ -385,10 +385,16 @@ export async function releaseIdleAgyPresence(
   opts: AgyLockReleaseOptions = {},
 ): Promise<{ releasedPids: number[] }> {
   if (!validConversationId(conversationId)) return { releasedPids: [] };
-  if (isAgyTurnRunning(conversationId, root)) {
+  const locked = isAgyPresenceLocked(conversationId, root);
+  if (locked !== true) {
+    if (isAgyTurnRunning(conversationId, root, { strictLockOnly: true, locked })) {
+      throw Object.assign(new Error("该 Antigravity 会话正在其他终端运行，等本轮结束后再接管"), { code: "SESSION_EXTERNAL_ACTIVE" });
+    }
+    return { releasedPids: [] };
+  }
+  if (isAgyTurnRunning(conversationId, root, { locked: true })) {
     throw Object.assign(new Error("该 Antigravity 会话正在其他终端运行，等本轮结束后再接管"), { code: "SESSION_EXTERNAL_ACTIVE" });
   }
-  if (isAgyPresenceLocked(conversationId, root) !== true) return { releasedPids: [] };
 
   const lockPath = join(root, "presence", `${conversationId}.lock`);
   const pids = await findLockHolderPids(lockPath);

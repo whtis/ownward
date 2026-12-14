@@ -6,7 +6,7 @@
 // 这里保留审批通道，由 Kernel 按策略自动作答，人只看到真正要拍板的那几种。
 // 拿不准的一律问人：宁可多问一次，不能把一次合主干放过去（规则 9 的反面也成立：不许假装安全）。
 import { homedir, tmpdir } from "os";
-import { isAbsolute, join, normalize, win32 } from "path";
+import { posix, win32 } from "path";
 import { normalizeDriveLetter } from "./path-within.ts";
 import { splitShell, stripWrappers } from "./verify-commands.ts";
 
@@ -63,10 +63,11 @@ export function within(path: string, roots: readonly string[], cwd = roots[0]): 
       return p === n || p === `${n}\\` || p.startsWith(prefix);
     });
   }
-  let p = path.replace(/^~(?=\/|$)/, home);
-  if (!isAbsolute(p)) { if (!cwd) return false; p = join(cwd, p); }
-  p = normalize(p);
-  return [...roots, ...TMP_ROOTS].some((r) => { const n = normalize(r).replace(/\/+$/, ""); return p === n || p.startsWith(n + "/"); });
+  const posixHome = isWinPathLike(home) ? "/Users/default" : home;
+  let p = path.replace(/^~(?=\/|$)/, posixHome);
+  if (!posix.isAbsolute(p)) { if (!cwd) return false; p = posix.join(cwd, p); }
+  p = posix.normalize(p);
+  return [...roots, ...TMP_ROOTS.filter((r) => !isWinPathLike(r))].some((r) => { const n = posix.normalize(r).replace(/\/+$/, ""); return p === n || p.startsWith(n + "/"); });
 }
 
 export function isProtected(branch: string, protectedBranches: readonly string[]): boolean {
@@ -160,7 +161,13 @@ function judgeShell(cmd: string, ctx: PolicyContext): PolicyVerdict {
     for (const r of RELEASE) if (r.re.test(body)) return ask(r.why);
     const w = words(body);
     // cd 到工作区外面：后面的改动看不清落在哪，改动类命令问人；只读的照样放
-    if (w[0] === "cd" || w[0] === "pushd") { const to = w[1] ?? "~"; cwd = within(to, ctx.roots, cwd) ? (isAbsolute(to) ? to : join(cwd ?? "", to)) : `!outside:${to}`; continue; }
+    if (w[0] === "cd" || w[0] === "pushd") {
+      const to = w[1] ?? "~";
+      cwd = within(to, ctx.roots, cwd)
+        ? (isWinPathLike(to) || posix.isAbsolute(to) ? to : (cwd && isWinPathLike(cwd) ? win32.join(cwd, to) : posix.join(cwd ?? "", to)))
+        : `!outside:${to}`;
+      continue;
+    }
     const outside = cwd?.startsWith("!outside:");
     if (w[0] === "git") {
       const sub = w.find((x, i) => i > 0 && !x.startsWith("-") && !(w[i - 1] === "-C" || w[i - 1] === "-c")) ?? "";
@@ -212,7 +219,7 @@ function judgeShell(cmd: string, ctx: PolicyContext): PolicyVerdict {
       const target = m[1];
       if (target === "/dev/null" || target.startsWith("&")) continue;
       // 绝对路径看它本身；相对路径跟着 cd 走，cd 到外面了就算外面
-      if ((isAbsolute(target.replace(/^~/, "/")) || isWinPathLike(target)) ? !within(target, ctx.roots) : (outside || !within(target, ctx.roots, cwd))) return ask("写到工作区外面");
+      if ((posix.isAbsolute(target.replace(/^~/, "/")) || isWinPathLike(target)) ? !within(target, ctx.roots) : (outside || !within(target, ctx.roots, cwd))) return ask("写到工作区外面");
     }
     if (/\bsed\s+(?:-\S*i|--in-place)/.test(body) && outside) return ask("在工作区外面改文件");
   }

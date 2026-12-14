@@ -99,10 +99,10 @@ export class UsageStore {
   /** 删库重来：库坏了 / schema 升级。它只是派生物，重扫一遍就回来了 */
   reset(): void { try { this.close(); } catch { /* 已经坏了 */ } this.create(); }
   close(): void { this.db.close(false); if (process.platform === "win32") Bun.gc(true); }
-  getMeta(key: string): string | undefined { return this.db.query<{ value: string }, [string]>("select value from meta where key = ?").get(key)?.value; }
+  getMeta(key: string): string | undefined { const s = this.db.prepare<{ value: string }, [string]>("select value from meta where key = ?"); try { return s.get(key)?.value; } finally { s.finalize(); } }
   setMeta(key: string, value: string): void { this.db.run("insert into meta(key, value) values (?, ?) on conflict(key) do update set value = excluded.value", [key, value]); }
   /** 已入库或已看过（不收）的事件：重扫时直接跳过，不读 payload */
-  has(eventId: string): boolean { return !!this.db.query("select 1 from turns where eventId = ?1 union all select 1 from seen where eventId = ?1").get(eventId); }
+  has(eventId: string): boolean { const s = this.db.prepare("select 1 from turns where eventId = ?1 union all select 1 from seen where eventId = ?1"); try { return !!s.get(eventId); } finally { s.finalize(); } }
   pruneSeen(before: string): number { return this.db.run("delete from seen where at < ?", [before]).changes; }
   /** 一批轮次一个事务；已有的 eventId 原样跳过（重扫幂等）。返回新插入的条数 */
   insert(batch: readonly { turn: UsageTurn; models: UsageTurnModel[] }[], meta: Record<string, string> = {}, seen: readonly { eventId: string; at: string }[] = []): number {
@@ -110,68 +110,77 @@ export class UsageStore {
     const model = this.db.prepare("insert or ignore into turn_models(eventId, model, inputTokens, cacheReadTokens, cacheCreateTokens, outputTokens, costUsd) values (?, ?, ?, ?, ?, ?, ?)");
     const skip = this.db.prepare("insert or ignore into seen(eventId, at) values (?, ?)");
     let added = 0;
-    this.db.transaction(() => {
-      for (const e of seen) skip.run(e.eventId, e.at);
-      for (const { turn: t, models } of batch) {
-        if (turn.run(t.eventId, t.at, t.day, t.sessionId, t.commandId, t.providerId, t.model, t.inputTokens, t.cacheReadTokens, t.cacheCreateTokens, t.outputTokens, t.costUsd, t.durationMs).changes !== 1) continue;
-        added++;
-        for (const m of models) model.run(t.eventId, m.model, m.inputTokens, m.cacheReadTokens, m.cacheCreateTokens, m.outputTokens, m.costUsd);
-      }
-      for (const [k, v] of Object.entries(meta)) this.setMeta(k, v);
-    })();
+    try {
+      this.db.transaction(() => {
+        for (const e of seen) skip.run(e.eventId, e.at);
+        for (const { turn: t, models } of batch) {
+          if (turn.run(t.eventId, t.at, t.day, t.sessionId, t.commandId, t.providerId, t.model, t.inputTokens, t.cacheReadTokens, t.cacheCreateTokens, t.outputTokens, t.costUsd, t.durationMs).changes !== 1) continue;
+          added++;
+          for (const m of models) model.run(t.eventId, m.model, m.inputTokens, m.cacheReadTokens, m.cacheCreateTokens, m.outputTokens, m.costUsd);
+        }
+        for (const [k, v] of Object.entries(meta)) this.setMeta(k, v);
+      })();
+    } finally {
+      turn.finalize();
+      model.finalize();
+      skip.finalize();
+    }
     return added;
   }
-  count(): number { return this.db.query<{ n: number }, []>("select count(*) as n from turns").get()?.n ?? 0; }
+  count(): number { const s = this.db.prepare<{ n: number }, []>("select count(*) as n from turns"); try { return s.get()?.n ?? 0; } finally { s.finalize(); } }
+  private all<R>(sql: string, ...params: any[]): R[] { const s = this.db.prepare<R, any[]>(sql); try { return s.all(...params); } finally { s.finalize(); } }
+  private one<R>(sql: string, ...params: any[]): R | null { const s = this.db.prepare<R, any[]>(sql); try { return s.get(...params); } finally { s.finalize(); } }
 
   // ---- 读：窗口内按 (天, 会话) 聚合；按模型；覆盖率 ----
   bySessionDay(from: string, to: string): SessionDayRow[] {
-    return this.db.query<SessionDayRow, [string, string]>(`select day, sessionId, count(*) as turns, sum(inputTokens) as inputTokens, sum(cacheReadTokens) as cacheReadTokens,
+    return this.all<SessionDayRow>(`select day, sessionId, count(*) as turns, sum(inputTokens) as inputTokens, sum(cacheReadTokens) as cacheReadTokens,
       sum(cacheCreateTokens) as cacheCreateTokens, sum(outputTokens) as outputTokens, sum(costUsd) as costUsd, max(at) as lastAt
-      from turns where day >= ? and day <= ? group by day, sessionId`).all(from, to);
+      from turns where day >= ? and day <= ? group by day, sessionId`, from, to);
   }
   byModel(from: string, to: string): ModelRow[] {
     // 带 models 展开的轮次按展开算（子代理的模型各占一桶）；老记录 / codex 没展开的按 turns.model（老记录是空串）
-    return this.db.query<ModelRow, [string, string, string, string]>(`
+    return this.all<ModelRow>(`
       select m.model as model, count(distinct m.eventId) as turns, sum(m.inputTokens) as inputTokens, sum(m.cacheReadTokens) as cacheReadTokens, sum(m.cacheCreateTokens) as cacheCreateTokens,
         sum(m.outputTokens) as outputTokens, sum(m.costUsd) as costUsd
         from turn_models m join turns t on t.eventId = m.eventId where t.day >= ? and t.day <= ? group by m.model
       union all
       select t.model as model, count(*) as turns, sum(t.inputTokens), sum(t.cacheReadTokens), sum(t.cacheCreateTokens), sum(t.outputTokens), sum(t.costUsd)
-        from turns t where t.day >= ? and t.day <= ? and not exists (select 1 from turn_models m where m.eventId = t.eventId) group by t.model`).all(from, to, from, to);
+        from turns t where t.day >= ? and t.day <= ? and not exists (select 1 from turn_models m where m.eventId = t.eventId) group by t.model`, from, to, from, to);
   }
   coverage(from: string, to: string): UsageStats["coverage"] {
-    const w = this.db.query<{ turns: number; withModel: number | null; withCost: number | null }, [string, string]>(
-      "select count(*) as turns, sum(model != '') as withModel, sum(costUsd is not null) as withCost from turns where day >= ? and day <= ? and providerId = 'claude'").get(from, to);
+    const w = this.one<{ turns: number; withModel: number | null; withCost: number | null }>(
+      "select count(*) as turns, sum(model != '') as withModel, sum(costUsd is not null) as withCost from turns where day >= ? and day <= ? and providerId = 'claude'", from, to);
     // 「从什么时候起有明细」看整本台账，不只窗口：前端拿它说「这之前的记录没有模型 / 费用」
-    const first = this.db.query<{ at: string | null }, []>("select min(at) as at from turns where providerId = 'claude' and (model != '' or costUsd is not null)").get();
+    const first = this.one<{ at: string | null }>("select min(at) as at from turns where providerId = 'claude' and (model != '' or costUsd is not null)");
     return { turns: w?.turns ?? 0, turnsWithModel: w?.withModel ?? 0, turnsWithCost: w?.withCost ?? 0, firstDetailedAt: first?.at ?? null };
   }
   bySessionDuration(from: string, to: string): SessionDurationRow[] {
-    return this.db.query<SessionDurationRow, [string, string]>(`
+    return this.all<SessionDurationRow>(`
       select sessionId, count(*) as turns,
         sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
         sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount,
         max(at) as lastAt
-      from turns where day >= ? and day <= ? group by sessionId`).all(from, to);
+      from turns where day >= ? and day <= ? group by sessionId`, from, to);
   }
   byProvider(from: string, to: string): ProviderRow[] {
-    return this.db.query<ProviderRow, [string, string]>(`
+    return this.all<ProviderRow>(`
       select providerId, count(*) as turns, count(distinct sessionId) as sessions,
         sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
         sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount
-      from turns where day >= ? and day <= ? group by providerId`).all(from, to);
+      from turns where day >= ? and day <= ? group by providerId`, from, to);
   }
   byModelDuration(from: string, to: string): ModelDurationRow[] {
-    return this.db.query<ModelDurationRow, [string, string]>(`
+    return this.all<ModelDurationRow>(`
       select model, providerId, count(*) as turns,
         sum(case when durationMs is not null and durationMs > 0 then durationMs else 0 end) as totalDurationMs,
         sum(case when durationMs is not null and durationMs > 0 then 1 else 0 end) as durationCount
-      from turns where day >= ? and day <= ? group by model, providerId`).all(from, to);
+      from turns where day >= ? and day <= ? group by model, providerId`, from, to);
   }
   byDayTurns(from: string, to: string): DayTurnsRow[] {
-    return this.db.query<DayTurnsRow, [string, string]>(
+    return this.all<DayTurnsRow>(
       "select day, count(*) as turns, count(distinct sessionId) as sessions from turns where day >= ? and day <= ? group by day",
-    ).all(from, to);
+      from, to,
+    );
   }
 }
 type SessionDayRow = { day: string; sessionId: string; turns: number; inputTokens: number; cacheReadTokens: number; cacheCreateTokens: number; outputTokens: number; costUsd: number | null; lastAt: string };

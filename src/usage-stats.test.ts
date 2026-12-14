@@ -10,7 +10,12 @@ import { parseStatsDays, resetUsageStatsForTest, shiftDay, sweepUsage, usageStat
 import { fmt } from "./util.ts";
 
 const roots: string[] = [];
-afterEach(() => { for (const r of roots.splice(0)) { resetUsageStatsForTest(r); rmSync(r, { recursive: true, force: true }); } });
+afterEach(() => {
+  const toRemove = roots.splice(0);
+  for (const r of toRemove) resetUsageStatsForTest(r);
+  Bun.gc(true);
+  for (const r of toRemove) rmSync(r, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
 function fixture() { const root = mkdtempSync(join(tmpdir(), "ownward-usage-")); roots.push(root); return { root, commands: new RunnerCommandJournal(root), events: new RunnerEventJournal(root) }; }
 
 /** 当地正午附近的「现在」：往前挪整天也落不到别的日子上 */
@@ -33,8 +38,8 @@ const detailed = (input: number, output: number, cost: number, model = "claude-o
 });
 const legacy = (input: number, output: number) => ({ scope: "turn", inputTokens: input, outputTokens: output, contextTokens: input, contextWindow: 1_000_000 });
 const codex = (input: number, cached: number, output: number) => ({ inputTokens: input, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: 3, contextTokens: input });
-function rows(root: string) { return (usageStore(root) as any).db.query("select * from turns order by eventId").all() as any[]; }
-function modelRows(root: string) { return (usageStore(root) as any).db.query("select * from turn_models order by eventId, model").all() as any[]; }
+function rows(root: string) { const s = (usageStore(root) as any).db.prepare("select * from turns order by eventId"); try { return s.all() as any[]; } finally { s.finalize(); } }
+function modelRows(root: string) { const s = (usageStore(root) as any).db.prepare("select * from turn_models order by eventId, model"); try { return s.all() as any[]; } finally { s.finalize(); } }
 
 describe("sweepUsage", () => {
   test("只收 turn 级：request 级忽略、codex 无 scope 当一轮、老 payload model 空串 cost null；models 展开入库时 inputTokens 加回缓存", async () => {
@@ -102,7 +107,7 @@ describe("sweepUsage", () => {
     const [oldReq] = turn(f, "s-old", at(11), [request(), legacy(100, 1)]);
     const [newReq] = turn(f, "s-new", at(0), [request("claude-sonnet-5"), legacy(200, 2)]);
     expect(await sweepUsage({ root: f.root })).toMatchObject({ added: 2, scanned: 4 });
-    const seen = () => ((usageStore(f.root) as any).db.query("select eventId from seen order by eventId").all() as any[]).map((r) => r.eventId);
+    const seen = () => { const s = (usageStore(f.root) as any).db.prepare("select eventId from seen order by eventId"); try { return (s.all() as any[]).map((r) => r.eventId); } finally { s.finalize(); } };
     expect(seen()).toEqual([oldReq, newReq].sort());
     // 删掉热 journal 里那条 request 级的 blob：重扫要是还去读它，skipped 就会 +1
     const reqEvent = f.events.readStrict().find((e) => e.eventId === newReq)!;
