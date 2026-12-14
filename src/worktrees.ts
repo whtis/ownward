@@ -70,8 +70,8 @@ function projectDirOf(path: string): string {
   try {
     if (statSync(pointer).isDirectory()) return path;   // 独立仓库，不是 worktree
     const gitdir = readFileSync(pointer, "utf8").trim().replace(/^gitdir:\s*/, "");
-    const at = gitdir.indexOf("/.git/worktrees/");
-    return at > 0 ? gitdir.slice(0, at) : "";
+    const m = /[\\/]\.git[\\/]worktrees[\\/]/.exec(gitdir);
+    return m && m.index > 0 ? gitdir.slice(0, m.index) : "";
   } catch { return ""; }
 }
 

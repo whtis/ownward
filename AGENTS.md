@@ -35,6 +35,6 @@ Ownward 是 macOS 上事件驱动的个人工作台。Bun / TypeScript daemon �
    - 唯一例外（2026-10-25 用户拍板）：日报里证据能在当天会话收割/任务里逐字找到的**项目决策**——即我自己开发时做的决定——
      直接记入 `projects/<slug>/decisions.md`（带 `<!-- auto:id -->` 标记、相似去重、角色页「最近自动记入」可撤销）。
      别人消息里的、对话里存的、排查纠正、README 现状、memory/ 下的人物承诺目标，仍然只能走候选
-   - evolve 待上线的卡带「上线 / 不上线」，进那件事的请求坞，人在坞里点键算人拍板；处理器（`src/choice-handlers.ts`）只认 web / lark / mobile 入口，`api` / `vertical` 来源一律 403，「上线」调的是和 `/api/evolve/apply` 同一个 `applyEvolve`
+   - evolve 存量卡带「上线 / 不上线」，进那件事的请求坞；处理器（`src/choice-handlers.ts`）仍只认 web / lark / mobile 入口（`api` / `vertical` 来源一律 403），V4 移除自演进快照后「上线」显式拒绝且不关卡，「不上线」记 notice 并正常关卡
 5. `verify.sh` 的 `tsc --noEmit` 不能删（bun 不做类型检查）
 6. 代码发布必须走上述发布流程。只有隔离分支提交通过 `:4519` 预发布与无头 Chrome 冒烟验证后才可上生产。

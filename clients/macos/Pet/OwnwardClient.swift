@@ -24,10 +24,12 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     private var started = false
     private var authTripped = false
     private var nativeNotifyReady = false
+    private var connectionGeneration: UInt64 = 0
 
     func start() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.connectionGeneration &+= 1
             self.stopped = false
             self.started = true
             self.authTripped = false
@@ -49,6 +51,7 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     func reconnectForConnectionChange() {
         queue.async { [weak self] in
             guard let self, self.started else { return }
+            self.connectionGeneration &+= 1
             self.stopped = false
             self.authTripped = false
             self.retryDelay = 1.5
@@ -93,6 +96,7 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.connectionGeneration &+= 1
             self.stopped = true
             self.retryWorkItem?.cancel()
             self.retryWorkItem = nil
@@ -168,12 +172,13 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
 
     private func fetchInitial() {
         guard !stopped, !authTripped else { return }
+        let gen = connectionGeneration
         let ep = ConnectionEndpointBox.shared.current()
         let stateReq = makeRequest("/api/state", timeout: 4, endpoint: ep)
         URLSession.shared.dataTask(with: stateReq) { [weak self] data, resp, err in
             guard let self else { return }
             self.queue.async {
-                guard !self.stopped, !self.authTripped else { return }
+                guard !self.stopped, !self.authTripped, self.connectionGeneration == gen else { return }
                 if let err {
                     self.snapshot.connected = false
                     self.snapshot.errorMessage = err.localizedDescription
@@ -206,7 +211,7 @@ final class OwnwardClient: NSObject, URLSessionDataDelegate {
             guard let self, let data,
                   let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
             self.queue.async {
-                guard !self.stopped, !self.authTripped else { return }
+                guard !self.stopped, !self.authTripped, self.connectionGeneration == gen else { return }
                 self.applyWorkJSON(data)
                 self.snapshot.connected = true
                 self.snapshot.authFailed = false

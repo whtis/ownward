@@ -1,10 +1,8 @@
-// fix2 工作区：旧 web 有、新前端补上的任务动作（terminal 收尾 / 接管、沙箱开关、追加目录、置顶、退订、隐藏项目、飞行记录、在编辑器打开）。
+// fix2 工作区：任务动作（沙箱开关、追加目录、置顶、退订、隐藏项目、飞行记录、在编辑器打开）。
 // 每个动作都把服务端那句话照实说出来：做成了 toast 服务端 msg，没做成摆服务端 msg 与状态码（规则 9：不吞成「成功」，也不静默 no-op）。
-// 形状是 src/contract/fix2-work.ts 的手抄子集，test/contract/web-mirror.ts 对拍。
 import { signal } from "@preact/signals";
 import { getJSON, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
-import { navigate } from "../router.ts";
 import { tasks } from "../state.ts";
 import { refreshPending } from "../state/decisions.ts";
 import { pinned } from "../state/pinned.ts";
@@ -28,21 +26,6 @@ async function say(path: string, body: unknown, okText: string): Promise<Outcome
   const msg = t(r.msg || (r.ok ? okText : "没办成"));
   toast(r.ok ? msg : r.status ? `${msg}（${r.status}）` : msg, r.ok ? "info" : "bad");
   return { ok: r.ok, msg, status: r.ok ? 200 : r.status, raw: r as unknown as Record<string, unknown> };
-}
-
-/** 结束 terminal 任务并收割（不杀 Terminal 里的进程）。服务端只认 terminal 任务 */
-export async function finishTerminal(id: string): Promise<Outcome> {
-  const r = await say("/api/task/done", { id }, "已结束并收割");
-  void refreshWork();
-  return r;
-}
-
-/** terminal 任务接管到引擎：成功跳到新会话（Terminal 里还开着会 409，照实说） */
-export async function adoptTerminal(id: string): Promise<Outcome> {
-  const r = await say("/api/task/adopt-terminal", { id }, "已接管");
-  const nid = (r.raw.task as { id?: string } | undefined)?.id;
-  if (r.ok && nid) { await refreshWork(); navigate({ item: nid, view: "chat", turn: null }); }
-  return r;
 }
 
 /** Codex 沙箱开关：full=true 解除沙箱。测试模式没有 Runner 会 409/503，原样摆出 */
@@ -109,18 +92,10 @@ export function pinRefOfItem(
   return ref ? { kind: "task", ref, project: it.who?.project, title: it.title } : null;
 }
 
-export function isItemPinned(
-  it: Pick<WorkItem, "id" | "kind" | "title" | "who" | "links" | "room">,
-  list = pinned.value,
-): boolean {
-  const ref = pinRefOfItem(it);
-  return ref ? isPinned(ref.kind, ref.ref, list) : false;
-}
-
 let auxAt = 0, auxP: Promise<void> | null = null;
 /** 置顶 + 隐藏项目两份小列表；5 秒内不重拉，拉不到留着上一份 */
 export function loadListAux(force = false): Promise<void> {
-  if (auxP) return auxP;
+  if (auxP) return force ? auxP.then(() => loadListAux(true)) : auxP;
   if (!force && Date.now() - auxAt < 5_000) return Promise.resolve();
   auxP = Promise.all([
     getJSON<{ pinned?: PinnedView[] }>("/api/sessions/pinned").then((r) => { if (Array.isArray(r?.pinned)) pinned.value = r.pinned; }, () => { /* 留着上一份 */ }),

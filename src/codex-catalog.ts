@@ -7,6 +7,8 @@ import { existsSync, readFileSync, statSync } from "fs";
 import { homedir } from "os";
 import { isAbsolute, join } from "path";
 import { MODEL_ID_RE } from "./pi-catalog.ts";
+import { killProcessByTimeout } from "./process-tree.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 export type CodexEffort = typeof CODEX_EFFORTS[number];
@@ -166,8 +168,8 @@ export function probeCodexCatalog(
     try {
       if (!command.length || !command[0]) throw new Error("命令为空");
       const env = { ...(options.env ?? process.env), ...(options.home ? { CODEX_HOME: options.home } : {}) };
-      const proc = Bun.spawn([...command, "debug", "models"], { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-      const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, PROBE_TIMEOUT_MS);
+      const proc = Bun.spawn(resolveSpawnCommand([...command, "debug", "models"], { env }), { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      const timer = setTimeout(() => { killProcessByTimeout(proc); }, PROBE_TIMEOUT_MS);
       const [stdout, stderr, code] = await Promise.all([
         new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
         new Response(proc.stderr as ReadableStream<Uint8Array>).text(),

@@ -1,0 +1,363 @@
+/* 右侧多标签分栏（DESIGN.md 纸墨 / 石墨克制风格：全 token、1px 发丝线、停靠零阴影、48px 顶栏对齐）。 */
+
+.nx-stage-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.nx-stage-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.nx-stage-main > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* ============ 分栏容器 ============ */
+.nx-sp {
+  flex: none;
+  width: var(--nx-side-pane-w, 480px);
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+}
+html[data-wp] .nx-sp:not([data-overlay="true"]) {
+  background: transparent;
+}
+.nx-sp[data-overlay="true"] {
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 42;
+  width: min(var(--nx-side-pane-w, 480px), 92%);
+  background: var(--surface-popover, var(--surface-2));
+  box-shadow: var(--shadow-popover);
+  animation: nx-sheet-left .18s ease-out;
+}
+.nx-sp-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 41;
+  border: 0;
+  background: color-mix(in srgb, var(--text-primary) 18%, transparent);
+}
+
+/* ============ 48px 标签头栏（与 .nx-head-bar / .nx-panel-tabs 严格等高） ============ */
+.nx-sp-head {
+  flex: none;
+  height: 48px;
+  min-height: 48px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+}
+.nx-sp[data-overlay="true"] .nx-sp-head {
+  background: transparent;
+}
+.nx-sp-tabs {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.nx-sp-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.nx-sp-tab {
+  position: relative;
+  flex: none;
+  max-width: 210px;
+  display: inline-flex;
+  align-items: center;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--text-secondary);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.nx-sp-tab:hover {
+  color: var(--text-primary);
+}
+.nx-sp-tab[data-active="true"] {
+  color: var(--text-primary);
+  border-bottom-color: var(--text-primary);
+}
+
+.nx-sp-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  max-width: 184px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 450 12.5px/1 var(--font-ui);
+  cursor: pointer;
+  min-width: 0;
+}
+.nx-sp-tab[data-active="true"] .nx-sp-tab-btn {
+  font-weight: 600;
+}
+.nx-sp-tab-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -3px;
+  border-radius: 4px;
+}
+.nx-sp-tab-ico {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: .75;
+}
+.nx-sp-tab-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nx-sp-tab-line {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.nx-sp-tab-x {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-right: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: 14px/1 var(--font-ui);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+.nx-sp-tab[data-active="true"] .nx-sp-tab-x,
+.nx-sp-tab:hover .nx-sp-tab-x,
+.nx-sp-tab:focus-within .nx-sp-tab-x {
+  opacity: 1;
+}
+.nx-sp-tab-x:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+@media (hover: none) {
+  .nx-sp-tab-x {
+    opacity: 1;
+  }
+}
+
+.nx-sp-head-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 4px;
+  border-left: 1px solid var(--border-subtle);
+  margin: 9px 0;
+}
+
+/* ============ 收起但保留标签时的极简右侧窄条 ============ */
+.nx-sp-collapsed {
+  flex: none;
+  width: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 0;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+}
+html[data-wp] .nx-sp-collapsed {
+  background: transparent;
+}
+.nx-sp-collapsed-btn {
+  width: 26px;
+  padding: 6px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.nx-sp-collapsed-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.nx-sp-collapsed-cnt {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.nx-sp-collapsed-clear {
+  width: 24px;
+  height: 24px;
+}
+
+/* ============ 分栏内容与路径条 ============ */
+.nx-sp-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.nx-lf-view {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.nx-sp-pathbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+  padding: 4px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.nx-sp-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.nx-sp-bar-note {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.nx-lf-embedded .nx-lf-bar {
+  padding: 7px 14px;
+}
+
+/* 行号点选引用 */
+.nx-lf-gutter-btn {
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: right;
+  transition: color 100ms ease;
+}
+.nx-lf-gutter-btn:hover {
+  color: var(--accent);
+}
+.nx-lf-cline[data-sel="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.nx-lf-quote-btn {
+  color: var(--accent);
+}
+
+/* ============ Share / Web iframe 与原生槽 ============ */
+.nx-sp-frame-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.nx-sp-iframe-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2);
+}
+.nx-sp-iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--surface-2);
+}
+.nx-sp-foot-note {
+  flex: none;
+  padding: 5px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.nx-sp-native-slot {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+@media (max-width: 640px) {
+  .nx-sp[data-overlay="true"] {
+    left: 0;
+    width: 100%;
+    border-left: 0;
+    animation: nx-sheet-up .18s ease-out;
+  }
+  .nx-sp-head {
+    height: 46px;
+    min-height: 46px;
+  }
+  .nx-sp-tab-x {
+    width: 28px;
+    height: 28px;
+  }
+  .nx-sp-collapsed {
+    display: none;
+  }
+}

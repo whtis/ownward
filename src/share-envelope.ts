@@ -43,3 +43,20 @@ export function stripShareContextEnvelope(text: string): string | undefined {
   const after = end + SHARE_CONTEXT_CLOSE.length + 1;
   return text.slice(after).replace(/^\s+/, "");
 }
+
+const SHARE_URL_TOKEN_RE = /\/share\/(?:private|link|code|auth)\/([A-Za-z0-9_-]{8,64})(?=[/?#\s"'`<>()[\]{}，。、；：！？）》】]|$)/g;
+
+/** 从用户原始消息里提取显式贴出的 Ownward 分享 token（去重保序，最多 8 个），供新开任务原地更新原分享页。 */
+export function extractShareTokensFromText(text: string | undefined): string[] {
+  if (typeof text !== "string" || !text.includes("/share/")) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of text.matchAll(SHARE_URL_TOKEN_RE)) {
+    const token = m[1];
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= 8) break;
+  }
+  return out;
+}

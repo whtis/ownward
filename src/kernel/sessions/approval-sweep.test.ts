@@ -136,14 +136,13 @@ describe("审批策略接进审批巡检", () => {
     } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      await new KernelSessionService(root, { mode: "runner", roots: [root] }).send("task", { text: "go" });
+      await new KernelSessionService(root, { roots: [root] }).send("task", { text: "go" });
       for (let i = 0; i < 300; i++) { if (new RunnerEventJournal(root).readStrict().some((e) => e.type === "approval-requested") && reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "running")) break; await Bun.sleep(10); }
       await sweepRunnerApprovals(root, { conf: on, lookups: lookups() });
       expect(responses).toEqual(["allow"]);
       const audit = readFileSync(join(root, "approval-audit.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
       expect(audit).toEqual([expect.objectContaining({ taskId: "task", requestId: "req-1", decision: "auto-allow", by: "policy" })]);
-      const sweepState = join(root, "kernel", "approval-sweep.json");
-      expect(existsSync(sweepState) ? Object.keys(JSON.parse(readFileSync(sweepState, "utf8")).notified) : []).toEqual([]);
+      expect(existsSync(join(root, "kernel", "approval-sweep.json"))).toBe(false);;
     } finally { server.stop(); rmSync(root, { recursive: true, force: true }); }
   });
 });
@@ -165,15 +164,14 @@ describe("sweepRunnerApprovals：会话已切到全部放行", () => {
     } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      await new KernelSessionService(root, { mode: "runner", roots: [root] }).send("task", { text: "go" });
+      await new KernelSessionService(root, { roots: [root] }).send("task", { text: "go" });
       // 审批答复要绑当前 active run：等审批落盘、run 投影成 running 再扫
       for (let i = 0; i < 300; i++) { if (new RunnerEventJournal(root).readStrict().some((e) => e.type === "approval-requested") && reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "running")) break; await Bun.sleep(10); }
       await sweepRunnerApprovals(root);
       expect(responses).toEqual(["allow"]);
       const audit = readFileSync(join(root, "approval-audit.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
       expect(audit).toEqual([expect.objectContaining({ taskId: "task", requestId: "req-1", decision: "auto-allow", by: "system", kind: "bash", pattern: "grep" })]);
-      const sweepState = join(root, "kernel", "approval-sweep.json");
-      expect(existsSync(sweepState) ? Object.keys(JSON.parse(readFileSync(sweepState, "utf8")).notified) : []).toEqual([]);   // 没弹过卡
+      expect(existsSync(join(root, "kernel", "approval-sweep.json"))).toBe(false);;   // 没弹过卡
     } finally { server.stop(); rmSync(root, { recursive: true, force: true }); }
   });
 });

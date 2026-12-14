@@ -68,7 +68,7 @@ export function isSilentAck(text: string | undefined): boolean {
 const SHIFT_ALERT_PREFIX_RE = /^(?:[#>*-]\s*)*(?:\*{1,2})?(?:⚠️\s*)?(?:\[\s*)?(SHIFT_ALERT|SHIFT_BLOCKED|SHIFT_ERROR|SHIFT_PROBLEM)(?:\s*\])?(?:\*{1,2})?(?:\s*[:：—-]\s*|\s+|$)/i;
 
 /** 判定正常退出的 Shift 是否通过显式协议标记上报了业务告警或执行失败，并剥离前缀标记。
- *  SHIFT_ERROR 归为 error（红点「出错了」）；SHIFT_ALERT / SHIFT_BLOCKED / SHIFT_PROBLEM 归为 alert（暖色「定时告警」）。 */
+ *  SHIFT_ERROR 归为执行错误；SHIFT_ALERT / SHIFT_BLOCKED / SHIFT_PROBLEM 归为任务报告的异常。 */
 export function parseShiftAlert(text: string | undefined): { alert: boolean; severity?: "alert" | "error"; body: string } {
   const raw = String(text || "").trim();
   if (!raw) return { alert: false, body: "" };
@@ -444,8 +444,16 @@ export class ShiftService {
       this.timer = null;
     }
     if (!this.started) return;
+    let jobs: ShiftJob[];
+    try {
+      jobs = this.list();
+    } catch (e) {
+      log(`shift armTimer error: ${e instanceof Error ? e.message : String(e)}`);
+      this.timer = setTimeout(() => { void this.tick(); }, MAX_TIMER_DELAY_MS);
+      this.timer.unref?.();
+      return;
+    }
     const nowMs = this.deps.now();
-    const jobs = this.list();
     const hasRunning = jobs.some((j) => !!j.state.runningTaskId);
     let earliest: number | null = hasRunning ? nowMs + 5_000 : null;
     for (const j of jobs) {

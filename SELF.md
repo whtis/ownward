@@ -41,7 +41,7 @@
 - **V1 冻结在 tag `v1-final`**（3ca1fcf，桌面端改版前最后一个生产版本），之后不再维护。
 - **V2 冻结在 tag `v2-final`**（fcf099e，2026-11-04 的 master），之后不再维护。
 - **V3** 完成五层 / 四个 seam / Preact 新前端 / 移动端对齐 / 删除旧 web（`web/*.js` 与 `/legacy/`）。
-- **V4（当前 `master`）**：架构规范见 `ARCHITECTURE.md`，**不为 V1–V3 留兼容包袱**——移除 `role-main` / `consult-role` / `shelf` / `routines` / `proactive` / `wake-guard` / `chat.ts` / 内置 `gmail` & `stock` 源与 `data/releases/` 快照部署；新增 `src/config/` 原子热重载、`src/orchestrator/`（Topic × Master）、`src/shift/` 统一定时调度、`src/plugins/` + `src/portfolio/` 插件与只读资产网关、`src/providers/agy/`、异步引导，以及统一到 `clients/{macos,ios,android}/` 的四端客户端。回退旧版前务必先备份 `data/` 和 vault。
+- **V4（当前 `master`）**：架构规范见 `ARCHITECTURE.md`，**不为 V1–V3 留兼容包袱**——移除 `role-main` / `consult-role` / `shelf` / `routines` / `proactive` / `wake-guard` / `chat.ts` / 内置 `gmail` & `stock` 源与 `data/releases/` 快照部署；新增 `src/config/` 原子热重载、`src/orchestrator/`（内联双脑论证）、`src/rooms/`（多角色协作室）、`src/shift/` 统一定时调度、`src/plugins/` + `src/portfolio/` 插件与只读资产网关、`src/providers/agy/`、异步引导，以及统一到 `clients/{macos,ios,android}/` 的四端客户端。回退旧版前务必先备份 `data/` 和 vault。
 
 ## 模块地图（逐文件）
 
@@ -98,8 +98,8 @@ src/watchdog.ts      看门狗（daemon 1 分钟）：后台任务 stuckMinutes 
                      工具在跑（toolMinutes 内）不算卡
 src/delegation.ts     普通角色事项的同 scope 协作工具（Claude / Agy / Codex 统一经 /mcp/agent）：稳定 request_key → 原 main-requests 台账 → 创建时冻结父/root关系；workspace 权限、真实目录校验、三层/十六任务上限（已移除单角色活跃任务并发上限）。read_delegations 只读直接回报；新回报随用户下一轮附上，同 clientMutationId 冻结信封，持久排队/发送后才记已读，不进人工决定 Notice。没有后台自动唤醒父事项
 src/collaboration-view.ts 协作树及主卡聚合的纯投影：子仍运行父显示等待，异常保持可见；本轮结束/已有回报不等于验收或上线。workbench 详情 collaboration + WorkItem.collaboration，前端 work/Collaboration.tsx 可跳子事项、展开原文；列表/计数有父卡时只数父一次
-                     无仓库角色长期沟通用 ~/.ownward/workspaces/<运行时命名空间> 下的独立目录（mainWorkspace=isolated），不对 vault 给 workspace 写权、不跑 git reset/clean/maintain。历史 mainNoRepo 只读保留，不再后台自动清理。所有在岗角色可打开，不再看 mainSession 名单
-src/orchestrator/    V4 Topic × Master 操盘编排：topics.ts（Topic/Line 状态机）、tools.ts（MCP 编排工具）、wakeup.ts（deliverPending 自动唤醒）、watcher.ts（只读独立核验与原会话打回）、debate.ts（双脑论证）
+                     无仓库角色长期沟通用 ~/.ownward/workspaces/<运行时命名空间> 下的独立目录（workspaceKind=scratch），不对 vault 给 workspace 写权、不跑 git reset/clean/maintain。历史 mainNoRepo 只读保留，不再后台自动清理。所有在岗角色可打开，不再看 mainSession 名单
+src/orchestrator/    内联双脑方案论证：debate.ts（Proposer vs Critic 异构审视与论证摘要卡）、tools.ts（debate_plan MCP 工具）
 src/plugins/         V4 统一插件与远程连接器：loader.ts（~/.ownward/plugins 文件约定加载器与飞书触发路由）、mcp-oauth.ts（远程 HTTP MCP OAuth 2.1 + PKCE，内置 IBKR / 长桥）、mcp-gateway-tools.ts（只读 MCP 网关，硬拦截写/交易操作）、stdio-mcp.ts（本地 stdio MCP 桥接）、schema-sanitize.ts、custom-views.ts（自定义视图与侧栏固定）
 src/portfolio/index.ts 双券商（IBKR + 长桥）只读资产汇总与 portfolio_overview MCP 工具
 src/onboarding.ts    异步引导与持久化导入队列（配合 onboarding-index.ts / onboarding-scan-worker.ts），确认后即进工作台、后台索引并支持重启恢复与目录撤销
@@ -123,8 +123,8 @@ src/capture.ts       自动收割：定时扫描 ~/.claude/projects 全部 trans
                      按 git 远程分流（vault.workRemoteMatch，未配置则不分流）——替代旧的手动 session wrap
                      cwd 在 vault 里的一律算内部不收（Ownward 主会话、停用的无仓库主会话的 transcript 不当第一人称素材，红线 4）
 src/command-report.ts 一条命令有结论了吗：按命令终态判，不按消息时间戳。主会话台账和主助手带回共用（judgeCommand / reportFromCommand）；要对得上命令，追加的话必须带 clientMutationId + solo 独占一帧
-src/agent-mcp.ts     Agent MCP 网关（/mcp/agent）与异步任务台账（data/roles/main-requests.jsonl）：V4 移除长期角色主会话 role-main 与 consult-role，保留 /mcp/agent 鉴权（按 token→session→kind 校验）、台账巡检 sweepAgentLedger（含并发单飞与 dirty 尾重跑）与终态唤醒 deliverPendingWakeups
-src/agent-tool-registry.ts daemon 侧 MCP 工具注册表（按 org-main / task / topic-master 过滤 + 跨引擎 Schema 严格校验），统一加载 org-main / ask-user / delegation / orchestrator / shift / plugins / portfolio 模块
+src/agent-mcp.ts     Agent MCP 网关（/mcp/agent）与异步任务台账（data/roles/main-requests.jsonl）：V4 移除长期角色主会话 role-main 与 consult-role，保留 /mcp/agent 鉴权（按 token→session→kind 校验）与台账巡检 sweepAgentLedger（含并发单飞与 dirty 尾重跑）
+src/agent-tool-registry.ts daemon 侧 MCP 工具注册表（按 org-main / task / room-member 过滤 + 跨引擎 Schema 严格校验），统一加载 org-main / ask-user / delegation / orchestrator / rooms / shift / plugins / portfolio 模块
 src/org-main.ts      Ownward 主会话（多角色编排）：默认按日/活跃引擎滚动共享 kind=org-main 的 Runner 会话，事卡指定引擎/模型时使用独立会话，均在第一次发送时创建（ensureOrgMain 串行、失败回滚）；
                      cwd=vault 根、不开 worktree、永远 noShell，工具超时由配置派生。核心工具（/mcp/agent，kinds=org-main）：
                      list_roles / list_tasks（只读）、propose_role（原地建角建议）、dispatch_task / follow_task（id 只认服务端查表；已移除每角色活跃任务数上限；verbatim 原文照转；
@@ -141,9 +141,11 @@ src/ask-user.ts      ask_user（只给 Ownward 主会话 org-main）：派活前
                      提交 = 一条带 answers.askId 的 user 消息（POST /api/assistant/send），同一张卡只认第一次；网页卡 web/src/assistant/AskUserCard.tsx 按需 import()
 src/role-proposals.ts 原地建角建议卡与审批落地（propose_role）
 src/role-sessions.ts / src/role-workspace.ts 角色工作区按真实 roleId 分页会话列表与独立工作区目录管理
-src/harvest.ts       任务过程收割 → vault 笔记（含旁观会话手动落盘 harvestTranscript）
+src/harvest.ts       任务过程收割 → vault 笔记（含旁观会话手动落盘 harvestObservedSession）
 src/memory.ts        Memory 层：vault 的 memory/ markdown 文件即真相（用户直接看改）；
-                     LLM 只能写 _candidates/ 候选（带证据），正式记忆由人合并
+                     LLM 只能写 _candidates/ 候选（带证据），正式记忆由人合并；
+                     内置轻量每日记忆提取（sweepDailyMemoryExtract / runDailyMemoryExtract，配置 memory.dailyExtract，按天落盘去重、无证据不调模型）：
+                     仅证据逐字出自本人第一人称开发记录（排除 modelInput / Shift / routine）的项目决策自动记入 projects/<slug>/decisions.md（带 <!-- auto:id -->、去重、角色页可撤销），他人消息只进候选
 src/roles.ts         Role 层：两层研发组织落在 <scope>/roles/<id>/。type=lead 职能负责人（跨项目原则）/
                      type=project 项目专家（绑一个主项目当开发入口，主项目记忆每轮强制注入）；
                      记忆包读整个项目目录（project-knowledge.ts），chat / task 两档预算；V3 起 manifest 可选
@@ -192,9 +194,7 @@ src/runner/          独立 Runner IPC：Unix socket + 0600 capability + version
                      sequence/started/terminal 严格；blob/quarantine 固定共用维护锁，锁序只能 blob→journal；
                      client timeout/断线只表示结果未知，重连按 commandId 查询；testing/fake-provider 有 runtime+import 双门，只供契约测试。
                      launchd runner plist/install/uninstall/health 已就绪；顶层 install.sh 先安全升级 Runner 再重启 daemon，
-                     daemon 自身的 launchd/install.sh 仍不得触碰 Runner
-                     灰度按 canonical Session（id+全部 taskIds）决定：allowlist 空=全量，非空任一 alias 命中则整 Session 切入；
-                     回 off/缩窄前未终结 Runner command 必须 drain，否则 legacy 写返回 409；unknown 用原 commandId 查询；
+                     daemon 自身的 launchd/install.sh 仍不得触碰 Runner；unknown 结果用原 commandId 查询；
                      卡死命令只能按精确 commandId + `MARK_UNKNOWN_OUTCOME` 显式收敛，活跃 Runner 拒绝，原 journal 与 0600 审计都保留
 src/providers/claude-code/ Runner 内 Claude Code Adapter：只收 normalized command、只产 normalized event；
                      start/resume/interrupt/approval-response/add-dir/set-access/new-session 经 durable hard gate，审批策略留在 Kernel；
@@ -225,8 +225,7 @@ src/providers/codex/ Runner 内 Codex 适配器：每轮独立 `codex exec --jso
 src/agy-catalog.ts   Antigravity 模型与思考深度目录探测，配合 cli-catalog.ts / codex-catalog.ts 由 src/provider-catalog.ts 拼成 /api/providers/catalog
 src/kernel/connectors/ Connector Runtime：严格 manifest/API/namespace/capability；stable upstream id、whole-batch
                      预校验、durable checkpoint、spool evidence 重建 dedupe、背压、secret 白名单与正文脱敏。
-                     外部 Connector 需 enabled+trusted 双门并运行在 capability Unix IPC Host；四个内置源只经
-                     ctx.publish，Action/卡片/未读由 durable policy consumer 投影。WorkBuddy/DeepSeek 是 Provider
+                     内置源（lark/github）只经 ctx.publish，Action/卡片/未读由 durable policy consumer 投影。WorkBuddy/DeepSeek 是 Provider
                      Vertical 的 bypass 派发需 manifest 显式声明 tasks:full-access，且仍受全局 allowFullAccess 双门约束
 src/kernel/approval/ 审批 seam（V3 P1.1）：一条审批 = 一个 Decision（id `${taskId}:${requestId}`，kind tool/bash/question，
                      policy {verdict, why}，state pending → decided / expired，outcome by policy/rule/human/timeout/all-access + via）。
@@ -239,7 +238,7 @@ src/kernel/approval/ 审批 seam（V3 P1.1）：一条审批 = 一个 Decision�
                      从 Decision 投影（带 decisionId / policy / rememberLimit；未判的 90s 内不露，超了照常露，防这条链坏了把审批藏起来）。
                      会话档位 approvalMode：ask（默认）/ never（每条都问，SessionRecord.approvalMode 落盘）/ all-access（= access full）。
                      接口：GET /api/decisions[?state&taskId]、GET|POST /api/decisions/:id、POST /api/dev/approval-mode；
-                     旧 POST /api/dev/decision 与飞书卡回调都转调 decideLegacy → decide
+                     飞书审批卡携带 decisionId 直调 decide（无 decisionId 的旧卡直接记日志忽略）
 src/kernel/approval/notices.ts 决定回传（V3 P1.3）：人对一件事的决定（决策卡选项 / 拒绝审批的理由 /
                      POST /api/work/items/:id/note 补一句）一律 record() 成一条 Notice，data/kernel/notices.jsonl 只追加
                      （create / consume / release 三种行，读时折叠）。agent 下一轮首条消息最前面带「【用户的决定】」几行
@@ -248,12 +247,11 @@ src/kernel/approval/notices.ts 决定回传（V3 P1.3）：人对一件事的决
                      主助手追加、PR 转发、忙时队列 flush 全汇到这）。
                      先记消费再发：确定被拒 release 回未消费，结果未知保持（同一 identity 重试原样再带）；斜杠命令不带。
                      新加一个「人做决定」的入口就调 record()，别自己往会话里塞话
-src/kernel/sessions/ Kernel SessionService 迁移门面：稳定 DTO、SessionRepository.providerId 唯一分发、cwd/access/control
-                     由 Kernel 校验；runner 是默认唯一写链，显式 off 仅允许存量 legacy 身份读取/受保护写入，不是完整架构回滚；
+src/kernel/sessions/ Kernel SessionService 门面：稳定 DTO、SessionRepository.providerId 唯一分发、cwd/access/control
+                     由 Kernel 校验；Runner 是唯一会话执行写链，历史 `source: "legacy"` 身份保持只读可见且按需导入初始历史；
                      Runner consumer 以稳定 command/run/session id 分页补读事件并双写 kernel/sessions.json+runs.jsonl；控制命令也先留
                      Kernel bridge acceptance，完成后凭当时授权 roots/access 重验再持久化 grant；控制权是 SessionRepository durable lease
-                     读 socket 失败降级到本地 journal 并显式 stale，写仍 fail closed；turn 幂等只认 HTTP clientMutationId；
-                     legacy 最低写边界统一 ownership guard，live legacy 会话切 canary 前必须安全 handoff 或新建 Runner Session
+                     读 socket 失败降级到本地 journal 并显式 stale，写仍 fail closed；turn 幂等只认 HTTP clientMutationId
 src/usage-stats.ts   用量台账（SQLite，data/index/usage.sqlite）：GET /api/stats（设置页「用量」）只读它。只收 turn 级 usage
                      （request 级每次工具往返都重报缓存读取，加起来翻几十倍）；events.jsonl 按字节偏移 + 末条 eventId 增量读，
                      对不上（归档重写过）就全量重扫，eventId 主键幂等；archive/ 只在建库时扫一次。daemon 60s 一扫，库坏=删库重建。
@@ -273,7 +271,7 @@ src/runner/agent-images.ts 会话图片仓：工具结果/transcript 里的图�
 src/github-pr.ts     PR 工作台（gh CLI：列表/详情/diff/approve/merge）
 src/calendar.ts      今日会议（lark-cli calendar agenda）+ 会前 10min 提醒
 src/repo-panel.ts    引擎任务验收（git status/diff/commit/push/开 PR/清 worktree）
-src/workbench.ts     工作台 API（日志/笔记/飞书/行动/项目/会话）
+src/workbench.ts     工作台 API 分发入口与共享工具（各域路由见 src/{vault,lark,today,work,gateway,approvals,assistant,roles,rooms}/routes.ts）
 src/vault-notes.ts   笔记 tab 的服务端：vault 索引、全文搜索、反链、图片（只放行位图，realpath 防符号链接越界）、
                      带 mtime 基线的保存（磁盘在别处被改过回 409，不静默覆盖收割追加）、「最近打开/收藏」存
                      data/notes-prefs.json（vault 相对路径，手机电脑共用）。前端 web/src/notes/model.ts 的纯函数
@@ -282,7 +280,7 @@ src/image-input.ts   入站图片的唯一判据：类型白名单 + 魔数嗅�
                      会话附件（kernel/sessions 落 Runner blob）统一走此校验
 src/lark-state.ts    飞书会话元数据（预览/未读）
 src/server.ts        Bun.serve：静态 UI + API + SSE (127.0.0.1:4517)；新前端壳 HTML 发出去前按 config.lang 改写 <html lang>（shellHtmlWithLang）
-src/cli.ts           own CLI（配合 src/cli-helpers.ts）：status/doctor/logs/ask/work/tasks/task(show|send|stop)/done/roles/engine/shift/shares(publish|list|update|rollback|visibility|reset-code|delete)/git-hygiene/worktrees/stage/skills/plugins/approvals/runner-compact/sessions-migrate/test-notify/triage-now/heartbeat-now
+src/cli.ts           own CLI（配合 src/cli-helpers.ts）：status/doctor/logs/ask/work/tasks/task(show|send|stop)/done/roles/engine/shift/shares(publish|list|update|rollback|visibility|reset-code|delete)/git-hygiene/worktrees/stage/skills/plugins/approvals/runner-compact/test-notify/triage-now/heartbeat-now
 src/release-train.ts / src/release-train-worker.ts 持久化批量合车发布队列（`data/rooms/release-queue.json` + 单例 `ai.ownward.delivery.train-<repoHash>` launchd worker）：同仓多交付卡并发上线合并为单次 verify-dev + promote-dev，支持冲突隔离、语义验证失败自动二分定位坏分支与异常中断自动恢复
 scripts/stage.sh     V4 预发布与自动发布编排（`own stage [--ref <分支>] [--reset] [--ship]` / `verify-dev` / `promote-dev`）：双构建指纹（`runnerBuildIdentity` 仅哈希 `src/runner/entry.ts` 依赖闭包、`daemonBuildIdentity` 哈希全仓 `src/`+`web/`）、`$DEV/data/staging/.stage.lock` 并发锁（支持合车器可重入）、`verify.sh`、独立 `ai.ownward.staging.{runner,daemon}`（端口 4519）、API 探活、`stage-smoke.ts` 真 Chrome 冒烟；`promote` 在 Runner 指纹未变时跳过排空 5s 热切 daemon/Web，Runner 需升级且忙碌时立即移交单例 `$STATE/rollout.json` + `ai.ownward.staging.promote` 生效器并释放锁
 scripts/stage-config.ts 预发布安全配置生成：基于生产 `config.json` 覆盖端口 4519、隔离 `data/staging-vault` 与 `-staging` worktree，关闭通知/事件源/外发
@@ -334,14 +332,14 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
                      item 的前缀决定中间栏画什么（new/route-kinds.ts）：new:assistant | new:role:<id> 草稿态（＋ 新建选了对象、还没会话）、
                      new:dir 派发表单、new:chat | chat:<id> 随便问、assistant | as:<那一问 id> 主助手对话、cc:<id> 旁观外部会话，其余是一件事；
                      目录：role-workspace/ 角色工作区（左侧只列角色、中间原生聊天、右侧当前角色事项可整列关闭；点角色直达长期聊天、角标直达待处理事项；右栏默认关且单独记开合，按实际聊天空间 ≥480 占一列、否则右侧顶层 sheet（aria-modal/data-overlay，Escape 只关自己、Tab 不进背后聊天；手机列表页不渲染活动 sheet 只留偏好），窄屏错误提示独占一行，开合不进地址；左侧角色栏任意宽可开合；GET /api/work/role-sessions 按真实 roleId 分页，历史角色与无角色分开；过程面板为主区浮层，默认收起）；
-                     assistant-today 大管家今日复用 TodayPage；work-library 跨角色工作库保留 List / ExtraSections 的检索与历史入口。work/ 工作页（W1；W6 起 List.tsx 按 DESIGN §6 画列表——按状态 / 按项目分组、家族 ×n、peek 原地三键，
+                     assistant-today 大管家今日复用 TodayPage；work-library 旧入口重定向至角色工作区。work/ 工作页（ListRows.tsx / SidebarGroups.tsx 按 DESIGN §6 画分组行、家族 ×n、peek 原地三键，
                      纯逻辑 list-model.ts；Peek.tsx = 列表 peek + 手机胶囊；壳状态（分组 / 组开合 / peek / 列表抽屉）在 state/work.ts 只进 localStorage；
                      轨底额度条 meters.tsx QuotaBars；键盘表 shortcuts.ts 按 DESIGN §8：1–6 / j k ↑↓ / Space / ⌘G / ⌘1）、
                      new/ ＋ 新建与派发（含 catalog.ts 引擎能力表 = 旧 workDialogChoice 的纯函数移植）、
                      assistant/ 主助手（model.ts = 旧 asThreads）、observe/ 「全部」模式与旁观、roles/ 角色选择与名片；
-                     today/ 今日页（W6 重做成「当天的切面」，DESIGN.md §7）：TodayPage.tsx 页头 + 左栏（需要你 / 待你审的草稿 / 助理观察）+ 右栏 360（日程 / 项目 / 今天已收口）；
+                     today/ 今日页（DESIGN.md §7）：TodayPage.tsx 页头 + 跨区直达条 + 左栏（需要你 / 待你审的草稿）+ 右栏 360（日程 / 定时任务 / 今天已收口）；
                      NeedsYou.tsx「需要你」= workItems needs-you 代表条 × pendingDecisions × 行动项（model.ts needsYou 合并去重，同一 sessionId 一张；Decision 卡三个键只走
-                     submitDecision，渲染收在 decisionKeys() 一处，D 块 work/DecisionKeys.tsx 合并后换它）；bits.tsx 字形 / 分区头 / 卡壳；ActionCard.tsx 行动项（含预制草稿面板）；
+                     submitDecision，复用 work/DecisionKeys.tsx）；bits.tsx 字形 / 分区头 / 卡壳；ActionCard.tsx 行动项；
                      headline / family 由 A 块服务端投影给出，合并前 model.ts 按可选字段读（没 headline 退回原话前 24 字，没 family 当代表条）；
                      「今天已收口」暂取看板上当天 done 的工作项（还没有飞行记录接口），右栏「项目」只列有动静的（看板计数 + /api/roles/stewards 未提交数）。
                      时间一律走 time.ts，时区取 /api/state 的 timezone（= config.timezone）；SSE 重连 3s×n 封顶 30s（V2 旧 web 同口径）。
@@ -359,7 +357,7 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
                      不退回旧的 dev 审批接口。SSE `decision` 到了就刷当前会话和列表「等你」行（那一句话读 GET /api/decisions?state=pending）。
                      设置 → 审批（settings/ApprovalsSection.tsx）：四道人工门 · 策略（后端没有开关的不画死开关）· 已记住的授权一张表（范围 / 命令模式 /
                      角色·项目 / 批于——规则带 taskId（approval.ts RuleOrigin，W6 起 decide 时记下），没有的算「旧规则」，可「导出并清空」=
-                     POST /api/approvals/revoke-many，整张表先备份再撤、记一条审计）· 最近已决定。work/DecisionCard.tsx 只剩兼容出口，C 换完就删。
+                     POST /api/approvals/revoke-many，整张表先备份再撤、记一条审计）· 最近已决定。
                      纯逻辑在 work/decision-model.ts（有单测）
                      W6 新设计（DESIGN.md，2026-11-04）主区与面板（C 块）：主区永远是「头卡 + 对话」——work/Item.tsx 标题区（headline + 原话副标题 + 芯片行）、
                      work/ReportCard.tsx 汇报卡（有结论）/ work/RunningCard.tsx 进行中卡（在跑 / 等你），纯逻辑在 work/card-model.ts（标题兜底、流水线步、头行结果、指标、检查页判据、
@@ -374,7 +372,7 @@ web/                 前端（V3 起唯一的 web 工作台；V2 的纯静态旧
 prompts/decision-rules.md  triage/heartbeat 的决策规则（行为即配置）；GitHub 只有「自己 PR 的 CI 失败 / request changes、指派的 review、直接 @」进通知
 prompts/owner.md           owner 个人画像（gitignored，install.sh 生成，前置注入所有决策；模板 prompts/owner.example.md）
 prompts/heartbeat.md       心跳检查清单（行为即配置，阈值以此为准）
-prompts/assistant.md       Ownward 主会话编排规则（查记忆 / 派新任务 / 追加 / 问用户 / Topic × Master / Shift；行为即配置）
+prompts/assistant.md       Ownward 主会话编排规则（查记忆 / 派新任务 / 追加 / 问用户 / 双脑论证 / Shift；行为即配置）
 prompts/assistant-simple.md 主会话不可用或 assistant.mode="simple" 时的降级一次性分派规则
 config.default.json        全量默认配置（进 git）；config.json 是本机覆盖层（gitignored）
 AGENTS.md                  仓库开发与配置约定；完整配置表和运维手册见 docs/configuration.md
@@ -445,7 +443,7 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
      从某个 claude 会话里开出来的 Terminal.app，`do script` 新窗口会带这些变量，导致新任务被当成那个父会话的
      子会话、transcript 写进父会话目录 → Ownward 按 cwd 找不到会话（任务在 Terminal 正常跑但工作台看不到）。
      launchTerminal 已用 `env -u` 清理。terminal↔会话认领按"首条 user 消息==任务原文"确定性匹配，别用 cwd+最新 mtime（会误配 daemon 自己的 claude -p）
-   - **人工写接口只认人**（评审第 2 条）：`POST /api/decisions/:id`、`/api/dev/decision`、`/api/dev/approval-mode`、`/api/dev/set-access`、
+   - **人工写接口只认人**（评审第 2 条）：`POST /api/decisions/:id`、`/api/dev/approval-mode`、`/api/dev/set-access`、
      `/api/work/items/:id/note`、`/api/actions/choose` 要页面会话（ui_session cookie + same-origin）或远程模式的 token，本机无 Origin 的 curl 一律
      403 HUMAN_ONLY（server.ts isHumanOnlyRoute）；审批策略对命令里出现 daemon 地址（127.0.0.1 / localhost:dashboard.port）的一律问人，
      规则侧它是高危键 `ownward api`。注意 cookie 只验形状不验签发，能伪造请求头的本机进程仍过得去——真正挡 agent 的是审批那道门
@@ -539,9 +537,8 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
      `ownward://` 深链 `parseAppLink` = 服务端 `src/app-links.ts`（格式真相）↔ `RootNavigationTest.parseAppLinkSharedTable` ↔ iOS 同名表
      （编码的冒号 `%3A`、`+` 不是空格、不认识的 view 退回 chat、未知路径 / 缺 id 返回 null）；胶囊条一键批准 `quickApprovable` 是移动端加的一列
      （`DecisionModelTest`「胶囊条一键批准」↔ iOS）：只给 `policy.verdict == "ask"`、非提问、`rememberLimit` 已知且 ≠ `session` 的，高危的点了只开卡。
-     `GET /api/decisions` 的 Decision 带派生字段 `rememberLimit`（`rememberLimitOf` 一处算，commit 重算、旧行读时补齐；`limit=` 也认了）——M2 客户端里「按任务读 `/api/dev/messages?tail=0` 补、读不到按高危」的兜底可以退成只在字段缺失时才走。JVM 的 `Collator(zh)` 不做 CLDR 的汉字前置，联系人排序显式「首字是汉字的在前」再按拼音，
+     `GET /api/decisions` 与 SSE `decision` 的 Decision 自带派生字段 `rememberLimit`（`rememberLimitOf` 一处算，commit 重算、旧行读时补齐；`limit=` 也认了），客户端直接使用该字段，缺失时一律按高危（不可一键批）处理，不再额外请求会话接口兜底。JVM 的 `Collator(zh)` 不做 CLDR 的汉字前置，联系人排序显式「首字是汉字的在前」再按拼音，
      否则单测和真机（ICU）排出两种顺序。过程页一次一轮（`splitTurns`：user 切轮，第一问之前的单独一轮），组内仍用 `foldToolRuns`、失败的组默认展开。
-     M3 起胶囊条先用 Decision 自带的 `rememberLimit`（`effectiveRememberLimit`：Decision 优先、缺失才用会话 DTO 那条），只有字段缺失才读会话补。
      本机没装 iOS 模拟器运行时时 `xcodebuild` 找不到 destination：纯逻辑表可以把 `Models / OwnwardClient / Feed / DecisionModel / WorkModel /
      Verticals / Lang` 软链进一个临时 SwiftPM 包在 macOS 上 `swift test`。
    - **主助手的问卡与「了解情况」也三端一张表**（2026-11-07，移动端 1.9.0-alpha）：预选 / 切换 / 能否提交 / picks / 作答正文 = `web/src/assistant/ask-model.test.ts`
@@ -552,17 +549,14 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
    - **移动端 V3 M2 的几张共享表**（2026-11）：深链 `parseAppLink`（格式以 `src/app-links.ts` 为准：item / decision / today，id 先解码再拆，
      decisionId 按第一个冒号拆；认不出一律不跳）= iOS `RootViewTests.linkTable` ↔ 安卓 AppLink 测试，两端同一组 URL；
      胶囊条一键批准 `capsuleQuickApprovable` = 只给 `policy.verdict=ask`、非提问、`rememberLimit` 已知且不是 session（高危）的，
-     rememberLimit 以 Decision 自带的为准（srv3 起 `/api/decisions` 与 SSE 都带），缺失（老 daemon）才按任务拉 `/api/dev/messages?tail=0` 的 pending[] 补，**补不到当高危**（DecisionModelTests.capsuleTable）；
+     rememberLimit 直接取 Decision 自带值，缺失一律当高危（`DecisionModelTests.capsuleTable`）；
      主助手分块 `asThreads` / `asThreadState` = `web/src/assistant/model.test.ts`；＋ 新建联系人 = `web/src/new/contacts.test.ts`；
      「过程」页分轮 = `splitConversation`（iOS `UI/Split.swift`，用例原样搬自 `web/src/conversation/split.test.ts`，主对话本身仍按 Feed 折叠）。
-     胶囊条的数据源是 `GET /api/decisions?state=pending` + SSE `decision`（当前会话外的也处理：新增震一次，decided / expired 移除），
-     `/api/inbox` 只剩行动项（老 daemon 没有 /api/decisions 时才退回它的 approvals）。后台拉取 / 本地通知不做，通知只靠飞书卡片的深链。
+     胶囊条的数据源是 `GET /api/decisions?state=pending` + SSE `decision`（当前会话外的也处理：新增震一次，decided / expired 移除）。后台拉取 / 本地通知不做，通知只靠飞书卡片的深链。
    - **移动端 V3 M3（今日 / 来源）同样一张表**：今日页 = 原收件箱改名（路由 `today`，旧版本记下的 `inbox` 归一到它；审批区去掉，只走胶囊条与工作页），
      纯逻辑 `ui/TodayModel.kt` = `web/src/today/model.ts`（`TodayModelTest.kt` ↔ `web/src/today/model.test.ts`：任务类不进今日 / approve 排前 /
-     预制草稿徽标与怎么发 / 原样采用 vs 改过 / 项目健康 / 到期职责）；页头「N 件待办」= `todayPendingCount` = web 今日页主栏计数（行动项 + 到期职责 + 运行关注）。
-     草稿「发送」只在人点了才发（红线 4），步骤与 body 逐字照 web StagePanel.send（`OwnwardClientTodayTest` 用 MockWebServer 断言路径与 body）：
-     `/api/lark/send {chat_id,text}` 或 `/api/gmail/reply {id,text,account?}` → `/api/actions/stage/feedback {id,outcome}` → 非 `lark:<chat_id>` 的再
-     `/api/actions/state {id,state:"resolved"}`；失败把服务端 msg 原样写在卡上。抽屉「来源」= 通知流 + 飞书只读，`ui/SourcesModel.kt` =
+     本周目标 / 项目健康）；页头「N 件待办」= `todayPendingCount` = 行动项 + 运行关注 + 待审报告草稿。
+     `OwnwardClientTodayTest` 用 MockWebServer 断言 `/api/actions/state`、`/api/lark/*` 与 `/api/feed` 的路径与请求体。抽屉「来源」= 通知流 + 飞书只读，`ui/SourcesModel.kt` =
      `web/src/sources/feed-model.ts` + `lark-model.ts` 只读那部分（`SourcesModelTest.kt` 同表）。时间一律按 `/api/state.timezone`，设置页写明是哪个时区。
      后台拉取 / 本地通知按约定不做。
    - **契约 payload 样例是三端解码测试的共同输入**：`test/contract/payloads/<name>.json` 是隔离样例响应（无真实个人数据），供两端解码测试共用。
@@ -604,7 +598,7 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
    - 回答一条 Runner 审批（`respondApproval`）只许发生在 `src/kernel/approval/service.ts` 里——策略 / 规则 / 档位自动答、
      人工 decide、超时、切 all-access 的当场放行全在那。`grep -rn "respondApproval(" src --include='*.ts' | grep -v test`
      只该剩它和 KernelSessionService 的 Runner 桥接（定义 + 契约声明）。新加一个能「批准」的地方（新客户端、新卡片、新快捷键），
-     调 `approvalService().decide` / `decideLegacy`，不要直接调会话服务——绕过去就没有 409 幂等、没有审计、没有 SSE，
+     调 `approvalService().decide`，不要直接调会话服务——绕过去就没有 409 幂等、没有审计、没有 SSE，
      界面上同一条审批又会出现第二个事实。
    - 判断只写一份：`decision.ts judge`。sweep、onRequested、切档位都调它；别在调用点再写「这类直接放行」。
    - 「记住」规则只由 decide 写（`rememberRule`），且只给策略判 ask / 策略没开的调用；高危命令（`HIGH_RISK_PATTERNS`）只能记到本任务，
@@ -622,6 +616,6 @@ AGENTS.md                  仓库开发与配置约定；完整配置表和运�
 | 决定怎么回给 agent？ | `src/kernel/approval/notices.ts record()` → `notice-envelope.ts`「【用户的决定】」→ `src/kernel/sessions/turn-notices.ts takeTurnNotices`（`KernelSessionService.submitTurn` 调） |
 | 前端怎么构建与联调？ | `bun run build:web`（`scripts/build-web.ts`）；改界面先读 `web/DESIGN.md`；验证是 `./verify.sh` 第 3 / 6 步 |
 | 移动端共享表在哪？ | 规则 12：如 `web/src/work/decision-model.test.ts` ↔ `clients/android/app/src/test/kotlin/ai/ownward/app/ui/DecisionModelTest.kt` ↔ `clients/ios/OwnwardTests/DecisionModelTests.swift`；解码样例 `test/contract/payloads/` |
-| MCP 编排与工具在哪？ | 网关 `src/agent-mcp.ts`、注册表 `src/agent-tool-registry.ts`、跨引擎注入 `src/agent-tools.ts`（含 Codex `default_tools_approval_mode="approve"`）、Topic 编排 `src/orchestrator/` |
+| MCP 编排与工具在哪？ | 网关 `src/agent-mcp.ts`、注册表 `src/agent-tool-registry.ts`、跨引擎注入 `src/agent-tools.ts`（含 Codex `default_tools_approval_mode="approve"`）、双脑论证 `src/orchestrator/`、协作室 `src/rooms/` |
 | 怎么上生产？ | 隔离 worktree 改完提交 → `own stage --ship --ref <分支>`（跑 `./verify.sh`、`:4519` 预发布与无头 Chrome 冒烟，全绿后合 `master` 并升级服务；见 `AGENTS.md`） |
 | 页面路由 / 静态文件在哪定？ | `src/server.ts webStaticRoute`（用例 `src/web-routes.test.ts`）；SSE 广播与事件定义见 `src/server.ts` |

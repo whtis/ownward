@@ -10,7 +10,7 @@ import { useEffect, useState } from "preact/hooks";
 import { getJSON, type ApiError } from "../api.ts";
 import { diffStatOf, parseStatLine, parseUnifiedDiff, quoteLine, repoSlugOf, type DiffFile, type DiffHunk, type DiffLine } from "../conversation/diff.ts";
 import { safeUrl } from "../conversation/md.ts";
-import { isRemoteSession } from "../desktop-bridge.ts";
+import { isRemoteSession, modKey } from "../desktop-bridge.ts";
 import { segmentEdits } from "../conversation/split.ts";
 import { pickSegment, type ConvModel } from "../conversation/view-model.ts";
 import { t } from "../i18n.ts";
@@ -18,8 +18,7 @@ import { toastImportError } from "../lazy.tsx";
 import { navigate, route, type DrawerTab } from "../router.ts";
 import { closeDrawer, openDrawer, panelTab, wide } from "../state/drawer.ts";
 import { formatTime } from "../time.ts";
-import { toast } from "../state/toast.ts";
-import type { DevMessages, WorkItem, WorkItemDetail, WorkItemDetailResponse } from "../types.ts";
+import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
 import { modeLabel } from "./decision-model.ts";
 import { control, interrupt, repoAct } from "./actions.ts";
 import { headlineOf } from "./card-model.ts";
@@ -48,7 +47,7 @@ async function openShareFor(item: WorkItem, dev: DevMessages, task: WorkItemDeta
 const DS = ({ add, del }: { add: number; del: number }) => <span class="nx-ds"><span class="p">+{add}</span> <span class="m">−{del}</span></span>;
 
 /* ---------------- 任务页 ---------------- */
-function TaskPane({ item, dev, task, roleSkill, sessionId }: { item: WorkItem; dev: DevMessages; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string }) {
+function TaskPane({ item, dev, task, sessionId }: { item: WorkItem; dev: DevMessages; task: WorkItemDetail | null; sessionId: string }) {
   const running = dev.turn === "running", waiting = (dev.pending || []).length > 0;
   const st = running ? (waiting ? "等你处理" : "正在工作") : task?.status === "running" ? "空闲" : task?.status === "exited" ? (task.exitCode === 0 ? "完成" : "已结束") : "空闲";
   const started = task?.startedAt || item.startedAt;
@@ -268,7 +267,7 @@ function ChangesPane({ model, sessionId, turnKey, scope, setScope }: { model: Co
 /* ---------------- 面板 ---------------- */
 const TABS: { key: DrawerTab; label: string }[] = [{ key: "process", label: "过程" }, { key: "changes", label: "改动" }, { key: "task", label: "任务" }];
 
-export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forceOverlay = false, overlay }: { forceOverlay?: boolean; overlay?: boolean; item: WorkItem; model: ConvModel | null; dev: DevMessages | null; task: WorkItemDetail | null; roleSkill?: WorkItemDetailResponse["roleSkill"]; sessionId: string; tab?: DrawerTab }) {
+export function Drawer({ item, model, dev, task, sessionId, tab, forceOverlay = false, overlay }: { forceOverlay?: boolean; overlay?: boolean; item: WorkItem; model: ConvModel | null; dev: DevMessages | null; task: WorkItemDetail | null; sessionId: string; tab?: DrawerTab }) {
   const r = route.value, cur: DrawerTab = tab || panelTab.value || "process";
   const selectedK = model ? pickSegment(model, r.turn) : -1;
   const errs = model && selectedK >= 0 ? model.segs[selectedK]!.errors : 0;
@@ -284,23 +283,21 @@ export function Drawer({ item, model, dev, task, roleSkill, sessionId, tab, forc
     <aside class="nx-drawer nx-panel" data-overlay={isOverlay ? "true" : undefined} aria-label={t("面板")}>
       <div class="nx-panel-tabs" role="tablist">
         {TABS.map((x, i) => (
-          <button key={x.key} type="button" role="tab" class="nx-ptab" data-tab={x.key} aria-selected={cur === x.key} title={`⌘⇧${i + 1}`} onClick={() => openDrawer(x.key)}>
+          <button key={x.key} type="button" role="tab" class="nx-ptab" data-tab={x.key} aria-selected={cur === x.key} title={modKey(i + 1, true)} onClick={() => openDrawer(x.key)}>
             {t(x.label)}
             {x.key === "process" && errs > 0 && <span class="nx-ptab-trail nx-err-badge">⚠ {errs}</span>}
             {x.key === "changes" && stat && (stat.add || stat.del) ? <span class="nx-ptab-trail"><DS add={stat.add} del={stat.del} /></span> : null}
           </button>
         ))}
         <span class="nx-spacer" />
-        <button type="button" class="nx-btn sm ghost nx-panel-close" title={t("关闭（⌘J）")} aria-label={t("关闭面板")} onClick={closeDrawer}>✕</button>
+        <button type="button" class="nx-btn sm ghost nx-panel-close" title={t("关闭（{0}）", modKey("J"))} aria-label={t("关闭面板")} onClick={closeDrawer}>✕</button>
       </div>
       <div class="nx-panel-body">
         {!dev || !model ? <div class="nx-state">{t("正在载入…")}</div>
           : cur === "process" ? <ProcessView model={model} dev={dev} k={selectedK} onPick={(turn) => navigate({ turn })} compact foot={foot} />
           : cur === "changes" ? <ChangesPane model={model} sessionId={sessionId} turnKey={r.turn} scope={scope} setScope={setScope} />
-          : <TaskPane item={item} dev={dev} task={task} roleSkill={roleSkill} sessionId={sessionId} />}
+          : <TaskPane item={item} dev={dev} task={task} sessionId={sessionId} />}
       </div>
     </aside>
   );
 }
-/** 新名字（DESIGN.md 叫面板）；类名与地址字段沿用 drawer */
-export const Panel = Drawer;

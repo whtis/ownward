@@ -495,6 +495,8 @@ export async function syncMainCardsForTasks(
   if (!uniqueTasks.length) return [];
 
   const A = await import("./assistant.ts");
+  const rawArchived = !archived ? A.readArchivedThreads(root) : null;
+  if (rawArchived && !Object.keys(rawArchived).length) return [];
   const allMsgs = A.readThread(root);
   if (!allMsgs.length) return [];
   const links = extractThreadTaskLinks(allMsgs);
@@ -505,12 +507,12 @@ export async function syncMainCardsForTasks(
   }
   if (!candidateThreads.size) return [];
 
-  const rawArchived = A.readArchivedThreads(root);
+  const archivedThreadsMap = rawArchived ?? A.readArchivedThreads(root);
   const syncedThreadIds: string[] = [];
 
   if (!archived) {
     for (const threadId of candidateThreads) {
-      if (!(threadId in rawArchived)) continue;
+      if (!(threadId in archivedThreadsMap)) continue;
       const res = A.setThreadArchived(threadId, false, root);
       if (res.ok) syncedThreadIds.push(threadId);
     }
@@ -527,7 +529,7 @@ export async function syncMainCardsForTasks(
   for (const threadId of candidateThreads) {
     const g = links.groupsByThread.get(threadId);
     if (!g) continue;
-    const rawIso = rawArchived[threadId];
+    const rawIso = archivedThreadsMap[threadId];
     if (rawIso && (!g.lastTs || g.lastTs <= rawIso)) continue;
     if (isGroupMainActive(g, {
       allMessages: allMsgs,
@@ -691,11 +693,16 @@ export async function syncArchiveSessions(
 }
 
 /** 用户在已归档任务中直接发送新消息时，同步恢复该任务及所属主对话事卡。 */
-export async function restoreTaskAndLinkedThreads(taskId: string, root = DATA): Promise<{ restoredTask: boolean; syncedThreadIds: string[] }> {
+export async function restoreTaskAndLinkedThreads(
+  taskId: string,
+  root = DATA,
+  opts: { alreadyRestoredTask?: boolean } = {},
+): Promise<{ restoredTask: boolean; syncedThreadIds: string[] }> {
   const id = String(taskId || "").trim();
   if (!id) return { restoredTask: false, syncedThreadIds: [] };
-  const wasArchived = id in archivedSessions(root);
-  if (wasArchived) restoreSession(id, root);
+  const inArchived = id in archivedSessions(root);
+  const wasArchived = opts.alreadyRestoredTask === true || inArchived;
+  if (inArchived) restoreSession(id, root);
   const syncedThreadIds = await syncMainCardsForTasks([id], false, root);
   if ((wasArchived || syncedThreadIds.length > 0) && root === DATA) {
     invalidateWorkItemsCache();

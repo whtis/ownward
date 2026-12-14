@@ -137,14 +137,15 @@ describe("Runner 存储治理与安全压缩", () => {
     expect(events.readPayload(raceEventRec!)).toBe(racePayload);
     expect(events.readPayload(live)).toBe(JSON.stringify({ text: "keep-live" }));
 
-    // 再放一个平铺孤儿，测试 deleteOrphans: true 直接释放
+    // 再放一个分片孤儿，测试 deleteOrphans: true 直接释放
     const orphan2Sha = sha256("orphan-two");
-    const orphan2Flat = join(r, "runner", "payloads", `${orphan2Sha}.blob`);
-    writeFileSync(orphan2Flat, "orphan-two", { mode: 0o600 });
+    const orphan2Path = runnerBlobPath(r, "payloads", orphan2Sha);
+    mkdirSync(join(r, "runner", "payloads", orphan2Sha.slice(0, 2)), { recursive: true, mode: 0o700 });
+    writeFileSync(orphan2Path, "orphan-two", { mode: 0o600 });
     const delRes = await purgeOrphanPayloadBlobs(r, { deleteOrphans: true, batchSize: 10, pauseMs: 0 });
     expect(delRes).toMatchObject({ candidates: 1, removed: 1, quarantined: 0, skippedReReferenced: 0 });
     expect(delRes.bytesFreed).toBe("orphan-two".length);
-    expect(existsSync(orphan2Flat)).toBe(false);
+    expect(existsSync(orphan2Path)).toBe(false);
   });
 
   test("removeLegacyV3SessionIndex 仅在 sessions-v4.sqlite 存在时清理旧 V3 库", () => {

@@ -9,6 +9,8 @@ import { buildCodexArgs, CODEX_PROVIDER_CAPABILITIES, CODEX_PROVIDER_ID, parseCo
 import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import { forkCodexRollout } from "./fork.ts";
 import { readCodexAgentTools } from "../../agent-tools.ts";
+import { signalProcessTree } from "../../process-tree.ts";
+import { resolveSpawnCommand } from "../../spawn-command.ts";
 
 type Event = ProviderEventInput;
 type Turn = { command: RunnerCommandRecord; proc?: Bun.Subprocess; queue: Queue; terminal: boolean; completion: Promise<void>; complete: () => void; interrupted: boolean; interrupting: boolean; timedOut: boolean; failure?: { reason: RunnerReasonCode; message: string }; temp?: string; started: boolean; outputDone?: Promise<void>; stderrDone?: Promise<void>; stderrTail: string; stderrEmitted: boolean; lastActivityAt: number; watchdog?: ReturnType<typeof setInterval>; snapshots: Map<string, string>; pendingDeltaId?: string; pendingDelta: string; pendingDeltaBytes: number; deltaTimer?: ReturnType<typeof setTimeout> };
@@ -116,9 +118,9 @@ export class CodexRunnerProvider implements RunnerProvider {
       const agentTools = readCodexAgentTools(this.options.dataRoot, s.id);
       if (agentTools) Object.assign(env, agentTools.env);
       const configArgs = [...projectDocBudgetArgs(this.codexHome(s.options)), ...(agentTools?.args ?? [])];
-      const args = buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell);
+      const args = resolveSpawnCommand(buildCodexArgs(this.command, s.options, prompt, material.files, s.nativeRef, configArgs, agentTools?.noShell), { env });
       let proc: Bun.Subprocess;
-      try { proc = Bun.spawn(args, { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }); }
+      try { proc = Bun.spawn(args, { cwd: s.cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32" }); }
       catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 Codex CLI"); }
       t.proc = proc; this.armWatchdog(t); t.outputDone = this.stdout(s, t); t.stderrDone = this.stderr(t); void proc.exited.then(async (code) => { await Promise.allSettled([t.outputDone, t.stderrDone]); this.exited(s, t, code); }); yield* q.iterate(); }
     finally { this.clearDeltaTimer(t); clearInterval(t.watchdog); if (t.proc) { const exited = await Promise.race([t.proc.exited.then(() => true), Bun.sleep(this.options.processExitGraceMs).then(() => false)]); if (!exited) { this.signal(t, "SIGKILL"); await t.proc.exited.catch(() => -1); } } if (s.turn === t) s.turn = undefined; this.cleanup(t);
@@ -136,15 +138,32 @@ export class CodexRunnerProvider implements RunnerProvider {
     await Promise.race([finishing, Bun.sleep(this.options.processExitGraceMs + 1_000)]);
   }
   private cleanup(t: Turn) { if (t.temp) { try { rmSync(t.temp, { recursive: true, force: true }); } catch {} t.temp = undefined; } }
-  private async stdout(s: Session, t: Turn) { const reader = (t.proc!.stdout as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder("utf-8", { fatal: true }); let buffer = "", bad = 0; try { while (true) { const n = await reader.read(); if (n.done) break; this.touch(t); buffer += decoder.decode(n.value, { stream: true }); if (Buffer.byteLength(buffer) > this.options.maxStdoutBufferBytes) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex stdout 半行超过上限"); let at; while ((at = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, at); buffer = buffer.slice(at + 1); if (!line.trim()) continue; try { this.frame(s, t, JSON.parse(line)); bad = 0; } catch (e) { if (e instanceof SyntaxError) { this.metrics.invalidLines++; if (++bad >= this.options.maxInvalidLines) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex 连续输出非法 JSON"); } else throw e; } } } buffer += decoder.decode(); if (buffer.trim()) { try { this.frame(s, t, JSON.parse(buffer)); } catch (e) { if (e instanceof SyntaxError) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex EOF 留下非法半行"); throw e; } } } catch (e) { t.failure = { reason: t.interrupted ? "user_interrupt" : "provider_protocol_error", message: e instanceof Error ? e.message : "stream parse error" }; this.signal(t, "SIGKILL"); } }
+  private async stdout(s: Session, t: Turn) { const reader = (t.proc!.stdout as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder("utf-8", { fatal: true }); let buffer = "", bad = 0; try { while (true) { const n = await reader.read(); if (n.done) break; this.touch(t); buffer += decoder.decode(n.value, { stream: true }); if (Buffer.byteLength(buffer) > this.options.maxStdoutBufferBytes) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex stdout 半行超过上限"); let at; while ((at = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, at); buffer = buffer.slice(at + 1); if (!line.trim()) continue; try { const pending = this.frame(s, t, JSON.parse(line)); if (pending) await pending; bad = 0; } catch (e) { if (e instanceof SyntaxError) { this.metrics.invalidLines++; if (++bad >= this.options.maxInvalidLines) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex 连续输出非法 JSON"); } else throw e; } } } buffer += decoder.decode(); if (buffer.trim()) { try { const pending = this.frame(s, t, JSON.parse(buffer)); if (pending) await pending; } catch (e) { if (e instanceof SyntaxError) throw fail("PROVIDER_PROTOCOL_ERROR", "Codex EOF 留下非法半行"); throw e; } } } catch (e) { t.failure = { reason: t.interrupted ? "user_interrupt" : "provider_protocol_error", message: e instanceof Error ? e.message : "stream parse error" }; this.signal(t, "SIGKILL"); } }
   private async stderr(t: Turn) { try { const reader = (t.proc!.stderr as ReadableStream<Uint8Array>).getReader(), decoder = new TextDecoder(); while (true) { const n = await reader.read(); if (n.done) break; this.touch(t); t.stderrTail = (t.stderrTail + decoder.decode(n.value, { stream: true })).slice(-this.options.stderrRingBytes); } t.stderrTail = (t.stderrTail + decoder.decode()).slice(-this.options.stderrRingBytes); } catch { this.metrics.droppedFrames++; this.logDrop(t, "stderr-read-error"); } }
-  private frame(s: Session, t: Turn, raw: unknown) { if (t.terminal || !plain(raw) || typeof raw.type !== "string") { this.metrics.droppedFrames++; this.logDrop(t, "invalid-frame"); return; } const c = t.command;
+  /** 终态 JSON 帧（stdout）与 stderr 是两条独立管道：高负载下 stdout 可能先于 stderr 读到，
+   *  发 terminal 前给 stderr 一段有界排空窗口，既避免丢诊断也不阻塞终态后逗留进程（LINGER_AFTER_DONE）。 */
+  private async drainStderr(t: Turn, maxWaitMs: number): Promise<void> {
+    if (!t.stderrDone || maxWaitMs <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        t.stderrDone.catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, maxWaitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  private frame(s: Session, t: Turn, raw: unknown): Promise<void> | void { if (t.terminal || !plain(raw) || typeof raw.type !== "string") { this.metrics.droppedFrames++; this.logDrop(t, "invalid-frame"); return; } const c = t.command;
     if (!t.started) { t.started = true; t.queue.push(this.event(c, "started", s.nativeRef ? { nativeRef: s.nativeRef } : {})); }
     if (raw.type === "turn.started") return;
     if (raw.type === "thread.started") { const id = typeof raw.thread_id === "string" ? raw.thread_id : plain(raw.thread) && typeof raw.thread.id === "string" ? raw.thread.id : ""; if (!nativeRefPattern.test(id) || (s.nativeRef && s.nativeRef !== id)) { t.failure = { reason: "provider_protocol_error", message: !nativeRefPattern.test(id) ? "Codex thread.started nativeRef 非 UUID" : "Codex nativeRef 漂移" }; this.signal(t, "SIGKILL"); return; } s.nativeRef = id; s.forkCopy = undefined; t.queue.push(this.event(c, "session-updated", { nativeRef: id, payload: JSON.stringify({ nativeRef: id }) })); return; }
     if ((raw.type === "item.started" || raw.type === "item.updated" || raw.type === "item.completed") && plain(raw.item)) { this.item(t, raw.type, raw.item); return; }
-    if (raw.type === "turn.completed") { this.flushDelta(t); const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t, !t.interrupted && !t.timedOut); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }
-    if (raw.type === "turn.failed") { this.flushDelta(t); this.flushStderr(t, false); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: raw.error ?? null }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }
+    if (raw.type === "turn.completed") { this.flushDelta(t); const u = plain(raw.usage) ? raw.usage : plain(raw.turn) && plain(raw.turn.usage) ? raw.turn.usage : {}; return this.drainStderr(t, 120).then(() => { if (t.terminal) return; t.queue.push(this.event(c, "usage", { payload: JSON.stringify({ inputTokens: token(u.input_tokens), cachedInputTokens: token(u.cached_input_tokens ?? u.cache_read_input_tokens), outputTokens: token(u.output_tokens), reasoningOutputTokens: token(u.reasoning_output_tokens), contextTokens: token(u.input_tokens) }) }, "best-effort")); this.flushStderr(t, !t.interrupted && !t.timedOut); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : t.timedOut ? this.terminal(t, "failed", "provider_no_progress") : this.terminal(t, "completed"); }); }
+    if (raw.type === "turn.failed") { this.flushDelta(t); const err = raw.error ?? null; return this.drainStderr(t, 500).then(() => { if (t.terminal) return; this.flushStderr(t, false); t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", error: err }) }, "best-effort")); return t.interrupted ? this.terminal(t, "interrupted", "user_interrupt") : this.terminal(t, "failed", "provider_result_error"); }); }
     if (raw.type === "error") { t.queue.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "api_error", message: typeof raw.message === "string" ? raw.message : "Codex error" }) }, "best-effort")); return; }
     this.metrics.droppedFrames++; this.logDrop(t, `unknown-type:${raw.type}`);
   }
@@ -209,7 +228,7 @@ export class CodexRunnerProvider implements RunnerProvider {
   private exited(s: Session, t: Turn, code: number) { if (s.turn !== t || t.terminal) return; this.flushStderr(t); if (t.failure) return this.terminal(t, t.interrupted ? "interrupted" : "failed", t.interrupted ? "user_interrupt" : t.failure.reason, { exitCode: code, message: t.failure.message }); this.terminal(t, t.interrupted ? "interrupted" : "failed", t.interrupted ? "user_interrupt" : t.timedOut ? "provider_no_progress" : "provider_exit", { exitCode: code }); }
   private sameOptions(a: CodexOptions, b: CodexOptions): boolean { return JSON.stringify(a) === JSON.stringify(b); }
   private touch(t: Turn): void { t.lastActivityAt = Date.now(); }
-  private signal(t: Turn, signal: NodeJS.Signals): boolean { const pid = t.proc?.pid; if (!pid) return false; try { process.kill(-pid, signal); return true; } catch { try { t.proc!.kill(signal); return true; } catch { return false; } } }
+  private signal(t: Turn, signal: NodeJS.Signals): boolean { return signalProcessTree(t.proc, signal); }
   private armWatchdog(t: Turn): void { if (this.options.idleTimeoutMs <= 0) return; const interval = Math.max(10, Math.min(60_000, Math.floor(this.options.idleTimeoutMs / 4))); t.watchdog = setInterval(() => { if (t.terminal || t.timedOut || Date.now() - t.lastActivityAt <= this.options.idleTimeoutMs) return; t.timedOut = true; this.signal(t, "SIGTERM"); setTimeout(() => { if (!t.terminal) this.signal(t, "SIGKILL"); }, this.options.interruptGraceMs); }, interval); }
   private logDrop(t: Turn, reason: string): void { emitCoreLog({ event: "codex-frame-dropped", moduleType: "provider", moduleId: this.id, operation: "decode-frame", runId: t.command.runId, sessionId: t.command.sessionId, eventId: t.command.commandId, errorClass: "PROVIDER_FRAME_DROPPED", msg: `reason=${reason} total=${this.metrics.droppedFrames}` }); }
 }

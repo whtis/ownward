@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { pendingDecisions } from "../state/decisions.ts";
@@ -11,11 +11,14 @@ import { isArchivedNow } from "../role-workspace/store.ts";
 import { loadListAux, pinned } from "./task-actions.ts";
 import { pendingRequestedAtMap } from "./triage-model.ts";
 
-export function SidebarGroups({ item, selected, onItem }: {
+export function SidebarGroups({ item, selected, onItem, savedGroups }: {
+  savedGroups?: { current: Record<string, boolean> };
   item: WorkItem | null; selected: string | null;
   onItem: (it: WorkItem) => void;
 }) {
-  const [groups, setGroups] = useState<Record<string, boolean>>({});
+  const [groups, setGroups] = useState<Record<string, boolean>>(() => savedGroups?.current ?? {});
+  useLayoutEffect(() => { if (savedGroups) savedGroups.current = groups; }, [savedGroups, groups]);
+  const onToggle = (key: string, open: boolean) => setGroups((prev) => ({ ...prev, [key]: !open }));
   useEffect(() => { afterFirstScreen(() => void loadListAux()); }, []);
   const board = workItems.value;
   // 归档只隐藏入口；当前会话由 WorkPage 保留，不能因 selected 的兜底行又回到未归档列表。
@@ -28,7 +31,6 @@ export function SidebarGroups({ item, selected, onItem }: {
     reqAt,
     { isArchived: isArchivedNow, roomsEnabled: roomsLabEnabled() },
   );
-  const toggle = (key: string, open: boolean) => setGroups((prev) => ({ ...prev, [key]: !open }));
   return <>
     <div role="status" aria-live="polite">
       {workStale.value && <div class="nx-rw-notice">{t("列表可能过期，正在重试：{0}", workStale.value)}</div>}
@@ -36,7 +38,7 @@ export function SidebarGroups({ item, selected, onItem }: {
     </div>
     {(board || item) && list.map((g) => {
       const open = groups[g.key] ?? (g.key !== "done" && g.key !== "pr");
-      return <GroupBlock key={g.key} g={g} sel={selected} onOpen={onItem} disclosure={{ open, toggle: () => toggle(g.key, open) }} />;
+      return <GroupBlock key={g.key} g={g} sel={selected} onOpen={onItem} disclosure={{ open, toggle: () => onToggle(g.key, open) }} />;
     })}
   </>;
 }

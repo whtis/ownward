@@ -1,26 +1,14 @@
 // 设置 → 实验室（Labs）与协作室入口门控 DOM 冒烟（happy-dom，在 web/ 目录独立执行）：
 // 覆盖默认关闭 → 隐藏常规入口与引导页 → 在实验室开启并持久化 → 恢复全部入口与已有记录 → 再次关闭隐藏。
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { describe, expect, test } from "bun:test";
 import { buildSettingsSchema } from "../../../src/config/schema.ts";
-
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=labs" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement", "HTMLDetailsElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle",
-  "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Image",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
 const CONF_BASE = await Bun.file(new URL("../../../config.default.json", import.meta.url)).json();
 const SCHEMA = buildSettingsSchema(CONF_BASE);
 let roomsEnabled = false;
 let digestSeq = 1;
 let forceNextConflict = false;
-const requests: { method: string; path: string; body?: any }[] = [];
 
 const EXISTING_ROOM_ITEM = {
   id: "room:rm-20261206-kept01",
@@ -61,81 +49,61 @@ const NORMAL_TASK_ITEM = {
   acts: ["open" as const, "seen" as const],
 };
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 function currentConf() {
   return { ...CONF_BASE, labs: { ...(CONF_BASE.labs || {}), rooms: roomsEnabled } };
 }
 
-beforeAll(async () => {
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const rawUrl = String(url);
-    const path = rawUrl.split("?")[0]!;
-    const method = init?.method || "GET";
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    requests.push({ method, path, body });
-
-    if (path === "/api/settings/schema" || path === "/api/config/schema") return new Response(JSON.stringify(SCHEMA), { status: 200 });
+const { h, render, act, until, sleep, calls: requests } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=settings&item=labs",
+  fetch: ({ path, method, body }) => {
+    if (path === "/api/settings/schema" || path === "/api/config/schema") return SCHEMA;
     if (path === "/api/settings/effective" || path === "/api/config") {
       if (method === "POST") {
         if (forceNextConflict) {
           forceNextConflict = false;
           digestSeq++;
-          return new Response(JSON.stringify({ error: { code: "STALE_DIGEST", message: "配置已变化，请刷新后重试" }, sourceDigest: `d-${digestSeq}` }), { status: 409 });
+          return jsonRes({ error: { code: "STALE_DIGEST", message: "配置已变化，请刷新后重试" }, sourceDigest: `d-${digestSeq}` }, 409);
         }
         const patches = Array.isArray(body?.patches) ? body.patches : [];
         for (const p of patches) {
           if (p.path === "/labs/rooms" && p.op === "set") roomsEnabled = p.value === true;
         }
         digestSeq++;
-        return new Response(JSON.stringify({
+        return {
           ok: true,
           applied: patches.length,
           restartRequired: false,
           snapshot: { schemaVersion: 4, sourceDigest: `d-${digestSeq}`, effective: currentConf(), override: { labs: { rooms: roomsEnabled } }, provenance: {} },
-        }), { status: 200 });
+        };
       }
-      return new Response(JSON.stringify({
+      return {
         schemaVersion: 4,
         sourceDigest: `d-${digestSeq}`,
         effective: currentConf(),
         override: { labs: { rooms: roomsEnabled } },
         provenance: {},
-      }), { status: 200 });
+      };
     }
-    if (path === "/api/settings/operations/current") return new Response(JSON.stringify({ operation: null }), { status: 200 });
+    if (path === "/api/settings/operations/current") return { operation: null };
     if (path === "/api/work/items") {
       const items = roomsEnabled ? [EXISTING_ROOM_ITEM, NORMAL_TASK_ITEM] : [NORMAL_TASK_ITEM];
-      return new Response(JSON.stringify({ generatedAt: new Date().toISOString(), items, columns: {} }), { status: 200 });
+      return { generatedAt: new Date().toISOString(), items, columns: {} };
     }
-    if (path === "/api/assistant") {
-      return new Response(JSON.stringify({ mode: "session", messages: [], controls: [] }), { status: 200 });
-    }
-    if (path === "/api/orchestrator/topics") {
-      return new Response(JSON.stringify({ ok: true, topics: [] }), { status: 200 });
-    }
+    if (path === "/api/assistant") return { mode: "session", messages: [], controls: [] };
     if (path === "/api/dev/deliver") {
-      return new Response(JSON.stringify({
+      return {
         ok: true,
         taskId: "20261206-norm01",
         branch: "ownward/20261206-norm01",
         capability: { isGit: true, hasStageShip: true, hasRemoteOrigin: true, hasGhCli: true },
         jobs: [],
         roomId: null,
-      }), { status: 200 });
+      };
     }
-    if (path === "/api/dev/repo") {
-      return new Response(JSON.stringify({ branch: "ownward/20261206-norm01", ahead: 1, dirty: 0, gitOk: true, diffStat: "1 file changed, 3 insertions(+)" }), { status: 200 });
-    }
+    if (path === "/api/dev/repo") return { branch: "ownward/20261206-norm01", ahead: 1, dirty: 0, gitOk: true, diffStat: "1 file changed, 3 insertions(+)" };
     if (path === "/api/rooms/rm-20261206-kept01") {
-      if (!roomsEnabled) return new Response(JSON.stringify({ ok: false, errorCode: "LAB_DISABLED", msg: "协作室未开启" }), { status: 403 });
-      return new Response(JSON.stringify({
+      if (!roomsEnabled) return jsonRes({ ok: false, errorCode: "LAB_DISABLED", msg: "协作室未开启" }, 403);
+      return {
         ok: true,
         room: {
           id: "rm-20261206-kept01",
@@ -163,24 +131,11 @@ beforeAll(async () => {
         devGit: { branch: "ownward/kept", ahead: 1, dirty: 0, gitOk: true },
         missingSeats: { qa: true, spec: true, qaRoleExists: false },
         availableRoles: [],
-      }), { status: 200 });
+      };
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+    return { ok: true };
+  },
 });
-
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
-});
-
-const until = async (pred: () => unknown) => {
-  for (let i = 0; i < 120 && !pred(); i++) await act(async () => { await sleep(20); });
-  expect(!!pred()).toBe(true);
-};
 
 describe("实验室设置与协作室开关全链路 DOM 冒烟", () => {
   test("默认关闭 → 隐藏常规入口与引导页 → 开启恢复入口与已有记录 → 再次关闭隐藏", async () => {

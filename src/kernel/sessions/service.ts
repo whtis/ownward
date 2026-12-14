@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSy
 import { join } from "path";
 import { SessionRepository, SessionRepositoryError, type SessionProviderId, type SessionRecord } from "../../sessions/repository.ts";
 import { readRunJournalStrict, reduceRuns } from "../../runs/repository.ts";
-import { parseSessionMigrationMode, type KernelGrantedAccess, type KernelSessionDto, type KernelSessionGrants, type KernelSessionState, type SessionInput, type SessionMutationResult, type SessionService } from "./contracts.ts";
+import type { KernelGrantedAccess, KernelSessionDto, KernelSessionGrants, KernelSessionState, SessionInput, SessionMutationResult, SessionService } from "./contracts.ts";
 import { expandCodexHome,inputForRunner, durableRunnerReceipt, matchesRunnerIdentity, runnerCommandEvents, runnerCommandRecord, KernelMutationError, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant, type RunnerCommandReceipt } from "./runner-consumer.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
 import { archivedSessionEventsSignature, grewInPlace, readArchivedSessionEvents, RunnerCommandJournal, RunnerEventJournal, type RunnerCommandRecord, type RunnerEventRecord } from "../../runner/journals.ts";
@@ -38,10 +38,9 @@ function heldNotice(dataRoot: string, event: RunnerEventRecord): boolean {
   try { const raw = new RunnerEventJournal(dataRoot).readPayload(event); return !!raw && JSON.parse(raw)?.category === "background_waiting"; } catch { return false; }
 }
 
-export type SessionMigrationMode = "off" | "runner";
 /** 分叉时拷进新会话界面的历史上限：只影响显示，原生上下文由 Provider 完整分叉 */
 const FORK_HISTORY_LIMIT = 2_000;
-export interface SessionServiceOptions { mode?: SessionMigrationMode; roots?: string[]; taskIds?: string[]; agyLockRelease?: AgyLockReleaseOptions; }
+export interface SessionServiceOptions { roots?: string[]; agyLockRelease?: AgyLockReleaseOptions; }
 const ACTIVE_SESSION_CONSUMERS = new Map<string, Promise<void>>();
 const ACTIVE_TURN_SUBMISSIONS = new Map<string, Promise<SessionMutationResult>>();
 // consume 循环是 daemon 向 Runner 拉事件的**唯一**节奏源：turn 跑着的整段时间它都在转。
@@ -74,7 +73,7 @@ export const SESSION_STATE_CACHE_LIMIT=256;
 const PROJECTION_CACHE_LIMIT=64,INPUT_CACHE_LIMIT=5000;
 /** 磁盘投影快照：中大会话（>=100 事件）空闲/终态时持久化投影结果，冷读/重启后 signature 一致直接命中，避免同步重放上万个 payload blob。 */
 export const DISK_PROJECTION_MIN_EVENTS = 100;
-const DISK_PROJECTION_VERSION = 2;
+const DISK_PROJECTION_VERSION = 3;
 function diskProjectionFile(dataRoot: string, sessionId: string): string {
   const key = new Bun.CryptoHasher("sha256").update(sessionId).digest("hex");
   return join(dataRoot, "runner", "projection-cache", `${key}.json`);
@@ -294,27 +293,28 @@ export class KernelSessionService implements SessionService {
   private rebuilds = 0;
   private readonly historyMarkers = new Map<string, import("./types.ts").DevMsg>();
   private readonly agyLockRelease?: AgyLockReleaseOptions;
-  readonly mode: SessionMigrationMode; readonly roots: string[]; readonly taskIds: string[];
+  readonly roots: string[];
   constructor(readonly dataRoot: string, options: SessionServiceOptions = {}, runner?: RunnerSessionConsumer) {
     this.repo = new SessionRepository(dataRoot); this.runner = runner ?? new RunnerSessionConsumer(dataRoot); this.bridge = new SessionRunnerBridgeStore(dataRoot); this.queue = new SessionInputQueueStore(dataRoot);
-    this.mode = parseSessionMigrationMode(options.mode); this.roots = options.roots ?? []; this.taskIds = options.taskIds ?? []; this.agyLockRelease = options.agyLockRelease;
+    this.roots = options.roots ?? []; this.agyLockRelease = options.agyLockRelease;
   }
   dispose():void { this.stateCache.clear(); this.projections.clear(); this.archiveMemo.clear(); this.inputCache.clear(); this.historyMarkers.clear(); }
   cacheSizeForTest():number{return this.stateCache.size;}
   projectionStatsForTest():{rebuilds:number;live:number}{return{rebuilds:this.rebuilds,live:this.projections.size};}
   private session(id: string): SessionRecord {
     const s = this.repo.getByTaskId(id) ?? this.repo.getById(id); if (!s) throw new KernelSessionPolicyError("SESSION_NOT_FOUND", `Session 不存在: ${id}`);
-    if (this.mode === "runner" && this.taskIds.length && ![s.id, ...s.taskIds].some((taskId) => this.taskIds.includes(taskId))) throw new KernelSessionPolicyError("SESSION_CANARY_NOT_GRANTED", "Session 未进入 Runner 灰度范围");
     return s;
   }
   private assertOperable(s: SessionRecord): void {if(s.isolated)throw new KernelSessionPolicyError("SESSION_RECORD_UNOPERABLE","历史 Codex Session 身份非法，仅供读取本地历史"); if (s.archive) throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY", "归档 Session 仅供审计和读取历史，禁止运行态操作"); }
-  private pendingLegacyRunner(sessionId?: string, taskId?: string): boolean { const terminalEvents = new RunnerEventJournal(this.dataRoot).readStrict().filter((e) => ["completed", "failed", "interrupted", "unknown-outcome"].includes(e.type)), terminals = new Map(terminalEvents.map((e) => [e.commandId, e])); for (const command of this.bridge.list(sessionId)) { const terminal = terminals.get(command.commandId); if (!command.terminal && terminal) this.bridge.advance(command.commandId, terminal.sequence, true); } const pendingBridge = this.bridge.list(sessionId).some((c) => !c.terminal && (!taskId || c.taskId === taskId)), pendingRunner = new RunnerCommandJournal(this.dataRoot).readStrict().some((c) => (!sessionId || c.sessionId === sessionId) && !terminals.has(c.commandId)); return pendingBridge || pendingRunner; }
-  private legacyGuard(id: string): void { let s: SessionRecord | null = null; try { s = this.repo.getById(id) ?? this.repo.getByTaskId(id); } catch { try { if (this.pendingLegacyRunner(undefined, id)) throw new KernelSessionPolicyError("SESSION_RUNNER_DRAIN_REQUIRED", "Session 身份损坏且仍有未收敛的 Runner 命令，拒绝 legacy 写入"); } catch (error) { if (error instanceof KernelSessionPolicyError) throw error; throw new KernelSessionPolicyError("SESSION_RUNNER_JOURNAL_INVALID", "Runner journal 无法验证，拒绝 legacy 写入"); } return; } if (!s) return; this.assertOperable(s); try { if (this.pendingLegacyRunner(s.id)) throw new KernelSessionPolicyError("SESSION_RUNNER_DRAIN_REQUIRED", "Session 仍有未收敛的 Runner 命令，拒绝切回旧链写入"); } catch (error) { if (error instanceof KernelSessionPolicyError) throw error; throw new KernelSessionPolicyError("SESSION_RUNNER_JOURNAL_INVALID", "Runner journal 无法验证，拒绝 legacy 写入"); } }
+  private assertCwdAvailable(s: SessionRecord): void {
+    let ok = false;
+    try { ok = !!s.cwd && statSync(s.cwd).isDirectory(); } catch { ok = false; }
+    if (!ok) throw new KernelSessionPolicyError("SESSION_CWD_UNAVAILABLE", "会话工作目录已不存在（可能已被清理），无法继续发送；请新开任务");
+  }
   /** 调用方可能传 taskId 也可能传 Session id。接力后的 Session id（task:handoff:uuid）不在 taskIds 里：以前退回 session.id，
    *  投影层 taskIds.includes 校验必抛 SESSION_PROVIDER_DRIFT——审批投影按 Session id 自动放行因此次次「失败」又弹审批（2026-09-15 实测）。 */
   private taskId(session: SessionRecord, requestedId: string): string { return session.taskIds.includes(requestedId) ? requestedId : (session.taskIds[0] ?? session.id); }
   private dto(s: SessionRecord): KernelSessionDto { return { id: s.id, providerId: s.providerId, nativeRef: s.nativeRef, cwd: s.cwd, control: s.control, recoverable: s.recoverable, taskIds: [...s.taskIds], ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), operability: s.archive||s.isolated||s.source==="legacy" ? "read-only" : "active", ...(s.archive ? { archiveState: s.archive.state } : {}) }; }
-  private legacyRemoved(): never { throw new KernelSessionPolicyError("LEGACY_BACKEND_REMOVED", "旧 Agent 引擎已移除；会话一律走 Runner"); }
   private validateAccessGrant(access: KernelGrantedAccess): void { if ((access === "full-access" || access === "bypass") && cfg.architecture?.allowFullAccess !== true) throw new KernelSessionPolicyError("SESSION_ACCESS_NOT_GRANTED", "Kernel 配置未授予 full access"); }
   private providerHome(providerId:SessionProviderId,value:string|undefined,roots:string[]):string|undefined { if(value===undefined)return undefined;if(providerId!=="codex")throw new KernelSessionPolicyError("SESSION_PROVIDER_HOME_INVALID","仅 Codex 支持 providerHome");return validateDirectoryGrant(expandCodexHome(value),roots); }
   private providerOptions(providerId:SessionProviderId,model?:string,effort?:string):void{try{assertProviderOptions(providerId,model,effort);}catch(error){throw new KernelSessionPolicyError("PROVIDER_INPUT_INVALID",error instanceof Error?error.message:"options 非法");}}
@@ -329,15 +329,61 @@ export class KernelSessionService implements SessionService {
     this.providerOptions(providerId,effectiveModel,effectiveEffort);
     return{...(effectiveModel?{model:effectiveModel}:{}),...(effectiveEffort?{effort:effectiveEffort}:{})};
   }
+  private readLegacySidecarMessages(s: SessionRecord): import("./types.ts").DevMsg[] {
+    if (s.source !== "legacy" || s.archive) return [];
+    const candidates = [...new Set([...(s.legacy?.metaFiles ?? []), ...s.taskIds.map((tid) => `${tid}.session.json`)])]
+      .filter((name) => /^[A-Za-z0-9._-]+\.session\.json$/.test(name));
+    for (const name of candidates) {
+      const file = join(this.dataRoot, "tasks", name);
+      if (!existsSync(file)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8"));
+        if (!Array.isArray(parsed?.messages)) continue;
+        const normalized: import("./types.ts").DevMsg[] = parsed.messages.flatMap((m: any) => {
+          if (!m || typeof m.text !== "string") return [];
+          const role = ["user", "assistant", "tool", "system"].includes(m.role) ? m.role : m.role === "thinking" ? "assistant" : null;
+          if (!role) return [];
+          return [{
+            role,
+            text: m.text,
+            ...(typeof m.name === "string" ? { name: m.name } : {}),
+            ts: Number.isFinite(Date.parse(m.ts)) ? m.ts : s.updatedAt,
+          } as import("./types.ts").DevMsg];
+        });
+        if (normalized.some((m) => m.role !== "system" || !["history", "diagnostic"].includes(String(m.name || "")))) {
+          return normalized;
+        }
+      } catch { /* sidecar 损坏时保持向后回退 */ }
+    }
+    return [];
+  }
   private async ensureInitialHistory(s: SessionRecord,force=false): Promise<void> {
-    const prior=readInitialHistorySnapshot(this.dataRoot,s.id);if(!s.nativeRef||(prior?.status==="ok"&&prior.nativeRef===s.nativeRef)||s.source==="native")return;if(!force&&prior?.nextRetryAt&&prior.nativeRef===s.nativeRef&&Date.now()<Date.parse(prior.nextRetryAt)){this.historyMarkers.set(s.id,{role:"system",text:"历史会话暂时无法读取；稍后自动重试。",ts:new Date().toISOString()});return;}
+    const prior=readInitialHistorySnapshot(this.dataRoot,s.id);if(!s.nativeRef||(prior?.status==="ok"&&prior.nativeRef===s.nativeRef)||s.source==="native")return;
+    const markerOnly=(list:readonly import("./types.ts").DevMsg[])=>list.length>0&&list.every((m)=>m.role==="system"&&["history","diagnostic"].includes(String(m.name||"")));
+    if(!force&&prior?.nextRetryAt&&prior.nativeRef===s.nativeRef&&Date.now()<Date.parse(prior.nextRetryAt)){
+      const sidecar=this.readLegacySidecarMessages(s);
+      if(sidecar.length){writeInitialHistory(this.dataRoot,{status:"ok",sessionId:s.id,providerId:s.providerId,nativeRef:s.nativeRef,messages:sidecar},{overwrite:true});this.historyMarkers.delete(s.id);return;}
+      this.historyMarkers.set(s.id,{role:"system",text:"历史会话暂时无法读取；稍后自动重试。",ts:new Date().toISOString()});return;
+    }
     let messages: import("./types.ts").DevMsg[] = [];
     try { messages = await this.runner.readHistory({ providerId: s.providerId, nativeRef: s.nativeRef, ...(s.providerHome ? { providerHome: s.providerHome } : {}), cwd: s.cwd }); }
     catch {
       if (!messages.length) this.historyMarkers.set(s.id, { role: "system", text: "历史会话暂时无法读取；原始 Provider transcript 已保留。", ts: new Date().toISOString() });
     }
-    if (!messages.length) { this.historyMarkers.set(s.id, this.historyMarkers.get(s.id) ?? { role: "system", text: "Provider 历史暂时为空；后续读取会继续刷新。", ts: new Date().toISOString() });const attempts=(prior?.attempts??0)+1,delay=Math.min(300_000,1_000*2**Math.min(attempts-1,8)); writeInitialHistory(this.dataRoot, { status: "unavailable", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages: [],attempts,nextRetryAt:new Date(Date.now()+delay).toISOString() }); return; }
-    writeInitialHistory(this.dataRoot, { status: "ok", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages }); this.historyMarkers.delete(s.id);
+    if (!messages.length || markerOnly(messages)) {
+      const sidecar = this.readLegacySidecarMessages(s);
+      if (sidecar.length) {
+        writeInitialHistory(this.dataRoot, { status: "ok", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages: sidecar }, { overwrite: true });
+        this.historyMarkers.delete(s.id);
+        return;
+      }
+      const marker = markerOnly(messages) ? messages[0]! : (this.historyMarkers.get(s.id) ?? { role: "system", text: "Provider 历史暂时为空；后续读取会继续刷新。", ts: new Date().toISOString() });
+      this.historyMarkers.set(s.id, marker);
+      const attempts=(prior?.attempts??0)+1,delay=Math.min(300_000,1_000*2**Math.min(attempts-1,8));
+      writeInitialHistory(this.dataRoot, { status: "unavailable", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages: [],attempts,nextRetryAt:new Date(Date.now()+delay).toISOString() }, { overwrite: true });
+      return;
+    }
+    writeInitialHistory(this.dataRoot, { status: "ok", sessionId: s.id, providerId: s.providerId, nativeRef: s.nativeRef, messages }, { overwrite: true }); this.historyMarkers.delete(s.id);
   }
   private archivedState(s: SessionRecord): KernelSessionState {
     const snapshot = readInitialHistorySnapshot(this.dataRoot, s.id);
@@ -353,12 +399,11 @@ export class KernelSessionService implements SessionService {
   }
   private isolatedState(s:SessionRecord):KernelSessionState{const snapshot=readInitialHistorySnapshot(this.dataRoot,s.id);return{messages:snapshot?.messages??[],turn:"idle",alive:false,partial:"",pending:[],backend:s.providerId,providerId:s.providerId,control:s.control,resume:null,...(s.model?{model:s.model}:{}),...(s.effort?{effort:s.effort}:{}),stale:true,errorCode:"SESSION_RECORD_UNOPERABLE",operability:"read-only"};}
   async create(input: { taskId: string; providerId: SessionProviderId; cwd: string; control?: "ownward" | "observing" | "external"; providerHome?: string; extraDirs?: string[]; model?: string; effort?: string }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
-    if (this.mode !== "runner") throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED", "新会话必须由 Runner 创建；当前 effective mode 已关闭");
     this.validateAccessGrant(grants.access);const options=this.effectiveOptions(input.providerId,input.model,input.effort),cwd = validateDirectoryGrant(input.cwd, grants.roots), extraDirs = (input.extraDirs ?? []).map((dir) => validateDirectoryGrant(dir, grants.roots)),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);
     const created = this.repo.reserve({ ...input, ...options, ...(providerHome?{providerHome}:{}), cwd, extraDirs, access: grants.access }); return this.dto(this.session(created.id));
   }
   async adopt(input: { taskId: string; providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd: string; control?: "ownward" | "observing" | "external" }, grants: KernelSessionGrants): Promise<KernelSessionDto> {
-    if (this.mode !== "runner") throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED", "会话接管必须由 Runner 完成；当前 effective mode 已关闭"); this.validateAccessGrant(grants.access); const cwd = validateDirectoryGrant(input.cwd, grants.roots),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);input={...input,...(providerHome?{providerHome}:{})};
+    this.validateAccessGrant(grants.access); const cwd = validateDirectoryGrant(input.cwd, grants.roots),providerHome=this.providerHome(input.providerId,input.providerHome,grants.roots);input={...input,...(providerHome?{providerHome}:{})};
     // SessionStart 的确定性身份是主链；Provider history 只是可重试的 copy-forward。
     const adopted = this.repo.bind({ ...input, cwd, source: "adopted" }); this.repo.updateGrants(adopted.id, { access: grants.access });
     try { await this.ensureInitialHistory(adopted, true); } catch { /* identity is durable; later state/refresh retries history */ }
@@ -453,14 +498,7 @@ export class KernelSessionService implements SessionService {
     if (!this.queue.empty() && (this.queue.pendingBatch(session.id) || this.queue.list(session.id).length)) void this.drainQueue(session.id);
   }
   async resumePending(): Promise<void> {
-    const pending = this.pendingCommands().filter((c) => {
-      if (!this.taskIds.length) return true;
-      try {
-        const s = this.repo.getById(c.sessionId) ?? this.repo.getByTaskId(c.taskId);
-        return !!s && [s.id, ...s.taskIds].some((id) => this.taskIds.includes(id));
-      } catch { return false; }
-    });
-    for (const command of pending) {
+    for (const command of this.pendingCommands()) {
       if (!(await this.sync(command))) void this.consume(command).catch(() => {});
     }
     this.resumeQueued();
@@ -650,7 +688,7 @@ export class KernelSessionService implements SessionService {
     let live = this.projections.get(s.id);
     const reusable = !!live && live.historyKey === historyKey && live.archiveKey === archiveKey && live.resetCommandId === s.historyResetCommandId && live.applied <= events.length && (live.applied === 0 || events[live.applied - 1].eventId === live.lastEventId);
     if (!reusable) {
-      const holder = { commands, autoCompactIds }, history = readInitialHistory(this.dataRoot, s.id);
+      const holder = { commands, autoCompactIds }, persistedHistory = readInitialHistory(this.dataRoot, s.id), history = persistedHistory.length ? persistedHistory : this.readLegacySidecarMessages(s);
       const projector = new RunnerAgentStateProjector(
         s,
         (event) => { const raw = journal.readPayload(event); return raw ? JSON.parse(raw) : null; },
@@ -707,7 +745,7 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     const lineage:import("./contracts.ts").SessionLineageEntry[]=chain.map((item,index)=>{const record=item.session,successor=chain[index+1]?.session;return{sessionId:record.id,providerId:record.providerId,...(record.model?{model:record.model}:{}),...(record.effort?{effort:record.effort}:{}),cwd:record.cwd,nativeRef:record.nativeRef,resume:record.nativeRef?resumeFor(record,record.nativeRef):null,createdAt:record.createdAt,...(successor?{handedOffAt:record.handoff?.successorId?record.handoff.at:successor.createdAt,...(record.handoff?.reason?{reason:record.handoff.reason}:{})}:{}),current:index===chain.length-1,...(record.previousRefs?.length?{previousRefs:record.previousRefs.map((ref)=>({nativeRef:ref,resume:resumeFor(record,ref)}))}:{})};});
     return{...current,messages:projected,lineage,...(s.handoff?.predecessorId?{handoff:{predecessorId:s.handoff.predecessorId,at:s.handoff.at,...(s.handoff.reason?{reason:s.handoff.reason}:{}),currentProviderId:s.providerId}}:{})};
   }
-  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();if(this.mode!=="runner") this.legacyRemoved();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.archivedState(s));continue;}if(s.isolated){out.set(id,this.isolatedState(s));continue;}await this.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(this.taskId(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot));return out;}
+  async states(ids: readonly string[]): Promise<Map<string,KernelSessionState>>{const out=new Map<string,KernelSessionState>();const sessions=[] as SessionRecord[];for(const id of ids)try{const s=this.session(id);if(s.archive){out.set(id,this.archivedState(s));continue;}if(s.isolated){out.set(id,this.isolatedState(s));continue;}await this.ensureInitialHistory(s);await this.reconcile(s);sessions.push(s);}catch{}const snapshot=readStableRunnerSnapshot(this.dataRoot);for(const s of sessions)out.set(this.taskId(s,s.taskIds.find(id=>ids.includes(id))??s.id),this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot));return out;}
   async state(id:string):Promise<KernelSessionState>{
     const existing = this.inflightStates.get(id);
     if (existing) return structuredClone(await existing);
@@ -717,7 +755,7 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     this.inflightStates.set(id, pending);
     return await pending;
   }
-  private async loadState(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);if(this.mode!=="runner") return this.legacyRemoved();let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));return this.projectHandoffChain(s,this.runnerState(s));}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);return{...this.projectHandoffChain(s,this.runnerState(s)),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
+  private async loadState(id:string):Promise<KernelSessionState>{const persisted=this.repo.getById(id)??this.repo.getByTaskId(id);if(persisted?.archive)return this.archivedState(persisted);if(persisted?.isolated)return this.isolatedState(persisted);let s=this.recoverHistoryReset(this.session(id));try{await this.ensureInitialHistory(s);await this.reconcile(s);s=this.recoverHistoryReset(this.session(id));const snapshot=readStableRunnerSnapshot(this.dataRoot);return this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot);}catch(error:any){const code=String(error?.code||"");if(!code.startsWith("RUNNER_")&&!/ENOENT|ECONNREFUSED|connect/i.test(String(error)))throw error;s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return{...this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot),stale:true,errorCode:code||"RUNNER_UNAVAILABLE"};}}
   private async syncExternalHistory(s: SessionRecord): Promise<boolean> {
     if (!s.nativeRef) return false;
     const nativeMessages = await this.runner.readHistory({
@@ -743,7 +781,7 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     this.projections.delete(s.id);
     return true;
   }
-  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.ensureInitialHistory(s,true);if(s.providerId==="agy"&&s.nativeRef){try{await this.syncExternalHistory(s);}catch(error){log(`session [${s.id}] syncExternalHistory failed: ${error instanceof Error?error.message:String(error)}`);}}this.stateCache.delete(s.id);s=this.session(id);return this.projectHandoffChain(s,this.runnerState(s));}
+  async refreshHistory(id:string):Promise<KernelSessionState>{let s=this.session(id);if(s.archive)throw new KernelSessionPolicyError("SESSION_ARCHIVED_READ_ONLY","归档 Session 不得调用 Provider 刷新历史");await this.ensureInitialHistory(s,true);if(s.providerId==="agy"&&s.nativeRef){try{await this.syncExternalHistory(s);}catch(error){log(`session [${s.id}] syncExternalHistory failed: ${error instanceof Error?error.message:String(error)}`);}}this.stateCache.delete(s.id);s=this.session(id);const snapshot=readStableRunnerSnapshot(this.dataRoot);return this.projectHandoffChain(s,this.runnerState(s,snapshot),snapshot);}
   /** 入站图片与对话附件同一套判据（image-input.ts：类型白名单 + 魔数嗅探 + 规范 base64 + 大小/张数）。
    *  必须拦在这里：再往下 stageRunnerAttachment 只认 base64 与 blob 上限，声明成 image/png 的
    *  HTML、超限的原图都会一路写进 journal，要到 provider 才炸，而那时错误已经不是人话了。 */
@@ -753,9 +791,9 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
   }
   async send(id: string, input: SessionInput): Promise<SessionMutationResult> {
     this.assertImages(input);
-    if (this.mode !== "runner") return this.legacyRemoved();
     const s = this.writableSession(id); this.assertOperable(s); const taskId = this.taskId(s, id);
     if (s.control !== "ownward") throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED", "未持有输入权，请先接管");
+    this.assertCwdAvailable(s);
     if (input.clientMutationId !== undefined && (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.clientMutationId))) throw new KernelSessionPolicyError("SESSION_MUTATION_ID_INVALID", "clientMutationId 非法");
     // 客户端重试（同 clientMutationId + 同内容）走原路复用 identity，不能当新消息排队——
     // 排了就等于把同一句话说两遍。判断口径与 bridge.reserve 的复用条件逐字一致。
@@ -769,7 +807,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     return this.submitTurn(s, taskId, input);
   }
   async handoff(id:string,input:{providerId:SessionProviderId;model?:string;effort?:string;reason?:string;confirmUnknownOutcome?:boolean}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;inPlace?:true}>{
-    if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话配置接力只支持 Runner Session");
     const old=this.writableSession(id);this.assertOperable(old);const taskId=this.taskId(old,id),options=this.effectiveOptions(input.providerId,input.model,input.effort,old);
     if(old.control!=="ownward")throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED","未持有输入权，不能接力");
     if(old.providerId===input.providerId&&(input.model===undefined||old.model===input.model)&&(input.effort===undefined||old.effort===input.effort))throw new KernelSessionPolicyError("SESSION_HANDOFF_SAME_PROVIDER","Provider、模型和思考深度均未变化");
@@ -801,7 +838,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
    *  原会话本轮在跑时 adapter 先等它这一轮结束，免得把半截工具调用分叉过去；codex 复制 rollout 截到最后一个完整轮次。
    *  界面历史这里当场拷一份（初始历史快照），新会话打开就能看到分叉前聊过什么。 */
   async fork(id:string,input:{taskId:string},grants:KernelSessionGrants):Promise<KernelSessionDto>{
-    if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话分叉只支持 Runner Session");
     const origin=this.recoverHistoryReset(this.session(id));this.assertOperable(origin);
     if(origin.pendingHistoryReset)throw new KernelSessionPolicyError("SESSION_HISTORY_RESET_PENDING","原会话正在切换新会话，稍后再分叉");
     if(!origin.nativeRef)throw new KernelSessionPolicyError("SESSION_FORK_NATIVE_REF_REQUIRED","原会话还没有可分叉的原生会话（至少要跑完一轮）");
@@ -826,7 +862,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
    *  「新建 Session + 重放有界历史」——那条路会丢掉原生上下文（只剩 40 条截断快照）还多花一轮 token。
    *  排队消息不挡：它们是对同一个会话说的，换个模型照样该发；待处理审批要挡：claude 侧要重启 CLI，审批会随进程一起没。 */
   async reconfigure(id:string,input:{model?:string;effort?:string}):Promise<SessionMutationResult & {sessionId:string;providerId:SessionProviderId;model?:string;effort?:string}>{
-    if(this.mode!=="runner")throw new KernelSessionPolicyError("SESSION_RUNNER_DISABLED","会话就地改配置只支持 Runner Session");
     const s=this.writableSession(id);this.assertOperable(s);const taskId=this.taskId(s,id),options=this.effectiveOptions(s.providerId,input.model,input.effort,s);
     if(s.control!=="ownward")throw new KernelSessionPolicyError("SESSION_CONTROL_REQUIRED","未持有输入权，不能改配置");
     const effortCleared=s.effort!==undefined&&options.effort===undefined;
@@ -922,7 +957,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
   /** 撤回一条还没发出的排队消息（按稳定 id）。
    *  撤不到如实回 removed:false——多半是本轮刚结束、这条已经合并发出了，必须让调用方看见（规则 9）。 */
   async removeQueued(id: string, queueId: string): Promise<{ removed: boolean; queued: QueuedView[] }> {
-    if (this.mode !== "runner") return this.legacyRemoved();
     const s = this.session(id); this.assertOperable(s);
     return { removed: this.queue.remove(s.id, queueId), queued: this.queue.view(s.id) };
   }
@@ -937,7 +971,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     catch (error: any) { return error?.code !== "ESRCH"; }
   }
   private async flushQueue(sessionId: string): Promise<void> {
-    if (this.mode !== "runner") return;
     let s: SessionRecord | null = null; try { s = this.repo.getById(sessionId); } catch { return; }
     if (!s || s.archive || s.isolated) return;
     s = this.recoverHistoryReset(s);
@@ -975,9 +1008,8 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
       return;
     }
   }
-  async resume(id: string, input: SessionInput) { if (this.mode !== "runner") return this.legacyRemoved(); const s = this.session(id);this.assertOperable(s);this.runner.require(s.providerId,"resume");if(!s.nativeRef)throw new KernelSessionPolicyError("SESSION_NATIVE_REF_REQUIRED","Session 缺少 Provider ref");return this.send(id,input); }
+  async resume(id: string, input: SessionInput) { const s = this.session(id);this.assertOperable(s);this.runner.require(s.providerId,"resume");if(!s.nativeRef)throw new KernelSessionPolicyError("SESSION_NATIVE_REF_REQUIRED","Session 缺少 Provider ref");return this.send(id,input); }
   async interrupt(id: string, expectedActiveId?: string): Promise<SessionMutationResult | void> {
-    if (this.mode === "off") this.legacyRemoved();
     const s = this.session(id);
     this.assertOperable(s);
     const taskId = this.taskId(s, id);
@@ -998,10 +1030,9 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
       throw error;
     }
   }
-  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:RememberChoice|null}):Promise<SessionMutationResult|void>{if(this.mode!=="runner") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const toRunner={...response,remember:response.remember==="window"?null:response.remember},command=this.reserveControl(s,taskId,"approval-response",{requestId,response:toRunner},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,toRunner,command);await this.finishControl(taskId,command);void requested;/* 「记住」的规则由 ApprovalService.decide 写（唯一入口）。remember 透传给 Runner 协议只作记录：Claude adapter 的 control_response 不带 updatedPermissions、Codex 没有审批协议，CLI 侧不会记「总是允许」（protocol.ts claudeApprovalResponse，评审第 12 条） */return{queued:false,...receipt};}
-  async addDirectory(id:string,dir:string):Promise<SessionMutationResult|void>{if(this.mode==="off") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"add-dir");const actual=validateDirectoryGrant(dir,this.roots),command=this.reserveControl(s,taskId,"add-dir",{dir:actual},{authorizedRoots:this.roots}),receipt=await this.runner.submit(taskId,s,"add-dir",{dir:actual},command);await this.finishControl(taskId,command);this.repo.updateGrants(s.id,{addDirectory:actual});this.stateCache.delete(s.id);return{queued:false,...receipt};}
+  async respondApproval(id:string,requestId:string,response:{allow:boolean;message?:string;remember?:RememberChoice|null}):Promise<SessionMutationResult|void>{const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"approval");await this.reconcile(s);const runId=this.activeRun(s);const requested=this.pendingApproval(s,requestId,runId);const toRunner={...response,remember:response.remember==="window"?null:response.remember},command=this.reserveControl(s,taskId,"approval-response",{requestId,response:toRunner},{targetRunId:runId}),receipt=await this.runner.approval(s,runId,requestId,toRunner,command);await this.finishControl(taskId,command);void requested;/* 「记住」的规则由 ApprovalService.decide 写（唯一入口）。remember 透传给 Runner 协议只作记录：Claude adapter 的 control_response 不带 updatedPermissions、Codex 没有审批协议，CLI 侧不会记「总是允许」（protocol.ts claudeApprovalResponse，评审第 12 条） */return{queued:false,...receipt};}
+  async addDirectory(id:string,dir:string):Promise<SessionMutationResult|void>{const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"add-dir");const actual=validateDirectoryGrant(dir,this.roots),command=this.reserveControl(s,taskId,"add-dir",{dir:actual},{authorizedRoots:this.roots}),receipt=await this.runner.submit(taskId,s,"add-dir",{dir:actual},command);await this.finishControl(taskId,command);this.repo.updateGrants(s.id,{addDirectory:actual});this.stateCache.delete(s.id);return{queued:false,...receipt};}
   async acquireControl(id:string,owner:"ownward"|"observing"):Promise<{sessionId:string;control:"ownward"|"observing"|"external";released?:boolean;deferred?:boolean}>{
-    if(this.mode==="off") this.legacyRemoved();
     const s=this.session(id);this.assertOperable(s);
     if(owner==="ownward"){
       if(reduceRuns(readRunJournalStrict(this.dataRoot)).some(run=>run.sessionId===s.id&&run.status==="running"))throw new KernelSessionPolicyError("SESSION_CONTROL_BUSY","Run 执行中不能接管输入权");
@@ -1041,7 +1072,7 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
   /** 切会话权限。codex 是沙箱（写盘范围），claude/codebuddy 是审批：放开 = 全部放行，派发时没选 bypass 也能在会话里放开。
    *  轮次里切（人多半正对着一张审批卡）：adapter 不打断这一轮、只改下一轮的启动参数；本轮已经挂着的工具审批这里当场放行，
    *  之后本轮再冒出来的由审批投影按会话授权收掉（approval-sweep.approveAllGranted）。提问（AskUserQuestion）永远等人答。 */
-  async setAccess(id:string,access:KernelGrantedAccess):Promise<(SessionMutationResult&{providerId:SessionProviderId;running:boolean;approved?:number})|void>{if(this.mode==="off") this.legacyRemoved();const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"set-access");if(s.access!=="full-access"&&s.access!=="bypass")this.validateAccessGrant(access);const providerAccess=s.providerId!=="codex"?(access==="workspace"?"standard":"bypass"):(access==="workspace"?"workspace-write":"full-access")/* codebuddy 与 claude 同 access 语义(见 runner-consumer 投影与 inputForRunner)，不能归到 codex 侧，否则 set-access acceptance 校验必抛 CONTROL_GRANT_INVALID */,command=this.reserveControl(s,taskId,"set-access",{access:providerAccess},{authorizedAccess:access});let receipt:RunnerCommandReceipt;
+  async setAccess(id:string,access:KernelGrantedAccess):Promise<(SessionMutationResult&{providerId:SessionProviderId;running:boolean;approved?:number})|void>{const s=this.session(id);this.assertOperable(s);const taskId=this.taskId(s,id);this.runner.require(s.providerId,"set-access");if(s.access!=="full-access"&&s.access!=="bypass")this.validateAccessGrant(access);const providerAccess=s.providerId!=="codex"?(access==="workspace"?"standard":"bypass"):(access==="workspace"?"workspace-write":"full-access")/* codebuddy 与 claude 同 access 语义(见 runner-consumer 投影与 inputForRunner)，不能归到 codex 侧，否则 set-access acceptance 校验必抛 CONTROL_GRANT_INVALID */,command=this.reserveControl(s,taskId,"set-access",{access:providerAccess},{authorizedAccess:access});let receipt:RunnerCommandReceipt;
     // 确定性失败（Runner 拒收/明确失败）把 bridge 上这条控制命令作废，否则它一直算「进行中」把会话卡成 busy（同 reconfigure）
     try{receipt=await this.runner.submit(taskId,s,"set-access",{access:providerAccess},command);await this.finishControl(taskId,command);}
     catch(error:any){if(error?.outcomeUnknown!==true)this.bridge.abandon(command.commandId,String(error?.code||"RUNNER_CONTROL_FAILED"));throw error;}
@@ -1056,7 +1087,6 @@ inputs.push({role:"user",name:`command:${command.commandId}`,text:images.length?
     return approvalService(this.dataRoot).settleAllAccess(this,s.id,taskId);
   }
   async newSession(id: string): Promise<string> {
-    if (this.mode === "off") this.legacyRemoved();
     const s = this.writableSession(id);
     this.assertOperable(s);
     const taskId = this.taskId(s, id);

@@ -1,13 +1,12 @@
 // 过程数据收割：从 Claude Code transcript / bg 日志提取工作过程，
 // codex 总结成 Problem→Solution 笔记，按 vault 规范写 projects/{项目}/。
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { llmJson } from "./llm.ts";
-import { appendDaily } from "./obsidian.ts";
 import type { WorkTask } from "./dispatch.ts";
 import { formatGitSummary, gitSnapshot, type GitIdentity } from "./flight-record.ts";
-import { cfg, ensureDir, expandHome, fmt, loadState, log, updateState } from "./util.ts";
+import { fmt, loadState, log, updateState } from "./util.ts";
 
 const CLAUDE_PROJECTS = join(homedir(), ".claude", "projects");
 
@@ -132,11 +131,6 @@ async function summarizeConversationToVault(conversation: string, project: strin
 export async function harvestObservedSession(id: string): Promise<string | null> {
   const { text, project, cwd } = await extractObservedConversation(id);
   return summarizeConversationToVault(text, project, cwd);
-}
-
-/** 兼容直接按 CC 文件路径收割的调用方 */
-export async function harvestTranscript(transcriptPath: string, project: string, cwd: string): Promise<string | null> {
-  return summarizeConversationToVault(extractConversation(transcriptPath), project, cwd);
 }
 
 /** 引擎任务的素材：原始日志能到几 MB（一次 6 小时会话实测 5MB），尾部 15k 只覆盖最后一两轮，

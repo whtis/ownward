@@ -95,7 +95,10 @@ describe("core observability log contract", () => {
     const source = files.map((file) => readFileSync(file, "utf8")).join("\n");
     expect(source).not.toMatch(/this\.log\(/);
     for (const event of [
-      "connector-discovered", "connector-discovery-failed", "connector-starting", "connector-host-started", "connector-host-exited", "connector-migration-started", "connector-migration-completed", "connector-ready", "connector-delivery-deferred", "connector-delivery-appended", "connector-delivery-dropped", "connector-journal-corrupt", "connector-recovery-completed", "connector-stopped",
+      "connector-discovered", "connector-starting", "connector-ready", "connector-lifecycle-failed", "connector-delivery-deferred", "connector-delivery-appended", "connector-delivery-dropped", "connector-journal-corrupt", "connector-recovery-completed", "connector-stopped",
     ]) expect(source).toContain(`"${event}"`);
+    for (const retired of ["connector-host-started", "connector-host-exited", "connector-migration-started"]) {
+      expect(source).not.toContain(`"${retired}"`);
+    }
   });
 });

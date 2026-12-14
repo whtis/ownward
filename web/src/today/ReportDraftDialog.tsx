@@ -11,6 +11,7 @@ import { navigate, route } from "../router.ts";
 import { toast } from "../state/toast.ts";
 import { formatTime } from "../time.ts";
 import type { ReportDraftDetailView } from "../types.ts";
+import { openLocalFile, parseLocalLineAttr } from "../work/local-file-modal.ts";
 import { ConfirmButton } from "./ConfirmButton.tsx";
 import { loadToday } from "./store.ts";
 
@@ -155,7 +156,18 @@ export function ReportDraftDialog() {
             {c.draft.diffSummary && <div class="nx-td-draft-meta">{c.draft.diffSummary}</div>}
             {c.draft.lastError && <div class="nx-td-err">{c.draft.lastError}</div>}
             {mode === "preview" ? (
-              <div class="nx-td-draft-preview nx-md" dangerouslySetInnerHTML={{ __html: mdHtml(text) }} />
+              <div
+                class="nx-td-draft-preview nx-md"
+                onClick={(e) => {
+                  const el = (e.target as HTMLElement | null)?.closest?.<HTMLElement>("button.nx-local-file[data-local-file]");
+                  if (!el?.dataset.localFile) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const { lineStart, lineEnd } = parseLocalLineAttr(el.dataset.localLine);
+                  openLocalFile(el.dataset.localFile, { label: el.querySelector(".nx-lf-name")?.textContent?.trim() || undefined, lineStart, lineEnd, modal: true });
+                }}
+                dangerouslySetInnerHTML={{ __html: mdHtml(text) }}
+              />
             ) : (
               <textarea
                 class="nx-td-draft-text"

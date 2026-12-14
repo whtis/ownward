@@ -53,17 +53,12 @@
 .nx-av.assistant { background: transparent; color: var(--bg-canvas); }
 .nx-av-img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: inherit; border: 1px solid var(--border-subtle); box-sizing: border-box; }
 .nx-av.pr { --c: var(--source-github); font-size: 11px !important; letter-spacing: .02em; }
-.nx-av-badge {
-  position: absolute; top: -5px; right: -6px; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 9px;
-  background: var(--attention); color: #fff; font: 600 10.5px/17px var(--font-ui); text-align: center; font-variant-numeric: tabular-nums;
-  box-shadow: 0 0 0 2px var(--surface-1);
-}
 .nx-av-dot {
   position: absolute; right: -2px; bottom: -2px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent);
   box-shadow: 0 0 0 2px var(--surface-1); animation: nx-pulse 1.6s ease-in-out infinite;
 }
 @keyframes nx-pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .nx-av-dot, .nx-row-l3[data-tone="run"] .nx-row-dot, .nx-live-dot, .nx-status[data-tone="run"]::before, .nx-node[data-state="running"] i { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .nx-av-dot, .nx-row-l3[data-tone="run"] .nx-row-dot, .nx-live-dot, .nx-status[data-tone="run"]::before { animation: none !important; } }
 
 /* ============ 列表 320（DESIGN §6 列表行 / 分组头 / peek；像素照 Main.dc.html） ============ */
 .nx-list { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--surface-1); border-right: 1px solid var(--border-subtle); }
@@ -71,8 +66,6 @@
  * 浮起来的列表抽屉 / 面板浮层（断点里的 position: fixed 那几条，选择器权重更高）照旧铺不透明的 --surface-popover。 */
 html[data-wp] .nx-list, html[data-wp] .nx-panel:not([data-overlay="true"]) { background: transparent; }
 html[data-wp] .nx-grp-head { background: color-mix(in srgb, var(--sf-canvas) 45%, transparent); backdrop-filter: blur(14px) saturate(130%); -webkit-backdrop-filter: blur(14px) saturate(130%); }
-.nx-list-top { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 10px 8px; border-bottom: 1px solid var(--border-subtle); }
-.nx-list-title { display: none; }
 /* 搜索框：30 高，放大镜 + 输入 + 右侧 ⌘K 提示 */
 .nx-search-box {
   display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 9px; border: 1px solid var(--border-default); border-radius: var(--radius-control);
@@ -82,18 +75,11 @@ html[data-wp] .nx-grp-head { background: color-mix(in srgb, var(--sf-canvas) 45%
 .nx-search { flex: 1 1 auto; min-width: 0; height: 100%; padding: 0; border: 0; outline: none; background: transparent; color: var(--text-primary); font: inherit; font-size: 12.5px; }
 .nx-search::-webkit-search-cancel-button { -webkit-appearance: none; }
 .nx-search-key { flex: none; font-size: 10.5px; color: var(--text-disabled); }
-.nx-list-filters { display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* 分段控件：面 3 槽 2px 内边距，选中项面 2 底 + 1px 外描边 */
 .nx-segctl { flex: none; display: inline-flex; padding: 2px; border-radius: var(--radius-control); background: var(--surface-3); }
 .nx-segctl button { height: 24px; padding: 0 8px; border: 0; border-radius: 4px; background: transparent; color: var(--text-tertiary); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .nx-segctl button[data-on="true"] { background: var(--surface-2); color: var(--text-primary); font-weight: 500; box-shadow: 0 0 0 1px var(--border-subtle); }
-.nx-group-btn { gap: 5px; padding: 0 6px; }
-.nx-filter-row { gap: 6px; margin-top: 6px; }
-.nx-filter-row .nx-select { flex: 1 1 0; min-width: 0; height: 28px; font-size: 12.5px; color: var(--text-primary); }
-.nx-hist { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
-.nx-role-filter { max-width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .nx-list-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px 6px 12px; scrollbar-width: thin; }
-.nx-list-stale { padding: 6px 12px; border-bottom: 1px solid var(--border-subtle); }
 
 /* 分组头：11.5/600，前置 2px×12px 竖条（需要你 attention、在跑 accent、其余 border-strong）；按项目时是 8px 项目色块 */
 .nx-grp-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 4px; background: var(--surface-1); }
@@ -210,16 +196,9 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 /* DecisionKeys 的容器类 .nx-keys 和 app.css 快捷键表的 .nx-keys（width 460）撞名：peek / 今日页卡里按内容宽 */
 .nx-peek-acts .nx-keys, .nx-td-acts .nx-keys { width: auto; }
 
-/* 列表右缘拖把手（260–400）；窄窗口折起时左缘一个小把手开抽屉 */
+/* 列表右缘拖把手 */
 .nx-list-resize { position: absolute; top: 0; bottom: 0; left: calc(var(--nx-list-w, 320px) - 3px); width: 6px; z-index: 4; cursor: col-resize; }
 .nx-list-resize:hover, .nx-list-resize:focus-visible { background: color-mix(in srgb, var(--accent) 35%, transparent); outline: none; }
-.nx-list-edge {
-  display: none; position: absolute; left: 0; top: 50%; z-index: 5; transform: translateY(-50%); flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-  width: 16px; height: 56px; padding: 0; border: 1px solid var(--border-subtle); border-left: 0; border-radius: 0 8px 8px 0;
-  background: var(--surface-1); color: var(--text-tertiary); font: inherit; font-size: 12px; cursor: pointer;
-}
-.nx-list-edge b { font-size: 10px; font-weight: 600; color: var(--attention-ink); font-variant-numeric: tabular-nums; }
-.nx-list-edge:hover { color: var(--text-primary); background: var(--surface-hover); }
 .nx-list-backdrop { position: fixed; inset: 0; z-index: 30; background: color-mix(in srgb, var(--text-primary) 20%, transparent); }
 
 /* 真空态（§11.2）：一行字 + 最近 3 条已收口 */
@@ -527,7 +506,6 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 @media (max-width: 1279px) {
   .nx-work[data-drawer="true"] { grid-template-columns: minmax(0, 1fr); }
   .nx-work[data-drawer="true"] > .nx-list, .nx-work[data-drawer="true"] > .nx-list-resize { display: none; }
-  .nx-work[data-drawer="true"] > .nx-list-edge { display: flex; }
   .nx-work[data-drawer="true"][data-list-open="true"] > .nx-list {
     display: flex; position: fixed; top: 0; bottom: 0; left: 64px; z-index: 31; width: var(--nx-list-w, 320px); max-width: calc(100vw - 64px);
     box-shadow: var(--shadow-popover); animation: nx-sheet-left .18s ease-out; background: var(--surface-popover);
@@ -537,7 +515,6 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
 @media (max-width: 1099px) {
   .nx-work { grid-template-columns: minmax(0, 1fr); }
   .nx-work > .nx-list, .nx-work > .nx-list-resize { display: none; }
-  .nx-work > .nx-list-edge { display: flex; }
   .nx-work[data-list-open="true"] > .nx-list {
     display: flex; position: fixed; top: 0; bottom: 0; left: 64px; z-index: 31; width: var(--nx-list-w, 320px); max-width: calc(100vw - 64px);
     box-shadow: var(--shadow-popover); animation: nx-sheet-left .18s ease-out; background: var(--surface-popover);
@@ -554,13 +531,9 @@ button.nx-row-st:focus-visible { outline: 2px solid var(--focus-ring); outline-o
   .nx-work > .nx-list { display: flex; }
   .nx-work[data-has-item="true"] > .nx-list, .nx-work[data-has-item="true"][data-drawer="true"] > .nx-list { display: none; }
   .nx-work:not([data-has-item="true"]) > .nx-item, .nx-work:not([data-has-item="true"]) > .nx-item-wrap { display: none; }
-  .nx-work > .nx-list-edge, .nx-work > .nx-list-resize, .nx-list-backdrop { display: none !important; }
+  .nx-work > .nx-list-resize, .nx-list-backdrop { display: none !important; }
   .nx-work[data-list-open="true"] > .nx-list { position: static; width: auto; max-width: none; box-shadow: none; animation: none; background: transparent; }
   .nx-list { background: transparent; border-right: 0; }
-  .nx-list-top { gap: 8px; padding: calc(env(safe-area-inset-top) + 8px) 16px 4px; border-bottom: 0; }
-  .nx-list-title { display: flex; align-items: center; gap: 10px; padding-right: 44px; }
-  .nx-list-title h1 { margin: 0; font-size: 24px; font-weight: 700; line-height: 1.2; letter-spacing: -.01em; color: var(--text-primary); }
-  .nx-list-title .nx-rail-badge { position: static; min-width: 22px; height: 22px; padding: 0 7px; border-radius: 11px; font: 700 12px/22px var(--font-ui); }
   .nx-search-box { height: 34px; }
   .nx-search-key { display: none; }
   .nx-segctl { flex: 1 1 auto; display: flex; border-radius: 8px; background: var(--bg-subtle); }

@@ -21,6 +21,7 @@ Ownward 的 iOS、Android（以及以后任何客户端）都遵守这份约定�
 
 - **数据来源与择优**：
   - macOS：查公开 Pages `macos.json`（或 daemon `/api/app/macos`），含 DMG `downloadUrl` 与零依赖原子自更新包 `updateUrl` / `updateSha256`。
+  - Windows：查公开 Pages `windows.json`（或 daemon `/api/app/windows`），含免管理员安装器 `Ownward-Windows-x64-Setup.exe` `downloadUrl` 与脱离进程原子自更新包 `Ownward-Windows-x64.zip` `updateUrl` / `updateSha256`。
   - Android：并发查公开 Pages `android.json` 与 daemon `/api/app/android` 取更高 `versionCode`（同版本优先直链，失败回退 daemon `/app/ownward.apk`，带 SHA-256 校验与进度）。
   - iOS：并发查公开 Pages `ios.json`（可选）与 daemon `/api/app/ios` 取更高 `versionCode`。
 - **静默节流与非打扰原则**：

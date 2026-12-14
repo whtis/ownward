@@ -2,6 +2,7 @@ package ai.ownward.app
 
 import ai.ownward.app.data.DEFAULT_TOP_LEVEL_ROOT
 import ai.ownward.app.data.ServerConfig
+import ai.ownward.app.data.ServerRegistrySnapshot
 import ai.ownward.app.data.UpdatePolicy
 import ai.ownward.app.data.normalizeTopLevelRoot
 import ai.ownward.app.ui.ApprovalBar
@@ -125,17 +126,43 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun Root(restoringActivityState: Boolean, link: String?, onLinkConsumed: () -> Unit) {
     val app = LocalContext.current.applicationContext as App
-    val config by app.settings.config.collectAsState(initial = null)
+    val registry by app.settings.registry.collectAsState(initial = null)
     var topLevelRoot by remember { mutableStateOf<String?>(null) }
+    var reopenSettingsAfterSwitch by remember { mutableStateOf(false) }
     LaunchedEffect(app.settings) {
+        app.settings.ensureMigrated()
         if (topLevelRoot == null) topLevelRoot = app.settings.topLevelRoot.first()
     }
+    val reg = registry
     when {
-        config == null || topLevelRoot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        reg == null || topLevelRoot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
         }
-        !config!!.configured -> SetupScreen(app.settings)
-        else -> MainShell(app, config!!, topLevelRoot!!, restoringActivityState, link, onLinkConsumed)
+        !reg.activeConfig.configured -> {
+            LaunchedEffect(Unit) {
+                app.clearCachedClient()
+                reopenSettingsAfterSwitch = false
+            }
+            SetupScreen(
+                settings = app.settings,
+                savedProfiles = reg.profiles,
+                savedTokens = reg.tokens,
+            )
+        }
+        else -> androidx.compose.runtime.key(reg.activeConfig) {
+            MainShell(
+                app = app,
+                config = reg.activeConfig,
+                registry = reg,
+                initialTopLevelRoot = topLevelRoot!!,
+                restoringActivityState = restoringActivityState,
+                link = link,
+                onLinkConsumed = onLinkConsumed,
+                startOnSettings = reopenSettingsAfterSwitch,
+                onConsumedStartOnSettings = { reopenSettingsAfterSwitch = false },
+                onDeviceSwitchedFromSettings = { reopenSettingsAfterSwitch = true },
+            )
+        }
     }
 }
 
@@ -164,10 +191,14 @@ internal fun navigationGraphRoot(initialTopLevelRoot: String): String =
 private fun MainShell(
     app: App,
     config: ServerConfig,
+    registry: ServerRegistrySnapshot,
     initialTopLevelRoot: String,
     @Suppress("UNUSED_PARAMETER") restoringActivityState: Boolean,
     link: String?,
     onLinkConsumed: () -> Unit,
+    startOnSettings: Boolean,
+    onConsumedStartOnSettings: () -> Unit,
+    onDeviceSwitchedFromSettings: () -> Unit,
 ) {
     val nav: NavHostController = rememberNavController()
     val client = app.client(config)
@@ -211,6 +242,18 @@ private fun MainShell(
             launchSingleTop = true
             restoreState = true
         } else nav.navigate(route)
+    }
+
+    LaunchedEffect(startOnSettings) {
+        if (startOnSettings) {
+            onConsumedStartOnSettings()
+            nav.navigate("more") {
+                popUpTo(graphRoot) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+            nav.navigate("settings") { launchSingleTop = true }
+        }
     }
 
     LaunchedEffect(link) {
@@ -537,7 +580,13 @@ private fun MainShell(
                                 )
                             }
                             composable("settings") {
-                                SettingsScreen(app = app, config = config, onBack = { nav.popBackStack() })
+                                SettingsScreen(
+                                    app = app,
+                                    config = config,
+                                    registry = registry,
+                                    onDeviceSwitched = onDeviceSwitchedFromSettings,
+                                    onBack = { nav.popBackStack() },
+                                )
                             }
                         }
                         androidx.compose.animation.AnimatedVisibility(

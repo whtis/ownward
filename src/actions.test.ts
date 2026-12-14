@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 test("revive reopens only terminal actions and preserves snooze state", async () => {
@@ -66,130 +66,19 @@ async function runIsolated(prefix: string, script: (mod: string) => string, seed
   } catch (e) { rmSync(root, { recursive: true, force: true }); throw e; }
 }
 
-const STAGE = `const stage=(sig,status="ready")=>({status,kind:"reply_draft",inputSig:sig,attempt:1,updatedAt:new Date().toISOString(),preview:"p"});`;
-
-test("setActionStage：CAS 签名一致才写回、终态与不存在的 Action 拒写", async () => {
-  const { r, cleanup } = await runIsolated("ownward-actions-stage-", (mod) =>
-    `import{openAction,setActionStage,setActionState,listActions}from ${mod};${STAGE}const base={kind:"reply",source:"lark",title:"x",reason:"x",ref:{}};` +
-    `openAction({id:"a",...base});openAction({id:"done",...base});setActionState("done","resolved");openAction({id:"gone",...base});setActionState("gone","dismissed");` +
-    `const out={};` +
-    `out.first=setActionStage("a",stage("s1","running"),{inputSig:"s1"});` +       // 尚无 stage：无从比较，放行
-    `out.match=setActionStage("a",stage("s1"),{inputSig:"s1"});` +
-    `out.mismatch=setActionStage("a",stage("s2"),{inputSig:"s0"});` +              // 期间输入已变，结果作废
-    `out.noExpect=setActionStage("a",stage("s3","queued"));` +                    // 不带 expect 直接覆盖
-    `out.missing=setActionStage("ghost",stage("s1"));` +
-    `out.resolved=setActionStage("done",stage("s1"));out.dismissed=setActionStage("gone",stage("s1"));` +
-    `out.rows=listActions(true);console.log(JSON.stringify(out));`);
-  try {
-    const by = (id: string) => r.rows.find((x: any) => x.id === id);
-    expect(r).toMatchObject({ first: true, match: true, mismatch: false, noExpect: true, missing: false, resolved: false, dismissed: false });
-    expect(by("a").stage).toMatchObject({ status: "queued", inputSig: "s3" });
-    expect(by("done").stage).toBeUndefined();
-    expect(by("gone").stage).toBeUndefined();
-  } finally { cleanup(); }
-});
-
-test("setActionStage：mismatch 不改动已存 stage", async () => {
-  const { r, cleanup } = await runIsolated("ownward-actions-stage-cas-", (mod) =>
-    `import{openAction,setActionStage,listActions}from ${mod};${STAGE}openAction({id:"a",kind:"reply",source:"lark",title:"x",reason:"x",ref:{}});` +
-    `setActionStage("a",stage("s1"));const ok=setActionStage("a",stage("s9","failed"),{inputSig:"s2"});` +
-    `console.log(JSON.stringify({ok,stage:listActions(false)[0].stage}))`);
-  try {
-    expect(r.ok).toBeFalse();
-    expect(r.stage).toMatchObject({ status: "ready", inputSig: "s1" });
-  } finally { cleanup(); }
-});
-
-test("openAction：reason 变化或 revive 时把 ready 的 stage 标 stale，其余不动", async () => {
-  const { r, cleanup } = await runIsolated("ownward-actions-stale-", (mod) =>
-    `import{openAction,setActionStage,setActionState,listActions}from ${mod};${STAGE}const base={kind:"reply",source:"lark",title:"x",reason:"r1",ref:{}};` +
-    `for(const id of["reason","same","revive","running","terminal"])openAction({id,...base});` +
-    `for(const id of["reason","same","revive","terminal"])setActionStage(id,stage("s1"));setActionStage("running",stage("s1","running"));` +
-    `const before=Object.fromEntries(listActions(false).map(a=>[a.id,a.stage.updatedAt]));` +
-    `await Bun.sleep(5);` +
-    `openAction({id:"reason",...base,reason:"r2"});openAction({id:"same",...base,title:"新标题"});openAction({id:"revive",...base},{revive:true});` +
-    `openAction({id:"running",...base,reason:"r2"});` +
-    `setActionState("terminal","resolved");openAction({id:"terminal",...base},{revive:true});` +
-    `console.log(JSON.stringify({before,rows:listActions(true)}))`);
-  try {
-    const by = (id: string) => r.rows.find((x: any) => x.id === id);
-    expect(by("reason").stage.status).toBe("stale");
-    expect(by("reason").stage.updatedAt > r.before.reason).toBeTrue();
-    expect(by("revive").stage.status).toBe("stale");
-    expect(by("terminal")).toMatchObject({ state: "open", stage: { status: "stale" } });
-    expect(by("same").stage.status).toBe("ready");           // 只改标题不算输入变化
-    expect(by("same").stage.updatedAt).toBe(r.before.same);
-    expect(by("running").stage.status).toBe("running");     // 只有 ready 会过期，运行中的交给 CAS 兜
-  } finally { cleanup(); }
-});
-
-test("StageArtifact：存取删生命周期、文件名是 sha256 前 16 位、原子写不留临时文件", async () => {
-  const { root, r, cleanup } = await runIsolated("ownward-actions-artifact-", (mod) =>
-    `import{getStageArtifact,saveStageArtifact,deleteStageArtifact}from ${mod};import{readdirSync}from"fs";import{join}from"path";` +
-    `const id="lark:oc_x/msg 1",art={v:1,actionId:id,kind:"reply_draft",inputSig:"s1",createdAt:new Date().toISOString(),engine:"claude",model:"sonnet",body:"草稿",caveats:["c"],basis:[{label:"消息",at:"t"}]};` +
-    `const out={};out.missing=getStageArtifact(id);saveStageArtifact(art);out.got=getStageArtifact(id);` +
-    `saveStageArtifact({...art,inputSig:"s2",body:"新稿"});out.overwritten=getStageArtifact(id);` +
-    `out.files=readdirSync(join(process.env.OWNWARD_DATA_ROOT,"stages"));out.other=getStageArtifact("another");` +
-    `deleteStageArtifact(id);deleteStageArtifact(id);out.afterDelete=getStageArtifact(id);` +   // 重复删除幂等
-    `console.log(JSON.stringify(out))`);
-  try {
-    const name = new Bun.CryptoHasher("sha256").update("lark:oc_x/msg 1").digest("hex").slice(0, 16) + ".json";
-    expect(r.missing).toBeNull();
-    expect(r.got).toMatchObject({ v: 1, actionId: "lark:oc_x/msg 1", body: "草稿", caveats: ["c"], basis: [{ label: "消息", at: "t" }] });
-    expect(r.overwritten).toMatchObject({ inputSig: "s2", body: "新稿" });
-    expect(r.files).toEqual([name]);
-    expect(r.other).toBeNull();
-    expect(r.afterDelete).toBeNull();
-    expect(existsSync(join(root, "stages", name))).toBeFalse();
-  } finally { cleanup(); }
-});
-
-test("getStageArtifact：文件 actionId 对不上（截断碰撞）或坏 JSON 时返回 null", async () => {
-  const { r, cleanup } = await runIsolated("ownward-actions-artifact-bad-", (mod) =>
-    `import{getStageArtifact}from ${mod};console.log(JSON.stringify({wrong:getStageArtifact("a"),broken:getStageArtifact("b")}))`,
-    (root) => {
-      const file = (id: string) => join(root, "stages", new Bun.CryptoHasher("sha256").update(id).digest("hex").slice(0, 16) + ".json");
-      mkdirSync(join(root, "stages"), { recursive: true });
-      writeFileSync(file("a"), JSON.stringify({ v: 1, actionId: "not-a" }));
-      writeFileSync(file("b"), "{oops");
-    });
-  try { expect(r).toEqual({ wrong: null, broken: null }); } finally { cleanup(); }
-});
-
-test("sweepActions：清掉过期终态记录时一并删除其 stage 产物，在册的保留", async () => {
+test("sweepActions：清掉 7 天前过期终态记录，近期终态与 open 保留", async () => {
   const old = new Date(Date.now() - 8 * 86_400_000).toISOString(), fresh = new Date().toISOString();
   const row = (id: string, state: string, updatedAt: string) =>
     ({ id, kind: "reply", source: "lark", title: "x", reason: "x", state, createdAt: old, updatedAt, ref: {} });
   const { r, cleanup } = await runIsolated("ownward-actions-sweep-", (mod) =>
-    `import{getStageArtifact,saveStageArtifact,sweepActions,listActions}from ${mod};` +
-    `const art=(id)=>({v:1,actionId:id,kind:"reply_draft",inputSig:"s",createdAt:new Date().toISOString(),engine:"claude",model:"sonnet",body:"b",caveats:[],basis:[]});` +
-    `const ids=["oldResolved","oldDismissed","recentResolved","oldOpen"];for(const id of ids)saveStageArtifact(art(id));` +
-    `sweepActions();console.log(JSON.stringify({kept:listActions(true).map(a=>a.id).sort(),arts:Object.fromEntries(ids.map(id=>[id,!!getStageArtifact(id)]))}))`,
+    `import{sweepActions,listActions}from ${mod};` +
+    `sweepActions();console.log(JSON.stringify({kept:listActions(true).map(a=>a.id).sort()}))`,
     (root) => writeFileSync(join(root, "actions.json"), JSON.stringify([
       row("oldResolved", "resolved", old), row("oldDismissed", "dismissed", old),
       row("recentResolved", "resolved", fresh), row("oldOpen", "open", old),
     ])));
   try {
     expect(r.kept).toEqual(["oldOpen", "recentResolved"]);
-    expect(r.arts).toEqual({ oldResolved: false, oldDismissed: false, recentResolved: true, oldOpen: true });
-  } finally { cleanup(); }
-});
-
-test("sweepActions：V4 自动收敛历史遗留的 open/snoozed routine:* 行动项，其余 open 保持不动", async () => {
-  const old = new Date(Date.now() - 8 * 86_400_000).toISOString();
-  const row = (id: string, state: string) =>
-    ({ id, kind: "decide", source: "dispatch", title: "晨会——草稿已备好", reason: "r", state, createdAt: old, updatedAt: old, ref: { url: "https://example.invalid/doc" } });
-  const { r, cleanup } = await runIsolated("ownward-actions-sweep-routine-", (mod) =>
-    `import{sweepActions,listActions}from ${mod};sweepActions();console.log(JSON.stringify({open:listActions(false),all:listActions(true)}))`,
-    (root) => writeFileSync(join(root, "actions.json"), JSON.stringify([
-      row("routine:standup:2026-11-10", "open"),
-      row("routine:owner:2026-11-16", "snoozed"),
-      row("lark:oc_keep", "open"),
-    ])));
-  try {
-    expect(r.open.map((a: any) => a.id)).toEqual(["lark:oc_keep"]);
-    expect(r.all.find((a: any) => a.id === "routine:standup:2026-11-10")).toMatchObject({ state: "resolved", resolution: "retired_v3_routine" });
-    expect(r.all.find((a: any) => a.id === "routine:owner:2026-11-16")).toMatchObject({ state: "resolved", resolution: "retired_v3_routine" });
   } finally { cleanup(); }
 });
 

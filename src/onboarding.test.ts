@@ -1,9 +1,10 @@
 // 新用户 Onboarding 单元测试：
 // 验证历史会话按项目聚合、CLI 白名单安装与回退、allowedRoots 自动放行、三档沉淀深度（roles-only / distill / full）及 HUMAN_ONLY 门禁。
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
+import { isolatedEnv, prepareRoot } from "../test/daemon-fixture.ts";
 import { routeConfig } from "./config/routes.ts";
 import {
   buildCliSpecs,
@@ -338,5 +339,85 @@ describe("V4 Onboarding backend", () => {
       const res = await routeConfig(req, url, sb.files, { humanWriteDenial: () => "仅允许人工操作" });
       expect(res?.status).toBe(403);
     }
+  });
+
+  test("真实 isolatedEnv + Worker 扫描链：git 暂时被杀/超时后不会永久判非 Git，下次扫描能拿到项目", () => {
+    const realGit = Bun.which("git");
+    expect(realGit).toBeTruthy();
+    const root = mkdtempSync(join(tmpdir(), "ownward-onboard-worker-"));
+    tempDirs.push(root);
+    const dirs = prepareRoot(root);
+    const cwd = join(root, "smoke-project");
+    const init = Bun.spawnSync([realGit!, "init", "-q", cwd]);
+    expect(init.exitCode).toBe(0);
+    writeFileSync(join(cwd, "README.md"), "# Import smoke project\n");
+
+    const transcripts = join(dirs.home, ".claude", "projects", "-smoke-project");
+    mkdirSync(transcripts, { recursive: true });
+    const sessionFile = join(transcripts, "11111111-2222-4333-8444-555555555555.jsonl");
+    const ts = new Date(Date.now() - 4 * 3600_000);
+    writeFileSync(
+      sessionFile,
+      [
+        { type: "user", cwd, entrypoint: "cli", message: { role: "user", content: "Import smoke conversation" } },
+        { type: "assistant", cwd, message: { role: "assistant", content: [{ type: "text", text: "A message from before onboarding." }] } },
+      ].map((x) => JSON.stringify(x)).join("\n") + "\n",
+    );
+    utimesSync(sessionFile, ts, ts);
+
+    const cfgFile = join(dirs.config, "config.json");
+    writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        ...JSON.parse(readFileSync(cfgFile, "utf8")),
+        quietHours: { start: "23:00", end: "08:00" },
+        vault: { root: join(root, "vault") },
+        llm: { engine: "claude", claudeBin: join(dirs.bin, "claude") },
+      }),
+    );
+
+    const failFlag = join(dirs.home, "git-transient-fail");
+    writeFileSync(failFlag, "1");
+    writeFileSync(
+      join(dirs.bin, "git"),
+      `#!/bin/sh\nif [ -f "$HOME/git-transient-fail" ]; then\n  kill -TERM $$\nfi\nexec "${realGit}" "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const routesPath = resolve(import.meta.dir, "./config/routes.ts");
+    const idPath = resolve(import.meta.dir, "./project-identity.ts");
+    const probe = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `import { unlinkSync } from "fs";
+         const { routeConfig } = await import(${JSON.stringify(routesPath)});
+         const { projectIdentity } = await import(${JSON.stringify(idPath)});
+         const id1 = projectIdentity(${JSON.stringify(cwd)});
+         const res1 = await routeConfig(new Request("http://127.0.0.1:4519/api/onboarding/state"), new URL("http://127.0.0.1:4519/api/onboarding/state"));
+         const first = await res1.json();
+         unlinkSync(${JSON.stringify(failFlag)});
+         const id2 = projectIdentity(${JSON.stringify(cwd)});
+         const res2 = await routeConfig(new Request("http://127.0.0.1:4519/api/onboarding/state"), new URL("http://127.0.0.1:4519/api/onboarding/state"));
+         const second = await res2.json();
+         console.log(JSON.stringify({ id1, first, id2, second }));`,
+      ],
+      { env: isolatedEnv(dirs, { OWNWARD_TEST: "1" }), stdout: "pipe", stderr: "pipe" },
+    );
+    expect(probe.exitCode).toBe(0);
+    const out = JSON.parse(new TextDecoder().decode(probe.stdout));
+    expect(out.id1).toBeNull();
+    expect(out.first.totalSessions).toBe(1);
+    expect(out.first.projects).toHaveLength(0);
+    expect(out.id2?.slug).toBe("smoke-project");
+    expect(out.second.totalSessions).toBe(1);
+    expect(out.second.projects).toHaveLength(1);
+    expect(out.second.projects[0]).toMatchObject({
+      slug: "smoke-project",
+      label: "smoke-project",
+      sessionCount: 1,
+      providers: ["claude"],
+      recommended: true,
+    });
   });
 });

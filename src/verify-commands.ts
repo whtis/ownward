@@ -35,16 +35,17 @@ export function claudeBashExit(isError: unknown, text: string): ExitState {
 
 // 顺序敏感：更具体的在前。全部锚在这一段的开头（命令位置），label 是汇报卡上显示的短名
 const PATTERNS: { re: RegExp; label: (m: RegExpMatchArray) => string }[] = [
-  { re: /^(?:(?:bash|sh|zsh)\s+)?(?:\.\/|[\w.~$\/-]*\/)?verify\.sh(?=\s|$)/, label: () => "verify.sh" },
-  { re: /^(?:[\w.~$\/-]*\/)?own\s+stage(?!\s+(?:status|stop|promote)\b)(?=\s|$)/, label: () => "own stage" },
-  { re: /^bun\s+test\b/, label: () => "bun test" },
-  { re: /^(npm|pnpm|yarn|bun)\s+(?:run\s+)?(test|typecheck|type-check|check|verify)\b/, label: (m) => `${m[1]} ${m[2]}` },
+  { re: /^(?:(?:bash|sh|zsh)\s+)?(?:\.\/|[\w.~$\\/-]*[\\/])?verify\.sh(?=\s|$)/, label: () => "verify.sh" },
+  { re: /^bun(?:\.exe)?\s+(?:run\s+)?(?:\.[\\/]|[\w.~$:\\/-]*[\\/])?verify-windows\.ts(?=\s|$)/i, label: () => "verify-windows.ts" },
+  { re: /^(?:[\w.~$:\\/-]*[\\/])?own(?:\.cmd)?\s+stage(?!\s+(?:status|stop|promote)\b)(?=\s|$)/i, label: () => "own stage" },
+  { re: /^bun(?:\.exe)?\s+test\b/i, label: () => "bun test" },
+  { re: /^(npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:run\s+)?(test|typecheck|type-check|check|verify)\b/i, label: (m) => `${m[1].toLowerCase()} ${m[2].toLowerCase()}` },
   { re: /^(jest|vitest)\b/, label: (m) => m[1] },
   { re: /^(?:python3?\s+-m\s+)?pytest\b/, label: () => "pytest" },
   { re: /^(go|deno|flutter|dart|swift)\s+test\b/, label: (m) => `${m[1]} test` },
   { re: /^cargo\s+(test|check|clippy)\b/, label: (m) => `cargo ${m[1]}` },
-  { re: /^(?:\.\/)?gradlew?\s+(?:[^\n]*?\s)?(\S*?[Tt]est\w*|check|lint)(?=\s|$)/, label: (m) => `gradle ${m[1].replace(/^.*:/, "")}` },
-  { re: /^mvnw?\s+(?:[^\n]*?\s)?(test|verify)(?=\s|$)/, label: (m) => `mvn ${m[1]}` },
+  { re: /^(?:\.[\\/])?gradlew?(?:\.bat)?\s+(?:[^\n]*?\s)?(\S*?[Tt]est\w*|check|lint)(?=\s|$)/, label: (m) => `gradle ${m[1].replace(/^.*:/, "")}` },
+  { re: /^mvnw?(?:\.cmd|\.bat)?\s+(?:[^\n]*?\s)?(test|verify)(?=\s|$)/, label: (m) => `mvn ${m[1]}` },
   { re: /^xcodebuild\s[^\n]*\btest\b/, label: () => "xcodebuild test" },
   { re: /^make\s+(test|check)\b/, label: (m) => `make ${m[1]}` },
   { re: /^tsc\s[^\n]*--noEmit\b/, label: () => "tsc --noEmit" },
@@ -106,6 +107,22 @@ function classify(cmd: string, pipefailOuter: boolean): VerifyCommand | null {
   if (shell) {
     const inner = shell[2] === '"' ? shell[3].replace(/\\(["\\$`])/g, "$1") : shell[3].replace(/'\\''/g, "'");
     return classify(inner, pipefailOuter || /pipefail/.test(shell[1]));
+  }
+  // Windows 下 Codex / Agent 常包一层 `powershell(.exe) -NoProfile -Command "..."` 或 `pwsh -Command '...'`
+  const psShell = /^(?:[A-Za-z]:\\[^\s"']*\\|\/\S*\/)?(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+(?:\s+(?!-(?:c|command)\b)[^\s"']+)*\s+)*-(?:c|command)\s+(['"])([\s\S]*)\1\s*$/i.exec(cmd);
+  if (psShell) {
+    const rawInner = psShell[1] === "'" ? psShell[2].replace(/''/g, "'") : psShell[2].replace(/`(["`$])/g, "$1").replace(/\\"/g, '"');
+    const cleanInner = rawInner.trim().replace(/^&\s+/, "");
+    return classify(cleanInner, pipefailOuter);
+  }
+  // `cmd.exe /d /s /c "..."` 或 `cmd /c ...`
+  const cmdShell = /^(?:[A-Za-z]:\\[^\s"']*\\)?cmd(?:\.exe)?\s+(?:\/[dDsS]\s+)*\/[cC]\s+([\s\S]+)$/.exec(cmd);
+  if (cmdShell) {
+    let inner = cmdShell[1].trim();
+    if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+      inner = inner.slice(1, -1).trim();
+    }
+    return classify(inner, pipefailOuter);
   }
   const segs = splitShell(cmd);
   for (let i = 0; i < segs.length; i++) {

@@ -20,8 +20,7 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   // 常用 · 模型：按功能分块
   "/activeEngine": ["models", "active"],
   "/dispatch/defaults/provider": ["models", "dispatch"], "/dispatch/defaults/model": ["models", "dispatch"], "/dispatch/defaults/effort": ["models", "dispatch"],
-  "/assistant/model": ["models", "assistant"],
-  "/chat": ["models", "chat"],
+  "/assistant/provider": ["models", "assistant"], "/assistant/model": ["models", "assistant"],
   "/llm": ["models", "llm"],
   "/approval/precheck/engine": ["models", "precheck"],
   // 工作怎么做
@@ -38,6 +37,7 @@ export const PLACEMENT: Readonly<Record<string, readonly [SettingsSection, strin
   "/connectors": ["connectors", "main"],
   "/vault": ["vault", "main"],
   "/share": ["vault", "share"],
+  "/memory": ["vault", "memory"],
   // 系统（少碰）：整节高风险
   "/providers": ["system", "providers"],
   "/llm/claudeBin": ["system", "bins"], "/llm/codexBin": ["system", "bins"],
@@ -63,21 +63,20 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
     skin: { title: "皮肤", desc: "每台设备自己选；刷新也不闪原生色", custom: true },
   },
   notify: {
-    channels: { title: "通知渠道", desc: "发到哪：macOS 通知、飞书（接收人）、通知里的工作台链接" },
+    channels: { title: "通知渠道", desc: "发到哪：桌面系统通知、飞书（接收人）、通知里的工作台链接" },
     quiet: { title: "静默时段", desc: "这段时间里不打扰你（需要你拍板的事除外）" },
     more: { title: "打扰程度", desc: "哪些来源不发飞书、正在用电脑时要不要弹、冷却时间", adv: true },
   },
   approvals: { policy: { title: "策略", custom: true } },
   models: {
-    active: { title: "当前活跃引擎", desc: "在侧边栏底部切换全局默认引擎、模型和思考深度。" },
-    dispatch: { title: "派发默认", desc: "派发表单默认用哪个引擎、模型、深度；模型与深度的选项跟着默认引擎变" },
-    assistant: { title: "主助手", desc: "主会话用的模型" },
-    chat: { title: "候选模型表", desc: "各引擎可选模型清单与默认深度", adv: true },
-    llm: { title: "后台 AI", desc: "分流、摘要、角色匹配这些后台活用的引擎与模型", adv: true },
+    active: { title: "当前活跃引擎", desc: "全局默认引擎、模型与思考深度，与侧边栏底部选择器同步；留空自动跟随角色与派发默认" },
+    dispatch: { title: "派发默认", desc: "未设活跃引擎时，派发表单默认使用的引擎、模型与思考深度" },
+    assistant: { title: "主助手", desc: "主会话专用引擎与模型；留空则自动跟随当前活跃引擎" },
+    llm: { title: "后台 AI", desc: "分流、摘要、角色匹配这些后台活用的引擎与模型；只显示当前引擎对应的默认模型项", adv: true },
     precheck: { title: "审批预审", desc: "请求到你之前先判一次风险用的引擎", adv: true },
   },
   assistant: {
-    main: { title: "主助手", desc: "飞书私聊与工作台里的主助手工作方式", models: ["/assistant/model"] },
+    main: { title: "主助手", desc: "飞书私聊与工作台里的主助手工作方式", models: ["/assistant/provider", "/assistant/model"], names: ["引擎", "模型"] },
     roles: { title: "角色", desc: "角色记忆怎么存" },
     rhythm: { title: "心跳", desc: "多久主动检查一次待跟进事项与承诺" },
     triage: { title: "事件分流", desc: "新事件多久分一次、一次最多分几条", adv: true },
@@ -101,6 +100,7 @@ export const BLOCKS: { readonly [S in SettingsSection]?: Readonly<Record<string,
   vault: {
     main: { title: "知识库", desc: "Obsidian vault 在哪、哪些仓库算工作、要不要自动 git 同步" },
     share: { title: "外部分享（Share HTML）", desc: "非项目类产出的 HTML 分享目录、默认访问方式与链接有效期" },
+    memory: { title: "每日记忆提取", desc: "每天定时从第一人称开发记录提取项目决策与候选记忆" },
   },
   system: {
     providers: { title: "Provider", desc: "哪几家引擎能用（登录在各家 CLI 里完成）、启动命令" },

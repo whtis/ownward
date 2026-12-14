@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ROOT } from "../util.ts";
-import { applyConfigPatches, loadSettings, probeInstalledClis, routeConfig } from "./routes-test-barrel.ts";
-import { validateSettingsPatches } from "./index.ts";
+import { applyConfigPatches, loadSettings, probeInstalledClis, validateSettingsPatches } from "./index.ts";
+import { routeConfig } from "./routes.ts";
 
 describe("V4 hot-reload config & CLI probe", () => {
   test("schema 覆盖全部默认字段；JSON Pointer 补丁与 merge 对象原子落盘并刷新 sourceDigest", async () => {
@@ -50,6 +50,41 @@ describe("V4 hot-reload config & CLI probe", () => {
       expect(mergeRes?.status).toBe(200);
       const mergeBody = await mergeRes!.json() as any;
       expect(mergeBody.snapshot.effective.activeEngine).toEqual({ provider: "claude", model: "opus", effort: "high" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("问候语、压缩比例和飞书轮询间隔退出设置，原有本地配置和 overlay 保留旧键", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-v4-retired-"));
+    try {
+      const base = { defaultFile: join(ROOT, "config.default.json"), overrideFile: join(dir, "config.json") };
+      const { schema } = loadSettings(base);
+      expect(schema.nodes.owner.children.greeting).toBeUndefined();
+      expect(schema.nodes.engine.children.compactThreshold).toBeUndefined();
+      expect(schema.nodes.connectors.children.lark.children.pollMin).toBeUndefined();
+
+      const legacy = { owner: { greeting: "hi" }, engine: { compactThreshold: 2 }, connectors: { lark: { pollMin: -1 } } };
+      const denied = validateSettingsPatches({ merge: legacy }, base);
+      expect(denied.issues.map(({ path, code }) => [path, code])).toEqual([
+        ["/owner/greeting", "UNKNOWN_SETTING"], ["/engine/compactThreshold", "UNKNOWN_SETTING"], ["/connectors/lark/pollMin", "UNKNOWN_SETTING"],
+      ]);
+      const group = validateSettingsPatches({ patches: [{ op: "set", path: "/owner", value: { name: "Alice" } }] }, base);
+      expect(group.issues[0]?.code).toBe("LEAF_REQUIRED");
+
+      for (const overlayFile of [undefined, join(dir, "overlay.json")]) {
+        const files = { ...base, overlayFile };
+        const target = overlayFile ?? base.overrideFile;
+        writeFileSync(target, JSON.stringify(legacy));
+        const local = readFileSync(base.overrideFile, "utf8");
+        const owner = { name: overlayFile ? "Overlay" : "Local" }, engine = { compactAtTokens: 100000 }, github = { pollMin: 7 };
+        const result = applyConfigPatches({ merge: { owner, engine, connectors: { github } } }, files);
+        expect(result.snapshot.effective).toMatchObject({ owner, engine, connectors: { github } });
+        expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({
+          owner: { ...legacy.owner, ...owner }, engine: { ...legacy.engine, ...engine }, connectors: { ...legacy.connectors, github },
+        });
+        if (overlayFile) expect(readFileSync(base.overrideFile, "utf8")).toBe(local);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -111,6 +146,74 @@ describe("V4 hot-reload config & CLI probe", () => {
       expect(probeOptIn.installedProviders).toEqual(["agy", "pi"]);
     } finally {
       rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test("移除废弃 chat / skillAnalysisModel 仍兼容旧 config.json；校验 assistant.provider、llm.engine 与模型名", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ownward-v4-models-cfg-"));
+    try {
+      const files = { defaultFile: join(ROOT, "config.default.json"), overrideFile: join(dir, "config.json") };
+      // 模拟老机器遗留了已退役的 chat 与 llm.skillAnalysisModel
+      writeFileSync(files.overrideFile, JSON.stringify({
+        chat: { providers: { claude: ["sonnet"], codex: ["default"] }, codexEffort: "low" },
+        llm: { skillAnalysisModel: "haiku", claudeModel: "codex/gpt-6.1-sol" },
+        assistant: { model: "codex/gpt-6.1-sol" },
+      }, null, 2));
+
+      const initial = loadSettings(files);
+      expect(initial.schema.nodes.chat).toBeUndefined();
+      expect(initial.schema.nodes.llm?.children?.skillAnalysisModel).toBeUndefined();
+      expect(initial.schema.nodes.llm?.children?.agyModel?.default).toBe("");
+      expect(initial.schema.nodes.llm?.children?.codebuddyModel?.default).toBe("");
+      expect(initial.schema.nodes.assistant?.children?.provider?.default).toBe("");
+      expect(initial.schema.nodes.assistant?.children?.model?.default).toBe("");
+
+      // 兼容旧 config.json：修改其他字段不报错，支持带斜杠与方括号的网关模型名
+      const ok = applyConfigPatches({
+        patches: [
+          { op: "set", path: "/assistant/provider", value: "claude" },
+          { op: "set", path: "/assistant/model", value: "workbuddy/glm-5.4[1m]" },
+          { op: "set", path: "/llm/engine", value: "agy" },
+          { op: "set", path: "/llm/agyModel", value: "gemini-4-neon" },
+          { op: "set", path: "/llm/roleMatchModel", value: "" },
+        ],
+      }, files);
+      expect(ok.ok).toBe(true);
+      expect((ok.snapshot.effective.assistant as any)).toMatchObject({ provider: "claude", model: "workbuddy/glm-5.4[1m]" });
+      expect((ok.snapshot.effective.llm as any)).toMatchObject({ engine: "agy", agyModel: "gemini-4-neon", roleMatchModel: "" });
+
+      // 拒绝 pi 作为主助手引擎（无 MCP 编排）
+      const badAssistant = validateSettingsPatches({
+        patches: [{ op: "set", path: "/assistant/provider", value: "pi" }],
+      }, files);
+      expect(badAssistant.valid).toBe(false);
+      expect(badAssistant.issues.some((i) => i.path === "/assistant/provider")).toBe(true);
+
+      // 拒绝退役的 codechat 作为后台引擎
+      const badLlmEngine = validateSettingsPatches({
+        patches: [{ op: "set", path: "/llm/engine", value: "codechat" }],
+      }, files);
+      expect(badLlmEngine.valid).toBe(false);
+      expect(badLlmEngine.issues.some((i) => i.path === "/llm/engine")).toBe(true);
+
+      // 拒绝非法模型名字符（前导 - 或含空白）
+      const badModel = validateSettingsPatches({
+        patches: [{ op: "set", path: "/llm/agyModel", value: "-bad model" }],
+      }, files);
+      expect(badModel.valid).toBe(false);
+      expect(badModel.issues.some((i) => i.path === "/llm/agyModel")).toBe(true);
+
+      // 主助手选 codex 时不允许 model="default"
+      const badAssistantCodex = validateSettingsPatches({
+        patches: [
+          { op: "set", path: "/assistant/provider", value: "codex" },
+          { op: "set", path: "/assistant/model", value: "default" },
+        ],
+      }, files);
+      expect(badAssistantCodex.valid).toBe(false);
+      expect(badAssistantCodex.issues.some((i) => i.path === "/assistant/model")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

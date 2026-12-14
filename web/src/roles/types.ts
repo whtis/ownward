@@ -49,5 +49,3 @@ export interface RoleDetailResponse {
 export interface RoleSuggestion { key: string; scope: string; slugs: string[]; labels: string[]; dirs: string[]; count: number; lastAt: string; name: string }
 /** GET /api/roles/projects */
 export interface RoleProjectsResponse { ok: boolean; msg?: string; scope?: string; scopesOn?: boolean; projects?: string[] }
-/** POST /api/roles/main/open（fix2 设置页）：成功带主会话的 taskId；失败 400 { ok:false, msg } */
-export interface RoleMainOpenReply { ok?: boolean; msg?: string; taskId?: string }

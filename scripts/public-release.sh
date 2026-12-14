@@ -73,7 +73,7 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "== Dry run: export check & planned tags"
   bash "$ROOT/scripts/export-public.sh" "${export_args[@]}" --check
-  echo "== Planned desktop tag: $DESKTOP_TAG (triggers macos-release.yml -> GitHub Release + site/macos.json)"
+  echo "== Planned desktop tag: $DESKTOP_TAG (triggers macos-release.yml + windows-release.yml -> GitHub Release + site/{macos,windows}.json)"
   if [ "$WITH_ANDROID" -eq 1 ]; then
     echo "== Planned android tag: $ANDROID_TAG (triggers android-release.yml -> GitHub Release + site/android.json)"
   fi
@@ -127,8 +127,9 @@ fi
 
 echo
 echo "Public release triggered:"
-echo "  - macOS DMG workflow: gh run list --workflow macos-release.yml -R whtis/ownward"
-echo "  - Pages feed refresh: gh run list --workflow pages.yml -R whtis/ownward"
+echo "  - macOS DMG workflow:     gh run list --workflow macos-release.yml -R whtis/ownward"
+echo "  - Windows Setup workflow: gh run list --workflow windows-release.yml -R whtis/ownward"
+echo "  - Pages feed refresh:     gh run list --workflow pages.yml -R whtis/ownward"
 echo "  - Release page:       https://github.com/whtis/ownward/releases/tag/$DESKTOP_TAG"
 if [ "$WITH_ANDROID" -eq 1 ]; then
   echo "  - Android workflow:   gh run list --workflow android-release.yml -R whtis/ownward"

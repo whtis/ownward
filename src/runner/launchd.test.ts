@@ -35,8 +35,9 @@ describe("Runner launchd 生命周期隔离", () => {
       .join("\n");
     expect(daemonInstall).toContain("ai.ownward.v4.daemon");
     expect(daemonInstall).toContain("OWNWARD_V4_OVERLAY");
-    expect(daemonInstall).toContain("parseSessionMigrationMode");
-    expect(daemonInstall).toContain("validateSessionRunnerTaskIds");
+    expect(daemonInstall).toContain("src/runner/health.ts");
+    expect(daemonInstall).not.toContain("parseSessionMigrationMode");
+    expect(daemonInstall).not.toContain("validateSessionRunnerTaskIds");
     expect(daemonInstall).toContain("/api/state");
     expect(daemonInstall).not.toContain("/api/system/runtime-health");
     expect(daemonInstall).not.toContain("ai.ownward.runner");

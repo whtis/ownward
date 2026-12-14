@@ -10,11 +10,12 @@
 // 线程：只有角色主会话按人的每一问切成 thread 卡（splitThreads），只有最后一条线程跟着会话状态走，更早的一律「有结论」；
 // V3 之前就有的主会话（startedAt 早于 work-items.json 的 since）不上看板。
 // 派出去的任务不切：人在里面追问 / 纠正多少轮都是同一件事，一张卡，标题留派发原话、结论取最后一问的答复（2026-11-06 用户定）。
+import { threadParents } from "./assistant-thread-parents.ts";
 import { existsSync, mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { DATA, log } from "./util.ts";
-import { clipSmart, firstClauseOf, LATIN_MAX } from "./headline-clip.ts";
+import { clipSmart, firstClauseOf } from "./headline-clip.ts";
 import { isRoomsLabEnabled, labsSignature } from "./labs.ts";
 import { stripUploadTrailer } from "./session-uploads.ts";
 import { splitEnvelopes } from "./role-context.ts";
@@ -24,9 +25,6 @@ const DAY = 86_400_000;
 /** 「需要你」的老化（W8 A2，用户拍板的口径）：失败 / 状态待确认 没看过、且 24h 内有动静才算需要你；更早的降到「待看」，
  *  仍带 reason（红 ✕ + 危险色原因，DESIGN §1.10「失败不许折没」）和「标记已读」 */
 export const FAIL_FRESH_MS = DAY;
-/** PR 只有 7 天内有动静（updatedAt）才进「需要你」；更早的折进默认收起的「PR · n」组（column=done、没看过），
- *  「不再提醒」= 对 PR 卡标看过（同 seen 机制，PR 又有新动静会重新冒出来），之后只在「已完成」与「全部」里 */
-export const PR_FRESH_MS = 7 * DAY;
 /** 一个会话最多读多少条尾部消息（只算 user / assistant）来切线程、找结论 */
 export const THREAD_TAIL = 200;
 
@@ -99,7 +97,7 @@ export interface WorkItem {
   };
 }
 export interface WorkColumns { "needs-you": number; running: number; done: number }
-export interface WorkItemsPayload { items: WorkItem[]; columns: WorkColumns; generatedAt: string; pinned?: import("./pinned-sessions.ts").PinnedSession[]; archivedCount?: number }
+export interface WorkItemsPayload { items: WorkItem[]; columns: WorkColumns; generatedAt: string; pinned?: import("./pinned-sessions.ts").PinnedSession[]; archivedCount?: number; deskActiveCount?: number }
 /** SSE `work` 帧：仍带整份 items；since = 上一帧广播的 generatedAt（连上时的首帧为 null）。
  *  客户端手里那份的 generatedAt 等于 since 才能只合并增量，对不上就整份替换 */
 export interface WorkItemsFrame extends WorkItemsPayload { since: string | null }
@@ -191,8 +189,6 @@ export function normalizeAsk(s: unknown): string {
     .replace(/[。]/g, ".").replace(/[、]/g, ",").replace(/[「」『』“”]/g, "\"").replace(/[‘’]/g, "'").toLowerCase();
 }
 const HAS_CJK = /[\u3400-\u9fff\uf900-\ufaff]/u;
-/** Latin 为主的标题（ASCII 字母 ≥ 70%）的上限：24 个字母只够三四个词，按词截到 ≤ 40 字符 */
-export const HEADLINE_MAX_LATIN = LATIN_MAX;
 /** 截到 ≤ n 个字（按码点）：不劈开标识符（audio_record_entity、app/erp/go.mod）、不拆成对的反引号 / 括号，去尾标点；
  *  Latin 为主的标题按词截到 ≤ 40 字符。规则全在 headline-clip.ts（前端列表同一份） */
 export function clipHeadline(s: unknown, n = HEADLINE_MAX): string {
@@ -226,6 +222,8 @@ export function withFamilies(items: WorkItem[]): WorkItem[] {
   const groups = new Map<string, WorkItem[]>();
   for (const it of items) {
     if (it.kind !== "task" || !it.startedAt || !Number.isFinite(Date.parse(it.startedAt))) continue;
+    // 同一主对话事卡并行派出的兄弟任务各自归属同一张父事卡，不再被同项目/同追问误折成重复派发家族（×n）
+    if (it.collaboration?.rootTaskId?.startsWith("as:") && it.collaboration.rootTaskId !== it.id) continue;
     const g = `${it.who.project}\n${normalizeAsk(it.title)}`;
     const list = groups.get(g);
     if (list) list.push(it); else groups.set(g, [it]);
@@ -289,21 +287,31 @@ export function workNodes(state: { key: string } | null): WorkNode[] {
   ];
 }
 
-/** 从主助手记录里取：任务 id → 那件事首问的原话 / 角色带回的最新结论 */
+/** 从主助手记录里取：任务 id → 派发所属轮次的用户原话（兼容无首问的主动提醒事卡续聊）/ 角色带回的最新结论 */
 export function assistantIndex(st: WorkAssistantState | null | undefined): Map<string, { ask?: string; report?: string; outcome?: string }> {
   const task = new Map<string, { ask?: string; report?: string; outcome?: string }>();
   if (!st?.messages?.length) return task;
   for (const g of assistantGroups(st)) {
-    for (const m of g.items) {
-      if (m.dispatch?.taskId) {
-        const x = task.get(m.dispatch.taskId) || {};
-        if (g.user && !x.ask) x.ask = g.user.text;
-        task.set(m.dispatch.taskId, x);
-      }
-      if (m.report?.taskId) {
-        const x = task.get(m.report.taskId) || {};
-        x.report = m.text; x.outcome = m.report.outcome;
-        task.set(m.report.taskId, x);
+    let lastUserText = g.user?.text?.trim() ? g.user.text : "";
+    for (const turn of g.turns) {
+      if (turn.user?.text?.trim()) lastUserText = turn.user.text;
+      const ask = turn.user?.text?.trim() ? turn.user.text : lastUserText;
+      for (const m of turn.items) {
+        if (m.dispatch?.taskId) {
+          const x = task.get(m.dispatch.taskId) || {};
+          if (ask && !x.ask) x.ask = ask;
+          task.set(m.dispatch.taskId, x);
+        }
+        if (m.roleProposal?.taskId) {
+          const x = task.get(m.roleProposal.taskId) || {};
+          if (ask && !x.ask) x.ask = ask;
+          task.set(m.roleProposal.taskId, x);
+        }
+        if (m.report?.taskId) {
+          const x = task.get(m.report.taskId) || {};
+          x.report = m.text; x.outcome = m.report.outcome;
+          task.set(m.report.taskId, x);
+        }
       }
     }
   }
@@ -328,15 +336,14 @@ export interface AssistantOriginContext {
   orgRequestIds: ReadonlySet<string>;
 }
 
-/** 汇总所有可证明「来自 TIS.ME 主助手事卡」的正向证据（对话线派发/角色建议 + org-main 请求台账 + Topic Master） */
+/** 汇总所有可证明「来自 TIS.ME 主助手事卡」的正向证据（对话线派发/角色建议 + org-main 请求台账） */
 export function buildAssistantOriginContext(input: {
   assistant?: WorkAssistantState | null;
   ledger?: readonly { id: string; mainTaskId: string; taskId?: string; userMsgId?: string; delegationPurpose?: string }[];
   orgTaskIds?: ReadonlySet<string>;
-  topicMasterTaskIds?: ReadonlySet<string>;
 }): AssistantOriginContext {
   const assistantTasks = assistantTaskIds(input.assistant);
-  const orgDispatchedTaskIds = new Set<string>(input.topicMasterTaskIds ?? []);
+  const orgDispatchedTaskIds = new Set<string>();
   const orgRequestIds = new Set<string>();
   const orgIds = input.orgTaskIds ?? new Set<string>();
   for (const r of input.ledger || []) {
@@ -395,47 +402,27 @@ export function isAssistantSourceRow(
 export interface WorkAssistantTurn { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string }
 export interface WorkAssistantGroup { key: string; user: WorkAssistantMsg | null; items: WorkAssistantMsg[]; lastTs: string; turns: WorkAssistantTurn[] }
 
-function groupParents(msgs: readonly WorkAssistantMsg[]) {
-  const order = new Map<string, number>(), parent = new Map<string, string>();
-  const askOwner = new Map<string, string>(), roleAskOwner = new Map<string, string>(), taskOwner = new Map<string, string>();
-  const noteKey = (k: string) => { if (k && !order.has(k)) order.set(k, order.size); };
-  const link = (child: string, cand: string | undefined) => {
-    if (!child || !cand || child === cand || parent.has(child)) return;
-    const ci = order.get(child), pi = order.get(cand);
-    if (ci !== undefined && pi !== undefined && pi < ci) parent.set(child, cand);
-  };
-  for (const m of msgs) {
-    if (m.divider) continue;
-    const k = m.role === "user" ? m.id : (m.replyTo || m.id);
-    noteKey(k);
-    if (m.role === "user") {
-      if (m.threadId) link(k, m.threadId);
-      if (m.answers?.askId) link(k, askOwner.get(m.answers.askId));
-    } else {
-      if (m.askUser?.id && !askOwner.has(m.askUser.id)) askOwner.set(m.askUser.id, m.threadId || k);
-      if (m.ask && !roleAskOwner.has(m.id)) roleAskOwner.set(m.id, m.threadId || k);
-      if (m.threadId) link(k, m.threadId);
-      if (m.resolves) link(k, roleAskOwner.get(m.resolves));
-      if (m.dispatch?.taskId) {
-        const prev = taskOwner.get(m.dispatch.taskId);
-        if (!prev) taskOwner.set(m.dispatch.taskId, m.threadId || k);
-        else if (m.dispatch.mode === "follow") link(k, prev);
-      }
-    }
-  }
-  const rootOf = (key: string): string => {
-    let cur = key;
-    const seen = new Set<string>();
-    while (parent.has(cur) && !seen.has(cur)) { seen.add(cur); cur = parent.get(cur)!; }
-    return cur;
-  };
-  return { rootOf };
+/** 这组主助手事卡是否有有效根锚点（用户首问、已有后续用户轮次，或系统/主助手主动发出的独立消息；排除首问滚出窗口后残余的孤立 replyTo） */
+export function isAssistantGroupAnchored(g: Pick<WorkAssistantGroup, "user" | "items" | "turns">): boolean {
+  if (g.user) return true;
+  if (g.turns?.some((t) => !!t.user)) return true;
+  return g.items.some((m) => !m.divider && !m.replyTo);
+}
+
+/** 提取主助手事卡的原始标题（用户首问优先；主动提醒卡优先 Shift 任务名或首行去 Markdown `#` 前缀） */
+export function assistantGroupRawTitle(g: Pick<WorkAssistantGroup, "user" | "items">): string {
+  if (g.user?.text?.trim()) return g.user.text;
+  const shiftMsg = g.items.find((m) => !!m.shift) ?? g.items[0];
+  if (shiftMsg?.shift?.jobName?.trim()) return shiftMsg.shift.jobName.trim();
+  const raw = String(g.items[0]?.text || "");
+  const firstLine = raw.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || raw;
+  return firstLine.replace(/^#{1,6}\s*/, "").trim();
 }
 
 /** 主助手对话按「一件事一块」归并（web/src/assistant/model.ts asThreads 同口径） */
 export function assistantGroups(st: WorkAssistantState): WorkAssistantGroup[] {
   const msgs = st.messages || [];
-  const { rootOf } = groupParents(msgs);
+  const { rootOf } = threadParents(msgs);
   const rawTurns = new Map<string, WorkAssistantTurn>();
   for (const m of msgs) {
     if (m.divider) continue;
@@ -463,8 +450,96 @@ export function askWaiting(m: WorkAssistantMsg, msgs: readonly WorkAssistantMsg[
   const owner = m.threadId || m.replyTo || "";
   return !msgs.some((u) => u.role === "user" && !u.delivery && (u.ts || "") > (m.ts || "") && (!u.threadId || !owner || u.threadId === owner));
 }
+/** 提取一张主助手事卡派出的全部独立任务 ID（去重保序，不含 Shift 自身定时运行 taskId） */
+export function assistantGroupDispatchedTaskIds(g: Pick<WorkAssistantGroup, "items">): string[] {
+  const ids = new Set<string>();
+  for (const m of g.items) {
+    if (m.dispatch?.taskId) ids.add(m.dispatch.taskId);
+    if (m.roleProposal?.taskId) ids.add(m.roleProposal.taskId);
+  }
+  return [...ids];
+}
+
+export interface AssistantThreadSibling {
+  taskId: string;
+  title: string;
+  headline: string;
+  roleName: string;
+  project: string;
+  column: WorkColumn;
+  failed?: true;
+}
+
+export interface AssistantThreadOrigin {
+  id: string;
+  threadId: string;
+  title: string;
+  headline: string;
+  siblings: AssistantThreadSibling[];
+}
+
+/** 反查任务所属的主对话事卡及同卡兄弟派发任务（供详情页回跳主对话事卡与兄弟切换） */
+export function assistantThreadOrigin(
+  taskId: string,
+  st: WorkAssistantState | null | undefined,
+  tasks: readonly { id: string; title?: string; task?: string; modelInput?: boolean; kind?: string; roleName?: string; project?: string; status?: string; exitCode?: number | null; uncertain?: boolean }[],
+  cards: readonly WorkItem[],
+): AssistantThreadOrigin | null {
+  if (!taskId || !st?.messages?.length) return null;
+  const groups = assistantGroups(st);
+  let matched: WorkAssistantGroup | null = null;
+  for (const g of groups) {
+    if (!isAssistantGroupAnchored(g)) continue;
+    const hit = g.items.some((m) => m.dispatch?.taskId === taskId || m.roleProposal?.taskId === taskId || m.report?.taskId === taskId);
+    if (hit) matched = g;
+  }
+  if (!matched) return null;
+  const rawTitle = assistantGroupRawTitle(matched);
+  const title = oneLine(rawTitle, 90);
+  const headline = workHeadline("ask", rawTitle);
+  const byCard = new Map(cards.map((c) => [c.id, c] as const));
+  const byTask = new Map(tasks.map((t) => [t.id, t] as const));
+  const idx = assistantIndex(st);
+  const siblingIds = assistantGroupDispatchedTaskIds(matched);
+  if (!siblingIds.includes(taskId)) siblingIds.push(taskId);
+  const siblings: AssistantThreadSibling[] = [];
+  for (const sid of siblingIds) {
+    const card = byCard.get(sid);
+    const t = byTask.get(sid);
+    if (!card && !t) continue;
+    const ask = idx.get(sid)?.ask;
+    const tTitle = card?.title || (t ? workItemTitle(t, ask) : sid);
+    const tHeadline = card?.headline || workHeadline("task", tTitle, t?.title);
+    const failed = card ? card.failed : (t && (t.uncertain || (t.status === "exited" && t.exitCode !== 0)) ? true : undefined);
+    const column: WorkColumn = card
+      ? card.column
+      : (t?.status === "running" ? "running" : failed ? "needs-you" : "done");
+    siblings.push({
+      taskId: sid,
+      title: tTitle,
+      headline: tHeadline,
+      roleName: card?.who.roleName || t?.roleName || "",
+      project: card?.who.project || t?.project || "",
+      column,
+      ...(failed ? { failed: true as const } : {}),
+    });
+  }
+  return {
+    id: `as:${matched.key}`,
+    threadId: matched.key,
+    title,
+    headline,
+    siblings,
+  };
+}
+
 /** 这一件事现在什么状态（web/src/assistant/model.ts asThreadState 同口径）：run 在跑 / ask 等你 / done 办完 / bad 出了问题 */
-export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[]; turns?: WorkAssistantTurn[] }, st: WorkAssistantState, recent: WorkSourceRow[]): { key: string; label: string } {
+export function assistantGroupState(
+  g: { key: string; items: WorkAssistantMsg[]; turns?: WorkAssistantTurn[] },
+  st: WorkAssistantState,
+  recent: WorkSourceRow[],
+  opts: { ignoreOpenDispatches?: boolean } = {},
+): { key: string; label: string } {
   const busy = new Set(st.busy || []), orphans = new Set(st.orphans || []), resolved = new Set(st.resolvedAsks || []);
   const memberIds = g.turns?.length ? g.turns.map((t) => t.key) : [g.key];
   const memberSet = new Set(memberIds);
@@ -482,24 +557,31 @@ export function assistantGroupState(g: { key: string; items: WorkAssistantMsg[];
   if (retry) return { key: "ask", label: retry.dispatch ? "等你重试交办" : "等你重试创建" };
   if (proposals.some((p) => p.status === "unknown")) return { key: "bad", label: "派发结果未知" };
   if (proposals.some((p) => p.status === "preparing")) return { key: "run", label: "正在准备角色" };
-  const reported = new Set(g.items.map((m) => m.reportFor).filter(Boolean));
-  const open = g.items.filter((m) => m.dispatch && !reported.has(m.id));
-  for (const m of open) {
-    const row = recent.find((s) => s.id === m.dispatch!.taskId);
-    if (row && taskState(row)?.key === "pending") return { key: "ask", label: "等你处理" };
+  if (!opts.ignoreOpenDispatches) {
+    const reported = new Set(g.items.map((m) => m.reportFor).filter(Boolean));
+    const open = g.items.filter((m) => m.dispatch && !reported.has(m.id));
+    for (const m of open) {
+      const row = recent.find((s) => s.id === m.dispatch!.taskId);
+      if (row && taskState(row)?.key === "pending") return { key: "ask", label: "等你处理" };
+    }
+    if (open.length) return { key: "run", label: "在跑" };
   }
-  if (open.length) return { key: "run", label: "在跑" };
   const isShiftAlert = (m: WorkAssistantMsg) => m.shift?.status === "alert";
   const isRealError = (m: WorkAssistantMsg) => !!m.error && !isShiftAlert(m);
   const lastSettled = g.turns?.length ? ([...g.turns].reverse().find((t) => t.items.length > 0) ?? g.turns[g.turns.length - 1]) : { items: g.items };
   const turnReports = lastSettled.items.filter((m) => m.report), turnLast = turnReports[turnReports.length - 1];
   if (turnLast) return turnLast.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: ({ interrupted: "被停掉了", cancelled: "没有下发" } as Record<string, string>)[turnLast.report!.outcome] || "没办成" };
-  if (lastSettled.items.some(isRealError)) return { key: "bad", label: "出错了" };
-  if (lastSettled.items.some(isShiftAlert)) return { key: "warn", label: "定时告警" };
+  const error = lastSettled.items.find(isRealError);
+  if (error) {
+    switch (error.shift?.status) {
+      case "auto_paused": return { key: "bad", label: "定时任务已自动暂停" };
+      case "error": return { key: "bad", label: "定时任务执行出错" };
+      default: return { key: "bad", label: "出错了" };
+    }
+  }
+  if (lastSettled.items.some(isShiftAlert)) return { key: "warn", label: "定时任务报告异常" };
   const reports = g.items.filter((m) => m.report), last = reports[reports.length - 1];
   if (last) return last.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: ({ interrupted: "被停掉了", cancelled: "没有下发" } as Record<string, string>)[last.report!.outcome] || "没办成" };
-  if (!g.turns?.length && g.items.some(isRealError)) return { key: "bad", label: "出错了" };
-  if (!g.turns?.length && g.items.some(isShiftAlert)) return { key: "warn", label: "定时告警" };
   return { key: "done", label: "已回复" };
 }
 
@@ -645,42 +727,69 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       finish({ ...tb, lastAt, nodes: [{ label: "判断", state: "done" }, { label: "办理", state: "done" }], column: "done", reason: "", acts: ["seen"] });
     }
   }
-  // 主助手还没派出去的问（正在安排 / 等你选角色 / 等你回答 / 直接回了），以及曾派过任务但最新追问轮正在主助手侧待办/进行中的卡
+  // 主助手还没派出去的问（正在安排 / 等你选角色 / 等你回答 / 直接回了），曾派过任务但最新追问轮正在主助手侧待办/进行中的卡，
+  // 以及派发了 ≥ 2 个独立任务的多派发父事卡（保留 as:<key> 作为父行收口子任务，单任务派发维持扁平）
   if (st) {
     const resolved = new Set(st.resolvedAsks || []);
     for (const g of assistantGroups(st)) {
-      if (!g.user) continue;
-      const hasDispatch = g.items.some((m) => m.dispatch);
-      let state = assistantGroupState(g, st, recent || []);
-      if (hasDispatch) {
+      if (!isAssistantGroupAnchored(g)) continue;
+      const id = `as:${g.key}`;
+      const manual = manualUnreadOf(id);
+      const dispatchedIds = assistantGroupDispatchedTaskIds(g);
+      const isMultiDispatch = dispatchedIds.length >= 2;
+      const hasDispatch = dispatchedIds.length > 0;
+      const dispatchedSet = isMultiDispatch ? new Set(dispatchedIds) : null;
+      const childCards = dispatchedSet ? out.filter((x) => x.kind === "task" && dispatchedSet.has(x.id)) : [];
+      let state = isMultiDispatch
+        ? assistantGroupState(g, st, [], { ignoreOpenDispatches: true })
+        : assistantGroupState(g, st, recent || []);
+      if (hasDispatch && !isMultiDispatch) {
         const tailTurn = g.turns?.at(-1);
         if (!tailTurn || tailTurn.items.some((m) => m.dispatch)) continue;
         const tailState = assistantGroupState({ key: tailTurn.key, items: tailTurn.items, turns: [tailTurn] }, st, recent || []);
         if (tailState.key === "done") continue;
         state = tailState;
+      } else if (isMultiDispatch && childCards.length === 0) {
+        // 子任务均不在活跃看板（例如已全部归档或滑出 3 天窗口）时，仅在主对话自身仍有待办/进行中或手动标未读时保留该卡
+        const tailTurn = g.turns?.at(-1);
+        const tailActive = tailTurn && !tailTurn.items.some((m) => m.dispatch)
+          ? assistantGroupState({ key: tailTurn.key, items: tailTurn.items, turns: [tailTurn] }, st, recent || [])
+          : null;
+        if (tailActive && tailActive.key !== "done") {
+          state = tailActive;
+        } else if (state.key !== "run" && state.key !== "ask" && !manual) {
+          continue;
+        }
       }
-      const lastAt = Date.parse(g.lastTs) || 0, id = `as:${g.key}`;
-      const manual = manualUnreadOf(id);
+      const ownLastAt = Date.parse(g.lastTs) || 0;
+      const maxChildLastAt = childCards.length ? Math.max(0, ...childCards.map((c) => c.lastAt)) : 0;
+      const lastAt = Math.max(ownLastAt, maxChildLastAt);
       const archivedIso = st.archivedThreads?.[g.key];
-      const isAsArchived = !!archivedIso && (!g.lastTs || g.lastTs <= archivedIso);
-      // 已归档的主助手事卡移出活跃看板（与已归档任务同口径）；在跑或等你决策/选角色时自动恢复显示
-      if (isAsArchived && state.key !== "run" && state.key !== "ask") continue;
+      const archivedMs = archivedIso ? (Date.parse(archivedIso) || 0) : 0;
+      const isAsArchived = !!archivedIso && (!lastAt || lastAt <= archivedMs);
+      // 已归档的主助手事卡移出活跃看板（与已归档任务同口径）；在跑、等你决策或仍有未归档子任务时恢复显示
+      if (isAsArchived && state.key !== "run" && state.key !== "ask" && childCards.length === 0) continue;
       const reply = [...g.items].reverse().find((m) => !m.error && m.text);
       const pendingAsk = g.items.some((m) => m.ask && !resolved.has(m.id));
       const wm = watermarkOf(id);
-      const askUnreadCount = g.items.filter((m) => !m.error && (m.text?.trim() || m.report) && (wm <= 0 || (Date.parse(m.ts || "") || 0) > wm)).length;
+      // 多派发父卡下的各子任务已在子行单独计未读，不把派发回执与回传报告重复叠进父卡数字角标
+      const askUnreadCount = isMultiDispatch && childCards.length > 0
+        ? 0
+        : g.items.filter((m) => !m.error && (m.text?.trim() || m.report) && (wm <= 0 || (Date.parse(m.ts || "") || 0) > wm)).length;
+      const rawTitle = assistantGroupRawTitle(g);
+      const startedAt = g.user?.ts || g.items[0]?.ts || g.lastTs;
       const it: Draft & { column: WorkColumn; reason: string; acts: WorkAct[] } = {
-        id, kind: "ask", fromAssistant: true, title: oneLine(g.user.text, 90), headline: workHeadline("ask", g.user.text), who: { roleName: "Ownward", project: "" }, pending: 0, lastAt, startedAt: g.user.ts,
+        id, kind: "ask", fromAssistant: true, title: oneLine(rawTitle, 90), headline: workHeadline("ask", rawTitle), who: { roleName: "Ownward", project: "" }, pending: 0, lastAt, startedAt,
         conclusion: firstPara(reply?.text), links: { sessionId: "" },
         nodes: [{ label: "判断", state: state.key === "run" ? "running" : state.key === "bad" ? "failed" : state.key === "ask" || state.key === "warn" ? "waiting" : "done" }],
         column: "done", reason: "", acts: ["seen"],
         ...(askUnreadCount > 0 ? { unreadCount: askUnreadCount } : {}),
       };
-      const seenIt = !manual && seenAt(id, lastAt);
+      const seenIt = !manual && seenAt(id, ownLastAt);
       if (state.key === "run") Object.assign(it, { column: "running", reason: state.label, acts: [] });
       else if (state.key === "ask") Object.assign(it, { column: "needs-you", reason: state.label, acts: [pendingAsk ? "choose" : "assistant"] });
       else if (state.key === "warn" && !seenIt) Object.assign(it, { column: "needs-you", reason: state.label, acts: ["assistant", "seen"] });
-      else if (state.key === "bad" && !seenIt) Object.assign(it, { ...failedCard(lastAt), reason: state.label, acts: ["assistant", "seen"] });
+      else if (state.key === "bad" && !seenIt) Object.assign(it, { ...failedCard(ownLastAt), reason: state.label, acts: ["assistant", "seen"] });
       finish(it, false);
     }
   }
@@ -697,7 +806,167 @@ export function projectWorkItems(recent: WorkSourceRow[], st: WorkAssistantState
       lastAt, nodes: [], reason, conclusion: "", links: { sessionId: "", url }, seen: dismissed, fresh: false, acts: ["prLink", "seen"],
       ...(!dismissed ? { aged: "pr" as const } : {}) });
   }
-  return withFamilies(out.sort((x, y) => y.lastAt - x.lastAt));
+  const linked = st ? withAssistantCollaboration(out, st, store, now) : out;
+  return withFamilies(linked.sort((x, y) => y.lastAt - x.lastAt));
+}
+
+/** 将同一张主助手事卡派发的 ≥ 2 个独立任务挂载为以 `as:<threadKey>` 为根的父子协作结构（幂等纯函数，桌面 Web / iOS / Android 统一折叠） */
+export function withAssistantCollaboration(
+  items: WorkItem[],
+  st: WorkAssistantState | null | undefined,
+  store?: WorkSeenStore,
+  now = Date.now(),
+): WorkItem[] {
+  if (!st?.messages?.length || !items.length) return items;
+  const updates = new Map<string, WorkItem>();
+  for (const g of assistantGroups(st)) {
+    if (!isAssistantGroupAnchored(g)) continue;
+    const dispatchedIds = assistantGroupDispatchedTaskIds(g);
+    if (dispatchedIds.length < 2) continue;
+    const parentId = `as:${g.key}`;
+    const parent = items.find((x) => x.id === parentId);
+    if (!parent) continue;
+    const dispatchedSet = new Set(dispatchedIds);
+    const children = items.filter((c) =>
+      c.kind === "task" && (dispatchedSet.has(c.id) || (!!c.collaboration?.rootTaskId && dispatchedSet.has(c.collaboration.rootTaskId))),
+    );
+    if (!children.length) continue;
+
+    const ownLastAt = Date.parse(g.lastTs) || 0;
+    const manuallyUnread = store?.unread?.[parentId] != null;
+    const ownSeen = !manuallyUnread && (store ? (store.seen[parentId] ?? -1) >= ownLastAt : parent.seen);
+    const ownState = assistantGroupState(g, st, [], { ignoreOpenDispatches: true });
+    const ownFailed = ownState.key === "bad" && !ownSeen;
+    const ownColumn: WorkColumn = ownState.key === "run"
+      ? "running"
+      : (ownState.key === "ask" || (ownState.key === "warn" && !ownSeen) || (ownFailed && now - ownLastAt <= FAIL_FRESH_MS))
+        ? "needs-you"
+        : "done";
+    const ownAged = ownFailed && ownColumn === "done" ? ("failure" as const) : undefined;
+    const ownReason = ownColumn === "running" || ownColumn === "needs-you" || ownFailed ? ownState.label : "";
+
+    const childAttention = children.filter((c) => c.column === "needs-you");
+    const childRunning = children.filter((c) => c.column === "running");
+    const childReported = children.filter((c) => c.column === "done" && !c.failed);
+    const total = 1 + children.length;
+    const running = (ownColumn === "running" ? 1 : 0) + childRunning.length;
+    const needsAttention = (ownColumn === "needs-you" ? 1 : 0) + childAttention.length;
+    const reported = childReported.length;
+    const updatedLastAt = Math.max(ownLastAt, ...children.map((c) => c.lastAt));
+    const allChildrenDoneAndSeen = children.every((c) => c.column === "done" && c.seen && !c.manualUnread && !c.failed);
+    const acknowledged = !manuallyUnread && (
+      store
+        ? ((store.seen[parentId] ?? -1) >= updatedLastAt || (ownSeen && allChildrenDoneAndSeen))
+        : (ownSeen && (allChildrenDoneAndSeen || ownLastAt >= updatedLastAt))
+    );
+
+    let column: WorkColumn = ownColumn;
+    let reason = ownReason;
+    let failed: true | undefined = ownFailed ? true : undefined;
+    let aged: "failure" | undefined = ownAged;
+    if (
+      ownColumn !== "needs-you"
+      && childAttention.length > 0
+      && (!acknowledged || childAttention.some((c) => !c.failed))
+      && (ownColumn !== "running" || childAttention.some((c) => !c.failed))
+    ) {
+      column = "needs-you";
+      reason = `协作有 ${childAttention.length} 项需关注`;
+      if (childAttention.some((c) => c.failed)) failed = true;
+      aged = undefined;
+    } else if (ownColumn === "done" && childRunning.length > 0) {
+      column = "running";
+      reason = `等待 ${childRunning.length} 项协作回报`;
+      aged = undefined;
+    }
+
+    const parentCollab: NonNullable<WorkItem["collaboration"]> = {
+      rootTaskId: parentId,
+      total,
+      running,
+      needsAttention,
+      reported,
+      ownColumn,
+      ownFailed,
+      ownSeen,
+    };
+    const nextParent: WorkItem = {
+      ...parent,
+      collaboration: parentCollab,
+      column,
+      reason,
+      lastAt: updatedLastAt,
+      seen: column === "done" && acknowledged,
+      fresh: column === "done" && !acknowledged && (manuallyUnread || updatedLastAt > (store?.since ?? 0)),
+      failed,
+      aged,
+      manualUnread: manuallyUnread && column === "done" && !failed ? true : undefined,
+      unreadCount: undefined,
+    };
+    if (!nextParent.failed) delete nextParent.failed;
+    if (!nextParent.aged) delete nextParent.aged;
+    if (!nextParent.manualUnread) delete nextParent.manualUnread;
+    if (!nextParent.unreadCount) delete nextParent.unreadCount;
+    updates.set(parentId, nextParent);
+
+    for (const c of children) {
+      const childOwnSeen = c.collaboration?.ownSeen ?? (c.seen && !c.manualUnread);
+      updates.set(c.id, {
+        ...c,
+        collaboration: {
+          rootTaskId: parentId,
+          total,
+          running,
+          needsAttention,
+          reported,
+          ownColumn: c.collaboration?.ownColumn ?? c.column,
+          ownFailed: c.collaboration?.ownFailed ?? !!c.failed,
+          ownSeen: childOwnSeen,
+        },
+      });
+    }
+  }
+  return updates.size ? items.map((it) => updates.get(it.id) ?? it) : items;
+}
+
+/** 按归并口径统计主对话顶栏活跃事卡数（与 AssistantView「全部工作中」同源：未归档主对话事卡 + 未被事卡覆盖的直派角色事项） */
+export function computeDeskActiveCount(
+  items: readonly WorkItem[],
+  st: WorkAssistantState | null | undefined,
+  recent: WorkSourceRow[] = [],
+  archived: Readonly<Record<string, number>> = {},
+): number {
+  const groups = st ? assistantGroups(st).filter(isAssistantGroupAnchored) : [];
+  const coveredTaskIds = new Set<string>();
+  let activeAsCount = 0;
+  for (const g of groups) {
+    for (const m of g.items) {
+      if (m.dispatch?.taskId) coveredTaskIds.add(m.dispatch.taskId);
+      if (m.report?.taskId) coveredTaskIds.add(m.report.taskId);
+      if (m.roleProposal?.taskId) coveredTaskIds.add(m.roleProposal.taskId);
+    }
+    const k = st ? assistantGroupState(g, st, recent).key : "done";
+    if (k === "ask" || k === "run") {
+      activeAsCount++;
+      continue;
+    }
+    const archIso = st?.archivedThreads?.[g.key];
+    const isArchived = !!archIso && (!g.lastTs || g.lastTs <= archIso);
+    if (!isArchived) activeAsCount++;
+  }
+  let directCount = 0;
+  for (const it of items) {
+    if (it.kind === "pr" || it.kind === "ask" || it.room) continue;
+    if (it.automated && it.column !== "needs-you") continue;
+    if (it.family && !it.family.latest) continue;
+    if (it.collaboration && it.collaboration.rootTaskId !== it.id) continue;
+    const sid = it.links?.sessionId || it.id;
+    if (coveredTaskIds.has(it.id) || coveredTaskIds.has(sid)) continue;
+    const archAt = archived[sid];
+    if (archAt !== undefined && it.lastAt <= archAt) continue;
+    directCount++;
+  }
+  return activeAsCount + directCount;
 }
 
 // ---------------- 拍板钩子（W7：kernel/approval/signoff.ts） ----------------
@@ -927,7 +1196,7 @@ async function sources(now: number) {
   });
   const st = assistantState() as WorkAssistantState;
   const archivedAsCount = assistantGroups(st).filter((g) => {
-    if (!g.user || g.items.some((m) => m.dispatch)) return false;
+    if (!isAssistantGroupAnchored(g) || g.items.some((m) => m.dispatch)) return false;
     const archIso = st.archivedThreads?.[g.key];
     return !!archIso && (!g.lastTs || g.lastTs <= archIso);
   }).length;
@@ -1032,25 +1301,32 @@ export async function workItemsSnapshot(opts: { fresh?: boolean; maxAgeMs?: numb
     const tasksAll = loadTasks();
     const pendingList = await pendingSignoffs();
     const base = await withDiffstat(withRoleColors(withSignoffs(projectWorkItems(s.recent, s.st, s.prs, s.store, now), pendingList), await roleColors(now)));
-    const collab = withCollaboration(base, tasksAll, readLedger(), s.store);
-    const items = await withRoomItems(collab, pendingList, s.store);
+    const collab = withAssistantCollaboration(withCollaboration(base, tasksAll, readLedger(), s.store), s.st, s.store, now);
+    const items = (await withRoomItems(collab, pendingList, s.store)).sort((x, y) => y.lastAt - x.lastAt);
     const { listPinned } = await import("./pinned-sessions.ts");
     const { archivedSessions } = await import("./archived-sessions.ts");
     const { listRoomSummaries } = await import("./rooms/store.ts");
     const archived = archivedSessions();
+    const deskActiveCount = computeDeskActiveCount(items, s.st, s.recent, archived);
     const taskLastAt = new Map(s.rows.map((r) => [r.id, r.lastAt]));
     const archivedRoomIds = new Set(
       isRoomsLabEnabled()
         ? listRoomSummaries({ includeArchived: true, dataRoot: DATA }).filter((r) => r.archived).map((r) => r.id)
         : [],
     );
-    const pinned = listPinned().filter((p) => {
+    let rawPinned: Awaited<ReturnType<typeof listPinned>> = [];
+    try {
+      rawPinned = listPinned();
+    } catch (e) {
+      log(`pinned-sessions read failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const pinned = rawPinned.filter((p) => {
       if (p.kind === "room") return !archivedRoomIds.has(p.ref);
       if (p.kind !== "task") return true;
       const archAt = archived[p.ref];
       return archAt === undefined || (taskLastAt.get(p.ref) ?? p.pinnedAt) > archAt;
     });
-    const value: WorkItemsPayload = { items, columns: workColumns(items), generatedAt: new Date(now).toISOString(), pinned, archivedCount: s.archivedCount };
+    const value: WorkItemsPayload = { items, columns: workColumns(items), generatedAt: new Date(now).toISOString(), pinned, archivedCount: s.archivedCount, deskActiveCount };
     if (!cache || cache.started <= now) cache = { at: Date.now(), started: now, value };
     remember(value);
     return value;
@@ -1363,7 +1639,7 @@ export async function workItemExtras(id: string): Promise<{ taskId: string; card
       const g = groups.find((x) => x.key === key || x.items.some((msg) => msg.id === key || msg.replyTo === key || msg.askUser?.id === key));
       if (g && (g.user || g.items.length)) {
         const reply = [...g.items].reverse().find((msg) => !msg.error && msg.text) || g.items.at(-1);
-        const rawTitle = g.user?.text || g.items[0]?.text || "";
+        const rawTitle = assistantGroupRawTitle(g);
         card = {
           id: `as:${g.key}`, kind: "ask", fromAssistant: true, column: "done", title: oneLine(rawTitle, 90), headline: workHeadline("ask", rawTitle),
           who: { roleName: "Ownward", project: "" }, pending: 0, lastAt: Date.parse(g.lastTs) || 0, startedAt: g.user?.ts || g.items[0]?.ts || g.lastTs,
@@ -1411,7 +1687,7 @@ export async function workItemExtras(id: string): Promise<{ taskId: string; card
 
 // ---------------- SSE `work` ----------------
 let broadcaster: ((payload: WorkItemsFrame) => void) | null = null, hasClients: () => boolean = () => false, lastSig = "", lastInputs = "", lastFrameAt: string | null = null;
-const sigOf = (p: WorkItemsPayload) => JSON.stringify([p.items, p.columns, p.pinned ?? [], p.archivedCount ?? 0]);
+const sigOf = (p: WorkItemsPayload) => JSON.stringify([p.items, p.columns, p.pinned ?? [], p.archivedCount ?? 0, p.deskActiveCount ?? 0]);
 /** server.ts 启动时挂上：怎么广播、现在有没有人在听（没人听就不算） */
 export function setWorkBroadcaster(fn: (payload: WorkItemsFrame) => void, active: () => boolean): void { broadcaster = fn; hasClients = active; }
 
@@ -1422,7 +1698,7 @@ export async function workInputsSignature(root = DATA, now = Date.now()): Promis
   const st = (f: string) => { try { const x = statSync(f); return `${x.size}:${x.mtimeMs}`; } catch { return "-"; } };
   const { kernelSessionsFile } = await import("./storage/layout.ts");
   const files = [join(root, "runner", "events.jsonl"), join(root, "runner", "commands.jsonl"), join(root, "kernel", "decisions.jsonl"), join(root, "tasks.json"),
-    join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "orchestrator", "topics.json"), join(root, "rooms", "index.json"), join(root, "rooms", "delivery-jobs.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), join(root, "pinned-sessions.json"), kernelSessionsFile(root),
+    join(root, "assistant", "thread.jsonl"), join(root, "assistant", "archived.json"), join(root, "roles", "main-requests.jsonl"), join(root, "rooms", "index.json"), join(root, "rooms", "delivery-jobs.json"), join(root, "work-items.json"), join(root, "work-pr-dismissed.json"), join(root, "archived-sessions.json"), join(root, "pinned-sessions.json"), kernelSessionsFile(root),
     // legacy 会话文件 / codex 元数据都是原子写（临时文件 + rename），目录 mtime 跟着变
     join(root, "tasks")];
   const G = await import("./github-pr.ts"), A = await import("./assistant.ts");
@@ -1470,8 +1746,6 @@ export function notifyWorkChanged(reason?: string): void {
   if (reason === "tick") { void tick().catch((e) => log(`work-items: tick 失败 ${e instanceof Error ? e.message : e}`)); return; }
   throttledPublish();
 }
-/** 测试用：等当前这一份算完 */
-export function workPublishIdle(): Promise<void> { return publishing ?? Promise.resolve(); }
 /** 测试用：直接走一次定时检查 / 一次重算（不经节流） */
 export const __workTick = tick, __workPublish = requestPublish;
 export function resetWorkPublishForTest(opts: { keepFrameAt?: boolean } = {}): void { lastSig = ""; lastInputs = ""; if (!opts.keepFrameAt) lastFrameAt = null; publishAgain = false; Object.assign(workPublishStats, { runs: 0, maxConcurrent: 0, active: 0 }); }

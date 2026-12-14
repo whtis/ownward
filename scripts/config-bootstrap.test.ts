@@ -2,16 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
-import { ensureInstallDefaults, migrateLegacySources } from "./config-bootstrap.ts";
+import { ensureInstallDefaults, migrateLegacyProviders } from "./config-bootstrap.ts";
 import { DEV_DOMAIN_ROUTES } from "../src/dev-routes.ts";
 
 describe("install config bootstrap", () => {
-  test("legacy sources migrate once while canonical connectors always win", () => {
-    const config: any = { sources: { lark: { enabled: true, pollMin: 9 }, github: { enabled: true } }, connectors: { lark: { enabled: false, pollMin: 2 } },llm:{claudeBin:"/opt/claude",codexBin:"codex-old"},providers:{codex:{command:["codex-new"]}} };
-    expect(migrateLegacySources(config)).toBeTrue();
-    expect(config.connectors).toEqual({ lark: { enabled: false, pollMin: 2 }, github: { enabled: true } });expect(config.providers).toEqual({codex:{command:["codex-new"]},"claude-code":{command:["/opt/claude"]}});
-    expect(migrateLegacySources(config)).toBeFalse();
-    expect(config.sources.lark.enabled).toBeTrue();
+  test("legacy llm binary paths migrate once while canonical providers always win", () => {
+    const config: any = { llm: { claudeBin: "/opt/claude", codexBin: "codex-old" }, providers: { codex: { command: ["codex-new"] } } };
+    expect(migrateLegacyProviders(config)).toBeTrue();
+    expect(config.providers).toEqual({ codex: { command: ["codex-new"] }, "claude-code": { command: ["/opt/claude"] } });
+    expect(migrateLegacyProviders(config)).toBeFalse();
   });
 
   test("safe-parent install also merges every existing task root and preserves explicit empty roots", () => {

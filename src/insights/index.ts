@@ -7,7 +7,6 @@ import { isWorkTask, readLedger } from "../agent-mcp.ts";
 import { readAsks } from "../ask-ledger.ts";
 import { readThread } from "../assistant.ts";
 import { loadTasks, type WorkTask } from "../dispatch.ts";
-import { loadTopics } from "../orchestrator/topics.ts";
 import { splitEnvelopes } from "../role-context.ts";
 import { listRoles, type Role } from "../roles.ts";
 import { SessionRepository } from "../sessions/repository.ts";
@@ -16,7 +15,7 @@ import type { ShiftSchedule } from "../shift/types.ts";
 import { shiftDay, usageStore } from "../usage-stats.ts";
 import { DATA, fmt } from "../util.ts";
 import { insightsStore } from "./store.ts";
-import { sweepInsights, type InsightsSweepReport } from "./sweeper.ts";
+import type { InsightsSweepReport } from "./sweeper.ts";
 import type {
   InsightsApprovalHotspot,
   InsightsBarRow,
@@ -640,7 +639,6 @@ export async function computeInsights(opts: {
   const asks = readAsks(root).filter((a) => inWindow(localDay(a.at)));
   const thread = readThread(root).filter((m) => inWindow(localDay(m.ts)));
   const proposals = loadRoleProposalsInWindow(root, from, to);
-  const topics = loadTopics(root).filter((tp) => inWindow(localDay(tp.createdAt)) || inWindow(localDay(tp.updatedAt)));
 
   let ledgerDispatch = 0, ledgerFollow = 0, ledgerDelegate = 0;
   for (const r of ledger) {
@@ -651,14 +649,12 @@ export async function computeInsights(opts: {
   const directReplies = thread.filter((m) =>
     m.role === "assistant" && !m.dispatch && !m.ask && !m.askUser && !m.roleProposal && !m.report && !m.error && !m.divider,
   ).length;
-  const topicVerifications = topics.reduce((sum, tp) => sum + (tp.verifications?.length ?? 0), 0);
-  const topicDebates = topics.reduce((sum, tp) => sum + (tp.debates?.length ?? 0), 0);
 
   // 按 (tool, callerKind) 聚合实时 MCP 调用明细
   const mcpAggMap = new Map<string, { tool: string; callerKind: string; calls: number; errors: number; totalDurMs: number }>();
   const mcpCountByTool = new Map<string, number>();
   let readOnlyMcpCount = 0;
-  const READ_ONLY_TOOLS = new Set(["list_roles", "list_tasks", "list_topics", "read_delegations", "list_collaborators", "portfolio_overview", "ownward_insights", "list_shares", "git_hygiene_scan", "shift_list", "shift_history"]);
+  const READ_ONLY_TOOLS = new Set(["list_roles", "list_tasks", "read_delegations", "list_collaborators", "portfolio_overview", "ownward_insights", "list_shares", "git_hygiene_scan", "shift_list", "shift_history"]);
   for (const c of mcpCalls) {
     mcpCountByTool.set(c.tool, (mcpCountByTool.get(c.tool) ?? 0) + 1);
     if (READ_ONLY_TOOLS.has(c.tool) || c.tool.startsWith("list_") || c.tool.startsWith("read_") || c.tool.startsWith("get_")) {
@@ -693,7 +689,6 @@ export async function computeInsights(opts: {
     { key: "delegate_task", label: "跨角色协作派工 (delegate_task)", category: "协作", value: Math.max(ledgerDelegate, mcpCountByTool.get("delegate_task") ?? 0) },
     { key: "ask_user", label: "前置决策问询卡 (ask_user)", category: "澄清", value: Math.max(asks.length, mcpCountByTool.get("ask_user") ?? 0) },
     { key: "propose_role", label: "建角提案 (propose_role)", category: "组织", value: Math.max(proposals.total, mcpCountByTool.get("propose_role") ?? 0) },
-    { key: "topic_orchestration", label: "Topic 编排 / 核验 / 论证", category: "编排", value: topics.length + topicVerifications + topicDebates },
     { key: "readonly_queries", label: "只读态势查询 (list/read MCP)", category: "查询", value: readOnlyMcpCount },
     { key: "direct_reply", label: "主助手直接答复（未派发）", category: "直答", value: directReplies },
   ].filter((x) => x.value > 0);

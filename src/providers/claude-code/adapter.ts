@@ -14,6 +14,10 @@ import {
   CLAUDE_PROVIDER_CAPABILITIES, CLAUDE_PROVIDER_ID, parseClaudeSetOptions, withClaudeOptions, type ClaudeEffort,
 } from "./protocol.ts";
 import { readAgentTools } from "../../agent-tools.ts";
+import { killProcessByTimeout, killTree } from "../../process-tree.ts";
+import { resolveSpawnCommand } from "../../spawn-command.ts";
+
+export { killTree };
 
 type EventInput = ProviderEventInput;
 type ControlWait = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; onAck?: () => void };
@@ -315,7 +319,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     const key=`${this.claudeCommand.join("\0")}\0${this.env.FAKE_CLAUDE_EFFORT??""}\0${this.env.FAKE_CLAUDE_HELP_DELAY_MS??""}\0${this.env.FAKE_CLAUDE_HELP_FAIL??""}\0${this.env.FAKE_CLAUDE_PERMISSION_PROMPT_TOOL??""}`;
     let capability=cliCapabilities.get(key);
     if(!capability){capability={state:"pending",effort:false,permissionPromptTool:true};cliCapabilities.set(key,capability);capability.probe=(async()=>{
-      const probeRun=async(extra:string[])=>{let proc:Bun.Subprocess|undefined,timer:ReturnType<typeof setTimeout>|undefined;try{proc=Bun.spawn([...this.claudeCommand,...extra],{env:cleanEnv,stdout:"pipe",stderr:"pipe",stdin:"ignore"});timer=setTimeout(()=>{try{proc?.kill("SIGKILL");}catch{}},10_000);const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(),new Response(proc.stderr as ReadableStream<Uint8Array>).text(),proc.exited]);return{code,text:`${stdout}\n${stderr}`};}finally{if(timer)clearTimeout(timer);}};
+      const probeRun=async(extra:string[])=>{let proc:Bun.Subprocess|undefined,timer:ReturnType<typeof setTimeout>|undefined;try{proc=Bun.spawn(resolveSpawnCommand([...this.claudeCommand,...extra],{env:cleanEnv}),{env:cleanEnv,stdout:"pipe",stderr:"pipe",stdin:"ignore"});timer=setTimeout(()=>{killProcessByTimeout(proc);},10_000);const [stdout,stderr,code]=await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(),new Response(proc.stderr as ReadableStream<Uint8Array>).text(),proc.exited]);return{code,text:`${stdout}\n${stderr}`};}finally{if(timer)clearTimeout(timer);}};
       try{
         // 只给旗标不给值：已知旗标报 argument missing、未知旗标报 unknown option，都即刻退出不开会话。
         // 不能用「旗标+--help 看退出码」——commander 的 --help 短路在未知旗标校验之前，恒退 0（线上实测）
@@ -344,7 +348,9 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     const supportsPermissionPromptTool=capability.state!=="ready"||capability.permissionPromptTool;
     // 角色主会话的工具（agent-tools.ts）：只有带这份授权文件的会话才加，其余会话参数不变
     const agentTools = readAgentTools(this.options.dataRoot, session.sessionId, this.id);
-    let proc: Bun.Subprocess; try { proc = Bun.spawn([...buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), ...(agentTools?.args ?? [])], { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...cleanEnv, ...agentTools?.env } }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
+    const spawnEnv = { ...cleanEnv, ...agentTools?.env };
+    const fullArgs = resolveSpawnCommand([...buildClaudeProviderArgs(this.claudeCommand, session.options, session.nativeRef,supportsEffort,supportsPermissionPromptTool,session.nativeRef?undefined:session.forkFrom), ...(agentTools?.args ?? [])], { env: spawnEnv });
+    let proc: Bun.Subprocess; try { proc = Bun.spawn(fullArgs, { cwd: session.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: spawnEnv }); } catch { throw providerError("PROVIDER_UNAVAILABLE", "无法启动 Claude CLI"); }
     session.proc = proc; void this.readStdout(session, proc, generation); void this.readStderr(session, proc, generation); void proc.exited.then((code) => this.onExit(session, proc, generation, code));
   }
   private async readStdout(session: ClaudeSession, proc: Bun.Subprocess, generation: number): Promise<void> {
@@ -356,7 +362,7 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
         let newline; while ((newline = buffer.indexOf("\n")) >= 0) { const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1); if (line.trim() && session.proc === proc && session.generation === generation) this.parseLine(session, line); }
       }
       buffer += decoder.decode(); if (buffer.trim() && session.proc === proc && session.generation === generation) this.parseLine(session, buffer);
-    } catch (error) { this.failTurn(session, "provider_protocol_error", error instanceof Error ? error.message : "Claude stream parse error"); try { proc.kill("SIGKILL"); } catch {} }
+    } catch (error) { this.failTurn(session, "provider_protocol_error", error instanceof Error ? error.message : "Claude stream parse error"); killProcessByTimeout(proc); }
   }
   private parseLine(session: ClaudeSession, line: string): void {
     let raw: unknown; try { raw = JSON.parse(line); }
@@ -647,26 +653,6 @@ export class ClaudeCodeRunnerProvider implements RunnerProvider {
     const proc = turn.proc; if (!proc || session.turn !== turn || session.proc !== proc || session.generation !== turn.generation) return;
     session.proc = undefined; session.generation++; this.resetBackground(session); await killTree(proc);
   }
-  private sessionHash(sessionId: string): string { return new Bun.CryptoHasher("sha256").update(sessionId).digest("hex").slice(0, 12); }
-}
-
-/** 杀 CLI 连同它的子孙进程。只 SIGKILL CLI 的话，后台 Bash 起的 shell 和它拉起的进程会被 launchd 收养接着跑
- *  （2026-10-30 实撞：中断 cdpe 后它的预览服务器还占着 4599、Monitor 的 tail -F 也还在），codex 之类还会接着烧额度。
- *  进程树先拍快照再杀：CLI 一死，子孙就改挂到 pid 1 上，事后再找不回来。 */
-export async function killTree(proc: Bun.Subprocess): Promise<void> {
-  const descendants = descendantPids(proc.pid);
-  try { proc.kill("SIGKILL"); } catch {}
-  for (const pid of descendants) { try { process.kill(pid, "SIGKILL"); } catch {} }
-  await proc.exited.catch(() => -1);
-}
-function descendantPids(root: number): number[] {
-  try {
-    const out = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore" }).stdout.toString(), children = new Map<number, number[]>();
-    for (const line of out.split("\n")) { const [pid, ppid] = line.trim().split(/\s+/).map(Number); if (pid && ppid) (children.get(ppid) ?? children.set(ppid, []).get(ppid)!).push(pid); }
-    const found = new Set<number>(), stack = [root];
-    while (stack.length) for (const child of children.get(stack.pop()!) ?? []) if (child !== root && !found.has(child)) { found.add(child); stack.push(child); }
-    return [...found];
-  } catch { return []; }
 }
 
 /** 合并流式各帧里实际存在的用量字段：只让正值或首次出现的非负整数覆盖，绝不用 0 抹掉已收到的正值 */

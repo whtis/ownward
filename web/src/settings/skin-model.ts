@@ -89,7 +89,6 @@ export function themeColorOf(s: Pick<Skin, "mode" | "themeColor" | "palette">): 
 }
 
 export const normIntensity = (v: unknown): Intensity => (INTENSITIES.includes(v as Intensity) ? (v as Intensity) : "normal");
-export const normAppearance = (v: unknown): AppearanceMode => (v === "auto" || v === "light" || v === "dark" ? v : "light");
 
 export interface SkinFaceRecord {
   mode: "dark" | "light";

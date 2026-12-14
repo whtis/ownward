@@ -22,8 +22,45 @@ const ctx = (userText = "修一下排序") => ({ roles, tasks, userText });
 test("局部引擎只接受允许的 provider、model 与 effort", () => {
   expect(assistantEngine(undefined)).toBeUndefined();
   expect(assistantEngine({ provider: "claude", model: "", effort: "", access: "full-access" })).toEqual({ provider: "claude" });
+  expect(assistantEngine({ provider: "claude", model: "sonnet", effort: "low" })).toEqual({ provider: "claude", model: "sonnet", effort: "low" });
   for (const invalid of [null, {}, { provider: 1 }, { provider: "unknown" }, { provider: "claude", effort: 1 }, { provider: "claude", effort: "ultra" }]) {
     expect(() => assistantEngine(invalid)).toThrow();
+  }
+});
+
+test("/api/assistant/dispatch-role 校验并透传 engine 三元组，非法引擎返回 400", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ownward-dispatch-role-engine-"));
+  const cfgRoot = mkdtempSync(join(tmpdir(), "ownward-dispatch-role-cfg-"));
+  try {
+    const wb = JSON.stringify(join(import.meta.dir, "workbench.ts"));
+    const script = `const{handleWorkbench}=await import(${wb});` +
+      `const call=async(body)=>{const u=new URL("http://localhost/api/assistant/dispatch-role");` +
+      `const r=await handleWorkbench(new Request(u,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}),u);` +
+      `return{status:r.status,body:await r.json()}};` +
+      `const badProv=await call({roleId:"owner-x",text:"跑一版",engine:{provider:"bogus",model:"m",effort:"low"}});` +
+      `const badEff=await call({roleId:"owner-x",text:"跑一版",engine:{provider:"claude",model:"sonnet",effort:"ultra"}});` +
+      `const validEngine=await call({roleId:"owner-x",text:"跑一版",engine:{provider:"claude",model:"sonnet",effort:"low"}});` +
+      `const noEngine=await call({roleId:"owner-x",text:"跑一版"});` +
+      `console.log(JSON.stringify({badProv,badEff,validEngine,noEngine}));`;
+    const proc = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: import.meta.dir,
+      env: { ...process.env, OWNWARD_DATA_ROOT: root, OWNWARD_CONFIG_ROOT: cfgRoot },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(code, err).toBe(0);
+    const res = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(res.badProv.status).toBe(400);
+    expect(res.badEff.status).toBe(400);
+    // 合法 engine 经过 assistantEngine 校验放行到 dispatchToRole（隔离数据下无此角色返回 409「这个角色现在不可用」）
+    expect(res.validEngine.status).toBe(409);
+    expect(res.validEngine.body.msg).toContain("不可用");
+    expect(res.noEngine.status).toBe(409);
+    expect(res.noEngine.body.msg).toContain("不可用");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cfgRoot, { recursive: true, force: true });
   }
 });
 
@@ -149,7 +186,7 @@ describe("sweepAssistantReports", () => {
     const t = thread(user, disp("stop", "t-stop"), disp("unk", "t-unk"), disp("err", "t-err"), disp("gone", "t-gone"), disp("lost", "t-lost", { mode: "follow", mutationId: "assistant:x" }, at(30)), disp("old", "t1", {}, "2026-01-01T00:00:00.000Z"));
     const added = await sweepAssistantReports(deps({
       tasks: () => ["t-stop", "t-unk", "t-err", "t-lost"].map(task),
-      command: (s, m) => s === "s-t-lost" ? null : { commandId: s, createdAt: at(4) },
+      command: (s) => s === "s-t-lost" ? null : { commandId: s, createdAt: at(4) },
       terminal: (c) => ({ type: c === "s-t-stop" ? "interrupted" : "unknown-outcome", at: at(1) }),
       state: async (x) => { if (x.id === "t-err") throw new Error("Runner 问不到"); return { messages: [] }; },
     }), t.root, NOW);
@@ -473,7 +510,7 @@ describe("主助手开新对话（assistantNew）", () => {
   afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
   const run = async (mode: "session" | "simple", fn: (root: string) => Promise<void>) => {
     const saved = { assistant: cfg.assistant, architecture: cfg.architecture };
-    cfg.assistant = { ...(cfg.assistant ?? {}), mode }; cfg.architecture = { ...(cfg.architecture ?? {}), sessionRunnerMode: "runner" };
+    cfg.assistant = { ...(cfg.assistant ?? {}), mode };
     const root = mkdtempSync(join(tmpdir(), "ownward-assistant-new-")); roots.push(root);
     try { await fn(root); } finally { cfg.assistant = saved.assistant; cfg.architecture = saved.architecture; }
   };
@@ -694,5 +731,54 @@ describe("一件事一张卡：线程根归一与续接协议", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("主动提醒卡（无 user 首问，如 Git 清理提醒 / Shift 告警）：resolveThreadRoot 与 orgTurnReplies 支持原卡续聊归并，仍拒绝孤立 replyTo", async () => {
+    const { orgTurnReplies, resolveCurrentThreadRoot, resolveThreadRoot } = await import("./assistant.ts");
+    const NOW = Date.UTC(2026, 11, 11, 15, 30);
+    const taskClean = { id: "t-clean", task: "清理已合分支", title: "清理已合分支", roleId: "owner-internal", roleName: "ownward Owner", project: "internal", cwd: "/w", mode: "claude-bg", status: "running", projectDir: "/w", startedAt: "2026-12-11T15:30:00Z" } as any;
+    const all: AssistantMsg[] = [
+      { id: "old-git", role: "assistant", text: "### 🧹 Git 清理提醒：旧提醒", ts: "2026-12-10T15:00:00Z" },
+      { id: "div", role: "assistant", text: "—— 新对话 ——", ts: "2026-12-11T01:00:00Z", divider: true },
+      { id: "git-1", role: "assistant", text: "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree", ts: "2026-12-11T15:00:00Z" },
+      { id: "sh-err", role: "assistant", text: "CLI 连接超时", error: true, shift: { jobId: "probe", jobName: "线上探针", taskId: "t-probe", status: "error" }, ts: "2026-12-11T15:05:00Z" },
+      { id: "a-orphan", role: "assistant", replyTo: "u-missing", text: "孤立回复", ts: "2026-12-11T15:06:00Z" },
+      { id: "u-clean", role: "user", text: "帮我派对应角色清理已合分支", ts: "2026-12-11T15:20:00Z", threadId: "git-1" },
+      { id: "a-clean", role: "assistant", replyTo: "u-clean", threadId: "git-1", text: "好的，已安排清理。", ts: "2026-12-11T15:21:00Z" },
+      { id: "u-tag", role: "user", text: "把刚才那个 Git 提醒里的 worktree 也删了", ts: "2026-12-11T15:25:00Z" },
+    ];
+
+    // 主动提醒卡（含普通提醒、Shift 异常卡与跨分隔线显式续聊）均可解析为合法根；孤立 replyTo 仍拒绝
+    expect(resolveThreadRoot(all, "git-1")).toBe("git-1");
+    expect(resolveThreadRoot(all, "sh-err")).toBe("sh-err");
+    expect(resolveThreadRoot(all, "u-clean")).toBe("git-1");
+    expect(resolveThreadRoot(all, "a-clean")).toBe("git-1");
+    expect(resolveThreadRoot(all, "old-git")).toBe("old-git");
+    expect(resolveCurrentThreadRoot(all, "git-1", "u-next")).toBe("git-1");
+    expect(resolveCurrentThreadRoot(all, "old-git", "u-next")).toBeUndefined();
+    expect(resolveThreadRoot(all, "a-orphan")).toBeUndefined();
+    expect(resolveThreadRoot(all, "div")).toBeUndefined();
+
+    // 1) 从 Git 清理提醒卡点「接着说」并派发任务：回话与派发卡均挂 threadId=git-1
+    const rDispatch = orgTurnReplies("u-clean", { outcome: "done", report: "已派给 ownward Owner 清理已合分支" }, [
+      { id: "q-clean", roleId: "owner-internal", mainTaskId: "org-1", kind: "start", text: "清理已合分支", at: "2026-12-11T15:20:10Z", userMsgId: "u-clean", threadId: "git-1", taskId: "t-clean" },
+    ], [taskClean], NOW, [], undefined, all);
+    expect(rDispatch[0]).toMatchObject({ replyTo: "u-clean", threadId: "git-1", dispatch: { taskId: "t-clean" } });
+
+    // 2) 底部裸发但主会话识别归属 <!-- thread:git-1 -->：剥离标记并挂回 git-1
+    const rTagged = orgTurnReplies("u-tag", { outcome: "done", report: "好的，一并清理残留 worktree。\n<!-- thread:git-1 -->" }, [], [], NOW, [], undefined, all);
+    expect(rTagged[0]).toMatchObject({ replyTo: "u-tag", threadId: "git-1", text: "好的，一并清理残留 worktree。" });
+
+    // 3) 窗口截断保底：超过 limit 的老主动提醒根锚点被新续聊 threadId 引用时自动补回，不撕裂成无头新卡
+    const { sliceWindowWithAnchors } = await import("./assistant.ts");
+    const filler: AssistantMsg[] = [
+      { id: "git-old", role: "assistant", text: "### 🧹 Git 清理提醒：老提醒", ts: "2026-12-01T15:00:00Z" },
+      { id: "u-noise-1", role: "user", text: "无关 1", ts: "2026-12-02T01:00:00Z" },
+      { id: "a-noise-1", role: "assistant", replyTo: "u-noise-1", text: "答 1", ts: "2026-12-02T01:01:00Z" },
+      { id: "u-noise-2", role: "user", text: "无关 2", ts: "2026-12-03T01:00:00Z" },
+      { id: "u-cont", role: "user", text: "继续查老提醒里的四个仓库", ts: "2026-12-13T10:00:00Z", threadId: "git-old" },
+      { id: "a-cont", role: "assistant", replyTo: "u-cont", threadId: "git-old", text: "已派四个角色核查", ts: "2026-12-13T10:01:00Z" },
+    ];
+    expect(sliceWindowWithAnchors(filler, 3).map((m) => m.id)).toEqual(["git-old", "u-noise-2", "u-cont", "a-cont"]);
   });
 });

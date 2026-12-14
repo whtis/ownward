@@ -228,25 +228,31 @@ export function ntStore<T extends object>(storage: StoreLike | null, name: strin
 
 /* ---- 新前端自己加的几个小纯函数（地址 ↔ 路径、树、搜索） ---- */
 
-export { absFromRel, noteRelPath, noteRoute, relFromAbs } from "./path.ts";
+import { absFromRel, noteRelPath, noteRoute, relFromAbs } from "./path.ts";
+export { absFromRel, noteRelPath, noteRoute, relFromAbs };
 /** 路径 → 文件信息：列表里有就用列表的；没有（还没刷到、超过 2000 篇）按路径推 */
 export function fileOf(byPath: Map<string, VaultFile>, root: string, path: string): VaultFile {
   const f = byPath.get(path);
   if (f) return f;
-  const rel = root && path.startsWith(root + "/") ? path.slice(root.length + 1) : path.split("/").pop() || path;
+  const fromRoot = root ? relFromAbs(root, path) : "";
+  const rel = fromRoot || path.replace(/\\/g, "/").split("/").pop() || path;
   const slash = rel.lastIndexOf("/");
   return { path, name: rel.slice(slash + 1).replace(/\.md$/, ""), dir: slash < 0 ? "" : rel.slice(0, slash), mtime: 0 };
 }
 /** GET /api/vault/list 的紧凑形状（W8-B2，服务端 compactVaultList）：files = [dirs 下标, 名字（不含 .md）, mtime 秒] */
 export type VaultListCompact = { root: string; dirs: string[]; files: [number, string, number][] };
-/** 紧凑形状 → VaultFile[]：path 按 root + "/" + dir + "/" + name + ".md" 拼回绝对路径（与服务端 scanVault 的 join 一致），
+/** 紧凑形状 → VaultFile[]：path 按服务端 root 的原生分隔符拼回绝对路径（与服务端 scanVault 的 join 一致），
  *  打开 / 反链 / 收藏照旧拿它当参数 */
 export function expandVaultList(r: VaultListCompact | null | undefined): VaultFile[] {
   if (!r || !Array.isArray(r.files) || !Array.isArray(r.dirs)) return [];
-  const base = r.root === "/" ? "" : String(r.root || "");
+  const rawRoot = String(r.root || "");
+  const useBackslash = rawRoot.includes("\\") && !rawRoot.includes("/");
+  const base = rawRoot === "/" ? "" : rawRoot.replace(/[\\/]+$/, "");
+  const sep = useBackslash ? "\\" : "/";
   return r.files.map(([d, name, sec]) => {
     const dir = r.dirs[d] ?? "";
-    return { path: `${base}/${dir ? `${dir}/` : ""}${name}.md`, name, dir, mtime: sec * 1000 };
+    const nativeDir = useBackslash ? dir.replace(/\//g, "\\") : dir;
+    return { path: `${base}${sep}${nativeDir ? `${nativeDir}${sep}` : ""}${name}.md`, name, dir, mtime: sec * 1000 };
   });
 }
 /** 行尾的位置提示：只留目录最后两级 */

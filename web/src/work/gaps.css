@@ -30,10 +30,3 @@
 .nx-sandbox { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
 .nx-projgrp-head { display: flex; align-items: center; gap: 4px; }
 .nx-projgrp-head .nx-grp-toggle { flex: 1; min-width: 0; }
-.nx-hidden-projects { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; font-size: 12px; }
-/* W8-F1：「全部」里折起来的旁观会话组（observe/AllList.tsx）。组头同分组头，竖条用最淡的线色、名字三级字色：它是「别人的」，不跟 Ownward 自己的事抢眼 */
-.nx-obsgrp { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; }
-.nx-obsgrp-toggle { color: var(--text-tertiary); }
-.nx-obsgrp-toggle .nx-grp-bar { background: var(--border-default); }
-.nx-obsgrp-cap { white-space: nowrap; }
-.nx-rolegrp .nx-obsgrp-toggle { padding-left: 18px; }

@@ -1,4 +1,4 @@
-/* 资料库（笔记 + 分享）：延续纸墨 / 石墨视觉规范（web/DESIGN.md），颜色全部取 /style.css token，零硬编码十六进制。 */
+/* 资料库（笔记 + 分享 + 文件）：延续纸墨 / 石墨视觉规范（web/DESIGN.md），颜色全部取 /style.css token，零硬编码十六进制。 */
 
 .nx-main.lib-page {
   display: flex;
@@ -39,9 +39,10 @@ html[data-wp] .lib-sh-side {
   min-width: 0;
 }
 .lib-topbar-l {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   flex: none;
 }
 .lib-tabs button {
@@ -51,6 +52,18 @@ html[data-wp] .lib-sh-side {
   padding: 4px 12px;
   font-size: 13px;
   font-weight: 500;
+  user-select: none;
+  touch-action: pan-y;
+}
+.lib-tabs[data-reordering="true"],
+.lib-tabs[data-reordering="true"] button {
+  cursor: grabbing;
+}
+.lib-tabs button[data-dragging="true"] {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  z-index: 2;
 }
 .lib-tab-cnt {
   font-size: 11px;
@@ -59,6 +72,144 @@ html[data-wp] .lib-sh-side {
 }
 .lib-tabs button[data-on="true"] .lib-tab-cnt {
   color: var(--text-secondary);
+}
+
+.lib-order-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.lib-order-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.lib-order-btn[data-open="true"] {
+  background: var(--surface-2);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.lib-order-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  width: 248px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lib-order-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lib-order-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.lib-order-reset {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.lib-order-reset:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.lib-order-tip {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+}
+.lib-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lib-order-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 2px 6px;
+  border-radius: var(--radius-control);
+}
+.lib-order-row:hover {
+  background: var(--surface-hover);
+}
+.lib-order-idx {
+  width: 14px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.lib-order-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.lib-order-def {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+.lib-order-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.lib-order-mv {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+}
+.lib-order-mv:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+.lib-order-mv:disabled {
+  color: var(--text-disabled);
+  cursor: default;
 }
 
 .lib-topbar-r {
@@ -1043,6 +1194,7 @@ html[data-wp] .lib-sh-side {
   }
   .lib-topbar-l {
     width: auto;
+    max-width: calc(100% - 44px);
   }
   .lib-topbar-r {
     flex: 1 1 100%;
@@ -1105,4 +1257,55 @@ html[data-wp] .lib-sh-side {
   .lib-rev-rollback {
     margin-left: 0;
   }
+}
+
+/* 文件：同一滚动区可拖入，预览按需展开，不预取原件。 */
+.lib-files {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 16px max(24px, (100% - 960px) / 2) 32px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.lib-files[data-drag] {
+  outline: 2px dashed var(--accent);
+  outline-offset: -8px;
+  background: var(--accent-soft);
+}
+.lib-file-tools, .lib-file-line, .lib-file-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.lib-file-tools {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 0 0 16px;
+  font-size: 12.5px;
+}
+.lib-file-actions .lib-file-mobile { display: none; }
+.lib-file-line {
+  min-height: 56px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+.lib-file-info { display: grid; min-width: 0; flex: 1; gap: 4px; font-size: 12.5px; }
+.lib-file-info strong {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.lib-file-info progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.lib-file-error { color: var(--danger); overflow-wrap: anywhere; }
+.lib-file-empty { text-align: center; padding: 32px 16px; border-top: 1px solid var(--border-subtle); }
+.lib-file-preview { text-align: center; padding: 8px 0 16px; }
+.lib-file-preview > * { max-height: 55vh; max-width: 100%; }
+@media (max-width: 760px), (pointer: coarse) {
+  .lib-files { padding: 12px 16px 32px; }
+  .lib-file-actions .lib-file-mobile { display: inline-flex; }
+  .lib-file-actions { flex-wrap: wrap; }
+  .lib-file-desktop { display: none; }
+  .lib-files .nx-btn, .lib-tabs button { min-height: 44px; min-width: 44px; padding: 0 8px; }
 }

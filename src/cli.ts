@@ -317,10 +317,39 @@ try {
         break;
       }
       if (parsed.flags.has("--follow")) {
-        const proc = Bun.spawn(["tail", "-n", String(linesCount), "-f", logFile], {
-          stdio: ["inherit", "inherit", "inherit"],
-        });
-        process.exit(await proc.exited);
+        if (process.platform !== "win32") {
+          const proc = Bun.spawn(["tail", "-n", String(linesCount), "-f", logFile], {
+            stdio: ["inherit", "inherit", "inherit"],
+          });
+          process.exit(await proc.exited);
+        }
+        const initial = readFileSync(logFile, "utf8");
+        const initLines = initial.split("\n");
+        process.stdout.write(initLines.slice(-linesCount).join("\n") + "\n");
+        let offset = Buffer.byteLength(initial, "utf8");
+        const { openSync, readSync, closeSync, statSync: fsStatSync } = await import("fs");
+        for (;;) {
+          await Bun.sleep(250);
+          try {
+            const size = fsStatSync(logFile).size;
+            if (size < offset) offset = 0; // 日志轮转截断后从头跟进
+            if (size > offset) {
+              const len = Math.min(size - offset, 256 * 1024);
+              const buf = Buffer.allocUnsafe(len);
+              const fd = openSync(logFile, "r");
+              let got = 0;
+              try {
+                got = readSync(fd, buf, 0, len, offset);
+              } finally {
+                closeSync(fd);
+              }
+              if (got > 0) {
+                offset += got;
+                process.stdout.write(buf.subarray(0, got));
+              }
+            }
+          } catch {}
+        }
       }
       const allLines = readFileSync(logFile, "utf8").split("\n");
       console.log(allLines.slice(-linesCount).join("\n"));
@@ -874,32 +903,6 @@ try {
       });
       for (const item of r.results) console.log(`  ${item.ok ? "✅" : "⏭ "} ${item.name}: ${item.msg}`);
       console.log(`释放 ${(r.freedKb / 1024 / 1024).toFixed(1)}G`);
-      break;
-    }
-
-    case "sessions-migrate": {
-      const { migrateLegacySessions } = await import("./sessions/repository.ts");
-      const flag = (name: string) => rawRest.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
-      const apply = rawRest.includes("--apply"), explain = rawRest.includes("--explain");
-      const resolveArg = flag("--resolve"), resolveFile = flag("--resolve-file"), limit = Number(flag("--limit") || 0);
-      if (explain) {
-        const { explainLegacyMigration, formatExplain } = await import("./sessions/migration-resolve.ts");
-        const result = explainLegacyMigration(DATA);
-        if (rawRest.includes("--json")) printJson(result);
-        else console.log(formatExplain(result, { limit }));
-        if (result.report.conflicts.length || result.report.invalidFiles.length) process.exit(2);
-        break;
-      }
-      if (apply && (resolveArg || resolveFile)) {
-        const { applyResolvedMigration, parseResolveFile } = await import("./sessions/migration-resolve.ts");
-        const result = applyResolvedMigration(DATA, { strategy: (resolveArg as any) ?? null, file: resolveFile ? parseResolveFile(readFileSync(resolveFile, "utf8")) : undefined });
-        printJson(result.report);
-        if (result.report.conflicts.length || result.report.invalidFiles.length) process.exit(2);
-        break;
-      }
-      const report = migrateLegacySessions(DATA, { dryRun: !apply });
-      printJson(report);
-      if (report.conflicts.length || report.invalidFiles.length) process.exit(2);
       break;
     }
 

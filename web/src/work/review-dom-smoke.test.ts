@@ -1,39 +1,26 @@
 // 评审修复的组件冒烟（happy-dom）：H1 发送失败的草稿只回到它自己那件事；M2 失败重试复用同一个 clientMutationId。
 // 往 globalThis 装整套 DOM：verify.sh 按 *dom-smoke.test.ts 单独一个 bun 进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=work" });
 const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
 /** /api/dev/send 的回包由测试手动放行：模拟网慢 */
 let gate: ((r: Response) => void) | null = null;
-let h: any, render: any, act: any;
+
+const { h, render, act, until, sleep: flush, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=work",
+  defaultReply: { ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" },
+  fetch: ({ url }) => {
+    if (url === "/api/dev/send") return new Promise<Response>((res) => { gate = res; });
+    return undefined;
+  },
+});
+
 /** 最后一次 /api/dev/send（合跑时别的文件留下的轮询也会打进 fetch 桩，不能只看最后一条） */
 const lastSend = () => calls.filter((c) => c.url === "/api/dev/send").at(-1)!;
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    if (String(url) === "/api/dev/send") return new Promise<Response>((res) => { gate = res; });
-    return Promise.resolve(new Response(JSON.stringify({ ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 }));
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
-});
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
-
-const flush = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const item = (id: string) => ({ id, kind: "task", title: id, who: { roleName: "r", project: "p" }, column: "running", reason: "", pending: 0, nodes: [], conclusion: "", lastAt: 0, links: { sessionId: id }, seen: true, fresh: false, acts: [] });
 const dev = { messages: [], turn: "idle", control: "ownward", backend: "claude", queued: [], pending: [] };
-const props = (id: string) => ({ item: item(id), target: { kind: "session", sessionId: id }, dev, task: null });
+const props = (id: string) => ({ item: item(id), target: { kind: "session", sessionId: id }, dev });
 const fail = () => new Response(JSON.stringify({ ok: false, msg: "网络抖了" }), { status: 503 });
 async function type(root: HTMLElement, text: string) {
   const ta = root.querySelector("textarea") as HTMLTextAreaElement;
@@ -148,21 +135,21 @@ test("评审 L8：卡先被会话收走、POST 后回来的 settled 不留在 ca
 
 test("评审 L2：已有看板时刷新失败 → 列表顶上「列表可能过期，正在重试」，并自己重拉；成功一次就消失", async () => {
   const { workItems, refreshWork, workStale, setWorkItems } = await import("../state/work.ts");
-  const { List } = await import("./List.tsx");
+  const { SidebarGroups } = await import("./SidebarGroups.tsx");
   workItems.value = { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" } as any;
   const prevFetch = g.fetch;
   let n = 0;
   g.fetch = async (url: string, init?: RequestInit) => String(url).startsWith("/api/work/items") ? (n++, new Response("daemon 重启中", { status: 503 })) : prevFetch(url, init);
   const root = document.createElement("div"); document.body.appendChild(root);
-  await act(() => render(h(List, {}), root));
+  await act(() => render(h(SidebarGroups, { item: null, selected: null, onItem: () => {} }), root));
   await act(async () => { await refreshWork(); });
-  expect(root.querySelector(".nx-list-stale")?.textContent).toContain("列表可能过期，正在重试");
+  expect(root.querySelector(".nx-rw-notice")?.textContent).toContain("列表可能过期，正在重试");
   expect(workStale.value).toContain("503");
   await act(async () => { await new Promise((r) => setTimeout(r, 3_200)); });   // 第一次退避 3s
   expect(n).toBeGreaterThanOrEqual(2);
   g.fetch = prevFetch;
   await act(() => setWorkItems({ items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }));   // SSE work 推来一份
-  expect(root.querySelector(".nx-list-stale")).toBeNull();
+  expect(root.querySelector(".nx-rw-notice")).toBeNull();
   render(null, root);
 });
 
@@ -172,8 +159,8 @@ test("功能缺口 3：底栏「模型 · 深度」点开多一项「接力到�
   await act(() => render(h(Composer, { key: "R", ...props("R") }), root));
   await act(async () => { (root.querySelector(".nx-composer-bar .nx-chip") as HTMLElement).click(); await flush(); });
   expect(root.querySelector('[aria-label="模型与思考深度"]')).not.toBeNull();
-  await act(async () => { (root.querySelector('[data-act="relay"]') as HTMLElement).click(); await flush(80); });
-  await act(async () => { await flush(80); });
+  await act(async () => { (root.querySelector('[data-act="relay"]') as HTMLElement).click(); });
+  await until(() => root.querySelector('[aria-label="接力到另一引擎"]'));
   expect(root.querySelector('[aria-label="模型与思考深度"]')).toBeNull();
   expect(root.querySelector('[aria-label="接力到另一引擎"]')).not.toBeNull();
   render(null, root);

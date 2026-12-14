@@ -35,8 +35,8 @@ export function useFollow(dep: unknown, resetKey: string, anchor?: (el: HTMLElem
     const far = gap > Math.max(el.clientHeight, NEAR);
     setAway((a) => (a === far ? a : far));
   };
-  const toBottom = () => { const el = ref.current; atBottom.current = true; setAway(false); if (el) { el.scrollTop = el.scrollHeight; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, el.scrollTop); } };
-  const toTop = () => { const el = ref.current; if (el) { el.scrollTop = 0; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, 0); measure(); } };
+  const toBottom = () => { const el = ref.current; anchored.current = true; atBottom.current = true; setAway(false); if (el) { el.scrollTop = el.scrollHeight; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, el.scrollTop); } };
+  const toTop = () => { const el = ref.current; anchored.current = true; if (el) { el.scrollTop = 0; programmatic.current = null; lastClientH.current = el.clientHeight; memory?.set(key.current, 0); measure(); } };
   useLayoutEffect(() => {
     const el = ref.current;
     if (seen.current !== resetKey) {

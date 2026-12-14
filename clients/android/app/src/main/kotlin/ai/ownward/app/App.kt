@@ -16,13 +16,24 @@ class App : Application() {
     val settings by lazy { Settings(this) }
     val updater by lazy { UpdateManager(this, settings) }
 
-    // 配置变了就重建，client 本身无状态
+    // 配置变了就关闭旧连接池并重建，严格单连接互斥
     @Volatile private var cached: Pair<ServerConfig, OwnwardClient>? = null
 
     fun client(config: ServerConfig): OwnwardClient {
         cached?.let { (c, client) -> if (c == config) return client }
-        val client = OwnwardClient(config.baseUrl, config.token)
-        cached = config to client
-        return client
+        synchronized(this) {
+            cached?.let { (c, client) -> if (c == config) return client }
+            cached?.second?.close()
+            val client = OwnwardClient(config.baseUrl, config.token)
+            cached = config to client
+            return client
+        }
+    }
+
+    fun clearCachedClient() {
+        synchronized(this) {
+            cached?.second?.close()
+            cached = null
+        }
     }
 }

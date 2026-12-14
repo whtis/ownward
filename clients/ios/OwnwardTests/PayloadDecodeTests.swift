@@ -91,6 +91,8 @@ struct PayloadDecodeTests {
 
     @Test func 一件事详情_任务卡与线程切片fromOrd() throws {
         let task = try Payload.decode("work_items_id", as: WorkItemDetailResponse.self)
+        #expect(task.item?.status == "exited")
+        #expect(task.item?.final == "契约快照预置回答")
         #expect(task.card?.id == "20261104-ctrt")
         #expect(task.card?.who.color == "#3a7bd5")
         let collab = try #require(task.collaboration)

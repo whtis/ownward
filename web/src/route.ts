@@ -26,8 +26,8 @@ export type Route = { tab: Tab; item: string | null; /** @deprecated 永远是 n
   field?: string | null; todayView?: "calendar" | null; date?: string | null; calendarView?: "week" | "month" | "list" | null;
   /** 今日页自动弹出的报告草稿标识（`<jobId>:<YYYY-MM-DD>`） */
   draft?: string | null;
-  /** 资料库子页签（仅 shares 时显式写入；缺省为 notes） */
-  libraryTab?: "notes" | "shares" | null;
+  /** 资料库子页签（shares / files 时显式写入；缺省为 notes） */
+  libraryTab?: "notes" | "shares" | "files" | null;
   /** 资料库 → 分享选中的分享 ID（/library?tab=shares&id=<id>） */
   shareId?: string | null };
 
@@ -70,10 +70,11 @@ export function parseRoute(search: string, pathname = "/"): Route {
         : rawItem;
   const turnRaw = q.get("turn");
   const turn = turnRaw !== null && /^\d{1,7}$/.test(turnRaw) ? Number(turnRaw) : null;
+  const isFiles = tab === "files";
   const isShares = tab === "shares" || (tab === "library" && q.get("sub") === "shares");
   const tabV: Tab = tab === "calendar"
     ? "today"
-    : (isShares || tab === "library")
+    : (isFiles || isShares || tab === "library")
       ? "notes"
       : isTab(tab)
         ? tab
@@ -92,7 +93,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
   }
   // path 是 vault 相对路径：去掉开头的 /、拒绝 .. 段（服务端还会再校验一遍，这里只是不把明显的坏值放进 signal）
   const pathRaw = (q.get("path") || "").trim().replace(/^\/+/, "");
-  const path = tabV === "notes" && !isShares && pathRaw && !pathRaw.split("/").includes("..") ? pathRaw.slice(0, 500) : null;
+  const path = tabV === "notes" && !isFiles && !isShares && pathRaw && !pathRaw.split("/").includes("..") ? pathRaw.slice(0, 500) : null;
   const shareIdRaw = (q.get("id") || "").trim();
   const shareId = tabV === "notes" && isShares && /^[A-Za-z0-9_-]{1,128}$/.test(shareIdRaw) ? shareIdRaw : null;
   const vetRaw = (q.get("vet") || "").trim();
@@ -106,7 +107,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
   const d = tabV === "work" && item ? drawerOf(q.get("drawer"), q.get("view")) : null;
   return {
     tab: tabV,
-    item: item && (tabV !== "today" || calendar) && !isShares ? item.slice(0, 200) : null,
+    item: item && (tabV !== "today" || calendar) && !isShares && !isFiles ? item.slice(0, 200) : null,
     view: null,
     drawer: d,
     // turn = 过程看的是哪一轮（段首消息在全量里的下标）；只有面板过程页开着时才有意义
@@ -115,6 +116,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
     vet,
     field,
     ...(draft ? { draft } : {}),
+    ...(isFiles ? { libraryTab: "files" as const } : {}),
     ...(isShares ? { libraryTab: "shares" as const, shareId } : {}),
     ...(calendar ? { todayView: "calendar" as const, date: /^\d{4}-\d{2}-\d{2}$/.test(q.get("date") || "") && !Number.isNaN(Date.parse(q.get("date")!)) && new Date(q.get("date")!).toISOString().slice(0, 10) === q.get("date") ? q.get("date") : null,
     calendarView: q.get("calendarView") === "month" ? "month" as const : q.get("calendarView") === "list" ? "list" as const : null } : {}),
@@ -123,6 +125,7 @@ export function parseRoute(search: string, pathname = "/"): Route {
 
 export function routeToSearch(r: Route): string {
   const q = new URLSearchParams();
+  if (r.tab === "notes" && r.libraryTab === "files") return "?tab=files";
   if (r.tab === "notes" && r.libraryTab === "shares") {
     q.set("tab", "shares");
     if (r.shareId) q.set("id", r.shareId);
@@ -144,7 +147,7 @@ export function routeToSearch(r: Route): string {
   return `?${q.toString()}`;
 }
 
-/** 规范化地址路径：资料库（notes / shares）固定使用 /library，其他 tab 回到 /（保留非资料库的特殊测试前缀如 /next/）。 */
+/** 规范化地址路径：资料库（notes / shares / files）固定使用 /library，其他 tab 回到 /（保留非资料库的特殊测试前缀如 /next/）。 */
 export function routeToPathname(r: Route, currentPathname = "/"): string {
   if (r.tab === "notes") return "/library";
   const norm = currentPathname.replace(/\/+$/, "") || "/";
@@ -188,7 +191,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
         : tabChanged
           ? null
           : cur.libraryTab ?? null;
-  const libTabChanged = (inferredLibTab === "shares") !== (cur.libraryTab === "shares");
+  const libTabChanged = (inferredLibTab ?? "notes") !== (cur.libraryTab ?? "notes");
   const reset = tabChanged || todayViewChanged;
   const item = next.item !== undefined ? next.item : reset || libTabChanged ? null : cur.item;
   const itemChanged = item !== cur.item;
@@ -208,7 +211,7 @@ export function mergeRoute(cur: Route, next: Partial<Route>): Route {
     date: keep("date", reset),
     calendarView: keep("calendarView", reset),
     draft: keep("draft", reset),
-    libraryTab: inferredLibTab === "shares" ? "shares" : null,
+    libraryTab: inferredLibTab === "notes" ? null : inferredLibTab,
     shareId: keep("shareId", tabChanged || libTabChanged),
   };
   // 过一遍 parse，保证 signal 里永远是规范化后的值（drawer 无 item 会被丢掉）

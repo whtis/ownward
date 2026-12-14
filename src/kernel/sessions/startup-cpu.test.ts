@@ -25,7 +25,7 @@ test("没事件的轮询不建投影器：runs.jsonl 坏了也不碰（以前每
 test("索引签名：快照已分桶时，没有桶的会话就是没有事件，不回落去全量过滤", () => {
   const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
   const s = new SessionRepository(root).reserve({ taskId: "old", providerId: "claude", cwd });
-  const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+  const service = new KernelSessionService(root, { roots: [root] });
   const events: any = new Proxy([], { get(target, key) { if (key === "filter") throw new Error("全量过滤了"); return Reflect.get(target, key); } });
   const snapshot: any = { journal: new RunnerEventJournal(root), events, commands: new Map(new RunnerCommandJournal(root).readStrict().map((c) => [c.commandId, c])), signature: "x", bySession: new Map() };
   expect(() => service.indexSignature(s.id, snapshot)).not.toThrow();

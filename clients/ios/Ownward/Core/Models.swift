@@ -133,6 +133,7 @@ struct StateSnapshot: Decodable, Sendable, Equatable {
     @Defaulted var dispatchDefaults: DispatchDefaults   // config dispatch.defaults（派任务预填，前端不硬编码）
     var timezone: String?                          // daemon 的 config.timezone：时间格式化按它，不按手机本地时区（老 daemon 不下发）
     var assistantName: String? = nil               // 主助手自定义称呼（老 daemon 不下发时回退 Ownward）
+    var hostName: String? = nil                    // 服务端主机名（新增设备未填别名时自动填充）
 }
 
 /// config dispatch.defaults = {dir, model, effort, permission, codex, provider}，字段全可缺
@@ -147,7 +148,7 @@ struct DispatchDefaults: Decodable, Sendable, Equatable {
 }
 extension DispatchDefaults: DefaultValue { static var defaultValue: DispatchDefaults { DispatchDefaults() } }
 
-/// POST /api/work、/api/cc/adopt、/api/task/adopt-terminal 的成功体：{ok, msg, task}。
+/// POST /api/work、/api/cc/adopt 的成功体：{ok, msg, task}。
 /// task 是完整 WorkTask，形状随服务端演进——只取 id，别整包强类型
 struct DispatchResult: Decodable, Sendable, Equatable {
     @Defaulted var ok: Bool
@@ -321,7 +322,6 @@ struct ActionItem: Decodable, Sendable, Equatable, Identifiable {
     @Defaulted var updatedAt: String
     var snoozedUntil: String?
     @Defaulted var ref: ActionRef
-    var stage: ActionStage?          // 预制草稿（Staged Actions）的摘要；正文另走 GET /api/actions/stage?id=
     @Defaulted var options: [String] = [] // 决策卡（外接扩展开的）的选项
 
     var kindLabel: String {
@@ -866,84 +866,7 @@ struct WorkThreadSlice: Decodable, Sendable, Equatable {
     @Defaulted var messages: [WorkThreadMsg]
 }
 
-/// 一段的产物（src/work-item.ts stageArtifacts）：只留人看得懂的字段。verdict 在 test 段是 {passed, failed}，在 review 段是 pass | changes
-struct StageArtifacts: Decodable, Sendable, Equatable {
-    var route: String?
-    var reason: String?
-    var plan: String?
-    var verify: [String] = []
-    var summary: String?
-    var files: [String] = []
-    var testVerdict: TestVerdict?
-    var reviewVerdict: String?
-    var noTests = false
-    var failures: [String] = []
-    var issues: [ReviewIssue] = []
-    var declined: [DeclinedIssue] = []
-
-    struct TestVerdict: Equatable, Sendable { var passed: Bool; var failed: [String] }
-    struct ReviewIssue: Equatable, Sendable, Hashable { var file: String; var problem: String; var fix: String }
-    struct DeclinedIssue: Equatable, Sendable, Hashable { var issue: String; var why: String }
-
-    init() {}
-    init(from decoder: Decoder) throws {
-        let o = (try? JSONValue(from: decoder)) ?? .object([:])
-        func str(_ v: JSONValue?) -> String? { v?.stringValue.flatMap { $0.isEmpty ? nil : $0 } }
-        func strs(_ v: JSONValue?) -> [String] { (v?.arrayValue ?? []).compactMap(\.stringValue) }
-        route = str(o["route"]); reason = str(o["reason"]); plan = str(o["plan"]); summary = str(o["summary"])
-        verify = strs(o["verify"]); files = strs(o["files"]); failures = strs(o["failures"])
-        noTests = o["noTests"]?.boolValue == true
-        switch o["verdict"] {
-        case .object(let v)?: testVerdict = TestVerdict(passed: v["passed"]?.boolValue == true, failed: strs(v["failed"]))
-        case .string(let v)?: reviewVerdict = v
-        default: break
-        }
-        issues = (o["issues"]?.arrayValue ?? []).map {
-            ReviewIssue(file: $0["file"]?.stringValue ?? "", problem: $0["problem"]?.stringValue ?? "", fix: $0["fix"]?.stringValue ?? "")
-        }
-        declined = (o["declined"]?.arrayValue ?? []).map { DeclinedIssue(issue: $0["issue"]?.stringValue ?? "", why: $0["why"]?.stringValue ?? "") }
-    }
-    var isEmpty: Bool { self == StageArtifacts() }
-}
-extension StageArtifacts: DefaultValue { static var defaultValue: StageArtifacts { StageArtifacts() } }
-
-struct PipelineRunView: Decodable, Sendable, Equatable {
-    @Defaulted var stage: String
-    @Defaulted var label: String
-    @Defaulted var n: Int
-    @Defaulted var model: String
-    @Defaulted var startedAt: String
-    @Defaulted var endedAt: String
-    @Defaulted var outcome: String       // done | failed | interrupted | unknown | cancelled
-    @Defaulted var note: String
-    @Defaulted var followUp: String
-    @Defaulted var summary: String
-    @Defaulted var artifacts: StageArtifacts
-}
-
-struct PipelineRelease: Decodable, Sendable, Equatable {
-    @Defaulted var reached: [String]
-    @Defaulted var missing: [String]
-    @Defaulted var released: Bool
-    @Defaulted var releasedWhen: [String]
-}
-extension PipelineRelease: DefaultValue { static var defaultValue: PipelineRelease { PipelineRelease() } }
-extension PipelineRelease { init() { _reached = Defaulted(wrappedValue: []); _missing = Defaulted(wrappedValue: []); _released = Defaulted(wrappedValue: false); _releasedWhen = Defaulted(wrappedValue: []) } }
-
-struct PipelineDetail: Decodable, Sendable, Equatable {
-    @Defaulted var status: String
-    @Defaulted var route: String         // answer | do | simple | code | ""
-    @Defaulted var note: String
-    @Defaulted var prUrl: String
-    @Defaulted var base: String
-    @Defaulted var integrated: Bool
-    @Defaulted var released: Bool
-    @Defaulted var release: PipelineRelease
-    @Defaulted var nodes: [WorkNode]
-    @Defaulted var runs: [PipelineRunView]
-}
-
-/// GET /api/work/items/:id 的 item（src/work-item.ts workItemView）：任务本身 + 最终答复 + 流水线
+/// GET /api/work/items/:id 的 item（src/work-item.ts workItemView）：任务本身 + 最终答复
 struct WorkItemDetail: Decodable, Sendable, Equatable {
     @Defaulted var id: String
     @Defaulted var title: String
@@ -955,7 +878,6 @@ struct WorkItemDetail: Decodable, Sendable, Equatable {
     @Defaulted var pending: Int
     @Defaulted var turn: String
     @Defaulted var final: String
-    var pipeline: PipelineDetail?
 }
 
 /// GET /api/work/items/:id（src/workbench.ts workItemDetail）：任务 / 线程有 item；as: / pr: 只有 card
@@ -1502,29 +1424,7 @@ struct AppRelease: Decodable, Sendable, Equatable {
     }
 }
 
-// MARK: - 今日（web today/ 同一批接口：/api/actions /api/attention /api/routines /api/goals /api/roles/stewards）
-
-/// Action.stage（src/actions.ts ActionStage）：status = queued | running | ready | failed | stale；kind = reply_draft | review_brief
-struct ActionStage: Decodable, Sendable, Equatable {
-    @Defaulted var status: String
-    @Defaulted var kind: String
-    var error: String?
-    var preview: String?
-    var outcome: String?
-}
-
-/// GET /api/actions/stage?id=（src/actions.ts StageArtifact；没有产物 404 {ok:false,msg}）
-struct StageArtifact: Decodable, Sendable, Equatable {
-    @Defaulted var actionId: String
-    @Defaulted var kind: String
-    @Defaulted var body: String
-    @Defaulted var caveats: [String]
-    @Defaulted var basis: [StageBasis]
-}
-struct StageBasis: Decodable, Sendable, Equatable {
-    @Defaulted var label: String
-    var at: String?
-}
+// MARK: - 今日（web today/ 同一批接口：/api/actions /api/attention /api/goals /api/roles/stewards）
 
 /// GET /api/goals（没有 goals.md 时 {week:"", goals:[]}）
 struct GoalsSummary: Decodable, Sendable, Equatable {
@@ -1612,7 +1512,7 @@ struct LarkMessage: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
-// MARK: - V4 角色主页 / Topic 编排辩论 / Vault 笔记库 / 三元组引擎 / Shift 排班
+// MARK: - V4 角色主页 / Vault 笔记库 / 三元组引擎 / Shift 排班
 
 struct RoleSessionItem: Decodable, Sendable, Equatable, Identifiable {
     var id: String
@@ -1695,46 +1595,6 @@ struct RoleDetailResponse: Decodable, Sendable, Equatable {
     @Defaulted var autoDecisions: [RoleAutoDecision]
 }
 
-struct DebateView: Decodable, Sendable, Equatable, Identifiable {
-    @Defaulted var id: String
-    @Defaulted var question: String
-    @Defaulted var verdict: String       // proceed | revise | hold
-    @Defaulted var criticEngine: String
-    @Defaulted var risks: [String]
-    @Defaulted var improvements: [String]
-    @Defaulted var finalPlan: String
-    @Defaulted var at: String
-}
-
-struct VerificationView: Decodable, Sendable, Equatable {
-    @Defaulted var taskId: String
-    @Defaulted var passed: Bool
-    @Defaulted var gitClean: Bool
-    @Defaulted var commitsAhead: Int
-    @Defaulted var changedFiles: Int
-    @Defaulted var notes: [String]
-    @Defaulted var verifiedAt: String
-}
-
-struct TopicView: Decodable, Sendable, Equatable, Identifiable {
-    @Defaulted var id: String
-    @Defaulted var title: String
-    @Defaulted var goal: String
-    @Defaulted var status: String        // open | verifying | blocked | done
-    @Defaulted var masterTaskId: String
-    var masterRoleId: String?
-    @Defaulted var workerTaskIds: [String]
-    var summary: String?
-    @Defaulted var debates: [DebateView]
-    @Defaulted var verifications: [VerificationView]
-    @Defaulted var updatedAt: String
-}
-
-struct TopicsResponse: Decodable, Sendable, Equatable {
-    @Defaulted var ok: Bool
-    @Defaulted var topics: [TopicView]
-}
-
 struct VaultNoteFile: Sendable, Equatable, Identifiable, Hashable {
     var path: String
     var name: String
@@ -1783,6 +1643,7 @@ struct VaultPrefsResponse: Decodable, Sendable, Equatable {
     @Defaulted var msg: String
     @Defaulted var recent: [VaultRecentRef]
     @Defaulted var pinned: [String]
+    @Defaulted var tabs: [String]
 }
 
 struct VaultSaveResponse: Decodable, Sendable, Equatable {

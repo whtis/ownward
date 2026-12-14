@@ -1,8 +1,6 @@
 // 「今日」（原收件箱）：口径与 web today/ 一致——只放非任务类的「需要你处理」，审批只走胶囊条与工作页。
-// 区块：会议条 → agent 状态（卡住 / 待收尾，点了按 Route 跳那件事）→ 方案论证 → 例行 → 行动卡（含预制草稿）→ 本周目标 → 项目健康。
-// 数据：web today/store.ts 同一批接口（/api/actions /api/attention /api/routines /api/goals /api/roles/stewards，
-// 会议单独走 /api/calendar/today，lark-cli 没配时要等超时，不能拖住主栏）；方案论证只有 /api/inbox 的 vets 有，只读它这一段
-// （approvals 不再读）。SSE `inbox` / `feed` 到了刷新；下拉刷新；页面开着每 60s 兜底。
+// 定时任务读 /api/shifts，待审草稿读 /api/report-drafts，PR 从工作列表提取。
+// 会议单独走 /api/calendar/today，lark-cli 没配时要等超时，不能拖住主栏。
 // 加载失败要和「空」分开：任一来源没拿到，页头不说「都处理完了」。
 import SwiftUI
 
@@ -118,24 +116,6 @@ final class TodayStore {
             Haptics.success()
             await refresh()
             return tr("已触发「\(s.name.isEmpty ? s.id : s.name)」", "Triggered “\(s.name.isEmpty ? s.id : s.name)”")
-        } catch {
-            Haptics.error()
-            return error.userMessage
-        }
-    }
-
-    func toggleShiftEnabled(_ s: ShiftJobItem) async -> String {
-        guard !busyShiftIds.contains(s.id) else { return "" }
-        busyShiftIds.insert(s.id)
-        defer { busyShiftIds.remove(s.id) }
-        let target = !s.enabled
-        do {
-            let r = try await client.setShiftEnabled(id: s.id, enabled: target)
-            if !r.ok { Haptics.error(); return r.msg.isEmpty ? tr("操作失败", "Action failed") : r.msg }
-            if let updated = r.shift, let idx = shifts.firstIndex(where: { $0.id == s.id }) { shifts[idx] = updated }
-            Haptics.selection()
-            await refresh()
-            return target ? tr("已恢复排班", "Shift resumed") : tr("已暂停排班", "Shift paused")
         } catch {
             Haptics.error()
             return error.userMessage
@@ -566,44 +546,6 @@ private struct GoalRow: View {
     }
 }
 
-private struct RoutineReportRow: View {
-    let entry: RoutineReportEntry
-    let timezone: String?
-    let onTap: () -> Void
-
-    var body: some View {
-        let it = entry.item
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let dotColor: Color = it.column == "running" ? OW.accent : (failedUnseen(it) ? OW.danger : OW.success)
-        let title = it.title.isEmpty ? it.id : it.title
-        let summary = it.conclusion.isEmpty ? itemStatus(it).text : it.conclusion
-        let who = whoName(it)
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    StatusDot(color: dotColor)
-                    Text(title).font(.owBodyS.weight(.medium)).foregroundStyle(OW.text).lineLimit(1)
-                    if entry.count > 1 {
-                        Text("×\(String(entry.count))")
-                            .font(.owLabelS).foregroundStyle(OW.accent)
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .background(OW.accent.opacity(0.14), in: Capsule())
-                    }
-                    Spacer(minLength: 4)
-                    Text(workTimeLabel(ms: it.lastAt, now: nowMs, timezone: timezone))
-                        .font(.owLabelS).foregroundStyle(OW.textDim)
-                }
-                Text((who.isEmpty ? "" : who + " · ") + summary)
-                    .font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(2)
-                    .padding(.leading, 14)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
 private func shiftScheduleLabel(_ s: ShiftJobItem) -> String {
     switch s.schedule.kind {
     case "every":
@@ -892,7 +834,7 @@ private struct HealthRow: View {
     }
 }
 
-/// 行动卡：kind · 来源 · 标题 · 理由（必须显示——误判会摧毁信任）；预制草稿在卡上折叠 / 展开，「发送」永远要人点（红线 4：不替人对外说话）
+/// 行动卡：kind · 来源 · 标题 · 理由（必须显示——误判会摧毁信任）
 private struct TodayActionCard: View {
     let action: ActionItem
     let client: OwnwardClient
@@ -902,38 +844,20 @@ private struct TodayActionCard: View {
     let onChanged: () -> Void
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var expanded = false
-    @State private var art: StageArtifact?
-    @State private var text = ""
-    @State private var loadError: String?
-    @State private var busy = false
 
     var body: some View {
         let a = action
-        let badge = stageBadge(a)
-        let preview = stagePreview(a)
         VStack(alignment: .leading, spacing: 4) {
-            // 头一行：种类 · 来源 · 草稿徽标 · 已暂缓。辅助功能字号下竖排（不裁字）；VoiceOver 合成一句读
+            // 头一行：种类 · 来源 · 已暂缓。辅助功能字号下竖排（不裁字）；VoiceOver 合成一句读
             AdaptiveStack(spacing: 6) {
                 Text(actionKindLabel[a.kind] ?? a.kind).font(.owLabelS).foregroundStyle(OW.accent)
                 Text(a.source).font(.owLabelS).foregroundStyle(OW.textDim)
-                if let badge {
-                    Text(badge.text).font(.owLabelS).foregroundStyle(tone(badge.tone))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(tone(badge.tone).opacity(0.12), in: Capsule())
-                }
                 Spacer(minLength: 0)
                 if a.state == "snoozed" { Text(tr("已暂缓", "Snoozed")).font(.owLabelS).foregroundStyle(OW.warn) }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityHint(badge?.title ?? "")
             Text(a.title).listBody()
             if !a.reason.isEmpty { Text(a.reason).caption() }
-            if let badge, !badge.toggle, !badge.title.isEmpty, badge.tone == "bad" { Text(badge.title).font(.owBodyS).foregroundStyle(OW.danger) }
-
-            if badge?.toggle == true {
-                stagePanel(preview: preview)
-            }
 
             // 操作：普通字号一行横滑；辅助功能字号竖排、每颗整行可点。触控目标一律 ≥ 44pt
             if typeSize.isAccessibilitySize {
@@ -960,106 +884,6 @@ private struct TodayActionCard: View {
             .accessibilityHint(tr("标为已处理，从今日移走", "Marks it handled and removes it from Today"))
         Button(tr("暂缓 2 小时", "Snooze 2 hours")) { Haptics.tap(); onState("snoozed") }.tapTarget()
         Button(tr("忽略", "Dismiss")) { Haptics.tap(); onState("dismissed") }.foregroundStyle(OW.textDim).tapTarget()
-    }
-
-    private func tone(_ t: String) -> Color {
-        switch t { case "accent": OW.accent; case "warn": OW.warn; case "bad": OW.danger; default: OW.textDim }
-    }
-
-    /// 草稿：收起态是一段预览（点开看全文、可改），展开态是可编辑全文 + 发送 / 复制；发送失败把服务端 msg 原样上浮条
-    @ViewBuilder
-    private func stagePanel(preview: String) -> some View {
-        let a = action
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                Haptics.tap()
-                withOWAnimation(.snappy) { expanded.toggle() }
-                if expanded && art == nil { Task { await load() } }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.owLabelS)
-                    Text(tr("草稿预览", "Draft preview")).font(.owLabelS)
-                    Spacer()
-                }
-                .foregroundStyle(OW.accent)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(expanded ? tr("收起草稿", "Hide draft") : tr("展开草稿", "Show draft"))
-
-            if !expanded {
-                if !preview.isEmpty { Text(preview).font(.owBodyS).foregroundStyle(OW.text).lineLimit(3) }
-            } else if let loadError {
-                Text(loadError).font(.owBodyS).foregroundStyle(OW.danger)
-            } else if let art {
-                let plan = stageSendPlan(a, artKind: art.kind)
-                if a.stage?.status == "stale" { Text(tr("草稿生成后又有新动态，核对后再用", "There's been new activity since the draft was written. Check it before using.")).font(.owBodyS).foregroundStyle(OW.warn) }
-                if !art.basis.isEmpty {
-                    Text(tr("基于：", "Based on: ") + art.basis.map { $0.label + ($0.at.map { " (\($0))" } ?? "") }.joined(separator: "；")).caption()
-                }
-                ForEach(art.caveats, id: \.self) { Text("· " + $0).font(.owBodyS).foregroundStyle(OW.warn) }
-                TextEditor(text: $text)
-                    .font(.owBodyS).frame(minHeight: 96)
-                    .scrollContentBackground(.hidden)
-                    .padding(6).background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s))
-                    .disabled(busy)
-                HStack(spacing: 14) {
-                    switch plan {
-                    case .copy:
-                        Button(tr("复制意见", "Copy comments")) { copy(art) }.disabled(busy)
-                    case .none(let why):
-                        Text(why).font(.owBodyS).foregroundStyle(OW.textDim)
-                    case .lark, .mail:
-                        Button(busy ? tr("发送中…", "Sending…") : (a.source == "gmail" ? tr("发送邮件回复", "Send email reply") : tr("发送回复", "Send reply"))) { send(art, plan: plan) }
-                            .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    Spacer()
-                }
-                .font(.owLabel).buttonStyle(.borderless)
-            } else {
-                ProgressView().controlSize(.small)
-            }
-        }
-        .padding(8)
-        .background(OW.bg.opacity(0.6), in: RoundedRectangle(cornerRadius: OWRadius.m))
-    }
-
-    private func load() async {
-        loadError = nil
-        do {
-            let r = try await client.actionStage(id: action.id)
-            art = r; text = r.body
-        } catch {
-            loadError = tr("草稿读取失败：", "Couldn't load the draft: ") + error.userMessage
-        }
-    }
-
-    private func send(_ art: StageArtifact, plan: StageSendPlan) {
-        guard !busy, let req = stageSendRequests(action, plan: plan, text: text, original: art.body) else { return }
-        busy = true
-        Haptics.action()
-        Task {
-            do {
-                let r = try await client.stageSend(req)
-                Haptics.success()
-                onToast(r.msg.isEmpty ? tr("已发送", "Sent") : r.msg)
-                expanded = false
-                onChanged()
-            } catch {
-                Haptics.error()
-                onToast(error.userMessage)
-            }
-            busy = false
-        }
-    }
-
-    private func copy(_ art: StageArtifact) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { onToast(tr("意见内容为空", "The comments are empty")); return }
-        UIPasteboard.general.string = t
-        Haptics.success()
-        onToast(tr("已复制 Review 意见", "Review comments copied"))
-        let id = action.id, outcome = stageOutcome(text, body: art.body)
-        Task { _ = try? await client.post("/api/actions/stage/feedback", ["id": .string(id), "outcome": .string(outcome)]) as OkMsg }
     }
 }
 

@@ -101,7 +101,7 @@ export default {
       tools: [
         {
           name: "oncall_triage_case",
-          kinds: ["org-main", "topic-master", "task"],
+          kinds: ["org-main", "task"],
           annotations: { readOnlyHint: false },
           description: "将线上工单或告警初筛请求（如网关 504、账单对账异常或前端登录报错）路由至匹配的服务角色，启动 safe 只读排查会话（或生成诊断方案）。",
           inputSchema: {

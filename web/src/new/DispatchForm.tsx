@@ -218,7 +218,7 @@ export function DispatchForm() {
             <label class="nx-field">{t("权限")}<select class="nx-select" value={perm} onChange={(e) => setPerm((e.target as HTMLSelectElement).value)}>
               <option value="">{t(full && d.permission !== "safe" ? "默认（全部放行）" : "默认（要审批）")}</option>{full && <option value="bypass">{t("全部放行（bypass）")}</option>}<option value="safe">{t("需要审批（safe）")}</option></select></label>
           </div>
-          <div class="nx-dim">{remote ? t("远程客户端仅支持后台运行（默认 worktree 隔离）") : t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起 Terminal 窗口")}</div>
+          <div class="nx-dim">{remote ? t("远程客户端仅支持后台运行（默认 worktree 隔离）") : t("后台任务默认 worktree 隔离；terminal 模式会在本机拉起终端窗口")}</div>
           {fail && <div class="nx-alert" data-kind="error" role="alert">{t("没派出去：{0}", fail)}</div>}
           <div class="nx-f-acts">
             <button type="button" class="nx-btn ghost" onClick={() => navigate({ item: null })}>{t("取消")}</button>

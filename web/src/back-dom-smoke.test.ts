@@ -5,16 +5,10 @@
 // ④ 桌面：今日 → 左轨「工作」→ 默认选中的那件事不是人点进来的（fresh）：‹ 不显示、Esc 不动；
 // ⑤ 手机宽度（390）：列表 → 一行 → Esc 回列表页；主助手卡 → 会话 → Esc 回那张卡。
 // 往 globalThis 装整套 DOM：verify.sh 按 *dom-smoke.test.ts 单独一个 bun 进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
 import type { AssistantState } from "./types.ts";
+import { useDomHarness } from "../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=assistant" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "PopStateEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
 const T1 = "20261104-ops1";
 const ST: AssistantState = { messages: [
   { id: "u1", role: "user", text: "把上面链接文档的内容写入到下面文档中", ts: "2026-11-04T08:15:00Z" },
@@ -26,51 +20,40 @@ const card = (id: string, column: string, o: Record<string, unknown> = {}) => ({
   id, kind: "task", title: `标题 ${id}`, who: { roleName: "业务运营", project: "ops" }, column, reason: "", pending: 0, nodes: [], conclusion: "", lastAt: Date.now() - 60_000, links: { sessionId: id }, seen: true, fresh: false, acts: [], ...o,
 });
 const ITEMS = [card(T1, "running"), card("b", "needs-you", { reason: "待批准", pending: 1, seen: false }), card("c", "running")];   // b 没看过才算「需要你」（§11.1 默认选中它）
-const reply = (url: string): unknown => {
-  if (url === "/api/assistant") return ST;
-  if (url === "/api/work/items") return { items: ITEMS, columns: { "needs-you": 1, running: 2, done: 0 }, generatedAt: "" };
-  if (url.startsWith("/api/work/items/")) { const id = decodeURIComponent(url.slice("/api/work/items/".length)); return { ok: true, id, card: ITEMS.find((x) => x.id === id) || null, item: null, threads: [] }; }
-  if (url.startsWith("/api/dev/messages")) return { messages: [{ role: "user", text: "写文档", ts: "2026-11-04T08:15:20Z" }], turn: "idle", control: "ownward", backend: "claude", queued: [], pending: [] };
-  if (url === "/api/dev/recent") return [];
-  if (url === "/api/roles") return { ok: true, roles: [] };
-  if (url === "/api/work/role-sessions") return { ok: true, items: [], nextCursor: null, total: 0, roles: [] };
-  if (url === "/api/sessions/archived") return { ok: true, archived: {} };   // 归档 truth 已确认：未归档栏才会把看板卡并进来
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** 等到 pred 为真（最多 ~3s）；每轮过一个 act，让 signal → 重画 → effect 走完 */
-const until = async (pred: () => unknown) => { for (let i = 0; i < 150 && !pred(); i++) await act(async () => { await sleep(20); }); expect(!!pred()).toBe(true); };
-const esc = async () => { await act(async () => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await sleep(10); }); };
-const click = async (sel: string) => { const el = document.querySelector(sel) as HTMLElement | null; expect({ sel, found: !!el }).toEqual({ sel, found: true }); await act(async () => { el!.click(); await sleep(10); }); };
-
 let root: HTMLElement;
 let R: typeof import("./router.ts");
+
+const { win, h, render, act, sleep, until, click, pressKey } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=assistant",
+  fetch: ({ path }) => {
+    if (path === "/api/assistant") return ST;
+    if (path === "/api/work/items") return { items: ITEMS, columns: { "needs-you": 1, running: 2, done: 0 }, generatedAt: "" };
+    if (path.startsWith("/api/work/items/")) { const id = decodeURIComponent(path.slice("/api/work/items/".length)); return { ok: true, id, card: ITEMS.find((x) => x.id === id) || null, item: null, threads: [] }; }
+    if (path.startsWith("/api/dev/messages")) return { messages: [{ role: "user", text: "写文档", ts: "2026-11-04T08:15:20Z" }], turn: "idle", control: "ownward", backend: "claude", queued: [], pending: [] };
+    if (path === "/api/dev/recent") return [];
+    if (path === "/api/roles") return { ok: true, roles: [] };
+    if (path === "/api/work/role-sessions") return { ok: true, items: [], nextCursor: null, total: 0, roles: [] };
+    if (path === "/api/sessions/archived") return { ok: true, archived: {} };
+    return { ok: true };
+  },
+  setup: async () => {
+    R = await import("./router.ts");
+    const { bindShortcuts } = await import("./shortcuts.ts");
+    const { escBack } = await import("./app.tsx");
+    bindShortcuts({ go: (tab) => R.navigate({ tab }), back: escBack, openNew: () => {}, openSearch: () => {} }, document);
+  },
+});
+const esc = () => pressKey("Escape", document.body);
+
 /** 像刷新 / 直接打开一样落到某个地址：history.state 清空、router 重来一遍，再挂工作页 */
 async function openAt(path: string) {
   if (root) render(null, root);
   history.replaceState(null, "", path);
   R.resetRouteForTests();
-  (await import("./state/work.ts")).setFilter({ mode: "inbox", query: "", role: "" });   // 上一个用例进过主助手，列表被切到「全部」
   const { WorkPage } = await import("./work/WorkPage.tsx");
   root = document.createElement("div"); document.body.appendChild(root);
   await act(async () => { render(h(WorkPage, {}), root); await sleep(20); });
 }
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.CSS = g.CSS; g.CSS = { escape: (s: string) => s.replace(/[^\w-]/g, (c) => `\\${c}`) };   // happy-dom 没有 CSS.escape（主助手定位某一块用）
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string) => new Response(JSON.stringify(reply(String(url).split("?")[0]!)), { status: 200 });
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  R = await import("./router.ts");
-  R.resetRouteForTests();
-  // Esc 走真实的快捷键绑定 → app.tsx escBack（同生产）
-  const { bindShortcuts } = await import("./shortcuts.ts");
-  const { escBack } = await import("./app.tsx");
-  bindShortcuts({ go: (tab) => R.navigate({ tab }), back: escBack, openNew: () => {}, openSearch: () => {} }, document);
-});
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 test("router：来处进 history.state；同一件事里开面板 depth +1；popstate 回放；replace 不动；goBack = history.go(-depth)", () => {
   const { navigate, route, whence, backPlace, goBack } = R;

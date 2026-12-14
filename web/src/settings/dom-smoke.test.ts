@@ -1,95 +1,79 @@
 // 设置页冒烟（happy-dom）：分节导航改地址；通用 · 语言切英文 → 写 localStorage ownward-lang 并上报 /api/ui/lang，然后才重载；
 // 皮肤卡点了写 ownward-skin-boot。verify.sh 在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=settings&item=general" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Image"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
-const reply = (url: string): unknown => {
-  if (url === "/api/skins") return [];
-  if (url === "/api/app/macos") return {
-    ok: true,
-    versionName: "9.9.0",
-    build: 202612991,
-    notes: "桌面版新特性",
-    downloadUrl: "https://github.com/whtis/ownward/releases/download/v9.9.0/Ownward-macOS-arm64.dmg",
-    releaseUrl: "https://github.com/whtis/ownward/releases/tag/v9.9.0",
-    sha256: "a".repeat(64),
-  };
-  if (url === "/api/ui/lang") return { ok: true, lang: "en" };
-  if (url === "/api/settings/schema") return { version: 2, nodes: {} };
-  if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: {}, override: {}, provenance: {} };
-  if (url === "/api/settings/operations/current") return { operation: null };
-  if (url === "/api/skills") return { ok: true, managedRoot: "~/.ownward/skills", roots: { ownward: "~/.ownward/skills", claude: "~/.claude/skills", codex: "~/.codex/skills", agents: "~/.agents/skills" }, skills: [], scannedAt: "2026-11-29T00:00:00Z" };
-  if (url === "/api/plugins") return {
-    ok: true,
-    pluginsRoot: "~/.ownward/plugins",
-    plugins: [{
-      id: "oncall-triage",
-      name: "线上工单初筛助手",
-      version: "1.0.0",
-      description: "线上只读工单初筛插件",
-      enabled: true,
-      state: "ready",
-      tools: ["oncall_triage_case"],
-      larkPrefixes: ["排查", "纠正"],
-      roles: ["owner-api-gateway"],
-      allowedCommands: ["ops-cli"],
-      hasSkill: true,
-      shiftsCount: 0,
-    }],
-  };
-  if (url === "/api/plugins/oncall-triage/toggle") return {
-    ok: true,
-    pluginsRoot: "~/.ownward/plugins",
-    plugins: [{
-      id: "oncall-triage",
-      name: "线上工单初筛助手",
-      version: "1.0.0",
-      description: "线上只读工单初筛插件",
-      enabled: false,
-      state: "disabled",
-      tools: [],
-      larkPrefixes: ["排查", "纠正"],
-      roles: ["owner-api-gateway"],
-      allowedCommands: ["ops-cli"],
-      hasSkill: true,
-      shiftsCount: 0,
-    }],
-  };
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const u = String(url).split("?")[0]!;
-    calls.push({ url: u, body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify(reply(u)), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, until, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=settings&item=general",
+  routes: {
+    "/api/skins": [],
+    "/api/app/macos": {
+      ok: true,
+      versionName: "9.9.0",
+      build: 202612991,
+      notes: "## Highlights\n\n- **Main chat live progress**: supports `/api/search` and [release notes](https://github.com/whtis/ownward/releases)\n- Security check: <img src=x onerror=alert(1)> [bad](javascript:alert(1))",
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v9.9.0/Ownward-macOS-arm64.dmg",
+      releaseUrl: "https://github.com/whtis/ownward/releases/tag/v9.9.0",
+      sha256: "a".repeat(64),
+    },
+    "/api/app/windows": {
+      ok: true,
+      versionName: "9.9.1",
+      build: 202612992,
+      notes: "- Windows desktop update check",
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v9.9.1/Ownward-Windows-x64-Setup.exe",
+      releaseUrl: "https://github.com/whtis/ownward/releases/tag/v9.9.1",
+      sha256: "b".repeat(64),
+    },
+    "/api/ui/lang": { ok: true, lang: "en" },
+    "/api/settings/schema": { version: 2, nodes: {} },
+    "/api/settings/effective": { schemaVersion: 2, sourceDigest: "d", effective: {}, override: {}, provenance: {} },
+    "/api/settings/operations/current": { operation: null },
+    "/api/skills": { ok: true, managedRoot: "~/.ownward/skills", roots: { ownward: "~/.ownward/skills", claude: "~/.claude/skills", codex: "~/.codex/skills", agents: "~/.agents/skills" }, skills: [], scannedAt: "2026-11-29T00:00:00Z" },
+    "/api/plugins": {
+      ok: true,
+      pluginsRoot: "~/.ownward/plugins",
+      plugins: [{
+        id: "oncall-triage",
+        name: "线上工单初筛助手",
+        version: "1.0.0",
+        description: "线上只读工单初筛插件",
+        enabled: true,
+        state: "ready",
+        tools: ["oncall_triage_case"],
+        larkPrefixes: ["排查", "纠正"],
+        roles: ["owner-api-gateway"],
+        allowedCommands: ["ops-cli"],
+        hasSkill: true,
+        shiftsCount: 0,
+      }],
+    },
+    "/api/plugins/oncall-triage/toggle": {
+      ok: true,
+      pluginsRoot: "~/.ownward/plugins",
+      plugins: [{
+        id: "oncall-triage",
+        name: "线上工单初筛助手",
+        version: "1.0.0",
+        description: "线上只读工单初筛插件",
+        enabled: false,
+        state: "disabled",
+        tools: [],
+        larkPrefixes: ["排查", "纠正"],
+        roles: ["owner-api-gateway"],
+        allowedCommands: ["ops-cli"],
+        hasSkill: true,
+        shiftsCount: 0,
+      }],
+    },
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
-
-// 分节是按需 chunk（SettingsPage.tsx BODY）：挂上以后等那一节真的出来，不按固定毫秒猜
-const until = async (pred: () => unknown) => { for (let i = 0; i < 150 && !pred(); i++) await act(async () => { await sleep(20); }); expect(!!pred()).toBe(true); };
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 
 test("通用 · 语言：切 English → localStorage ownward-lang=en、POST /api/ui/lang {lang:en}，上报回来才重载", async () => {
   const { SettingsPage } = await import("./SettingsPage.tsx");
   const lang = await import("./lang.ts");
   let reloaded = 0, langPostedBeforeReload = false;
-  lang.page.reload = () => { reloaded++; langPostedBeforeReload = calls.some((c) => c.url === "/api/ui/lang"); };
+  lang.page.reload = () => { reloaded++; langPostedBeforeReload = calls.some((c) => c.path === "/api/ui/lang"); };
   const root = await mount(h(SettingsPage, {}));
   await until(() => root.querySelector("#nx-set-lang"));
   expect(root.querySelector("#nx-set-title")?.textContent).toBe("通用");
@@ -98,7 +82,7 @@ test("通用 · 语言：切 English → localStorage ownward-lang=en、POST /ap
   calls.length = 0;
   await act(async () => { sel.value = "en"; sel.dispatchEvent(new Event("change", { bubbles: true })); await sleep(30); });
   expect(localStorage.getItem("ownward-lang")).toBe("en");
-  expect(calls.find((c) => c.url === "/api/ui/lang")?.body).toEqual({ lang: "en" });
+  expect(calls.find((c) => c.path === "/api/ui/lang")?.body).toEqual({ lang: "en" });
   expect(reloaded).toBe(1);
   expect(langPostedBeforeReload).toBe(true);
   render(null, root);
@@ -160,6 +144,18 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
   await until(() => root.querySelector('[data-update-status="available"]'));
   expect(root.querySelector('[data-update-status="available"]')?.textContent).toContain("v9.9.0");
   expect(root.querySelector('[data-act="install-update"]')?.textContent).toBe("下载安装包");
+  // 更新日志按安全 Markdown 渲染：支持标题/列表/加粗/行内代码/外链，转义原始 HTML 并拦截 javascript: 链接
+  const webNotes = root.querySelector(".nx-set-about-notes-md.nx-md")!;
+  expect(webNotes).not.toBeNull();
+  expect(webNotes.querySelector(".md-h2")?.textContent).toBe("Highlights");
+  expect(webNotes.querySelectorAll("ul > li").length).toBe(2);
+  expect(webNotes.querySelector("strong")?.textContent).toBe("Main chat live progress");
+  expect(webNotes.querySelector("code")?.textContent).toBe("/api/search");
+  expect(webNotes.querySelector('a[href="https://github.com/whtis/ownward/releases"]')?.textContent).toBe("release notes");
+  expect(webNotes.textContent).not.toContain("**");
+  expect(webNotes.textContent).not.toContain("`/api/search`");
+  expect(webNotes.querySelector("img, script")).toBeNull();
+  expect(webNotes.querySelector('a[href^="javascript:"]')).toBeNull();
   render(null, root);
 
   // 桌面壳模式：存在 __ownwardDesktop 时走原生桥接并响应 ownward:desktop-update 事件
@@ -183,7 +179,7 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
           available: {
             versionName: "4.5.0",
             build: 202612031,
-            notes: "桌面更新测试",
+            notes: "- **桌面更新测试**：新增 `own stage` 能力与 <script>alert(1)</script>",
             downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.5.0/Ownward-macOS-arm64.dmg",
             releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.5.0",
           },
@@ -191,6 +187,12 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
       }));
       await sleep(10);
     });
+    const deskNotes = deskRoot.querySelector(".nx-set-about-notes-md.nx-md")!;
+    expect(deskNotes).not.toBeNull();
+    expect(deskNotes.querySelector("ul > li strong")?.textContent).toBe("桌面更新测试");
+    expect(deskNotes.querySelector("code")?.textContent).toBe("own stage");
+    expect(deskNotes.querySelector("script")).toBeNull();
+    expect(deskNotes.textContent).not.toContain("**");
     const installBtn = deskRoot.querySelector('[data-act="install-update"]') as HTMLButtonElement;
     expect(installBtn?.textContent).toBe("立即更新");
     await act(async () => { installBtn.click(); await sleep(10); });
@@ -200,7 +202,7 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
     delete (window as any).__ownwardDesktop;
   }
 
-  // 远程桌面客户端模式：展示连接模式与切换入口、本机通知开关，页脚同时展示桌面端与远端主机版本
+  // 远程桌面客户端模式：展示连接模式与多设备列表切换入口、本机通知开关，页脚同时展示桌面端与远端主机版本
   const remotePosts: Array<{ action: string; payload?: Record<string, unknown> }> = [];
   (window as any).__ownwardDesktop = {
     isDesktop: true,
@@ -208,6 +210,12 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
     isRemote: true,
     serverLabel: "Mac Studio",
     serverOrigin: "https://mac-studio.tailnet.ts.net",
+    activeProfileId: "prof-a",
+    canConnectRemote: true,
+    profiles: [
+      { id: "prof-a", name: "Mac Studio", displayLabel: "Mac Studio", url: "https://mac-studio.tailnet.ts.net", hostDisplay: "mac-studio.tailnet.ts.net", hasToken: true, active: true },
+      { id: "prof-b", name: "MacBook Pro", displayLabel: "MacBook Pro", url: "https://mbp.tailnet.ts.net", hostDisplay: "mbp.tailnet.ts.net", hasToken: true, active: false },
+    ],
     localNotificationsEnabled: true,
     version: "4.8.0",
     build: 202612081,
@@ -222,6 +230,35 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
     await act(async () => { switchBtn.click(); await sleep(10); });
     expect(remotePosts.some((p) => p.action === "openConnectionSettings")).toBe(true);
 
+    // 多设备快速切换列表：展示本机与已保存远程设备，点选切换 / 编辑 / 切回本机均走桌面桥接且不泄露令牌
+    const devicesBox = remoteRoot.querySelector('[data-about-devices="true"]');
+    expect(devicesBox?.textContent).toContain("Mac Studio");
+    expect(devicesBox?.textContent).toContain("MacBook Pro");
+    expect(remoteRoot.querySelector('[data-device-id="prof-a"]')?.getAttribute("data-active")).toBe("true");
+    expect(remoteRoot.querySelector('[data-device-id="prof-b"]')?.getAttribute("data-active")).toBeNull();
+
+    const switchToB = remoteRoot.querySelector('[data-act="switch-device"][data-profile-id="prof-b"]') as HTMLButtonElement;
+    expect(switchToB).toBeTruthy();
+    await act(async () => { switchToB.click(); await sleep(10); });
+    expect(remotePosts.some((p) => p.action === "switchToProfile" && p.payload?.profileId === "prof-b")).toBe(true);
+
+    // 原生回推状态后解除切换中状态，支持继续编辑或切回本机
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("ownward:desktop-update", { detail: { ...(window as any).__ownwardDesktop } }));
+      await sleep(10);
+    });
+    const editB = remoteRoot.querySelector('[data-act="edit-device"][data-profile-id="prof-b"]') as HTMLButtonElement;
+    await act(async () => { editB.click(); await sleep(10); });
+    expect(remotePosts.some((p) => p.action === "openConnectionSettings" && p.payload?.mode === "edit" && p.payload?.profileId === "prof-b")).toBe(true);
+
+    const switchLocal = remoteRoot.querySelector('[data-act="switch-device-local"]') as HTMLButtonElement;
+    await act(async () => { switchLocal.click(); await sleep(10); });
+    expect(remotePosts.some((p) => p.action === "switchToLocal")).toBe(true);
+
+    const addBtn = remoteRoot.querySelector('[data-act="add-device"]') as HTMLButtonElement;
+    await act(async () => { addBtn.click(); await sleep(10); });
+    expect(remotePosts.some((p) => p.action === "openConnectionSettings" && p.payload?.mode === "add")).toBe(true);
+
     const notifyBox = remoteRoot.querySelector('[data-pref="localNotificationsEnabled"]') as HTMLInputElement;
     expect(notifyBox?.checked).toBe(true);
     await act(async () => {
@@ -233,6 +270,48 @@ test("通用 · 关于与更新：浏览器模式拉取 /api/app/macos 展示新
     expect(remoteRoot.querySelector(".nx-set-footer")?.textContent).toContain("v4.8.0");
     expect(remoteRoot.querySelector(".nx-set-footer")?.textContent).toContain("v4.8.2");
     render(null, remoteRoot);
+  } finally {
+    delete (window as any).__ownwardDesktop;
+  }
+
+  // Windows 浏览器模式：服务端 platform=win32 时走 /api/app/windows?remote=1 并展示 Windows 更新文案（不出现 DMG）
+  daemonState.value = { version: "4.9.0", build: "dev", platform: "win32" } as any;
+  const winRoot = await mount(h(SettingsPage, {}));
+  await until(() => winRoot.querySelector("#nx-set-about"));
+  expect(winRoot.querySelector("#nx-set-about")?.textContent).toContain("检查最新 Windows 桌面版本");
+  const winCheck = winRoot.querySelector('[data-act="check-update"]') as HTMLButtonElement;
+  await act(async () => { winCheck.click(); await sleep(30); });
+  await until(() => winRoot.querySelector('[data-update-status="available"]'));
+  expect(winRoot.querySelector('[data-update-status="available"]')?.textContent).toContain("v9.9.1");
+  expect(winRoot.querySelector("#nx-set-about")?.textContent).toContain("Windows 桌面安装包");
+  expect(winRoot.querySelector("#nx-set-about")?.textContent).not.toContain("桌面 DMG");
+  render(null, winRoot);
+
+  // Windows 桌面壳模式：快捷键修饰符切换为 Ctrl+ / Ctrl+Shift+，且就绪提示引导按安装向导而非拖入「应用程序」
+  const { modKey } = await import("../desktop-bridge.ts");
+  expect(modKey("K")).toBe("⌘K");
+  expect(modKey(1, true)).toBe("⌘⇧1");
+  (window as any).__ownwardDesktop = { isDesktop: true, platform: "windows", version: "4.9.0", build: 202612142, post: () => {} };
+  try {
+    expect(modKey("K")).toBe("Ctrl+K");
+    expect(modKey(1, true)).toBe("Ctrl+Shift+1");
+    const winDeskRoot = await mount(h(SettingsPage, {}));
+    await until(() => winDeskRoot.querySelector("#nx-set-about"));
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("ownward:desktop-update", {
+        detail: {
+          isDesktop: true,
+          platform: "windows",
+          phase: "ready",
+          autoSwapReady: false,
+          available: { versionName: "4.9.0", build: 202612143, downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64-Setup.exe" },
+        },
+      }));
+      await sleep(10);
+    });
+    expect(winDeskRoot.querySelector("#nx-set-about")?.textContent).toContain("按安装向导完成更新后重启");
+    expect(winDeskRoot.querySelector("#nx-set-about")?.textContent).not.toContain("拖入「应用程序」");
+    render(null, winDeskRoot);
   } finally {
     delete (window as any).__ownwardDesktop;
   }

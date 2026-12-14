@@ -203,6 +203,7 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
     var uploadScope by remember(target) { mutableStateOf<String?>(null) }
     var pendingUploads by remember(target) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
     var uploadingCount by remember(target) { mutableStateOf(0) }
+    var newEngine by remember(target) { mutableStateOf<ActiveEngineSpec?>(null) }
     var sending by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -282,9 +283,9 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
         scope.launch {
             try {
                 val r: AssistantResult = if (isAssistant) {
-                    client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), images = imgs, uploadScope = sc)
+                    client.assistantSend(text, "m-" + java.util.UUID.randomUUID(), engine = newEngine, images = imgs, uploadScope = sc)
                 } else {
-                    client.assistantDispatchRole(roleId, text, images = imgs, uploadScope = sc)
+                    client.assistantDispatchRole(roleId, text, engine = newEngine, images = imgs, uploadScope = sc)
                 }
                 if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没发出去", "Not sent") })
                 else {
@@ -292,6 +293,7 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
                     pendingImages = emptyList()
                     pendingUploads = emptyList()
                     uploadScope = null
+                    newEngine = null
                     onSent(newCardId(target, r))
                 }
             } catch (e: Exception) {
@@ -312,21 +314,29 @@ fun DraftScreen(client: OwnwardClient, target: String, name: String, sub: String
             )
         },
         bottomBar = {
-            OwnwardComposer(
-                input = input,
-                onInput = { input = it },
-                pendingImages = pendingImages,
-                onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
-                onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                canSend = !sending,
-                busy = sending,
-                placeholder = if (isAssistant) tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing") else tr("交给 $name 的事", "Something for $name"),
-                onSend = ::send,
-                pendingUploads = pendingUploads,
-                uploadingCount = uploadingCount,
-                onRemoveUpload = ::removeUpload,
-                onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-            )
+            Column(Modifier.glassBar()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DraftEnginePicker(client, newEngine) { newEngine = it }
+                }
+                OwnwardComposer(
+                    input = input,
+                    onInput = { input = it },
+                    pendingImages = pendingImages,
+                    onRemoveImage = { uri -> pendingImages = pendingImages.filterNot { it.first == uri } },
+                    onPickImages = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    canSend = !sending,
+                    busy = sending,
+                    placeholder = if (isAssistant) tr("跟 Ownward 说要办的事", "Tell Ownward what needs doing") else tr("交给 $name 的事", "Something for $name"),
+                    onSend = ::send,
+                    pendingUploads = pendingUploads,
+                    uploadingCount = uploadingCount,
+                    onRemoveUpload = ::removeUpload,
+                    onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+                )
+            }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -383,7 +393,6 @@ fun AssistantScreen(
     var st by remember { mutableStateOf<AssistantState?>(null) }
     var work by remember { mutableStateOf<List<WorkItem>>(emptyList()) }
     var archivedSessionMap by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    var topics by remember { mutableStateOf<List<ai.ownward.app.data.TopicView>>(emptyList()) }
     var assistantName by remember { mutableStateOf("Ownward") }
     var newEngine by rememberSaveable { mutableStateOf<ActiveEngineSpec?>(null) }
     var replyEngines by rememberSaveable { mutableStateOf(mapOf<String, ActiveEngineSpec>()) }
@@ -526,7 +535,6 @@ fun AssistantScreen(
         coroutineScope {
             val asJob = async { runCatching { client.assistant() } }
             val wJob = async { runCatching { client.workItems() } }
-            val tpJob = async { runCatching { client.topics() } }
             val stJob = async { runCatching { client.state() } }
             val arJob = async { runCatching { client.archivedSessions() } }
 
@@ -541,7 +549,6 @@ fun AssistantScreen(
                 },
             )
             wJob.await().getOrNull()?.items?.let { next -> if (next != work) work = next }
-            tpJob.await().getOrNull()?.topics?.let { next -> if (next != topics) topics = next }
             stJob.await().getOrNull()?.assistantName?.trim()?.takeIf { it.isNotEmpty() }?.let { next ->
                 if (next != assistantName) assistantName = next
             }
@@ -552,9 +559,8 @@ fun AssistantScreen(
     }
     Poller(key = "assistant") {
         refresh()
-        val activeTopic = topics.any { it.status == "open" || it.status == "verifying" }
         val hasLiveCtrl = visibleTurnControls(st).isNotEmpty()
-        if (st?.busy?.isNotEmpty() == true || st?.activity?.any { it.state == "running" } == true || hasLiveCtrl || activeTopic) 1500L else 10_000L
+        if (st?.busy?.isNotEmpty() == true || st?.activity?.any { it.state == "running" } == true || hasLiveCtrl) 1500L else 10_000L
     }
 
     val lookup = remember(work) { workTaskLookup(work) }
@@ -633,18 +639,6 @@ fun AssistantScreen(
         orderFilter = nextFilter
         lockedActiveOrder = emptyList()
         lockedSettledOrder = emptyList()
-    }
-    val threadDispatchedIds = remember(threads) {
-        threads.associate { g -> g.key to g.items.mapNotNull { it.dispatch?.taskId?.takeIf(String::isNotEmpty) }.toSet() }
-    }
-    val matchedTopicIds = remember(threads, topics, threadDispatchedIds) {
-        threads.flatMap { g ->
-            val ids = threadDispatchedIds[g.key].orEmpty()
-            topics.filter { it.masterTaskId in ids }.map { it.id }
-        }.toSet()
-    }
-    val orphanTopics = remember(topics, matchedTopicIds) {
-        topics.filter { it.status != "done" && it.id !in matchedTopicIds }
     }
     val focusInSettled = !focusKey.isNullOrEmpty() && bento.settled.any { it.key == focusKey }
     val continuingInSettled = !continuingKey.isNullOrEmpty() && bento.settled.any { it.key == continuingKey }
@@ -1021,8 +1015,6 @@ fun AssistantScreen(
             if (s != null) {
                 items(bento.active.size, key = { "a-" + bento.active[it].key }) { i ->
                     val g = bento.active[i]
-                    val ids = threadDispatchedIds[g.key].orEmpty()
-                    val blockTopics = topics.filter { it.masterTaskId in ids }
                     AsCardShell(
                         client = client,
                         g = g, st = s, lookup = lookup, work = work,
@@ -1031,7 +1023,6 @@ fun AssistantScreen(
                         continuing = g.key == continuingKey,
                         unreadIds = unreadBoardIds(g),
                         consults = consults.byThread[g.key].orEmpty(),
-                        topics = blockTopics,
                         replyInput = replyInput,
                         onReplyInput = { replyInput = it },
                         replyAttachments = replyAttachments[g.key] ?: AssistantDraftAttachments(),
@@ -1121,8 +1112,6 @@ fun AssistantScreen(
                 if (settledVisible) {
                     items(bento.settled.size, key = { "s-" + bento.settled[it].key }) { i ->
                         val g = bento.settled[i]
-                        val ids = threadDispatchedIds[g.key].orEmpty()
-                        val blockTopics = topics.filter { it.masterTaskId in ids }
                         AsCardShell(
                             client = client,
                             g = g, st = s, lookup = lookup, work = work,
@@ -1131,7 +1120,6 @@ fun AssistantScreen(
                             continuing = g.key == continuingKey,
                             unreadIds = unreadBoardIds(g),
                             consults = consults.byThread[g.key].orEmpty(),
-                            topics = blockTopics,
                             replyInput = replyInput,
                             onReplyInput = { replyInput = it },
                             replyAttachments = replyAttachments[g.key] ?: AssistantDraftAttachments(),
@@ -1173,13 +1161,6 @@ fun AssistantScreen(
             if (st != null && consults.other.isNotEmpty()) {
                 item(key = "consult-other") {
                     Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) { ConsultCard(consults.other, other = true) }
-                }
-            }
-            if (st != null && orphanTopics.isNotEmpty()) {
-                items(orphanTopics.size, key = { "tp-" + orphanTopics[it].id }) { idx ->
-                    Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        TopicCard(orphanTopics[idx], work, onOpenTask)
-                    }
                 }
             }
         }
@@ -1601,7 +1582,6 @@ private fun AsCardShell(
     continuing: Boolean,
     unreadIds: List<String>,
     consults: List<AssistantActivity>,
-    topics: List<ai.ownward.app.data.TopicView>,
     replyInput: String,
     onReplyInput: (String) -> Unit,
     replyAttachments: AssistantDraftAttachments,
@@ -1697,7 +1677,7 @@ private fun AsCardShell(
                     if (latestDispatch == null && shiftTaskId.isNotEmpty()) {
                         TextButton(onClick = { onOpenTask(shiftTaskId) }) { Text(tr("打开会话", "Open session"), style = MaterialTheme.typography.labelSmall) }
                     }
-                    if (g.user != null) {
+                    if (canContinueThread(g)) {
                         TextButton(onClick = onStartContinue) { Text(tr("接着说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
                     }
                     TextButton(onClick = { onToggleExpand(false) }) { Text(tr("展开", "Expand"), style = MaterialTheme.typography.labelSmall) }
@@ -1735,7 +1715,6 @@ private fun AsCardShell(
                 Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             }
             if (consults.isNotEmpty()) ConsultCard(consults)
-            topics.forEach { tp -> TopicCard(tp, work, onOpenTask) }
             turns.forEachIndexed { idx, turn ->
                 if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ownwardColors.OutlineFaint))
                 val u = turn.user
@@ -1858,7 +1837,7 @@ private fun AsCardShell(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (g.user != null && !continuing) {
+                if (canContinueThread(g) && !continuing) {
                     TextButton(onClick = onStartContinue) { Text(tr("接着这件事说", "Follow up"), style = MaterialTheme.typography.labelSmall) }
                 }
                 if (shiftTaskId.isNotEmpty()) {

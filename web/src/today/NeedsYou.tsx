@@ -132,7 +132,7 @@ export function NeedsYou({ summary, loading, error, boardError, initialLimit }: 
         : c.kind === "pr" ? <PrCard key={c.key} it={c.item} />
         : c.kind === "item" ? <ItemCard key={c.key} c={c} />
         : <ActionCard key={c.key} a={c.a} glyph={cardGlyph(c)} multi={multi} picked={live.has(c.a.id)} onPick={(on) => pick(c.a.id, on)} />)}
-      {limited && !multi && <button type="button" class="nx-btn sm ghost nx-ab-expand-needs" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起其余事项") : t("展开其余 {0} 项", cards.length - initialLimit!)}</button>}
+      {limited && !multi && <button type="button" class="nx-btn sm ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? t("收起其余事项") : t("展开其余 {0} 项", cards.length - initialLimit!)}</button>}
       {!loading && <Fold id="pr" label="PR" n={prs.length}>{prs.map((it) => <PrCard key={it.id} it={it} quiet />)}</Fold>}
       {!loading && (
         <Fold id="older" label="更早的行动项" n={older.length} tools={<>

@@ -6,13 +6,15 @@
 import { signal } from "@preact/signals";
 import { getJSON, type ApiError } from "../api.ts";
 import type { DevMessages } from "../types.ts";
+import { registerDecisionSessionSync } from "./decisions.ts";
+import { session, type SessionState } from "./session-signal.ts";
+
+export { session, type SessionState };
 
 export const MSG_PAGE = 1000;
 export const SEG_PAGE = 60;
 const SESSION_CACHE_LIMIT = 12;
 
-export type SessionState = { id: string; dev: DevMessages | null; error: string; loadedAt: number };
-export const session = signal<SessionState | null>(null);
 /** 主对话铺最后几段（「显示更早」每次加一页）；换会话归位 */
 export const segLimit = signal(SEG_PAGE);
 
@@ -24,15 +26,37 @@ function cacheSession(id: string, entry: CachedSession) {
   while (sessionCache.size > SESSION_CACHE_LIMIT) sessionCache.delete(sessionCache.keys().next().value!);
 }
 
+export type SessionOverlay = {
+  apply: (id: string, dev: DevMessages) => DevMessages;
+  fast: (id: string, now: number) => boolean;
+  onSwitch: (id: string) => void;
+};
+
 let curId = "", tail = MSG_PAGE, lastSig = "", timer: ReturnType<typeof setTimeout> | undefined, inflight = false, stash: DevMessages | null = null;
-let inFlightCtrl: AbortController | null = null, pollSeq = 0;
-let composing = false;
+let rawDev: DevMessages | null = null, inFlightCtrl: AbortController | null = null, pollSeq = 0, composing = false;
+let overlay: SessionOverlay | null = null;
+
+const withOverlay = (id: string, d: DevMessages | null) => (d && overlay ? overlay.apply(id, d) : d);
+
+export const sessionCtl = {
+  setOverlay(next: SessionOverlay | null) { overlay = next; },
+  raw: (id: string) => (id === curId ? rawDev : null),
+  reapply(id: string) {
+    if (id !== curId) return;
+    if (rawDev) session.value = { id, dev: withOverlay(id, rawDev), error: "", loadedAt: Date.now() };
+    if (!inflight) schedule();
+  },
+};
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("compositionstart", () => { composing = true; }, true);
   document.addEventListener("compositionend", () => {
     composing = false;
-    if (stash && curId) { const d = stash; stash = null; session.value = { id: curId, dev: d, error: "", loadedAt: Date.now() }; }
+    if (stash && curId) {
+      const d = stash; stash = null; rawDev = d;
+      session.value = { id: curId, dev: withOverlay(curId, d), error: "", loadedAt: Date.now() };
+      schedule();
+    }
   }, true);
 }
 
@@ -45,11 +69,9 @@ export function hasActiveDeliveryReceipt(dev: DevMessages | null | undefined): b
 function schedule() {
   clearTimeout(timer);
   if (!curId) return;
-  const dev = session.value?.dev, running = dev?.turn === "running";
-  // 有一条还没判完的审批（decisionId 还是空的）或交付流水线正在执行：每 2s 跟一次，及时刷新终态
-  const judging = (dev?.pending || []).some((p) => !p.decisionId);
-  const delivering = hasActiveDeliveryReceipt(dev);
-  timer = setTimeout(() => void poll(false), running || judging || delivering ? 2_000 : (typeof document !== "undefined" && document.hidden) ? 30_000 : 10_000);
+  const dev = session.value?.dev;
+  const fast = dev?.turn === "running" || (dev?.pending || []).some((p) => !p.decisionId) || hasActiveDeliveryReceipt(dev) || !!overlay?.fast(curId, Date.now());
+  timer = setTimeout(() => void poll(false), fast ? 2_000 : (typeof document !== "undefined" && document.hidden) ? 30_000 : 10_000);
 }
 
 async function poll(force: boolean) {
@@ -68,17 +90,15 @@ async function poll(force: boolean) {
   try {
     const dev = await getJSON<DevMessages>(`/api/dev/messages?id=${encodeURIComponent(id)}&tail=${tail}`, ctrl ? { signal: ctrl.signal } : {});
     if (mine !== pollSeq || id !== curId) return;
-    const sig = JSON.stringify(dev);
-    const now = Date.now();
+    const sig = JSON.stringify(dev), now = Date.now();
+    rawDev = dev;
     cacheSession(id, { dev, sig, loadedAt: now });
-    if (!force && sig === lastSig && !session.value?.error) return;
-    if (sig === lastSig && session.value?.id === id && session.value.dev && !session.value.error) return;
+    if (sig === lastSig && !session.value?.error && (!force || (session.value?.id === id && session.value.dev))) return;
     lastSig = sig;
     if (composing) { stash = dev; return; }
-    session.value = { id, dev, error: "", loadedAt: now };
+    session.value = { id, dev: withOverlay(id, dev), error: "", loadedAt: now };
   } catch (e) {
     if (mine !== pollSeq || id !== curId || (e as ApiError)?.kind === "aborted") return;
-    // 拉不到但手里已经有这个会话：别把整页换成错误，挂一句「下面是上一次拿到的内容」
     const prev = session.value?.id === id ? session.value.dev : null;
     session.value = { id, dev: prev, error: (e as ApiError).message || "会话详情暂时无法载入", loadedAt: session.value?.loadedAt || 0 };
   } finally {
@@ -93,25 +113,24 @@ async function poll(force: boolean) {
 /** 换会话（"" = 不看任何会话，停轮询）。同一个会话重复调用不重置 */
 export function watchSession(id: string) {
   if (id === curId) return;
-  curId = id; tail = MSG_PAGE; stash = null; segLimit.value = SEG_PAGE;
+  curId = id; tail = MSG_PAGE; stash = null; segLimit.value = SEG_PAGE; composing = false;
+  overlay?.onSwitch(id);
   clearTimeout(timer);
   inFlightCtrl?.abort();
   inFlightCtrl = null;
   inflight = false;
   ++pollSeq;
   const cached = id ? sessionCache.get(id) : undefined;
+  rawDev = cached?.dev ?? null;
   lastSig = cached?.sig || "";
-  session.value = id ? { id, dev: cached?.dev ?? null, error: "", loadedAt: cached?.loadedAt ?? 0 } : null;
+  session.value = id ? { id, dev: withOverlay(id, rawDev), error: "", loadedAt: cached?.loadedAt ?? 0 } : null;
   if (id) void poll(true);
 }
 
 /** 自己刚做完一个动作（发送 / 撤回 / 中断 / 接管 / 作答），或 SSE decision 说这个会话的审批变了：立刻拉一次，不等下一轮 */
-export function refreshSession() { if (curId) void poll(true); }
+export function refreshSession(force = true) { if (curId) void poll(force); }
 
-/** SSE work 到达时，若当前会话有正在进行的交付回执，立刻拉取最新终态 */
-export function refreshSessionIfDelivering() {
-  if (curId && hasActiveDeliveryReceipt(session.peek()?.dev)) void poll(true);
-}
+registerDecisionSessionSync(() => refreshSession());
 
 /** 主对话往前翻：先铺手里已有但没铺的段，不够了再向服务端多要一页消息 */
 export function showEarlier(totalSegs: number) {

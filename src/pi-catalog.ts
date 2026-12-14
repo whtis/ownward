@@ -5,6 +5,8 @@
 import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
+import { killProcessByTimeout } from "./process-tree.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 
 /** pi 的思考档位（`pi --help`：off, minimal, low, medium, high, xhigh, max） */
 export const PI_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -132,13 +134,14 @@ export function probePiCatalog(
     let catalog: PiCatalog;
     try {
       if (!command.length || !command[0]) throw new Error("命令为空");
-      const proc = Bun.spawn([...command, "--list-models"], {
-        env: options.env ?? process.env,
+      const spawnEnv = options.env ?? process.env;
+      const proc = Bun.spawn(resolveSpawnCommand([...command, "--list-models"], { env: spawnEnv }), {
+        env: spawnEnv,
         stdout: "pipe",
         stderr: "pipe",
         stdin: "ignore",
       });
-      const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, PROBE_TIMEOUT_MS);
+      const timer = setTimeout(() => { killProcessByTimeout(proc); }, PROBE_TIMEOUT_MS);
       const [stdout, stderr, code] = await Promise.all([
         new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
         new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
@@ -163,7 +166,6 @@ export function resetPiCatalogCache(): void {
   cache = undefined;
   inflight.clear();
 }
-export const resetPiCatalogForTest = resetPiCatalogCache;
 
 export function currentPiModel(slug: string | undefined, catalog: PiCatalog = currentPiCatalog()): PiModelEntry | undefined {
   if (!slug) return undefined;

@@ -109,12 +109,6 @@ export function commitStageDir(stageDir: string, outdir: string, opts: CommitDis
   return nextFiles;
 }
 
-/** 打包期依赖是否齐全（preact / @preact/signals 来自 devDependencies）。缺了只报错，不在这里装——
- *  release 路径里跑 bun install 会改生产检出的 node_modules、跑生命周期脚本、要联网，且不在事务里。 */
-export function missingBuildDeps(modulesRoot: string): string[] {
-  return ["preact", "@preact/signals"].filter((m) => !existsSync(join(modulesRoot, ...m.split("/"), "package.json")));
-}
-
 /** root 下 web/ 构建到 outdir（默认 root/web/dist）。失败抛错，带上打包器输出。
  *  异步 spawn + 超时：daemon（applyEvolve）里调用，同步 spawn 会把整个事件循环卡到构建结束。 */
 export async function buildWeb(root: string, outdir = join(root, "web", "dist"), opts: { timeoutMs?: number; bunPath?: string } & CommitDistOpts = {}): Promise<string[]> {

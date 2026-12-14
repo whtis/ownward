@@ -1,6 +1,6 @@
 // 搬自 web/provider-catalog.test.ts 的两张用例表（旧的在真 Chrome 里求值 app.js，这里直接调纯函数）——两边期望值逐字一致
 import { describe, expect, test } from "bun:test";
-import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, knownDefaultEffort, modelDisplayName, providerEfforts, providerForModel } from "./catalog.ts";
+import { applyCatalog, BUILTIN, capOf, defaultEffort, defaultProvider, dialogChoice, knownDefaultEffort, modelDisplayName, providerEfforts, providerForModel, resolveDraftEngineDefault } from "./catalog.ts";
 
 describe("provider catalog（web/provider-catalog.test.ts）", () => {
   test("BUILTIN 不写死模型列表；model→provider 反查与服务端目录整体替换（含 pi 与空列表容错）", () => {
@@ -140,5 +140,45 @@ describe("provider catalog（web/provider-catalog.test.ts）", () => {
     expect(defaultProvider(c, { provider: "codebuddy", model: "opus" })).toBe("codebuddy");
     expect(defaultProvider(c, { codex: true })).toBe("codex");
     expect(defaultProvider(c, {})).toBe("claude");
+  });
+
+  test("resolveDraftEngineDefault 按 activeEngine > role > dispatchDefaults > 兜底顺序解析默认引擎", () => {
+    const c = applyCatalog({
+      claude: { label: "Claude Code", models: ["opus", "sonnet"], efforts: ["low", "medium", "high"] },
+      codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high"], defaultEffort: "low" }] },
+      agy: { label: "Antigravity", models: ["gemini-4-carbon"], efforts: ["low", "medium", "high"] },
+    })!;
+    // 1. 全局 activeEngine 优先覆盖角色和 dispatchDefaults
+    expect(resolveDraftEngineDefault({
+      activeEngine: { provider: "agy", model: "gemini-4-carbon", effort: "high" },
+      role: { engine: "codex", model: "gpt-5.6-sol", effort: "low" },
+      dispatchDefaults: { provider: "claude", model: "opus", effort: "medium" },
+    }, c)).toEqual({ provider: "agy", model: "gemini-4-carbon", effort: "high" });
+    // 2. 全局自动（空 provider）时回显角色自身默认配置
+    expect(resolveDraftEngineDefault({
+      activeEngine: { provider: "", model: "", effort: "" },
+      role: { engine: "codex", model: "gpt-5.6-sol", effort: "high" },
+      dispatchDefaults: { provider: "claude", model: "opus", effort: "medium" },
+    }, c)).toEqual({ provider: "codex", model: "gpt-5.6-sol", effort: "high" });
+    // 3. 角色未配 engine 时沿用 dispatchDefaults，角色单独配了 model 则覆盖 model 且不串不同 model 的 effort
+    expect(resolveDraftEngineDefault({
+      activeEngine: { provider: "", model: "", effort: "" },
+      role: { model: "sonnet" },
+      dispatchDefaults: { provider: "claude", model: "opus", effort: "high" },
+    }, c)).toEqual({ provider: "claude", model: "sonnet", effort: "" });
+    expect(resolveDraftEngineDefault({
+      activeEngine: null,
+      role: null,
+      dispatchDefaults: { codex: true, model: "gpt-5.6-sol", effort: "medium" },
+    }, c)).toEqual({ provider: "codex", model: "gpt-5.6-sol", effort: "medium" });
+    // 4. 仅角色配了 model 时按 catalog 反查 provider
+    expect(resolveDraftEngineDefault({
+      activeEngine: null,
+      role: { model: "gpt-5.6-sol", effort: "low" },
+      dispatchDefaults: null,
+    }, c)).toEqual({ provider: "codex", model: "gpt-5.6-sol", effort: "low" });
+    // 5. 全未配置返回空三元组
+    expect(resolveDraftEngineDefault({ activeEngine: null, role: null, dispatchDefaults: null }, c))
+      .toEqual({ provider: "", model: "", effort: "" });
   });
 });

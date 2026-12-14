@@ -6,6 +6,7 @@
 import { batch, signal } from "@preact/signals";
 import { getJSON, postJSON, postResult, type ApiError } from "../api.ts";
 import { t } from "../i18n.ts";
+import { resetLibraryTabOrderForTests, setLibraryTabOrder, type LibraryTabKey } from "../library/tab-order.ts";
 import { navigate, route } from "../router.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
@@ -58,10 +59,23 @@ export async function loadList() {
   byPath = new Map(files.value.map((f) => [f.path, f]));
   listLoaded.value = true;
 }
-const setPrefs = (r: VaultPrefs | { ok: true; recent?: VaultPrefs["recent"]; pinned?: string[] }) => { prefs.value = { recent: r.recent || [], pinned: r.pinned || [] }; };
+const setPrefs = (r: VaultPrefs | { ok: true; recent?: VaultPrefs["recent"]; pinned?: string[]; tabs?: LibraryTabKey[] }) => {
+  prefs.value = { recent: r.recent || [], pinned: r.pinned || [] };
+  if (Array.isArray(r.tabs)) setLibraryTabOrder(r.tabs);
+};
 export async function loadPrefs() {
   const r = await getJSON<VaultPrefs>("/api/vault/prefs").catch(() => null);
   if (r?.ok) setPrefs(r);
+}
+export async function saveLibraryTabs(tabs: readonly LibraryTabKey[]) {
+  const next = setLibraryTabOrder(tabs);
+  const r = await postResult<VaultPrefs>("/api/vault/prefs", { op: "tabs", tabs: next });
+  if (!r.ok) {
+    toast(r.msg || t("页签顺序没存上"), "bad");
+    return false;
+  }
+  setPrefs(r);
+  return true;
 }
 export async function togglePin() {
   const path = sel.value;
@@ -155,7 +169,7 @@ export async function openNote(path: string, opts: OpenOpts = {}): Promise<boole
 /** 地址跟着打开的那篇走（深链 ?tab=notes&path=）。地址已经是它就不动，免得 popstate → 打开 → 再 push 一条 */
 function syncRoute(path: string, replace?: boolean) {
   const rel = relFromAbs(vaultRoot(), path);
-  if (rel && route.value.tab === "notes" && route.value.libraryTab !== "shares" && (route.value.path !== rel || route.value.item !== null)) {
+  if (rel && route.value.tab === "notes" && !route.value.libraryTab && (route.value.path !== rel || route.value.item !== null)) {
     navigate({ path: rel, item: null }, { replace: !!replace });
   }
 }
@@ -283,7 +297,7 @@ export async function settle(choice: "mine" | "disk" | "copy"): Promise<void> {
   batch(() => { conflict.value = null; saveError.value = ""; text.value = saved.value; });
   if (c.kind !== "gone") { await openNote(path, { replace: true }); return; }
   batch(() => { sel.value = null; mtime.value = null; text.value = ""; saved.value = ""; lastSaved.value = null; backlinks.value = null; });
-  if (route.value.tab === "notes" && route.value.libraryTab !== "shares") navigate({ path: null }, { replace: true });
+  if (route.value.tab === "notes" && !route.value.libraryTab) navigate({ path: null }, { replace: true });
   void loadList();
 }
 
@@ -312,5 +326,6 @@ export function resetNotes() {
     backlinks.value = null; query.value = ""; search.value = null; opening.value = null; mobileView.value = "list"; pendingReveal.value = null;
   });
   byPath = new Map();
+  resetLibraryTabOrderForTests();
 }
 export type { NoteHits };

@@ -5,7 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { mutateTasksAt, type WorkTask } from "./dispatch.ts";
 import { markTaskRunAccepted } from "./kernel/task-status.ts";
-import { announceTaskEnd, endNoticeDue, endOutcome } from "./task-end-notice.ts";
+import { announceTaskEnd, endNoticeDue } from "./task-end-notice.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });

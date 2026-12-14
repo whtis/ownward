@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { archiveRunnerEvents, auditRunnerBlobs, quarantineRunnerOrphans, readArchivedSessionEvents, resolveRunnerBlobPath, runnerBlobPath, RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
+import { archiveRunnerEvents, auditRunnerBlobs, quarantineRunnerOrphans, readArchivedSessionEvents, readRunnerPayloadJson, resolveRunnerPayloadBlobPath, runnerBlobPath, RunnerCommandJournal, RunnerEventJournal } from "./journals.ts";
 import { reconcileRunnerStartup } from "./startup-reconcile.ts";
 
 const roots: string[] = [];
@@ -16,11 +16,11 @@ describe("Runner journals", () => {
     const journalFile = join(r, "runner", "commands.jsonl"), journal = readFileSync(journalFile, "utf8");
     expect(journal).not.toContain("TOP SECRET"); expect(result.record.inputRef).toMatch(/^inputs\/[a-f0-9]{64}\.blob$/);
     const blob = join(r, "runner", result.record.inputRef!);
-    expect(readFileSync(blob, "utf8")).toBe("TOP SECRET prompt"); expect(statSync(blob).mode & 0o777).toBe(0o600);
+    expect(readFileSync(blob, "utf8")).toBe("TOP SECRET prompt"); if (process.platform !== "win32") expect(statSync(blob).mode & 0o777).toBe(0o600);
     expect(repo.readInput(result.record)).toBe("TOP SECRET prompt");
-    expect(statSync(join(r, "runner")).mode & 0o777).toBe(0o700); expect(statSync(join(r, "runner", "commands.jsonl")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") { expect(statSync(join(r, "runner")).mode & 0o777).toBe(0o700); expect(statSync(join(r, "runner", "commands.jsonl")).mode & 0o777).toBe(0o600); }
     chmodSync(journalFile, 0o666); chmodSync(blob, 0o666); repo.accept(command(), "2026-01-02T00:00:00.000Z"); repo.accept({ commandId: "interrupt-1", kind: "interrupt", runId: "run-cmd-1", sessionId: "session-cmd-1", providerId: "fake" });
-    expect(statSync(journalFile).mode & 0o777).toBe(0o600); expect(statSync(blob).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") { expect(statSync(journalFile).mode & 0o777).toBe(0o600); expect(statSync(blob).mode & 0o777).toBe(0o600); }
     writeFileSync(blob, "tampered"); expect(() => repo.readInput(result.record)).toThrow("校验失败");
   });
   test("同 commandId 同内容跨重启幂等，不同内容 fail closed", () => {
@@ -104,7 +104,7 @@ describe("Runner journals", () => {
     const file = join(r, "runner", "commands.jsonl"); writeFileSync(file, readFileSync(file, "utf8") + "{\"schemaVersion\":1");
     expect(() => repo.accept(command("cmd-2"))).toThrow("已损坏");
     const repaired = repo.repairTruncatedTail(); expect(repaired.repaired).toBe(true); expect(repaired.backup).toBeTruthy(); expect(repo.readStrict()).toHaveLength(1);
-    expect(repaired.outcome).toBe("dropped-tail"); expect(statSync(repaired.backup!).mode & 0o777).toBe(0o600); expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(repaired.outcome).toBe("dropped-tail"); if (process.platform !== "win32") { expect(statSync(repaired.backup!).mode & 0o777).toBe(0o600); expect(statSync(file).mode & 0o777).toBe(0o600); }
     writeFileSync(file, readFileSync(file, "utf8") + "not-json\n");
     expect(() => repo.repairTruncatedTail()).toThrow("只允许修复"); expect(() => repo.accept(command("cmd-3"))).toThrow("已损坏");
   });
@@ -167,8 +167,8 @@ describe("Runner journals", () => {
     expect(new Set(records.map((x) => x.commandId)).size).toBe(8);
   }, 30_000);
   test("owner 可修复的 runner 目录权限主动收敛到 0700", () => {
-    const r = root(), runner = join(r, "runner"); mkdirSync(runner, { mode: 0o777 }); chmodSync(runner, 0o777); new RunnerCommandJournal(r).accept(command()); chmodSync(runner, 0o500);
-    expect(new RunnerCommandJournal(r).accept(command("cmd-2")).appended).toBe(true); expect(statSync(runner).mode & 0o777).toBe(0o700);
+    const r = root(), runner = join(r, "runner"); mkdirSync(runner, { mode: 0o777 }); chmodSync(runner, 0o777); new RunnerCommandJournal(r).accept(command()); if (process.platform !== "win32") chmodSync(runner, 0o500);
+    expect(new RunnerCommandJournal(r).accept(command("cmd-2")).appended).toBe(true); if (process.platform !== "win32") expect(statSync(runner).mode & 0o777).toBe(0o700);
   });
 });
 
@@ -317,45 +317,45 @@ describe("事件归档压缩", () => {
   });
 });
 
-describe("payload 2-hex 分片与旧平铺兼容", () => {
-  test("新 payload 落入 payloads/<ab>/<sha>.blob，旧平铺路径仍透明可读，audit 与 quarantine 兼容两种布局", () => {
+describe("payload 2-hex 分片与共享 payload 读取", () => {
+  test("payload 严格落入 payloads/<ab>/<sha>.blob，不再回退平铺路径；共享读取函数保留校验语义", () => {
     const r = root(), commands = new RunnerCommandJournal(r), events = new RunnerEventJournal(r);
     const c = command("cmd-shard"); commands.accept(c);
     events.append({ eventId: "sh-1", type: "started", at: "2026-01-01T00:00:00.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake" });
     const shardedRec = events.append({ eventId: "sh-2", type: "message-completed", at: "2026-01-01T00:00:01.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "sharded-body" }) }).record;
-    const legacyRec = events.append({ eventId: "sh-3", type: "message-completed", at: "2026-01-01T00:00:02.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "legacy-flat-body" }) }).record;
+    const movedRec = events.append({ eventId: "sh-3", type: "message-completed", at: "2026-01-01T00:00:02.000Z", commandId: c.commandId, runId: c.runId, sessionId: c.sessionId, providerId: "fake", payload: JSON.stringify({ role: "assistant", text: "moved-flat-body" }) }).record;
 
-    // 新写入在 2-hex 子目录下，但逻辑 payloadRef 仍是 payloads/<sha>.blob
+    // 写入在 2-hex 子目录下，逻辑 payloadRef 仍是 payloads/<sha>.blob
     expect(shardedRec.payloadRef).toBe(`payloads/${shardedRec.payloadSha256}.blob`);
     const shardedPath = runnerBlobPath(r, "payloads", shardedRec.payloadSha256!);
     expect(shardedPath).toContain(join("runner", "payloads", shardedRec.payloadSha256!.slice(0, 2)));
+    expect(resolveRunnerPayloadBlobPath(r, shardedRec.payloadRef!, shardedRec.payloadSha256!)).toBe(shardedPath);
     expect(existsSync(shardedPath)).toBe(true);
     expect(existsSync(join(r, "runner", shardedRec.payloadRef!))).toBe(false);
+    expect(readRunnerPayloadJson(r, shardedRec.payloadRef!, shardedRec.payloadSha256!, { verifySha256: true })).toEqual({ role: "assistant", text: "sharded-body" });
+    expect(() => resolveRunnerPayloadBlobPath(r, "payloads/invalid.blob", shardedRec.payloadSha256!)).toThrow("payload ref 非法");
 
-    // 把第二条人工搬回旧平铺路径，模拟升级前存量文件
-    const legacyFlat = join(r, "runner", legacyRec.payloadRef!);
-    renameSync(runnerBlobPath(r, "payloads", legacyRec.payloadSha256!), legacyFlat);
-    expect(resolveRunnerBlobPath(r, "payloads", legacyRec.payloadSha256!)).toBe(legacyFlat);
-    expect(JSON.parse(events.readPayload(shardedRec)!).text).toBe("sharded-body");
-    expect(JSON.parse(events.readPayload(legacyRec)!).text).toBe("legacy-flat-body");
+    // 人工搬回旧平铺路径后不再兼容读取
+    const legacyFlat = join(r, "runner", movedRec.payloadRef!);
+    renameSync(runnerBlobPath(r, "payloads", movedRec.payloadSha256!), legacyFlat);
+    expect(() => events.readPayload(movedRec)).toThrow();
+    // 迁回分片位置后正常可读
+    renameSync(legacyFlat, runnerBlobPath(r, "payloads", movedRec.payloadSha256!));
+    expect(JSON.parse(events.readPayload(movedRec)!).text).toBe("moved-flat-body");
 
-    // 放一个分片孤儿 + 一个平铺孤儿，确认 audit / quarantine 同时覆盖
-    const flatOrphanSha = "c".repeat(64), shardOrphanSha = "d".repeat(64);
-    writeFileSync(join(r, "runner", "payloads", `${flatOrphanSha}.blob`), "flat-orphan", { mode: 0o600 });
+    // 分片孤儿的 audit / quarantine 正常工作
+    const shardOrphanSha = "d".repeat(64);
     mkdirSync(join(r, "runner", "payloads", "dd"), { recursive: true, mode: 0o700 });
     writeFileSync(runnerBlobPath(r, "payloads", shardOrphanSha), "shard-orphan", { mode: 0o600 });
 
     const audit = auditRunnerBlobs(r);
     expect(audit.referenced).toContain(shardedRec.payloadRef!);
-    expect(audit.referenced).toContain(legacyRec.payloadRef!);
-    expect(audit.orphans).toContain(`payloads/${flatOrphanSha}.blob`);
+    expect(audit.referenced).toContain(movedRec.payloadRef!);
     expect(audit.orphans).toContain(`payloads/${shardOrphanSha}.blob`);
     expect(audit.orphans).not.toContain(shardedRec.payloadRef!);
-    expect(audit.orphans).not.toContain(legacyRec.payloadRef!);
 
-    const moved = quarantineRunnerOrphans(r, [`payloads/${flatOrphanSha}.blob`, `payloads/${shardOrphanSha}.blob`]);
-    expect(moved).toHaveLength(2);
-    expect(existsSync(join(r, "runner", "payloads", `${flatOrphanSha}.blob`))).toBe(false);
+    const moved = quarantineRunnerOrphans(r, [`payloads/${shardOrphanSha}.blob`]);
+    expect(moved).toHaveLength(1);
     expect(existsSync(runnerBlobPath(r, "payloads", shardOrphanSha))).toBe(false);
   });
 });

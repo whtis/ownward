@@ -226,7 +226,7 @@ struct ConnectionLogicTests {
             cliURLString: nil,
             cliToken: nil,
             isSnapshot: false,
-            publishGlobal: false,
+            publishGlobal: true,
             localInstallationCheck: { true },
             localSetupInProgressCheck: { setupBusy },
             localServiceController: svc
@@ -235,6 +235,8 @@ struct ConnectionLogicTests {
         assertEq(mgr.mode, .remote, "legacy remote URL migrates to .remote when local install exists")
         assertEq(mgr.baseURL.absoluteString, "https://mac-studio.tailnet.ts.net", "trailing slash trimmed on migration")
         assertEq(mgr.currentToken(), "secret-tok-abc", "migrated token readable from TokenStore")
+        assertEq(ConnectionEndpointBox.shared.current().baseURL, mgr.baseURL, "global endpoint follows the initial remote profile")
+        assertEq(ConnectionEndpointBox.shared.current().token, mgr.currentToken(), "global endpoint contains the active token")
         assertTrue(defaults.string(forKey: "token") == nil, "plaintext UserDefaults token removed after migration")
         assertEq(store.tokens.count, 1, "token stored in TokenStore")
 
@@ -251,6 +253,8 @@ struct ConnectionLogicTests {
         mgr.chooseLocalMode()
         assertEq(mgr.mode, .local, "chooseLocalMode switches to .local")
         assertEq(mgr.baseURL.absoluteString, "http://127.0.0.1:4517", "local mode points to loopback servicePort")
+        assertEq(ConnectionEndpointBox.shared.current().baseURL, mgr.baseURL, "global endpoint follows local mode")
+        assertTrue(ConnectionEndpointBox.shared.current().token == nil, "local endpoint clears the remote token")
         assertEq(mgr.profiles.count, 1, "remote profile retained when switching to local")
         assertEq(svc.cancelCount, 1, "chooseLocalMode cancels any pending local service stop")
 
@@ -289,6 +293,136 @@ struct ConnectionLogicTests {
             mgr.chooseLocalMode()
             assertEq(mgr.mode, .local, "switch back to local succeeds")
             assertEq(svc.cancelCount, 2, "switch back to local cancels pending stop")
+
+            // 6b. 多设备列表：新增第二台设备不覆盖原设备、同地址更新不重复、远端 A → 远端 B 不重复停本机、改名、地址冲突拦截、删非活跃保持连接、删活跃回落本机
+            if let mockURLB = ProcessInfo.processInfo.environment["OWNWARD_MOCK_REMOTE_URL_B"], !mockURLB.isEmpty {
+                func awaitAsync(_ run: (@escaping @MainActor () -> Void) -> Void) {
+                    let g = DispatchGroup()
+                    g.enter()
+                    run { g.leave() }
+                    while g.wait(timeout: .now() + 0.02) == .timedOut {
+                        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                    }
+                }
+
+                // 已有迁移来的 mac-studio + 刚连上的 MockHostA（共 2 台）；先切回 MockHostA
+                guard let profileA = connectedProfile else { fail("missing profileA") }
+                let stopBeforeA = svc.stopCount
+                awaitAsync { done in
+                    mgr.switchToProfile(id: profileA.id) { res in
+                        if case .failure(let e) = res { fail("switch to profileA failed: \(e)") }
+                        done()
+                    }
+                }
+                assertEq(mgr.mode, .remote, "switch to saved profileA enters remote")
+                assertEq(mgr.activeProfile?.id, profileA.id, "activeProfile points to profileA")
+                assertEq(svc.stopCount, stopBeforeA + 1, "local -> remote A stops local services")
+
+                // 新增远程设备 B（从远端 A 直接切到远端 B：追加进列表，不覆盖 A，且保持远端模式不重复停本机）
+                let countBeforeB = mgr.profiles.count
+                let stopBeforeB = svc.stopCount
+                var profileB: ServerProfile?
+                awaitAsync { done in
+                    mgr.connectRemote(rawURL: mockURLB, tokenInput: "token-host-b", label: "") { res in
+                        switch res {
+                        case .success(let p): profileB = p
+                        case .failure(let e): fail("connect profileB failed: \(e)")
+                        }
+                        done()
+                    }
+                }
+                guard let profileB else { fail("missing profileB") }
+                assertEq(profileB.name, "MockHostB", "blank label auto-fills handshake hostName")
+                assertEq(mgr.profiles.count, countBeforeB + 1, "adding new device appends without overwriting existing")
+                assertEq(mgr.activeProfile?.id, profileB.id, "active device switches to B")
+                assertEq(mgr.currentToken(), "token-host-b", "B uses its own Keychain token")
+                assertEq(mgr.savedToken(for: profileA.id), "valid-test-token", "A retains its own Keychain token")
+                assertEq(svc.stopCount, stopBeforeB, "remote A -> remote B stays remote without re-stopping local services")
+
+                // 同地址重复添加 B（不同大小写/尾斜杠、留空令牌）：更新而非产生重复项
+                let countBeforeDup = mgr.profiles.count
+                awaitAsync { done in
+                    mgr.connectRemote(rawURL: mockURLB + "/", tokenInput: "", label: "Studio B") { res in
+                        if case .failure(let e) = res { fail("dedup connect B failed: \(e)") }
+                        done()
+                    }
+                }
+                assertEq(mgr.profiles.count, countBeforeDup, "re-adding same URL updates in place without duplicate")
+                assertEq(mgr.profile(id: profileB.id)?.name, "Studio B", "re-adding same URL updates label")
+                assertEq(mgr.savedToken(for: profileB.id), "token-host-b", "blank token reuses saved token on dedup")
+
+                // 仅改名（离线即刻生效，不改连接模式与活跃指针）
+                let renamed = mgr.renameProfile(id: profileA.id, name: "Home Mac A")
+                assertEq(renamed?.name, "Home Mac A", "renameProfile updates inactive device name")
+                assertEq(mgr.activeProfile?.id, profileB.id, "renaming inactive device keeps B active")
+
+                // 编辑 A 的地址与 B 冲突：必须拒绝且不脏写
+                var dupErr: ConnectionError?
+                awaitAsync { done in
+                    mgr.updateProfile(id: profileA.id, rawURL: mockURLB, tokenInput: "", name: "Dup") { res in
+                        if case .failure(let e) = res { dupErr = e }
+                        done()
+                    }
+                }
+                guard case .duplicateURL = dupErr else {
+                    fail("editing profile A to collide with B must fail with .duplicateURL, got \(String(describing: dupErr))")
+                }
+
+                // 切到 A 后验证单选互斥，再故意把 B 的令牌改坏测试切换失败时保留当前 A 不掉线
+                awaitAsync { done in
+                    mgr.switchToProfile(id: profileA.id) { res in
+                        if case .failure(let e) = res { fail("switch B -> A failed: \(e)") }
+                        done()
+                    }
+                }
+                assertEq(mgr.activeProfile?.id, profileA.id, "switched back to A")
+                assertEq(mgr.currentToken(), "valid-test-token", "currentToken matches A")
+                assertEq(svc.stopCount, stopBeforeB, "remote B -> remote A does not stop local services again")
+
+                // 模拟 B 令牌失效后尝试切换：失败不得踢掉当前活跃的 A
+                try? store.saveToken("bad-token", for: profileB.id)
+                var switchFailErr: ConnectionError?
+                awaitAsync { done in
+                    mgr.switchToProfile(id: profileB.id) { res in
+                        if case .failure(let e) = res { switchFailErr = e }
+                        done()
+                    }
+                }
+                guard case .unauthorized = switchFailErr else {
+                    fail("switching to device with bad token must fail with .unauthorized, got \(String(describing: switchFailErr))")
+                }
+                assertEq(mgr.mode, .remote, "failed switch preserves remote mode")
+                assertEq(mgr.activeProfile?.id, profileA.id, "failed switch preserves previous active device A")
+
+                // 桥接元数据快照不得泄露任何令牌字段
+                let bridgeList = mgr.bridgeProfilesPayload()
+                assertEq(bridgeList.count, mgr.profiles.count, "bridge payload lists all profiles")
+                for item in bridgeList {
+                    assertTrue(item["token"] == nil, "bridge payload must never expose raw token")
+                }
+                let activeBridgeCount = bridgeList.filter { ($0["active"] as? Bool) == true }.count
+                assertEq(activeBridgeCount, 1, "exactly one active profile in bridge payload")
+
+                // 删除非活跃设备 B：清除 B 令牌，当前 A 保持连接
+                let countBeforeDelB = mgr.profiles.count
+                awaitAsync { done in
+                    mgr.deleteProfile(id: profileB.id) { done() }
+                }
+                assertEq(mgr.profiles.count, countBeforeDelB - 1, "deleting inactive device removes it")
+                assertTrue(mgr.savedToken(for: profileB.id) == nil, "deleted device token removed from Keychain")
+                assertEq(mgr.mode, .remote, "deleting inactive device keeps remote mode")
+                assertEq(mgr.activeProfile?.id, profileA.id, "deleting inactive device keeps A connected")
+
+                // 删除当前活跃设备 A：安全断开并回落本机模式，不偷偷切到列表里其余旧设备
+                let cancelBeforeDelA = svc.cancelCount
+                awaitAsync { done in
+                    mgr.deleteProfile(id: profileA.id) { done() }
+                }
+                assertTrue(mgr.savedToken(for: profileA.id) == nil, "deleted active device token removed")
+                assertEq(mgr.mode, .local, "deleting active remote device falls back to local mode")
+                assertTrue(mgr.activeProfile == nil, "deleting active device clears activeProfileId")
+                assertEq(svc.cancelCount, cancelBeforeDelA + 1, "fallback to local cancels pending local service stop")
+            }
         }
 
         // 7. CLI --url 指向本机 servicePort 应视为 local（兼容 upgrade-retry.sh）

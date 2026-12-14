@@ -26,6 +26,15 @@ bash install.sh
 
 iOS / Android 客户端的 API 请求走 `Authorization: Bearer`。侧边栏「扩展」用内嵌 WebView 打开扩展页面时，页面里的请求带不上 Bearer，客户端会在加载前把同一个 token 作为 HttpOnly 会话 cookie（`SameSite=Strict`，https 时加 `Secure`，不设过期）写进 WebView 的 cookie 库，令牌不会出现在 URL 里；WebView 只在本服务器同源内导航，外链交给系统浏览器。
 
+## 用资料库在手机和电脑之间传文件
+
+电脑打开「资料库 → 文件」，可多选或拖放。手机从「更多 → 资料库 → 文件」进入，可用系统文件、相册或设备支持的拍摄入口。另一端连接同一台 Ownward，进入文件页或刷新即可下载原件。文件独立保存，不会创建笔记或生成分享链接。常见图片、音频和视频可以预览，具体取决于设备解码能力。PDF、Office 文档、压缩包等可以直接下载。
+
+- 单个原件最大 1 GiB。每次最多传 4 MiB，100 MiB 文件分 25 块。代理须接受至少 4 MiB 的请求体，保留请求长度、文件名与总大小请求头，下载时透传 Range。无需调高 daemon 的全局 32 MiB 请求限制。
+- 传输时保持资料库打开。失败后点「重试」从已确认位置继续。关闭页面或退出应用后可能需要重选文件。原生应用会在本机暂存副本，请预留足够空间。
+- Ownward 每个实例只有一个主人。远程访问使用工作台登录 Cookie 或客户端 Bearer，本机浏览器使用由 daemon 签发的工作台会话。仅持有分享链接或访问码无法访问文件。不要与他人共用工作台令牌。
+- 完整原件和归属记录在数据根的 `library-files/` 中，备份或迁移时保留整个目录及 `owner` 文件。已完成的文件持续保存，注意主机剩余空间。超过 24 小时没有新数据的未完成上传会在下次列举时清理。
+
 ## Nginx 反向代理
 
 先为域名配置有效 TLS 证书，再把请求代理到本机 daemon：
@@ -47,6 +56,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
+        # 允许资料库单个 4 MiB 分块，保留少量余量
+        client_max_body_size 5m;
         proxy_buffering off;
         proxy_read_timeout 3600s;
     }

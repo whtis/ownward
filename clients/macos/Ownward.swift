@@ -70,6 +70,8 @@ enum Web {
         c.applicationNameForUserAgent = "OwnwardDesktop/\(Config.version)"
         c.preferences.isElementFullscreenEnabled = true
         c.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let profilesJSON = jsonObjectLiteral(cm.bridgeProfilesPayload())
+        let activeProfileIdLit = jsonLiteral(cm.isRemote ? (cm.activeProfile?.id ?? "") : "")
         let desktopScript = """
         (() => {
           window.__ownwardDesktop = {
@@ -78,6 +80,9 @@ enum Web {
             isRemote: \(cm.isRemote ? "true" : "false"),
             serverOrigin: \(jsonLiteral(cm.baseURL.absoluteString)),
             serverLabel: \(jsonLiteral(cm.serverLabel)),
+            activeProfileId: \(activeProfileIdLit),
+            canConnectRemote: \(cm.canConnectRemote ? "true" : "false"),
+            profiles: \(profilesJSON),
             clientId: \(jsonLiteral(cm.clientId)),
             localNotificationsEnabled: \(cm.localNotificationsEnabled ? "true" : "false"),
             version: \(jsonLiteral(Config.version)),
@@ -100,6 +105,12 @@ enum Web {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let arr = String(data: data, encoding: .utf8) else { return "\"\"" }
         return String(arr.dropFirst().dropLast())
+    }
+
+    static func jsonObjectLiteral(_ value: Any) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: value),
+              let json = String(data: data, encoding: .utf8) else { return "[]" }
+        return json
     }
 
     /// 截图模式：页面里的报错（脚本异常、未处理的 Promise、console.error、资源载不进来）转给原生打到 stdout
@@ -351,7 +362,26 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
                 installOnQuit: body["installOnQuit"] as? Bool
             )
         case "openConnectionSettings":
-            AppDelegate.shared.openConnectionSettings(nil)
+            let mode = body["mode"] as? String
+            let profileId = body["profileId"] as? String
+            AppDelegate.shared.openConnectionSettings(mode: mode, profileId: profileId)
+        case "switchToLocal":
+            ConnectionManager.shared.chooseLocalMode()
+        case "switchToProfile":
+            if let profileId = body["profileId"] as? String, !profileId.isEmpty {
+                ConnectionManager.shared.switchToProfile(id: profileId) { [weak self] result in
+                    switch result {
+                    case .success:
+                        break
+                    case .failure(let err):
+                        self?.pushUpdaterState()
+                        ConnectPanelController.shared.presentSettings(
+                            initialError: err.localizedDescription,
+                            editingProfileId: err.isAuthOrRateLimit ? profileId : nil
+                        )
+                    }
+                }
+            }
         case "setLocalNotifications":
             if let enabled = body["enabled"] as? Bool {
                 ConnectionManager.shared.localNotificationsEnabled = enabled
@@ -362,6 +392,34 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
         default:
             break
         }
+    }
+
+    func syncDesktopConnectionMetadata() {
+        let cm = ConnectionManager.shared
+        window?.subtitle = cm.isRemote ? "远程 · \(cm.serverLabel)" : ""
+        if cm.isRemote && cm.authState == .ok && !isPageReady {
+            load(pendingURL ?? Config.base)
+            return
+        }
+        guard let url = webView.url, Config.sameOrigin(url) else { return }
+        let json = DesktopUpdater.shared.statePayloadJSON()
+        let js = """
+        (() => {
+          const d = \(json);
+          if (window.__ownwardDesktop) {
+            window.__ownwardDesktop.mode = d.mode;
+            window.__ownwardDesktop.isRemote = d.isRemote;
+            window.__ownwardDesktop.serverOrigin = d.serverOrigin;
+            window.__ownwardDesktop.serverLabel = d.serverLabel;
+            window.__ownwardDesktop.activeProfileId = d.activeProfileId;
+            window.__ownwardDesktop.canConnectRemote = d.canConnectRemote;
+            window.__ownwardDesktop.profiles = d.profiles;
+            window.__ownwardDesktop.localNotificationsEnabled = d.localNotificationsEnabled;
+          }
+          window.dispatchEvent(new CustomEvent('ownward:desktop-update',{detail:d}));
+        })();
+        """
+        webView.evaluateJavaScript(js) { _, _ in }
     }
 
     @objc private func pushUpdaterState() {
@@ -565,6 +623,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, WKNav
             guard let code = (resp as? HTTPURLResponse)?.statusCode, let self else { return }
             DispatchQueue.main.async { [self] in
                 MainActor.assumeIsolated {
+                    guard snap == ConnectionEndpointBox.shared.current() else { return }
                     if code == 401 || code == 429 {
                         self.stopRetry()
                         ConnectionManager.shared.reportAuthFailure(statusCode: code)
@@ -709,8 +768,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     @objc func openConnectionSettings(_ sender: Any?) {
+        openConnectionSettings(mode: nil, profileId: nil)
+    }
+
+    func openConnectionSettings(mode: String?, profileId: String?) {
         guard ConnectionManager.shared.canConnectRemote else { return }
-        ConnectPanelController.shared.presentSettings()
+        if mode == "add" {
+            ConnectPanelController.shared.presentSettings(openAddForm: true)
+        } else if mode == "edit", let profileId, !profileId.isEmpty {
+            ConnectPanelController.shared.presentSettings(editingProfileId: profileId)
+        } else {
+            ConnectPanelController.shared.presentSettings()
+        }
     }
 
     @objc private func syncConnectionAccessUI() {
@@ -738,6 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let nextKey = currentConnectionKey()
         if nextKey != activeConnectionKey {
             activeConnectionKey = nextKey
+            notificationManager?.resetForConnectionChange()
             let previousFrame = windows.first?.window?.frame
             let oldWindows = windows
             windows.removeAll()
@@ -750,9 +820,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 fresh.window?.setFrame(previousFrame, display: true)
             }
             petManager?.reconnectForConnectionChange()
+            ConnectPanelController.shared.refreshFromManager()
         } else {
-            // 仅通知开关等轻量配置变更，通知前端刷新桌面状态并更新托盘菜单
+            // 仅通知开关 / 备注改名 / 非活跃设备增删改等轻量配置变更，原地同步窗口与前端状态
+            for wc in windows {
+                wc.syncDesktopConnectionMetadata()
+            }
             petManager?.refreshConnectionMenu()
+            ConnectPanelController.shared.refreshFromManager()
             NotificationCenter.default.post(name: DesktopUpdater.stateChanged, object: DesktopUpdater.shared)
         }
     }

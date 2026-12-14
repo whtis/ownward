@@ -1,7 +1,6 @@
 {
   "owner": {
-    "name": "",
-    "greeting": ""
+    "name": ""
   },
   "timezone": "auto",
   "lang": "auto",
@@ -32,6 +31,12 @@
     "workRemoteExclude": [],
     "projectRoutes": [],
     "autoSync": false
+  },
+  "memory": {
+    "dailyExtract": {
+      "enabled": true,
+      "time": "00:05"
+    }
   },
   "share": {
     "root": "~/.ownward/share",
@@ -71,32 +76,15 @@
     "model": "",
     "effort": ""
   },
-  "chat": {
-    "providers": {
-      "claude": [
-        "sonnet",
-        "opus",
-        "haiku"
-      ],
-      "codex": [
-        "gpt-6-astra",
-        "gpt-5.6-sol",
-        "gpt-5.6-terra",
-        "gpt-5.6-luna",
-        "gpt-5.5",
-        "default"
-      ]
-    },
-    "codexEffort": ""
-  },
   "llm": {
     "engine": "claude",
     "claudeBin": "claude",
     "claudeModel": "sonnet",
-    "skillAnalysisModel": "haiku",
-    "roleMatchModel": "haiku",
     "codexBin": "codex",
-    "codexModel": "gpt-5.6-sol"
+    "codexModel": "gpt-5.6-sol",
+    "agyModel": "",
+    "codebuddyModel": "",
+    "roleMatchModel": "haiku"
   },
   "watchdog": {
     "enabled": true,
@@ -137,19 +125,17 @@
   "assistant": {
     "name": "Ownward",
     "mode": "session",
-    "model": "opus",
+    "provider": "",
+    "model": "",
     "lark": {
       "enabled": false
     }
   },
   "engine": {
     "autoCompact": true,
-    "compactThreshold": 0.85,
     "compactAtTokens": 200000
   },
   "architecture": {
-    "sessionRunnerMode": "runner",
-    "sessionRunnerTaskIds": [],
     "allowFullAccess": true,
     "allowedRoots": []
   },
@@ -191,7 +177,6 @@
     "rooms": false
   },
   "connectors": {
-    "externalPaths": [],
     "lark": {
       "enabled": false,
       "groupPolicy": "unmuted",
@@ -204,8 +189,7 @@
           "key": "card.action.trigger",
           "as": "bot"
         }
-      ],
-      "pollMin": 3
+      ]
     },
     "github": {
       "enabled": false,

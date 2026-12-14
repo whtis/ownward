@@ -35,9 +35,3 @@ export function t(key: string, ...args: Array<string | number>): string {
   const s = (lang === "en" && window.I18N_EN?.[key]) || key;
   return args.length ? s.replace(/\{(\d+)\}/g, (m, i) => (args[Number(i)] !== undefined ? String(args[Number(i)]) : m)) : s;
 }
-
-/** 切语言：存偏好后整页重载（和旧 web 一致） */
-export function setLang(next: LangPref) {
-  try { localStorage.setItem(KEY, next); } catch { /* 存不住就只能本次 */ }
-  location.reload();
-}

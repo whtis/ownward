@@ -36,11 +36,14 @@ test("schema 里每个可编辑（非 internal）字段恰好归到一个节的�
 test("归节表不过期：每个前缀都还管着至少一个可编辑字段，指的节都存在；最长前缀优先、按段比", () => {
   expect(Object.keys(PLACEMENT).filter((k) => !editable.some((f) => f.pointer === k || f.pointer.startsWith(`${k}/`)))).toEqual([]);
   expect(Object.values(PLACEMENT).filter(([s]) => !ids.includes(s))).toEqual([]);
+  expect(placeOf("/assistant/provider")).toEqual(["models", "assistant"]);
   expect(placeOf("/assistant/model")).toEqual(["models", "assistant"]);
   expect(placeOf("/assistant/mode")).toEqual(["assistant", "main"]);
   expect(placeOf("/assistant/name")).toEqual(["general", "basic"]);
   expect(placeOf("/llm/claudeBin")).toEqual(["system", "bins"]);
   expect(placeOf("/llm/claudeModel")).toEqual(["models", "llm"]);
+  expect(placeOf("/llm/agyModel")).toEqual(["models", "llm"]);
+  expect(placeOf("/llm/codebuddyModel")).toEqual(["models", "llm"]);
   expect(placeOf("/dispatch/defaults/model")).toEqual(["models", "dispatch"]);
   expect(placeOf("/dispatch/defaults/dir")).toEqual(["dispatch", "defaults"]);
   expect(placeOf("/dispatch/worktreeRoot")).toEqual(["dispatch", "more"]);
@@ -52,7 +55,7 @@ test("归节表不过期：每个前缀都还管着至少一个可编辑字段�
 });
 
 test("一个设置只住一处：选模型 / 引擎 / 深度的字段全在「模型」节；功能节的只读模型行指的都是「模型」节里的字段", () => {
-  const modelish = editable.filter((f) => /(^|\/)(model|\w+Model|codexEffort|effort|engine)$/.test(f.pointer) || /^\/dispatch\/defaults\/provider$|^\/activeEngine\/provider$|^\/chat\/providers\//.test(f.pointer));
+  const modelish = editable.filter((f) => /(^|\/)(model|\w+Model|effort|engine)$/.test(f.pointer) || /^\/(?:dispatch\/defaults|activeEngine|assistant)\/provider$/.test(f.pointer));
   expect(modelish.length).toBeGreaterThanOrEqual(12);
   expect(modelish.filter((f) => placeOf(f.pointer)![0] !== "models").map((f) => f.pointer)).toEqual([]);
   const refs = Object.values(BLOCKS).flatMap((bs) => Object.values(bs!).flatMap((m) => m.models || []));

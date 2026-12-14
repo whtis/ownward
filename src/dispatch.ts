@@ -1,18 +1,18 @@
 // 编码调度台：派任务给 claude/codex，terminal 可见模式或 bg 后台模式。
 // 任务注册表 data/tasks.json；bg 任务默认 worktree 隔离，由 daemon 看护退出。
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { isWithin } from "./path-within.ts";
 import { roleWorkspaceRoot } from "./role-workspace.ts";
-import { fsyncSync } from "./fs-durable.ts";
+import { writeFileAtomic } from "./fs-durable.ts";
 import { basename, join } from "path";
-import { DATA, ROOT, SOURCE_ROOT, cfg, ensureDir, expandHome, fmt, log, run } from "./util.ts";
+import { DATA, ROOT, cfg, ensureDir, expandHome, fmt, log, run } from "./util.ts";
 import { readRunJournalStrictIndexed, reduceRuns } from "./runs/repository.ts";
 import { RunnerCommandJournal } from "./runner/journals.ts";
 import { SessionRunnerBridgeStore } from "./kernel/sessions/bridge-store.ts";
 import { openAction } from "./actions.ts";
-import { defaultCodexModel } from "./session-options.ts";
-import { configuredRoleEngine, roleEngineOf, type RoleEngineFields } from "./role-engine.ts";
+import { roleEngineOf, type RoleEngineFields } from "./role-engine.ts";
 import { remoteWorktreeBase, worktreeAddArgs } from "./worktree-base.ts";
+import { quotePowerShellLiteral } from "./spawn-command.ts";
 
 export interface WorkTask {
   id: string;
@@ -92,8 +92,6 @@ export interface WorkTask {
   /** 历史字段，2026-11-07 起不再写：以前给没有 git 仓库的角色建的主会话（cwd = vault 角色目录）。
    *  留着让老 tasks.json 读得出来；巡检（role-main.ts retireNoRepoMains）见到就连会话一起收掉，收掉之前不在那个目录跑 git */
   mainNoRepo?: boolean;
-  /** 新的领域角色主会话在数据根的独立目录中运行，不把 vault 当可写工作区。 */
-  mainWorkspace?: "isolated";
   /** 非代码工作区即使落在源码 checkout/data 下，也不能继承外层仓库。 */
   workspaceKind?: "scratch";
   /** 由协作服务在创建时冻结，客户端及扩展不能提供此字段。 */
@@ -103,10 +101,9 @@ export interface WorkTask {
   roomSeat?: "spec" | "dev" | "qa" | "guest";
 }
 
-const TASKS_FILE = join(DATA, "tasks.json");
 const TASKS_LOCK_STALE_MS=30_000;
 
-// 上次成功读到的任务表：读到截断/坏 JSON 时不返回空数组（否则后续 saveTasks 会把整表覆盖丢光），
+// 上次成功读到的任务表：读到截断/坏 JSON 时不返回空数组（否则后续写入会把整表覆盖丢光），
 // 而是回退到内存里最后一份好的。多轮飞行记录刷新放大了并发读写，这道防线很关键（codex review）。
 let lastGoodTasks: WorkTask[] = [];
 
@@ -125,20 +122,14 @@ export function loadTasks(): WorkTask[] {
   return loadTasksAt(DATA);
 }
 
-function pidAlive(pid:number):boolean{try{process.kill(pid,0);return true;}catch{return false;}}
-function acquireTasksLock(dataRoot=DATA):()=>void{ensureDir(dataRoot);const lock=join(dataRoot,".tasks.write.lock"),recovery=`${lock}.recovery`,token=crypto.randomUUID(),owner=join(lock,"owner.json");for(let i=0;i<250;i++){if(existsSync(recovery)){if(!existsSync(lock))try{unlinkSync(recovery);}catch{}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2);continue;}try{mkdirSync(lock);writeFileSync(owner,JSON.stringify({pid:process.pid,createdAt:Date.now(),token}),{flag:"wx",mode:0o600});return()=>{try{const current=JSON.parse(readFileSync(owner,"utf8"));if(current.pid!==process.pid||current.token!==token)return;rmSync(lock,{recursive:true,force:true});}catch{}};}catch{let stale=false;try{const current=JSON.parse(readFileSync(owner,"utf8"));stale=Number.isInteger(current.pid)&&!pidAlive(current.pid);}catch{try{stale=Date.now()-statSync(lock).mtimeMs>TASKS_LOCK_STALE_MS;}catch{}}if(stale){const abandoned=`${lock}.stale.${process.pid}.${crypto.randomUUID()}`;try{linkSync(owner,recovery);const expected=statSync(recovery),current=statSync(owner);if(expected.dev!==current.dev||expected.ino!==current.ino){unlinkSync(recovery);continue;}renameSync(lock,abandoned);const claimed=statSync(join(abandoned,"owner.json"));if(claimed.dev!==expected.dev||claimed.ino!==expected.ino)throw new Error("TASKS_LOCK_IDENTITY_CHANGED");rmSync(abandoned,{recursive:true,force:true});unlinkSync(recovery);continue;}catch(error:any){if(existsSync(abandoned))try{if(!existsSync(lock))renameSync(abandoned,lock);}catch{}try{unlinkSync(recovery);}catch{}if(error?.message==="TASKS_LOCK_IDENTITY_CHANGED")continue;}}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2);}}throw new Error("TASKS_WRITE_BUSY");}
+function pidAlive(pid:number):boolean{try{process.kill(pid,0);return true;}catch(error:any){return error?.code==="EPERM";}}
+function acquireTasksLock(dataRoot=DATA):()=>void{ensureDir(dataRoot);const lock=join(dataRoot,".tasks.write.lock"),recovery=`${lock}.recovery`,token=crypto.randomUUID(),owner=join(lock,"owner.json");for(let i=0;i<250;i++){if(existsSync(recovery)){if(!existsSync(lock))try{unlinkSync(recovery);}catch{}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2);continue;}try{mkdirSync(lock);writeFileSync(owner,JSON.stringify({pid:process.pid,createdAt:Date.now(),token}),{flag:"wx",mode:0o600});return()=>{try{const current=JSON.parse(readFileSync(owner,"utf8"));if(current.pid!==process.pid||current.token!==token)return;rmSync(lock,{recursive:true,force:true});}catch{}};}catch{let stale=false,staleToken="";try{const current=JSON.parse(readFileSync(owner,"utf8"));staleToken=typeof current.token==="string"?current.token:"";stale=Number.isInteger(current.pid)&&!pidAlive(current.pid);}catch{try{stale=Date.now()-statSync(lock).mtimeMs>TASKS_LOCK_STALE_MS;}catch{}}if(stale){const abandoned=`${lock}.stale.${process.pid}.${crypto.randomUUID()}`;if(process.platform==="win32"){try{if(staleToken){const recheck=JSON.parse(readFileSync(owner,"utf8"));if(recheck.token!==staleToken)continue;}try{renameSync(lock,abandoned);rmSync(abandoned,{recursive:true,force:true});}catch{rmSync(lock,{recursive:true,force:true});}continue;}catch{}}else{try{linkSync(owner,recovery);const expected=statSync(recovery),current=statSync(owner);if(expected.dev!==current.dev||expected.ino!==current.ino){unlinkSync(recovery);continue;}renameSync(lock,abandoned);const claimed=statSync(join(abandoned,"owner.json"));if(claimed.dev!==expected.dev||claimed.ino!==expected.ino)throw new Error("TASKS_LOCK_IDENTITY_CHANGED");rmSync(abandoned,{recursive:true,force:true});unlinkSync(recovery);continue;}catch(error:any){if(existsSync(abandoned))try{if(!existsSync(lock))renameSync(abandoned,lock);}catch{}try{unlinkSync(recovery);}catch{}if(error?.message==="TASKS_LOCK_IDENTITY_CHANGED")continue;}}}Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2);}}throw new Error("TASKS_WRITE_BUSY");}
 export function mutateTasksAt(dataRoot:string,mutator:(tasks:WorkTask[])=>WorkTask[]):WorkTask[]{const file=join(dataRoot,"tasks.json"),release=acquireTasksLock(dataRoot);try{let current:WorkTask[]=[];if(existsSync(file)){try{const parsed=JSON.parse(readFileSync(file,"utf8"));if(!Array.isArray(parsed))throw new Error("not array");current=parsed;}catch(error){throw Object.assign(new Error(`tasks registry corrupt: ${error instanceof Error?error.message:String(error)}`),{code:"TASKS_REGISTRY_CORRUPT"});}}const tasks=mutator(structuredClone(current));if(dataRoot===DATA)lastGoodTasks=tasks;
   // 原子 + durable 写：tmp+rename 防半截 JSON；fsync 内容与目录防崩溃后整表回退——
-  // tasks.json 是任务注册表唯一真相，回退会引起重复派发/状态倒退（同仓 durable-write.ts 的标准姿势）
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(tasks, null, 2));
-  const fd = openSync(tmp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(tmp, file);
-  const dfd = openSync(dataRoot, "r"); try { fsyncSync(dfd); } finally { closeSync(dfd); }
+  // tasks.json 是任务注册表唯一真相，回退会引起重复派发/状态倒退
+  writeFileAtomic(file, JSON.stringify(tasks, null, 2));
   return tasks;}finally{release();}}
 export function mutateTasks(mutator:(tasks:WorkTask[])=>WorkTask[]):WorkTask[]{return mutateTasksAt(DATA,mutator);}
-/** Exact replacement for bootstrap/tests only. Product code should use add/update/remove/mutate. */
-export function saveTasks(tasks: WorkTask[]) {mutateTasks(()=>tasks);}
 export function addTask(task:WorkTask):void{mutateTasks(tasks=>{if(tasks.some(item=>item.id===task.id))throw new Error(`任务已存在: ${task.id}`);tasks.push(task);return tasks;});}
 export function removeTask(id:string):void{mutateTasks(tasks=>tasks.filter(task=>task.id!==id));}
 
@@ -163,7 +154,6 @@ export function runnerTaskPatch(run:ReturnType<typeof reduceRuns>[number]):Parti
 export function commitTaskPatchesAt(dataRoot:string,patches:Map<string,Partial<WorkTask>>,guards:Map<string,{commandId:string;runId:string}>=new Map()):Set<string>{const applied=new Set<string>();if(!patches.size)return applied;mutateTasksAt(dataRoot,latest=>{for(const task of latest){const patch=patches.get(task.id);if(!patch)continue;const guard=guards.get(task.id);if(guard&&(task.commandId||task.runId)&&(task.commandId!==guard.commandId||task.runId!==guard.runId))continue;Object.assign(task,patch);applied.add(task.id);}return latest;});return applied;}
 
 export interface WorkOptions {
-  automation?: WorkTask["automation"];
   delegation?: WorkTask["delegation"];
   /** 内部协作任务：非 Git 来源也使用任务级 cwd，避免同角色并发互覆临时产物。 */
   isolateNonGit?: boolean;
@@ -229,20 +219,11 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     fillDefaultCodexModel: true,
     codexFallbackModel: cfg.llm?.codexModel,
   });
-  let provider = resolved.providerId;
-  let model = resolved.model;
-  let effort = resolved.effort;
-  let mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
+  const provider = resolved.providerId;
+  const model = resolved.model;
+  const effort = resolved.effort;
+  const mode: WorkTask["mode"] = opts.bg ? (`${provider}-bg` as WorkTask["mode"]) : "terminal";
 
-  // 定时职责优先走 Claude Code harness；若本机未装 claude 则自动回退到已检出的可用引擎。
-  if (opts.automation) {
-    if (!bound.role || bound.role.scope !== opts.automation.scope) throw new Error("定时职责的角色范围已变化");
-    const autoProvider = detectedClis.claude.installed ? "claude" : resolved.providerId;
-    provider = autoProvider;
-    model = autoProvider === "claude" ? opts.model : resolved.model;
-    effort = undefined;
-    mode = `${autoProvider}-bg` as WorkTask["mode"];
-  }
   // worktree：bg 默认开（保护主 checkout），terminal 默认原地。
   // 必须是 git 仓库且有 HEAD 才能建 worktree；非 git 目录（如 ~/workspace 领域根、普通文件夹）退回原地运行，避免报错
   const managedScratch = !!opts.isolateNonGit && isWithin(roleWorkspaceRoot(), realpathSync(dir));
@@ -258,7 +239,7 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     ensureDir(wtRoot);
     cwd = join(wtRoot, `${project}-${id}`);
     if (opts.checkoutRef) {
-      const r = await run(["git", "-C", dir, "worktree", "add", "--detach", cwd, opts.checkoutRef], { timeoutMs: 60_000 });
+      const r = await run(["git", ...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "-C", dir, "worktree", "add", "--detach", cwd, opts.checkoutRef], { timeoutMs: 60_000 });
       if (r.code !== 0) throw new Error(`只读验收 worktree 检出失败: ${r.stderr.slice(0, 300)}`);
     } else {
       branch = opts.branch || `ownward/${id}`;
@@ -312,7 +293,6 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     } : {}),
     ...(opts.confirmedScope !== undefined ? { roleScope: opts.confirmedScope } : {}),
     ...(bound.note || baseNote || resolved.degradedNote || opts.mainRequestId ? { roleNote: [opts.mainRequestId ? (opts.modelInput === false ? "这个任务由主会话开出，指令是用户原话照转" : "这个任务由主会话开出，指令是模型写的") : "", bound.note, resolved.degradedNote ?? "", baseNote].filter(Boolean).join("；") } : {}),
-    ...(opts.automation ? { automation: opts.automation, modelInput: true } : {}),
     ...(opts.mainRequestId ? { mainRequestId: opts.mainRequestId, ...(opts.modelInput === false ? {} : { modelInput: true }) } : {}),
     ...(opts.delegation ? { delegation: opts.delegation } : {}),
     ...(opts.roomId ? { roomId: opts.roomId, ...(opts.roomSeat ? { roomSeat: opts.roomSeat } : {}) } : {}),
@@ -345,7 +325,6 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
     const sessions = createNewSessionService(roots);
     try {
       const session = await sessions.create({ taskId: id, providerId, cwd, control: "ownward", extraDirs, model, effort }, { roots, access });
-      if (t.automation) { t.automation = { ...t.automation, sessionId: session.id }; updateTask(id, { automation: t.automation }); }
       if ((providerId === "claude" || providerId === "agy" || providerId === "codex") && t.roleId && !t.kind && !t.verticalId) {
         const { loadAgentTools } = await import("./agent-tool-registry.ts"), { grantAgentTools } = await import("./agent-mcp.ts");
         await loadAgentTools();
@@ -355,10 +334,6 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
       const accepted = await sessions.send(session.id, { text: bound.context + workspaceNote + task, images: opts.images ?? [], clientMutationId: `dispatch:${id}` });
       if (!accepted.commandId || !accepted.runId || accepted.queued) throw Object.assign(new Error("后台首轮尚无 Runner 回执"), { code: "RUNNER_LAUNCH_UNCONFIRMED", outcomeUnknown: true });
       Object.assign(t, { launchState: "accepted", launchAcceptedAt: new Date().toISOString(), commandId: accepted.commandId, runId: accepted.runId });
-      if (t.automation) {
-        t.automation = { ...t.automation, commandId: accepted.commandId, runId: accepted.runId };
-        updateTask(id, { automation: t.automation });
-      }
     } catch (error: any) {
       let durable: Awaited<ReturnType<typeof durableLaunchReceipt>> = null;
       try { durable = await durableLaunchReceipt(DATA, id, error?.commandId); } catch { /* Original outcome still applies. */ }
@@ -367,12 +342,10 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
       if (durable) {
         const accepted = { ...identity, launchState: "accepted" as const, launchAcceptedAt: new Date().toISOString() };
         Object.assign(t, accepted);
-        if (t.automation) t.automation = { ...t.automation, ...identity };
-        updateTask(id, { ...accepted, ...(t.automation ? { automation: t.automation } : {}) });
+        updateTask(id, accepted);
       } else {
         if (error?.outcomeUnknown === true) {
-          if (t.automation) t.automation = { ...t.automation, ...identity };
-          updateTask(id, { ...identity, uncertain: true, ...(t.automation ? { automation: t.automation } : {}) });
+          updateTask(id, { ...identity, uncertain: true });
         } else {
           updateTask(id, { ...identity, status: "exited", endedAt: new Date().toISOString(), exitCode: 1, uncertain: false });
         }
@@ -383,8 +356,6 @@ export async function startWork(projectDir: string, task: string, opts: WorkOpti
 
   // 任务在 Runner submit 前已 durable 登记；这里不能再用旧快照整对象回写，
   // 否则极快的 terminal event 可能刚投影出的 endedAt/exitCode 会被覆盖。
-  // Provider 首次 persist 可能早于 tasks.json 登记；任务表落稳后再补一次统一身份，失败留给 daemon 重试。
-  (await import("./sessions/reconcile-log.ts")).reconcileLegacySessionsLogged(DATA, `[${t.id}]`);
   log(`work dispatched: [${t.id}] ${project} (${mode}${branch ? ", " + branch : ""})${t.roleId ? ` · 角色 ${t.roleId}${bound.created ? "（新建）" : ""}` : ""}`);
   titleFor(id, task).catch(() => {});   // 异步补精炼标题，不阻塞派发
   return t;
@@ -500,8 +471,51 @@ export function buildTerminalShellCommand(cwd: string, task: string, taskId: str
   return `cd ${shq(cwd)} && env ${clean} ${envAssign} ${cli} ${hookArgs}${roleArg}${shq(task)}`;
 }
 
-async function launchTerminal(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string }, roleContextFile?: string, role?: RoleEngineFields | null) {
-  const shellCmd = buildTerminalShellCommand(cwd, task, taskId, launch, cfg.dashboard?.port || 4517, roleContextFile, role);
+export function buildWindowsTerminalPowerShellCommand(
+  cwd: string,
+  task: string,
+  taskId: string,
+  launch: { launchId: string; tokenFile: string } | undefined,
+  port: number,
+  roleContextFile?: string,
+  role?: RoleEngineFields | null,
+): string {
+  const providerId = roleEngineOf(role).providerId;
+  const clearStmts = CLAUDE_CHILD_ENVS.map((v) => `Remove-Item Env:${v} -ErrorAction SilentlyContinue`);
+  const envStmts = [
+    `$env:OWNWARD_TASK_ID=${quotePowerShellLiteral(taskId)}`,
+    `$env:OWNWARD_PORT=${quotePowerShellLiteral(String(port))}`,
+    ...(launch?.launchId ? [`$env:OWNWARD_ADOPT_LAUNCH_ID=${quotePowerShellLiteral(launch.launchId)}`] : []),
+    ...(launch?.tokenFile ? [`$env:OWNWARD_ADOPT_TOKEN_FILE=${quotePowerShellLiteral(launch.tokenFile)}`] : []),
+  ];
+  const cdStmt = `Set-Location -LiteralPath ${quotePowerShellLiteral(cwd)}`;
+  if (providerId === "codex" || providerId === "agy" || providerId === "pi") {
+    const flag = providerId === "agy" ? "-i " : providerId === "pi" ? "-- " : "";
+    const promptExpr = roleContextFile
+      ? `((Get-Content -Raw -Encoding UTF8 -LiteralPath ${quotePowerShellLiteral(roleContextFile)}) + "\`n\`n" + ${quotePowerShellLiteral(task)})`
+      : quotePowerShellLiteral(task);
+    return [...clearStmts, ...envStmts, cdStmt, `& ${providerId} ${flag}${promptExpr}`].join("; ");
+  }
+  const roleExpr = roleContextFile
+    ? `--append-system-prompt (Get-Content -Raw -Encoding UTF8 -LiteralPath ${quotePowerShellLiteral(roleContextFile)}) `
+    : "";
+  return [...clearStmts, ...envStmts, cdStmt, `& ${providerId} ${roleExpr}${quotePowerShellLiteral(task)}`].join("; ");
+}
+
+async function launchTerminal(cwd: string, task: string, taskId: string, launch: { launchId: string; tokenFile: string } | undefined, roleContextFile?: string, role?: RoleEngineFields | null) {
+  const port = cfg.dashboard?.port || 4517;
+  if (process.platform === "win32") {
+    const psCmd = buildWindowsTerminalPowerShellCommand(cwd, task, taskId, launch, port, roleContextFile, role);
+    if (Bun.which("wt") || Bun.which("wt.exe")) {
+      const wt = await run(["wt.exe", "-d", cwd, "powershell.exe", "-NoExit", "-Command", psCmd], { timeoutMs: 15_000 });
+      if (wt.code === 0) return;
+    }
+    const r = await run(["cmd.exe", "/c", "start", "", "powershell.exe", "-NoExit", "-Command", psCmd], { timeoutMs: 15_000 });
+    if (r.code !== 0) throw new Error(`Windows 终端拉起失败: ${r.stderr.slice(0, 300)}`);
+    return;
+  }
+  const safeLaunch = launch ?? { launchId: "", tokenFile: "" };
+  const shellCmd = buildTerminalShellCommand(cwd, task, taskId, safeLaunch, port, roleContextFile, role);
   const r = await run([
     "osascript",
     "-e", `tell application "Terminal" to activate`,
@@ -512,29 +526,6 @@ async function launchTerminal(cwd: string, task: string, taskId: string, launch:
 
 function shq(s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`;
-}
-
-/** 接管外部 CC 会话：clawd / Terminal 跑过的会话变成 ownward 引擎任务，可续聊/审批。
- *  正在被别的端驱动（active）的会话拒绝接管——双端同时喂同一个 session 会精神分裂。 */
-export async function adoptCcSession(ccId: string): Promise<WorkTask> {
-  const { listCcSessions } = await import("./cc-sessions.ts");
-  const meta = listCcSessions().find((x) => x.id === ccId);
-  if (!meta) throw new Error("会话不在列表中（刷新后再试）");
-  if (meta.active) throw new Error("会话正在被其他端驱动，等它空闲（2 分钟无写入）再接管");
-  if (!meta.cwd || !existsSync(meta.cwd)) throw new Error(`原工作目录不存在: ${meta.cwd || "(未知)"}`);
-  const toolSessionId = ccId.split("/").pop()!;
-
-  const id = `${fmt(new Date(), "date").replaceAll("-", "")}-${Math.random().toString(36).slice(2, 6)}`;
-  const t: WorkTask = {
-    id, project: meta.project, projectDir: meta.cwd, cwd: meta.cwd,
-    task: `接管会话：${meta.title.slice(0, 80)}`, mode: "claude-bg", engine: true,
-    startedAt: new Date().toISOString(), status: "exited", exitCode: 0, harvested: true,
-  };
-  addTask(t);
-  try { await (await import("./session-service.ts")).createNewSessionService([meta.cwd]).adopt({ taskId: id, providerId: "claude", nativeRef: toolSessionId, cwd: meta.cwd, control: "ownward" }, { roots: [meta.cwd], access: adoptAccess() }); }
-  catch (error) { removeTask(id); throw error; }
-  log(`cc session adopted: [${id}] ${meta.project} (${toolSessionId})`);
-  return t;
 }
 
 /** 分叉会话：新开一个任务，带着原任务会话的完整上下文与配置继续；原任务照常可用。
@@ -692,7 +683,7 @@ export function reapExitedAt(dataRoot = DATA): WorkTask[] {
       t.endedAt = new Date().toISOString();
       patches.set(t.id, { status: t.status, exitCode: t.exitCode, endedAt: t.endedAt });
       changed.push(t);
-    } else if (!t.engine && t.pid && !processAlive(t.pid)) {
+    } else if (!t.engine && t.pid && !pidAlive(t.pid)) {
       // 仅旧式 nohup 任务：进程死了却没留退出标记（nohup 组被 daemon 重启连坐杀掉、或异常死亡）→
       // 别让任务永远挂 running（血泪：codex-bg 任务挂了 17 小时「运行中」）。
       // Runner 引擎任务不走 pid 推断；它们只由上面的 durable Run terminal 收敛。
@@ -710,9 +701,4 @@ export function reapExitedAt(dataRoot = DATA): WorkTask[] {
 
 export function reapExited(): WorkTask[] {
   return reapExitedAt(DATA);
-}
-
-/** pid 存活探测（signal 0 不发信号只查权限/存在） */
-function processAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
 }

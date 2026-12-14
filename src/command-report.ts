@@ -129,20 +129,3 @@ export async function judgeCommandDetail(deps: CommandDeps, t: WorkTask, mutatio
   const finalText = window.findLast((m) => m.role === "assistant" && (m.text || "").trim())?.text ?? "";
   return { ...reportFromCommand(end.type, state?.messages ?? [], command.createdAt, end.at), window, finalText };
 }
-
-/** 原始命令证据不经过当前会话的 /new / handoff 展示截断，也不混入相邻轮次。缺payload/sequence则报不可读。 */
-export async function commandMessages(root: string, commandId: string): Promise<TurnMsg[]> {
-  const { RunnerCommandJournal, RunnerEventJournal, readArchivedSessionEvents } = await import("./runner/journals.ts"), { RunnerAgentStateProjector } = await import("./kernel/sessions/runner-consumer.ts"), { SessionRepository } = await import("./sessions/repository.ts");
-  const command = new RunnerCommandJournal(root).find(commandId);
-  if (!command) throw new Error("原命令不存在");
-  const session = new SessionRepository(root).getById(command.sessionId);
-  if (!session || session.providerId !== command.providerId) throw new Error("原会话身份不存在或冲突");
-  const journal = new RunnerEventJournal(root), seen = new Set<string>();
-  const events = [...journal.readStrict(), ...readArchivedSessionEvents(root, command.sessionId)].filter((e) => e.commandId === commandId && !seen.has(e.eventId) && !!seen.add(e.eventId)).sort((a, b) => a.sequence - b.sequence);
-  const projector = new RunnerAgentStateProjector(session, (e) => { const raw = journal.readPayload(e); if (raw === undefined) throw new Error("原轮次payload缺失"); return JSON.parse(raw); }, () => command, [], 1_000_000);
-  for (let i = 0; i < events.length; i++) {
-    const e = events[i]; if (e.sequence !== i + 1 || e.runId !== command.runId || e.sessionId !== command.sessionId) throw new Error("原轮次证据不完整或身份冲突");
-    projector.apply(e);
-  }
-  return projector.state().messages;
-}

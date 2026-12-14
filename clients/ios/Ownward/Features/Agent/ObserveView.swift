@@ -1,9 +1,8 @@
-// 旁观 + 接管（对齐 web/tasks.js 的 pollCcObserve / adoptCc / adoptTerminal，android ui/ObserveScreen.kt）。
+// 旁观 + 接管（对齐 android ui/ObserveScreen.kt）。
 // 两种入口：
 //  - 外部会话（ccId）：本机 Terminal/clawd 跑的 Claude 或 Codex 会话，只读增量跟读；
 //    「接管续聊」= 签凭证 → 接管成 ownward 任务
-//  - terminal 任务（taskId）：ownward 派到 Terminal 窗口的任务，底层 Claude 会话 id 由服务端认领；
-//    「接管到引擎」一步到位
+//  - 历史 terminal 任务（taskId）：只读增量跟读底层 Claude 会话
 // 接管成功后 onAdopted(新任务 id)，调用方直接跳会话页续聊。
 import SwiftUI
 
@@ -72,25 +71,20 @@ final class ObserveStore {
         return (meta?.active == true || grewLast) ? .milliseconds(2500) : .seconds(8)
     }
 
-    /// 接管：外部会话走「签凭证 → 接管」两步，terminal 任务一步到位。返回新任务 id
+    /// 接管外部会话：走「签凭证 → 接管」两步。返回新任务 id
     func adopt() async -> String? {
-        guard !adopting else { return nil }
+        guard !adopting, !isTerminal else { return nil }
         adopting = true
         defer { adopting = false }
         do {
-            let r: DispatchResult
-            if isTerminal, let tid = taskId {
-                r = try await client.adoptTerminal(taskId: tid)
-            } else {
-                guard let id = sessionId else { error = "会话还没就绪"; return nil }
-                let cap = try await client.ccAdoptCapability(id: id)
-                guard cap.ok, let token = cap.adoptToken, !token.isEmpty else {
-                    error = cap.msg.isEmpty ? "无法签发接管凭证" : cap.msg
-                    Haptics.error()
-                    return nil
-                }
-                r = try await client.ccAdopt(id: id, adoptToken: token)
+            guard let id = sessionId else { error = "会话还没就绪"; return nil }
+            let cap = try await client.ccAdoptCapability(id: id)
+            guard cap.ok, let token = cap.adoptToken, !token.isEmpty else {
+                error = cap.msg.isEmpty ? "无法签发接管凭证" : cap.msg
+                Haptics.error()
+                return nil
             }
+            let r = try await client.ccAdopt(id: id, adoptToken: token)
             guard r.ok else { error = r.msg; Haptics.error(); return nil }
             guard let newId = r.taskId else {
                 error = r.msg.isEmpty ? "已接管，但没拿到新会话 id" : r.msg
@@ -140,7 +134,9 @@ struct ObserveView: View {
                 ErrorBanner(message: store.error)
             }
         }
-        .safeAreaBar(edge: .bottom) { adoptBar }
+        .safeAreaBar(edge: .bottom) {
+            if !store.isTerminal { adoptBar }
+        }
         .toolbar(.hidden, for: .tabBar)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -188,21 +184,20 @@ struct ObserveView: View {
                         ProgressView().controlSize(.small)
                         Text("正在接管…").padding(.leading, 8)
                     } else {
-                        Text(store.isTerminal ? "接管到引擎" : "接管续聊")
+                        Text("接管续聊")
                     }
                     Spacer()
                 }
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(store.adopting || (store.sessionId == nil && !store.isTerminal))
+            .disabled(store.adopting || store.sessionId == nil)
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     private var hint: String {
         if store.meta?.active == true { return "会话正被其他端驱动（2 分钟内有写入），空闲后才能接管" }
-        if store.isTerminal { return "接管后 Terminal 任务收尾，会话转由 ownward 引擎续聊（Terminal 里的会话须已空闲）" }
         return "接管后变成 ownward 会话，可在手机上直接续聊、审批"
     }
 }

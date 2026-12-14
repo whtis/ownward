@@ -18,8 +18,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     # 版本约定（dev-guidelines）：CFBundleShortVersionString 只能是纯数字点分（App Store 校验），
     # 渠道+日期（0.1.0-alpha.20260823）放 Info.plist 的 OwnwardVersionName；build = YYYYMMDDN
-    MARKETING_VERSION: "4.9.0"
-    CURRENT_PROJECT_VERSION: "202612101"
+    MARKETING_VERSION: "4.10.0"
+    CURRENT_PROJECT_VERSION: "202612151"
     OWNWARD_BUNDLE_ID: ai.ownward.app
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
@@ -47,7 +47,7 @@ targets:
         CFBundleDisplayName: Ownward
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        OwnwardVersionName: "4.9.0"
+        OwnwardVersionName: "4.10.0"
         UILaunchScreen: {}
         # ownward:// 深链（服务端 src/app-links.ts 定的格式；飞书卡片「在 App 打开」）
         CFBundleURLTypes:
@@ -57,7 +57,9 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         ITSAppUsesNonExemptEncryption: false
-        NSPhotoLibraryUsageDescription: "选择图片发给 agent 或 AI 对话"
+        NSPhotoLibraryUsageDescription: "选择照片或视频上传到资料库，或选择图片用于对话"
+        NSCameraUsageDescription: "拍摄照片或视频上传到个人资料库"
+        NSMicrophoneUsageDescription: "拍摄视频时录入声音"
         # 看图页分享面板里的「存储图像」由系统代存，但系统要求有这条说明（缺了点「存储图像」会直接崩）；App 自己不申请相册权限
         NSPhotoLibraryAddUsageDescription: "把查看的图片存到相册"
         # daemon 多半是 http://LAN / Tailscale 地址；公网部署请自己套 TLS（README 隐私与安全）

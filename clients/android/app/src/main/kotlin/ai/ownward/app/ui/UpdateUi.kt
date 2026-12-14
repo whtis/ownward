@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -206,13 +207,11 @@ fun UpdateBottomSheet(
                     color = ownwardColors.Surface2,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
+                    MarkdownText(
                         text = rel.notes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ownwardColors.Text,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(140.dp)
+                            .heightIn(max = 220.dp)
                             .verticalScroll(rememberScrollState())
                             .padding(12.dp),
                     )

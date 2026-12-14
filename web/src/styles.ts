@@ -10,6 +10,8 @@ import "./work/panel.css";
 import "./share/share.css";
 import "./work/work.css";
 import "./work/conversation.css";
+import "./work/local-file.css";
+import "./side-pane/side-pane.css";
 import "./work/dock.css";
 import "./work/gaps.css";
 import "./work/collaboration.css";

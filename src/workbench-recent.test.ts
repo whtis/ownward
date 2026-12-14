@@ -200,7 +200,7 @@ describe("recent Ownward sessions", () => {
       const script = `
         const { cfg } = await import(${JSON.stringify(join(import.meta.dir, "util.ts"))});
         cfg.labs = { rooms: true };
-        if (cfg.sources?.github) cfg.sources.github.enabled = false;
+        if (cfg.connectors?.github) cfg.connectors.github.enabled = false;
         const { saveRoom, appendTimeline, getRoom } = await import(${JSON.stringify(join(import.meta.dir, "rooms/store.ts"))});
         const { listPinned } = await import(${JSON.stringify(join(import.meta.dir, "pinned-sessions.ts"))});
         const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
@@ -346,6 +346,7 @@ describe("recent Ownward sessions", () => {
         const as3 = await get("/api/assistant");
         const archIdx3 = await get("/api/sessions/archived");
         console.log("__BIDIR__" + JSON.stringify({ cardArch, recent1, archived1, as1, sessRest, recent2, as2, sessArch, as3, archIdx3 }));
+        process.exit(0);
       `;
       const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -369,5 +370,66 @@ describe("recent Ownward sessions", () => {
       expect(res.as3.archivedThreads["u-sync-1"]).toBeTruthy();
       expect(res.archIdx3.assistantArchived["u-sync-1"]).toBeTruthy();
     } finally { rmSync(root, { recursive: true, force: true }); }
-  });
+  }, 15_000);
+
+  test("多派发主对话事卡闭环：/api/work/items/:id 返回 assistantThread 回跳与兄弟列表，/api/search 可搜已派发事卡并屏蔽 org-main", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ownward-multi-dispatch-")), data = join(root, "data"), cwd = join(root, "project");
+    try {
+      mkdirSync(cwd); mkdirSync(join(data, "tasks"), { recursive: true }); mkdirSync(join(data, "assistant"), { recursive: true });
+      writeFileSync(join(data, "tasks.json"), JSON.stringify([
+        { id: "org-main-1", project: "ownward", cwd, kind: "org-main", title: "TIS.ME 主会话", task: "主会话系统上下文", mode: "claude-bg", engine: true, startedAt: "2026-12-13T08:00:00.000Z", status: "running" },
+        { id: "20261213-jfws", project: "internal", cwd, roleName: "ownward Owner", title: "核查仓库遗留状态", task: "只读核查 internal", modelInput: true, mode: "claude-bg", engine: true, startedAt: "2026-12-13T10:56:00.000Z", endedAt: "2026-12-13T10:59:00.000Z", status: "exited", exitCode: 0 },
+        { id: "20261213-ui3e", project: "erp", cwd, roleName: "ERP Owner", title: "核查本地改动与分支", task: "只读核查 erp", modelInput: true, mode: "claude-bg", engine: true, startedAt: "2026-12-13T10:56:10.000Z", endedAt: "2026-12-13T11:03:00.000Z", status: "exited", exitCode: 0 },
+      ]));
+      writeFileSync(join(data, "tasks/org-main-1.session.json"), JSON.stringify({
+        messages: [{ role: "user", text: "四个仓库未提交代码", ts: "2026-12-13T10:55:00.000Z" }, { role: "assistant", text: "主会话内部编排记录", ts: "2026-12-13T10:57:00.000Z" }],
+        lastActivityAt: Date.parse("2026-12-13T10:57:00.000Z"),
+      }));
+      writeFileSync(join(data, "tasks/20261213-jfws.session.json"), JSON.stringify({
+        messages: [{ role: "user", text: "只读核查 internal", ts: "2026-12-13T10:56:00.000Z" }, { role: "assistant", text: "internal 无未推风险", ts: "2026-12-13T10:59:00.000Z" }],
+        lastActivityAt: Date.parse("2026-12-13T10:59:00.000Z"),
+      }));
+      writeFileSync(join(data, "tasks/20261213-ui3e.session.json"), JSON.stringify({
+        messages: [{ role: "user", text: "只读核查 erp", ts: "2026-12-13T10:56:10.000Z" }, { role: "assistant", text: "erp 分支已过时", ts: "2026-12-13T11:03:00.000Z" }],
+        lastActivityAt: Date.parse("2026-12-13T11:03:00.000Z"),
+      }));
+      writeFileSync(join(data, "assistant/thread.jsonl"), [
+        JSON.stringify({ id: "mxkjlpvh-kze7h", role: "assistant", ts: "2026-12-12T15:01:16.733Z", text: "### 🧹 Git 清理提醒：4 个仓库未提交/未推送" }),
+        JSON.stringify({ id: "u-follow", role: "user", ts: "2026-12-13T10:55:04.143Z", threadId: "mxkjlpvh-kze7h", text: "看下四个仓库的未提交代码都是啥" }),
+        JSON.stringify({ id: "d-1", role: "assistant", ts: "2026-12-13T10:57:31.916Z", replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "已派两个 Owner 核查", dispatch: { taskId: "20261213-ui3e", mode: "new" } }),
+        JSON.stringify({ id: "d-2", role: "assistant", ts: "2026-12-13T10:57:31.916Z", replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "交给 ownward Owner 了", dispatch: { taskId: "20261213-jfws", mode: "new" } }),
+      ].join("\n") + "\n");
+
+      const script = `
+        const { handleWorkbench } = await import(${JSON.stringify(join(import.meta.dir, "workbench.ts"))});
+        const get = async (path) => {
+          const u = new URL("http://localhost" + path);
+          return await (await handleWorkbench(new Request(u), u)).json();
+        };
+        const detail = await get("/api/work/items/20261213-jfws");
+        const searchFollow = await get("/api/search?q=" + encodeURIComponent("四个仓库"));
+        const searchRem = await get("/api/search?q=" + encodeURIComponent("清理提醒"));
+        console.log("__MULTI__" + JSON.stringify({ detail, searchFollow, searchRem }));
+        process.exit(0);
+      `;
+      const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: import.meta.dir, env: { ...process.env, OWNWARD_DATA_ROOT: data }, stdout: "pipe", stderr: "pipe" });
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      expect(code, err).toBe(0);
+      const line = out.split("\n").find((l) => l.startsWith("__MULTI__")) || "";
+      const res = JSON.parse(line.slice("__MULTI__".length));
+
+      expect(res.detail.ok).toBeTrue();
+      expect(res.detail.ask).toBe("看下四个仓库的未提交代码都是啥");
+      expect(res.detail.assistantThread).toMatchObject({
+        id: "as:mxkjlpvh-kze7h",
+        threadId: "mxkjlpvh-kze7h",
+      });
+      expect(res.detail.assistantThread.siblings.map((s: any) => s.taskId)).toEqual(["20261213-ui3e", "20261213-jfws"]);
+
+      // 搜索既能命中已派发的主对话事卡，又绝不泄漏底层 org-main 主会话
+      expect(res.searchFollow.hits.some((h: any) => h.taskId === "as:mxkjlpvh-kze7h")).toBeTrue();
+      expect(res.searchFollow.hits.some((h: any) => h.taskId === "org-main-1")).toBeFalse();
+      expect(res.searchRem.hits.some((h: any) => h.taskId === "as:mxkjlpvh-kze7h")).toBeTrue();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 15_000);
 });

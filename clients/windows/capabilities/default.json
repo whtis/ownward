@@ -1,0 +1,12 @@
+{
+  "identifier": "desktop-bridge",
+  "description": "Grant only the single Ownward desktop bridge command to local and user-configured remote Ownward workbench origins.",
+  "windows": ["*"],
+  "remote": {
+    "urls": ["http://*", "http://*:*", "https://*", "https://*:*"]
+  },
+  "permissions": [
+    "core:default",
+    "allow-desktop-post"
+  ]
+}

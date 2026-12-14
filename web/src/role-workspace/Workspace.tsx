@@ -4,6 +4,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { effect } from "@preact/signals";
+import { modKey } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { ObserveSidebar } from "../observe/ObserveSidebar.tsx";
@@ -15,10 +16,11 @@ import { roles, loadRoles } from "../roles/store.ts";
 import { roleUsable } from "../roles/model.ts";
 import { assistantName } from "../state/assistant-name.ts";
 import { closeDrawer, drawerOverlayMode, panelTab } from "../state/drawer.ts";
+import { hideSidePane } from "../side-pane/signals.ts";
 import { pendingDecisions } from "../state/decisions.ts";
 import { CHAT_MIN_W, DRAWER_FIT_W, MATTERS_FIT_W, effectivePaneWidth, fitsRightColumn, shellRailFootprint } from "../state/panes.ts";
 import { SplitHandle } from "../layout/SplitHandle.tsx";
-import { closePeek, listOpen, mattersOpen, setMattersOpen, sidebarCollapsed, sidebarPeek, syncMattersPreference, toggleList, v4ShellActive, workItems } from "../state/work.ts";
+import { closePeek, listOpen, mattersOpen, setMattersOpen, sidebarCollapsed, syncMattersPreference, toggleList, workItems } from "../state/work.ts";
 import { topLayer } from "../a11y.ts";
 import type { WorkItem } from "../types.ts";
 import { paneKind } from "../new/route-kinds.ts";
@@ -42,7 +44,8 @@ const MattersPanel = lazyPage<MattersPanelProps>(() => import("./MattersPanel.ts
 /** 旧版非 V4 壳的兜底轨宽（用于无外框单测）。 */
 const RAIL_W = 70;
 
-export function Workspace({ item, children, width, onResize, onResizeKey }: {
+export function Workspace({ item, children, width, onResize, onResizeKey, desktopSidebar: v4Desktop }: {
+  desktopSidebar: boolean;
   item: WorkItem | null; children: ComponentChildren; width: number;
   onResize: (event: PointerEvent) => void; onResizeKey: (event: KeyboardEvent) => void;
 }) {
@@ -56,6 +59,8 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const [viewportW, setViewportW] = useState(() => (typeof window !== "undefined" && window.innerWidth) || 1440);
   const previous = useRef(r.item);
   const sidebarScroll = useRef<HTMLDivElement>(null);
+  const lastSidebarTop = useRef(0);
+  const mobileGroups = useRef<Record<string, boolean>>({});
   const returnFocus = useRef<HTMLElement | null>(null);
   const entryRequest = useRef<AbortController | null>(null);
   const [entryStatus, setEntryStatus] = useState<{ key: string; error: string } | null>(null);
@@ -102,7 +107,6 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const listKnown = !!listState?.loaded || !!fullReady;
   const canCreate = selectedRole === ASSISTANT || selectedRole === UNASSIGNED || !!selected.role && roleUsable(selected.role);
   const phone = isPhone();
-  const v4Desktop = v4ShellActive.value && !phone;
   const sidebarVisible = v4Desktop ? false : wide ? !sidebarCollapsed.value : listOpen.value || phone && !r.item;
   const shellRailW = v4Desktop ? shellRailFootprint(true, false) : RAIL_W;
   const innerLeftW = sidebarVisible && wide ? width : 0;
@@ -163,6 +167,9 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
     else if (returnFocus.current) document.getElementById(`nx-rw-tab-${sidebarTab}`)?.focus();
     returnFocus.current = null;
   }, [phoneList, sidebarTab]);
+  useLayoutEffect(() => {
+    if (sidebarVisible && sidebarScroll.current) sidebarScroll.current.scrollTop = lastSidebarTop.current;
+  }, [sidebarVisible]);
   const currentBucket = item ? bucketOf(item) : null;
   useEffect(() => {
     if (!sidebarVisible || sidebarTab !== "matters" || !r.item || r.item === "assistant" || r.item.startsWith("as:")) return;
@@ -171,7 +178,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
     const current = box?.querySelector<HTMLElement>('.nx-row[aria-current="true"]');
     if (!box || !current) return;
     const outer = box.getBoundingClientRect(), row = current.getBoundingClientRect();
-    if (row.top < outer.top + 32 || row.bottom > outer.bottom) {
+    if (outer.height > 0 && (row.top < outer.top + 32 || row.bottom > outer.bottom)) {
       box.scrollTop += row.top - outer.top - 32;
     }
   }, [r.item, currentBucket, sidebarVisible, sidebarTab]);
@@ -264,7 +271,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   }
   /** 点事项 / 角标只换中间聊天：不碰右栏开合（不为了露出选中行擅自把栏打开或关掉）。 */
   function openMatter(id: string, key = selectedRole) { open(id, key); }
-  function openMatters() { if (panelTab.value !== null) closeDrawer(); setMattersOpen(true); if (!mattersColumn) listOpen.value = false; }
+  function openMatters() { if (panelTab.value !== null) closeDrawer(); hideSidePane(); setMattersOpen(true); if (!mattersColumn) listOpen.value = false; }
   // 关闭后等这一帧的卸载走完再把焦点还给入口；a11y 的入场/移除定时器都不会把它抢走。
   function closeMatters() { setMattersOpen(false); setTimeout(() => mattersToggle.current?.focus(), 0); }
   function toggleMattersPanel() { if (mattersVisible) closeMatters(); else openMatters(); }
@@ -276,7 +283,7 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const toolbarLabel = observing ? t("旁观") : r.item === "roles" ? t("角色") : isRolesManage ? t("新建角色") : selected.name;
   const unifiedSessionHeader = !!item && !!r.item && !paneKind(r.item) && composeTarget(item).kind === "session";
   const sidebarButton = !v4Desktop ? (
-    <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（⌘1）")} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}>
+    <button type="button" class="nx-btn ghost nx-rw-sidebar-toggle" title={t("工作列表（{0}）", modKey("1"))} aria-label={t(sidebarVisible ? "收起工作侧栏" : "展开工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}>
       <svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M8 3v14"/></svg>
     </button>
   ) : null;
@@ -297,10 +304,10 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
   const chrome: WorkspaceChrome | null = unifiedSessionHeader ? { sidebarButton, roleCrumb, mattersControl, drawerDocked, stageWidth: availableW } : null;
   return (
     <div ref={layoutRef} class="nx-role-layout" style={`--nx-matters-w:${mattersW}px`} data-sidebar-collapsed={!sidebarVisible ? "true" : undefined} data-matters-open={mattersVisible ? "true" : undefined} data-matters-mode={mattersColumn ? "column" : "overlay"}>
-      <aside class="nx-list nx-role-list" id="nx-role-sidebar" aria-label={t("工作列表")} data-work-sidebar>
+      {!v4Desktop && <aside class="nx-list nx-role-list" id="nx-role-sidebar" aria-label={t("工作列表")} data-work-sidebar>
         <div class="nx-rw-sidebar-head">
           <strong>{t("工作")}</strong>
-          <button type="button" class="nx-icon-btn" data-act="open-search" aria-label={t("搜索全部工作")} title={t("搜索与命令（⌘K）")} onClick={() => { listOpen.value = false; paletteOpen.value = true; }}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg></button>
+          <button type="button" class="nx-icon-btn" data-act="open-search" aria-label={t("搜索全部工作")} title={t("搜索与命令（{0}）", modKey("K"))} onClick={() => { listOpen.value = false; paletteOpen.value = true; }}><svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></svg></button>
           <button type="button" class="nx-icon-btn nx-rw-sidebar-toggle nx-rw-sidebar-close" aria-label={t("收起工作侧栏")} aria-expanded={sidebarVisible} aria-controls="nx-role-sidebar" onClick={toggleList}>×</button>
         </div>
         <div class="nx-rw-assistant">
@@ -316,14 +323,15 @@ export function Workspace({ item, children, width, onResize, onResizeKey }: {
         }}>
           {(["matters", "observe"] as const).map((tab) => <button key={tab} type="button" class="nx-ptab" role="tab" id={`nx-rw-tab-${tab}`} aria-controls={`nx-rw-pane-${tab}`} aria-selected={sidebarTab === tab} tabIndex={sidebarTab === tab ? 0 : -1} onClick={() => { closePeek(); setSidebarTab(tab); }}>{t(tab === "matters" ? "会话" : "旁观")}</button>)}
         </div>
-        <div class="nx-list-scroll nx-rw-work-scroll" role="tabpanel" id="nx-rw-pane-matters" aria-labelledby="nx-rw-tab-matters" hidden={sidebarTab !== "matters"} ref={sidebarScroll}>
-          <SidebarGroups item={item} selected={r.item} onItem={(it) => openFromSidebar(it.id, ownerOf(it.id, it) || UNASSIGNED)} />
+        <div class="nx-list-scroll nx-rw-work-scroll" role="tabpanel" id="nx-rw-pane-matters" aria-labelledby="nx-rw-tab-matters" hidden={sidebarTab !== "matters"} ref={sidebarScroll} onScroll={(e) => { lastSidebarTop.current = e.currentTarget.scrollTop; }}>
+          <SidebarGroups item={item} selected={r.item} onItem={(it) => openFromSidebar(it.id, ownerOf(it.id, it) || UNASSIGNED)}
+            savedGroups={mobileGroups} />
         </div>
         <div class="nx-list-scroll" role="tabpanel" id="nx-rw-pane-observe" aria-labelledby="nx-rw-tab-observe" hidden={sidebarTab !== "observe"}>
           <ObserveSidebar selected={r.item} visible={sidebarVisible && sidebarTab === "observe"} onOpen={(id) => openFromSidebar(id, ASSISTANT)} />
         </div>
-      </aside>
-      <div class="nx-list-resize" role="separator" aria-label={t("调整列表宽度")} aria-orientation="vertical" aria-valuenow={width} aria-valuemin={240} aria-valuemax={400} tabIndex={0} onPointerDown={onResize} onKeyDown={onResizeKey} />
+      </aside>}
+      {!v4Desktop && <div class="nx-list-resize" role="separator" aria-label={t("调整列表宽度")} aria-orientation="vertical" aria-valuenow={width} aria-valuemin={240} aria-valuemax={400} tabIndex={0} onPointerDown={onResize} onKeyDown={onResizeKey} />}
       <div class="nx-rw-center">
         {!unifiedSessionHeader && (
           <div class="nx-rw-toolbar" data-minimal={toolbarMinimal ? "true" : undefined}>

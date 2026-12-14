@@ -118,13 +118,13 @@ function onFrame(frame: any) {
       complete("verify-done"); return;
     }
     if (text === "QUESTION") { waiting = "approval"; write({ type: "control_request", request_id: "approval-1", request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [{ question: "Which way?", options: [{ label: "Left" }, { label: "Right" }] }] } } }); return; }
-    if (text === "STDERR_EXIT") { process.stderr.write("S".repeat(50_000)); process.exit(9); return; }
+    if (text === "STDERR_EXIT") { process.stderr.write("S".repeat(50_000)); process.exit(9); }
     if (text === "COST_USAGE") { completeWithCost("cost"); return; }
     // 有增量键、但各桶都没报 costUSD：费用留空，不许退回进程累计的 total_cost_usd
     if (text === "COST_NO_BUCKET") { write({ type: "assistant", message: { model: "fake-claude", usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: "text", text: "nb" }] } }); write({ type: "result", is_error: false, usage: { input_tokens: 1, output_tokens: 1 }, total_cost_usd: 0.9, model_usage_since_last_result: { "fake-claude": { inputTokens: 1, outputTokens: 1 } } }); return; }
     if (text === "ZERO_USAGE") { completeWithUsage("zero", { input_tokens: 0, output_tokens: 0 }); return; }
     if (text === "CHUNKED") { const line = JSON.stringify({ type: "assistant", message: { model: "fake-claude", usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: "text", text: "chunked" }] } }) + "\n"; process.stdout.write(line.slice(0, 17)); setTimeout(() => { process.stdout.write(line.slice(17)); write({ type: "result", is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }); }, 5); return; }
-    if (text === "EOF") { process.exit(7); return; }
+    if (text === "EOF") { process.exit(7); }
     if (text === "RESULT_THEN_LINGER") { complete(`linger:pid:${process.pid}`); setTimeout(() => process.exit(0), 250); return; }
     if (text === "APPROVAL") { waiting = "approval"; write({ type: "control_request", request_id: "approval-1", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "git push" } } }); return; }
     // 后台子代理（2026-10-08 真 CLI 抓帧）：task_started + background_tasks_changed → 主线程 result；

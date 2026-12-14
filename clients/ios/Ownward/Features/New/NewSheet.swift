@@ -46,7 +46,6 @@ struct NewSheet: View {
         }
     }
 }
-
 /// 一行联系人：头像（主助手实色 O、角色淡底首字、其他用图标）+ 名字 + 一句说明
 struct ContactRow: View {
     let contact: Contact
@@ -102,6 +101,7 @@ struct DraftView: View {
     @State private var uploadingCount = 0
     @State private var fileImporterPresented = false
     @State private var sending = false
+    @State private var newEngine: ActiveEngineSpec?
     @State private var error: String?
     @State private var cid = mutationId()
     @FocusState private var focused: Bool
@@ -121,20 +121,28 @@ struct DraftView: View {
         }
         .background(OW.bg)
         .safeAreaBar(edge: .bottom) {
-            ComposerBar(
-                text: $text,
-                pendingImages: $pendingImages,
-                pickerItems: $pickerItems,
-                canSend: !sending,
-                busy: sending,
-                placeholder: placeholder,
-                onSend: { Task { await send() } },
-                pendingUploads: pendingUploads,
-                uploadingCount: uploadingCount,
-                onRemoveUpload: { name in removeUpload(name) },
-                onPickFiles: { fileImporterPresented = true },
-                focused: $focused
-            )
+            VStack(spacing: 4) {
+                HStack {
+                    DraftEnginePicker(client: client, selection: $newEngine)
+                    Spacer()
+                }
+                .padding(.horizontal, 16).padding(.top, 6)
+                ComposerBar(
+                    text: $text,
+                    pendingImages: $pendingImages,
+                    pickerItems: $pickerItems,
+                    canSend: !sending,
+                    busy: sending,
+                    placeholder: placeholder,
+                    onSend: { Task { await send() } },
+                    pendingUploads: pendingUploads,
+                    uploadingCount: uploadingCount,
+                    onRemoveUpload: { name in removeUpload(name) },
+                    onPickFiles: { fileImporterPresented = true },
+                    focused: $focused
+                )
+            }
+            .background(.ultraThinMaterial)
         }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
@@ -249,16 +257,16 @@ struct DraftView: View {
             let cardId: String?
             switch target {
             case .assistant:
-                let r = try await client.assistantSend(text: t, clientMutationId: cid, images: imgs, uploadScope: sc)
+                let r = try await client.assistantSend(text: t, clientMutationId: cid, engine: newEngine, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没发出去", "Not sent") : r.msg) }
                 cardId = draftCardId(target, sendId: r.id, taskId: nil)
             case .role(let id, _, _, _):
-                let r = try await client.assistantDispatchRole(roleId: id, text: t, images: imgs, uploadScope: sc)
+                let r = try await client.assistantDispatchRole(roleId: id, text: t, engine: newEngine, images: imgs, uploadScope: sc)
                 if !r.ok { throw ApiError(code: 200, message: r.msg.isEmpty ? tr("没派出去", "Not dispatched") : r.msg) }
                 cardId = draftCardId(target, sendId: nil, taskId: r.taskId)
             }
             Haptics.success()
-            text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; cid = mutationId()
+            text = ""; pendingImages = []; pendingUploads = []; uploadScope = nil; newEngine = nil; cid = mutationId()
             onSent(cardId.map { .id($0) } ?? .newSince(sentAt))
         } catch {
             self.error = error.userMessage; Haptics.error()
@@ -305,38 +313,5 @@ struct DraftHead: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
-    }
-}
-
-/// 只发文字的输入条（主助手 / 草稿用；会话页的 ComposerBar 带图片、排队、斜杠补全，这里都不需要）
-struct PlainComposer: View {
-    @Binding var text: String
-    var placeholder = tr("发消息…", "Message…")
-    var busy = false
-    @FocusState.Binding var focused: Bool
-    let onSend: () -> Void
-
-    var body: some View {
-        let can = !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        HStack(alignment: .bottom, spacing: 8) {
-            TextField(placeholder, text: $text, axis: .vertical)
-                .lineLimit(1...6)
-                .font(.owBodyM)
-                .focused($focused)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-            Button { Haptics.action(); onSend() } label: {
-                Group {
-                    if busy { ProgressView() } else { Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold)) }
-                }
-                .frame(width: 36, height: 36)
-            }
-            .buttonStyle(.glassProminent)
-            .frame(minWidth: 44, minHeight: 44)
-            .disabled(!can)
-            .padding(.trailing, 6).padding(.bottom, 4)
-            .accessibilityLabel(tr("发送", "Send"))
-        }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .padding(.horizontal, 12).padding(.bottom, 8)
     }
 }

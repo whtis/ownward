@@ -6,7 +6,7 @@ on:
   release:
     types: [published]
   workflow_run:
-    workflows: ["android-release", "macos-release"]
+    workflows: ["android-release", "macos-release", "windows-release"]
     types: [completed]
   workflow_dispatch:
 permissions:
@@ -125,7 +125,7 @@ jobs:
               continue
             zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip') and 'arm64' in x.get('name', '')), None)
             if not zip_asset:
-              zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip')), None)
+              zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip') and 'windows' not in x.get('name', '').lower()), None)
 
             name = tag.removeprefix('v')
             build = 0
@@ -221,6 +221,132 @@ jobs:
             json.dump(out_macos, f, ensure_ascii=False)
           print(f'Generated site/macos.json -> {name} ({build})')
           MACOS_PY
+      - name: Generate Windows metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'WINDOWS_PY'
+          import json, re, subprocess, sys
+
+          raw = subprocess.check_output(['gh', 'api', 'repos/whtis/ownward/releases?per_page=50'], text=True)
+          releases = json.loads(raw)
+
+          android_builds = {}
+          for r in releases:
+            if r.get('draft'):
+              continue
+            tag = r.get('tag_name', '')
+            if tag.startswith('android-v') and '+' in tag:
+              aname, acode = tag.removeprefix('android-v').rsplit('+', 1)
+              if acode.isdigit():
+                android_builds[aname] = max(android_builds.get(aname, 0), int(acode))
+
+          candidates = []
+          for r in releases:
+            if r.get('draft') or r.get('prerelease'):
+              continue
+            tag = r.get('tag_name', '')
+            if not re.match(r'^v\d+\.\d+\.\d+', tag):
+              continue
+            setup = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.exe') and 'windows' in x.get('name', '').lower()), None)
+            if not setup:
+              continue
+            zip_asset = next((x for x in r.get('assets', []) if x.get('name', '').endswith('.zip') and 'windows' in x.get('name', '').lower()), None)
+
+            name = tag.removeprefix('v')
+            build = 0
+            arch = 'x64'
+            min_windows = '10.0.19041'
+            notes = ''
+            sha = ''
+            update_sha = ''
+            update_size = int(zip_asset.get('size') or 0) if zip_asset else 0
+
+            meta_asset = next((x for x in r.get('assets', []) if x.get('name') == 'windows.json'), None)
+            if meta_asset:
+              try:
+                meta = json.loads(subprocess.check_output(['gh', 'api', meta_asset['url'], '-H', 'Accept: application/octet-stream'], text=True))
+                if isinstance(meta.get('versionName'), str) and meta['versionName'].strip():
+                  name = meta['versionName'].strip()
+                if isinstance(meta.get('build'), int) and meta['build'] > 0:
+                  build = meta['build']
+                if isinstance(meta.get('arch'), str) and meta['arch'].strip():
+                  arch = meta['arch'].strip()
+                if isinstance(meta.get('minWindows'), str) and meta['minWindows'].strip():
+                  min_windows = meta['minWindows'].strip()
+                if isinstance(meta.get('notes'), str):
+                  notes = meta['notes'].strip()
+                if isinstance(meta.get('sha256'), str):
+                  sha = meta['sha256'].strip()
+                if isinstance(meta.get('updateSha256'), str):
+                  update_sha = meta['updateSha256'].strip()
+                if update_size <= 0 and isinstance(meta.get('updateSizeBytes'), int) and meta['updateSizeBytes'] > 0:
+                  update_size = meta['updateSizeBytes']
+              except Exception:
+                pass
+
+            if build <= 0:
+              build = android_builds.get(name, 0)
+
+            if not sha:
+              sha_asset = next((x for x in r.get('assets', []) if x.get('name') == f"{setup['name']}.sha256" or x.get('name') == 'SHA256SUMS'), None)
+              if sha_asset:
+                try:
+                  txt = subprocess.check_output(['gh', 'api', sha_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
+                  sha = next((line.split()[0] for line in txt.splitlines() if setup['name'] in line), '')
+                  if not sha and txt.strip():
+                    sha = txt.strip().split()[0]
+                except Exception:
+                  sha = ''
+
+            if zip_asset and not update_sha:
+              zsha_asset = next((x for x in r.get('assets', []) if x.get('name') == f"{zip_asset['name']}.sha256"), None)
+              if zsha_asset:
+                try:
+                  txt = subprocess.check_output(['gh', 'api', zsha_asset['url'], '-H', 'Accept: application/octet-stream'], text=True)
+                  update_sha = next((line.split()[0] for line in txt.splitlines() if zip_asset['name'] in line), '')
+                  if not update_sha and txt.strip():
+                    update_sha = txt.strip().split()[0]
+                except Exception:
+                  update_sha = ''
+
+            if not notes:
+              notes = (r.get('body') or '').strip()
+
+            published = r.get('published_at') or ''
+            candidates.append((build, published, name, arch, min_windows, notes, sha, update_sha, update_size, r, setup, zip_asset))
+
+          if not candidates:
+            print('::warning::No published v* release with Windows Setup.exe asset found; keeping checked-in site/windows.json', file=sys.stderr)
+            sys.exit(0)
+
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          build, published, name, arch, min_windows, notes, sha, update_sha, update_size, r, setup, zip_asset = candidates[0]
+
+          out_windows = {
+            'ok': True,
+            'versionName': name,
+            'build': build,
+            'arch': arch,
+            'minWindows': min_windows,
+            'notes': notes,
+            'downloadUrl': setup['browser_download_url'],
+            'releaseUrl': r.get('html_url') or f"https://github.com/whtis/ownward/releases/tag/{r.get('tag_name', '')}",
+            'sha256': sha,
+          }
+          if zip_asset and zip_asset.get('browser_download_url'):
+            out_windows['updateUrl'] = zip_asset['browser_download_url']
+          if update_sha:
+            out_windows['updateSha256'] = update_sha
+          if update_size > 0:
+            out_windows['updateSizeBytes'] = update_size
+          if published:
+            out_windows['publishedAt'] = published
+
+          with open('site/windows.json', 'w', encoding='utf-8') as f:
+            json.dump(out_windows, f, ensure_ascii=False)
+          print(f'Generated site/windows.json -> {name} ({build})')
+          WINDOWS_PY
       - uses: actions/configure-pages@v6
         with:
           enablement: true

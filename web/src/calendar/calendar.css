@@ -1,7 +1,7 @@
 .nx-calendar{min-width:0}
 .nx-cal-bar{display:flex;flex-direction:column;gap:10px;margin-bottom:16px;padding:14px 16px;background:var(--surface-1);border:1px solid var(--border-subtle);border-radius:var(--radius-panel)}
-.nx-cal-head,.nx-cal-toolbar,.nx-cal-move,.nx-cal-filters,.nx-cal-today-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.nx-cal-head,.nx-cal-toolbar,.nx-cal-today-head{justify-content:space-between}
+.nx-cal-head,.nx-cal-toolbar,.nx-cal-move,.nx-cal-filters{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.nx-cal-head,.nx-cal-toolbar{justify-content:space-between}
 .nx-cal-head p,.nx-cal-check{color:var(--text-tertiary);font-size:12px;margin:0;font-variant-numeric:tabular-nums}
 .nx-cal-toolbar{margin:0}.nx-cal-move{gap:6px}.nx-cal-move strong{margin-left:8px;font-size:14px;font-weight:600;color:var(--text-primary);font-variant-numeric:tabular-nums}.nx-cal-filters{gap:8px}
 .nx-cal-filters select{max-width:180px;height:28px;padding:0 26px 0 10px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius-control);color:var(--text-primary);font-size:12.5px}
@@ -46,17 +46,6 @@
 .nx-cal-issue-reason{flex:none;font-size:12px;color:var(--attention-ink);white-space:nowrap}
 .nx-cal-issue[data-tone=bad] .nx-cal-issue-reason{color:var(--danger)}
 .nx-cal-arrow{color:var(--text-tertiary)}
-
-/* 今日页「角色今日安排」内部分组块（需关注 + 今日时间表） */
-.nx-cal-today-head{gap:8px 12px}
-.nx-cal-today-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
-.nx-cal-today-meta{margin:-2px 0 2px;font-size:12px;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
-.nx-cal-sub{display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:var(--radius-row);background:var(--surface-2);overflow:hidden}
-.nx-cal-sub-head{display:flex;align-items:center;gap:6px;padding:7px 12px;background:var(--surface-3);border-bottom:1px solid var(--border-subtle);font-size:11.5px;font-weight:600;letter-spacing:.02em;color:var(--text-secondary)}
-.nx-cal-sub-n{font-weight:500;color:var(--text-tertiary);font-variant-numeric:tabular-nums}
-.nx-cal-sub[data-group=issues] .nx-cal-sub-n{color:var(--attention-ink);font-weight:600}
-.nx-cal-sub-list{display:flex;flex-direction:column}
-.nx-cal-today-empty{margin:0;padding:12px;font-size:12.5px;color:var(--text-tertiary)}
 
 /* 日历页当天清单与详情侧栏 */
 .nx-cal-day-list{margin-top:20px;padding:14px 16px;border:1px solid var(--border-subtle);border-radius:var(--radius-panel);background:var(--surface-1)}
@@ -134,7 +123,6 @@ html[data-wp] .nx-calendar .nx-shift-item{
   .nx-cal-filters select{max-width:150px}
   .nx-cal-issue{flex-wrap:wrap;min-height:44px}
   .nx-cal-issue strong{white-space:normal}
-  .nx-cal-today-acts .nx-btn{min-height:44px}
   .nx-cal-toggle button{min-height:44px}
   .nx-cal-entry{grid-template-columns:44px minmax(0,1fr);row-gap:4px;min-height:56px}
   .nx-cal-entry .nx-cal-status{grid-column:2;text-align:left}

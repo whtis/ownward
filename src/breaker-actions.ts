@@ -2,7 +2,6 @@ import { listActions, openAction, resolveActionExact } from "./actions.ts";
 import { BREAKER_PAUSED, optionsOf } from "./choice-options.ts";
 import { breaker, getBreakerIncident, validBreakerIncidentId } from "./heartbeat-breaker.ts";
 import type { NoticeSource } from "./kernel/approval/notices.ts";
-import { parseSessionMigrationMode } from "./kernel/sessions/contracts.ts";
 import type { KernelSessionService } from "./kernel/sessions/service.ts";
 import { notify } from "./notify.ts";
 import { cfg, DATA, log, workbenchUrl } from "./util.ts";
@@ -21,11 +20,11 @@ type ResetTarget = { incidentId: string } | { legacyActionUpdatedAt: string };
 type ResetResult = { ok: true; msg: string } | { ok: false; msg: string; status: number; code: string };
 let queuedService: KernelSessionService | undefined;
 export async function resumeBackgroundAIQueue(): Promise<void> {
-  if (parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode) !== "runner" || getBreakerIncident()) return;
+  if (getBreakerIncident()) return;
   if (!queuedService) {
     const { KernelSessionService } = await import("./kernel/sessions/service.ts");
     queuedService ??= new KernelSessionService(DATA, {
-      mode: "runner", roots: cfg.architecture?.allowedRoots ?? [], taskIds: cfg.architecture?.sessionRunnerTaskIds ?? [],
+      roots: cfg.architecture?.allowedRoots ?? [],
     });
   }
   queuedService.resumeQueued();

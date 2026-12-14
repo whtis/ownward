@@ -1,7 +1,7 @@
 // 主助手分块：用例对齐 src/work-items.test.ts 的 ASSISTANT 夹具（同一份语义，服务端投影 ask 卡、这里画对话）
 import { describe, expect, test } from "bun:test";
 import type { AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
-import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, dispatchCardStatus, elapsedText, isRealErrorMsg, isShiftAlertMsg, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, shiftMessageBody, splitBentoThreads, stabilizeBentoOrder, threadBriefTitle, threadPrimaryRole, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
+import { OTHER_WINDOW_MS, activityByThread, asCounts, asFiltered, asIsNew, asIsUnreadNew, asThreads, asThreadState, askKeyOf, canContinueThread, consultElapsed, consultAnswerIsMd, consultRoles, consultStatus, consultTally, currentConversation, dispatchCardStatus, elapsedText, isRealErrorMsg, isShiftAlertMsg, isThreadArchived, questionHead, reportFold, runningRoles, askWaiting, shiftMessageBody, splitBentoThreads, stabilizeBentoOrder, threadBriefTitle, threadDispatches, threadFollowUpPrompt, threadPrimaryRole, threadRoles, threadShiftTaskId, threadSummaryText, threadTaskIds, turnAutoFoldable, turnFoldSummary } from "./model.ts";
 
 const H = 3600_000, NOW = Date.parse("2026-11-04T12:00:00Z"), iso = (ms: number) => new Date(ms).toISOString();
 const m = (id: string, role: "user" | "assistant", ts: number, o: Partial<AssistantMsg> = {}): AssistantMsg => ({ id, role, text: id, ts: iso(ts), ...o });
@@ -325,7 +325,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(threadSummaryText(g4)).toBe("改日报编号");
   });
 
-  test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时告警）区分状态、去重标题正文且置顶可收口", () => {
+  test("Shift 定时异常卡（bad/定时任务执行出错）与业务告警卡（warn/定时任务报告异常）区分状态、去重标题正文且置顶可收口", () => {
     const shiftErr = m("sh-err-1", "assistant", NOW - 0.1 * H, {
       error: true,
       text: "⚠️ 定时异常 · 记忆整理员（工作）\nCLI 连接超时",
@@ -349,7 +349,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(errCard.user).toBeNull();
     expect(isRealErrorMsg(shiftErr)).toBe(true);
     expect(isShiftAlertMsg(shiftErr)).toBe(false);
-    expect(asThreadState(errCard, st)).toEqual({ key: "bad", label: "出错了" });
+    expect(asThreadState(errCard, st)).toEqual({ key: "bad", label: "定时任务执行出错" });
     expect(threadBriefTitle(errCard)).toBe("记忆整理员（工作）");
     expect(shiftMessageBody(shiftErr)).toBe("CLI 连接超时");
     expect(threadSummaryText(errCard)).toBe("CLI 连接超时");
@@ -358,7 +358,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
 
     expect(isShiftAlertMsg(shiftAlertLegacy)).toBe(true);
     expect(isRealErrorMsg(shiftAlertLegacy)).toBe(false);
-    expect(asThreadState(alertLegacyCard, st)).toEqual({ key: "warn", label: "定时告警" });
+    expect(asThreadState(alertLegacyCard, st)).toEqual({ key: "warn", label: "定时任务报告异常" });
     expect(threadBriefTitle(alertLegacyCard)).toBe("记忆整理员（工作）｜每日归档与日会周表草稿");
     expect(shiftMessageBody(shiftAlertLegacy)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
     expect(threadSummaryText(alertLegacyCard)).toBe("飞书授权已过期，无法拉取昨日会议纪要。");
@@ -366,7 +366,7 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
 
     expect(isShiftAlertMsg(shiftAlertNew)).toBe(true);
     expect(isRealErrorMsg(shiftAlertNew)).toBe(false);
-    expect(asThreadState(alertNewCard, st)).toEqual({ key: "warn", label: "定时告警" });
+    expect(asThreadState(alertNewCard, st)).toEqual({ key: "warn", label: "定时任务报告异常" });
     expect(threadBriefTitle(alertNewCard)).toBe("Ownup 尾盘扫描");
     expect(threadSummaryText(alertNewCard)).toBe("盘后监控发现持仓触发阈值。");
 
@@ -430,5 +430,62 @@ describe("一件事一张卡（多轮续聊归并与折叠）", () => {
     expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "等你拍板", kind: "ask" })).toEqual({ tone: "wait", text: "待拍板" });
     expect(dispatchCardStatus({ column: "needs-you", pending: 1, failed: false, seen: false, reason: "待批准", kind: "task" })).toEqual({ tone: "wait", text: "待确认" });
     expect(dispatchCardStatus({ column: "done", pending: 0, failed: true, seen: false, reason: "执行出错", kind: "task" })).toEqual({ tone: "bad", text: "出错" });
+  });
+
+  // 三端共享表（Web model.test.ts ↔ Android AssistantModelTest.kt ↔ iOS AssistantModelTests.swift）：
+  // 主动提醒卡（无 user 首问、无 replyTo）支持续聊，首行去 Markdown # 前缀；仅残余孤立 replyTo 隐藏续聊
+  test("canContinueThread & 主动提醒卡：Git 清理提醒 / Shift 告警可续聊、去 # 标题前缀且前序折叠摘要非空；孤立 replyTo 不可续聊", () => {
+    const gitMsg = m("git-1", "assistant", NOW - 0.5 * H, {
+      text: "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree\n- repo-a",
+    });
+    const shiftAlert = m("sh-alert-1", "assistant", NOW - 0.4 * H, {
+      text: "飞书授权已过期",
+      shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" },
+    });
+    const st: AssistantState = {
+      ...ST,
+      messages: [
+        ...ST.messages,
+        gitMsg,
+        shiftAlert,
+        m("u-git-follow", "user", NOW - 0.2 * H, { threadId: "git-1", text: "帮我清理已合分支" }),
+        m("a-git-follow", "assistant", NOW - 0.1 * H, { replyTo: "u-git-follow", threadId: "git-1", text: "已派角色清理" }),
+      ],
+    };
+    const th = asThreads(st);
+    const u1 = th.find((g) => g.key === "u1")!;
+    const gone = th.find((g) => g.key === "gone")!;
+    const gitCard = th.find((g) => g.key === "git-1")!;
+    const alertCard = th.find((g) => g.key === "sh-alert-1")!;
+
+    expect(canContinueThread(u1)).toBe(true);
+    expect(canContinueThread(gitCard)).toBe(true);
+    expect(canContinueThread(alertCard)).toBe(true);
+    expect(canContinueThread(gone)).toBe(false);
+
+    expect(gitCard.user).toBeNull();
+    expect(gitCard.turns).toHaveLength(2);
+    expect(threadBriefTitle(gitCard)).toBe("🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree");
+    expect(threadFollowUpPrompt(gitCard)).toBe("帮我清理已合分支");
+    expect(threadFollowUpPrompt(u1)).toBe("");
+    expect(turnFoldSummary(gitCard.turns[0]!)).toEqual({
+      prompt: "🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree",
+      status: "已回复",
+    });
+
+    // 同一轮并行派发 4 个任务：threadRoles 与 threadDispatches 完整保序返回全部 4 个角色与派发卡
+    const multiSt: AssistantState = {
+      messages: [
+        gitMsg,
+        m("u-4repo", "user", NOW - 0.2 * H, { threadId: "git-1", text: "看下四个仓库未提交代码都是啥" }),
+        m("d-ca", "assistant", NOW - 0.19 * H, { replyTo: "u-4repo", threadId: "git-1", dispatch: { taskId: "t-1", roleName: "ERP Owner", project: "erp", mode: "new" } }),
+        m("d-in", "assistant", NOW - 0.19 * H, { replyTo: "u-4repo", threadId: "git-1", dispatch: { taskId: "t-2", roleName: "ownward Owner", project: "internal", mode: "new" } }),
+        m("d-st", "assistant", NOW - 0.19 * H, { replyTo: "u-4repo", threadId: "git-1", dispatch: { taskId: "t-3", roleName: "Billing Owner", project: "billing", mode: "new" } }),
+        m("d-ap", "assistant", NOW - 0.19 * H, { replyTo: "u-4repo", threadId: "git-1", dispatch: { taskId: "t-4", roleName: "Portal Owner", project: "portal", mode: "new" } }),
+      ],
+    };
+    const multiCard = asThreads(multiSt)[0]!;
+    expect(threadRoles(multiCard).map((r) => r.project)).toEqual(["erp", "internal", "billing", "portal"]);
+    expect(threadDispatches(multiCard).map((d) => d.taskId)).toEqual(["t-1", "t-2", "t-3", "t-4"]);
   });
 });

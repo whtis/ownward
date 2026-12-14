@@ -2,19 +2,19 @@ import { createHash } from "crypto";
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { ensureApiToken } from "../api-token.ts";
-import { canonicalConnectorOverlay } from "../connector-config.ts";
+import { LLM_ENGINES } from "../llm.ts";
 import { ROLE_ENGINES } from "../role-engine.ts";
-import { effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair, isPiEffort, isPiModelEffortPair } from "../session-options.ts";
+import { MODEL_ID_RE, effortsForProvider, defaultCodexModel, isAgyEffort, isAgyModelEffortPair, isCodexModelEffortPair, isPiEffort, isPiModelEffortPair } from "../session-options.ts";
 import { CONFIG_ROOT, DATA, envConfigOverlayFile, ROOT, mergeDeep, reloadConfig, writeFileAtomic } from "../util.ts";
 import { probeInstalledClis, type CliProbeSnapshot } from "./cli-probe.ts";
-import { OBJECT_LEAF_PATHS, buildSettingsSchema, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
+import { buildSettingsSchema, type SettingRisk, type SettingSchemaNode, type SettingsSchema } from "./schema.ts";
 
 export * from "./schema.ts";
 export * from "./cli-probe.ts";
 
 export type SettingsPatch = { op: "set"; path: string; value: unknown } | { op: "remove"; path: string };
 export type SettingsIssue = { path: string; code: string; message: string };
-export type SettingSource = "default" | "override" | "legacy";
+export type SettingSource = "default" | "override";
 
 export interface SettingsSnapshot {
   schemaVersion: number;
@@ -91,7 +91,7 @@ function redact(value: unknown, keyHint?: string): unknown {
 
 function escapePointer(value: string) { return value.replaceAll("~", "~0").replaceAll("/", "~1"); }
 function walkLeaves(value: unknown, prefix = "", output: string[] = []): string[] {
-  if (value && typeof value === "object" && !Array.isArray(value) && !OBJECT_LEAF_PATHS.has(prefix)) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) walkLeaves(child, `${prefix}/${escapePointer(key)}`, output);
   } else if (prefix) {
     output.push(prefix);
@@ -103,11 +103,6 @@ function provenance(defaults: Record<string, any>, local: Record<string, any>): 
   const result: Record<string, SettingSource> = {};
   for (const path of walkLeaves(defaults)) result[path] = "default";
   for (const path of walkLeaves(local)) result[path] = "override";
-  for (const id of ["lark", "github"] as const) {
-    if (local.connectors?.[id] === undefined && local.sources?.[id] !== undefined) {
-      for (const path of walkLeaves(local.sources[id], `/connectors/${id}`)) result[path] = "legacy";
-    }
-  }
   return result;
 }
 
@@ -116,8 +111,7 @@ export function loadSettings(files: SettingsFiles = defaultConfigFiles()): { sch
   const overlay = files.overlayFile ? parseSettingsFile(files.overlayFile, true) : {};
   const mergedLocal = files.overlayFile ? mergeDeep(baseLocal, overlay) : baseLocal;
   const schema = buildSettingsSchema(defaults);
-  const canonical = canonicalConnectorOverlay(mergedLocal);
-  const effectiveRaw = mergeDeep(defaults, canonical);
+  const effectiveRaw = mergeDeep(defaults, mergedLocal);
   const digestPayload = files.overlayFile ? { defaults, local: baseLocal, overlay } : { defaults, local: baseLocal };
   return {
     schema,
@@ -174,7 +168,18 @@ function validateEnginePair(prefix: string, spec: { provider?: unknown; model?: 
   }
 }
 
-function validateNode(value: unknown, spec: SettingSchemaNode, path: string, issues: SettingsIssue[], allowUnknown = false) {
+const MODEL_SETTING_PATHS: ReadonlySet<string> = new Set([
+  "/activeEngine/model",
+  "/dispatch/defaults/model",
+  "/assistant/model",
+  "/llm/claudeModel",
+  "/llm/codexModel",
+  "/llm/agyModel",
+  "/llm/codebuddyModel",
+  "/llm/roleMatchModel",
+]);
+
+function validateNode(value: unknown, spec: SettingSchemaNode, path: string, issues: SettingsIssue[]) {
   const actual = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
   if (actual !== spec.type) { issues.push({ path, code: "TYPE", message: `需要 ${spec.type}，实际为 ${actual}` }); return; }
   if (typeof value === "number" && !Number.isFinite(value)) issues.push({ path, code: "VALUE", message: "必须是有限数字" });
@@ -185,35 +190,32 @@ function validateNode(value: unknown, spec: SettingSchemaNode, path: string, iss
   if ((path === "/dispatch/defaults/provider" || path === "/activeEngine/provider") && value !== "" && !ROLE_ENGINES.some((engine) => engine === value)) {
     issues.push({ path, code: "VALUE", message: `引擎只能是 ${ROLE_ENGINES.join(" / ")}` });
   }
+  if (path === "/assistant/provider" && value !== "" && !(LLM_ENGINES as readonly string[]).includes(value as string)) {
+    issues.push({ path, code: "VALUE", message: `主助手引擎只能是 ${LLM_ENGINES.join(" / ")}` });
+  }
+  if (path === "/llm/engine" && !(LLM_ENGINES as readonly string[]).includes(value as string)) {
+    issues.push({ path, code: "VALUE", message: `后台 AI 引擎只能是 ${LLM_ENGINES.join(" / ")}` });
+  }
+  if (MODEL_SETTING_PATHS.has(path) && typeof value === "string" && value !== "" && !MODEL_ID_RE.test(value)) {
+    issues.push({ path, code: "VALUE", message: "模型名称格式非法" });
+  }
   if (path === "/dispatch/defaults/permission" && value !== "" && value !== "safe" && value !== "bypass") {
     issues.push({ path, code: "VALUE", message: "默认权限只能是 safe 或 bypass" });
   }
   if (/\/(?:intervalMin|pollMin|maxBatch|watchSec|maxTurnMinutes)$/.test(path) && (value as number) < 0) issues.push({ path, code: "VALUE", message: "不能小于 0" });
-  if (path === "/engine/compactThreshold" && ((value as number) <= 0 || (value as number) > 1)) issues.push({ path, code: "VALUE", message: "必须大于 0 且不超过 1" });
   if (typeof value === "string" && /\/(?:time|start|end)$/.test(path) && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) issues.push({ path, code: "VALUE", message: "时间必须是 HH:mm" });
   if (path === "/timezone" && typeof value === "string" && value !== "auto" && value !== "") { try { new Intl.DateTimeFormat("en", { timeZone: value }); } catch { issues.push({ path, code: "VALUE", message: "无效时区" }); } }
   if (path === "/approval/highRisk" && value !== "session" && value !== "always-ask") issues.push({ path, code: "VALUE", message: "高危命令档位只能是 session 或 always-ask" });
   if (path === "/approval/precheck/engine" && value !== "codex") issues.push({ path, code: "VALUE", message: "预审引擎目前只能是 codex" });
   if (path === "/approval/precheck/timeoutSec" && (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 600)) issues.push({ path, code: "VALUE", message: "预审超时必须是 1–600 的整数秒" });
   if (path === "/lang" && value !== "zh" && value !== "en" && value !== "auto") issues.push({ path, code: "VALUE", message: "界面语言只能是 zh、en 或 auto" });
-  if (spec.type === "object" && !spec.metadata) {
+  // 对象只在复核整份配置时传入，保留旧文件的未知键。新写入的补丁必须命中 schema 叶子。
+  if (spec.type === "object") {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      const childPath = `${path}/${escapePointer(key)}`, childSpec = spec.children?.[key];
-      if (!childSpec) { if (!allowUnknown) issues.push({ path: childPath, code: "UNKNOWN_SETTING", message: "对象包含未知设置" }); }
-      else validateNode(child, childSpec, childPath, issues, allowUnknown);
+      const childSpec = spec.children?.[key];
+      if (childSpec) validateNode(child, childSpec, `${path}/${escapePointer(key)}`, issues);
     }
   }
-}
-
-function preserveUnknown(existing: unknown, replacement: unknown, spec: SettingSchemaNode): unknown {
-  if (spec.type !== "object" || spec.metadata || !existing || typeof existing !== "object" || Array.isArray(existing) || !replacement || typeof replacement !== "object" || Array.isArray(replacement)) return replacement;
-  const result = structuredClone(replacement) as Record<string, unknown>;
-  for (const [key, oldValue] of Object.entries(existing as Record<string, unknown>)) {
-    const childSpec = spec.children?.[key];
-    if (!childSpec) result[key] = structuredClone(oldValue);
-    else if (Object.prototype.hasOwnProperty.call(result, key)) result[key] = preserveUnknown(oldValue, result[key], childSpec);
-  }
-  return result;
 }
 
 function parentAt(root: Record<string, unknown>, parts: string[], create: boolean): Record<string, unknown> | null {
@@ -235,7 +237,7 @@ export function objectToPatches(mergeObj: Record<string, unknown>, schema: Setti
       const p = `${prefix}/${escapePointer(k)}`;
       const parts = tokens(p);
       const spec = parts ? schemaAt(schema, parts) : undefined;
-      if (v && typeof v === "object" && !Array.isArray(v) && spec && spec.type === "object" && !spec.metadata) {
+      if (v && typeof v === "object" && !Array.isArray(v) && spec?.type === "object") {
         walk(v as Record<string, unknown>, p);
       } else {
         out.push({ op: "set", path: p, value: v });
@@ -277,7 +279,7 @@ export function validateSettingsPatches(
       if (parts[0] === "sources") { issues.push({ path: patch.path as string, code: "LEGACY_READ_ONLY", message: "旧 sources 路径只读，请使用 connectors" }); continue; }
       const spec = schemaAt(schema, parts);
       if (!spec) { issues.push({ path: patch.path as string, code: "UNKNOWN_SETTING", message: "未知设置路径" }); continue; }
-      if (spec.type === "object" && !spec.metadata) { issues.push({ path: patch.path as string, code: "LEAF_REQUIRED", message: "设置只能按叶子字段修改" }); continue; }
+      if (spec.type === "object") { issues.push({ path: patch.path as string, code: "LEAF_REQUIRED", message: "设置只能按叶子字段修改" }); continue; }
       if (!spec.metadata?.editable) { issues.push({ path: patch.path as string, code: "READ_ONLY", message: "内部设置只读" }); continue; }
       if (seen.has(patch.path as string)) { issues.push({ path: patch.path as string, code: "DUPLICATE_PATH", message: "同一路径不能重复修改" }); continue; }
       seen.add(patch.path as string);
@@ -288,7 +290,7 @@ export function validateSettingsPatches(
         const before = issues.length;
         validateNode(patch.value, spec, patch.path as string, issues);
         if (issues.length === before) {
-          parent[key] = preserveUnknown(parent[key], patch.value, spec);
+          parent[key] = patch.value;
           accepted.push({ op: "set", path: patch.path as string, value: structuredClone(patch.value) });
         }
       } else if (patch.op === "remove") {
@@ -300,20 +302,20 @@ export function validateSettingsPatches(
     }
   }
   if (!issues.length) {
-    const canonical = canonicalConnectorOverlay(next);
-    for (const [key, value] of Object.entries(canonical)) {
+    for (const [key, value] of Object.entries(next)) {
       const spec = schema.nodes[key];
-      if (spec) validateNode(value, spec, `/${escapePointer(key)}`, issues, true);
+      if (spec) validateNode(value, spec, `/${escapePointer(key)}`, issues);
     }
   }
   const defaults = parseSettingsFile(files.defaultFile);
   const beforeMerged = writeTargetIsOverlay ? mergeDeep(baseLocal, currentOverride) : currentOverride;
   const afterMerged = writeTargetIsOverlay ? mergeDeep(baseLocal, next) : next;
-  const beforeEffective = mergeDeep(defaults, canonicalConnectorOverlay(beforeMerged));
-  const afterEffective = mergeDeep(defaults, canonicalConnectorOverlay(afterMerged));
+  const beforeEffective = mergeDeep(defaults, beforeMerged);
+  const afterEffective = mergeDeep(defaults, afterMerged);
   if (!issues.length) {
     validateEnginePair("/dispatch/defaults", (afterEffective as any).dispatch?.defaults ?? {}, afterEffective, issues);
     validateEnginePair("/activeEngine", (afterEffective as any).activeEngine ?? {}, afterEffective, issues);
+    validateEnginePair("/assistant", (afterEffective as any).assistant ?? {}, afterEffective, issues);
   }
   if (!issues.length && (afterEffective as any).dispatch?.defaults?.permission === "bypass" && (afterEffective as any).architecture?.allowFullAccess !== true) {
     issues.push({ path: "/dispatch/defaults/permission", code: "VALUE", message: "默认权限使用 bypass 前必须先开启 architecture.allowFullAccess" });

@@ -5,13 +5,14 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { extractStrings, loadDict, pruneDict, scanWeb } from "../../scripts/i18n-web.ts";
 
-/** 不上界面的中文：开发者日志 / 不可能出现的内部报错，和粗糙词法抽歪了的半截串（嵌套模板 / 注释里的反引号 / 拼 HTML 的模板头） */
+/** 不上界面的中文：开发者日志 / 不可能出现的内部报错，以及 notes/model.ts 与 test/web-notes-cases.ts 共用契约的原生 HTML 模板 */
 const ALLOW = new Set([
   "#app 挂载点不存在",
   "[ownward-next] SSE {0} 帧不是 JSON",
-  "/g, \"\"), style: \"bold\" });   // 粗体里的",
+  "<button type=\"button\" class=\"nt-img\" data-image-viewer=\"{0}\" aria-label=\"查看图片\"><img src=\"{1}\" alt=\"{2}\" loading=\"lazy\"{3}{4}></button>",
+  "<a href=\"#\" class=\"nt-link\" data-missing=\"true\" data-target=\"{0}\" title=\"还没有这篇笔记，点一下新建\">{1}</a>",
   "<li class=\"nt-task\"><input type=\"checkbox\" data-task=\"{0}\"{1} aria-label=\"待办\">",
-  "<details class=\"nt-props\"><summary>属性 · {0}</summary><dl>${props.map(([k, v]) =>",
+  "<details class=\"nt-props\"><summary>属性 · {0}</summary><dl>{1}</dl></details>",
 ]);
 
 test("前端界面中文串在英文词典里 100% 有译文（白名单除外）", async () => {
@@ -24,9 +25,15 @@ test("前端界面中文串在英文词典里 100% 有译文（白名单除外�
   for (const k of ALLOW) expect(all.has(k)).toBe(true);
 });
 
-test("抽取器：字面量、模板占位、JSX 文本都抽；注释不抽", () => {
-  const code = `// 注释里的中文\nconst a = t("你好"); const b = \`共 \${n} 件\`; /* 块注释中文 */ const c = <b>直接写的</b>;`;
-  expect(extractStrings(code, true)).toEqual(["你好", "共 {0} 件", "直接写的"]);
+test("抽取器：字面量、模板占位、嵌套动态键、正则反引号/斜杠后动态键、JSX 文本都抽；注释不抽", () => {
+  const code = [
+    "// 注释里的中文",
+    "const clean = raw.replace(/[*_`~]/g, \"\").replace(/^https:\\/\\//, \"\");",
+    "let statusLabel = \"待运行\"; if (done) statusLabel = \"今日已完成\";",
+    "const tpl = `共 ${n} 件 · ${ok ? t(\"已纳入\") : t(\"已移出\")}`;",
+    "/* 块注释中文 */ const c = <b>直接写的</b>;",
+  ].join("\n");
+  expect(extractStrings(code, true)).toEqual(["待运行", "今日已完成", "已纳入", "已移出", "共 {0} 件 · {1}", "直接写的"]);
 });
 
 test("词典里每条译文的 {N} 占位与原文一致（搬自 V2 旧 web 的 i18n.test.ts：前端 t() 与策略页 i18n.js 都按占位回填）", () => {
@@ -45,15 +52,25 @@ const GUARD_SERVER = [
   "请求超时", "登录认证失效",
 ];
 
-test("--prune 守门：服务端回界面的串一条不少，译文不变", async () => {
+/** 动态状态/标签守门键（由 model 生成字段再交由 t(r.statusLabel) 等动态渲染）：scanWeb 与 --prune 都不得漏掉 */
+const GUARD_DYNAMIC_WEB = [
+  "待运行", "运行中", "执行失败", "今日已完成", "上次成功", "单次定时", "指定日期",
+  "链接", "有效期至", "永久有效", "笔记库", "未检出", "查看 PR",
+];
+
+test("--prune 守门：前端动态键与服务端回界面的串一条不少，译文不变", async () => {
   const dict = loadDict(`${import.meta.dir}/../public/i18n-en.js`);
+  const webAll = await scanWeb(import.meta.dir);
+  for (const k of GUARD_DYNAMIC_WEB) {
+    expect({ k, scanned: webAll.has(k) }).toEqual({ k, scanned: true });
+  }
   const { text, counts } = await pruneDict(`${import.meta.dir}/../..`);
   const dir = mkdtempSync(join(tmpdir(), "i18n-prune-")), f = join(dir, "i18n-en.js");
   let pruned: Record<string, string>;
   try { writeFileSync(f, text); pruned = loadDict(f); } finally { rmSync(dir, { recursive: true, force: true }); }
   expect(counts.every((n) => n > 0)).toBe(true);
   expect(text.startsWith('"use strict";')).toBe(true);
-  for (const k of GUARD_SERVER) {
+  for (const k of [...GUARD_DYNAMIC_WEB, ...GUARD_SERVER]) {
     expect({ k, has: typeof dict[k] === "string" && dict[k] !== "" }).toEqual({ k, has: true });
     expect({ k, v: pruned[k] }).toEqual({ k, v: dict[k] });
   }

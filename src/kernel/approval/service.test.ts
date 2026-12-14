@@ -10,7 +10,7 @@ import { RunnerServer, type RunnerProvider } from "../../runner/server.ts";
 import { readRunJournalStrict, reduceRuns } from "../../runs/repository.ts";
 import { KernelSessionService } from "../sessions/service.ts";
 import type { PolicyLookups } from "../sessions/approval-sweep.ts";
-import { ApprovalService, DecisionError, approvalService, onDecisionChanged, splitLegacyKey } from "./service.ts";
+import { ApprovalService, DecisionError, approvalService, onDecisionChanged } from "./service.ts";
 import { DecisionStore } from "./store.ts";
 import { judge, validateDecide, withRememberLimit, type Decision } from "./decision.ts";
 import { handleCardAction } from "../../lark-cards.ts";
@@ -42,7 +42,7 @@ async function harness(payload: unknown, opts: { approvalMode?: "never" } = {}) 
   } };
   const server = new RunnerServer(root, () => provider); server.start();
   cleanups.push(() => { release(); server.stop(); rmSync(root, { recursive: true, force: true }); });
-  const sessions = new KernelSessionService(root, { mode: "runner", roots: [root] });
+  const sessions = new KernelSessionService(root, { roots: [root] });
   await sessions.send("task", { text: "go" });
   for (let i = 0; i < 300; i++) { if (new RunnerEventJournal(root).readStrict().some((e) => e.type === "approval-requested") && reduceRuns(readRunJournalStrict(root)).some((r) => r.status === "running")) break; await Bun.sleep(10); }
   const pendings: Decision[] = [];
@@ -116,31 +116,23 @@ describe("ApprovalService：策略先于可见", () => {
     expect(h.audit().at(-1).ruleScope).toBeUndefined();
   });
 
-  test("④ 飞书回调和旧 /api/dev/decision（decideLegacy）落到同一条 Decision", async () => {
+  test("④ 飞书审批卡（decisionId）直落 Decision，重复点击与跨端再答均幂等 409", async () => {
     const h = await harness(bash("git push origin main"));
     const svc = h.make();
     await svc.onRequested();
     const prev = cfg.notify.larkUserId; cfg.notify.larkUserId = "ou_me";
     try {
-      await handleCardAction({ operator_id: "ou_me", token: "", action_value: JSON.stringify({ t: "perm", taskId: "task", requestId: "req-1", allow: true }) }, { approvals: svc });
+      await handleCardAction({ operator_id: "ou_me", token: "", action_value: JSON.stringify({ t: "perm", decisionId: "task:req-1", taskId: "task", requestId: "req-1", allow: true }) }, { approvals: svc });
+      // 二次点击同一条审批：409 幂等吞掉不重复下发
+      await handleCardAction({ operator_id: "ou_me", token: "", action_value: JSON.stringify({ t: "perm", decisionId: "task:req-1", taskId: "task", requestId: "req-1", allow: false }) }, { approvals: svc });
     } finally { cfg.notify.larkUserId = prev; }
     expect(h.responses).toEqual([expect.objectContaining({ response: "allow" })]);
     expect(svc.get("task:req-1")).toMatchObject({ state: "decided", outcome: { by: "human", via: "lark" } });
     // 移动端随后点同一张卡：同一条 Decision，如实 409，不重复答
-    const late = await svc.decideLegacy("task", "req-1", { allow: false }, "mobile").catch((e) => e);
+    const late = await svc.decide("task:req-1", { choice: "deny" }, "mobile").catch((e) => e);
     expect(late).toMatchObject({ code: "DECISION_ALREADY_SETTLED", status: 409, decision: { id: "task:req-1", outcome: { via: "lark" } } });
     expect(h.responses).toHaveLength(1);
     expect(svc.list()).toHaveLength(1);
-  });
-
-  test("④' 旧接口先答：decideLegacy 换算成 decide，网页随后用 decisionId 再答 409", async () => {
-    const h = await harness(bash("git push origin main"));
-    const svc = h.make();
-    await svc.onRequested();
-    const d = await svc.decideLegacy("task", "req-1", { allow: false, message: "换个分支" }, "mobile");
-    expect(d).toMatchObject({ id: "task:req-1", state: "decided", outcome: { by: "human", choice: "deny", via: "mobile" } });
-    expect(h.responses).toEqual([expect.objectContaining({ response: "deny", message: "换个分支" })]);
-    await expect(svc.decide("task:req-1", { choice: "allow" }, "web")).rejects.toMatchObject({ status: 409 });
   });
 
   test("⑤ 超时兜底：pending 超过 6 小时，sweep 拒绝并变 expired(by timeout)", async () => {
@@ -328,12 +320,6 @@ describe("评审第 13 条：decisions.jsonl 读半行 / 写在半行后面", ()
   });
 });
 
-test("评审第 14 条：旧 approval-sweep.json 的键里 requestId 带冒号也切得对", () => {
-  expect(splitLegacyKey("sess-1:toolu:abc:1", new Set(["sess-1"]))).toEqual({ sessionId: "sess-1", requestId: "toolu:abc:1" });
-  expect(splitLegacyKey("a:b:req", new Set(["a:b"]))).toEqual({ sessionId: "a:b", requestId: "req" });
-  expect(splitLegacyKey("sess-2:req:x", new Set())).toEqual({ sessionId: "sess-2", requestId: "req:x" });
-});
-
 describe("评审第 17 条：decision SSE 只推要问人的", () => {
   test("策略当场放行的标 visible=false；要问人的 pending、人答掉的标 visible=true", async () => {
     const seen: { id: string; state: string; by?: string; visible: boolean }[] = [];
@@ -446,7 +432,7 @@ describe("ApprovalService：跨 run 复用相同 requestId 的防御隔离", () 
     };
     const server = new RunnerServer(root, () => provider); server.start();
     cleanups.push(() => { release?.(); server.stop(); rmSync(root, { recursive: true, force: true }); });
-    const sessions = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const sessions = new KernelSessionService(root, { roots: [root] });
     const svc = new ApprovalService(root, { policy: { conf: on, lookups }, onPending: () => {} });
 
     // Run 1：requestId="1" 被策略自动放行，写入 task:1 (decided)

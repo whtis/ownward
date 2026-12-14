@@ -1,6 +1,6 @@
 // 引擎与安全（系统 · 少碰）：各家 Provider 启用与否（/api/providers/catalog 的 enabled，同派发表单那张能力表）+ providers / 后台 AI 命令路径 /
 // architecture / dashboard 的字段。2026-11-09 重排：「用哪个模型」全搬去「模型」节，这一节只剩改错了会让 Ownward 起不来或越权的项，整节标高风险。
-// providers 的 version、architecture 的 sessionRunner* 在 schema 里是 internal（安全边界），界面上不出。
+// providers 的 version 在 schema 里是 internal（安全边界），界面上不出。
 import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { caps, PROVIDERS, providerEnabled, refreshCatalog } from "../new/catalog.ts";

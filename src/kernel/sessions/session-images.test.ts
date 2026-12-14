@@ -56,7 +56,7 @@ describe("session-scoped Runner upload images", () => {
   test("入站图片在 send 就被判死：类型伪装 / 超限 / 坏 base64 都不落 blob", async () => {
     const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
     new SessionRepository(root).reserve({ taskId: "task", providerId: "claude", cwd });
-    const service = new KernelSessionService(root, { mode: "runner" });
+    const service = new KernelSessionService(root, {});
     const rejected = [
       { media_type: "image/svg+xml", data: PNG.toString("base64") },                       // 白名单外
       { media_type: "image/png", data: Buffer.from("<script>x</script>").toString("base64") }, // 声明 png 实际不是（魔数）

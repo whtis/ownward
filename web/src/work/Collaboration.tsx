@@ -1,12 +1,74 @@
 import { useEffect, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
 import { navigate } from "../router.ts";
-import type { CollaborationView } from "../types.ts";
+import type { AssistantThreadOrigin, AssistantThreadSibling, CollaborationView } from "../types.ts";
 import { safeUrl } from "../conversation/md.ts";
 
 const labels = { running: "正在处理", waiting: "等待处理", reported: "已有回报", ended: "本轮已结束", failed: "未办成", unknown: "结果待确认", missing: "派工待确认" } as const;
 const purposes = { work: "协作", review: "独立评审", research: "核查" } as const;
 const ATTENTION_STATES = new Set(["waiting", "failed", "unknown", "missing"]);
+
+function siblingDotState(sib: AssistantThreadSibling): keyof typeof labels {
+  if (sib.column === "running") return "running";
+  if (sib.column === "needs-you") return sib.failed ? "failed" : "waiting";
+  return sib.failed ? "failed" : "reported";
+}
+
+export function AssistantThreadBar({
+  origin,
+  selected,
+  collaboration,
+}: {
+  origin: AssistantThreadOrigin | null | undefined;
+  selected: string;
+  collaboration?: CollaborationView | null;
+}) {
+  if (!origin) return null;
+  const collabTaskIds = new Set((collaboration?.nodes || []).map((n) => n.taskId).filter((x): x is string => !!x));
+  const siblings = origin.siblings.filter((s) => s.taskId !== selected && !collabTaskIds.has(s.taskId));
+  const parentLabel = origin.headline || origin.title || origin.id;
+  return (
+    <div class="nx-collaboration nx-collaboration-origin" role="region" aria-label={t("所属主对话事卡")}>
+      <div class="nx-collaboration-strip">
+        <button
+          type="button"
+          class="nx-collaboration-chip"
+          data-act="open-assistant-thread"
+          data-root="true"
+          title={origin.title || parentLabel}
+          onClick={() => navigate({ tab: "work", item: origin.id, drawer: null, turn: null })}
+        >
+          <span class="nx-collaboration-chip-arrow" aria-hidden="true">←</span>
+          <span class="nx-collaboration-chip-role">{t("主对话")}</span>
+          <span class="nx-collaboration-chip-title">{parentLabel}</span>
+        </button>
+        {siblings.map((sib) => {
+          const st = siblingDotState(sib);
+          const role = sib.roleName || sib.project;
+          const label = sib.headline || sib.title || sib.taskId;
+          return (
+            <button
+              key={sib.taskId}
+              type="button"
+              class="nx-collaboration-chip"
+              data-act="open-assistant-sibling"
+              data-task-id={sib.taskId}
+              data-state={st}
+              title={[role, sib.title || label].filter(Boolean).join(" · ")}
+              onClick={() => navigate({ tab: "work", item: sib.taskId, drawer: null, turn: null })}
+            >
+              <i class="nx-collaboration-dot" data-state={st} aria-hidden="true" />
+              {role && <span class="nx-collaboration-chip-role">{role}</span>}
+              <span class="nx-collaboration-chip-title">{label}</span>
+              <span class="nx-collaboration-chip-st">{t(labels[st])}</span>
+              <span class="nx-collaboration-chip-arrow" aria-hidden="true">→</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 export function Collaboration({ view, selected }: { view: CollaborationView | null | undefined; selected: string }) {
   const [open, setOpen] = useState(Boolean(view && view.needsAttention > 0));

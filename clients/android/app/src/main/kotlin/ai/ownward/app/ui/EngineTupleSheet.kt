@@ -64,11 +64,17 @@ sealed class EngineSheetMode {
 }
 
 @Composable
-fun DraftEnginePicker(client: OwnwardClient, selection: ActiveEngineSpec?, onApplied: (ActiveEngineSpec?) -> Unit) {
+fun DraftEnginePicker(
+    client: OwnwardClient,
+    selection: ActiveEngineSpec?,
+    defaultLabel: String? = null,
+    onApplied: (ActiveEngineSpec?) -> Unit,
+) {
     var presented by remember { mutableStateOf(false) }
     TextButton(onClick = { presented = true }) {
         Text(
             selection?.let { listOf(it.model.ifEmpty { it.provider }, it.effort).filter(String::isNotEmpty).joinToString(" · ") }
+                ?: defaultLabel?.takeIf { it.isNotEmpty() }
                 ?: tr("默认模型", "Default model"),
             style = MaterialTheme.typography.labelSmall,
             maxLines = 1,

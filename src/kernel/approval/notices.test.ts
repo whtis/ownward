@@ -37,7 +37,7 @@ function harness() {
   } };
   let server = new RunnerServer(root, () => provider); server.start();
   cleanups.push(() => { open(); server.stop(); rmSync(root, { recursive: true, force: true }); });
-  const sessions = new KernelSessionService(root, { mode: "runner", roots: [root] });
+  const sessions = new KernelSessionService(root, { roots: [root] });
   const notices = new NoticeService(root);
   const idle = async () => { for (let i = 0; i < 400; i++) { const runs = reduceRuns(readRunJournalStrict(root)); if (runs.length && runs.every((r) => r.status === "completed")) return; await Bun.sleep(10); } throw new Error("轮次没结束"); };
   const waitInputs = async (n: number) => { for (let i = 0; i < 400 && inputs.length < n; i++) await Bun.sleep(10); expect(inputs).toHaveLength(n); };
@@ -214,7 +214,7 @@ describe("决定回传：记录 → 下一轮告诉 agent", () => {
     new RunnerCommandJournal(root).accept({ commandId: "c1", kind: "start-run", runId: "r1", sessionId: "task", providerId: "claude", input });
     new RunRepository(root).append({ schemaVersion: 1, eventId: "a1", type: "command-accepted", at: "2026-11-04T09:02:00.000Z", commandId: "c1", runId: "r1", taskId: "task", sessionId: "task", providerId: "claude" });
     new SessionRunnerBridgeStore(root).reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: input, identity: { commandId: "c1", runId: "r1" } });
-    const state = await new KernelSessionService(root, { mode: "runner" }).state("task");
+    const state = await new KernelSessionService(root, {}).state("task");
     expect(state.messages.map((m) => [m.role, m.name ?? null, m.text])).toEqual([
       ["system", "decision", `已告诉 agent：${RETRY}`],
       ["system", "role", "已带上角色「x Owner」的记忆（项目：x）"],

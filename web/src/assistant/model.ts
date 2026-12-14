@@ -173,12 +173,17 @@ export function asThreadState(g: ThreadInput, st: AssistantState, task: TaskLook
   const lastSettled = g.turns?.length ? ([...g.turns].reverse().find((t) => t.items.length > 0) ?? g.turns[g.turns.length - 1]) : { items: g.items };
   const turnReports = lastSettled.items.filter((m) => m.report), turnLast = turnReports[turnReports.length - 1];
   if (turnLast) return turnLast.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: OUTCOME_BAD[turnLast.report!.outcome] || "没办成" };
-  if (lastSettled.items.some(isRealErrorMsg)) return { key: "bad", label: "出错了" };
-  if (lastSettled.items.some(isShiftAlertMsg)) return { key: "warn", label: "定时告警" };
+  const error = lastSettled.items.find(isRealErrorMsg);
+  if (error) {
+    switch (error.shift?.status) {
+      case "auto_paused": return { key: "bad", label: "定时任务已自动暂停" };
+      case "error": return { key: "bad", label: "定时任务执行出错" };
+      default: return { key: "bad", label: "出错了" };
+    }
+  }
+  if (lastSettled.items.some(isShiftAlertMsg)) return { key: "warn", label: "定时任务报告异常" };
   const reports = g.items.filter((m) => m.report), last = reports[reports.length - 1];
   if (last) return last.report!.outcome === "done" ? { key: "done", label: "有结论" } : { key: "bad", label: OUTCOME_BAD[last.report!.outcome] || "没办成" };
-  if (!g.turns?.length && g.items.some(isRealErrorMsg)) return { key: "bad", label: "出错了" };
-  if (!g.turns?.length && g.items.some(isShiftAlertMsg)) return { key: "warn", label: "定时告警" };
   return { key: "done", label: "已回复" };
 }
 
@@ -190,10 +195,23 @@ export function turnAutoFoldable(turn: ThreadTurn, st: AssistantState, hasLaterR
 
 /** 前序折叠轮次的一行摘要：这轮说了什么 + 收口状态 */
 export function turnFoldSummary(turn: ThreadTurn): { prompt: string; status: "有结论" | "已派工" | "已回复" } {
-  const raw = String(turn.user?.text || "").replace(/^我的选择：\s*/m, "").replace(/\s+/g, " ").trim();
+  const userRaw = String(turn.user?.text || "").replace(/^我的选择：\s*/m, "").replace(/\s+/g, " ").trim();
+  const proactiveRaw = !userRaw && turn.items.some((m) => !m.divider && !m.replyTo)
+    ? threadBriefTitle({ user: null, items: turn.items })
+    : "";
+  const raw = userRaw || proactiveRaw;
   const prompt = raw.length > 64 ? `${raw.slice(0, 64)}…` : raw;
   const status = turn.items.some((m) => m.report?.outcome === "done") ? "有结论" : turn.items.some((m) => m.dispatch) ? "已派工" : "已回复";
   return { prompt, status };
+}
+
+/** 这张事卡能否直接续聊（「追问 / 接着这件事说」）：
+ *  有首问 user、已有后续用户轮次，或由系统/主助手主动发出的独立提醒/告警/汇报卡（无 replyTo、非分隔线）均可续聊；
+ *  仅当原首问已滚出最近记录且只剩带 replyTo 的孤立回复时隐藏续聊入口。 */
+export function canContinueThread(g: Pick<ThreadInput, "user" | "items" | "turns">): boolean {
+  if (g.user) return true;
+  if (g.turns?.some((t) => !!t.user)) return true;
+  return g.items.some((m) => !m.divider && !m.replyTo);
 }
 
 /** 续聊引用条显示的卡片短标题（取首问第一行；Shift 通知卡优先取 jobName 或剥离状态前缀后的任务名） */
@@ -203,7 +221,8 @@ export function threadBriefTitle(g: Pick<ThreadInput, "user" | "items">): string
     const jobName = shiftMsg?.shift?.jobName?.trim() || (shiftMsg ? splitShiftHeading(shiftMsg.text).extractedName : "");
     if (jobName) return jobName.length > 44 ? `${jobName.slice(0, 44)}…` : jobName;
   }
-  const line = String(g.user?.text || g.items[0]?.text || "").split("\n").map((s) => s.trim()).find(Boolean) || "";
+  const rawLine = String(g.user?.text || g.items[0]?.text || "").split("\n").map((s) => s.trim()).find(Boolean) || "";
+  const line = g.user ? rawLine : rawLine.replace(/^#{1,6}\s*/, "").trim();
   return line.length > 44 ? `${line.slice(0, 44)}…` : line;
 }
 
@@ -262,24 +281,42 @@ export function asFiltered(
     : threads.filter((g) => (f === "new" ? asIsUnreadNew(g, seenAt, unreadTaskIds, st, localSeenKeys) : asThreadState(g, st, task).key === f));
 }
 
-/** 卡片摘要（方案 B 双栏 Bento 瓷砖 2–3 行预览）：优先最近结论 / 助手答复 / 派发说明 / 原话 */
+/** 卡片摘要（方案 B 双栏 Bento 瓷砖 2–3 行预览）：优先最近结论 / 助手实质答复（跳过并行派发的「交给 … 了」回执占位）/ 派发说明 / 原话 */
 export function threadSummaryText(g: Pick<ThreadInput, "user" | "items">): string {
   for (let i = g.items.length - 1; i >= 0; i--) {
     const m = g.items[i]!;
     if (m.report && m.text?.trim()) return m.text.replace(/\s+/g, " ").trim();
   }
+  let stubFallback = "";
   for (let i = g.items.length - 1; i >= 0; i--) {
     const m = g.items[i]!;
     if (m.ask?.instruction?.trim()) return m.ask.instruction.replace(/\s+/g, " ").trim();
     if (m.askUser?.questions?.length) return m.askUser.questions.map((q) => q.question).join(" · ");
     if (m.roleProposal?.description?.trim()) return m.roleProposal.description.replace(/\s+/g, " ").trim();
     const raw = m.shift || !g.user ? shiftMessageBody(m) : String(m.text || "");
-    if (raw.trim()) return raw.replace(/\s+/g, " ").trim();
+    const cleaned = raw.replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    if (m.dispatch && /^交给\s+.+\s*了[。！!]?$/.test(cleaned)) {
+      if (!stubFallback) stubFallback = cleaned;
+      continue;
+    }
+    return cleaned;
   }
+  if (stubFallback) return stubFallback;
   return String(g.user?.text || "").replace(/\s+/g, " ").trim();
 }
 
-/** 卡片归属角色/项目芯片（取最近一次结论或派发的角色与项目） */
+/** 主动提醒/Shift 事卡（无首问 g.user）被用户续聊后的最新一轮追问原话，用于在保留原提醒标题的同时透出当前追问主题 */
+export function threadFollowUpPrompt(g: Pick<ThreadInput, "user" | "turns">): string {
+  if (g.user || !g.turns?.length) return "";
+  for (let i = g.turns.length - 1; i >= 0; i--) {
+    const raw = String(g.turns[i]?.user?.text || "").replace(/\s+/g, " ").trim();
+    if (raw) return raw;
+  }
+  return "";
+}
+
+/** 卡片归属角色/项目芯片（单角色兼容入口：取最近一次结论或派发的角色与项目） */
 export function threadPrimaryRole(g: Pick<ThreadInput, "items">): { name: string; project: string } | null {
   for (let i = g.items.length - 1; i >= 0; i--) {
     const m = g.items[i]!;
@@ -293,12 +330,64 @@ export function threadPrimaryRole(g: Pick<ThreadInput, "items">): { name: string
   return null;
 }
 
+/** 卡片最新派发/回报轮次涉及的全部角色与项目芯片（去重保序，解决并行多派发只露最后一个角色的问题） */
+export function threadRoles(g: Pick<ThreadInput, "items" | "turns">): { name: string; project: string }[] {
+  const turns = g.turns?.length ? g.turns : [{ key: "", user: null, items: g.items, lastTs: "" }];
+  let sourceItems = g.items;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const items = turns[i]!.items;
+    if (items.some((m) => (m.dispatch && (m.dispatch.roleName || m.dispatch.project)) || (m.report && (m.report.roleName || m.report.project)))) {
+      sourceItems = items;
+      break;
+    }
+  }
+  const seen = new Set<string>();
+  const out: { name: string; project: string }[] = [];
+  const push = (nameRaw?: string, projectRaw?: string) => {
+    const name = nameRaw || projectRaw || "";
+    const project = projectRaw || "";
+    if (!name && !project) return;
+    const key = `${project}\n${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ name, project });
+  };
+  for (const m of sourceItems) {
+    if (m.dispatch) push(m.dispatch.roleName, m.dispatch.project);
+    if (m.report) push(m.report.roleName, m.report.project);
+  }
+  if (!out.length) {
+    const fallback = threadPrimaryRole(g);
+    if (fallback) out.push(fallback);
+  }
+  return out;
+}
+
+/** 卡片最新派发轮次的全部派发项（按 taskId 去重保序，折叠态完整呈现并行派发的多个任务） */
+export function threadDispatches(g: Pick<ThreadInput, "items" | "turns">): NonNullable<AssistantMsg["dispatch"]>[] {
+  const turns = g.turns?.length ? g.turns : [{ key: "", user: null, items: g.items, lastTs: "" }];
+  let sourceItems: AssistantMsg[] = [];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const items = turns[i]!.items;
+    if (items.some((m) => !!m.dispatch)) {
+      sourceItems = items;
+      break;
+    }
+  }
+  const byTask = new Map<string, NonNullable<AssistantMsg["dispatch"]>>();
+  for (const m of sourceItems) {
+    if (m.dispatch?.taskId) byTask.set(m.dispatch.taskId, m.dispatch);
+  }
+  return [...byTask.values()];
+}
+
 /** 卡片关联的任务 ID（去重，用于从主页直接跳转或同步标为已读） */
 export function threadTaskIds(g: Pick<ThreadInput, "items">): string[] {
   const ids = new Set<string>();
   for (const m of g.items) {
     if (m.dispatch?.taskId) ids.add(m.dispatch.taskId);
     if (m.report?.taskId) ids.add(m.report.taskId);
+    if (m.roleProposal?.taskId) ids.add(m.roleProposal.taskId);
   }
   return [...ids];
 }

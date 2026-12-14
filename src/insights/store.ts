@@ -2,7 +2,7 @@
 // 与 usage.sqlite / sessions-v4.sqlite 同样遵循「完全可重建投影」原则：
 // schema 版本变更、时区切换或文件损坏时删库重建，不写迁移脚本，且绝不存储任何敏感对话正文或完整命令。
 import { Database } from "bun:sqlite";
-import { mkdirSync, rmSync } from "fs";
+import { existsSync, mkdirSync, rmSync } from "fs";
 import { dirname, join } from "path";
 import { DATA, TZ } from "../util.ts";
 
@@ -193,35 +193,61 @@ export class InsightsStore {
   constructor(readonly file: string, readonly tz: string = TZ) {
     mkdirSync(dirname(file), { recursive: true });
     let ok = false;
-    try {
-      this.db = InsightsStore.open(file);
-      ok = this.schemaCurrent() && this.getMeta("tz") === tz;
-      if (!ok) this.db.close();
-    } catch {
-      ok = false;
+    if (existsSync(file)) {
+      try {
+        this.db = InsightsStore.open(file);
+        ok = this.schemaCurrent() && this.readMetaOnce("tz") === tz;
+        if (!ok) this.db.close(false);
+      } catch {
+        try { this.db?.close(false); } catch {}
+        ok = false;
+      }
     }
     if (!ok) this.create();
   }
 
   private static open(file: string): Database {
     const db = new Database(file, { create: true });
-    db.run("pragma journal_mode = wal");
-    db.run("pragma synchronous = normal");
-    db.run("pragma busy_timeout = 2000");
-    return db;
+    try {
+      db.run("pragma journal_mode = wal");
+      db.run("pragma synchronous = normal");
+      db.run("pragma busy_timeout = 2000");
+      return db;
+    } catch (error) {
+      try { db.close(false); } catch {}
+      throw error;
+    }
+  }
+
+  private readMetaOnce(key: string): string | undefined {
+    const stmt = this.db.prepare<{ value: string }, [string]>("select value from meta where key = ?");
+    try { return stmt.get(key)?.value; } finally { stmt.finalize(); }
   }
 
   private schemaCurrent(): boolean {
     try {
-      if (!this.db.query("select name from sqlite_master where type = 'table' and name = 'meta'").get()) return false;
-      return this.db.query<{ value: string }, []>("select value from meta where key = 'schema'").get()?.value === String(INSIGHTS_SCHEMA_VERSION);
+      const check = this.db.prepare("select name from sqlite_master where type = 'table' and name = 'meta'");
+      try { if (!check.get()) return false; } finally { check.finalize(); }
+      return this.readMetaOnce("schema") === String(INSIGHTS_SCHEMA_VERSION);
     } catch {
       return false;
     }
   }
 
   private create(): void {
-    for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true });
+        break;
+      } catch (e: any) {
+        if (process.platform === "win32" && (e?.code === "EBUSY" || e?.code === "EPERM") && attempt < 4) {
+          Bun.gc(true);
+          Bun.sleepSync(20 * (attempt + 1));
+          continue;
+        }
+        throw e;
+      }
+    }
     this.db = InsightsStore.open(this.file);
     this.db.exec(SCHEMA_SQL);
     this.setMeta("schema", String(INSIGHTS_SCHEMA_VERSION));
@@ -229,12 +255,13 @@ export class InsightsStore {
   }
 
   reset(): void {
-    try { this.db.close(); } catch { /* already closed */ }
+    try { this.close(); } catch { /* already closed */ }
     this.create();
   }
 
   close(): void {
-    this.db.close();
+    this.db.close(false);
+    if (process.platform === "win32") Bun.gc(true);
   }
 
   getMeta(key: string): string | undefined {

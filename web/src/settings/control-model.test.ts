@@ -7,7 +7,7 @@ const SCHEMA: SettingsSchema = {
   version: 2,
   nodes: {
     heartbeat: { type: "object", tier: "public", default: {}, children: { intervalMin: { type: "number", tier: "public", default: 30, metadata: meta() }, enabled: { type: "boolean", tier: "public", default: true, metadata: meta() } } },
-    connectors: { type: "object", tier: "public", default: {}, children: { lark: { type: "object", tier: "public", default: {}, children: { enabled: { type: "boolean", tier: "public", default: false, metadata: meta() }, groupPolicy: { type: "string", tier: "public", default: "unmuted", metadata: meta() } } }, externalPaths: { type: "array", tier: "internal", default: [], metadata: { ...meta(), editable: false } } } },
+    connectors: { type: "object", tier: "public", default: {}, children: { lark: { type: "object", tier: "public", default: {}, children: { enabled: { type: "boolean", tier: "public", default: false, metadata: meta() }, groupPolicy: { type: "string", tier: "public", default: "unmuted", metadata: meta() } } } } },
     verticals: { type: "object", tier: "internal", default: {}, children: { "a/b": { type: "object", tier: "internal", default: {}, children: { enabled: { type: "boolean", tier: "advanced", default: true, metadata: meta("high") } } } } },
   },
 };
@@ -15,7 +15,7 @@ const SNAP: SettingsSnapshot = { schemaVersion: 2, sourceDigest: "d", effective:
 
 test("展平：只出叶子，键里的 / 按 ~1 转义并能还原", () => {
   const f = flattenSchema(SCHEMA);
-  expect(f.map((x) => x.pointer)).toEqual(["/heartbeat/intervalMin", "/heartbeat/enabled", "/connectors/lark/enabled", "/connectors/lark/groupPolicy", "/connectors/externalPaths", "/verticals/a~1b/enabled"]);
+  expect(f.map((x) => x.pointer)).toEqual(["/heartbeat/intervalMin", "/heartbeat/enabled", "/connectors/lark/enabled", "/connectors/lark/groupPolicy", "/verticals/a~1b/enabled"]);
   expect(pointerParts("/verticals/a~1b/enabled")).toEqual(["verticals", "a/b", "enabled"]);
   expect(flattenSchema(null)).toEqual([]);
 });
@@ -73,16 +73,19 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
   });
   test("同一个末段在不同位置给不同的名字", () => {
     expect(leafLabel("/llm/claudeModel")).toBe("后台 Claude 模型");
+    expect(leafLabel("/llm/agyModel")).toBe("后台 Antigravity 模型");
+    expect(leafLabel("/assistant/provider")).toBe("主助手引擎");
     expect(leafLabel("/assistant/model")).toBe("主助手模型");
     expect(leafLabel("/dispatch/defaults/model")).toBe("派发默认模型");
-    expect(leafLabel("/strategy/monitor/intervalMin")).toBe("盘中监控间隔（分钟）");
+    expect(leafLabel("/approval/precheck/timeoutSec")).toBe("审批预审超时（秒）");
     expect(leafLabel("/share/defaultVisibility")).toBe("分享链接默认访问方式（凭码 / 免登 / 私密）");
+    expect(SELECT_OPTIONS.engine.map(([k]) => k)).toEqual(["claude", "codex", "agy", "codebuddy"]);
     expect(SELECT_OPTIONS.defaultVisibility).toEqual([
       ["passcode", "凭码访问（/share/code/…）"],
       ["link", "持链免登（/share/link/…）"],
       ["private", "私密 · 仅本人（/share/private/…）"],
     ]);
-    expect(groupLabel("chat/providers")).toBe("对话可选模型");
+    expect(groupLabel("assistant/lark")).toBe("飞书私聊转给主助手");
     expect(groupLabel("providers")).toBe("Provider");
   });
   test("芯片输入：只按换行拆，不按逗号拆（glob 的花括号、带逗号的值是一项）；追加不去重", () => {
@@ -93,12 +96,12 @@ describe("W8-B3：人话标签与芯片编辑器", () => {
   });
   test("芯片编辑器只给纯字符串数组；对象数组（哪怕默认是空数组）与 argv（…/command）留 JSON 文本框", () => {
     const f = (pointer: string, def: unknown) => ({ pointer, type: "array" as const, default: def });
-    expect(isChipField(f("/chat/providers/claude", ["sonnet"]), ["sonnet", "opus"])).toBe(true);
-    expect(isChipField(f("/support/roles", []), [])).toBe(true);
-    expect(isChipField(f("/support/denyRead", ["**/.env"]), ["**/*.{pem,key}"])).toBe(true);
+    expect(isChipField(f("/notify/larkSkipSources", ["lark"]), ["lark", "github"])).toBe(true);
+    expect(isChipField(f("/gitHygiene/includeRoots", []), [])).toBe(true);
+    expect(isChipField(f("/vault/workRemoteExclude", ["**/.env"]), ["**/*.{pem,key}"])).toBe(true);
     expect(isChipField(f("/providers/codex/command", ["codex"]), ["codex"])).toBe(false);
     expect(isChipField(f("/providers/claude-code/command", ["claude"]), ["claude", "--verbose"])).toBe(false);
-    expect(isChipField(f("/support/excluded", []), [])).toBe(false);
+    expect(isChipField(f("/connectors/lark/eventKeys", []), [])).toBe(false);
     expect(isChipField(f("/x/mixed", []), [{ a: 1 }])).toBe(false);
     expect(isChipField({ pointer: "/x", type: "string", default: "" }, "a")).toBe(false);
   });

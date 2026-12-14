@@ -10,7 +10,7 @@
 1. **身份（Identity）与会话（Session）严格解耦**
    - `TIS.ME`（总管）与各 `Role`（项目专家 / 领域角色）是**持久身份**（职责 Prompt + 目录授权 + Vault Markdown 记忆），**绝不是一条永生不灭的上下文窗口**。
    - **彻底移除 `role-main`（角色长期会话）**与永生单实例 `org-main`。
-   - 日常随手对话走 `TIS.ME` **滚动主通道**（每日凌晨或空闲超时自动翻篇，每次新开自动继承当前活跃引擎）；复杂事项走独立的 **Topic（话题操盘会话）**；角色干活走独立的 **Worker Session（工作线会话）**。跨会话连续性由 Vault Markdown 记忆与台账承载。
+   - 日常随手对话走 `TIS.ME` **滚动主通道**（每日凌晨或空闲超时自动翻篇，每次新开自动继承当前活跃引擎）；多角色接力与独立验收走 **Room（协作室）**；角色干活走独立的 **Worker Session（工作线会话）**。跨会话连续性由 Vault Markdown 记忆与台账承载。
 
 2. **运行时意图优先的动态引擎路由（Active Engine First）**
    - 引擎与模型解析严格遵循四级优先级（高 → 低）：
@@ -39,15 +39,11 @@
 - 统一审批坞（`Decision Dock`）：保留 `approval-policy.ts` 纯函数风险分级（工作区内常规读写测试自动放行，合主干/发版/越界/凭据硬门问人）。
 - 会话全文索引（`sessions.sqlite`）只索引用户与助手正文消息（标准分词 + 30 天滚动清理），不索引大体积工具原始输出。
 
-### 2.2 Topic × Master 总管操盘与多角色协作 (`src/orchestrator/`)
-融合滚动主会话通道与 `Channel × Master` 操盘闭环：
-- **核心实体**：
-  - `Topic`（话题）：复杂任务的隔离容器，持有 `{ id, title, state, plan: { goal, boundaries, acceptanceCriteria }, masterSessionId, lines[] }`。
-  - `Line`（工作线 / Dispatch）：一条单焦点委派，持有稳定 `dispatchId`、`targetRoleId`（无角色时为默认 Worker）、`workerSessionId`、`engine/model`、`status`、`rejectCount`、`accepted`、`outcome`。
-- **闭环流转**：
-  1. **对齐或直派**：小需求直接 `dispatch_line`；复杂需求先对齐三要素，或触发对话内 **双引擎红蓝推演（`debate_plan`）** 并行调异构模型生成分歧拍板卡，拍定后原地转入拆线并写入项目 `decisions.md`。
-  2. **异步派工与自动唤醒（`deliverPending`）**：子会话完成当前轮并调 `complete_line`（或进程自然终态兜底）写台账后，若父会话（`TIS.ME` 或委派方角色会话）空闲则**立即注入 `<ownward-dispatch-result>` 唤醒**；若正忙则在当前轮结束时自动 sweep 注入。
-  3. **Watcher 独立核验与原会话打回**：`TIS.ME` 拉起只读 `watcher` 对照 `acceptanceCriteria` 验产物与测试退出码；未通过则带原 `dispatchId` **续派同一 `workerSessionId`** 打回重修（保留完整上下文，最多自动打回 2 次，超限上报人工）；通过则 `accept_line`，全线合格后向用户汇总交付。
+### 2.2 总管编排、双脑推演与协作室 (`src/org-main.ts`, `src/orchestrator/`, `src/rooms/`)
+融合滚动主会话通道、内联双脑论证与协作室多角色接力：
+- **总管直派与同范围委派**：单步或单角色需求直接由 `TIS.ME` 调用 `dispatch_task` / `follow_task` 交办给对应角色工作会话；普通角色会话可通过 `delegate_task` 在同 scope 内委派协作者并通过 `read_delegations` 读取回报。
+- **内联双脑推演（`debate_plan`）**：关键架构或方案分歧在主会话内调用异构评审引擎做一轮有界质询，产出风险、收敛建议与内联 Markdown 论证摘要卡。
+- **Room 协作室（`src/rooms/`）**：多阶段对齐、跨角色接力与独立只读 QA 验收围绕结构化黑板（`brief` / `spec` / `dev-handoff` / `qa-report`）与一键交付放行卡流转。
 
 ### 2.3 Unified `Shift` 定时调度 (`src/shift/`)
 融合极简 Shift 排班骨架与标准 Cron 的投递/会话语义：
@@ -76,7 +72,7 @@ ownward/ (master)
 ├── install.sh               # <5s 零门槛安装：bun install + CLI 自动探测 + 启动服务
 ├── verify.sh                # 快速验证门：tsc + bun test + web build
 ├── config.default.json      # 精简默认配置（热重载，无私人/公司耦合项）
-├── prompts/                 # TIS.ME 操盘手、Watcher 核验、双脑推演等核心系统提示词
+├── prompts/                 # TIS.ME 总管编排、决策分流与心跳检查等核心系统提示词
 ├── src/
 │   ├── daemon.ts            # 极简入口：配置热加载 + Runner 连接 + Gateway HTTP/SSE + Shift 调度
 │   ├── config/              # 配置加载、原子写热更新、本机可用引擎自动探测与 ActiveEngine 状态
@@ -85,12 +81,13 @@ ownward/ (master)
 │   ├── runner/              # 独立子进程守护 IPC 与事件日志
 │   ├── approval/            # 风险判定纯函数与 Decision 状态机
 │   ├── vault/               # 兼容现有 Vault 的角色/项目 Markdown 记忆读写与按需注入
-│   ├── orchestrator/        # TIS.ME 滚动会话、Topic × Line 操盘状态机、deliverPending 自动唤醒、双脑推演
+│   ├── orchestrator/        # 内联双脑方案推演（debate_plan）
+│   ├── rooms/               # 多角色协作室与结构化黑板流转
 │   ├── shift/               # 统一 Shift 调度器 + MCP 工具集
 │   ├── plugins/             # ~/.ownward/plugins 文件约定加载器与消息触发路由
 │   ├── connectors/          # 可选连接器（飞书私聊/卡片/日历、GitHub PR 监听，默认关闭）
 │   └── gateway/             # ~20 个精简 HTTP REST + SSE 接口与静态资源服务
-├── web/                     # Preact + Signals 工作台（顶栏引擎快切、对话/话题主区、角色库、Shift 日历、首访引导卡）
+├── web/                     # Preact + Signals 工作台（顶栏引擎快切、主对话与协作室主区、角色库、Shift 日历、首访引导卡）
 └── clients/                 # 可选客户端（与核心安装解耦）
     ├── macos/               # WKWebView 桌面壳
     ├── ios/                 # SwiftUI 客户端

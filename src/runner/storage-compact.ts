@@ -235,7 +235,6 @@ function listAllPayloadRefs(dataRoot: string): string[] {
   if (!existsSync(payloadsDir)) return [];
   const refs = new Set<string>();
   for (const name of readdirSync(payloadsDir)) {
-    if (FLAT_BLOB_RE.test(name)) { refs.add(`payloads/${name}`); continue; }
     if (!SHARD_DIR_RE.test(name)) continue;
     const sub = join(payloadsDir, name);
     try { if (!statSync(sub).isDirectory()) continue; } catch { continue; }

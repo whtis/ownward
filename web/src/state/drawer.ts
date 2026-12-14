@@ -3,6 +3,7 @@
 // 主区不再有「过程」视图（DESIGN.md §7）：看某一轮的过程一律开面板过程页（窄屏就是浮层）。
 import { computed, signal } from "@preact/signals";
 import { navigate, route, resolveDrawer, PANEL_DEFAULT_MIN_WIDTH, type DrawerTab } from "../router.ts";
+import { hideSidePane } from "../side-pane/signals.ts";
 import { mattersOpen, setMattersOpen } from "./work.ts";
 
 const mq = typeof matchMedia === "function" ? matchMedia("(min-width: 1024px)") : null;
@@ -25,6 +26,7 @@ let lastTab: DrawerTab = "process";
 export function openDrawer(tab: DrawerTab, turn?: number | null) {
   lastTab = tab;
   if (mattersOpen.value) setMattersOpen(false);
+  hideSidePane();
   navigate({ drawer: tab, ...(turn !== undefined ? { turn } : {}) });
 }
 /** 人手动关：写 drawer=off，刷新 / 换一件事都不再按默认规则弹开 */

@@ -15,7 +15,7 @@ export interface CollaborationView {
 }
 export function collaborationView(taskId: string, tasks: readonly WorkTask[], requests: readonly MainRequest[], cards: readonly WorkItem[] = []): CollaborationView | null {
   const selected = tasks.find((t) => t.id === taskId);
-  if (!selected) return null;
+  if (!selected || selected.kind === "org-main") return null;
   const rootTaskId = selected.delegation?.rootTaskId || selected.id;
   const byId = new Map(tasks.map((t) => [t.id, t])), byCard = new Map(cards.map((c) => [c.id, c]));
   const byRequest = new Map(requests.filter((r) => r.taskId).map((r) => [r.taskId!, r]));
@@ -45,12 +45,14 @@ export function collaborationView(taskId: string, tasks: readonly WorkTask[], re
       summary: (request?.report || card?.conclusion || (!task ? request?.outcome ? "派工未成功，查看回报" : "正在核对是否已派出，不会自动重派" : "")).slice(0, 6000),
       prUrl: card?.links.prUrl || "",
     });
-    // 无论 tasks 中的顺序如何，每个请求/父子关系只走一次；旧数据没有 delegation 时沿用持久请求台账。
-    for (const r of requests.filter((r) => r.mainTaskId === entry.id)) {
-      queue.push({ id: r.taskId || `request:${r.id}`, parentTaskId: entry.id, depth: entry.depth + 1, request: r });
-    }
-    for (const child of tasks.filter((t) => t.delegation?.parentTaskId === entry.id)) {
-      if (!queue.some((q) => q.id === child.id)) queue.push({ id: child.id, parentTaskId: entry.id, depth: entry.depth + 1 });
+    // 无论 tasks 中的顺序如何，每个请求/父子关系只走一次；旧数据没有 delegation 时沿用持久请求台账，但跳过 org-main 主会话。
+    if (!task || task.kind !== "org-main") {
+      for (const r of requests.filter((r) => r.mainTaskId === entry.id)) {
+        queue.push({ id: r.taskId || `request:${r.id}`, parentTaskId: entry.id, depth: entry.depth + 1, request: r });
+      }
+      for (const child of tasks.filter((t) => t.delegation?.parentTaskId === entry.id && t.kind !== "org-main")) {
+        if (!queue.some((q) => q.id === child.id)) queue.push({ id: child.id, parentTaskId: entry.id, depth: entry.depth + 1 });
+      }
     }
   }
   if (nodes.length < 2 && !selected.delegation) return null;

@@ -1,51 +1,27 @@
 // 笔记 tab 冒烟（happy-dom）：深链打开一篇 → 阅读视图勾待办 → 保存回 409「磁盘上被改过」：
 // 出横幅、自动保存停下、不会自己再发一次覆盖；点「用我的覆盖」才带磁盘现在的 mtime 当新基线再存；「重载」要先确认，确认后读磁盘版本。
 // 跑法同 new/dom-smoke.test.ts：verify.sh 在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=notes&path=notes%2Fa.md" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** 等到条件成立（最多 1s）：打开一篇要走 列表 → 偏好 → 读文件 三次往返，固定睡眠在机器忙时不稳 */
-const until = async (ok: () => boolean) => { for (let i = 0; i < 50 && !ok(); i++) await act(async () => { await sleep(20); }); };
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
 const disk = { text: "# A\n- [ ] 第一件\n", mtime: 100 };
 let saveReplies: { status: number; body: unknown }[] = [];
-const reply = (url: string, body: any): { status: number; body: unknown } => {
-  const p = url.split("?")[0];
-  if (p === "/api/vault/list") return { status: 200, body: { root: "/v", dirs: ["notes"], files: [[0, "a", 1]] } };
-  if (p === "/api/vault/prefs") return { status: 200, body: { ok: true, recent: body ? [{ path: "/v/notes/a.md", at: "2026-11-04T00:00:00Z" }] : [], pinned: [] } };
-  if (p === "/api/vault/file") return { status: 200, body: { ok: true, ...disk } };
-  if (p === "/api/vault/backlinks") return { status: 200, body: { ok: true, hits: [], skipped: 0 } };
-  if (p === "/api/vault/save") return saveReplies.shift() || { status: 500, body: { ok: false, msg: "没有预置回包" } };
-  return { status: 200, body: { ok: true } };
-};
-const saves = () => calls.filter((c) => c.url === "/api/vault/save");
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : null;
-    calls.push({ url: String(url), body });
-    const r = reply(String(url), body);
-    return new Response(JSON.stringify(r.body), { status: r.status });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, until, sleep, btnByText: btn, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=notes&path=notes%2Fa.md",
+  routes: {
+    "/api/vault/list": { root: "/v", dirs: ["notes"], files: [[0, "a", 1]] },
+    "/api/vault/prefs": ({ body }: { body: unknown }) => ({ ok: true, recent: body ? [{ path: "/v/notes/a.md", at: "2026-11-04T00:00:00Z" }] : [], pinned: [] }),
+    "/api/vault/file": () => ({ ok: true, ...disk }),
+    "/api/vault/backlinks": { ok: true, hits: [], skipped: 0 },
+    "/api/vault/save": () => {
+      const r = saveReplies.shift() || { status: 500, body: { ok: false, msg: "没有预置回包" } };
+      return jsonRes(r.body, r.status);
+    },
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
-const btn = (root: Element, text: string) => [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
+const saves = () => calls.filter((c) => c.url === "/api/vault/save");
 
 test("409「磁盘上被改过」：横幅给出覆盖 / 重载，不静默覆盖；点「用我的覆盖」才带新基线再存", async () => {
   const { daemonState } = await import("../state.ts");

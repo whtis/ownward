@@ -2,8 +2,6 @@ import { existsSync, readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
 import { computeSafeAllowedRoots } from "../src/config-roots.ts";
 
-const CONNECTOR_IDS = ["lark", "github", "gmail", "stock"] as const;
-
 export function detectSystemTimezone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -12,15 +10,8 @@ export function detectSystemTimezone(): string {
   }
 }
 
-export function migrateLegacySources(config: Record<string, any>): boolean {
+export function migrateLegacyProviders(config: Record<string, any>): boolean {
   let changed = false;
-  config.connectors ??= {};
-  for (const id of CONNECTOR_IDS) {
-    if (config.connectors[id] === undefined && config.sources?.[id] !== undefined) {
-      config.connectors[id] = structuredClone(config.sources[id]);
-      changed = true;
-    }
-  }
   config.providers ??= {};
   for (const [id, key] of [["claude-code", "claudeBin"], ["codex", "codexBin"]] as const) {
     const legacy = config.llm?.[key];
@@ -34,7 +25,7 @@ export function migrateLegacySources(config: Record<string, any>): boolean {
 
 export function ensureInstallDefaults(file: string, repoRoot: string, homeDir?: string): { changed: boolean; allowedRoots: string[]; timezone: string } {
   const config = JSON.parse(readFileSync(file, "utf8"));
-  let changed = migrateLegacySources(config);
+  let changed = migrateLegacyProviders(config);
   if (typeof config.timezone !== "string" || !config.timezone.trim() || config.timezone.trim() === "auto") {
     config.timezone = detectSystemTimezone();
     changed = true;

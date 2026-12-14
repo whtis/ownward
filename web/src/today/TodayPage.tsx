@@ -22,7 +22,7 @@ import { Card, SectionHead } from "./bits.tsx";
 import { ConfirmButton } from "./ConfirmButton.tsx";
 import {
   activeShiftRows, doneToday, isGoalsAction, needsSummary, nextMeetingIn, type NeedsSummary, personalNeeds, PROJECTS_SHOW, projectParts, projectRows,
-  routineDue, scheduleRows, tzCity, type ProjectRow, type WorkItemX,
+  scheduleRows, tzCity, type ProjectRow, type WorkItemX,
 } from "./model.ts";
 import { NeedsYou } from "./NeedsYou.tsx";
 import { openReportDraft, ReportDraftDialog } from "./ReportDraftDialog.tsx";
@@ -211,27 +211,22 @@ export function Drafts() {
 
 export function Schedule() {
   const d = today.value, m = meetings.value;
-  const rows = d.loading ? [] : scheduleRows(m.items, d.routines.filter((r) => !routineDue(r)), hm, safeUrl, nowHm());
+  const rows = d.loading ? [] : scheduleRows(m.items, hm, safeUrl, nowHm());
   const nextIdx = rows.findIndex((r) => !r.ended);
   return (
     <section class="nx-td-sec" id="nx-td-schedule" aria-labelledby="nx-td-sch-t">
       <SectionHead id="nx-td-sch-t" label={t("日程")} count={rows.length || ""} />
       <div class="nx-td-evs">
         {rows.map((r, i) => (
-          <div class="nx-td-ev" data-ended={r.ended ? "true" : undefined} data-next={i === nextIdx ? "true" : undefined} key={`${r.kind}-${r.key}-${r.title}`}>
+          <div class="nx-td-ev" data-ended={r.ended ? "true" : undefined} data-next={i === nextIdx ? "true" : undefined} key={`${r.key}-${r.title}`}>
             <span class="nx-td-ev-t">{r.when}</span>
             <div class="nx-td-ev-body">
               <div class="nx-td-ev-ti">{r.title}</div>
               <div class="nx-td-ev-me">
-                {r.kind === "meeting" ? <>
-                  {r.ended ? t("已结束") : r.end ? `${r.when}–${r.end}` : r.when}
-                  {r.platform && <>{dot}{t(r.platform)}</>}
-                  {!r.ended && r.joinUrl && <>{dot}<a href={r.joinUrl} target="_blank" rel="noopener">{t("入会")}</a></>}
-                  {r.docUrl && <>{dot}<a href={r.docUrl} target="_blank" rel="noopener">{t("材料")}</a></>}
-                </> : <>
-                  {t(r.written ? "已写入" : r.skipped ? "已跳过" : "周期职责")}
-                  {r.docUrl && <>{dot}<a href={r.docUrl} target="_blank" rel="noopener">{t("文档")}</a></>}
-                </>}
+                {r.ended ? t("已结束") : r.end ? `${r.when}–${r.end}` : r.when}
+                {r.platform && <>{dot}{t(r.platform)}</>}
+                {!r.ended && r.joinUrl && <>{dot}<a href={r.joinUrl} target="_blank" rel="noopener">{t("入会")}</a></>}
+                {r.docUrl && <>{dot}<a href={r.docUrl} target="_blank" rel="noopener">{t("材料")}</a></>}
               </div>
             </div>
           </div>

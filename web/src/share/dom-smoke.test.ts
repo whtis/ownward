@@ -1,23 +1,11 @@
 // W4 组件冒烟（happy-dom）：分享浮层的选择态——默认最近一问一答、点选切换、全不选；
 // happy-dom 没有 canvas 2D：画不出来要照实说（不留一块白、不假装生成了）；复制 / 系统分享能力不在就不出按钮。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=work&item=x&drawer=task" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement", "HTMLCanvasElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Range", "getSelection"];
-const saved: Record<string, unknown> = {};
-let act: any;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { win, act, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=work&item=x&drawer=task",
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 const MSGS = [{ role: "user", text: "q1" }, { role: "assistant", text: "a1" }, { role: "user", text: "q2 在 /Users/alice/x" }, { role: "assistant", text: "a2" }];
 

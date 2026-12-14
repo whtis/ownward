@@ -1,5 +1,5 @@
 // Obsidian 分层落地：摘要 + 关键原文进 vault，原始 jsonl 留在 data/events/。
-import { appendFileSync, existsSync, writeFileSync } from "fs";
+import { appendFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { ensureDir, fmt } from "./util.ts";
 import { OWNWARD_DIR } from "./paths.ts";

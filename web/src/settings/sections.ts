@@ -13,7 +13,7 @@ export type SettingsGroup = (typeof SETTINGS_GROUPS)[number]["id"];
 
 export const SETTINGS_SECTIONS = [
   { id: "general", group: "common", label: "通用", desc: "称呼、时区、语言与皮肤" },
-  { id: "notify", group: "common", label: "通知", desc: "macOS / 飞书通知与静默时段" },
+  { id: "notify", group: "common", label: "通知", desc: "桌面系统 / 飞书通知与静默时段" },
   { id: "approvals", group: "common", label: "审批", desc: "默认档位、记住的规则与审计" },
   { id: "models", group: "common", label: "模型", desc: "当前活跃引擎、各处默认模型与思考深度" },
   { id: "assistant", group: "work", label: "主助手", desc: "工作方式、角色记忆、心跳与事件分流" },

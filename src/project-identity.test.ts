@@ -1,9 +1,9 @@
 // 项目身份：跑真 git（worktree 归主检出这件事只有真仓库测得出来）。scope 一律注入，不吃本机 config.json
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { projectIdentity, remoteRepoName, slugForName } from "./project-identity.ts";
+import { clearProjectIdentityCache, projectIdentity, remoteRepoName, slugForName } from "./project-identity.ts";
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -61,6 +61,53 @@ describe("projectIdentity", () => {
   test("目录名合不出合法 slug（全是中文）就没有项目身份", () => {
     const { root } = repo("中文项目");
     expect(projectIdentity(root, { scopeFor: fixedScope })).toBeNull();
+  });
+
+  test("git 子进程超时或被信号终止不写入负缓存，恢复后下一次能识别；确定性非仓库仍写负缓存", () => {
+    const realGit = Bun.which("git");
+    expect(realGit).toBeTruthy();
+    const { base, root: timeoutRepo } = repo("transient-timeout");
+    const { root: signalRepo } = repo("transient-signal");
+    const plain = join(base, "plain-dir");
+    mkdirSync(plain);
+    const fakeBin = join(base, "fake-bin");
+    mkdirSync(fakeBin);
+    const savedPath = process.env.PATH;
+
+    clearProjectIdentityCache();
+    try {
+      // 1. sleep 超过 timeoutMs：超时返回 null，但不写负缓存
+      writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nexec /bin/sleep 1\n", { mode: 0o755 });
+      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      expect(projectIdentity(timeoutRepo, { timeoutMs: 80 })).toBeNull();
+
+      // 恢复真 git 后不传 fresh 也能成功识别
+      process.env.PATH = savedPath;
+      expect(projectIdentity(timeoutRepo)).toMatchObject({ root: timeoutRepo, slug: "transient-timeout" });
+
+      // 2. 子进程被信号终止：返回 null，但不写负缓存
+      writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nkill -TERM $$\n", { mode: 0o755 });
+      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      expect(projectIdentity(signalRepo)).toBeNull();
+
+      process.env.PATH = savedPath;
+      expect(projectIdentity(signalRepo)).toMatchObject({ root: signalRepo, slug: "transient-signal" });
+
+      // 3. 确定性「not a git repository」仍写负缓存，二次查询不再拉起 git
+      const countFile = join(base, "git-calls.txt");
+      writeFileSync(
+        join(fakeBin, "git"),
+        `#!/bin/sh\necho 1 >> "${countFile}"\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      expect(projectIdentity(plain)).toBeNull();
+      expect(projectIdentity(plain)).toBeNull();
+      expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+    } finally {
+      process.env.PATH = savedPath;
+      clearProjectIdentityCache();
+    }
   });
 });
 

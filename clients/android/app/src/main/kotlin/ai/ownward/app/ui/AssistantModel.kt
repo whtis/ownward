@@ -152,12 +152,17 @@ fun asThreadState(g: AsThread, st: AssistantState, task: TaskLookup = { "" }): A
     val lastSettledItems = if (g.turns.isNotEmpty()) (g.turns.lastOrNull { it.items.isNotEmpty() } ?: g.turns.last()).items else g.items
     val turnLast = lastSettledItems.lastOrNull { it.report != null }
     if (turnLast != null) return if (turnLast.report!!.outcome == "done") AsState("done", tr("有结论", "Has result")) else AsState("bad", OUTCOME_BAD[turnLast.report.outcome] ?: tr("没办成", "Didn't get done"))
-    if (lastSettledItems.any(::isRealErrorMsg)) return AsState("bad", tr("出错了", "Error"))
-    if (lastSettledItems.any(::isShiftAlertMsg)) return AsState("warn", tr("定时告警", "Shift alert"))
+    lastSettledItems.firstOrNull(::isRealErrorMsg)?.let { error ->
+        val label = when (error.shift?.status) {
+            "auto_paused" -> tr("定时任务已自动暂停", "Scheduled task automatically paused")
+            "error" -> tr("定时任务执行出错", "Scheduled task execution error")
+            else -> tr("出错了", "Error")
+        }
+        return AsState("bad", label)
+    }
+    if (lastSettledItems.any(::isShiftAlertMsg)) return AsState("warn", tr("定时任务报告异常", "Scheduled task reported a problem"))
     val last = g.items.lastOrNull { it.report != null }
     if (last != null) return if (last.report!!.outcome == "done") AsState("done", tr("有结论", "Has result")) else AsState("bad", OUTCOME_BAD[last.report.outcome] ?: tr("没办成", "Didn't get done"))
-    if (g.turns.isEmpty() && g.items.any(::isRealErrorMsg)) return AsState("bad", tr("出错了", "Error"))
-    if (g.turns.isEmpty() && g.items.any(::isShiftAlertMsg)) return AsState("warn", tr("定时告警", "Shift alert"))
     return AsState("done", tr("已回复", "Replied"))
 }
 
@@ -237,12 +242,18 @@ fun assistantSendBody(
 fun assistantDispatchRoleBody(
     roleId: String,
     text: String,
+    engine: ActiveEngineSpec? = null,
     images: List<OutImage> = emptyList(),
     uploadScope: String? = null,
 ): kotlinx.serialization.json.JsonObject =
     buildJsonObject {
         put("roleId", JsonPrimitive(roleId))
         put("text", JsonPrimitive(text))
+        if (engine != null && engine.provider.isNotEmpty()) put("engine", buildJsonObject {
+            put("provider", JsonPrimitive(engine.provider))
+            put("model", JsonPrimitive(engine.model))
+            put("effort", JsonPrimitive(engine.effort))
+        })
         if (images.isNotEmpty()) put("images", buildJsonArray {
             images.forEach { im ->
                 add(buildJsonObject {
@@ -379,6 +390,15 @@ data class AsBentoGroups(val active: List<AsThread>, val settled: List<AsThread>
 
 data class AsHeroCounts(val all: Int, val ask: Int, val run: Int, val newCount: Int)
 
+/** 这张事卡能否直接续聊（「接着说 / 接着这件事说」）：
+ *  有首问 user、已有后续用户轮次，或由系统/主助手主动发出的独立提醒/告警/汇报卡（无 replyTo、非分隔线）均可续聊；
+ *  仅当原首问已滚出最近记录且只剩带 replyTo 的孤立回复时隐藏续聊入口。 */
+fun canContinueThread(g: AsThread): Boolean {
+    if (g.user != null) return true
+    if (g.turns.any { it.user != null }) return true
+    return g.items.any { !it.divider && it.replyTo.isNullOrEmpty() }
+}
+
 fun threadBriefTitle(g: AsThread): String {
     if (g.user == null) {
         val shiftMsg = g.items.firstOrNull { it.shift != null } ?: g.items.firstOrNull()
@@ -395,7 +415,8 @@ fun threadBriefTitle(g: AsThread): String {
         }
     }
     val raw = g.user?.text ?: g.items.firstOrNull()?.text ?: ""
-    val line = raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    val rawLine = raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    val line = if (g.user == null) rawLine.replaceFirst(Regex("^#{1,6}\\s*"), "").trim() else rawLine
     return if (line.length <= 64) line else line.take(63) + "…"
 }
 

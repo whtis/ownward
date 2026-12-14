@@ -1,6 +1,6 @@
 # ROADMAP — Ownward 演进与边界清单
 
-> **2026-11-29（V4.0.0 状态）**：Ownward V4 已完成核心架构定稿与开源发布准备——身份与会话解耦、Active Engine First 动态引擎路由（原生支持 `agy` / `claude` / `codex` 单 CLI 开箱即用与三引擎同权 MCP 注入）、Topic × Master 多角色操盘与内联双脑推演、统一 `Shift` 定时调度、`~/.ownward/plugins/` 零 IPC 文件约定插件（含 `examples/plugins/oncall-triage` 示例），以及 `clients/{macos,ios,android}` 可选多端工作台（见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [CHANGELOG.md](CHANGELOG.md)）。
+> **2026-11-29（V4.0.0 状态）**：Ownward V4 已完成核心架构定稿与开源发布准备——身份与会话解耦、Active Engine First 动态引擎路由（原生支持 `agy` / `claude` / `codex` 单 CLI 开箱即用与三引擎同权 MCP 注入）、多角色协作室（Room）与内联双脑推演、统一 `Shift` 定时调度、`~/.ownward/plugins/` 零 IPC 文件约定插件（含 `examples/plugins/oncall-triage` 示例），以及 `clients/{macos,ios,android}` 可选多端工作台（见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [CHANGELOG.md](CHANGELOG.md)）。
 >
 > 下方保留最初的「最后一公里」能力清单（已全部在 V3/V4 Web 与可选客户端闭环）与长期坚持的「明确不做」边界，防止范围膨胀。
 

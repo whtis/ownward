@@ -2,16 +2,10 @@
 // 派发卡 / 选角色卡收在包裹层里、在正文下面——不是 .nx-msg 的直接子元素。
 // 2026-11-05 生产实撞：W6 C 块把 .nx-msg 改成横向 flex（头像 + 包裹层）后，这里还是 who / 正文 / 派发卡三个平铺，
 // 派发卡把正文挤成一列单字。和 work/dom-smoke.test.ts 一样往 globalThis 装整套 DOM，verify.sh 单独一个进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
 import type { AssistantState } from "../types.ts";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=assistant" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
 const ST: AssistantState = { messages: [
   { id: "u1", role: "user", text: "把上面链接文档的内容写入到下面文档中", ts: "2026-11-04T08:15:00Z" },
   { id: "a1", role: "assistant", text: "交给业务运营按规则把内容写入目标飞书文档", ts: "2026-11-04T08:15:10Z", replyTo: "u1", dispatch: { taskId: "20261104-ops1", roleName: "业务运营", mode: "new" } },
@@ -43,42 +37,34 @@ const ONBOARDING_WELCOME = {
   projects: [],
   totalSessions: 0,
 };
-const reply = (url: string): unknown => {
-  if (url === "/api/assistant") return CUR;
-  if (url === "/api/decisions") return DECISIONS;
-  if (url === "/api/providers/catalog") return CATALOG;
-  if (url === "/api/onboarding/state") return ONBOARDING_WELCOME;
-  if (url.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const posts: { url: string; body: any }[] = [];
 let onPost: ((url: string, body: any) => Response | void) | undefined;
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body || "{}"));
-      posts.push({ url: String(url), body });
-      const result = onPost?.(String(url), body);
+const { h, render, act, until, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=assistant",
+  routes: {
+    "/api/assistant": () => CUR,
+    "/api/decisions": () => DECISIONS,
+    "/api/providers/catalog": CATALOG,
+    "/api/onboarding/state": ONBOARDING_WELCOME,
+  },
+  fetch: ({ url, path, method, body }) => {
+    if (method === "POST") {
+      const b = body ?? {};
+      posts.push({ url, body: b });
+      const result = onPost?.(url, b);
       if (result) return result;
     }
-    return new Response(JSON.stringify(reply(String(url).split("?")[0])), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+    if (path.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
+    return undefined;
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 test("方案 B 掌柜案头与 Bento 卡片：无底部常驻输入框、按钮首格开卡；等你拍板默认展开、已收口折进「已收口委托」，展开后方头像 + 包裹层 + 结论卡结构完整", async () => {
   const { AssistantView } = await import("./AssistantView.tsx");
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
-  // 轮询拿到状态后 signal 触发的重渲染要再过一个 tick：等块出现，最多 2s
-  for (let i = 0; i < 100 && !root.querySelector(".nx-as-block"); i++) await act(async () => { await sleep(20); });
+  await until(() => root.querySelector(".nx-as-block"));
   // 方案 B：页顶掌柜头牌 + 无底部常驻输入区；点「新开事卡」才在首格展开开卡框
   expect(root.querySelector(".nx-as-hero .nx-as-shiba-av img")?.getAttribute("src")).toBe("/achai.png");
   expect(root.querySelector(".nx-bento-composer")).toBeNull();
@@ -159,7 +145,7 @@ test("了解情况：在问的展开带实时计时（只改计时那几个字�
   const { AssistantView } = await import("./AssistantView.tsx");
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
-  for (let i = 0; i < 100 && !root.querySelector(".nx-as-cons"); i++) await act(async () => { await sleep(20); });
+  await until(() => root.querySelector(".nx-as-cons"));
 
   // 页头芯片 + 展开 q0 看单条回话元数据行（未手动收口的已回复卡直接留在案头）
   const chip = root.querySelector(".nx-item-head .nx-as-mode")!;
@@ -256,7 +242,7 @@ test("主助手回话正文按 markdown 画（和结论卡同一个 Md）；erro
   const { AssistantView } = await import("./AssistantView.tsx");
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
-  for (let i = 0; i < 100 && !root.querySelector('[data-key="u9"]'); i++) await act(async () => { await sleep(20); });
+  await until(() => root.querySelector('[data-key="u9"]'));
   const body = root.querySelector('[data-key="u9"] .nx-msg[data-role="assistant"] .nx-cv-body')!;
   expect(body.querySelector(".nx-msg-text")).toBeNull();
   expect(body.querySelector(".nx-md strong")?.textContent).toBe("流程");
@@ -285,7 +271,7 @@ test("ask_user 卡：按需载入；每题标题 + 选项（推荐项预选、�
   const { AssistantView } = await import("./AssistantView.tsx");
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
-  for (let i = 0; i < 100 && !root.querySelector(".nx-as-q"); i++) await act(async () => { await sleep(20); });
+  await until(() => root.querySelector(".nx-as-q"));
   const blk = root.querySelector('[data-key="u5"]')!;
   expect(blk.getAttribute("data-state")).toBe("ask");
   expect(blk.querySelector(".nx-as-st")?.textContent).toBe("等你回答");
@@ -354,7 +340,7 @@ test("卡片墙不受历史 /new 分隔线清空：头牌仅保留「新开事�
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
   await act(async () => { await pollAssistant(); await sleep(20); });
-  for (let i = 0; i < 100 && !root.querySelector('[data-key="n1"]'); i++) await act(async () => { await sleep(20); });
+  await until(() => root.querySelector('[data-key="n1"]'));
 
   // 头牌不再放置与「新开事卡」混淆的「新对话」按钮，也不会渲染把卡片墙清空的分隔线
   expect(root.querySelector('[data-act="new-conversation"]')).toBeNull();
@@ -466,7 +452,7 @@ test("一件事一张卡：并行多件事时点卡片「接着说」挂载引�
   const root = document.createElement("div"); document.body.appendChild(root);
   try {
     await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
-    for (let i = 0; i < 100 && root.querySelectorAll(".nx-as-block").length < 2; i++) await act(async () => { await sleep(20); });
+    await until(() => root.querySelectorAll(".nx-as-block").length >= 2);
     await act(async () => { await pollAssistant(); await sleep(10); });
 
     const card1 = root.querySelector('[data-key="m1"]')!;
@@ -675,7 +661,7 @@ test("主助手 waiting=true 但暂未拿到 pending Decision 时显示降级提
   } finally { render(null, root); root.remove(); DECISIONS = []; CUR = ST; }
 });
 
-test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时告警）分态展示、不重复标题前缀且均支持收口与打开原会话", async () => {
+test("Shift 定时异常卡（bad/定时任务执行出错）与业务告警卡（warn/定时任务报告异常）分态展示、不重复标题前缀且均支持收口与打开原会话", async () => {
   const { AssistantView } = await import("./AssistantView.tsx");
   const { refreshAssistant } = await import("./store.ts");
   const root = document.createElement("div"); document.body.appendChild(root);
@@ -709,7 +695,7 @@ test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时�
     expect(errCard).not.toBeNull();
     expect(errCard.getAttribute("data-state")).toBe("bad");
     expect(errCard.getAttribute("data-expanded")).toBe("true");
-    expect(errCard.querySelector(".nx-as-st")?.textContent).toBe("出错了");
+    expect(errCard.querySelector(".nx-as-st")?.textContent).toBe("定时任务执行出错");
     expect(errCard.querySelector(".nx-as-shift-title")?.textContent).toBe("记忆整理员（工作）");
     expect(errCard.textContent).not.toContain("较早的一问（已不在最近的记录里）");
     const errBox = errCard.querySelector('.nx-alert[data-kind="error"]')!;
@@ -722,7 +708,7 @@ test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时�
     expect(alertCard).not.toBeNull();
     expect(alertCard.getAttribute("data-state")).toBe("warn");
     expect(alertCard.getAttribute("data-expanded")).toBe("true");
-    expect(alertCard.querySelector(".nx-as-st")?.textContent).toBe("定时告警");
+    expect(alertCard.querySelector(".nx-as-st")?.textContent).toBe("定时任务报告异常");
     expect(alertCard.querySelector(".nx-as-shift-title")?.textContent).toBe("记忆整理员（工作）｜每日归档与日会周表草稿");
     expect(alertCard.querySelector('.nx-alert[data-kind="error"]')).toBeNull();
     const warnBox = alertCard.querySelector('.nx-alert[data-kind="warning"]')!;
@@ -732,6 +718,11 @@ test("Shift 定时异常卡（bad/出错了）与业务告警卡（warn/定时�
     expect(warnBox.querySelector("strong")?.textContent).toBe("无法同步议程");
     expect(alertCard.textContent).toContain("打开完整会话 ›");
     expect(alertCard.querySelector('[data-act="card-archive"]')).not.toBeNull();
+
+    await act(() => render(h(AssistantView, { itemId: "as:sh-alert-1" }), root));
+    const header = root.querySelector(".nx-as-focus-head")!;
+    expect(header.querySelector(".nx-as-st")?.textContent).toBe("定时任务报告异常");
+    expect(header.querySelector(".nx-head-time")?.textContent).toContain("收到");
   } finally { render(null, root); root.remove(); CUR = ST; }
 });
 
@@ -880,9 +871,7 @@ test("空态主助手：正常态动态展示全部已启用引擎与图片文�
     CUR = { messages: [] };
     await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
     await act(async () => { await refreshAssistant(); });
-    for (let i = 0; i < 40 && root.querySelector(".nx-welcome-card")?.getAttribute("data-state") !== "ready"; i++) {
-      await act(async () => { await sleep(20); });
-    }
+    await until(() => root.querySelector(".nx-welcome-card")?.getAttribute("data-state") === "ready");
 
     const composerHd = root.querySelector(".nx-bento-composer-hd")!;
     expect(composerHd.textContent).toContain("支持粘贴或拖入图片和文件");
@@ -1180,6 +1169,186 @@ test("主卡片归档保护与同步：关联运行中任务禁用归档，失�
   } finally {
     onPost = prevOnPost;
     roleStore.resetArchivedIndexForTests();
+    workState.workItems.value = prevWork;
+    render(null, root);
+    root.remove();
+    CUR = ST;
+  }
+});
+
+test("主动提醒事卡（如 23:00 Git 清理提醒，无 user 首问）：展示追问/接着这件事说入口、续聊带 threadId 归入原卡且单卡专注页可用", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { refreshAssistant } = await import("./store.ts");
+  const prevOnPost = onPost;
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  const postedBodies: Array<{ url: string; body: any }> = [];
+  const gitMsg = {
+    id: "git-2300",
+    role: "assistant" as const,
+    ts: "2026-12-11T15:00:00Z",
+    text: "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree\n- `private/ownup`：6 条已合分支\n\n完整交互清单（免登）：https://own.example.com/share/link/abc（如需我派对应角色清理已合分支或 worktree，直接回复即可）",
+  };
+  try {
+    CUR = { messages: [gitMsg] };
+    onPost = (url, body) => {
+      postedBodies.push({ url, body });
+      if (url === "/api/assistant/send") {
+        CUR = {
+          messages: [
+            gitMsg,
+            { id: "u-git-1", role: "user", ts: "2026-12-11T15:40:00Z", text: body.text, threadId: body.threadId },
+            { id: "a-git-1", role: "assistant", ts: "2026-12-11T15:40:05Z", replyTo: "u-git-1", threadId: body.threadId, text: "已收到，我来派对应角色清理已合分支。" },
+          ],
+        };
+        return new Response(JSON.stringify({ ok: true, id: "u-git-1", msg: "已收到" }), { status: 200 });
+      }
+    };
+
+    // 1) 主对话卡片墙：紧凑态展示干净标题（无 ### ）与「追问」入口
+    await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+    await act(async () => { await refreshAssistant(); await sleep(30); });
+    const tile = root.querySelector('[data-key="git-2300"]')!;
+    expect(tile).not.toBeNull();
+    expect(tile.querySelector(".nx-bento-tile-title")?.textContent).toStartWith("🧹 Git 清理提醒：");
+    expect(tile.querySelector('[data-act="continue-thread"]')?.textContent).toBe("追问");
+
+    // 2) 展开后底部同时有「接着这件事说」与「归档」（不再只剩归档）
+    await act(async () => { (tile.querySelector('[data-act="expand-card"]') as HTMLButtonElement).click(); await sleep(20); });
+    const expanded = root.querySelector('[data-key="git-2300"]')!;
+    expect(expanded.getAttribute("data-expanded")).toBe("true");
+    const contBtn = expanded.querySelector<HTMLButtonElement>('[data-act="continue-thread"]')!;
+    expect(contBtn).not.toBeNull();
+    expect(contBtn.textContent).toBe("接着这件事说");
+    expect(expanded.querySelector('[data-act="card-archive"]')).not.toBeNull();
+
+    // 3) 点「接着这件事说」展开卡内回复框，发送消息携带 threadId=git-2300，回复归入同一张事卡（2 轮），且首轮折叠标为「主动提醒」
+    await act(async () => { contBtn.click(); await sleep(20); });
+    const replyBox = root.querySelector('[data-inline-reply="git-2300"]')!;
+    expect(replyBox).not.toBeNull();
+    const ta = replyBox.querySelector<HTMLTextAreaElement>("textarea")!;
+    await act(async () => {
+      ta.value = "帮我把已合分支清理一下";
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      await sleep(10);
+    });
+    const sendBtn = replyBox.querySelector<HTMLButtonElement>(".nx-send, button.primary")!;
+    await act(async () => { sendBtn.click(); await sleep(40); });
+
+    const sendCall = postedBodies.find((x) => x.url === "/api/assistant/send");
+    expect(sendCall?.body).toMatchObject({ text: "帮我把已合分支清理一下", threadId: "git-2300" });
+
+    const mergedCard = root.querySelector('[data-key="git-2300"]')!;
+    expect(mergedCard.querySelector(".nx-as-rounds")?.textContent).toBe("2 轮");
+    expect(mergedCard.textContent).toContain("已收到，我来派对应角色清理已合分支。");
+    const foldTurn0 = mergedCard.querySelector('[data-turn="git-2300"]')!;
+    expect(foldTurn0?.querySelector(".nx-as-turn-tag")?.textContent).toBe("主动提醒");
+    expect(foldTurn0?.querySelector(".nx-as-turn-q")?.textContent).toContain("Git 清理提醒");
+    expect(foldTurn0?.textContent).not.toContain("较早的一问（已不在最近的记录里）");
+
+    // 4) 单卡专注视图（itemId=as:git-2300）：展示标题、时间与底部常驻输入框，发送同样携带 threadId=git-2300
+    await act(() => render(h(AssistantView, { itemId: "as:git-2300" }), root));
+    await act(async () => { await sleep(20); });
+    expect(root.querySelector("#nx-item-title")?.textContent).toContain("Git 清理提醒");
+    expect(root.querySelector(".nx-head-sub")?.textContent).toContain("帮我把已合分支清理一下");
+    expect(root.querySelector(".nx-head-time")?.textContent).toContain("起");
+    expect(root.querySelector(".nx-as-focus textarea")).not.toBeNull();
+  } finally {
+    onPost = prevOnPost;
+    render(null, root);
+    root.remove();
+    CUR = ST;
+  }
+});
+
+test("主动提醒多派发卡片与续聊上浮：折叠态完整露出追问副标题与全部并行派发任务，沉底旧卡续聊发送后自动重排上浮", async () => {
+  const { AssistantView } = await import("./AssistantView.tsx");
+  const { refreshAssistant } = await import("./store.ts");
+  const workState = await import("../state/work.ts");
+  const prevWork = workState.workItems.value;
+  const prevOnPost = onPost;
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  try {
+    CUR = {
+      messages: [
+        { id: "u-top", role: "user", text: "最新的一张常规完成卡", ts: "2026-12-13T10:30:00Z" },
+        { id: "a-top", role: "assistant", replyTo: "u-top", text: "已处理完成", ts: "2026-12-13T10:31:00Z" },
+        { id: "git-multi", role: "assistant", text: "### 🧹 Git 清理提醒：4 个仓库未提交/未推送", ts: "2026-12-12T15:00:00Z" },
+      ],
+    };
+    workState.workItems.value = {
+      generatedAt: "2026-12-13T11:05:00Z",
+      columns: { "needs-you": 0, running: 0, done: 2 },
+      items: [
+        { id: "20261213-ui3e", kind: "task", title: "看下四个仓库", headline: "核查本地改动与分支", who: { roleName: "ERP Owner", project: "erp" }, column: "done", reason: "", pending: 0, nodes: [], conclusion: "已过时", lastAt: 1, links: { sessionId: "20261213-ui3e" }, seen: true, fresh: false, acts: [] },
+        { id: "20261213-jfws", kind: "task", title: "看下四个仓库", headline: "核查仓库遗留状态", who: { roleName: "ownward Owner", project: "internal" }, column: "done", reason: "", pending: 0, nodes: [], conclusion: "仅未跟踪目录", lastAt: 2, links: { sessionId: "20261213-jfws" }, seen: true, fresh: false, acts: [] },
+      ] as any,
+    };
+
+    await act(() => render(h(AssistantView, { itemId: "assistant" }), root));
+    await act(async () => { await refreshAssistant(); await sleep(30); });
+
+    // 初始顺序：u-top（10:31）在前，git-multi（昨晚 15:00）在后
+    const keysBefore = [...root.querySelectorAll(".nx-as-block[data-key]")].map((el) => el.getAttribute("data-key"));
+    expect(keysBefore).toEqual(["u-top", "git-multi"]);
+
+    // 对沉在后面的 git-multi 点「追问」并发送消息 -> 触发并行两张派发卡，且发送成功后立即重排上浮到首位
+    onPost = (url, body) => {
+      if (url === "/api/assistant/send") {
+        CUR = {
+          messages: [
+            ...CUR.messages,
+            { id: "u-ask4", role: "user", text: String(body.text || ""), ts: "2026-12-13T10:55:00Z", threadId: "git-multi" },
+            { id: "d-1", role: "assistant", replyTo: "u-ask4", threadId: "git-multi", text: "已派发 2 个仓库核查", ts: "2026-12-13T10:56:00Z", dispatch: { taskId: "20261213-ui3e", roleName: "ERP Owner", project: "erp", mode: "new" } },
+            { id: "d-2", role: "assistant", replyTo: "u-ask4", threadId: "git-multi", text: "交给 ownward Owner 了", ts: "2026-12-13T10:56:01Z", dispatch: { taskId: "20261213-jfws", roleName: "ownward Owner", project: "internal", mode: "new" } },
+          ],
+        };
+        return new Response(JSON.stringify({ ok: true, id: "u-ask4" }), { status: 200 });
+      }
+    };
+
+    const contBtn = root.querySelector<HTMLButtonElement>('[data-key="git-multi"] [data-act="continue-thread"]')!;
+    await act(async () => { contBtn.click(); await sleep(20); });
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-inline-reply="git-multi"] textarea')!;
+    await act(async () => {
+      ta.value = "看下四个仓库未提交代码都是啥";
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      await sleep(10);
+    });
+    const sendBtn = root.querySelector<HTMLButtonElement>('[data-inline-reply="git-multi"] .nx-send, [data-inline-reply="git-multi"] button.primary')!;
+    await act(async () => { sendBtn.click(); await sleep(40); });
+
+    // refreshWork() 会从测试夹具拉回默认空列表，这里同步注入服务端投影后的 2 张子任务卡以校验 DispatchCard 标题呈现
+    await act(async () => {
+      workState.workItems.value = {
+        generatedAt: "2026-12-13T11:05:00Z",
+        columns: { "needs-you": 0, running: 0, done: 2 },
+        items: [
+          { id: "20261213-ui3e", kind: "task", title: "看下四个仓库", headline: "核查本地改动与分支", who: { roleName: "ERP Owner", project: "erp" }, column: "done", reason: "", pending: 0, nodes: [], conclusion: "已过时", lastAt: 1, links: { sessionId: "20261213-ui3e" }, seen: true, fresh: false, acts: [] },
+          { id: "20261213-jfws", kind: "task", title: "看下四个仓库", headline: "核查仓库遗留状态", who: { roleName: "ownward Owner", project: "internal" }, column: "done", reason: "", pending: 0, nodes: [], conclusion: "仅未跟踪目录", lastAt: 2, links: { sessionId: "20261213-jfws" }, seen: true, fresh: false, acts: [] },
+        ] as any,
+      };
+      await sleep(20);
+    });
+
+    const keysAfter = [...root.querySelectorAll(".nx-as-block[data-key]")].map((el) => el.getAttribute("data-key"));
+    expect(keysAfter[0]).toBe("git-multi");
+
+    // 收起 git-multi 验证折叠态：保留提醒标题、显示「追问：...」副标题、摘要优先实质说明而非「交给 … 了」、两张 DispatchCard 全部可见
+    const collapseBtn = root.querySelector<HTMLButtonElement>('[data-key="git-multi"] [data-act="collapse-card"]')!;
+    await act(async () => { collapseBtn.click(); await sleep(20); });
+    const collapsed = root.querySelector<HTMLElement>('[data-key="git-multi"][data-expanded="false"]')!;
+    expect(collapsed).not.toBeNull();
+    expect(collapsed.querySelector(".nx-bento-tile-title")?.textContent).toContain("Git 清理提醒");
+    expect(collapsed.querySelector(".nx-bento-tile-ask")?.textContent).toContain("看下四个仓库未提交代码都是啥");
+    expect(collapsed.querySelector(".nx-bento-tile-sum")?.textContent).toBe("已派发 2 个仓库核查");
+    const dispatchCards = [...collapsed.querySelectorAll(".nx-as-card")];
+    expect(dispatchCards).toHaveLength(2);
+    expect(collapsed.textContent).toContain("核查本地改动与分支");
+    expect(collapsed.textContent).toContain("核查仓库遗留状态");
+  } finally {
+    onPost = prevOnPost;
     workState.workItems.value = prevWork;
     render(null, root);
     root.remove();

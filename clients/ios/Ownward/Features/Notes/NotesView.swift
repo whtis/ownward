@@ -1,11 +1,53 @@
-// V4「资料库」（Vault 笔记库 + HTML 分享管理）：
+// V4「资料库」（Vault 笔记库 + HTML 分享管理 + 私人文件）：
 // - 笔记：收藏与最近访问、文件名即时过滤 + 全文搜索、Markdown 阅读及带 mtime 冲突保护的快速编辑保存；
 // - 分享：按可见性 / 过期筛选、复制链接与打包文案、原地改标题 / 权限 / 访问码 / 有效期、历史版本回滚、同源重复清理、删除与回跳来源会话。
+import QuickLook
 import SwiftUI
 import UIKit
 
-private enum LibraryTab: String, CaseIterable {
-    case notes, shares
+enum LibraryTab: String, CaseIterable, Codable, Sendable {
+    case notes, shares, files
+
+    static let storageKey = "ownward.library.tabs.v1"
+
+    static func normalize(_ raw: [String]) -> [LibraryTab] {
+        var out: [LibraryTab] = []
+        for s in raw {
+            if let item = LibraryTab(rawValue: s), !out.contains(item) {
+                out.append(item)
+            }
+        }
+        for item in Self.allCases where !out.contains(item) {
+            out.append(item)
+        }
+        return out
+    }
+
+    static func move(_ order: [LibraryTab], tab: LibraryTab, delta: Int) -> [LibraryTab] {
+        var cur = normalize(order.map(\.rawValue))
+        guard let from = cur.firstIndex(of: tab) else { return cur }
+        let target = max(0, min(cur.count - 1, from + delta))
+        guard from != target else { return cur }
+        cur.remove(at: from)
+        cur.insert(tab, at: target)
+        return cur
+    }
+
+    static func loadCached(_ defaults: UserDefaults = .standard) -> [LibraryTab] {
+        normalize(defaults.stringArray(forKey: storageKey) ?? [])
+    }
+
+    static func saveCached(_ order: [LibraryTab], _ defaults: UserDefaults = .standard) {
+        defaults.set(normalize(order.map(\.rawValue)).map(\.rawValue), forKey: storageKey)
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .notes: tr("笔记", "Notes")
+        case .shares: tr("分享", "Shares")
+        case .files: tr("文件", "Files")
+        }
+    }
 }
 
 struct NotesView: View {
@@ -13,11 +55,16 @@ struct NotesView: View {
     let openNote: (String) -> Void
     var openRoute: (Route) -> Void = { _ in }
 
-    @State private var tab: LibraryTab = .notes
+    @State private var tabOrder: [LibraryTab] = LibraryTab.loadCached()
+    @State private var tab: LibraryTab = LibraryTab.loadCached().first ?? .notes
+    @State private var userPickedTab = false
+    @State private var showingOrderSheet = false
+    @State private var transfers = LibraryTransfers()
     @State private var files: [VaultNoteFile] = []
     @State private var pinned: [String] = []
     @State private var recentPaths: [String] = []
     @State private var query = ""
+    @State private var fileQuery = ""
     @State private var searchHits: [VaultSearchHit] = []
     @State private var searchingFullText = false
     @State private var error: String?
@@ -47,9 +94,17 @@ struct NotesView: View {
 
         List {
             Section {
-                Picker("", selection: $tab) {
-                    Text(tr("笔记 (\(String(files.count)))", "Notes (\(String(files.count)))")).tag(LibraryTab.notes)
-                    Text(tr("分享 (\(String(shares.count)))", "Shares (\(String(shares.count)))")).tag(LibraryTab.shares)
+                Picker("", selection: Binding(get: { tab }, set: { userPickedTab = true; tab = $0 })) {
+                    ForEach(tabOrder, id: \.self) { item in
+                        switch item {
+                        case .notes:
+                            Text(tr("笔记 (\(String(files.count)))", "Notes (\(String(files.count)))")).tag(LibraryTab.notes)
+                        case .shares:
+                            Text(tr("分享 (\(String(shares.count)))", "Shares (\(String(shares.count)))")).tag(LibraryTab.shares)
+                        case .files:
+                            Text(tr("文件", "Files")).tag(LibraryTab.files)
+                        }
+                    }
                 }
                 .pickerStyle(.segmented)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -61,6 +116,7 @@ struct NotesView: View {
                     Section {
                         Button {
                             Haptics.selection()
+                            userPickedTab = true
                             tab = .shares
                         } label: {
                             HStack {
@@ -76,6 +132,7 @@ struct NotesView: View {
                     Section {
                         Button {
                             Haptics.selection()
+                            userPickedTab = true
                             tab = .notes
                         } label: {
                             HStack {
@@ -150,6 +207,8 @@ struct NotesView: View {
                     Text(tr("Vault 中还没有 Markdown 笔记", "No Markdown notes in Vault yet"))
                         .caption().listRowBackground(Color.clear)
                 }
+            } else if tab == .files {
+                LibraryFileSections(client: client, model: transfers, query: fileQuery.trimmingCharacters(in: .whitespacesAndNewlines))
             } else {
                 sharesTabSections(filteredShares: filteredShares, dupGroups: dupGroups)
             }
@@ -160,13 +219,91 @@ struct NotesView: View {
         .navigationTitle(tr("资料库", "Library"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.tap()
+                    showingOrderSheet = true
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                }
+                .accessibilityLabel(tr("自定义页签顺序", "Customize tab order"))
+            }
+        }
+        .sheet(isPresented: $showingOrderSheet) {
+            NavigationStack {
+                List {
+                    Section {
+                        ForEach(Array(tabOrder.enumerated()), id: \.element) { idx, item in
+                            HStack(spacing: 12) {
+                                Text("\(String(idx + 1))")
+                                    .font(.owLabelS.monospacedDigit())
+                                    .foregroundStyle(OW.textDim)
+                                    .frame(width: 16)
+                                Text(item.shortTitle)
+                                    .font(.owBodyM.weight(.medium))
+                                    .foregroundStyle(OW.text)
+                                if idx == 0 {
+                                    Text(tr("默认", "Default"))
+                                        .font(.owLabelS)
+                                        .foregroundStyle(OW.textDim)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(OW.surface1, in: Capsule())
+                                }
+                                Spacer()
+                                Button {
+                                    applyTabOrder(LibraryTab.move(tabOrder, tab: item, delta: -1))
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx == 0)
+                                .accessibilityLabel(tr("前移", "Move earlier"))
+
+                                Button {
+                                    applyTabOrder(LibraryTab.move(tabOrder, tab: item, delta: 1))
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(idx == tabOrder.count - 1)
+                                .accessibilityLabel(tr("后移", "Move later"))
+                            }
+                        }
+                    } footer: {
+                        Text(tr("排在首位的页签作为默认打开页，顺序在电脑与手机间同步。", "The first tab opens by default and syncs across desktop and mobile."))
+                    }
+                }
+                .navigationTitle(tr("页签顺序", "Tab Order"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if tabOrder != LibraryTab.allCases {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(tr("恢复默认", "Reset")) {
+                                applyTabOrder(LibraryTab.allCases)
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(tr("完成", "Done")) { showingOrderSheet = false }
+                    }
+                }
+            }
+            .presentationDetents([.height(310), .medium])
+        }
         .searchable(
-            text: $query,
-            prompt: tab == .notes
+            text: tab == .files ? $fileQuery : $query,
+            prompt: tab == .files ? tr("搜索文件名", "Search filenames") : tab == .notes
                 ? tr("搜索笔记标题、正文或分享", "Search notes or shares")
                 : tr("搜索分享标题、来源或笔记", "Search shares, source or notes")
         )
         .toast($toast)
+        .task(id: tab) {
+            if tab == .files { await transfers.refresh(client) }
+        }
+        .sheet(item: $transfers.exporting) { SaveOriginal(copy: $0) }
+        .quickLookPreview(Binding(get: { transfers.preview?.url }, set: { if $0 == nil { transfers.preview = nil } }))
         .sheet(item: $selectedShare) { share in
             ShareDetailSheet(
                 client: client,
@@ -209,10 +346,13 @@ struct NotesView: View {
                         "Keeps “\(g.latest.title)” and deletes \(String(g.older.count)) older links from the same source."))
             }
         }
-        .refreshable { Haptics.tap(); await loadAll() }
+        .refreshable {
+            Haptics.tap()
+            if tab == .files { await transfers.refresh(client) } else { await loadAll() }
+        }
         .task { await loadAll() }
-        .task(id: q) {
-            guard q.count >= 2 else { searchHits = []; searchingFullText = false; return }
+        .task(id: tab == .files ? "" : q) {
+            guard tab != .files, q.count >= 2 else { searchHits = []; searchingFullText = false; return }
             searchingFullText = true
             try? await Task.sleep(for: .milliseconds(240))
             guard !Task.isCancelled else { return }
@@ -411,8 +551,33 @@ struct NotesView: View {
         if let prefs = await p, prefs.ok {
             pinned = prefs.pinned
             recentPaths = prefs.recent.map(\.path)
+            if !prefs.tabs.isEmpty {
+                let synced = LibraryTab.normalize(prefs.tabs)
+                tabOrder = synced
+                LibraryTab.saveCached(synced)
+                if !userPickedTab, let first = synced.first {
+                    tab = first
+                }
+            }
         }
         loaded = true
+    }
+
+    private func applyTabOrder(_ next: [LibraryTab]) {
+        let normalized = LibraryTab.normalize(next.map(\.rawValue))
+        guard normalized != tabOrder else { return }
+        Haptics.selection()
+        tabOrder = normalized
+        LibraryTab.saveCached(normalized)
+        Task {
+            if let r = try? await client.vaultSaveTabs(normalized.map(\.rawValue)), r.ok, !r.tabs.isEmpty {
+                let synced = LibraryTab.normalize(r.tabs)
+                tabOrder = synced
+                LibraryTab.saveCached(synced)
+            } else {
+                toast = tr("页签顺序保存失败", "Failed to save tab order")
+            }
+        }
     }
 
     private func loadShares() async {

@@ -23,6 +23,7 @@ data class StateSnapshot(
     val allowFullAccess: Boolean = false, // architecture.allowFullAccess：bypass 权限的服务端门
     val timezone: String? = null, // daemon 的 config.timezone：时间格式化按它，不按手机本地时区（老 daemon 不下发）
     val assistantName: String? = null, // 主助手自定义称呼（老 daemon 不下发时回退 Ownward）
+    val hostName: String? = null, // 服务端主机名（新增设备未填别名时自动填充）
     val dispatchDefaults: DispatchDefaults = DispatchDefaults(), // config dispatch.defaults（派任务预填，前端不硬编码）
 )
 
@@ -60,29 +61,6 @@ data class ActionRef(
     val vet_id: String? = null,
     val role_id: String? = null,
     val investigated_at: String? = null,
-)
-
-/** 行动项上挂的预制草稿摘要（src/actions.ts ActionStage）：正文另取 GET /api/actions/stage?id= */
-@Serializable
-data class ActionStage(
-    val status: String = "",   // queued | running | ready | stale | failed
-    val kind: String = "",     // reply_draft | review_brief | …
-    val preview: String? = null,
-    val error: String? = null,
-)
-
-/** GET /api/actions/stage?id= 的草稿正文（src/actions.ts StageArtifact） */
-@Serializable
-data class StageBasis(val label: String = "", val at: String? = null)
-
-@Serializable
-data class StageArtifact(
-    val actionId: String = "",
-    val kind: String = "",
-    val body: String = "",
-    val caveats: List<String> = emptyList(),
-    val basis: List<StageBasis> = emptyList(),
-    val createdAt: String = "",
 )
 
 /** GET /api/goals（src/goals.ts GoalsSummary；没有 goals.md 时 week 空、goals 空） */
@@ -141,7 +119,6 @@ data class Action(
     val updatedAt: String = "",
     val snoozedUntil: String? = null,
     val ref: ActionRef = ActionRef(),
-    val stage: ActionStage? = null,
     val options: List<String>? = null,
 )
 
@@ -625,40 +602,6 @@ data class WorkThreadSlice(
 @Serializable
 data class WorkThreadMsg(val role: String = "", val text: String = "", val ts: String = "")
 
-/** 流水线一段的运行（src/work-item.ts workItemView.pipeline.runs）；artifacts 按 stage 不同形状，交给 ConclusionModel 解 */
-@Serializable
-data class PipelineRunView(
-    val stage: String = "",
-    val label: String = "",
-    val n: Int = 1,
-    val model: String = "",
-    val provider: String = "",
-    val startedAt: String = "",
-    val endedAt: String = "",
-    val outcome: String = "",
-    val note: String = "",
-    val followUp: String = "",
-    val summary: String = "",
-    val artifacts: kotlinx.serialization.json.JsonObject = kotlinx.serialization.json.JsonObject(emptyMap()),
-)
-
-@Serializable
-data class PipelineRelease(val reached: List<String> = emptyList(), val releasedWhen: List<String> = emptyList())
-
-@Serializable
-data class PipelineDetail(
-    val status: String = "",
-    val route: String = "",
-    val note: String = "",
-    val prUrl: String = "",
-    val base: String = "",
-    val integrated: Boolean = false,
-    val released: Boolean = false,
-    val release: PipelineRelease = PipelineRelease(),
-    val nodes: List<WorkNode> = emptyList(),
-    val runs: List<PipelineRunView> = emptyList(),
-)
-
 /** 契约 WorkItemDetail（src/work-item.ts workItemView）：只取界面用得上的字段 */
 @Serializable
 data class WorkItemView(
@@ -674,7 +617,6 @@ data class WorkItemView(
     val pending: Int = 0,
     val turn: String = "",
     val final: String = "",
-    val pipeline: PipelineDetail? = null,
 )
 
 /** GET /api/work/items/:id（契约 WorkItemDetailResponse）：任务 / 线程有 item；as: / pr: 只有 card */
@@ -1289,7 +1231,7 @@ data class AppRelease(
         forceUpdate || (minRequiredBuild > 0 && currentCode < minRequiredBuild)
 }
 
-// ---- V4 角色主页 / Topic 编排辩论 / Vault 笔记库 / 三元组引擎 / Shift 排班 ----
+// ---- V4 角色主页 / Vault 笔记库 / 三元组引擎 / Shift 排班 ----
 
 @Serializable
 data class RoleSessionItem(
@@ -1381,50 +1323,6 @@ data class RoleDetailResponse(
     val autoDecisions: List<RoleAutoDecision> = emptyList(),
 )
 
-@Serializable
-data class DebateView(
-    val id: String = "",
-    val question: String = "",
-    val verdict: String = "proceed",
-    val criticEngine: String = "",
-    val risks: List<String> = emptyList(),
-    val improvements: List<String> = emptyList(),
-    val finalPlan: String = "",
-    val at: String = "",
-)
-
-@Serializable
-data class VerificationView(
-    val taskId: String = "",
-    val passed: Boolean = false,
-    val gitClean: Boolean = false,
-    val commitsAhead: Int = 0,
-    val changedFiles: Int = 0,
-    val notes: List<String> = emptyList(),
-    val verifiedAt: String = "",
-)
-
-@Serializable
-data class TopicView(
-    val id: String = "",
-    val title: String = "",
-    val goal: String = "",
-    val status: String = "open",
-    val masterTaskId: String = "",
-    val masterRoleId: String? = null,
-    val workerTaskIds: List<String> = emptyList(),
-    val summary: String? = null,
-    val debates: List<DebateView> = emptyList(),
-    val verifications: List<VerificationView> = emptyList(),
-    val updatedAt: String = "",
-)
-
-@Serializable
-data class TopicsResponse(
-    val ok: Boolean = false,
-    val topics: List<TopicView> = emptyList(),
-)
-
 data class VaultNoteFile(
     val path: String,
     val name: String,
@@ -1480,6 +1378,7 @@ data class VaultPrefsResponse(
     val msg: String = "",
     val recent: List<VaultRecentRef> = emptyList(),
     val pinned: List<String> = emptyList(),
+    val tabs: List<String> = emptyList(),
 )
 
 @Serializable

@@ -151,7 +151,7 @@ describe("runner 熔断守卫", () => {
     }
     server.start();
     try {
-      const service = new KernelSessionService(r, { mode: "runner" }, new CountingConsumer(r));
+      const service = new KernelSessionService(r, {}, new CountingConsumer(r));
       const item = { text: "已经排队的追问", clientMutationId: "follow-up", solo: true };
       breaker.noteFailure("runner", "401 unauthorized");
       const first = service.send("task", item);
@@ -200,7 +200,7 @@ describe("runner 熔断守卫", () => {
         return [];
       }
     }
-    const service = new KernelSessionService(r, { mode: "runner" }, new StaleConsumer(r));
+    const service = new KernelSessionService(r, {}, new StaleConsumer(r));
     const state = service.state("task");
     await queried.promise;
     bridge.abandon(command.commandId, "RUNNER_BREAKER_PAUSED");
@@ -226,7 +226,7 @@ describe("runner 熔断守卫", () => {
     const server = new RunnerServer(r, () => provider, { breaker });
     server.start();
     try {
-      const service = new KernelSessionService(r, { mode: "runner" });
+      const service = new KernelSessionService(r, {});
       await service.send("task", { text: "上一轮结果未知" });
       const handoff = () => service.handoff("task", { providerId: "codex" });
       await expect(handoff()).rejects.toMatchObject({ code: "SESSION_HANDOFF_UNKNOWN_CONFIRM_REQUIRED" });

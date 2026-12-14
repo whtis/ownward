@@ -1,10 +1,10 @@
 // 用量台账：journal 的 turn 级 usage → usage.sqlite（增量 / 幂等 / 归档 / 重写后全量重扫 / 坏行），以及 /api/stats 的统计口径
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { appendLedger } from "./agent-mcp.ts";
-import { archiveRunnerEvents, resolveRunnerBlobPath, runnerBlobPath, RunnerCommandJournal, RunnerEventJournal } from "./runner/journals.ts";
+import { archiveRunnerEvents, runnerBlobPath, RunnerCommandJournal, RunnerEventJournal } from "./runner/journals.ts";
 import { SessionRepository } from "./sessions/repository.ts";
 import { parseStatsDays, resetUsageStatsForTest, shiftDay, sweepUsage, usageStats, usageStore, UsageStore } from "./usage-stats.ts";
 import { fmt } from "./util.ts";
@@ -106,24 +106,23 @@ describe("sweepUsage", () => {
     expect(seen()).toEqual([oldReq, newReq].sort());
     // 删掉热 journal 里那条 request 级的 blob：重扫要是还去读它，skipped 就会 +1
     const reqEvent = f.events.readStrict().find((e) => e.eventId === newReq)!;
-    const reqBlob = resolveRunnerBlobPath(f.root, "payloads", reqEvent.payloadSha256!);
+    const reqBlob = runnerBlobPath(f.root, "payloads", reqEvent.payloadSha256!);
     expect(reqBlob).toBeTruthy(); rmSync(reqBlob);
     archiveRunnerEvents(f.root, { now });   // 11 天前那轮归档，热 journal 重写 → 下一次全量重扫
     expect(await sweepUsage({ root: f.root })).toMatchObject({ full: true, added: 0, skipped: 0 });
     expect(seen()).toEqual([newReq]);              // 11 天前的 seen 已经用不上了
   });
 
-  test("sweepUsage 同时兼容读取 2-hex 分片 payload 与旧平铺 payload", async () => {
+  test("sweepUsage 读取 2-hex 分片 payload 并校验 sha256（篡改或缺失计入 skipped）", async () => {
     const f = fixture();
     const [shardedId] = turn(f, "s-shard", daysAgo(0), [detailed(400, 20, 0.04, "claude-opus-5")]);
-    const [flatId] = turn(f, "s-flat", daysAgo(0, 1), [detailed(600, 30, 0.06, "claude-sonnet-5")]);
-    const flatEvent = f.events.readStrict().find((e) => e.eventId === flatId)!;
-    // 把第二条 blob 移回旧平铺路径 payloads/<sha>.blob
-    renameSync(runnerBlobPath(f.root, "payloads", flatEvent.payloadSha256!), join(f.root, "runner", flatEvent.payloadRef!));
-    expect(await sweepUsage({ root: f.root })).toMatchObject({ added: 2, skipped: 0 });
+    const [tamperedId] = turn(f, "s-tamper", daysAgo(0, 1), [detailed(600, 30, 0.06, "claude-sonnet-5")]);
+    const tamperedEvent = f.events.readStrict().find((e) => e.eventId === tamperedId)!;
+    writeFileSync(runnerBlobPath(f.root, "payloads", tamperedEvent.payloadSha256!), JSON.stringify({ tampered: true }));
+    expect(await sweepUsage({ root: f.root })).toMatchObject({ added: 1, skipped: 1 });
     const byId = new Map(rows(f.root).map((r) => [r.eventId, r]));
     expect(byId.get(shardedId)?.inputTokens).toBe(400);
-    expect(byId.get(flatId)?.inputTokens).toBe(600);
+    expect(byId.has(tamperedId)).toBe(false);
   });
 
   test("时区变了：day 列全不对，删库重建", async () => {

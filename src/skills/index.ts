@@ -1,5 +1,5 @@
 // V4 极简 Skill 同步服务：取代 V3 4,989 行 osascript 多步审批事务与 LLM 整理后台，专注跨引擎符号链接同步。
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync } from "fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync } from "fs";
 import { homedir } from "os";
 import { basename, join, resolve } from "path";
 
@@ -26,7 +26,15 @@ export interface SkillScanResult {
 }
 
 function shortHome(p: string, home: string): string {
-  return p === home ? "~" : p.startsWith(home + "/") ? "~" + p.slice(home.length) : p;
+  return p === home ? "~" : (p.startsWith(home + "/") || p.startsWith(home + "\\")) ? "~" + p.slice(home.length) : p;
+}
+
+function removeSkillLinkSafe(dest: string): void {
+  try {
+    unlinkSync(dest);
+  } catch {
+    try { rmdirSync(dest); } catch { rmSync(dest, { force: true }); }
+  }
 }
 
 export function skillRoots(home = homedir()): Record<"ownward" | SkillEngineTarget, string> {
@@ -137,7 +145,7 @@ export function syncSkill(input: { name: string; targets?: SkillEngineTarget[]; 
     try { lst = lstatSync(dest); } catch { lst = null; }
     if (lst) {
       if (lst.isSymbolicLink()) {
-        rmSync(dest, { force: true });
+        removeSkillLinkSafe(dest);
       } else if (input.replaceExisting) {
         rmSync(dest, { recursive: true, force: true });
       } else {
@@ -145,7 +153,7 @@ export function syncSkill(input: { name: string; targets?: SkillEngineTarget[]; 
         continue;
       }
     }
-    symlinkSync(managedDir, dest, "dir");
+    symlinkSync(managedDir, dest, process.platform === "win32" ? "junction" : "dir");
   }
 
   const found = scanSkills(home).skills.find((s) => s.name === name);
@@ -161,7 +169,7 @@ export function unlinkSkill(input: { name: string; targets?: SkillEngineTarget[]
   for (const target of targets) {
     const dest = join(roots[target], name);
     try {
-      if (lstatSync(dest).isSymbolicLink()) rmSync(dest, { force: true });
+      if (lstatSync(dest).isSymbolicLink()) removeSkillLinkSafe(dest);
     } catch { /* 不存在跳过 */ }
   }
   if (input.removeManaged) {

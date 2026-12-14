@@ -156,6 +156,15 @@ class OwnwardClientDecisionTest {
         server.takeRequest().let { assertEquals("/api/assistant/choose", it.path); assertEquals("""{"askId":"mw23tox7-fwtld","roleId":"ownward"}""", it.body.readUtf8()) }
     }
 
+    @Test fun assistantDispatchRoleWithEngine() = runBlocking {
+        server.enqueue(MockResponse().setBody("""{"ok":true,"taskId":"20261211-eng1","msg":"已派给 voice-bot"}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"taskId":"20261211-eng2","msg":"已派给 voice-bot"}"""))
+        assertEquals("20261211-eng1", client.assistantDispatchRole("voice-bot", "指定模型", engine = ActiveEngineSpec("codex", "m1", "high")).taskId)
+        server.takeRequest().let { assertEquals("/api/assistant/dispatch-role", it.path); assertEquals("""{"roleId":"voice-bot","text":"指定模型","engine":{"provider":"codex","model":"m1","effort":"high"}}""", it.body.readUtf8()) }
+        assertEquals("20261211-eng2", client.assistantDispatchRole("voice-bot", "空引擎回默认", engine = ActiveEngineSpec("", "", "")).taskId)
+        server.takeRequest().let { assertEquals("/api/assistant/dispatch-role", it.path); assertEquals("""{"roleId":"voice-bot","text":"空引擎回默认"}""", it.body.readUtf8()) }
+    }
+
     @Test fun assistantUploadAndSendWithAttachments() = runBlocking {
         server.enqueue(MockResponse().setBody("""{"ok":true,"name":"spec.pdf","bytes":12}"""))
         server.enqueue(MockResponse().setBody("""{"ok":true,"id":"mw23u1p7-att","msg":"已收到"}"""))
@@ -196,10 +205,10 @@ class OwnwardClientDecisionTest {
     }
 
     @Test fun workItemDetailFullShape() = runBlocking {
-        server.enqueue(MockResponse().setBody("""{"ok":true,"item":{"id":"20261104-6jsh","title":"Adapt inspector","task":"核查网关告警","roleName":"voice-bot Owner","roleId":"","project":"voice-bot","projectDir":"/x","branch":"b","kind":"","status":"exited","exitCode":0,"startedAt":"2026-11-04T11:50:01.410Z","endedAt":"2026-11-04T12:20:01.410Z","pending":0,"turn":"idle","final":"覆盖了","pipeline":null},"card":null,"ask":"核查网关告警","report":"","thread":null,"notices":[]}"""))
+        server.enqueue(MockResponse().setBody("""{"ok":true,"item":{"id":"20261104-6jsh","title":"Adapt inspector","task":"核查网关告警","roleName":"voice-bot Owner","roleId":"","project":"voice-bot","projectDir":"/x","branch":"b","kind":"","status":"exited","exitCode":0,"startedAt":"2026-11-04T11:50:01.410Z","endedAt":"2026-11-04T12:20:01.410Z","pending":0,"turn":"idle","final":"覆盖了"},"card":null,"ask":"核查网关告警","report":"","thread":null,"notices":[]}"""))
         val d = client.workItemDetail("20261104-6jsh")
         assertEquals("/api/work/items/20261104-6jsh", server.takeRequest().path)
         assertEquals("覆盖了", d.item?.final)
-        assertEquals(null, d.item?.pipeline)
+        assertEquals(0, d.item?.exitCode)
     }
 }

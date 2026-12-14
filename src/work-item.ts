@@ -1,4 +1,4 @@
-// 工作看板「一件事」的详情（GET /api/work/items/:id，旧 /api/work/item?id= 保留一个版本）：只读，不碰会话。
+// 工作看板「一件事」的详情（GET /api/work/items/:id）：只读，不碰会话。
 import type { WorkTask } from "./dispatch.ts";
 
 const clip = (v: unknown, n: number) => (typeof v === "string" ? (v.length > n ? `${v.slice(0, n)}…` : v) : undefined);

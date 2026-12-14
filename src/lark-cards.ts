@@ -52,14 +52,15 @@ function appLinksOn(): boolean { return cfg.notify?.appLinks !== false; }
 
 /** 审批 / 提问卡的「在 App 打开」：单独一行放在回调按钮下面——提问卡已经是 4 个选项 + 跳过，
  *  再挤进同一行会把选项按钮压得更窄，回调按钮才是这张卡的主操作 */
-function decisionAppRow(taskId: string, requestId: string, reminder = false, itemId?: string): object[] {
+function decisionAppRow(taskId: string, requestId: string, opts?: DecisionCardOpts): object[] {
   if (!appLinksOn()) return [];
   // 等了 10 分钟的提醒卡（DESIGN.md §9.8）或非普通任务目标（主助手事卡 / 协作室）：深链指向目标 item
-  if (itemId && itemId !== taskId) return [urlButton("在 App 打开", appLink("item", itemId))];
-  return [urlButton("在 App 打开", reminder ? appLink("item", taskId) : appLink("decision", `${taskId}:${requestId}`))];
+  if (opts?.itemId && opts.itemId !== taskId) return [urlButton("在 App 打开", appLink("item", opts.itemId))];
+  const decisionId = opts?.decisionId || `${taskId}:${requestId}`;
+  return [urlButton("在 App 打开", opts?.reminder ? appLink("item", taskId) : appLink("decision", decisionId))];
 }
-/** reminder：pending 超过 10 分钟还没通知到手机时补发的那一张——标题写明在等多久了；itemId 可覆盖深链目标（如 room:<id> 或 as:<threadId>） */
-export interface DecisionCardOpts { reminder?: boolean; itemId?: string }
+/** reminder：pending 超过 10 分钟还没通知到手机时补发的那一张——标题写明在等多久了；itemId 可覆盖深链目标（如 room:<id> 或 as:<threadId>）；decisionId 为新卡直调 ApprovalService.decide 的主键 */
+export interface DecisionCardOpts { reminder?: boolean; itemId?: string; decisionId?: string }
 const remindTitle = (title: string, o?: DecisionCardOpts) => o?.reminder ? `⏰ 还在等你 · ${title.replace(/^\S+\s/, "")}` : title;
 
 // ---- 发卡（各决策点调用）----
@@ -69,10 +70,11 @@ export function sendPermCard(taskId: string, requestId: string, brief: string, w
   return sendCardResult(buildPermCard(taskId, requestId, brief, why, opts));
 }
 export function buildPermCard(taskId: string, requestId: string, brief: string, why?: string, opts?: DecisionCardOpts) {
+  const decisionId = opts?.decisionId || `${taskId}:${requestId}`;
   return card(remindTitle("🔐 等待审批", opts), "orange", `任务 \`${taskId}\`\n${brief}${why ? `\n**为什么问你**：${why}` : ""}`, [
-    button("批准", { t: "perm", taskId, requestId, allow: true }, "primary"),
-    button("拒绝", { t: "perm", taskId, requestId, allow: false }, "danger"),
-  ], decisionAppRow(taskId, requestId, !!opts?.reminder, opts?.itemId));
+    button("批准", { t: "perm", decisionId, taskId, requestId, allow: true }, "primary"),
+    button("拒绝", { t: "perm", decisionId, taskId, requestId, allow: false }, "danger"),
+  ], decisionAppRow(taskId, requestId, opts));
 }
 
 /** 任务提问卡（AskUserQuestion，选项各一个按钮 + 跳过） */
@@ -80,9 +82,10 @@ export function sendQuestionCard(taskId: string, requestId: string, question: st
   return sendCardResult(buildQuestionCard(taskId, requestId, question, options, opts));
 }
 export function buildQuestionCard(taskId: string, requestId: string, question: string, options: string[], opts?: DecisionCardOpts) {
-  const btns = options.slice(0, 4).map((o) => button(o, { t: "perm", taskId, requestId, answer: o }));
-  btns.push(button("跳过", { t: "perm", taskId, requestId, answer: "" }));
-  return card(remindTitle("❓ 任务提问", opts), "blue", question, btns, decisionAppRow(taskId, requestId, !!opts?.reminder, opts?.itemId));
+  const decisionId = opts?.decisionId || `${taskId}:${requestId}`;
+  const btns = options.slice(0, 4).map((o) => button(o, { t: "perm", decisionId, taskId, requestId, answer: o }));
+  btns.push(button("跳过", { t: "perm", decisionId, taskId, requestId, answer: "" }));
+  return card(remindTitle("❓ 任务提问", opts), "blue", question, btns, decisionAppRow(taskId, requestId, opts));
 }
 
 /** 拍板提醒卡（kind = signoff，等了 10 分钟还没通知到手机）：拍板是人工门，卡上不放回调按钮，只放去那件事的链接——
@@ -157,19 +160,6 @@ export function buildNoticeCard(n: NoticeCardInput) {
     return [own, urlButton("在 App 打开", deep)];
   });
   return card(title, template, body, btns);
-}
-
-/** 自测卡：点一下验证「发卡 → 点击 → 回调 → 回写卡片」整条链路是否通（尤其后台回调是否已在飞书启用） */
-export function sendPingCard(): Promise<string | null> {
-  return sendCard(card("🧪 Ownward 卡片自测", "grey", "点下面的按钮：能变成「链路正常」就说明飞书回调已启用、审批/routine 卡片可用。", [
-    button("测试回调", { t: "ping" }, "primary"),
-  ]));
-}
-
-/** 通用互动卡（排查助手等功能用）：按钮 value 里带 t，回调按 t 分发回各自的处理函数 */
-export function sendActionCard(title: string, template: string, bodyMd: string,
-  buttons: { text: string; value: object; type?: BtnType }[]): Promise<string | null> {
-  return sendCard(card(title, template, bodyMd, buttons.map((b) => button(b.text, b.value, b.type))));
 }
 
 // ---- 发到某个会话（主助手回话用，src/lark-assistant.ts）----
@@ -249,19 +239,10 @@ export function sendReportDraftCard(input: ReportDraftCardInput): Promise<CardSe
   return sendCardResult(buildReportDraftCard(input));
 }
 
-/** routine 草稿 写入/跳过卡（保留导出兼容历史引用） */
-export function sendRoutineCard(id: string, date: string, name: string, time: string, draftPreview: string): Promise<string | null> {
-  const body = `**${time} 截止**\n\n${draftPreview}`;
-  return sendCard(card(`📋 ${name}`, "green", body, [
-    button("写入文档", { t: "routine", id, date, act: "write" }, "primary"),
-    button("跳过", { t: "routine", id, date, act: "skip" }),
-  ]));
-}
-
 // ---- 回调分发（daemon lark 消费循环遇到 card.action.trigger 调这里）----
 
 /** deps.approvals：测试注入的审批入口（默认 DATA 根上的 ApprovalService 单例） */
-export async function handleCardAction(payload: any, deps: { approvals?: Pick<import("./kernel/approval/service.ts").ApprovalService, "decideLegacy"> } = {}): Promise<void> {
+export async function handleCardAction(payload: any, deps: { approvals?: Pick<import("./kernel/approval/service.ts").ApprovalService, "decide"> } = {}): Promise<void> {
   // 正向断言操作者是本人（安全评审 MED#4）：原来是「有 operator_id 且不等才拒」，operator_id 缺失时
   // 反而绕过校验、opId 还退化成本人 id——伪造/中继一个空 operator_id 的事件就能替你批准危险审批。
   // 改为「必须明确等于本人，否则拒」。
@@ -277,11 +258,17 @@ export async function handleCardAction(payload: any, deps: { approvals?: Pick<im
     if (v.t === "ping") {
       await updateCard(token, opId, "✅ 卡片回调链路正常——审批 / routine 都能在飞书点了");
     } else if (v.t === "perm") {
-      // 和网页 / 移动端同一个入口（ApprovalService.decide）：已经在别处答过的这里如实回「已处理」，不再重复答
-      const isAnswer = v.answer !== undefined;            // 提问：答案走 deny+message 通道；空答案 = 跳过
+      const decisionId = typeof v.decisionId === "string" ? v.decisionId.trim() : "";
+      if (!decisionId) {
+        log(`lark card: ignored legacy perm card without decisionId (taskId=${String(v.taskId || "")})`);
+        await updateCard(token, opId, "⚠️ 这张旧版审批卡已失效，请在工作台处理");
+        return;
+      }
+      const isAnswer = v.answer !== undefined;            // 提问：有答案走 answer 通道，空答案（跳过）走 deny
       const approvals = deps.approvals ?? (await import("./kernel/approval/service.ts")).approvalService(DATA);
       try {
-        await approvals.decideLegacy(v.taskId, v.requestId, { allow: isAnswer ? false : !!v.allow, ...(isAnswer && v.answer ? { message: v.answer } : {}) }, "lark");
+        const choice = isAnswer ? (v.answer ? "answer" : "deny") : (v.allow ? "allow" : "deny");
+        await approvals.decide(decisionId, { choice, ...(isAnswer && v.answer ? { answer: v.answer } : {}) }, "lark");
         await updateCard(token, opId, isAnswer ? `已回答：${v.answer || "跳过"}` : (v.allow ? "✅ 已批准" : "⛔ 已拒绝"));
       } catch (e: any) {
         if (e?.code !== "DECISION_ALREADY_SETTLED") throw e;
@@ -317,15 +304,4 @@ async function updateCard(token: string, operatorId: string, result: string): Pr
     "--data", JSON.stringify({ token, card: newCard }),
   ], { timeoutMs: 20_000 });
   if (r.code !== 0) log(`lark card update failed: ${r.stderr.slice(0, 120)}`);
-}
-
-/** 回写整张卡但保留标题和正文（去掉按钮）：同样 token 30min / 2 次、Card 1.0 必须带 open_ids */
-async function rewriteCard(token: string, operatorId: string, title: string, template: string, bodyMd: string): Promise<void> {
-  if (!token || token === "[REDACTED]") return;
-  const newCard = { ...card(title, template, bodyMd, []), open_ids: [operatorId] };
-  const r = await run([
-    "lark-cli", "api", "POST", "/open-apis/interactive/v1/card/update", "--as", "bot",
-    "--data", JSON.stringify({ token, card: newCard }),
-  ], { timeoutMs: 20_000 });
-  if (r.code !== 0) log(`lark card rewrite failed: ${r.stderr.slice(0, 120)}`);
 }

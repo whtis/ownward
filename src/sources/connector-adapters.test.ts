@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ConnectorCheckpoint, ConnectorContext, ConnectorEvent } from "../kernel/connectors/contracts.ts";
 import { collectGithub, runGithubPoll } from "./github.ts";
 import { ConnectorRuntime } from "../kernel/connectors/runtime.ts";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 

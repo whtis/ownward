@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { buildAssistantAskCard, buildNoticeCard, buildPermCard, buildQuestionCard, buildSignoffCard, noticeCardContent, sendCardToChat, sendMarkdownToChat, sendTextToChat, useLarkRunForTest } from "./lark-cards.ts";
+import { buildAssistantAskCard, buildNoticeCard, buildPermCard, buildQuestionCard, buildSignoffCard, handleCardAction, noticeCardContent, sendCardToChat, sendMarkdownToChat, sendTextToChat, useLarkRunForTest } from "./lark-cards.ts";
 import { cfg, taskLink, workbenchUrl } from "./util.ts";
 
 const prev = cfg.notify.appLinks;
@@ -17,7 +17,7 @@ describe("飞书卡片「在 App 打开」按钮（notify.appLinks）", () => {
     const r = rows(buildPermCard("t-1", "req:2", "rm -rf build"));
     expect(r.length).toBe(2);
     expect(r[0].map((b) => b.text)).toEqual(["批准", "拒绝"]);
-    expect(r[0][0].value).toEqual({ t: "perm", taskId: "t-1", requestId: "req:2", allow: true });
+    expect(r[0][0].value).toEqual({ t: "perm", decisionId: "t-1:req:2", taskId: "t-1", requestId: "req:2", allow: true });
     expect(r[1]).toEqual([{ text: "在 App 打开", url: `ownward://decision/${encodeURIComponent("t-1:req:2")}`, value: undefined }]);
   });
 
@@ -199,5 +199,46 @@ describe("发到会话 / 引用回复（sendToChat，lark-cli 用假 run 替掉�
     const text = calls[0][calls[0].indexOf("--text") + 1];
     expect(text.length).toBe(10_000);
     expect(text.endsWith("…")).toBe(true);
+  });
+});
+
+describe("飞书审批卡 decisionId 载荷与新旧回调路径", () => {
+  test("显式传入 decisionId 时按钮载荷与 App 深链同步采用该 decisionId", () => {
+    cfg.notify.appLinks = true;
+    const perm = rows(buildPermCard("t-1", "1", "git push origin main", "保护分支", { decisionId: "t-1:run-2:1" }));
+    expect(perm[0][0].value).toEqual({ t: "perm", decisionId: "t-1:run-2:1", taskId: "t-1", requestId: "1", allow: true });
+    expect(perm[0][1].value).toEqual({ t: "perm", decisionId: "t-1:run-2:1", taskId: "t-1", requestId: "1", allow: false });
+    expect(perm[1][0].url).toBe(`ownward://decision/${encodeURIComponent("t-1:run-2:1")}`);
+
+    const q = rows(buildQuestionCard("t-1", "q1", "选哪个？", ["方案A"], { decisionId: "t-1:run-3:q1" }));
+    expect(q[0][0].value).toEqual({ t: "perm", decisionId: "t-1:run-3:q1", taskId: "t-1", requestId: "q1", answer: "方案A" });
+    expect(q[0][1].value).toEqual({ t: "perm", decisionId: "t-1:run-3:q1", taskId: "t-1", requestId: "q1", answer: "" });
+    expect(q[1][0].url).toBe(`ownward://decision/${encodeURIComponent("t-1:run-3:q1")}`);
+  });
+
+  test("handleCardAction：带 decisionId 走 decide，无 decisionId 旧卡忽略不调 decide", async () => {
+    const prevUser = cfg.notify.larkUserId;
+    cfg.notify.larkUserId = "ou_owner";
+    const decideCalls: any[] = [];
+    const approvals = {
+      decide: async (id: string, raw: any, via: any) => { decideCalls.push({ id, raw, via }); return {} as any; },
+    };
+    try {
+      // 新审批卡（批准 / 提问作答 / 提问跳过）
+      await handleCardAction({ operator_id: "ou_owner", token: "", action_value: JSON.stringify({ t: "perm", decisionId: "t-1:run-2:1", taskId: "t-1", requestId: "1", allow: true }) }, { approvals });
+      await handleCardAction({ operator_id: "ou_owner", token: "", action_value: JSON.stringify({ t: "perm", decisionId: "t-1:q1", taskId: "t-1", requestId: "q1", answer: "方案A" }) }, { approvals });
+      await handleCardAction({ operator_id: "ou_owner", token: "", action_value: JSON.stringify({ t: "perm", decisionId: "t-1:q2", taskId: "t-1", requestId: "q2", answer: "" }) }, { approvals });
+      expect(decideCalls).toEqual([
+        { id: "t-1:run-2:1", raw: { choice: "allow" }, via: "lark" },
+        { id: "t-1:q1", raw: { choice: "answer", answer: "方案A" }, via: "lark" },
+        { id: "t-1:q2", raw: { choice: "deny" }, via: "lark" },
+      ]);
+
+      // 无 decisionId 的旧卡载荷：直接记日志忽略，不调用 decide
+      await handleCardAction({ operator_id: "ou_owner", token: "", action_value: JSON.stringify({ t: "perm", taskId: "t-old", requestId: "req-old", allow: false }) }, { approvals });
+      expect(decideCalls).toHaveLength(3);
+    } finally {
+      cfg.notify.larkUserId = prevUser;
+    }
   });
 });

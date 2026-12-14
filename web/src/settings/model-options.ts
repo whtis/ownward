@@ -1,0 +1,244 @@
+// 「设置 → 模型」的实时模型下拉选项与分组纯逻辑：
+// 全部模型清单来自服务端 /api/providers/catalog（web/src/new/catalog.ts），前端不手写具体模型列表；
+// 兼容带前缀的代理/网关型号（如 codex/*、workbuddy/*、pi 的 provider/model），按前缀分 <optgroup> 展示，
+// 同时妥善回显不在当前实时目录里的历史自定义值，离线或探测失败时不丢值。
+import { capOf, modelDisplayName, providerEfforts, providerEnabled, type Caps } from "../new/catalog.ts";
+
+export const ALL_PROVIDERS = ["claude", "codex", "agy", "codebuddy", "pi"] as const;
+/** 支持 Ownward 主会话 MCP 编排与后台 llmJson 决策的引擎（不含 pi） */
+export const MCP_PROVIDERS = ["claude", "codex", "agy", "codebuddy"] as const;
+
+export const PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  agy: "Antigravity",
+  codebuddy: "CodeBuddy",
+  pi: "pi",
+};
+
+export const LLM_MODEL_POINTER: Readonly<Record<string, string>> = {
+  claude: "/llm/claudeModel",
+  codex: "/llm/codexModel",
+  agy: "/llm/agyModel",
+  codebuddy: "/llm/codebuddyModel",
+};
+
+export const LLM_MODEL_PROVIDER: Readonly<Record<string, string>> = {
+  "/llm/claudeModel": "claude",
+  "/llm/codexModel": "codex",
+  "/llm/agyModel": "agy",
+  "/llm/codebuddyModel": "codebuddy",
+};
+
+export type OptionItem = { value: string; label: string; raw?: boolean; disabled?: boolean };
+export type OptionGroup = { label: string; raw?: boolean; items: OptionItem[] };
+export type SelectSpec = {
+  options: OptionItem[];
+  groups?: OptionGroup[];
+  disabled?: boolean;
+  emptyDisabledLabel?: string;
+  unknownLabel?: (cur: string) => { text: string; raw?: boolean };
+};
+
+export type Translate = (key: string, ...args: Array<string | number>) => string;
+
+/** 按第一个 `/` 前缀拆分长模型表（如 Magpie 网关的 codex/* / workbuddy/* 或 pi 的 provider/model）：
+ *  原生无前缀型号保持顶层原顺序，带前缀型号按首次出现顺序收进 <optgroup>；<option> 文本仍保留完整展示名，收起态不歧义。 */
+export function groupModelOptions(
+  models: readonly string[],
+  labelOf: (model: string) => string,
+): { plain: OptionItem[]; groups: OptionGroup[] } {
+  const seen = new Set<string>();
+  const plain: OptionItem[] = [];
+  const byPrefix = new Map<string, OptionItem[]>();
+  for (const model of models) {
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    const slash = model.indexOf("/");
+    const item: OptionItem = { value: model, label: labelOf(model), raw: true };
+    if (slash > 0 && slash < model.length - 1) {
+      const prefix = model.slice(0, slash);
+      const list = byPrefix.get(prefix);
+      if (list) list.push(item);
+      else byPrefix.set(prefix, [item]);
+    } else {
+      plain.push(item);
+    }
+  }
+  const groups: OptionGroup[] = [...byPrefix.entries()].map(([label, items]) => ({ label, raw: true, items }));
+  return { plain, groups };
+}
+
+/** 某引擎声明的默认模型展示名（来自 CLI 配置或官方目录） */
+export function defaultModelHint(c: Caps, provider: string): string {
+  const cap = capOf(c, provider);
+  const raw = cap.cliDefault?.model || cap.defaultModel || "";
+  return raw ? modelDisplayName(c, provider, raw) : "";
+}
+
+/** 根据实时目录为具体引擎构建模型下拉规格：保留首项语义空值 + 分组实时模型 + 离线/未知值兜底 */
+export function modelSelectSpec(
+  c: Caps,
+  provider: string,
+  opts: { emptyLabel: string; emptyHint?: string; tr: Translate },
+): SelectSpec {
+  const cap = capOf(c, provider);
+  const { plain, groups } = groupModelOptions(cap.models, (m) => modelDisplayName(c, provider, m));
+  const emptyOption: OptionItem = opts.emptyHint
+    ? { value: "", label: opts.tr("{0}（当前：{1}）", opts.tr(opts.emptyLabel), opts.emptyHint), raw: true }
+    : { value: "", label: opts.emptyLabel };
+  const src = c.sources[provider]?.source;
+  const catalogPending = c.source === "builtin" && cap.models.length === 0;
+  const catalogUnavailable = !catalogPending && (cap.models.length === 0 || src === "unavailable" || src === "disabled");
+  return {
+    options: [emptyOption, ...plain],
+    ...(groups.length ? { groups } : {}),
+    unknownLabel: (cur) => {
+      if (catalogPending) return { text: cur, raw: true };
+      if (catalogUnavailable) return { text: opts.tr("{0}（目录暂不可用）", cur), raw: true };
+      return { text: opts.tr("{0}（当前目录未列出）", cur), raw: true };
+    },
+  };
+}
+
+function providerOptions(
+  c: Caps,
+  ids: readonly string[],
+  current: string,
+  emptyOption?: OptionItem,
+): OptionItem[] {
+  const items: OptionItem[] = emptyOption ? [emptyOption] : [];
+  for (const id of ids) {
+    if (!providerEnabled(c, id) && id !== current) continue;
+    items.push({ value: id, label: PROVIDER_LABELS[id] || id, raw: true });
+  }
+  return items;
+}
+
+/** 后台 AI 块按当前所选引擎只展示对应的那一个默认模型字段（有草稿 / 报错 / 定位目标时保留可见） */
+export function visibleLlmField(pointer: string, llmEngine: string, keepVisible: ReadonlySet<string>): boolean {
+  if (!Object.prototype.hasOwnProperty.call(LLM_MODEL_PROVIDER, pointer)) return true;
+  const activePointer = LLM_MODEL_POINTER[llmEngine] || "/llm/claudeModel";
+  return pointer === activePointer || keepVisible.has(pointer);
+}
+
+/** 统一计算「模型 / 引擎 / 思考深度」相关设置项的下拉规格；非此类字段返回 null 交给通用逻辑 */
+export function modelOptionsFor(
+  pointer: string,
+  currentValue: string,
+  c: Caps,
+  shownAt: (pointer: string) => unknown,
+  tr: Translate,
+): SelectSpec | null {
+  if (pointer === "/activeEngine/provider") {
+    return { options: providerOptions(c, ALL_PROVIDERS, currentValue, { value: "", label: "跟随角色与派发默认" }) };
+  }
+  if (pointer === "/activeEngine/model") {
+    const p = String(shownAt("/activeEngine/provider") || "");
+    if (!p) {
+      if (!currentValue) return { options: [{ value: "", label: "跟随角色与派发默认" }], disabled: true };
+      return {
+        options: [{ value: "", label: "跟随角色与派发默认" }],
+        unknownLabel: (cur) => ({ text: tr("{0}（未选活跃引擎，当前不生效）", cur), raw: true }),
+      };
+    }
+    return modelSelectSpec(c, p, { emptyLabel: "跟随引擎默认", emptyHint: defaultModelHint(c, p), tr });
+  }
+  if (pointer === "/activeEngine/effort") {
+    const p = String(shownAt("/activeEngine/provider") || "");
+    const m = String(shownAt("/activeEngine/model") || "");
+    if (!p) {
+      if (!currentValue) return { options: [], disabled: true, emptyDisabledLabel: "未指定" };
+      return {
+        options: [{ value: "", label: "未指定" }],
+        unknownLabel: (cur) => ({ text: tr("{0}（未选活跃引擎，当前不生效）", cur), raw: true }),
+      };
+    }
+    const efforts = providerEfforts(c, p, m);
+    return {
+      options: efforts.map((e) => ({ value: e, label: e, raw: true })),
+      disabled: !efforts.length,
+      emptyDisabledLabel: efforts.length ? "未指定" : "无档位",
+    };
+  }
+
+  if (pointer === "/dispatch/defaults/provider") {
+    return { options: providerOptions(c, ALL_PROVIDERS, currentValue, { value: "", label: "跟随系统默认" }) };
+  }
+  if (pointer === "/dispatch/defaults/model") {
+    const p = String(shownAt("/dispatch/defaults/provider") || "claude");
+    return modelSelectSpec(c, p, { emptyLabel: "跟随引擎默认", emptyHint: defaultModelHint(c, p), tr });
+  }
+  if (pointer === "/dispatch/defaults/effort") {
+    const p = String(shownAt("/dispatch/defaults/provider") || "");
+    const m = String(shownAt("/dispatch/defaults/model") || "");
+    if (!p) {
+      if (!currentValue) return { options: [], disabled: true, emptyDisabledLabel: "未指定" };
+      return {
+        options: [{ value: "", label: "未指定" }],
+        unknownLabel: (cur) => ({ text: tr("{0}（未选默认引擎，当前不生效）", cur), raw: true }),
+      };
+    }
+    const efforts = providerEfforts(c, p, m);
+    return {
+      options: efforts.map((e) => ({ value: e, label: e, raw: true })),
+      disabled: !efforts.length,
+      emptyDisabledLabel: efforts.length ? "未指定" : "无档位",
+    };
+  }
+
+  if (pointer === "/assistant/provider") {
+    const activeProv = String(shownAt("/activeEngine/provider") || "");
+    const activeHint = activeProv && activeProv !== "pi" ? (PROVIDER_LABELS[activeProv] || activeProv) : "";
+    const emptyOption: OptionItem = activeHint
+      ? { value: "", label: tr("跟随当前活跃引擎（{0}）", activeHint), raw: true }
+      : { value: "", label: "跟随当前活跃引擎" };
+    return { options: providerOptions(c, MCP_PROVIDERS, currentValue, emptyOption) };
+  }
+  if (pointer === "/assistant/model") {
+    const p = String(shownAt("/assistant/provider") || "");
+    if (!p) {
+      if (!currentValue) return { options: [{ value: "", label: "跟随当前活跃引擎" }], disabled: true };
+      return {
+        options: [{ value: "", label: "跟随当前活跃引擎" }],
+        unknownLabel: (cur) => ({ text: tr("{0}（未指定主助手引擎，当前不生效）", cur), raw: true }),
+      };
+    }
+    return modelSelectSpec(c, p, { emptyLabel: "跟随引擎默认", emptyHint: defaultModelHint(c, p), tr });
+  }
+
+  if (pointer === "/llm/engine") {
+    return { options: MCP_PROVIDERS.map((id) => ({ value: id, label: PROVIDER_LABELS[id]!, raw: true })) };
+  }
+  const fixedLlmProvider = LLM_MODEL_PROVIDER[pointer];
+  if (fixedLlmProvider) {
+    const hint = defaultModelHint(c, fixedLlmProvider) || (fixedLlmProvider === "claude" ? "haiku" : "");
+    return modelSelectSpec(c, fixedLlmProvider, { emptyLabel: "跟随引擎默认", emptyHint: hint, tr });
+  }
+  if (pointer === "/llm/roleMatchModel") {
+    const llmEngine = String(shownAt("/llm/engine") || "claude");
+    const bgPtr = LLM_MODEL_POINTER[llmEngine] || "/llm/claudeModel";
+    const bgModel = String(shownAt(bgPtr) || "");
+    const bgHint = bgModel
+      ? modelDisplayName(c, llmEngine, bgModel)
+      : (defaultModelHint(c, llmEngine) || (llmEngine === "claude" ? "haiku" : ""));
+    return modelSelectSpec(c, llmEngine, { emptyLabel: "跟随后台默认模型", emptyHint: bgHint, tr });
+  }
+  if (pointer === "/approval/precheck/engine") {
+    return { options: [{ value: "codex", label: "Codex", raw: true }] };
+  }
+  return null;
+}
+
+/** 收集每个已启用引擎的实时目录摘要（供「设置 → 模型」顶部状态条展示） */
+export function catalogSummaryItems(c: Caps): Array<{ id: string; label: string; count: number; unavailable: boolean }> {
+  const out: Array<{ id: string; label: string; count: number; unavailable: boolean }> = [];
+  for (const id of ALL_PROVIDERS) {
+    if (!providerEnabled(c, id)) continue;
+    const cap = capOf(c, id);
+    const src = c.sources[id]?.source;
+    const unavailable = src === "unavailable" || (c.source !== "builtin" && cap.models.length === 0 && src !== "disabled");
+    out.push({ id, label: PROVIDER_LABELS[id] || cap.label || id, count: cap.models.length, unavailable });
+  }
+  return out;
+}

@@ -73,10 +73,6 @@ export async function routeConfig(req: Request, url: URL, files: SettingsFiles =
       }, status);
     }
   }
-  if (req.method === "GET" && p === "/api/orchestrator/topics") {
-    const { loadTopics } = await import("../orchestrator/topics.ts");
-    return json({ ok: true, topics: loadTopics().slice(-50).reverse() });
-  }
   if (req.method === "GET" && p === "/api/onboarding/state") {
     const { onboardingProgress, scanOnboardingState } = await import("../onboarding.ts");
     if (url.searchParams.has("progress")) return json(onboardingProgress());

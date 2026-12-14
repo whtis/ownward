@@ -58,6 +58,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.ownward.app.data.ActiveEngineSpec
 import ai.ownward.app.data.AssistantUpload
 import ai.ownward.app.data.ImageEncoder
 import ai.ownward.app.data.OutImage
@@ -95,6 +96,8 @@ fun RoleHubScreen(
     var uploadScope by remember(roleId) { mutableStateOf<String?>(null) }
     var pendingUploads by remember(roleId) { mutableStateOf<List<AssistantUpload>>(emptyList()) }
     var uploadingCount by remember(roleId) { mutableStateOf(0) }
+    var newEngine by remember(roleId) { mutableStateOf<ActiveEngineSpec?>(null) }
+    var globalEngine by remember { mutableStateOf<ActiveEngineSpec?>(null) }
     var sending by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -157,6 +160,7 @@ fun RoleHubScreen(
     suspend fun load() = coroutineScope {
         loading = true
         val dDef = async { runCatching { client.roleDetail(roleId) }.getOrNull() }
+        val aeDef = async { runCatching { client.activeEngine().activeEngine }.getOrNull() }
         try {
             sessions = client.roleSessions(roleId)
             error = null
@@ -165,6 +169,7 @@ fun RoleHubScreen(
             error = e.message
         }
         detail = dDef.await()
+        globalEngine = aeDef.await()
         loading = false
     }
 
@@ -185,6 +190,18 @@ fun RoleHubScreen(
         }
     }
     val effectiveCont = continuable != null && sendCont
+    val defaultEngineLabel = remember(globalEngine, detail) {
+        val ae = globalEngine
+        when {
+            ae != null && ae.provider.isNotEmpty() ->
+                listOf(ae.model.ifEmpty { ae.provider }, ae.effort).filter(String::isNotEmpty).joinToString(" · ")
+            !detail?.role?.engine.isNullOrEmpty() -> {
+                val r = detail!!.role!!
+                listOf(r.model?.takeIf { it.isNotEmpty() } ?: r.engine.orEmpty(), r.effort.orEmpty()).filter(String::isNotEmpty).joinToString(" · ")
+            }
+            else -> null
+        }
+    }
     val liveSessions = remember(allItems) { allItems.filter { !it.archived && it.kind != "role-main" } }
     val archivedSessions = remember(allItems) { allItems.filter { it.archived && it.kind != "role-main" } }
     val activeBanner = remember(allItems, activeTaskId, mainTaskId) {
@@ -223,13 +240,14 @@ fun RoleHubScreen(
                         onOpenTask(continuable.id)
                     }
                 } else {
-                    val r = client.assistantDispatchRole(roleId, trimmed, images = imgs, uploadScope = sc)
+                    val r = client.assistantDispatchRole(roleId, trimmed, engine = newEngine, images = imgs, uploadScope = sc)
                     if (!r.ok) snackbar.showSnackbar(r.msg.ifBlank { tr("没派出去", "Not dispatched") })
                     else {
                         input = ""
                         pendingImages = emptyList()
                         pendingUploads = emptyList()
                         uploadScope = null
+                        newEngine = null
                         val tid = r.taskId.orEmpty()
                         if (tid.isNotEmpty()) onOpenTask(tid) else load()
                     }
@@ -292,15 +310,35 @@ fun RoleHubScreen(
                             onClick = { sendCont = false },
                             label = { Text(tr("新派", "New"), style = MaterialTheme.typography.labelSmall) },
                         )
+                        if (effectiveCont) {
+                            Text(
+                                tr("目标：${continuable.askTitle ?: continuable.title}", "To: ${continuable.askTitle ?: continuable.title}"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                            DraftEnginePicker(client, newEngine, defaultLabel = defaultEngineLabel) { newEngine = it }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
-                            if (effectiveCont) tr("目标：${continuable.askTitle ?: continuable.title}", "To: ${continuable.askTitle ?: continuable.title}")
-                            else tr("开启独立新会话", "Starts a new session"),
+                            tr("开启独立新会话", "Starts a new session"),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+                        DraftEnginePicker(client, newEngine, defaultLabel = defaultEngineLabel) { newEngine = it }
                     }
                 }
                 OwnwardComposer(

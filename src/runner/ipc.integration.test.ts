@@ -42,7 +42,7 @@ describe("Runner Unix IPC", () => {
     const nativeRef = "019ffae9-ad07-7ef0-ab0a-761b9a426650";
     writeFileSync(join(sessions, "rollout-target.jsonl"), [JSON.stringify({ type: "session_meta", payload: { id: nativeRef } }), JSON.stringify({ timestamp: "2026-08-17T00:00:00Z", type: "event_msg", payload: { type: "agent_message", message: "restored" } }), ""].join("\n"));
     const provider = new CodexRunnerProvider(["codex"], { ...process.env, HOME: home }), server = new RunnerServer(r, () => provider); server.start();
-    const history = new RunnerClient(r, 10_000), control = new RunnerClient(r, 1_000); let settled = false;
+    const history = new RunnerClient(r, 25_000), control = new RunnerClient(r, 1_000); let settled = false;
     try {
       const pending = history.readHistory({ providerId: "codex", nativeRef }).finally(() => { settled = true; });
       await Bun.sleep(5); const started = performance.now(), pong = await control.request("ping", {}), latency = performance.now() - started;
@@ -52,15 +52,20 @@ describe("Runner Unix IPC", () => {
   });
   test("socket/token 权限收敛，旧普通文件目标 fail closed", async () => {
     const r = root(); await spawnRunner(r); const paths = runnerPaths(r);
-    expect(statSync(paths.dir).mode & 0o777).toBe(0o700); expect(statSync(paths.socket).mode & 0o777).toBe(0o600); expect(statSync(paths.token).mode & 0o777).toBe(0o600); expect(readFileSync(paths.token, "utf8")).toMatch(/^[a-f0-9]{64}$/);
+    expect(readFileSync(paths.token, "utf8")).toMatch(/^[a-f0-9]{64}$/);
+    if (process.platform !== "win32") {
+      expect(statSync(paths.dir).mode & 0o777).toBe(0o700); expect(statSync(paths.socket).mode & 0o777).toBe(0o600); expect(statSync(paths.token).mode & 0o777).toBe(0o600);
+    }
     const bad = root(), badPaths = runnerPaths(bad); ensureRunnerCapability(bad); writeFileSync(badPaths.socket, "do not unlink");
     const server = new RunnerServer(bad, () => { throw new Error("unused"); }); expect(() => server.start()).toThrow("非 socket"); expect(readFileSync(badPaths.socket, "utf8")).toBe("do not unlink");
-    const insecure = root(); ensureRunnerCapability(insecure); chmodSync(runnerPaths(insecure).token, 0o644); expect(() => ensureRunnerCapability(insecure)).toThrow("权限或所有权");
+    if (process.platform !== "win32") {
+      const insecure = root(); ensureRunnerCapability(insecure); chmodSync(runnerPaths(insecure).token, 0o644); expect(() => ensureRunnerCapability(insecure)).toThrow("权限或所有权");
+    }
   });
 
   test("单实例锁阻止第二 Runner 劫持或清理活实例 socket", async () => {
-    const r = root(), first = new RunnerServer(r, () => { throw new Error("unused"); }); first.start(); const socket = runnerPaths(r).socket, inode = statSync(socket).ino;
-    try { const second = new RunnerServer(r, () => { throw new Error("unused"); }); expect(() => second.start()).toThrow("已由 pid"); expect(statSync(socket).ino).toBe(inode); }
+    const r = root(), first = new RunnerServer(r, () => { throw new Error("unused"); }); first.start(); const socket = runnerPaths(r).socket, inode = process.platform === "win32" ? 0 : statSync(socket).ino;
+    try { const second = new RunnerServer(r, () => { throw new Error("unused"); }); expect(() => second.start()).toThrow("已由 pid"); if (process.platform !== "win32") expect(statSync(socket).ino).toBe(inode); }
     finally { first.stop(); }
   });
 
@@ -200,7 +205,7 @@ describe("Runner Unix IPC", () => {
   });
 
   test("Provider 无 normalized 进展触发 watchdog、abort 与 provider_no_progress unknown", async () => {
-    const r = root(); let aborted = 0; const server = new RunnerServer(r, () => ({ async *execute() { await Bun.sleep(5_000); if (false) yield undefined as never; }, abort() { aborted++; throw new Error("abort failed"); } }), { providerNoProgressMs: 30 }); server.start();
+    const r = root(); let aborted = 0; const server = new RunnerServer(r, () => ({ async *execute() { await Bun.sleep(5_000); }, abort() { aborted++; throw new Error("abort failed"); } }), { providerNoProgressMs: 30 }); server.start();
     try { const client = new RunnerClient(r); await client.request("submit", { ...submit("no-progress"), providerId: "custom" }); await Bun.sleep(100); const events = (await client.queryCommand("no-progress")).body.events as any[]; expect(events.at(-1)).toMatchObject({ type: "unknown-outcome", reason: "provider_no_progress" }); expect(events.at(-1)?.payloadRef).toBeUndefined(); expect(aborted).toBe(1); expect(server.metrics.providerTimeouts).toBe(1); client.close(); }
     finally { server.stop(); }
   });
@@ -222,7 +227,7 @@ describe("Runner Unix IPC", () => {
   test("1200 个 best-effort usage 有容量、append latency 与 drop metrics", async () => {
     const count = 1_200;
     const r = root(), server = new RunnerServer(r, () => ({ async *execute(command) { yield { eventId: "load-start", type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; for (let i = 0; i < count; i++) yield { eventId: `load-${i}`, type: "usage", durability: "best-effort", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, payload: "{\"inputTokens\":0,\"outputTokens\":0}" }; yield { eventId: "load-done", type: "completed", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; } })); server.start();
-    try { const client = new RunnerClient(r, 10_000); await client.request("submit", { ...submit("load"), providerId: "custom" }); client.close(); const probe = new RunnerClient(r, 10_000); const deadline = Date.now() + 40_000; while (Date.now() < deadline && ((await probe.request("ping", {})).body.activeRuns as string[]).includes("load")) await Bun.sleep(20); const events = new RunnerEventJournal(r).readStrict().filter((event) => event.commandId === "load"); expect(events).toHaveLength(count + 3); expect(server.metrics).toMatchObject({ observationalAppended: count, observationalDropped: 0, eventsAttempted: count + 2 }); expect(server.metrics.appendLatencyMsMax).toBeGreaterThan(0); expect(statSync(join(r, "runner", "events.jsonl")).size).toBeGreaterThan(100_000); probe.close(); }
+    try { const client = new RunnerClient(r, 25_000); await client.request("submit", { ...submit("load"), providerId: "custom" }); client.close(); const probe = new RunnerClient(r, 25_000); const deadline = Date.now() + 40_000; while (Date.now() < deadline && ((await probe.request("ping", {})).body.activeRuns as string[]).includes("load")) await Bun.sleep(20); const events = new RunnerEventJournal(r).readStrict().filter((event) => event.commandId === "load"); expect(events).toHaveLength(count + 3); expect(server.metrics).toMatchObject({ observationalAppended: count, observationalDropped: 0, eventsAttempted: count + 2 }); expect(server.metrics.appendLatencyMsMax).toBeGreaterThan(0); expect(statSync(join(r, "runner", "events.jsonl")).size).toBeGreaterThan(100_000); probe.close(); }
     finally { await server.shutdown(5_000); }
   }, 45_000); // 共享 CI 虚拟盘每次 fsync 约 2-3ms，1200 条覆盖 >100KB 持久落盘与指标统计且不撞并发 I/O 时限。
 
@@ -244,7 +249,7 @@ describe("Runner Unix IPC", () => {
 
   test("client timeout 明确声明不等于取消", async () => {
     const r = root(), paths = runnerPaths(r); ensureRunnerCapability(r);
-    const listener = Bun.listen({ unix: paths.socket, socket: { data() { /* 故意不响应，验证 client timeout 语义 */ } } }); chmodSync(paths.socket, 0o600);
+    const listener = Bun.listen({ unix: paths.socket, socket: { data() { /* 故意不响应，验证 client timeout 语义 */ } } }); if (process.platform !== "win32") chmodSync(paths.socket, 0o600);
     try {
       let found: unknown; try { await new RunnerClient(r, 15).request("ping", {}); } catch (error) { found = error; }
       expect(found).toBeInstanceOf(RunnerRequestUncertainError); expect((found as Error).message).toContain("不代表命令已取消");

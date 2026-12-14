@@ -181,7 +181,6 @@ export class DecisionError extends Error {
   constructor(readonly code: string, message: string, readonly status: number, readonly decision?: Decision) { super(message); this.name = "DecisionError"; }
 }
 
-export interface DecideInput { choice: DecisionChoice; answer?: string; remember?: RememberChoice | null; via?: DecisionVia }
 /**
  * 人工作答的纯校验：已收敛 → 409；choice 与 kind 不配 → 400；高危命令 remember 超过本任务 → 400。
  * 策略本来就放行的调用（只会在 never 档出现），remember 一律忽略，note=remember-ignored——

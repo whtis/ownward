@@ -1,38 +1,23 @@
 // 请求坞冒烟（happy-dom）：坞出现焦点落在「允许一次」；焦点在坞内 Enter = 允许一次、Esc = 拒绝（输入框 / 按钮上不抢）；决定后焦点回输入框；
 // 手机形态是底部卡、没有「更多」「总是允许」；队列只报个数；提问在答复框里 Enter 回答；scrollToFirstDecision 把焦点放到坞。
 // 往 globalThis 装整套 DOM，verify.sh 在 web/ 下单独一个 bun 进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=t1&view=chat" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    if (String(url).startsWith("/api/decisions/")) {
-      const id = decodeURIComponent(String(url).slice("/api/decisions/".length));
-      const b = init?.body ? JSON.parse(String(init.body)) : {};
-      return new Response(JSON.stringify({ ok: true, decision: { id, state: "decided", outcome: { by: "human", choice: b.choice, at: new Date().toISOString(), via: "web" } } }), { status: 200 });
+const { h, render, act, pressKey, sleep: flush, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=t1&view=chat",
+  defaultReply: { ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" },
+  fetch: ({ url, body }) => {
+    if (url.startsWith("/api/decisions/")) {
+      const id = decodeURIComponent(url.slice("/api/decisions/".length));
+      return { ok: true, decision: { id, state: "decided", outcome: { by: "human", choice: body?.choice, at: new Date().toISOString(), via: "web" } } };
     }
-    return new Response(JSON.stringify({ ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+    return undefined;
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const flush = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 const bash = (id: string, o: Record<string, unknown> = {}) => ({ requestId: id, decisionId: `t1:${id}`, kind: "bash", toolName: "Bash", brief: `Bash: bun test ${id}`, input: { command: `bun test ${id}` }, at: new Date(Date.now() - 60_000).toISOString(), policy: { verdict: "ask", why: "不在已记住的授权里" }, rememberLimit: "any", remember: { kind: "bash", pattern: "bun test", risky: false }, ...o });
-const key = (el: Element, k: string) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })); await flush(); });
+const key = (el: Element, k: string) => pressKey(k, el, {}, 30);
 const decided = () => calls.filter((c) => c.url.startsWith("/api/decisions/")).map((c) => c.body);
 
 /** 坞 + 一个假输入框（C 的 Composer 的 .nx-composer .nx-input），pending 挂在会话上 */

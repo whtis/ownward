@@ -1,6 +1,5 @@
 // Shift MCP 工具集（挂入 /mcp/agent）：
 // - org-main（主助手）：全局增删改查与手动触发持久化定时任务；
-// - topic-master：全局只读查询（shift_list / shift_history）；
 // - task（各角色独立会话）：强隔离自助管理归属于本角色的 Shift（锁定 role_id=自己、限制 dir 在本角色授权目录内、
 //   禁止 Shift 轮次递归建任务、禁止只读 consult 轮次写入、最小间隔 5 分钟、单角色上限 10 条、禁 delivery="main"、变更发 fyi 通知）。
 import { existsSync, realpathSync, statSync } from "fs";
@@ -178,7 +177,7 @@ async function runTaskMutation<T>(c: ToolCaller, role: Role, work: () => Promise
 export function registerShiftTools(): void {
 registerAgentTool({
   name: "shift_list",
-  kinds: ["org-main", "topic-master", "task"],
+  kinds: ["org-main", "task"],
   annotations: { readOnlyHint: true },
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   description: "列出持久化的 Shift 定时任务（状态、下一次触发时间、调度表达式、会话模式、投递方式及最近一次执行结果）。普通角色会话仅返回归属于当前角色的任务。",
@@ -430,7 +429,7 @@ registerAgentTool({
 
 registerAgentTool({
   name: "shift_history",
-  kinds: ["org-main", "topic-master", "task"],
+  kinds: ["org-main", "task"],
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: "object",

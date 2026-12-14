@@ -27,7 +27,6 @@ export const connectorRuntime = new ConnectorRuntime({
   dataRoot: DATA,
   config: cfg,
   builtins,
-  externalPaths: Array.isArray(cfg.connectors?.externalPaths) ? cfg.connectors.externalPaths : [],
   secretResolver: connectorSecretResolver,
   onHealthy: (id, at) => updateState((s) => { s.health = { ...(s.health || {}), [id]: at }; }),
   onAlert: (id, code) => openAction({ id: `connector:${id}:${code}`, kind: "decide", source: "connector", title: `Connector ${id} 需要处理`, reason: code, ref: {} }),
@@ -91,7 +90,6 @@ export async function stopConnectors() {
   void active;
 }
 
-export function connectorStatuses() { return connectorRuntime.statuses(); }
 export async function connectorDiagnostics() {
   const recovery = connectorDomainDispatcher.recoveryStatuses();
   return (await connectorRuntime.health()).map((status) => ({
@@ -99,4 +97,3 @@ export async function connectorDiagnostics() {
     ...(recovery[String(status.id)] ? { recovery: recovery[String(status.id)] } : {}),
   }));
 }
-export async function restartConnector(id: string) { await startConnectors(); await connectorRuntime.restartConnector(id); }

@@ -3,12 +3,11 @@
 // - Agent 间严禁解析自然语言 @ 触发流转，必须走 MCP room_handoff / room_post / room_request_decision；
 // - 单仓库单写锁（仅 dev 持 rw）、QA 只读 detached commit 检出、QA 打回原址复用 Dev worktree 与 session、双熔断（autoHops / rejectLoops）。
 import { existsSync } from "fs";
-import { basename } from "path";
 import { loadTasks, startWork, type WorkOptions, type WorkTask } from "../dispatch.ts";
 import { realCommandDeps, reportFromCommand } from "../command-report.ts";
 import { onDeliveryRoomEvent, openDeliveryCard, openRoomHaltCard, openRoomPlanCard, openRoomQaCard, runDeliveryAction } from "../delivery-actions.ts";
 import { isRoomsLabEnabled, labDisabledMessage } from "../labs.ts";
-import { noticeTime, recordNotice, type NoticeSource } from "../kernel/approval/notices.ts";
+import { noticeTime, recordNotice } from "../kernel/approval/notices.ts";
 import { SessionRunnerBridgeStore, type BridgeCommand } from "../kernel/sessions/bridge-store.ts";
 import type { Scope } from "../paths.ts";
 import { repoStatus, type RepoStatus } from "../repo-panel.ts";

@@ -194,19 +194,6 @@ class WorkModelTest {
         assertEquals(listOf("s1#2", "older-human"), hits)
     }
 
-    @Test fun `例行回报按 roleId 与标题归并计数，同名不同角色分开计数`() {
-        val r1 = WorkItem("a1", "task", "每日巡检", WorkWho(roleId = "r-ops", roleName = "运维", project = "ops"), "done", "", 0, emptyList(), "全绿", 3000, "", WorkLinks("a1"), seen = false, automated = true)
-        val r2 = WorkItem("a2", "task", "每日巡检", WorkWho(roleId = "r-ops", roleName = "运维", project = "ops"), "done", "", 0, emptyList(), "全绿", 2000, "", WorkLinks("a2"), seen = true, automated = true)
-        val r3 = WorkItem("a3", "task", "每日巡检", WorkWho(roleId = "r-sec", roleName = "安全", project = "sec"), "done", "", 0, emptyList(), "无异常", 2500, "", WorkLinks("a3"), seen = false, automated = true)
-        val blocked = WorkItem("a4", "task", "每日巡检", WorkWho(roleId = "r-ops", roleName = "运维", project = "ops"), "needs-you", "待确认", 1, emptyList(), "", 4000, "", WorkLinks("a4"), seen = false, automated = true)
-        val out = routineReports(listOf(r2, r1, r3, blocked))
-        assertEquals(2, out.size)
-        assertEquals("a1", out[0].item.id)
-        assertEquals(2, out[0].count)
-        assertEquals("a3", out[1].item.id)
-        assertEquals(1, out[1].count)
-    }
-
     @Test fun `V4 合一事项页协作子任务挂载与详情条摘要（SELF md 规则 12 共享表）`() {
         val cDone = WorkCollaboration("p-done-unread", total = 2, reported = 1)
         val pDoneUnread = item("p-done-unread", "done", seen = false, lastAt = 9000).copy(collaboration = cDone)

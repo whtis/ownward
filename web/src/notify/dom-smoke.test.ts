@@ -2,18 +2,8 @@
 // 1. 页内通知卡点击具体会话 / 主助手事卡 / 协作室，均走站内 SPA 路由直达（不开 _blank）并关闭提示；
 // 2. 浏览器原生 Notification（页面后台且已授权）点击后聚焦窗口并直达对应会话/事卡；
 // 3. macOS 桌面壳环境（__ownwardDesktop）不重复发浏览器 Notification；window.__ownwardNavigate 可直接切路由并派发重聚焦事件。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=today" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "Element", "Node", "Text", "Event", "MouseEvent", "CustomEvent", "PopStateEvent",
-  "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
 class FakeNotification {
   static permission: NotificationPermission = "granted";
@@ -30,22 +20,17 @@ class FakeNotification {
   close() { this.closed = true; }
 }
 
-beforeAll(async () => {
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  saved.Notification = g.Notification;
-  g.Notification = FakeNotification;
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
-});
-
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
+const g = globalThis as any;
+let savedNotification: unknown;
+const { h, render, act } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=today",
+  setup: () => {
+    savedNotification = g.Notification;
+    g.Notification = FakeNotification;
+  },
+  teardown: () => {
+    g.Notification = savedNotification;
+  },
 });
 
 test("页内通知卡点击直达具体会话、主助手事卡与协作室；外部链接保持新开", async () => {

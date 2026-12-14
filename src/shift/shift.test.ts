@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { WorkTask } from "../dispatch.ts";
@@ -59,7 +59,7 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
       now: () => clock,
       tasks: () => tasks,
       contextTokensOf: (tid) => tokens.get(tid) ?? 0,
-      launchIsolated: async (job, prompt) => {
+      launchIsolated: async (_job, prompt) => {
         expect(prompt).toContain("<ownward-shift-fire");
         const id = `task-${++launched}`;
         tasks.push({
@@ -871,5 +871,35 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     expect(listedBody.shifts.map((s: any) => s.id)).toEqual(["work-check"]);
     expect(out.insideShift.result).toMatchObject({ isError: true });
     expect(out.insideShift.result.content[0].text).toContain("严禁递归");
+  });
+
+  test("损坏的 shifts.json 显式报错且绝不静默清空覆盖原文件", async () => {
+    const root = makeTmp();
+    const file = join(root, "shifts.json");
+    const svc = new ShiftService({ root });
+    useShiftServiceForTest(svc);
+    try {
+      for (const bad of ["{corrupt-shifts", JSON.stringify({ version: 1 })]) {
+        writeFileSync(file, bad, "utf8");
+        expect(() => loadShifts(root)).toThrow(/shifts\.json/);
+        expect(() => svc.create({
+          name: "不应覆盖",
+          prompt: "x",
+          schedule: { kind: "every", everyMs: 60_000 },
+        })).toThrow(/shifts\.json/);
+        expect(() => svc.remove("any-id")).toThrow(/shifts\.json/);
+
+        const getRes = await routeShifts(
+          new Request("http://127.0.0.1:4517/api/shifts"),
+          new URL("http://127.0.0.1:4517/api/shifts"),
+          { dataRoot: root },
+        );
+        expect(getRes?.status).toBe(500);
+        expect((await getRes!.json() as { ok: boolean }).ok).toBe(false);
+        expect(readFileSync(file, "utf8")).toBe(bad);
+      }
+    } finally {
+      useShiftServiceForTest(null);
+    }
   });
 });

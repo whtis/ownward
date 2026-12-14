@@ -1,11 +1,9 @@
-// 收件箱的分组与过滤：分错了会悄悄吞掉一件事（肉眼看不出），所以有不变量盯着。
-// W6：按状态四桶 / 按项目、家族代表条与 ×n、默认选中（DESIGN §11.1）、已完成折叠、字形、相对时间、手机胶囊的一键放行判定。
 import { describe, expect, test } from "bun:test";
 import type { DecisionView, DevRecentItem, WorkItem } from "../types.ts";
 import {
-  availableViews, bucketOf, capsuleFor, needsYouWork, clipTitle, composeTarget, defaultSelection, defaultView, diffstatOf, DONE_SHOWN, familyMembers, glyphOf, groupByProject,
-  groupByStatus, groupItems, headlineOf, itemStatus, matchesQuery, mergeAll, needsYouCount, NO_PROJECT, recentAsItem, recentClosed, relAge, roleColor, ROLE_PALETTE,
-  rowsOf, rowStatus, unseenDone, listReps, type WorkItemX,
+  bucketOf, capsuleFor, clipTitle, composeTarget, diffstatOf, DONE_SHOWN, familyMembers, glyphOf,
+  headlineOf, itemStatus, listReps, needsYouCount, needsYouWork, recentAsItem, relAge, roleColor,
+  ROLE_PALETTE, rowsOf, rowStatus, unseenDone, type WorkItemX,
 } from "./list-model.ts";
 import { sidebarGroups } from "./sidebar-groups-model.ts";
 
@@ -17,50 +15,6 @@ const row = (id: string, o: Partial<DevRecentItem> = {}): DevRecentItem => ({
   id, project: "p", title: "Model title", askTitle: `原话 ${id}`, providerId: "claude", status: "exited", exitCode: 0, uncertain: false,
   runnerState: { pending: [], turn: "idle" }, startedAt: "2026-11-01T00:00:00Z", lastAt: 500, msgs: 3, last: "答完了", ...o,
 });
-const F = { query: "", role: "", mode: "inbox" as const };
-
-describe("按状态分组", () => {
-  const items = [item("a", "needs-you", { reason: "待批准", pending: 1 }), item("b", "running"), item("c", "done", { fresh: true }), item("d", "done", { seen: true }),
-    item("e", "needs-you", { seen: true, reason: "失败" }), item("f", "done", { who: { roleName: "docflow Owner", project: "docflow" }, title: "岗位文档的检查" })];
-  test("四桶：需要你 / 在跑 / 待看（done 未 seen）/ 已完成（seen）；每件事恰好出现一次", () => {
-    const g = groupItems(items, [], F);
-    expect(g.map((x) => x.key)).toEqual(["needs-you", "running", "review", "done"]);
-    const all = g.flatMap((x) => x.items.map((i) => i.id)).sort();
-    expect(all).toEqual(items.map((i) => i.id).sort());
-    expect(g[0]!.items.map((i) => i.id)).toEqual(["a"]);
-    expect(g[1]!.items.map((i) => i.id)).toEqual(["b"]);
-    expect(g[2]!.items.map((i) => i.id)).toEqual(["c", "f"]);
-    expect(g[3]!.items.map((i) => i.id).sort()).toEqual(["d", "e"]);   // 需要你那列「知道了」过的也算收口
-    expect(unseenDone(g[2]!)).toEqual(["c", "f"]);
-    expect(unseenDone(g[3]!)).toEqual([]);
-    expect(bucketOf({ column: "running", seen: true })).toBe("running");
-  });
-  test("已完成：按时间倒序、只露最近 18 条，count 仍是全部、hidden 是折掉的", () => {
-    const many = Array.from({ length: 25 }, (_, i) => item(`d${i}`, "done", { seen: true, lastAt: i }));
-    const done = groupByStatus(many, F)[3]!;
-    expect(done.items.length).toBe(DONE_SHOWN);
-    expect(done.count).toBe(25);
-    expect(done.hidden).toBe(7);
-    expect(done.items[0]!.id).toBe("d24");
-  });
-  test("搜索命中标题 / headline / 角色 / 项目（大小写不敏感、空格分词都要中）；角色筛选", () => {
-    expect(groupItems(items, [], { ...F, query: "DOCFLOW" })[2]!.items.map((i) => i.id)).toEqual(["f"]);
-    expect(groupItems(items, [], { ...F, query: "岗位 检查" })[2]!.items.map((i) => i.id)).toEqual(["f"]);
-    expect(groupItems(items, [], { ...F, query: "岗位 不存在" }).every((g) => !g.items.length)).toBe(true);
-    expect(groupItems(items, [], { ...F, role: "docflow Owner" }).flatMap((g) => g.items).map((i) => i.id)).toEqual(["f"]);
-    expect(matchesQuery(item("x", "done"), "  ")).toBe(true);
-    expect(matchesQuery(item("x", "done", { headline: "修排序" }), "排序")).toBe(true);
-  });
-  test("全部模式：不分组，看板之外的会话补进来，同一会话已有卡（含线程卡）的不重复，按时间倒序", () => {
-    const board = [item("t1#1", "done", { kind: "thread", links: { sessionId: "t1", threadIndex: 1 }, lastAt: 300 }), item("t2", "running", { lastAt: 900 })];
-    const recent = [row("t1"), row("t2"), row("t3", { lastAt: 600 })];
-    const [g] = groupItems(board, recent, { ...F, mode: "all" });
-    expect(g!.key).toBe("all");
-    expect(g!.items.map((i) => i.id)).toEqual(["t2", "t3", "t1#1"]);
-    expect(mergeAll(board, recent).length).toBe(3);
-  });
-});
-
 describe("需要你的老化（W8 A2；判列在服务端，这里只认 failed / aged 字段，不猜 reason）", () => {
   test("降到待看的失败（done 列、failed、aged=failure）：✕ 危险色 + 危险色原因；主助手「没办成」同样（H1）；不被「全部标为看过」一键清掉（M4）", () => {
     const old = item("f", "done", { reason: "失败", failed: true, aged: "failure", acts: ["open", "seen"], conclusion: "跑了一半" });
@@ -73,8 +27,7 @@ describe("需要你的老化（W8 A2；判列在服务端，这里只认 failed 
     expect(rowStatus(ask)).toEqual({ tone: "bad", text: "没办成" });
     expect(glyphOf(item("n", "needs-you", { kind: "ask", reason: "出错了", failed: true }))).toEqual({ glyph: "x", tone: "danger" });
     expect(glyphOf(item("c", "done", { reason: "失败" }))).toEqual({ glyph: "open", tone: "primary" });   // 没有 failed 字段就不猜
-    const g = groupItems([old, ask, item("c", "done")], [], F);
-    expect(unseenDone(g.find((x) => x.key === "review")!)).toEqual(["c"]);
+    expect(unseenDone({ key: "review", label: "待看", items: [old, ask, item("c", "done")], count: 3, hidden: 0 })).toEqual(["c"]);
     expect(needsYouCount([old, ask])).toBe(0);
   });
   test("PR：全量不计入需要你件数；aged=pr 没看过 =「PR」组（默认收起、空了不画、⑂ tertiary）；点过不再提醒 = 已完成", () => {
@@ -82,14 +35,9 @@ describe("需要你的老化（W8 A2；判列在服务端，这里只认 failed 
     const stale = item("pr:o/r#2", "done", { kind: "pr", reason: "我的 PR：有冲突", lastAt: 100, aged: "pr" });
     const stale2 = item("pr:o/r#3", "done", { kind: "pr", reason: "请你 Review · DeeWooo", lastAt: 200, aged: "pr" });
     const gone = item("pr:o/r#4", "done", { kind: "pr", reason: "我的 PR：CI 没过", seen: true });
-    const g = groupItems([fresh, stale, stale2, gone], [], F);
-    expect(g.map((x) => [x.key, x.items.map((i) => i.id)])).toEqual([
-      ["needs-you", ["pr:o/r#1"]], ["running", []], ["review", []], ["pr", ["pr:o/r#3", "pr:o/r#2"]], ["done", ["pr:o/r#4"]],
-    ]);
     expect(glyphOf(stale)).toEqual({ glyph: "fork", tone: "tertiary" });
     expect(glyphOf(fresh)).toEqual({ glyph: "fork", tone: "attention" });
     expect(needsYouCount([fresh, stale, stale2, gone])).toBe(0);
-    expect(groupItems([fresh], [], F).map((x) => x.key)).toEqual(["needs-you", "running", "review", "done"]);   // 没有旧 PR：不画空的 PR 组
   });
 });
 
@@ -109,59 +57,19 @@ describe("需要你的件数：轨徽标 / 工作页 / 今日页同一个函数�
   });
 });
 
-describe("按项目分组", () => {
-  const items = [
-    item("p1", "done", { seen: true, who: { roleName: "Owner", project: "ownward" }, lastAt: 10 }),
-    item("p2", "needs-you", { reason: "待批准", pending: 1, who: { roleName: "Owner", project: "ownward" }, lastAt: 5 }),
-    item("p3", "running", { who: { roleName: "Owner", project: "api-gateway" }, lastAt: 50 }),
-    item("p4", "done", { who: { roleName: "Owner", project: "api-gateway" }, lastAt: 60 }),
-    item("as:1", "done", { kind: "ask", who: { roleName: "", project: "" } }),
-    item("p6", "done", { who: { roleName: "", project: "" }, lastAt: 1 }),
-  ];
-  test("每个项目一组；组内 需要你 > 在跑 > 待看 > 已完成 再按时间；组按最要紧的那条排；主助手 / 无项目各一组", () => {
-    const g = groupByProject(items, F);
-    expect(g.map((x) => x.label)).toEqual(["ownward", "api-gateway", "Ownward 主助手", NO_PROJECT]);
-    expect(g[0]!.items.map((i) => i.id)).toEqual(["p2", "p1"]);
-    expect(g[1]!.items.map((i) => i.id)).toEqual(["p3", "p4"]);
-    expect(g[0]!.key).toBe("project:ownward");
-    expect(g[0]!.project).toBe("ownward");
-    expect(g.flatMap((x) => x.items).length).toBe(items.length);
-    expect(groupItems(items, [], F, "project").map((x) => x.key)).toEqual(g.map((x) => x.key));
-  });
-});
-
 describe("家族（同原话 24h 内重复派发）", () => {
   const fam = (id: string, latest: boolean, o: Partial<WorkItemX> = {}) => item(id, "done", { family: { key: "k1", count: 3, ids: ["f1", "f2", "f3"], latest }, ...o });
   const items = [fam("f1", true, { lastAt: 30 }), fam("f2", false, { lastAt: 20, seen: true }), fam("f3", false, { lastAt: 10 }), item("solo", "done")];
   test("收件箱只摆代表条（latest），×n 取服务端 count；没有 family 字段的照旧每条自己", () => {
-    const g = groupByStatus(items, F);
-    const shown = g.flatMap((x) => x.items.map((i) => i.id));
+    const shown = listReps(items).map((i) => i.id);
     expect(shown.sort()).toEqual(["f1", "solo"]);
     expect(needsYouCount([fam("n1", true, { column: "needs-you" }), fam("n2", false, { column: "needs-you" })])).toBe(1);
     expect(familyMembers(items, "k1").map((i) => i.id)).toEqual(["f2", "f3"]);
   });
   test("点了 ×n：族内其它条紧跟在代表条下面（sub），没点的不出现", () => {
-    const g = groupByStatus(items, F)[2]!;   // 待看：f1 + solo
+    const g = { key: "review" as const, label: "待看", items: listReps(items), count: 2, hidden: 0 };
     expect(rowsOf(g, items, []).map((r) => r.it.id)).toEqual(["f1", "solo"]);
     expect(rowsOf(g, items, ["k1"]).map((r) => `${r.it.id}${r.sub ? "*" : ""}`)).toEqual(["f1", "f2*", "f3*", "solo"]);
-  });
-});
-
-describe("默认选中与真空态（DESIGN §11）", () => {
-  test("第一条需要你；没有就最近一条待看；都没有 null", () => {
-    const items = [item("r1", "done", { lastAt: 5 }), item("n1", "needs-you", { pending: 1 }), item("n2", "needs-you", { pending: 1 }), item("r2", "done", { lastAt: 9 })];
-    expect(defaultSelection(items)?.id).toBe("n1");
-    expect(defaultSelection(items.filter((x) => x.column === "done"))?.id).toBe("r2");
-    expect(defaultSelection([item("x", "running"), item("y", "done", { seen: true })])).toBeNull();
-    // 家族成员不当默认：代表条才算
-    expect(defaultSelection([item("m", "needs-you", { pending: 1, family: { key: "k", count: 2, ids: ["m", "n"], latest: false } }), item("n", "done", { lastAt: 1 })])?.id).toBe("n");
-    // 带着角色筛选进来（今日页点项目）：只在筛过的里面挑
-    expect(defaultSelection(items, { query: "", role: "docflow Owner" })).toBeNull();
-    expect(defaultSelection([...items, item("z", "done", { who: { roleName: "docflow Owner", project: "docflow" } })], { query: "", role: "docflow Owner" })?.id).toBe("z");
-  });
-  test("最近 3 条已收口：done 的按时间倒序", () => {
-    const items = Array.from({ length: 5 }, (_, i) => item(`c${i}`, "done", { lastAt: i, seen: i % 2 === 0 }));
-    expect(recentClosed(items).map((i) => i.id)).toEqual(["c4", "c3", "c2"]);
   });
 });
 
@@ -177,7 +85,6 @@ test("recentAsItem：按 runnerState 判列，标题用人的原话", () => {
   expect(itemStatus(recentAsItem(row("r", { runnerState: { pending: [], turn: "running" } }))).tone).toBe("run");
   expect(itemStatus(recentAsItem(row("r", { runnerState: { pending: [{ toolName: "AskUserQuestion" }], turn: "idle" } })))).toMatchObject({ tone: "wait", text: "待答复" });
   expect(recentAsItem(row("r")).unjudged).toBe(true);
-  expect(defaultView(recentAsItem(row("r")))).toBe("chat");
   expect(recentAsItem(row("r", { last: "我：好的" })).conclusion).toBe("");
 });
 
@@ -259,12 +166,7 @@ describe("手机胶囊（DESIGN §7 / §9.7）", () => {
   });
 });
 
-test("默认视图与输入对象：等你 / 在跑 → 对话，有结论 → 结论；ask 发主助手，PR 没输入框", () => {
-  expect(defaultView(item("a", "needs-you"))).toBe("chat");
-  expect(defaultView(item("a", "running"))).toBe("chat");
-  expect(defaultView(item("a", "done"))).toBe("conclusion");
-  expect(defaultView(item("as:1", "needs-you", { kind: "ask" }))).toBe("conclusion");
-  expect(availableViews(item("pr:x#1", "needs-you", { kind: "pr" }))).toEqual(["conclusion"]);
+test("输入对象：线程发原会话，ask 发主助手，PR 没有输入框", () => {
   expect(composeTarget(item("t#2", "done", { kind: "thread", links: { sessionId: "t", threadIndex: 2 } }))).toEqual({ kind: "session", sessionId: "t" });
   expect(composeTarget(item("as:1", "needs-you", { kind: "ask", links: { sessionId: "" } }))).toEqual({ kind: "assistant" });
   expect(composeTarget(item("pr:x#1", "needs-you", { kind: "pr" }))).toEqual({ kind: "none" });
@@ -282,14 +184,13 @@ describe("Work sidebar", () => {
     expect(groups[1]?.items.map((it) => it.id)).toEqual(["earlier"]);
     expect(groups[3]?.items.map((it) => it.id)).toEqual(["latest"]);
   });
-  test("keeps each waiting decision in the sidebar and finds older family members by ID in the library", () => {
+  test("keeps each waiting decision in the sidebar", () => {
     const family = { key: "approval", count: 2, ids: ["older#2", "latest#1"] };
     const older = item("older#2", "needs-you", { pending: 1, lastAt: 1000, family: { ...family, latest: false } });
     const latest = item("latest#1", "needs-you", { pending: 1, lastAt: 2000, family: { ...family, latest: true } });
     const items = [latest, older];
     // Tier 0 硬阻塞按等待最久升序：older#2（更早）排在 latest#1 前面
     expect(sidebarGroups(items, null).find((g) => g.key === "needs-you")?.items.map((it) => it.id)).toEqual(["older#2", "latest#1"]);
-    expect(groupByStatus(items, { ...F, query: older.id })[0]?.items.map((it) => it.id)).toEqual([older.id]);
   });
   test("keeps parent-child hierarchy intact in needs-you when a collaborator needs input and mounts all children under root", () => {
     const root = item("root", "running");
@@ -329,26 +230,5 @@ describe("Work sidebar", () => {
     const done = sidebarGroups([...other, latest, selected], selected).find((g) => g.key === "done");
     expect(done?.items.at(-1)?.id).toBe("main#1");
     expect(done?.hidden).toBe(1);
-  });
-  test("filters human vs automated vs room items consistently across status and project group modes", () => {
-    const human = item("h1", "done", { seen: false });
-    const auto = item("a1", "done", { seen: false, automated: true });
-    const room = item("room:rm-1", "running", {
-      seen: false,
-      room: { id: "rm-1", stage: "dev", status: "running", activeSeat: "dev", participantCount: 1, autoHops: 0, maxAutoHops: 6 },
-    });
-    const items = [human, auto, room];
-    for (const mode of ["status", "project"] as const) {
-      const onlyHuman = groupItems(items, [], { ...F, source: "human" }, mode).flatMap((g) => g.items.map((x) => x.id));
-      const onlyAuto = groupItems(items, [], { ...F, source: "auto" }, mode).flatMap((g) => g.items.map((x) => x.id));
-      const onlyRoom = groupItems(items, [], { ...F, source: "room" }, mode).flatMap((g) => g.items.map((x) => x.id));
-      const all = groupItems(items, [], { ...F, source: "" }, mode).flatMap((g) => g.items.map((x) => x.id));
-      expect(onlyHuman).toEqual(["room:rm-1", "h1"]);
-      expect(onlyAuto).toEqual(["a1"]);
-      expect(onlyRoom).toEqual(["room:rm-1"]);
-      expect(all).toEqual(["room:rm-1", "h1", "a1"]);
-    }
-    expect(matchesQuery(room, "协作室")).toBe(true);
-    expect(matchesQuery(human, "协作室")).toBe(false);
   });
 });

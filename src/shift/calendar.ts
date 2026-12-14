@@ -3,7 +3,7 @@ import { listRoles } from "../roles.ts";
 import { DATA } from "../util.ts";
 import { listOccurrencesInRange } from "./schedule.ts";
 import { loadShifts } from "./store.ts";
-import type { ShiftJob, ShiftSchedule } from "./types.ts";
+import type { ShiftSchedule } from "./types.ts";
 
 function toLegacySchedule(s: ShiftSchedule): any {
   if (s.kind === "at") return { kind: "once", at: s.at };

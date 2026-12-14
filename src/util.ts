@@ -2,7 +2,7 @@ import { readFileSync, mkdirSync, existsSync, renameSync, statSync, watch, write
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
-import { canonicalConnectorOverlay } from "./connector-config.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 function runtimeSourceRoot(): string {
@@ -54,8 +54,8 @@ export function loadConfigFiles(
       if (e?.code !== "ENOENT") throw new Error(`${overlayFile} 解析失败：${e.message}`);
     }
   }
-  const baseMerged = mergeDeep(def, canonicalConnectorOverlay(local));
-  const merged = overlayFile ? mergeDeep(baseMerged, canonicalConnectorOverlay(overlay)) : baseMerged;
+  const baseMerged = mergeDeep(def, local);
+  const merged = overlayFile ? mergeDeep(baseMerged, overlay) : baseMerged;
   return { config: merged, local, overlay };
 }
 
@@ -192,7 +192,7 @@ export function inQuietHours(d = new Date()): boolean {
 
 const STATE_FILE = join(DATA, "state.json");
 
-// state.json 在热路径（每个事件的 markHealth、每次 SSE snapshot）被频繁读取——
+// state.json 在热路径（例如每次 SSE snapshot）被频繁读取——
 // 内存缓存 + mtime 校验：命中时零 I/O，跨进程写入（CLI）靠 mtime 变化感知
 let stateCache: { data: Record<string, any>; mtimeMs: number } | null = null;
 
@@ -253,13 +253,6 @@ export function rotateLogFile(file: string, maxBytes = 5 * 1024 * 1024, keepByte
   } catch { /* 轮转失败不阻塞调用方 */ }
 }
 
-/** 记录事件源健康时间戳（dashboard 展示用） */
-export function markHealth(source: string) {
-  const state = loadState();
-  state.health = { ...(state.health || {}), [source]: new Date().toISOString() };
-  saveState(state);
-}
-
 export interface RunResult { code: number; stdout: string; stderr: string; }
 
 function quoteForPowerShell(value: string): string {
@@ -279,9 +272,8 @@ export async function run(
   if (!cmd.length || !cmd[0]) {
     return { code: 127, stdout: "", stderr: "command not found" };
   }
-  const spawnCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd[0])
-    ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `& ${cmd.map(quoteForPowerShell).join(" ")}`]
-    : cmd;
+  const mergedEnv = opts.env ? { ...inheritedEnv, ...opts.env } : inheritedEnv;
+  const spawnCmd = resolveSpawnCommand(cmd, { env: mergedEnv });
   let proc: ReturnType<typeof Bun.spawn<"pipe" | "ignore", "pipe", "pipe">>;
   try {
     proc = Bun.spawn(spawnCmd, {
@@ -289,7 +281,7 @@ export async function run(
       stdout: "pipe",
       stderr: "pipe",
       stdin: opts.input === undefined ? "ignore" : "pipe",
-      env: opts.env ? { ...inheritedEnv, ...opts.env } : inheritedEnv,
+      env: mergedEnv,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

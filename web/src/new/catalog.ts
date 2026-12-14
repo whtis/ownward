@@ -232,6 +232,48 @@ export function dialogChoice(c: Caps, p: string, selection: { model?: string; ef
   return { model, customModel, efforts, effort, modelLabel: dm ? `默认（${dm}）` : "默认" };
 }
 
+export type DraftEngineTuple = { provider: string; model: string; effort: string };
+/** 解析新建角色会话在未手动覆盖时的默认引擎回显：
+ *  严格对齐服务端 engine-router.ts 优先级：activeEngine > role.json > dispatchDefaults > 自动兜底。 */
+export function resolveDraftEngineDefault(
+  input: {
+    activeEngine?: { provider?: string; model?: string; effort?: string } | null;
+    role?: { engine?: string; model?: string; effort?: string } | null;
+    dispatchDefaults?: { provider?: string; codex?: boolean; model?: string; effort?: string } | null;
+  },
+  c: Caps = caps.value,
+): DraftEngineTuple {
+  const clean = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const activeProvider = clean(input.activeEngine?.provider);
+  if (activeProvider) {
+    return {
+      provider: activeProvider,
+      model: clean(input.activeEngine?.model),
+      effort: clean(input.activeEngine?.effort),
+    };
+  }
+  const roleEngine = clean(input.role?.engine);
+  const roleModel = clean(input.role?.model);
+  const roleEffort = clean(input.role?.effort);
+  if (roleEngine) {
+    return { provider: roleEngine, model: roleModel, effort: roleEffort };
+  }
+  const defaultsProvider = clean(input.dispatchDefaults?.provider) || (input.dispatchDefaults?.codex === true ? "codex" : "");
+  const defaultsModel = clean(input.dispatchDefaults?.model);
+  const defaultsEffort = clean(input.dispatchDefaults?.effort);
+  if (defaultsProvider) {
+    const model = roleModel || defaultsModel;
+    const effort = roleModel
+      ? (roleEffort || (roleModel === defaultsModel ? defaultsEffort : ""))
+      : (roleEffort || defaultsEffort);
+    return { provider: defaultsProvider, model, effort };
+  }
+  if (roleModel || roleEffort) {
+    return { provider: roleModel ? providerForModel(c, roleModel) : "", model: roleModel, effort: roleEffort };
+  }
+  return { provider: "", model: "", effort: "" };
+}
+
 /** 派发框打开时引擎的默认值：引擎和模型必须一起回到默认，没配引擎按默认模型反查，再不行落 claude */
 export function defaultProvider(c: Caps, d: { provider?: unknown; codex?: unknown; model?: unknown }): string {
   return (typeof d.provider === "string" && d.provider) || (d.codex !== undefined ? (d.codex ? "codex" : "claude") : "") || providerForModel(c, String(d.model || "")) || "claude";

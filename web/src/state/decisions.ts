@@ -4,8 +4,12 @@ import { effect, signal } from "@preact/signals";
 import { ApiError, getJSON, mutationId, postJSON } from "../api.ts";
 import type { DecisionChoice, DecisionView } from "../types.ts";
 import { mutationFor, nextPhase, type CardPhase, type RememberValue, decideBody } from "../work/decision-phase.ts";
-import { refreshSession, session } from "./session.ts";
+import { session } from "./session-signal.ts";
 import { refreshWork, workItems } from "./work.ts";
+
+let onSessionSync: (() => void) | null = null;
+/** 由 state/session.ts 挂载：决策作答或 SSE decision 到达时，通知正在查看的会话立即刷新（未进入工作页前为空操作） */
+export function registerDecisionSessionSync(fn: (() => void) | null) { onSessionSync = fn; }
 
 export const cardPhases = signal<Record<string, CardPhase>>({});
 export const phaseOf = (id: string): CardPhase => cardPhases.value[id] || { k: "idle" };
@@ -35,7 +39,7 @@ export async function submitDecision(id: string, choice: DecisionChoice, opts: {
   setPhase(id, next);
   // 回包回来前会话轮询 / SSE 已经把卡收走了：下面那个 effect 不会再跑，settled 会一直留着（评审 L8）
   if (next.k === "settled" && phaseStale(id)) dropPhase(id);
-  refreshSession();
+  onSessionSync?.();
   void refreshPending();
   return next;
 }
@@ -117,7 +121,7 @@ export function onDecisionEvent(data: unknown) {
   if (d.state && d.state !== "pending" && phaseStale(d.id)) dropPhase(d.id);
   // 当前看着的会话：立刻拉一次，不等 2s 轮询（卡该出现 / 该消失）
   const cur = session.value?.id;
-  if (cur && (d.sessionId === cur || d.taskId === cur)) refreshSession();
+  if (cur && (d.sessionId === cur || d.taskId === cur)) onSessionSync?.();
   void refreshPending();
   // 列表的 pending 计数：看板 SSE 也会推，这里合并成 300ms 一次兜底，免得一串决定连打十次
   clearTimeout(workTimer);

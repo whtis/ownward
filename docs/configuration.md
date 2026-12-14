@@ -32,13 +32,13 @@
 | `dashboard.listen` | 只监听 127.0.0.1 | `"all"` 监听 0.0.0.0 开放远程：非本机请求需令牌（`data/secrets/api-token.txt` 自动生成）。浏览器首访出令牌输入页，验证后换 HttpOnly cookie；API 走 `Authorization: Bearer`；同 IP 10 分钟 40 次错误凭证封 10 分钟；`/logout` 清会话。真上外网务必套 TLS（cloudflared/tailscale funnel），代理带 `x-forwarded-proto: https` 时 cookie 自动加 Secure |
 | `heartbeat` | on / 30min | 主动提醒（清单：`prompts/heartbeat.md`）|
 | `triage` | 20min / 50 | 事件分流批频率与批量 |
-| `llm.engine` | `claude` | 决策引擎；`codex` 可整体切换到 codex exec |
-| `llm.claudeModel` | `sonnet` | 决策用模型（分流/总结类活，`haiku` 更省）|
-| `llm.roleMatchModel` | `haiku` | 主目录不是仓库时按任务描述匹配领域角色用的模型（派发弹窗边打字边预览，同一段描述缓存 30 分钟）|
-| `llm.skillAnalysisModel` | `haiku` | 设置页「Skills → 让 Agent 整理」用的模型：只看元数据、输出严格 JSON，haiku 够用且快 |
-| `chat.providers` | claude+codex | 对话 tab 可选的供应商/模型 |
-| `roles.mainSession` | 兼容旧配置 | 所有在岗、无冲突角色均可打开长期沟通。`architecture.allowFullAccess=true` 时，新建/缺失后重建的角色主会话和 `start_task` 子任务默认 full-access；普通后台派发绑定角色且权限留空时同样默认 full-access，显式 safe、无角色和未获 full-access capability 的扩展仍为 workspace。已有会话保留原权限；终端接管、跨角色协作和定时职责仍按各自权限入口。代码角色使用独立 worktree；无仓库角色使用源码及 vault 之外的独立目录，记忆只读注入。`roles.mainSessionNoShell` 继续决定主会话是否能用 shell；实际工具注入沿用 Claude Code harness |
-| `roles.mainSessionNoShell` | `false` | 主会话不给 Bash / Edit / Write / MultiEdit / NotebookEdit（子代理同样拿不到），查代码靠 Read / Grep / Glob，要跑命令就开任务。对照实验用。改完走安装；已经起来的 CLI 进程不受影响，要等 Runner 重启或 `/new` 后的下一次 spawn |
+| `llm.engine` | `claude` | 后台决策与摘要引擎：`claude` / `codex` / `agy` / `codebuddy` |
+| `llm.claudeModel` | `sonnet` | `llm.engine=claude` 时的后台默认模型（分流/总结类活，`haiku` 更省）|
+| `llm.codexModel` | `gpt-5.6-sol` | `llm.engine=codex` 时的后台默认模型（亦作 `~/.codex/config.toml` 未设默认型号时的回退）|
+| `llm.agyModel` | `""` | `llm.engine=agy` 时的后台默认模型；留空跟随 `agy` CLI 默认 |
+| `llm.codebuddyModel` | `""` | `llm.engine=codebuddy` 时的后台默认模型；留空跟随 `codebuddy` CLI 默认 |
+| `llm.roleMatchModel` | `haiku` | 主目录不是仓库时按任务描述匹配领域角色用的模型（跟当前 `llm.engine` 配套，留空跟随后台默认模型；同一段描述缓存 30 分钟）|
+| （角色主会话，无开关） | — | 所有在岗、无冲突角色均可打开长期沟通。`architecture.allowFullAccess=true` 时，新建/缺失后重建的角色主会话和 `start_task` 子任务默认 full-access；普通后台派发绑定角色且权限留空时同样默认 full-access，显式 safe、无角色和未获 full-access capability 的扩展仍为 workspace。已有会话保留原权限；终端接管、跨角色协作和定时职责仍按各自权限入口。代码角色使用独立 worktree；无仓库角色使用源码及 vault 之外的独立目录，记忆只读注入 |
 | （Thread 订阅，无开关） | — | 任务订阅自己的 PR（`src/pr-watch.ts` / `src/pr-watch-runner.ts`）：仓库面板开 PR、派发原文里带 PR 链接时自动订阅，daemon 3 分钟 `gh pr view` 一次。订阅者本人的评论当一句追加发进去，别人的评论和 CI 只攒着、人下次说话时带上。机器人评论不算。已订阅 PR 的 GitHub 通知不再开「待 review」、不进分流。任务页输入框上方能退订（`POST /api/tasks/unsubscribe`）；PR 关闭或订阅满 14 天自动不再看 |
 | `roles.memoryMode` | `core` | 任务首条消息 / 主会话带的角色记忆。`core`（P3）：项目现状 + 已知陷阱 + 按任务原文挑出的相关决策和日志，其余只给目录和绝对路径，agent 要细节用 Read 去读（生产 60 个任务实测：中位数 6963 字 → 约 1.6K 字）；`full`：老的全量档，不管问什么都按固定顺序塞满预算 |
 | `engine.compactAtTokens` | `200000` | 长会话按绝对 token 压缩（`src/session-compact.ts`）：空闲的 Claude / Antigravity（agy 须在 `session-updated.commands` 里宣告了 `compact`）后台会话上下文超过它就发一次 `/compact`，同一会话 15 分钟内不重复；每轮巡检（120s）最多发 2 个（主会话优先、其余最近活动的优先），不齐射；发送失败不锁死同一占用、过冷却期会重试；`/compact` 维护轮不改写 `endedAt` / `exitCode`、不触发 `flight` 与 `harvest`。上下文只认 request 级**正值** usage（Magpie 等兼容网关 assistant 帧报 0、`message_delta` 才给真值，adapter 会补采；agy 的 `/compact` 那一轮不报占用、成功发 `compact_ok` 清零）。只在轮次之间生效——单轮内部的上下文增长靠引擎自己的压缩。0 关闭；`engine.autoCompact=false` 也关 |
@@ -54,23 +54,19 @@
 | `approval.mobileQuickAllow` | `true` | 手机胶囊「允许一次」：只对策略判「问」且非高危（`rememberLimit = any`）的请求开放；`false` 时胶囊只给「看」。网页端 `capsuleFor()`（`web/src/work/list-model.ts`）读 `/api/state.approval` |
 | `approval.oneAtATime` | `true` | 请求坞同一件事同时只显示一个待处理请求，其余排队；`false` 时同一件事的请求一起列出 |
 | `share` | `~/.ownward/share` / `passcode` / `30` 天 | 外部分享 HTML 静态托管（`src/share.ts`）：非项目类产物通过 `publish_share` 工具发布到 `share.root`，与 Ownward 主 Token 彻底解耦，提供三档权限——凭码访问 `https://<workbenchUrl>/share/code/<token>`（默认，自动生成 6 位去歧义码、单页 `HttpOnly` 签名 Cookie 与 `IP + token` 退避限速）、持链免登 `/share/link/<token>`、私密仅本人 `/share/private/<token>`（向下兼容历史 `/share/auth/<token>`、`/share/<token>` 与 `visibility="auth"`，fail-closed 自动映射为 `private`）；严格保留无 `allow-same-origin` 的沙箱 CSP 与 SVG 禁脚本策略，目录型分享通过短期签名子资源前缀完整加载独立 CSS/JS/图片；支持传 `share_id` 原子原地更新（复用原 URL、权限、访问码与访客 Cookie，每个分享最多保留最近 3 版历史快照并支持 `POST /api/shares/:id/rollback` 一键回滚）；`defaultExpireDays` 为 0 表示永久有效（`expiresAt: null`，免受 30 天自动清理），并支持工作台「资料库 → 分享」（含同来源重复分组与显式确认清理旧版）及 `GET/PATCH/DELETE /api/shares`、`POST /api/shares/batch-delete`、`own shares` 全生命周期管理 |
+| `memory.dailyExtract` | 开 / 每日 `00:05` | 轻量每日记忆与项目决策提取（`src/memory.ts` `sweepDailyMemoryExtract`，不生成日报）：到达 `time`（`< 12:00` 提刚结束的前一自然日，`>= 12:00` 提当天）后按天去重落盘（`state.json` 的 `dailyMemoryExtractDay`），收集当日会话收割与非自动例行任务，调用 `extractCandidates`；证据逐字出自本人开发记录（排除 `modelInput` / `shiftJobId` / `routine`）的项目决策自动记入 `projects/<slug>/decisions.md`（带 `<!-- auto:id -->`、去重、角色页可撤销），他人消息或外部触发内容一律只进 `_candidates/` 与角色页待审；当日无证据时不调用模型 |
 | `gitHygiene` | 开 / 每日 `23:00` | 多项目 Git 清理提醒（`src/git-hygiene.ts`）：确定性扫描活跃角色目录、`includeRoots`（默认 `~/workspace/{work,private}`，排除 `ref`/`scratch`/`private/ownward/dev`）与 Ownward worktree；识别 P1（未提交改动、未推送提交、未完结 merge/rebase、残留 dirty/unmerged/orphan worktree）与 P2（已合并/上游 `[gone]` 分支、陈旧未合分支与 Stash）；按状态指纹去重冷却（默认 3 天），含 P1 时自动生成 Share HTML 清单并经飞书卡片（`quietExempt` 不受 23:00 静默时段误吞）、macOS 横幅与主对话提醒；支持 `own git-hygiene [--json] [--notify]` 手动触发 |
 | `watchdog` | 开 | 看门狗（`src/watchdog.ts`）：后台任务 `stuckMinutes`（8）分钟没动静就打断并提醒一次，1 小时内再卡开 Action 找人（卡带「中断本轮 / 再等等」，网页坞里可直接拍板）；工具调用在跑、或主线程已答完只是挂着等后台子代理汇报（投影 `awaitingBackground`），都按 `toolMinutes`（30）算，不到不算卡——8 分钟就打断会连后台任务一起停掉；普通后台任务若持续活跃但单轮连续运行超过 `maxTurnMinutes`（默认 120，0 关闭），也会开 Action 提示疑似陷入长循环（不自动强杀，点击「再等等」或提醒后 1 小时冷却）。主会话（Ownward 主会话、角色主会话）也看静默卡住：按「这一轮在跑」判，推一把只中断这一轮、不接话（由现有投影给那句话「被打断」的下文），再卡开「主助手这一轮卡住了 / 角色「x」的主会话卡住了」卡（不触发 `long-turn`）。|
 | `dispatch.worktreeRetentionDays` | `0` | 干净且已落地的 worktree 几天没动就自动回收（daemon 每天扫一次；有未提交改动或未落地提交的永不自动删）；0 关闭。手动：`own worktrees` / `own worktrees clean`，或工作台「系统」页 |
-| `activeEngine` | 跟随默认 | Web 侧栏底部选择全局默认引擎、模型及思考深度。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
-| `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「AI 引擎 → 派发默认值」可编辑，描述留空=开「待命会话」进会话再说。思考深度不再提供笼统的「默认」档位，各入口直接展示与保存引擎/模型声明的真实档位标识（兼容旧配置中留空的 `effort`，未声明时不猜测） |
-| `chat.codexEffort` | `""` | 对话 tab 的 Codex 默认思考深度；留空跟随引擎，合法值由所选模型决定 |
+| `activeEngine` | 跟随默认 | 全局默认引擎、模型及思考深度，可在 Web 侧栏底部选择器或「设置 → 模型」中双向同步修改。任务内切换绑定当前会话；新建派发框、主助手新卡与卡内追问的手选值随本次发送，发送成功后清空。 |
+| `dispatch.defaults` | 五项均为空 | 派任务弹窗预填：`{dir, provider, model, effort, permission}`；`permission` 留空时，后台任务绑定角色且全局授权开启则 full-access，无角色则 workspace；显式 safe 始终为 workspace。`provider` 同时作为新后台任务、角色主会话、主助手和随便问的默认引擎，角色显式设置及已有会话绑定优先；设置页「模型 → 派发默认」可编辑，描述留空=开「待命会话」进会话再说。思考深度不再提供笼统的「默认」档位，各入口直接展示与保存引擎/模型声明的真实档位标识（兼容旧配置中留空的 `effort`，未声明时不猜测） |
 | `engine.autoCompact` | `true` | 引擎会话上下文超阈值自动 /compact |
-| `staging.*` | off | 行动项预处理（草稿/Review 简报）：静置后单任务调度、日预算硬限、人工终审 |
-| `support.*` | off | 排查助手（P0，只给你本人）：你私聊机器人「排查 …」→ 在 `support.roles`（现有 work 角色）里路由、`support.excluded` 是不处理清单 → 以该角色身份跑一次性 `claude -p` 沙箱（dontAsk + 隔离设置 + 只放行 `allowedCommands`，`denyRead` 凭据拒读）→ 结论卡片；判对/判错写回角色项目日志，「纠正 …」进项目候选 |
-| `assistant.mode` | `session` | 主助手怎么处理你说的话。`session`：发进长期存在的「Ownward 主会话」（`src/org-main.ts`，默认共享一条，事卡指定引擎时按该卡及模型选项另建 Runner 会话，第一次发送时才建；cwd 是 vault 根、没有 shell，只用 Read / Grep / Glob 看角色与项目记忆，用 `list_roles / list_tasks / consult_role / dispatch_task / follow_task / ask_user` 问角色、派活、追加、派活前一次问清决策点（主对话里一张选项卡）），这一轮结束后把最后一句和派发卡投影回主对话；主会话起不来（Runner 不在、建不出来）就自动走老路径，那条回话标 `mode: "simple"`。`simple`：一律走老路径（一次性 llmJson 分派，规则在 `prompts/assistant-simple.md`）|
+| `assistant.mode` | `session` | 主助手怎么处理你说的话。`session`：发进长期存在的「Ownward 主会话」（`src/org-main.ts`，默认共享一条，事卡指定引擎时按该卡及模型选项另建 Runner 会话，第一次发送时才建；cwd 是 vault 根、没有 shell，只用 Read / Grep / Glob 看角色与项目记忆，用 `list_roles / list_tasks / consult_role / dispatch_task / follow_task / ask_user / debate_plan` 问角色、派活、追加、派活前一次问清决策点或方案辩论），这一轮结束后把最后一句和派发卡投影回主对话；主会话起不来（Runner 不在、建不出来）就自动走老路径，那条回话标 `mode: "simple"`。`simple`：一律走老路径（一次性 llmJson 分派，规则在 `prompts/assistant-simple.md`）|
 | （主助手新对话，无开关） | — | 主助手标题栏「新对话」、⌘⇧O、或在主助手里打 `/new` `/clear`（飞书私聊同样）→ `POST /api/assistant/new`：主会话 new-session 丢上下文重开、`mainMemoryHash` 清空（下一句重新带指令信封），`thread.jsonl` 追加一条 `divider: true` 的分隔线。主助手还在处理某句、或主会话这一轮在跑时拒绝（409）。界面默认只画最后一条分隔线之后的；分隔线之后回来的旧任务结论连同它那一问一起带进来；「查看更早的对话」接上之前的。移动端不认识 `divider` 字段，照正文画「—— 新对话 ——」 |
-| `assistant.model` | `opus` | Ownward 主会话的模型（只在第一次建会话时用；已建好的会话改型号要在会话里 `/model`）|
-| `assistant.consultTimeoutSec` | `300` | `consult_role` 同步等角色答复的上限（秒）；主会话的 MCP 工具超时 = 它 × 1000 + 30 秒，改完下次 spawn 生效 |
-| `assistant.wakeGuardMinutes` | `10` | 结论送达兜底（`src/wake-guard.ts`，daemon 1 分钟一次）：对方已到终态（派出去的任务 / 主会话这一轮 / 角色答完了解情况 / 迟到答复那一轮）超过这么多分钟、结论还没送到等它的那一方（主会话台账、主对话、了解情况台账）→ 先调现有巡检重送一次，还没到开一张 `wake:<对象>` 卡（「重新送一次 / 知道了」，同一个对象只开一次，送到自动关）。判定只看记录里的时间，重启后照样成立。同一类 24 小时内要靠重送的到 3 件，另开一张「常规巡检可能卡住了」（`wake:health:<类>:<时刻>`，「重启 daemon / 知道了」，24 小时内同一类只提醒一次）——重送成功的对象不开卡，巡检卡死时只能靠它看出来。`0` 关闭 |
-| `assistant.lark.enabled` | `false` | 飞书私聊 → 主助手（`src/lark-assistant.ts`）：你本人私聊机器人的文字消息交给主助手按 `prompts/assistant.md` 分派，它的每条回话引用你那条原话回到同一个私聊（引用失败只记日志，不改成直接发——超时时请求多半已到，再发就是两条）——直接回答 / 失败是一行文字，派了 / 追加了是带「打开任务」的卡，拿不准交给谁是带候选按钮的选角色卡（点了和网页同一个入口），任务的结论原样整段回来（markdown 渲染，最多 6000 字，末尾一行落款写谁办的、任务链接），可以直接转发。只认你本人（`notify.larkUserId`）的私聊，别人的、群里的照旧走 triage；「排查 …」「纠正 …」仍归排查助手（开着 `support` 时它先判），图片 / 文件回一句「只收文字」。接管的消息不再进 triage、不计飞书 tab 未读。需要 `connectors.lark.enabled` + 机器人订阅了 `im.message.receive_v1` 与 `card.action.trigger`。预发布的安全覆盖会把它关掉 |
-| `strategy.*` | off | 股票策略引擎（论点卡/仓位规则/止损监控），高度个人化，默认关 |
-| `sources.*` | 全关 | 四个事件源，见下节 |
+| `assistant.provider` | `""` | Ownward 主会话专用引擎（`claude` / `codex` / `agy` / `codebuddy`，不含无 MCP 编排协议的 `pi`）；留空则跟随当前活跃引擎与派发默认 |
+| `assistant.model` | `""` | Ownward 主会话专用模型（需搭配 `assistant.provider` 使用；未指定引擎时仅作 Claude 兜底回退，留空跟随引擎默认）|
+| `assistant.lark.enabled` | `false` | 飞书私聊 → 主助手（`src/lark-assistant.ts`）：你本人私聊机器人的文字消息交给主助手按 `prompts/assistant.md` 分派，它的每条回话引用你那条原话回到同一个私聊（引用失败只记日志，不改成直接发——超时时请求多半已到，再发就是两条）——直接回答 / 失败是一行文字，派了 / 追加了是带「打开任务」的卡，拿不准交给谁是带候选按钮的选角色卡（点了和网页同一个入口），任务的结论原样整段回来（markdown 渲染，最多 6000 字，末尾一行落款写谁办的、任务链接），可以直接转发。只认你本人（`notify.larkUserId`）的私聊，别人的、群里的照旧走 triage；图片 / 文件回一句「只收文字」。接管的消息不再进 triage、不计飞书 tab 未读。需要 `connectors.lark.enabled` + 机器人订阅了 `im.message.receive_v1` 与 `card.action.trigger`。预发布的安全覆盖会把它关掉 |
+| `connectors.*` | 全关 | 内置事件连接器（飞书、GitHub），见下节 |
 
 ## 模型目录与思考深度
 
@@ -95,40 +91,28 @@ Claude Code 的 Fast mode 在 headless 下要 `--settings '{"fastMode":true}'` �
 
 ## 开启事件源
 
-每个源都是 `config.json` 里把 `sources.<name>.enabled` 设 `true` + 装好对应 CLI/凭据，重启 daemon。
+每个源都是 `config.json` 里把 `connectors.<name>.enabled` 设 `true` + 装好对应 CLI/凭据，重启 daemon。
 装好后 dashboard「系统」tab 的健康区能看到每个源最近一次心跳。
 
 ### 飞书（lark）
 
 依赖 `lark-cli`（长连接收消息 + 读写文档/日历）。步骤：
 1. 安装并登录 `lark-cli`（`lark-cli auth login`，user 身份）
-2. `config.json`：`sources.lark.enabled: true`
+2. `config.json`：`connectors.lark.enabled: true`
 3. 想要飞书 DM 兜底通知：`notify.lark: true` + `notify.larkUserId` 填自己的 open_id
    （查法：`lark-cli contact +me` 或问管理员）
 4. 心跳的「今日日历」也来自 lark-cli，未配置时该项自动降级为「获取失败」，无副作用
 
 ### GitHub
 
-依赖 `gh` CLI：`gh auth login` 后 `sources.github.enabled: true`。
+依赖 `gh` CLI：`gh auth login` 后 `connectors.github.enabled: true`。
 轮询 notifications（PR review 请求/CI 失败等），PR 工作台（合码 tab）也走 `gh`。
 
-GitHub 的 `connectors.github`（兼容未配置 canonical 时的 `sources.github`）可设 `repositories: ["owner/repo"]`，只请求对应仓库 notifications endpoint；心跳遵循同一开关与白名单。
+GitHub 的 `connectors.github` 可设 `repositories: ["owner/repo"]`，只请求对应仓库 notifications endpoint；心跳遵循同一开关与白名单。
 
-### Gmail
+### 其他外接源
 
-一次性 OAuth（约 10 分钟）：
-1. Google Cloud Console → 新建项目 → 启用 Gmail API
-2. OAuth consent screen → External → Test users 加自己的邮箱
-3. Credentials → OAuth client ID → **Desktop app** → 拿 client_id/client_secret
-4. `bun scripts/gmail-auth.ts <client_id> <client_secret>` → 浏览器授权，
-   refresh token 存 `data/secrets/gmail.json`（gitignored）
-5. `sources.gmail.enabled: true`，重启 daemon。多账号：重复第 4 步生成 `gmail-<名>.json`
-
-### 股票（stock）
-
-`sources.stock.enabled: true` + `watchlist` 填长桥格式代码（`TSLA.US`、`300308.SZ`）+
-`checkTimes` 检查时刻。只做定点行情检查；`strategy.*` 是另一层（论点卡+仓位规则），
-需要券商持仓数据源（`strategy.positionsCmd` 配一个输出 JSON 的命令），没有就别开。
+邮件、行情等按需通过 `~/.ownward/plugins/` 文件约定插件或远程 MCP 连接器接入，主仓默认仅内置飞书与 GitHub 两个连接器。
 
 ## Prompt 体系（行为即配置）
 

@@ -1,15 +1,8 @@
 // W4 角色页冒烟（happy-dom）：项目候选晋升是人工门（规则 2）——第一次点只出页内确认、不打晋升接口，点了确认才打；
 // 批量丢弃同理；列表页按三组画、含归档开关重拉 ?archived=1。和 new/dom-smoke.test.ts 一样往 globalThis 装整套 DOM，在 web/ 下单独一个进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=work&item=role%3Aerp" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; method: string; body: any }[] = [];
-let h: any, render: any, act: any;
 const today = new Date().toISOString().slice(0, 10);
 const ROLES = [
   { id: "erp", name: "ERP Owner", description: "客户管理后台", status: "active", type: "project", origin: "auto", primaryProject: "erp", projects: ["erp"], dirs: ["/ws/erp"], scope: "", pendingCandidates: 2 },
@@ -33,45 +26,35 @@ const CATALOG = {
   pi: { label: "pi", source: "cli-models", models: ["demo/model"], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
   enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: true },
 };
-const reply = (url: string): unknown => {
-  const p = url.split("?")[0];
-  if (p === "/api/providers/catalog") return CATALOG;
-  if (p === "/api/roles") return { ok: true, roles: url.includes("archived=1") ? [...ROLES, { id: "gone", name: "旧角色", status: "archived", type: "lead", scope: "" }] : ROLES, projectTargets: ["README", "decisions", "operations"], targets: ["principles", "decisions", "backlog"] };
-  if (p === "/api/roles/erp") return DETAIL;
-  if (p === "/api/roles/arch") return { ...DETAIL, role: { ...ROLES[2], icon: "star", color: "#5b8def", instructions: "跨项目", updatedAt: new Date().toISOString() }, projectCandidates: [], autoDecisions: [] };
-  if (p === "/api/roles/solo") return { ...DETAIL, role: { id: "solo", name: "无项目顾问", status: "active", type: "lead", origin: "", projects: [], dirs: [], scope: "" }, projectCandidates: [], autoDecisions: [] };
-  if (p === "/api/roles/suggestions") return { ok: true, suggestions: [] };
-  if (p === "/api/roles/projects") return { ok: true, scope: "", scopesOn: false, projects: ["erp", "ops"] };
-  if (p === "/api/dev/recent") return [];
-  return { ok: true, msg: "已晋升" };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), method: init?.method || "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify(reply(String(url))), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, until, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=work&item=role%3Aerp",
+  defaultReply: { ok: true, msg: "已晋升" },
+  routes: {
+    "/api/providers/catalog": CATALOG,
+    "/api/roles": ({ url }: { url: string }) => ({
+      ok: true,
+      roles: url.includes("archived=1") ? [...ROLES, { id: "gone", name: "旧角色", status: "archived", type: "lead", scope: "" }] : ROLES,
+      projectTargets: ["README", "decisions", "operations"],
+      targets: ["principles", "decisions", "backlog"],
+    }),
+    "/api/roles/erp": DETAIL,
+    "/api/roles/arch": { ...DETAIL, role: { ...ROLES[2], icon: "star", color: "#5b8def", instructions: "跨项目", updatedAt: new Date().toISOString() }, projectCandidates: [], autoDecisions: [] },
+    "/api/roles/solo": { ...DETAIL, role: { id: "solo", name: "无项目顾问", status: "active", type: "lead", origin: "", projects: [], dirs: [], scope: "" }, projectCandidates: [], autoDecisions: [] },
+    "/api/roles/suggestions": { ok: true, suggestions: [] },
+    "/api/roles/projects": { ok: true, scope: "", scopesOn: false, projects: ["erp", "ops"] },
+    "/api/dev/recent": [],
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const posts = (frag: string) => calls.filter((c) => c.method === "POST" && c.url.includes(frag));
 
 test("候选晋升：第一次点只出确认、不打接口；确认后才打 promote，带上目标", async () => {
   const { RolesPane } = await import("./RolesPane.tsx");
   const root = await mount(h(RolesPane, { itemId: "role:erp" }));
-  await act(async () => { await sleep(30); });
+  const card = await until(() => root.querySelector('[data-cand="pc1"]'));
   expect(root.querySelector(".nx-item-title")?.textContent).toBe("ERP Owner");
   expect(root.textContent).toContain("erp-old");                                 // 曾用名
-  const card = root.querySelector('[data-cand="pc1"]')!;
-  expect(card).not.toBeNull();
   calls.length = 0;
   await act(async () => { (card.querySelector('[data-act="promote"][data-target="decisions"]') as HTMLElement).click(); await sleep(10); });
   expect(posts("/promote")).toEqual([]);                                         // 人工门：没确认不许写

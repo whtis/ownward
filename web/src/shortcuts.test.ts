@@ -41,6 +41,8 @@ describe("resolveKey", () => {
     expect(k("g", {}, { metaKey: true })).toEqual({ kind: "group" });
     expect(k("G", {}, { ctrlKey: true })).toEqual({ kind: "group" });
     expect(k("1", {}, { metaKey: true })).toEqual({ kind: "list" });
+    expect(k("\\", {}, { metaKey: true })).toEqual({ kind: "sidePane" });
+    expect(k("\\", {}, { ctrlKey: true })).toEqual({ kind: "sidePane" });
     expect(k("k", {}, { metaKey: true })).toBeNull();
     expect(k("j", {}, { metaKey: true })).toBeNull();
     expect(k("g", {}, { metaKey: true, shiftKey: true })).toBeNull();

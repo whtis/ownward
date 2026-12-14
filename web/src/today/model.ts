@@ -1,8 +1,5 @@
 // 「今日」页的纯逻辑（不碰 DOM、不碰 signal，today/model.test.ts 直接测）。
-// W6（DESIGN.md §7「今日页」）：今日页是「当天的切面」——左栏 需要你（与工作页同一份数据：workItems 的 needs-you 代表条 + pending Decision）
-// → 待你审的草稿（同一 routine 只留最新一张）→ 助理观察；右栏 日程 → 项目（只列有动静的）→ 今天已收口（当天 done 的工作项）。
-// 行动项 / 预制草稿 / 货架 / Routine 这几段是 旧 web/today.js 的原样移植（移动端 TodayModel.kt / .swift 同一张表，别随手改口径）。
-import type { ActionView, DecisionView, MeetingView, ProactiveRuleView, RoutineCard, ShelfItemView, StewardView, TodayShiftView, WorkItem } from "../types.ts";
+import type { ActionView, DecisionView, MeetingView, StewardView, TodayShiftView, WorkItem } from "../types.ts";
 import { clipTitle, needsYouWork } from "../work/list-model.ts";
 import { assistantName } from "../state/assistant-name.ts";
 
@@ -24,8 +21,6 @@ export function todayActions(list: readonly ActionView[]): ActionView[] {
   const open = list.filter((a) => (a.state === "open" || a.state === "snoozed") && !isTaskClass(a) && !isLegacyRoutine(a));
   return open.map((a, i) => ({ a, i })).sort((x, y) => (x.a.kind === "approve" ? 0 : 1) - (y.a.kind === "approve" ? 0 : 1) || x.i - y.i).map((x) => x.a);
 }
-
-export const KIND_LABEL: Record<string, string> = { reply: "回复", review: "Review", approve: "审批", follow_up: "跟进", decide: "决定" };
 
 export type BatchState = "resolved" | "dismissed" | "snoozed";
 /** 单卡与批处理同一个接口：ids 优先（服务端一次写盘）。snoozeMin 由调用方算（「推迟到明天」= 到明天 09:00 的分钟数，见 snoozeUntilTomorrowMin） */
@@ -52,11 +47,6 @@ export function investigable(a: Pick<ActionView, "source" | "kind" | "title" | "
   return a.kind === "follow_up" || /\bCI\b/.test(text) || /失败|crash/i.test(text);
 }
 
-/** routine 草稿行动：id 形如 routine:<routineId>:<YYYY-MM-DD> */
-export function routineRef(id: string): { id: string; date: string } | null {
-  const m = id.match(/^routine:(.+):(\d{4}-\d{2}-\d{2})$/);
-  return m ? { id: m[1], date: m[2] } : null;
-}
 export function vetRef(a: Pick<ActionView, "id" | "source" | "ref">): string {
   if (a.source === "vet" || a.ref?.vet_id || a.id.startsWith("vet:")) return a.ref?.vet_id || a.id.replace(/^vet:/, "");
   return "";
@@ -112,7 +102,7 @@ export function needsYou(items: readonly WorkItemX[] | null | undefined, decisio
   // 否则同一个失败在「工作」和「行动项」里各数一次，看板按 24h 老化了它还挂在今日页（W8 A3）
   const onBoard = new Set((items || []).map((it) => it.id));
   const dupOfBoard = (a: ActionView) => /^(task-fail|runner-uncertain):/.test(a.id) && !!a.ref?.task_id && onBoard.has(a.ref.task_id);
-  for (const a of todayActions(actions)) if (!routineRef(a.id) && !isGoalsAction(a) && !bridged.has(a.id) && !dupOfBoard(a)) out.push({ kind: "action", key: `a:${a.id}`, a });
+  for (const a of todayActions(actions)) if (!isGoalsAction(a) && !bridged.has(a.id) && !dupOfBoard(a)) out.push({ kind: "action", key: `a:${a.id}`, a });
   return out;
 }
 
@@ -199,78 +189,6 @@ export function cardGlyph(c: NeedCard): Glyph {
   return it.kind === "ask" ? "diamond" : "open";
 }
 
-/* ---------------- 预制草稿（Staged Actions） ---------------- */
-
-const STAGE_ERR: Record<string, string> = { llm_unavailable: "模型暂时不可用", context_unavailable: "取不到上下文", parse: "模型输出解析失败", budget: "今日预制额度已用完" };
-export const stageErr = (code?: string) => STAGE_ERR[code || ""] || code || "未知原因";
-
-export type StageBadge = { tone: "" | "accent" | "warn" | "bad"; text: string; title: string; toggle: boolean };
-/** 卡片上的草稿徽标：就绪 / 已更新可点开，其余状态只是提示（失败把原因写进 title，不藏） */
-export function stageBadge(a: Pick<ActionView, "stage">): StageBadge | null {
-  const st = a.stage;
-  if (!st?.status) return null;
-  switch (st.status) {
-    case "ready": return { tone: "accent", text: "草稿就绪", title: "展开草稿", toggle: true };
-    case "stale": return { tone: "warn", text: "草稿已更新", title: "草稿生成后又有新消息，发送前留意；可重新生成", toggle: true };
-    case "running": return { tone: "", text: "预制中…", title: "", toggle: false };
-    case "queued": return { tone: "", text: "待预制", title: st.error ? stageErr(st.error) : "", toggle: false };
-    case "failed": return { tone: "bad", text: "预制失败", title: `预制失败：${stageErr(st.error)}`, toggle: false };
-    default: return null;
-  }
-}
-export function stagePreview(a: Pick<ActionView, "stage">): string {
-  const st = a.stage;
-  return st?.preview && (st.status === "ready" || st.status === "stale") ? st.preview : "";
-}
-/** 邮件引用：mail_id 可写成 `<账号邮箱>:<id>`（与 src/staging.ts parseMailRef 同一约定） */
-export function mailRef(a: Pick<ActionView, "ref">): { id: string; account?: string } | null {
-  const s = String(a?.ref?.mail_id || "").trim(), i = s.lastIndexOf(":");
-  if (!s) return null;
-  return i > 0 ? { id: s.slice(i + 1), account: s.slice(0, i) } : { id: s };
-}
-/** 草稿怎么发：review_brief 只复制；Gmail 回邮件；其余回飞书会话。缺 id 就不能发（按钮禁用并说明） */
-export function stageSendPlan(a: Pick<ActionView, "id" | "source" | "ref" | "stage">, artKind?: string):
-  | { kind: "copy" }
-  | { kind: "mail"; id: string; account?: string; resolveAfter: true }
-  | { kind: "lark"; chatId: string; resolveAfter: boolean }
-  | { kind: "none"; why: string } {
-  if ((artKind || a.stage?.kind) === "review_brief") return { kind: "copy" };
-  if (a.source === "gmail") {
-    const m = mailRef(a);
-    return m ? { kind: "mail", id: m.id, ...(m.account ? { account: m.account } : {}), resolveAfter: true } : { kind: "none", why: "缺邮件 id，无法直接发送" };
-  }
-  const chat = a.ref?.chat_id;
-  // /api/lark/send 只收 lark:<chat_id> 这一种 id 的行动项；别的 id 形态发完要自己补一刀 resolved
-  return chat ? { kind: "lark", chatId: chat, resolveAfter: a.id !== `lark:${chat}` } : { kind: "none", why: "缺会话 id，无法直接发送" };
-}
-/** 与原稿一致算「原样采用」，否则算「改过」——这是预制质量的反馈信号 */
-export function stageOutcome(text: string, body: string): "sent_as_is" | "edited" {
-  return String(text ?? "").trim() === String(body ?? "").trim() ? "sent_as_is" : "edited";
-}
-
-/* ---------------- 货架 / 主动开工 ---------------- */
-
-export const SHELF_LABEL: Record<string, string> = { suggestion: "建议", risk: "风险", pattern: "规律" };
-/** 72h 过期倒计时：还剩几小时（不到 1 小时按分钟）；过了就是「已过期」 */
-export function shelfExpiry(item: Pick<ShelfItemView, "expiresAt">, now = Date.now()): { text: string; args: number[]; soon: boolean } {
-  const left = Date.parse(item.expiresAt) - now;
-  if (!Number.isFinite(left)) return { text: "", args: [], soon: false };
-  if (left <= 0) return { text: "已过期", args: [], soon: true };
-  if (left < 3_600_000) return { text: "{0} 分钟后过期", args: [Math.max(1, Math.round(left / 60_000))], soon: true };
-  return { text: "{0} 小时后过期", args: [Math.round(left / 3_600_000)], soon: left < 6 * 3_600_000 };
-}
-/** 采纳的结果说人话：派了任务 / 已有同一件待办 / 开了一条待办 */
-export function adoptMessage(r: { ok: boolean; taskId?: string; linked?: boolean; msg?: string }): string {
-  if (!r.ok) return r.msg || "采纳失败";
-  return r.taskId ? "已派任务" : r.linked ? "这件事已经在待办里了，没另开一条" : "已加进今日焦点";
-}
-/** 一条规则的账：判过几次、本来会开几次、采纳率（采纳 / 本来会开）、自动开几次 */
-export function proactiveStats(r: ProactiveRuleView): { judged: number; would: number; rate: string; auto: number } {
-  const s = r.stats;
-  return { judged: s.would + s.declined + s.auto, would: s.would, rate: s.would ? `${s.adopted}/${s.would}` : "—", auto: s.auto };
-}
-export const PRO_MODE: Record<string, string> = { off: "停用", observe: "只记下", auto: "自动开工" };
-
 /* ---------------- 项目（只列有动静的） ---------------- */
 
 export const PROJECTS_SHOW = 6;
@@ -327,61 +245,9 @@ export function doneToday(items: readonly WorkItemX[] | null | undefined, now: n
   return out.sort((x, y) => x.at - y.at);
 }
 
-/* ---------------- Routine ---------------- */
-
-/** 要你动手的职责：逾期、生成失败、今天到期还没写完的（写入中也留着，看得到进度） */
-export function routineDue(r: RoutineCard): boolean {
-  return r.overdue || r.status === "failed" || (r.isToday && ["pending", "draft", "writing"].includes(r.status));
-}
-/** 与后端 isRoutineExitable 同口径：写入中的不算，任务还在跑 */
-export function overdueCount(list: readonly RoutineCard[]): number {
-  return list.filter((r) => (r.overdue || r.status === "failed") && r.status !== "writing").length;
-}
-export function routineExitable(r: RoutineCard): boolean {
-  return (r.overdue || r.status === "failed" || r.status === "draft") && r.status !== "writing";
-}
-export function routineStatus(r: RoutineCard): { label: string; args: string[]; tone: "" | "bad" | "warn" | "ok" } {
-  const tone = r.overdue || r.status === "failed" ? "bad" : r.status === "draft" ? "warn" : r.status === "written" ? "ok" : "";
-  if (r.overdue) return { label: "逾期·{0}", args: [r.date.slice(5)], tone };
-  const map: Record<string, string> = { pending: "待生成", draft: "草稿待审", writing: "写入中", written: "已写入", skipped: "已跳过", failed: "生成失败" };
-  if (r.status === "upcoming") return { label: "下次 {0}", args: [r.nextLabel], tone };
-  return { label: map[r.status] || r.status, args: [], tone };
-}
-export type RoutineAct = "generate" | "retry" | "review" | "task" | "";
-export function routineAct(r: RoutineCard): RoutineAct {
-  if (!(r.isToday || r.overdue || r.status === "failed")) return "";
-  if (r.status === "pending") return "generate";
-  if (r.status === "failed") return "retry";
-  if (r.status === "draft") return "review";
-  if (r.status === "writing" && r.taskId) return "task";
-  return "";
-}
-/** 「待你审的草稿」：要动手的职责按 routine 归并——同一 routine 只留最新一张（date 最大），folded = 一共提醒了几期（≥ 2 时写「已提醒 n 次，合成一条」） */
-export type DraftCard = { r: RoutineCard; folded: number };
-export function draftCards(routines: readonly RoutineCard[]): DraftCard[] {
-  const by = new Map<string, DraftCard>();
-  for (const r of routines) {
-    if (!routineDue(r)) continue;
-    const cur = by.get(r.id);
-    if (!cur) by.set(r.id, { r, folded: 1 });
-    else { cur.folded++; if (r.date > cur.r.date) cur.r = r; }
-  }
-  return [...by.values()];
-}
-export function routineSourceSummary(v: { materialDays?: string[]; materialPeople?: string[]; sources?: { url?: string; hash?: string; fetchedAt?: string }[]; warnings?: string[] }): string[] {
-  const days = Array.isArray(v.materialDays) ? v.materialDays : [];
-  const lines = days.length ? [`取材日期：${days[0]} 至 ${days[days.length - 1]}`] : [];
-  if (Array.isArray(v.materialPeople) && v.materialPeople.length) lines.push(`覆盖人员：${v.materialPeople.join("、")}`);
-  for (const s of Array.isArray(v.sources) ? v.sources : []) lines.push(`来源：${s.url || "未知"} · 版本 ${String(s.hash || "未知").slice(0, 12)} · 获取 ${s.fetchedAt || "未知"}`);
-  for (const w of Array.isArray(v.warnings) ? v.warnings : []) lines.push(`⚠ ${w}`);
-  return lines;
-}
-
 /* ---------------- 日程 ---------------- */
 
-export type ScheduleRow =
-  | { kind: "meeting"; key: string; when: string; title: string; end: string; joinUrl: string; docUrl: string; platform: string; ended: boolean }
-  | { kind: "routine"; key: string; when: string; title: string; written: boolean; skipped: boolean; docUrl: string; ended: boolean };
+export type ScheduleRow = { key: string; when: string; title: string; end: string; joinUrl: string; docUrl: string; platform: string; ended: boolean };
 type Fmt = (iso: string) => string;
 /** 入会链接的平台名（只认得出来的几家；认不出就不写） */
 export function meetingPlatform(url: string): string {
@@ -394,18 +260,13 @@ export function meetingPlatform(url: string): string {
   if (/tencent|wemeet/.test(u)) return "腾讯会议";
   return "";
 }
-/** 今天的切面：今天的会议 + 今天的周期职责（到期要动手的在左栏，调用方先滤掉），按时刻排；已过的标 ended（整行 tertiary）。
+/** 今天的日程：按时刻排；已过的标 ended（整行 tertiary）。
  *  hm：ISO → daemon 时区 HH:MM（time.ts formatTime），safe：外部链接只放行 http(s)，nowHm：此刻 HH:MM（空串 = 不判已过） */
-export function scheduleRows(meetings: readonly MeetingView[], routines: readonly RoutineCard[], hm: Fmt, safe: (u: unknown) => string, nowHm = ""): ScheduleRow[] {
+export function scheduleRows(meetings: readonly MeetingView[], hm: Fmt, safe: (u: unknown) => string, nowHm = ""): ScheduleRow[] {
   const rows: ScheduleRow[] = [];
   for (const m of meetings) {
     const when = hm(m.start), end = hm(m.end), join = safe(m.meetingUrl);
-    rows.push({ kind: "meeting", key: `${when} 0`, when, title: m.title, end, joinUrl: join, docUrl: safe(m.appLink), platform: meetingPlatform(join), ended: !!nowHm && !!(end || when) && (end || when) <= nowHm });
-  }
-  for (const r of routines) {
-    if (!r.isToday) continue;
-    const when = r.time || "";
-    rows.push({ kind: "routine", key: `${when} 1`, when, title: r.name, written: r.status === "written", skipped: r.status === "skipped", docUrl: safe(r.docUrl), ended: r.status === "written" || r.status === "skipped" || (!!nowHm && !!when && when <= nowHm) });
+    rows.push({ key: `${when} 0`, when, title: m.title, end, joinUrl: join, docUrl: safe(m.appLink), platform: meetingPlatform(join), ended: !!nowHm && !!(end || when) && (end || when) <= nowHm });
   }
   return rows.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
 }

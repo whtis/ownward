@@ -15,8 +15,7 @@ struct PendingDecision: Identifiable, Equatable, Sendable {
 /// Shell 级的统一审批中心：全局「等你」的 Decision（GET /api/decisions?state=pending + SSE `decision`）。
 /// - 唯一的「新审批」震动源：pending 新增（轮询或 SSE 都算）震一次；decided / expired 从条上移除；
 /// - 一键批准只给 capsuleQuickApprovable 的（策略判 ask 且非高危），其余进 ApprovalSheet 用 DecisionCardView；
-/// - rememberLimit：Decision 自带（/api/decisions 与 SSE `decision`，2026-11 起）就直接用，SSE 新 pending 到了当场判能否一键批、不补拉；
-///   只有老 daemon 缺这个字段时，才按任务拉一次 /api/dev/messages?tail=0 的 pending[] 补（拿不到 = 不能一键批）。
+/// - rememberLimit 由 Decision 自带（/api/decisions 与 SSE `decision`），缺失时按高危处理（不可一键批）。
 @MainActor @Observable
 final class ApprovalCenter {
     let client: OwnwardClient
@@ -26,17 +25,13 @@ final class ApprovalCenter {
     /// 老 daemon 没有 /api/decisions（404）：停用浮层（今日页 M3 起不再摆审批区，这类 daemon 上审批只能回网页处理）
     private(set) var unsupported = false
     private var seen: Set<String> = []
-    private var perms: [String: PendingPerm] = [:]     // decisionId → 会话 pending[] 那一条
     private var titles: [String: String] = [:]         // taskId → 看板标题
-    private var enriched: Set<String> = []             // 已补过的 decisionId
 
     init(client: OwnwardClient) { self.client = client }
 
     var items: [PendingDecision] {
         decisions.map { d in
-            var perm = perms[d.id] ?? pendingPerm(d, rememberLimit: nil)
-            perm.rememberLimit = effectiveRememberLimit(decision: d.rememberLimit, session: perms[d.id]?.rememberLimit)
-            return PendingDecision(decision: d, perm: perm, title: titles[d.taskId] ?? "")
+            PendingDecision(decision: d, perm: pendingPerm(d, rememberLimit: d.rememberLimit), title: titles[d.taskId] ?? "")
         }
     }
     /// 条上显示的（提交中的先藏起来，失败再放回）
@@ -51,7 +46,6 @@ final class ApprovalCenter {
         decisions = ps.sorted { $0.requestedAt < $1.requestedAt }
         inflight.formIntersection(ids)
         phases = phases.filter { ids.contains($0.key) }
-        enriched.formIntersection(ids)          // 已收敛的不再占着（seen 留着：防同一条迟到的 pending 再震一次）
     }
 
     /// SSE `decision` 一帧：pending 新增 → 加进来并震一次；decided / expired → 移除（不论是不是当前会话的）
@@ -100,20 +94,11 @@ final class ApprovalCenter {
         }
     }
 
-    /// 给还没补过的 Decision 补标题；rememberLimit 只给字段缺失的（老 daemon）按任务拉一次会话元数据（tail=0 不带消息）补
+    /// 给还没补过标题的 Decision 补任务标题
     private func enrich() async {
-        let todo = decisions.filter { !enriched.contains($0.id) }
-        guard !todo.isEmpty else { return }
-        for d in todo where d.rememberLimit != nil || d.kind == "signoff" { enriched.insert(d.id) }
-        for taskId in Set(todo.filter { $0.rememberLimit == nil && $0.kind != "signoff" }.map(\.taskId)) {
-            guard let st = try? await client.devMessages(id: taskId, tail: 0) else { continue }
-            for p in st.pending { if let id = p.decisionId { perms[id] = p } }
-            for d in todo where d.taskId == taskId { enriched.insert(d.id) }
-        }
-        if todo.contains(where: { titles[$0.taskId] == nil }), let w = try? await client.workItems() {
-            for it in w.items where it.kind == "task" { titles[it.id] = it.title }
-            for d in todo where titles[d.taskId] == nil { titles[d.taskId] = "" }
-        }
+        guard decisions.contains(where: { titles[$0.taskId] == nil }), let w = try? await client.workItems() else { return }
+        for it in w.items where it.kind == "task" { titles[it.id] = it.title }
+        for d in decisions where titles[d.taskId] == nil { titles[d.taskId] = "" }
     }
 
     /// 会话页直接完成作答后同步移除（不等下一次轮询/SSE）

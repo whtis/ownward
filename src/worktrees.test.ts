@@ -1,7 +1,7 @@
 // Worktree 清理：状态判定（谁能删）与删除硬闸（越界路径 / 有未提交改动 / 有任务在跑）。
 // worktreeRoot 来自 config，所以子进程要同时接管 OWNWARD_CONFIG_ROOT 和 OWNWARD_DATA_ROOT。
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -147,8 +147,8 @@ describe("worktree cleanup", () => {
     try {
       const outside = mkdtempSync(join(tmpdir(), "ownward-wt-outside-"));
       writeFileSync(join(outside, "precious.txt"), "keep me\n");
-      // worktreeRoot 里放一个指向根外的符号链接：realpath 之后必须被判越界
-      Bun.spawnSync(["ln", "-s", outside, join(f.wtRoot, "wt-link")]);
+      // worktreeRoot 里放一个指向根外的符号链接/目录联接：realpath 之后必须被判越界
+      symlinkSync(outside, join(f.wtRoot, "wt-link"), process.platform === "win32" ? "junction" : "dir");
       const r = await inProcess(f, `
         const out=[];
         for(const name of ["../repo","wt-clean/..","/etc","wt-link",".."]){
@@ -156,7 +156,7 @@ describe("worktree cleanup", () => {
         }
         console.log(JSON.stringify(out));`);
       for (const [, msg] of r) expect(String(msg)).toMatch(/名非法|不在 worktreeRoot 内|目录不存在/);
-      expect(Bun.spawnSync(["test", "-f", join(outside, "precious.txt")]).exitCode).toBe(0);
+      expect(existsSync(join(outside, "precious.txt"))).toBe(true);
       rmSync(outside, { recursive: true, force: true });
     } finally { rmSync(f.base, { recursive: true, force: true }); }
   });

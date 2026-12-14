@@ -3,8 +3,7 @@ import { closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, ren
 import { fsyncSync } from "../fs-durable.ts";
 import { dirname, isAbsolute, join } from "path";
 import { expandCodexHome } from "./provider-home.ts";
-import { inventoryLegacySessions, type SessionInventoryEntry } from "../session-contract.ts";
-import { kernelSessionsFile, legacySessionsFile } from "../storage/layout.ts";
+import { kernelSessionsFile } from "../storage/layout.ts";
 import { defaultCodexModel } from "../session-options.ts";
 
 export type SessionProviderId = "claude" | "codex" | "codebuddy" | "agy" | "pi";
@@ -72,31 +71,8 @@ export interface MigrationConflict {
   reason: string;
 }
 
-export interface SessionMigrationReport {
-  dryRun: boolean;
-  legacyCandidates: number;
-  plannedCreates: number;
-  plannedUpdates: number;
-  plannedMerges: number;
-  plannedWrites: number;
-  fallbackCanonicalIds: number;
-  /** 人已确认不再前推（session-migration-resolutions.json）而跳过的 legacy 身份数 */
-  resolvedSkipped: number;
-  conflicts: MigrationConflict[];
-  invalidFiles: string[];
-  wrote: boolean;
-}
-
 export class SessionRepositoryError extends Error {
   constructor(message: string) {
-    super(message);
-    this.name = "SessionRepositoryError";
-  }
-}
-
-/** 迁移因冲突/坏文件整批拒绝：带上结构化明细，调用方（daemon 日志去重）按指纹判断是不是同一件事。 */
-export class SessionMigrationBlockedError extends SessionRepositoryError {
-  constructor(message: string, readonly conflicts: MigrationConflict[], readonly invalidFiles: string[]) {
     super(message);
     this.name = "SessionRepositoryError";
   }
@@ -234,9 +210,8 @@ function readStoreViewAt(file: string): SessionStoreView {
 }
 
 function mutableView(dataRoot: string): SessionStoreView {
-  const primary = fileFor(dataRoot), legacy = legacySessionsFile(dataRoot);
+  const primary = fileFor(dataRoot);
   if (existsSync(primary)) return readStoreViewAt(primary);
-  if (existsSync(legacy)) return readStoreViewAt(legacy);
   return { store: { schemaVersion: 1, sessions: [] }, diagnostics: [], rawRows: [], isolatedIndexes: new Set() };
 }
 function assertNotIsolated(view: SessionStoreView, id: string): void {
@@ -265,16 +240,10 @@ function readStoreAt(file: string): SessionStore | null {
   }
 }
 
-function readStore(dataRoot: string): SessionStore | null {
-  const primary = fileFor(dataRoot);
-  if (existsSync(primary)) return readStoreAt(primary);
-  return readStoreAt(legacySessionsFile(dataRoot));
-}
-
-export function sessionStoreStatus(dataRoot: string): { primary: boolean; legacyFallback: boolean; archivedOrphans: number } {
-  const primary = existsSync(fileFor(dataRoot)), legacyFallback = !primary && existsSync(legacySessionsFile(dataRoot));
-  const archivedOrphans = (readStore(dataRoot)?.sessions ?? []).filter((session) => session.archive?.state === "orphaned-task-link").length;
-  return { primary, legacyFallback, archivedOrphans };
+export function sessionStoreStatus(dataRoot: string): { primary: boolean; archivedOrphans: number } {
+  const file = fileFor(dataRoot), primary = existsSync(file);
+  const archivedOrphans = (readStoreAt(file)?.sessions ?? []).filter((session) => session.archive?.state === "orphaned-task-link").length;
+  return { primary, archivedOrphans };
 }
 
 function assertMutable(session: SessionRecord): void {
@@ -282,57 +251,6 @@ function assertMutable(session: SessionRecord): void {
   if (session.archive) throw new SessionRepositoryError("SESSION_ARCHIVED_READ_ONLY");
 }
 
-type LegacyTask = { id: string; startedAt?: string };
-
-function readLegacyTasks(dataRoot: string): LegacyTask[] {
-  const file = join(dataRoot, "tasks.json");
-  if (!existsSync(file)) return [];
-  try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    return Array.isArray(raw) ? raw.filter((x) => x && typeof x.id === "string") : [];
-  } catch { return []; } // inventory 会把损坏文件列入 invalidFiles，apply 会整批拒绝。
-}
-
-function projectLegacy(dataRoot: string): { store: SessionStore; report: Pick<SessionMigrationReport, "legacyCandidates" | "plannedMerges" | "fallbackCanonicalIds" | "invalidFiles"> } {
-  const inv = inventoryLegacySessions(dataRoot);
-  const started = new Map(readLegacyTasks(dataRoot).map((t) => [t.id, iso(t.startedAt)]));
-  const groups = new Map<string, SessionInventoryEntry[]>();
-  for (const s of inv.sessions) {
-    const key = s.nativeRef ? `${s.providerId}\0${s.nativeRef}` : `task\0${s.sessionId}`;
-    groups.set(key, [...(groups.get(key) ?? []), s]);
-  }
-  let fallbackCanonicalIds = 0, plannedMerges = 0;
-  const sessions: SessionRecord[] = [];
-  for (const entries of groups.values()) {
-    const ranked = [...entries].sort((a, b) => {
-      const at = started.get(a.sessionId), bt = started.get(b.sessionId);
-      if (at && bt && at !== bt) return bt.localeCompare(at); // 最新 Task 与现有 recent 去重一致。
-      if (at !== bt) return at ? -1 : 1;
-      return a.sessionId.localeCompare(b.sessionId); // 缺 startedAt 或完全并列时，字典序是明确稳定 fallback。
-    });
-    if (!started.get(ranked[0].sessionId)) fallbackCanonicalIds++;
-    if (entries.length > 1) plannedMerges += entries.length - 1;
-    const canonical = ranked[0];
-    const times = entries.map((e) => started.get(e.sessionId)).filter((x): x is string => !!x).sort();
-    const stamp = times.at(-1) ?? "1970-01-01T00:00:00.000Z";
-    sessions.push({
-      id: canonical.sessionId, providerId: canonical.providerId, nativeRef: canonical.nativeRef, previousRefs: [],
-      ...(canonical.providerId === "codex" && canonical.providerHome ? { providerHome: canonical.providerHome } : {}),
-      // 输入权不能聚合：旧 alias 不得把 canonical 的 observing 静默升级成 ownward。
-      cwd: canonical.cwd, control: canonical.control,
-      ...(canonical.access ? { access: canonical.access } : {}), ...(canonical.extraDirs?.length ? { extraDirs: canonical.extraDirs } : {}),
-      taskIds: entries.map((e) => e.sessionId).sort(), recoverable: !!canonical.nativeRef,
-      source: "legacy", createdAt: times[0] ?? stamp, updatedAt: stamp,
-      legacy: { metaFiles: entries.map((e) => e.metaFile).filter((x): x is string => !!x).sort() },
-    });
-  }
-  sessions.sort((a, b) => a.id.localeCompare(b.id));
-  return { store: validateStore({ schemaVersion: 1, sessions }), report: {
-    legacyCandidates: inv.sessions.length, plannedMerges, fallbackCanonicalIds, invalidFiles: inv.invalidFiles,
-  } };
-}
-
-/** 新仓库优先；文件不存在时只读投影 legacy。文件存在但损坏时拒绝降级，避免形成两个真相。 */
 /** 分叉 pending → 已兑现（拿到自己的 ref 或被 /new 清空）。返回是否真的改了 */
 function settleFork(target: SessionRecord): boolean { if (!target.fork?.pending) return false; target.fork = { ...target.fork, pending: false }; return true; }
 
@@ -340,22 +258,14 @@ export class SessionRepository {
   private diagnostics: MigrationConflict[] = [];
   constructor(readonly dataRoot: string) {}
   private snapshot(): SessionStore {
-    // Primary 一旦存在就是唯一读真相。legacy 的 drift/corruption 只能在显式
-    // migrate/reconcile 路径被观测和处理，不得在普通 snapshot 中合并出 phantom Session。
     const primary = fileFor(this.dataRoot);
     if (existsSync(primary)) {
       const view = readStoreViewCached(primary);
       this.diagnostics = view.diagnostics;
       return view.store;
     }
-    const legacy = legacySessionsFile(this.dataRoot);
-    if (existsSync(legacy)) {
-      const view = readStoreViewCached(legacy);
-      this.diagnostics = view.diagnostics;
-      return view.store;
-    }
     this.diagnostics = [];
-    return projectLegacy(this.dataRoot).store;
+    return { schemaVersion: 1, sessions: [] };
   }
   list(): SessionRecord[] { return this.snapshot().sessions.map((s) => structuredClone(s)); }
   /** 单条查找只拷贝命中的那条（快照是缓存里的只读对象） */
@@ -459,10 +369,7 @@ export class SessionRepository {
     return new SessionRepository(this.dataRoot).getByTaskId(input.taskId)!;
   }
 
-  /** legacy 写成功后的同步补写入口。迁移窗口内所有身份事实仍先落旧 meta，再由这里幂等收敛。 */
-  reconcile(): SessionMigrationReport { return migrateLegacySessions(this.dataRoot, { dryRun: false }); }
-
-  /** 延迟 native ref 到达时的通用入口；调用方也可不强耦合，随后 reconcile 会得到同一结果。 */
+  /** 延迟 native ref 到达时的通用入口。 */
   bind(input: { taskId: string; providerId: SessionProviderId; nativeRef: string; providerHome?: string; cwd: string; control?: SessionRecord["control"]; source?: "native" | "adopted" }): SessionRecord {
     if (!input.taskId || !input.nativeRef || (input.providerId==="codex"&&!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.nativeRef)) || !isAbsolute(input.cwd) ||
       (input.providerHome !== undefined && (input.providerId !== "codex" || !input.providerHome))) throw new SessionRepositoryError("bind 参数非法");
@@ -559,11 +466,6 @@ export class SessionRepository {
   }
 }
 
-/** daemon/provider 共用的可重试补写；不吞错，由边界调用方决定记录日志还是终止运维命令。 */
-export function reconcileLegacySessions(dataRoot: string): SessionMigrationReport {
-  return new SessionRepository(dataRoot).reconcile();
-}
-
 function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
 function validOptionText(value: unknown, maxBytes: number): value is string {
   return typeof value === "string" && !!value.trim() && !value.includes("\0") && Buffer.byteLength(value) <= maxBytes;
@@ -605,77 +507,6 @@ export function claimStaleSessionLock(lockPath: string, recoveryPath: string, ex
   } catch {
     return false;
   }
-}
-
-/** opts.skip：人已确认不再前推的 legacy 身份（见 migration-resolve.ts）；opts.onConflict：--explain 用来拿到命中的 repository session。 */
-export interface CopyForwardOptions {
-  skip?: (incoming: SessionRecord) => boolean;
-  onConflict?: (conflict: MigrationConflict, incoming: SessionRecord, hits: SessionRecord[]) => void;
-}
-export function mergeCopyForward(current: SessionStore, projected: SessionStore, opts: CopyForwardOptions = {}): { next: SessionStore; creates: number; updates: number; conflicts: MigrationConflict[]; skipped: number } {
-  const next = structuredClone(current);
-  const conflicts: MigrationConflict[] = [];
-  let creates = 0, updates = 0, skipped = 0;
-  const conflict = (incoming: SessionRecord, reason: string, hits: SessionRecord[]) => {
-    const c = { key: incoming.id, reason };
-    conflicts.push(c);
-    opts.onConflict?.(c, structuredClone(incoming), hits.map((h) => structuredClone(h)));
-  };
-  for (const incoming of projected.sessions) {
-    if (opts.skip?.(incoming)) { skipped++; continue; }
-    const archivedCollision = next.sessions.find((s) => s.archive &&
-      (s.id === incoming.id || s.archive.originalTaskRefs.some((id) => incoming.taskIds.includes(id))));
-    if (archivedCollision) {
-      conflict(incoming, "legacy identity 命中只读归档 Session", [archivedCollision]);
-      continue;
-    }
-    const hits = next.sessions.filter((s) => s.id === incoming.id || s.taskIds.some((id) => incoming.taskIds.includes(id)) ||
-      (!!incoming.nativeRef && s.providerId === incoming.providerId &&
-        (s.nativeRef === incoming.nativeRef || s.previousRefs?.includes(incoming.nativeRef))));
-    if (hits.length > 1) {
-      const taskTarget = hits.find((s) => s.taskIds.some((id) => incoming.taskIds.includes(id)));
-      const nativeTarget = hits.find((s) => s !== taskTarget && incoming.nativeRef && s.providerId === incoming.providerId &&
-        (s.nativeRef === incoming.nativeRef || s.previousRefs?.includes(incoming.nativeRef)));
-      if (!taskTarget || !nativeTarget || taskTarget.providerId !== incoming.providerId) {
-        conflict(incoming, "legacy identity 同时命中多个 repository session", hits); continue;
-      }
-      taskTarget.taskIds = [...new Set([...taskTarget.taskIds, ...nativeTarget.taskIds])].sort();
-      taskTarget.previousRefs = [...new Set([...(taskTarget.previousRefs ?? []), ...(nativeTarget.previousRefs ?? []),
-        ...(taskTarget.nativeRef ? [taskTarget.nativeRef] : [])].filter((r) => r !== incoming.nativeRef))].sort();
-      next.sessions.splice(next.sessions.indexOf(nativeTarget), 1);
-      updates++;
-      hits.splice(0, hits.length, taskTarget);
-    }
-    if (!hits.length) { next.sessions.push(incoming); creates++; continue; }
-    const target = hits[0];
-    const linkedByTask = target.taskIds.some((id) => incoming.taskIds.includes(id));
-    const linkedByNative = !!incoming.nativeRef && target.providerId === incoming.providerId &&
-      (target.nativeRef === incoming.nativeRef || !!target.previousRefs?.includes(incoming.nativeRef));
-    // id 相同但没有 Task/native 关联只是命名碰撞，尤其不能把 nativeRef=null 的坏 legacy 吞进无关 Session。
-    if ((!linkedByTask && !linkedByNative) || target.providerId !== incoming.providerId) {
-      conflict(incoming, "repository 与 legacy 的 provider/nativeRef 冲突", [target]); continue;
-    }
-    const before = structuredClone(target);
-    if (linkedByTask && incoming.nativeRef && target.nativeRef !== incoming.nativeRef) {
-      if (target.nativeRef) target.previousRefs = [...new Set([...(target.previousRefs ?? []), target.nativeRef])].sort();
-      target.previousRefs = (target.previousRefs ?? []).filter((r) => r !== incoming.nativeRef);
-      target.nativeRef = incoming.nativeRef;
-    } else target.nativeRef ||= incoming.nativeRef;
-    if (target.providerId === "codex" && !target.providerHome && incoming.providerHome) target.providerHome = incoming.providerHome;
-    target.recoverable = target.recoverable || incoming.recoverable;
-    target.taskIds = [...new Set([...target.taskIds, ...incoming.taskIds])].sort();
-    target.legacy = { metaFiles: [...new Set([...(target.legacy?.metaFiles ?? []), ...(incoming.legacy?.metaFiles ?? [])])].sort() };
-    // cwd/control 等可变字段以 repository 为真相；copy-forward 只补身份，不静默覆盖。
-    if (!same(before, target)) updates++;
-  }
-  next.sessions.sort((a, b) => a.id.localeCompare(b.id));
-  try { validateStore(next); }
-  catch (e) {
-    conflicts.push({ key: "store", reason: String(e instanceof Error ? e.message : e) });
-    // 临时 merge 视图不可信时，读侧只能退回已通过 schema 校验的持久化快照。
-    return { next: structuredClone(current), creates, updates, conflicts, skipped };
-  }
-  return { next, creates, updates, conflicts, skipped };
 }
 
 function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unknown[] }, expected?: string | null): void {
@@ -730,71 +561,4 @@ function atomicWrite(dataRoot: string, store: { schemaVersion: 1; sessions: unkn
     // recovery 路径带本次随机 token，只清自己的认领产物；从不直接删除正式 lock 来抢锁。
     try { rmSync(recovery); } catch { /* 未进入 recovery 或已放回 */ }
   }
-}
-
-/** copy-forward：从不改 legacy 文件；dry-run 与 apply 使用同一份规划。 */
-export function migrateLegacySessions(dataRoot: string, opts: { dryRun?: boolean; onConflict?: CopyForwardOptions["onConflict"]; extraSkip?: CopyForwardOptions["skip"] } = {}): SessionMigrationReport {
-  const dryRun = opts.dryRun !== false;
-  const projected = projectLegacy(dataRoot);
-  const resolved = readMigrationResolutions(dataRoot);
-  const storeFile = fileFor(dataRoot);
-  const expected = existsSync(storeFile) ? readFileSync(storeFile, "utf8") : null;
-  const sourceFile = existsSync(storeFile) ? storeFile : legacySessionsFile(dataRoot);
-  const view = existsSync(sourceFile) ? readStoreViewAt(sourceFile) : { store: { schemaVersion: 1 as const, sessions: [] }, diagnostics: [], rawRows: [], isolatedIndexes: new Set<number>() };
-  const current = { schemaVersion: 1 as const, sessions: view.store.sessions.filter((session)=>!session.isolated) };
-  const merged = mergeCopyForward(current, projected.store, {
-    skip: (incoming) => resolved.get(incoming.id)?.fingerprint === legacyIdentityFingerprint(incoming) || !!opts.extraSkip?.(incoming),
-    onConflict: opts.onConflict,
-  });
-  const invalidFiles = projected.report.invalidFiles;
-  const conflicts = [...view.diagnostics, ...merged.conflicts];
-  const plannedWrites = merged.creates + merged.updates;
-  const blocking=conflicts.filter((conflict)=>conflict.reason!=="legacy-codex-native-ref-invalid-read-only-skipped");
-  if (!dryRun && (invalidFiles.length || blocking.length)) {
-    const reasons = [...new Set(blocking.map((c) => c.reason))].map((r) => `${r} ×${blocking.filter((c) => c.reason === r).length}`);
-    throw new SessionMigrationBlockedError(`session migration 拒绝部分写入：${invalidFiles.length} invalid, ${blocking.length} conflict (${reasons.join(", ")})；运行 own sessions-migrate --explain 查看`, blocking, invalidFiles);
-  }
-  let wrote = false;
-  if (!dryRun && plannedWrites > 0) { atomicWrite(dataRoot, mutationPayload(view,merged.next), expected); wrote = true; }
-  return { dryRun, legacyCandidates: projected.report.legacyCandidates,
-    plannedCreates: merged.creates, plannedUpdates: merged.updates,
-    plannedMerges: projected.report.plannedMerges, plannedWrites,
-    fallbackCanonicalIds: projected.report.fallbackCanonicalIds,
-    resolvedSkipped: merged.skipped,
-    conflicts, invalidFiles, wrote };
-}
-
-/** 人确认过的冲突处理记录：legacy 文件从不改，所以「这条 legacy 身份不再前推」只能另存一份。
- *  fingerprint 绑定 legacy 身份的内容；legacy 那边再变（新 task 并进来、nativeRef 换了），记录失效、冲突重新冒出来给人看。 */
-export interface MigrationResolution {
-  key: string;
-  action: "skip-legacy";
-  strategy: "keep-newest" | "archive-legacy";
-  fingerprint: string;
-  at: string;
-  keptSessionIds: string[];
-}
-export function sessionMigrationResolutionsFile(dataRoot: string): string { return join(dataRoot, "kernel", "session-migration-resolutions.json"); }
-export function readMigrationResolutions(dataRoot: string): Map<string, MigrationResolution> {
-  const file = sessionMigrationResolutionsFile(dataRoot);
-  if (!existsSync(file)) return new Map();
-  let raw: any;
-  try { raw = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new SessionRepositoryError(`session-migration-resolutions.json 无法读取：${e}`); }
-  if (!raw || raw.schemaVersion !== 1 || !Array.isArray(raw.resolutions)) throw new SessionRepositoryError("session-migration-resolutions.json 必须是 schemaVersion=1");
-  return new Map(raw.resolutions.filter((r: any) => r && typeof r.key === "string" && typeof r.fingerprint === "string" && r.action === "skip-legacy")
-    .map((r: MigrationResolution) => [r.key, r]));
-}
-export function legacyIdentityFingerprint(incoming: Pick<SessionRecord, "id" | "providerId" | "nativeRef" | "taskIds">): string {
-  const body = JSON.stringify([incoming.id, incoming.providerId, incoming.nativeRef, [...incoming.taskIds].sort()]);
-  return new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 16);
-}
-/** resolutions 文件的整份写入（tmp + rename + fsync），只由 migration-resolve 的 --apply 调用。 */
-export function writeMigrationResolutions(dataRoot: string, rows: MigrationResolution[]): void {
-  const file = sessionMigrationResolutionsFile(dataRoot);
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const fd = openSync(tmp, "wx", 0o600);
-  try { writeAllSync(fd, new TextEncoder().encode(JSON.stringify({ schemaVersion: 1, resolutions: [...rows].sort((a, b) => a.key.localeCompare(b.key)) }, null, 2) + "\n")); fsyncSync(fd); }
-  finally { closeSync(fd); }
-  renameSync(tmp, file);
 }

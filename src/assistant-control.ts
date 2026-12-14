@@ -100,12 +100,13 @@ function normalizeToolName(raw: unknown): string {
 function shortenPath(raw: string, vaultRoot?: string): string {
   const p = raw.replace(/\s+/g, " ").trim();
   if (!p) return "";
+  const normP = p.replace(/\\/g, "/");
   if (vaultRoot) {
-    const cleanRoot = vaultRoot.replace(/\/+$/, "");
-    if (cleanRoot && p.startsWith(cleanRoot + "/")) return p.slice(cleanRoot.length + 1).slice(0, 72);
+    const cleanRoot = vaultRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (cleanRoot && normP.startsWith(cleanRoot + "/")) return normP.slice(cleanRoot.length + 1).slice(0, 72);
   }
-  if (p.startsWith("/")) {
-    const parts = p.split("/").filter(Boolean);
+  if (normP.startsWith("/") || /^[A-Za-z]:\//.test(normP)) {
+    const parts = normP.replace(/^[A-Za-z]:\//, "").split("/").filter(Boolean);
     if (parts.length > 3) return parts.slice(-3).join("/").slice(0, 72);
   }
   return p.slice(0, 72);

@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, ut
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  applyNotePref, buildLinkIndex, findBacklinks, intMtimeMs, joinRel, notePrefsView, readNotePrefs, resolveVaultAsset,
+  LIBRARY_TABS, applyNotePref, applyNoteTabs, buildLinkIndex, findBacklinks, intMtimeMs, joinRel,
+  normalizeLibraryTabOrder, notePrefsView, parseLibraryTabOrder, readNotePrefs, resolveVaultAsset,
   compactVaultList, saveVaultNote, scanVault, searchVault, wikiTarget, writeNotePrefs, RECENT_CAP,
 } from "./vault-notes.ts";
 
@@ -55,7 +56,7 @@ describe("compactVaultList（W8-B2：/api/vault/list 的紧凑形状）", () => 
     expect(c.dirs).toEqual(["work/projects/a", ""]);
     expect(c.files.map((f) => f.slice(0, 2))).toEqual([[0, "README"], [0, "NOTES"], [1, "old"]]);
     expect(c.files.every((f) => Number.isInteger(f[2]))).toBe(true);
-    const rebuilt = c.files.map(([d, name]) => `${c.root}/${c.dirs[d] ? `${c.dirs[d]}/` : ""}${name}.md`);
+    const rebuilt = c.files.map(([d, name]) => join(c.root, c.dirs[d], `${name}.md`));
     expect(rebuilt).toEqual(files.map((f) => f.path));
   });
 });
@@ -215,14 +216,14 @@ describe("saveVaultNote", () => {
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     expect(code, err).toBe(0);
     const res = JSON.parse(out.trim().split("\n").at(-1)!);
-    for (const part of [res.file, res.search, res.backlinks, res.saveNew, res.saveLegacy]) {
+    for (const part of [res.file, res.search, res.backlinks, res.saveNew]) {
       expect(part.status).toBe(200);
       expect(part.raw).not.toMatch(/"mtime"\s*:\s*\d+\.\d+/);
     }
+    expect(res.saveLegacy.status).toBe(400);
     expect(Number.isInteger(JSON.parse(res.file.raw).mtime)).toBe(true);
     expect(Number.isInteger(JSON.parse(res.saveNew.raw).mtime)).toBe(true);
-    expect(Number.isInteger(JSON.parse(res.saveLegacy.raw).mtime)).toBe(true);
-    expect(readFileSync(goals, "utf8")).toBe("# goals\nsaved-legacy\n");
+    expect(readFileSync(goals, "utf8")).toBe("# goals\nsaved-new\n");
   });
 
   test("refuses to overwrite a file changed elsewhere, and reports a deleted one", () => {
@@ -255,17 +256,28 @@ describe("note prefs", () => {
     expect(applyNotePref(p, "unpin", "a").pinned).toEqual(["b"]);
   });
 
-  test("round-trips through disk, tolerates corruption, hides notes that no longer exist", () => {
+  test("round-trips through disk, tolerates corruption, hides notes that no longer exist, and preserves custom tab order", () => {
     const file = join(root, "data/notes-prefs.json");
-    expect(readNotePrefs(file)).toEqual({ recent: [], pinned: [] });
-    writeNotePrefs(file, { recent: [{ rel: "a", at: "2026-09-21T00:00:00.000Z" }, { rel: "gone", at: "x" }], pinned: ["a"] });
+    expect(readNotePrefs(file)).toEqual({ recent: [], pinned: [], tabs: ["notes", "shares", "files"] });
+    writeNotePrefs(file, applyNoteTabs({ recent: [{ rel: "a", at: "2026-09-21T00:00:00.000Z" }, { rel: "gone", at: "x" }], pinned: ["a"] }, ["files", "shares", "notes"]));
     const back = readNotePrefs(file);
     expect(back.recent.length).toBe(2);
+    expect(back.tabs).toEqual(["files", "shares", "notes"]);
     put("a.md", "");
     expect(notePrefsView(root, back)).toEqual({
-      ok: true, recent: [{ path: join(root, "a.md"), at: "2026-09-21T00:00:00.000Z" }], pinned: [join(root, "a.md")],
+      ok: true,
+      recent: [{ path: join(root, "a.md"), at: "2026-09-21T00:00:00.000Z" }],
+      pinned: [join(root, "a.md")],
+      tabs: ["files", "shares", "notes"],
     });
+    writeFileSync(file, JSON.stringify({ recent: [], pinned: ["a"], tabs: ["shares", "bogus", "shares"] }));
+    expect(readNotePrefs(file).tabs).toEqual(["shares", "notes", "files"]);
+    expect(normalizeLibraryTabOrder(["files"])).toEqual(["files", "notes", "shares"]);
+    expect(parseLibraryTabOrder(["shares", "files", "notes"])).toEqual(["shares", "files", "notes"]);
+    expect(parseLibraryTabOrder(["shares", "files"])).toBeNull();
+    expect(parseLibraryTabOrder(["shares", "shares", "notes"])).toBeNull();
+    expect(parseLibraryTabOrder(["shares", "files", "unknown"])).toBeNull();
     writeFileSync(file, "{");
-    expect(readNotePrefs(file)).toEqual({ recent: [], pinned: [] });
+    expect(readNotePrefs(file)).toEqual({ recent: [], pinned: [], tabs: [...LIBRARY_TABS] });
   });
 });

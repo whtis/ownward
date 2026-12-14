@@ -1,9 +1,11 @@
 // macOS 后台定时任务采集：launchd（用户/全局 agents + daemons）+ crontab。
 // plist 用 plutil 转 JSON 解析，运行态来自 launchctl list（仅 gui 域可见）。
-import { existsSync, readdirSync, realpathSync } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
-import { log, run, SOURCE_ROOT } from "./util.ts";
+import { isStrictlyWithin } from "./path-within.ts";
+import { runnerPaths } from "./runner/capability.ts";
+import { DATA, log, run, SOURCE_ROOT } from "./util.ts";
 
 export interface ScheduleItem {
   label: string;
@@ -137,7 +139,62 @@ export function scheduleHealth(item: ScheduleItem): ScheduleHealth {
  *  all=true 返回全机任务，仅供「高级诊断 > 未纳管服务」只读查看。 */
 const filterOwn = (items: ScheduleItem[], all: boolean) => (all ? items : items.filter((i) => i.owner === "ownward"));
 
+function listWindowsSupervisedServices(): ScheduleItem[] {
+  const daemonItem: ScheduleItem = {
+    label: "ai.ownward.v4.daemon",
+    scope: "user",
+    schedule: "随 Ownward 桌面宿主常驻守护",
+    program: `${process.execPath} ${join(SOURCE_ROOT, "src", "daemon.ts")}`.slice(0, 200),
+    path: join(SOURCE_ROOT, "src", "daemon.ts"),
+    state: "running",
+    pid: process.pid,
+    editable: false,
+    owner: "ownward",
+    group: "core",
+    role: "主守护",
+    purpose: "事件处理与工作台",
+  };
+  daemonItem.health = scheduleHealth(daemonItem);
+
+  let runnerPid: number | undefined;
+  try {
+    const ownerFile = join(runnerPaths(DATA).dir, ".instance-lock", "owner.json");
+    if (existsSync(ownerFile)) {
+      const parsed = JSON.parse(readFileSync(ownerFile, "utf8"));
+      if (Number.isSafeInteger(parsed?.pid) && parsed.pid > 0) {
+        try {
+          process.kill(parsed.pid, 0);
+          runnerPid = parsed.pid;
+        } catch (err: any) {
+          if (err?.code === "EPERM") runnerPid = parsed.pid;
+        }
+      }
+    }
+  } catch {}
+
+  const runnerItem: ScheduleItem = {
+    label: "ai.ownward.v4.runner",
+    scope: "user",
+    schedule: "随 Ownward 桌面宿主常驻守护",
+    program: `${process.execPath} ${join(SOURCE_ROOT, "src", "runner", "entry.ts")}`.slice(0, 200),
+    path: join(SOURCE_ROOT, "src", "runner", "entry.ts"),
+    state: runnerPid ? "running" : "unloaded",
+    ...(runnerPid ? { pid: runnerPid } : {}),
+    editable: false,
+    owner: "ownward",
+    group: "core",
+    role: "任务执行器",
+    purpose: "运行 agent 会话",
+  };
+  runnerItem.health = scheduleHealth(runnerItem);
+  return [daemonItem, runnerItem];
+}
+
 export async function listSchedules(includeSystem = false, all = false): Promise<ScheduleItem[]> {
+  if (process.platform !== "darwin") {
+    const items = listWindowsSupervisedServices();
+    return filterOwn(items, all);
+  }
   if (cache && Date.now() - cache.at < 60_000 && !includeSystem) return filterOwn(cache.items, all);
 
   // 运行态：label → {pid, lastExit}（gui 域，daemons 看不到属预期）
@@ -224,11 +281,14 @@ export function assertUserAgent(path: string, baseDir = join(homedir(), "Library
   let resolved: string, base: string;
   try { resolved = realpathSync(resolve(path)); } catch { throw new Error("plist 路径不存在或不可访问"); }
   try { base = realpathSync(baseDir); } catch { base = baseDir; }
-  if (!resolved.startsWith(base + "/")) throw new Error("只允许操作 ~/Library/LaunchAgents 下的任务");
+  if (!isStrictlyWithin(base, resolved)) throw new Error("只允许操作 ~/Library/LaunchAgents 下的任务");
 }
 
 export async function runScheduleNow(label: string): Promise<void> {
   assertScheduleNotProtected(label);
+  if (process.platform !== "darwin") {
+    throw new Error("当前平台系统服务由 Ownward 桌面宿主托管；业务定时任务请在「今日 → 定时排期（Shift）」中运行");
+  }
   const r = await run(["launchctl", "kickstart", "-k", `gui/${UID}/${label}`], { timeoutMs: 15_000 });
   if (r.code !== 0) throw new Error(`kickstart 失败: ${r.stderr.slice(0, 150)}`);
   clearSchedulesCache();
@@ -236,6 +296,9 @@ export async function runScheduleNow(label: string): Promise<void> {
 
 export async function toggleSchedule(label: string, path: string, enable: boolean): Promise<void> {
   assertScheduleNotProtected(label);
+  if (process.platform !== "darwin") {
+    throw new Error("当前平台系统服务由 Ownward 桌面宿主托管；业务定时任务请在「今日 → 定时排期（Shift）」中启停");
+  }
   // 只在 enable 分支校验 path：bootstrap 会加载它（任意 plist=任意命令执行）；
   // disable 只按 label 操作不碰文件——plist 已被手动删除的任务也要能停用
   if (enable) {
@@ -262,6 +325,9 @@ export interface ScheduleSpec {
 /** 改调度：PlistBuddy 重写 StartInterval / StartCalendarInterval，然后重载 */
 export async function updateSchedule(label: string, path: string, spec: ScheduleSpec): Promise<void> {
   assertScheduleNotProtected(label);
+  if (process.platform !== "darwin") {
+    throw new Error("当前平台系统服务由 Ownward 桌面宿主托管；业务定时任务请在「今日 → 定时排期（Shift）」中修改");
+  }
   assertUserAgent(path);
   const pb = "/usr/libexec/PlistBuddy";
   const cmds: string[] = ["Delete :StartInterval", "Delete :StartCalendarInterval"];

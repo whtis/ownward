@@ -2,16 +2,9 @@
 // 同一会话只一张、家族非代表条不画、perm: 行动项不画；点「允许一次」只打 POST /api/decisions/:id；分区头「批量」→ 全选 → 推迟到明天 打 ids；
 // 待你审的草稿按 routine 归并、周目标卡；右栏 日程 / 项目 / 今天已收口；⌘K 面板输入「设置」筛出页面项、Enter 跳到那一节。
 // 往 globalThis 装整套 DOM：verify.sh 里在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=today" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
 // 钉死「现在」在当天正午：夹具里的站会（now − 3h）/ 周会（now + 1h）要落在同一天里，不然 bun test 的 UTC 0–3 点之间站会绕到前一天、
 // 日程按 HH:mm 排就反了（2026-11-04 两次偶发红）。组件读的也是 Date.now，所以一起钉
 const realNow = Date.now;
@@ -41,19 +34,12 @@ const reply = (url: string): [number, unknown] => {
   if (p === "/api/work/items") return [200, { items: ITEMS, columns: { "needs-you": 3, running: 1, done: 1 }, generatedAt: "" }];
   if (p === "/api/decisions") return [200, DECISIONS];
   if (p.startsWith("/api/decisions/")) return [200, { ok: true, msg: "已允许", decision: { ...DECISIONS[0], state: "decided", outcome: { by: "human", choice: "allow", at: now, via: "web" } } }];
-  if (p === "/api/routines") return [200, [
-    { id: "daily", name: "日报", time: "18:00", date: "2026-11-04", isToday: true, overdue: false, nextLabel: "", daysUntil: 0, status: "draft", hasDraft: true, stale: false, docUrl: "https://doc.example/d" },
-    { id: "daily", name: "日报", time: "18:00", date: "2026-11-03", isToday: false, overdue: true, nextLabel: "", daysUntil: -1, status: "draft", hasDraft: true, stale: false },
-    { id: "weekly", name: "周报", time: "17:00", date: "2026-11-06", isToday: false, overdue: false, nextLabel: "周五", daysUntil: 2, status: "upcoming", hasDraft: false, stale: false },
-  ]];
   if (p === "/api/calendar/today") return [200, [
     { id: "m0", title: "每日站会", start: new Date(nowMs - 3 * 3_600_000).toISOString(), end: new Date(nowMs - 2.75 * 3_600_000).toISOString(), organizer: "", meetingUrl: "https://vc.feishu.cn/j/0", appLink: "" },
     { id: "m1", title: "周会", start: new Date(nowMs + 3_600_000).toISOString(), end: new Date(nowMs + 2 * 3_600_000).toISOString(), organizer: "", meetingUrl: "https://meet.example/1", appLink: "" },
   ]];
   if (p === "/api/actions/state") return [200, { ok: true, msg: "已处理 3 条" }];
   if (p === "/api/roles/stewards") return [200, { ok: true, stewards: [{ id: "ownward", name: "ownward", icon: "", type: "project", presence: "attention", summary: "", runningTaskCount: 0, openActionCount: 0, gitDirty: true, changes: 3 }, { id: "q", name: "quiet", icon: "", type: "project", presence: "normal", summary: "", runningTaskCount: 0, openActionCount: 0 }] }];
-  if (p === "/api/shelf") return [200, [{ id: "s1", category: "risk", title: "生产上有任务结束后会话不结束、持续耗额度", detail: "11-03 两次；都发生在 /compact 之后。", createdAt: now, expiresAt: new Date(nowMs + 70 * 3_600_000).toISOString(), actionSuggestion: { kind: "task", label: "只读排查", prompt: "x" } }]];
-  if (p === "/api/proactive") return [200, { enabled: false, rules: [] }];
   if (p === "/api/shifts") return [200, {
     ok: true,
     shifts: [
@@ -127,24 +113,14 @@ const reply = (url: string): [number, unknown] => {
   if (p === "/api/search" || p === "/api/vault/search") return [200, { ok: true, hits: [] }];
   return [200, []];
 };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    const [status, body] = reply(String(url));
-    return new Response(JSON.stringify(body), { status });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=today",
+  fetch: ({ url }) => {
+    const [status, body] = reply(url);
+    return jsonRes(body, status);
+  },
+  teardown: () => { Date.now = realNow; },
 });
-afterAll(() => {
-  Date.now = realNow; for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const btn = (root: Element, text: string, scope = "") => [...root.querySelectorAll(`${scope} button`)].find((b) => b.textContent?.trim() === text) as HTMLElement | undefined;
 // 动作行：Decision 卡的三个键包在 DecisionKeys 的 .nx-keys 里（和请求坞同一个组件），所以多收一层
 const acts = (card: Element) => [...card.querySelectorAll(".nx-td-acts > button, .nx-td-acts > a, .nx-td-acts > .nx-keys > button")].map((b) => b.textContent?.trim());
@@ -155,12 +131,12 @@ test("今日总览与工作/定时排期去重：主栏只画个人行动项，�
   const { needsSummary } = await import("./model.ts");
   const root = await mount(h(TodayPage, {}));
   await act(async () => { await sleep(80); });
-  // 独立今日总览：只画非工作类个人行动项（拍板 / lark / gh），不和工作页重复画 Decision / 可发布卡
+  // 独立今日总览：只画非工作类个人行动项，不和工作页重复画 Decision / 可发布卡
   const todayCards = [...root.querySelectorAll("#nx-td-needs .nx-td-card")];
-  expect(todayCards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["vet", "action", "action"]);
+  expect(todayCards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["action", "action", "action"]);
   expect(root.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("3");
   expect(todayCards[0].querySelector(".nx-td-ti")?.textContent).toBe("方案论证待拍板: 测试要不要走真实链路");
-  expect(acts(todayCards[0])).toEqual(["看推演并拍板", "推迟到明天"]);
+  expect(acts(todayCards[0])).toEqual(["完成", "推迟到明天", "忽略"]);
   expect(todayCards[0].querySelector(".nx-td-g")?.getAttribute("data-glyph")).toBe("diamond");
   expect(todayCards[1].querySelector(".nx-td-why")?.textContent).toContain("私聊最后一条来自对方：周五能交吗 · lark");
   expect(acts(todayCards[1])).toEqual(["完成", "推迟到明天", "忽略"]);
@@ -179,7 +155,7 @@ test("今日总览与工作/定时排期去重：主栏只画个人行动项，�
   const full = needsSummary(ITEMS as any, DECISIONS as any, ACTIONS as any, Date.now());
   const fullRoot = await mount(h(NeedsYou, { summary: full, loading: false, error: false, boardError: "" }));
   const cards = [...fullRoot.querySelectorAll("#nx-td-needs .nx-td-card")];
-  expect(cards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["decision", "item", "vet", "action", "action"]);
+  expect(cards.map((c) => (c as HTMLElement).dataset.kind)).toEqual(["decision", "item", "action", "action", "action"]);
   expect(fullRoot.querySelector("#nx-td-needs-t .nx-td-h2-n")?.textContent).toBe("5");
   expect(cards[0].querySelector(".nx-td-ti")?.textContent).toBe("ownward Owner 想运行 bun test workbench.test.ts");
   expect(cards[0].querySelector(".nx-td-why")?.textContent).toMatch(/^修派发弹窗最近目录排序，按最近打开时间排 · 第 2 轮 · 低风险，不出 worktree · 等了 /);

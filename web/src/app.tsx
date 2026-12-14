@@ -4,18 +4,19 @@
 // - 手机（≤ 640）：底栏三项 + 右下 48px 新建浮钮 + 右上「⋯」菜单。
 import { pendingDecisions } from "./state/decisions.ts";
 import { effect } from "@preact/signals";
-import type { JSX } from "preact";
+import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { postResult } from "./api.ts";
-import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
+import { backPlace, closeCalendarDetail, closeRoleHistory, goBack, navigate, preferredLibTab, route, TODAY_CALENDAR, whence, type Tab } from "./router.ts";
 import { daemonState, live, loadError } from "./state.ts";
 import { assistantName, DEFAULT_ASSISTANT_NAME, setAssistantName } from "./state/assistant-name.ts";
 import { visibleWorkItems } from "./state/labs.ts";
 import { t } from "./i18n.ts";
-import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, setSidebarScope, sidebarArchiveOpen, sidebarScope, toggleGroupMode, toggleList, togglePeek, v4ShellActive, workItems } from "./state/work.ts";
+import { closePeek, listOpen, mattersOpen, peekItem, setMattersOpen, setSidebarScope, sidebarArchiveOpen, sidebarScope, toggleGroupMode, toggleList, togglePeek, workItems } from "./state/work.ts";
+import type { SidebarMattersProps } from "./work/SidebarMatters.tsx";
 import { isRep, needsYouCount, type WorkItemX } from "./work/needs-you.ts";
 import { toast, toastNow } from "./state/toast.ts";
-import { textDialog } from "./work/text-state.ts";
+import { localFileModal, textDialog } from "./work/text-state.ts";
 import { MoreMenu } from "./MoreMenu.tsx";
 import { closePicker, openPicker, pickerOpen } from "./new/picker-state.ts";
 import { paneKind } from "./new/route-kinds.ts";
@@ -31,8 +32,10 @@ import { bindViewport, isPhone } from "./viewport.ts";
 import { bindShortcuts, shortcutsOpen } from "./shortcuts.ts";
 import { closeDrawer, panelOpen } from "./state/drawer.ts";
 import { effectivePaneWidth, railCollapsed, setRailCollapsed, toggleRailCollapsed } from "./state/panes.ts";
+import { hideSidePane, registerSidePaneBeforeOpen, sidePaneCount, sidePaneOpen, toggleSidePane } from "./side-pane/signals.ts";
+import type { SidePaneHostProps } from "./side-pane/SidePane.tsx";
 import type { SplitHandleProps } from "./layout/SplitHandle.tsx";
-import { desktopBridge, isRemoteDesktopClient, openDesktopConnectionSettings } from "./desktop-bridge.ts";
+import { desktopBridge, isRemoteDesktopClient, modKey, openDesktopConnectionSettings } from "./desktop-bridge.ts";
 import { pinnedViews, refreshPinnedViews, viewIconPath } from "./state/pinned-views.ts";
 
 const ActiveEnginePill = lazyPage<{ slim?: boolean }>(() => import("./ActiveEnginePill.tsx").then((m) => m.ActiveEnginePill), { quiet: true });
@@ -41,10 +44,11 @@ const UpdatePill = lazyPage<{ slim?: boolean }>(() => import("./UpdatePill.tsx")
 const ImportProgress = lazyPage(() => import("./onboarding/ImportProgress.tsx").then((m) => m.ImportProgress), { quiet: true });
 const TextDialog = lazyPage(() => import("./work/TextDialog.tsx").then((m) => m.TextDialog), { quiet: true });
 const RailSplitHandle = lazyPage<SplitHandleProps>(() => import("./layout/SplitHandle.tsx").then((m) => m.SplitHandle), { quiet: true });
+const SidePaneHost = lazyPage<SidePaneHostProps>(() => import("./side-pane/SidePane.tsx").then((m) => m.SidePaneHost), { quiet: true });
 
-const WorkPage = lazyPage(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
-const SidebarMatters = lazyPage<{ onNavigate?: () => void }>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
-effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work") SidebarMatters.preload(); });
+const WorkPage = lazyPage<{ desktopSidebar: boolean }>(() => import("./work/WorkPage.tsx").then((m) => m.WorkPage));
+const SidebarMatters = lazyPage<SidebarMattersProps>(() => import("./work/SidebarMatters.tsx").then((m) => m.SidebarMatters), { inline: true });
+effect(() => { if (pickerOpen.value) WorkPage.preload(); if (route.value.tab === "work" && !isPhone()) SidebarMatters.preload(); });
 const RolesPage = lazyPage(() => import("./role-workspace/RolesPage.tsx").then((m) => m.RolesPage));
 const LibraryPage = lazyPage(() => import("./library/LibraryPage.tsx").then((m) => m.LibraryPage));
 
@@ -60,14 +64,16 @@ function prefetchNeighbors(tab: Tab) {
 const NewPicker = lazyPage(() => import("./new/NewPicker.tsx").then((m) => m.NewPicker), { quiet: true, dialog: closePicker });
 const ShortcutsDialog = lazyPage(() => import("./ShortcutsDialog.tsx").then((m) => m.ShortcutsDialog), { quiet: true, dialog: () => { shortcutsOpen.value = false; } });
 
+const NavIc = ({ children }: { children: ComponentChildren }) => <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{children}</svg>;
+const CHAT_IC = <path d="M4 4.5h12v8.8H8.4L4 16.5z" />;
 const ICON: Record<Tab | "chat", JSX.Element> = {
-  work: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
+  work: CHAT_IC,
   today: <><rect x="3.2" y="4.2" width="13.6" height="12.6" rx="2.2" /><path d="M3.2 8.2h13.6M7 2.8v2.6M13 2.8v2.6" /></>,
   roles: <><circle cx="8" cy="6.4" r="2.6" /><path d="M2.8 16v-1.2a5.2 4.1 0 0 1 10.4 0V16m.2-11.8a2.5 2.5 0 0 1 0 4.8m1.8 2a3.8 3.8 0 0 1 2 3.3V16" /></>,
   notes: <><path d="M4.2 4.5a2 2 0 0 1 2-1.7h4.2v13.4H6.2a2 2 0 0 0-2 1.6z" /><path d="M15.8 4.5a2 2 0 0 0-2-1.7h-3.4v13.4h3.4a2 2 0 0 1 2 1.6z" /></>,
   plugins: <><rect x="3.2" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="11" y="3.2" width="5.8" height="5.8" rx="1.4" /><rect x="3.2" y="11" width="5.8" height="5.8" rx="1.4" /><path d="M13.9 11.2v5.4M11.2 13.9h5.4" /></>,
   settings: <><circle cx="10" cy="10" r="2.5" /><path d="M10 2.8v2.3M10 14.9v2.3M2.8 10h2.3M14.9 10h2.3M5 5l1.6 1.6M13.4 13.4 15 15M5 15l1.6-1.6M13.4 6.6 15 5" /></>,
-  chat: <path d="M4 4.5h12v8.8H8.4L4 16.5z" />,
+  chat: CHAT_IC,
 };
 
 const LABEL: Record<Tab, string> = {
@@ -77,14 +83,13 @@ const SHORT_LABEL: Record<Tab, string> = {
   work: "对话", today: "今日", roles: "角色", notes: "资料库", plugins: "插件", settings: "设置",
 };
 const PRIMARY_TABS: readonly Tab[] = ["work", "today", "roles", "notes", "plugins"];
-const WIDE_NAV_TABS: readonly Tab[] = ["today", "roles", "notes", "plugins"];
+const WIDE_NAV_TABS = PRIMARY_TABS.slice(1);
 const KEY_HINT: Record<Tab, string> = { work: "1", today: "2", roles: "3", notes: "4", plugins: "5", settings: "6" };
 
 const needsYou = () => needsYouCount(visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined), pendingDecisions.value);
-const deskActiveCount = () => {
-  const list = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined);
-  return list.filter((it) => it.kind !== "pr" && (!it.automated || it.column === "needs-you") && isRep(it) && (!it.collaboration || it.collaboration.rootTaskId === it.id)).length;
-};
+const deskActiveCount = () =>
+  workItems.value?.deskActiveCount
+  ?? visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => it.kind !== "pr" && (!it.automated || it.column === "needs-you") && isRep(it) && (!it.collaboration || it.collaboration.rootTaskId === it.id)).length;
 
 function goTab(tab: Tab, after?: () => void) {
   after?.();
@@ -99,6 +104,10 @@ function goTab(tab: Tab, after?: () => void) {
   }
   else if (tab === "today") navigate({ tab: "today", todayView: null });
   else if (tab === "roles") navigate({ tab: "roles", item: null });
+  else if (tab === "notes") {
+    (globalThis as { __owBareLib?: boolean }).__owBareLib = true;
+    navigate({ tab, libraryTab: preferredLibTab(), shareId: null, path: null });
+  }
   else if (tab === "plugins") navigate({ tab: "plugins", item: null });
   else navigate({ tab });
 }
@@ -143,20 +152,20 @@ function BrandBar({ onClose, onCollapse }: { onClose?: () => void; onCollapse?: 
         )}
       </div>
       <div class="nx-sb-brand-acts">
-        <button type="button" class="nx-sb-icbtn" title={t("搜索与命令（⌘K）")} aria-label={t("搜索")} onClick={() => { onClose?.(); paletteOpen.value = true; }}>
-          <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></svg>
+        <button type="button" class="nx-sb-icbtn" title={t("搜索与命令（{0}）", modKey("K"))} aria-label={t("搜索")} onClick={() => { onClose?.(); paletteOpen.value = true; }}>
+          <NavIc><circle cx="8.8" cy="8.8" r="5.2" /><path d="m13 13 3.8 3.8" /></NavIc>
         </button>
         <button type="button" class="nx-sb-icbtn nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={() => { onClose?.(); openPicker(); }}>
-          <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4.2v11.6M4.2 10h11.6" /></svg>
+          <NavIc><path d="M10 4.2v11.6M4.2 10h11.6" /></NavIc>
         </button>
         {onCollapse && (
-          <button type="button" class="nx-sb-icbtn" data-act="collapse-rail" title={t("收起侧栏（⌘1）")} aria-label={t("收起侧栏")} onClick={onCollapse}>
-            <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></svg>
+          <button type="button" class="nx-sb-icbtn" data-act="collapse-rail" title={t("收起侧栏（{0}）", modKey("1"))} aria-label={t("收起侧栏")} onClick={onCollapse}>
+            <NavIc><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M8 4v12" /></NavIc>
           </button>
         )}
         {onClose && (
           <button type="button" class="nx-sb-icbtn" title={t("收起导航")} aria-label={t("收起导航")} onClick={onClose}>
-            <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 5-5 5 5 5" /></svg>
+            <NavIc><path d="m12.5 5-5 5 5 5" /></NavIc>
           </button>
         )}
       </div>
@@ -168,7 +177,6 @@ function ButlerNavRow({ onNavigate }: { onNavigate?: () => void }) {
   const r = route.value;
   const on = r.tab === "work" && (r.item === "assistant" || !r.item);
   const name = assistantName();
-  const custom = name && name !== DEFAULT_ASSISTANT_NAME;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -252,21 +260,10 @@ function WideNavRow({ tab, onNavigate }: { tab: Tab; onNavigate?: () => void }) 
   const r = route.value;
   const on = r.tab === tab && !(tab === "plugins" && r.item && pinnedViews.value.some((v) => v.id === r.item));
   // 宽栏下方已直接常驻展开「需要你」工作区；「今日」不再错挂工作待办计数
-  const badge = 0;
   return (
     <button type="button" class="nx-nav-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={`${t(LABEL[tab])} (${KEY_HINT[tab]})`} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab, onNavigate)}>
-      <span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg><span class="nx-nav-label">{t(LABEL[tab])}</span></span>
-      {badge > 0 && <span class="nx-rail-badge" aria-label={t("{0} 件需要你", badge)}>{badge}</span>}
+      <span class="nx-nav-l"><NavIc>{ICON[tab]}</NavIc><span class="nx-nav-label">{t(LABEL[tab])}</span></span>
     </button>
-  );
-}
-
-/** V4 事项列表容器：内部二级分组与历史合并按需 chunk 加载，守住首屏 main.js 预算 */
-function SidebarMattersSlot({ onNavigate }: { onNavigate?: () => void }) {
-  return (
-    <div class="nx-sb-matters-wrap" data-work-sidebar data-nav-list>
-      <SidebarMatters onNavigate={onNavigate} />
-    </div>
   );
 }
 
@@ -291,7 +288,7 @@ function LiveDot({ slim = false }: { slim?: boolean }) {
   );
 }
 
-function WideSidebar({ floating = false, onClose, onCollapse }: { floating?: boolean; onClose?: () => void; onCollapse?: () => void }) {
+function WideSidebar({ floating = false, onClose, onCollapse, scrollTopRef }: { scrollTopRef?: SidebarMattersProps["scrollTopRef"]; floating?: boolean; onClose?: () => void; onCollapse?: () => void }) {
   return (
     <nav class={floating ? "nx-rail nx-sidebar nx-sidebar-float" : "nx-rail nx-sidebar"} aria-label={t("主导航")} data-overlay={floating ? "true" : undefined}>
       <BrandBar onClose={onClose} onCollapse={onCollapse} />
@@ -299,12 +296,14 @@ function WideSidebar({ floating = false, onClose, onCollapse }: { floating?: boo
         {WIDE_NAV_TABS.map((item) => <WideNavRow key={item} tab={item} onNavigate={onClose} />)}
         {pinnedViews.value.map((v) => {
           const on = route.value.tab === "plugins" && route.value.item === v.id;
-          return <button key={v.id} type="button" class="nx-nav-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => { onClose?.(); navigate({ tab: "plugins", item: v.id }); }}><span class="nx-nav-l"><svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d={viewIconPath(v.icon)} /></svg><span class="nx-nav-label">{t(v.name)}</span></span></button>;
+          return <button key={v.id} type="button" class="nx-nav-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => { onClose?.(); navigate({ tab: "plugins", item: v.id }); }}><span class="nx-nav-l"><NavIc><path d={viewIconPath(v.icon)} /></NavIc><span class="nx-nav-label">{t(v.name)}</span></span></button>;
         })}
       </div>
       <ButlerNavRow onNavigate={onClose} />
       <ImportProgress />
-      <SidebarMattersSlot onNavigate={onClose} />
+      <div class="nx-sb-matters-wrap" data-work-sidebar data-nav-list>
+        <SidebarMatters onNavigate={onClose} scrollTopRef={scrollTopRef} />
+      </div>
       <div class="nx-sb-foot">
         <UpdatePill />
         <div class="nx-sb-btm">
@@ -330,7 +329,7 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
     const tabBadge = tab === "work" ? badge : 0;
     return (
       <button key={tab} type="button" class="nx-slim-item" data-nav-key={tab} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={fullTitle} aria-keyshortcuts={KEY_HINT[tab]} onClick={() => goTab(tab)}>
-        <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[tab]}</svg>
+        <NavIc>{ICON[tab]}</NavIc>
         <span>{lbl.slice(0, 8)}</span>
         {tabBadge > 0 && <span class="nx-slim-badge" aria-label={t("{0} 件需要你", tabBadge)}>{tabBadge}</span>}
       </button>
@@ -350,14 +349,14 @@ function SlimRail({ onExpand, expandTitle }: { onExpand: () => void; expandTitle
           const on = r.tab === "plugins" && r.item === v.id;
           return (
             <button key={`pin:${v.id}`} type="button" class="nx-slim-item" data-nav-key={`pin:${v.id}`} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} title={t(v.name)} onClick={() => navigate({ tab: "plugins", item: v.id })}>
-              <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d={viewIconPath(v.icon)} /></svg>
+              <NavIc><path d={viewIconPath(v.icon)} /></NavIc>
               <span>{t(v.shortName || v.name).slice(0, 6)}</span>
             </button>
           );
         })}
       </div>
       <button type="button" class="nx-slim-item nx-new-btn" title={t("新建（N）")} aria-label={t("新建")} aria-keyshortcuts="N" aria-haspopup="dialog" onClick={openPicker}>
-        <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" /></svg><span>{t("新建")}</span>
+        <NavIc><path d="M10 4v12M4 10h12" /></NavIc><span>{t("新建")}</span>
       </button>
       <ActiveEnginePill slim />
       <UpdatePill slim />
@@ -375,7 +374,7 @@ function MobileBar() {
   const onWork = r.tab === "work" && !onChat;
   const item = (key: Tab | "chat", on: boolean, label: string, go: () => void, badge = 0) => (
     <button type="button" class="nx-bar-item" data-nav-key={key} data-on={on ? "true" : undefined} aria-current={on ? "page" : undefined} onClick={go}>
-      <svg class="nx-nav-ic" viewBox="0 0 20 20" aria-hidden="true">{ICON[key]}</svg><span>{t(label)}</span>
+      <NavIc>{ICON[key]}</NavIc><span>{t(label)}</span>
       {badge > 0 && <span class="nx-rail-badge" aria-label={t("{0} 件需要你", badge)}>{badge}</span>}
     </button>
   );
@@ -400,6 +399,8 @@ function MobileMore() {
 
 function Fab() {
   const r = route.value;
+  // 手机文件列表右侧整列都是下载按钮，避免新建浮钮遮住原件操作。
+  if (r.tab === "notes" && r.libraryTab === "files") return null;
   if (r.tab === "work" && r.item) return null;
   return (
     <button type="button" class="nx-fab" aria-label={t("新建")} aria-haspopup="dialog" onClick={openPicker}>
@@ -427,10 +428,15 @@ export function App() {
   const [railSnap, setRailSnap] = useState(false);
   const [winW, setWinW] = useState(() => (typeof window !== "undefined" && window.innerWidth) || 1440);
   const shellRef = useRef<HTMLDivElement>(null);
+  const railScrollTop = useRef(0);
+  const stageBodyRef = useRef<HTMLDivElement>(null);
   const railOpenRef = useRef(false);
   railOpenRef.current = railDrawer;
   useEffect(() => {
-    v4ShellActive.value = true;
+    registerSidePaneBeforeOpen(() => {
+      if (mattersOpen.value) setMattersOpen(false);
+      if (panelOpen.value) closeDrawer();
+    });
     paletteHooks.openNew = openPicker; bindPaletteHotkey(); startNotify();
     bindA11y(); bindViewport();
     const syncWin = () => setWinW(window.innerWidth || 1440);
@@ -448,8 +454,9 @@ export function App() {
         if (route.value.tab === "work") { toggleRailCollapsed(); return; }
         SidebarMatters.preload(); setRailDrawer((v) => !v);
       },
+      toggleSidePane: () => toggleSidePane(),
     });
-    return () => { v4ShellActive.value = false; removeEventListener("resize", syncWin); };
+    return () => { registerSidePaneBeforeOpen(null); removeEventListener("resize", syncWin); };
   }, []);
   useEffect(() => { setRailDrawer(false); }, [route.value.tab, route.value.item]);
   useEffect(() => {
@@ -461,16 +468,23 @@ export function App() {
   useEffect(() => { if (route.value.tab !== "work") firstScreenDone(); prefetchNeighbors(route.value.tab); }, [route.value.tab]);
 
   const tab = route.value.tab;
+  const phone = isPhone();
+  // 跨过手机断点时，不能把已卸载侧栏的遮罩留在新布局上。
+  useEffect(() => {
+    if (phone) setRailDrawer(false);
+    else listOpen.value = false;
+  }, [phone]);
   const wideTab = tab === "work";
   const wideMode = wideTab && !railCollapsed.value;
   const railW = effectivePaneWidth("rail", winW);
 
   return (
-    <div ref={shellRef} class="nx-shell" style={`--nx-rail-w:${railW}px`} data-rail={wideMode ? "wide" : "slim"} data-rail-snap={railSnap ? "true" : undefined}>
+    <div ref={shellRef} class="nx-shell" style={`--nx-rail-w:${railW}px`} data-live={live.value.ok ? "connected" : "disconnected"}
+      data-rail={wideMode ? "wide" : "slim"} data-rail-snap={railSnap ? "true" : undefined}>
       <NewShortcut />
-      {wideMode ? (
+      {!phone && (wideMode ? (
         <>
-          <WideSidebar onCollapse={() => setRailCollapsed(true)} />
+          <WideSidebar scrollTopRef={railScrollTop} onCollapse={() => setRailCollapsed(true)} />
           <RailSplitHandle
             pane="rail"
             side="left"
@@ -486,14 +500,14 @@ export function App() {
         </>
       ) : (
         <SlimRail
-          expandTitle={wideTab ? t("展开侧栏（⌘1）") : t("展开完整导航")}
+          expandTitle={wideTab ? t("展开侧栏（{0}）", modKey("1")) : undefined}
           onExpand={() => {
             if (wideTab) { setRailCollapsed(false); return; }
             SidebarMatters.preload(); setRailDrawer(true);
           }}
         />
-      )}
-      {!wideTab && railDrawer && (
+      ))}
+      {!phone && !wideTab && railDrawer && (
         <>
           <button type="button" class="nx-rail-backdrop" aria-label={t("关闭导航")} onClick={() => setRailDrawer(false)} />
           <WideSidebar floating onClose={() => setRailDrawer(false)} />
@@ -501,7 +515,12 @@ export function App() {
       )}
       <div class="nx-stage">
         {tab === "work" && <ImportProgress />}
-        {tab === "work" ? <WorkPage /> : tab === "roles" ? <RolesPage /> : tab === "notes" ? <LibraryPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
+        <div ref={stageBodyRef} class="nx-stage-body">
+          <div class="nx-stage-main">
+            {tab === "work" ? <WorkPage desktopSidebar={!phone} /> : tab === "roles" ? <RolesPage /> : tab === "notes" ? <LibraryPage /> : W3_PAGES[tab] ? <LazyPage name={W3_PAGES[tab]!} /> : <main class="nx-main" />}
+          </div>
+          {sidePaneCount.value > 0 && <SidePaneHost stageRef={stageBodyRef} wideTab={wideTab} />}
+        </div>
       </div>
       <MobileBar />
       <MobileMore />
@@ -509,7 +528,7 @@ export function App() {
       {paletteOpen.value && <LazyPage name="palette" />}
       <NotifyHost />
       <ToastHost />
-      {textDialog.value && <TextDialog />}
+      {(textDialog.value || localFileModal.value) && <TextDialog />}
       {pickerOpen.value && <NewPicker />}
       {shortcutsOpen.value && <ShortcutsDialog />}
     </div>
@@ -517,6 +536,7 @@ export function App() {
 }
 
 export function escBack(): boolean {
+  if (sidePaneOpen.value) { hideSidePane(); return true; }
   const r = route.value;
   if (r.tab === "today") return closeCalendarDetail();
   if (r.tab === "roles") return closeRoleHistory();

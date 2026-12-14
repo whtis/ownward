@@ -1,22 +1,12 @@
 // W5 性能（happy-dom）：1000 条消息的会话，主对话只铺最后 SEG_PAGE 段、过程只铺一轮的最后 SEG_ITEM_CAP 项——
 // DOM 规模跟会话长度脱钩；「显示更早」照样能翻。真浏览器里的帧时间见汇报（CDP Performance 采样，dev-next 的 20261104-dmlg / dmlt）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=long&view=chat" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement", "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent",
-  "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "ResizeObserver"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch; g.fetch = async () => new Response("{}", { status: 200 });
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=long&view=chat",
+  defaultReply: {},
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 const ts = (i: number) => new Date(Date.UTC(2026, 10, 4, 0, 0, i)).toISOString();
 /** turns 轮、每轮 per 条（1 问 + 工具来回 + 1 条结论） */

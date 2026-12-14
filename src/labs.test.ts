@@ -381,11 +381,8 @@ describe("实验室（Labs）开关机制与协作室全链路门控", () => {
       // 3. choice-handlers：room-decision 关闭态返回 403
       const handlers = builtinChoiceHandlers({
         task: () => undefined,
-        applyEvolve: async () => "",
         interrupt: async () => {},
         markSeen: async () => ({ marked: [] }),
-        resendWake: async () => ({ ok: true, msg: "" }),
-        restartDaemon: async () => "",
         resetBreaker: () => ({ ok: true, msg: "" }),
         recordNotice: () => {},
         clock: () => "12-06 23:40",

@@ -9,7 +9,8 @@ const listed = [...readFileSync(`${dir}/styles.ts`, "utf8").matchAll(IMPORT_CSS)
 
 test("只有 styles.ts 引 CSS（组件里引的 CSS 进了 chunk 就没人加载）", () => {
   const offenders: string[] = [];
-  for (const f of new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: dir })) {
+  for (const raw of new Bun.Glob("**/*.{ts,tsx}").scanSync({ cwd: dir })) {
+    const f = raw.replace(/\\/g, "/");
     if (f === "styles.ts") continue;
     for (const m of readFileSync(`${dir}/${f}`, "utf8").matchAll(IMPORT_CSS)) offenders.push(`${f} → ${m[1]}`);
   }
@@ -17,7 +18,7 @@ test("只有 styles.ts 引 CSS（组件里引的 CSS 进了 chunk 就没人加�
 });
 
 test("web/src 下每个 .css 都在 styles.ts 里，清单里没有不存在的文件、没有重复", () => {
-  const all = [...new Bun.Glob("**/*.css").scanSync({ cwd: dir })].sort();
+  const all = [...new Bun.Glob("**/*.css").scanSync({ cwd: dir })].map((f) => f.replace(/\\/g, "/")).sort();
   expect([...listed].sort()).toEqual(all);
   expect(new Set(listed).size).toBe(listed.length);
 });

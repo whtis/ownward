@@ -1,7 +1,7 @@
 export const CONNECTOR_KERNEL_API_VERSION = 1;
 
 export type ConnectorCapability = "events" | "checkpoint" | "secrets";
-export type ConnectorState = "discovered" | "disabled" | "starting" | "migration_failed" | "ready" | "degraded" | "failed" | "stopping";
+export type ConnectorState = "discovered" | "disabled" | "starting" | "ready" | "degraded" | "failed" | "stopping";
 
 export interface ConnectorManifest {
   id: string;
@@ -44,24 +44,15 @@ export interface ConnectorContext {
   reportHealth(report:{ok:boolean;code?:string;message?:string;detail?:Record<string,unknown>}):Promise<void>;
   log(operation: string, message: string): void;
 }
-export interface ScopedStorage {
-  readJson<T>(key: string): T | null | Promise<T | null>;
-  writeJson(key: string, value: unknown): void | Promise<void>;
-  remove(key: string): void | Promise<void>;
-}
-export interface ConnectorMigrationContext {readonly migrationId:string;readonly config:Readonly<Record<string,unknown>>;readonly storage:ScopedStorage;readonly log:(operation:string,message:string)=>void;}
-
 export interface Connector {
   readonly manifest?: ConnectorManifest;
-  /** Runs before start. Missing migrate is an explicit idempotent no-op. */
-  migrate?(ctx: ConnectorMigrationContext): Promise<void> | void;
   start(ctx: ConnectorContext): Promise<void> | void;
   stop?(): Promise<void> | void;
   health?(): Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 
 export interface ConnectorStatus {
-  id: string; name: string; version: string; source: "builtin" | "external"; state: ConnectorState;
+  id: string; name: string; version: string; source: "builtin"; state: ConnectorState;
   lastSuccessAt?: string; lastFailureAt?: string; errorCode?: string;
   errorMessage?: string;
   consecutiveFailures: number; accepted: number; duplicates: number; queueDepth: number;

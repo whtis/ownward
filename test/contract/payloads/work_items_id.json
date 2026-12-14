@@ -16,8 +16,7 @@
     "endedAt": "2026-11-04T08:59:30.000Z",
     "pending": 0,
     "turn": "idle",
-    "final": "契约快照预置回答",
-    "pipeline": null
+    "final": "契约快照预置回答"
   },
   "card": {
     "id": "20261104-ctrt",
@@ -106,16 +105,5 @@
     "running": 1,
     "needsAttention": 0,
     "reported": 0
-  },
-  "roleSkill": {
-    "eligible": true,
-    "receipt": {
-      "sourceTaskId": "20261104-ctrt",
-      "skillId": "rskill_contract-fixture",
-      "versionId": "rskillv_contract-fixture",
-      "revision": 1,
-      "undone": false,
-      "name": "整理预置资料"
-    }
   }
 }

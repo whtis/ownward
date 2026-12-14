@@ -4,6 +4,7 @@
 // - 429 = 密码错误次数过多被封 10 分钟，不能拿旧 token 重试
 // - 错误体统一 {ok:false, msg}，msg 是中文、可直接展示
 import Foundation
+import UniformTypeIdentifiers
 
 struct ApiError: LocalizedError, Sendable, Equatable {
     let code: Int
@@ -117,6 +118,12 @@ final class OwnwardClient: Sendable {
         streamSession = URLSession(configuration: scfg)
     }
 
+    /// 切换设备或断开连接时主动取消全部在途请求与长连接 SSE
+    func close() {
+        session.invalidateAndCancel()
+        streamSession.invalidateAndCancel()
+    }
+
     // MARK: - 底层
 
     func url(_ path: String) -> URL { URL(string: base + path)! }
@@ -213,16 +220,6 @@ final class OwnwardClient: Sendable {
         try await post("/api/goals/toggle", ["id": .string(id), "done": .bool(done)])
     }
     func stewards() async throws -> [StewardInfo] { (try await get("/api/roles/stewards") as StewardsResponse).stewards }
-    static func actionStagePath(_ id: String) -> String { "/api/actions/stage?id=" + enc(id) }
-    func actionStage(id: String) async throws -> StageArtifact { try await get(Self.actionStagePath(id)) }
-    /// 预制草稿的「发送」：路径与 body 由 stageSendRequests 拼（web StagePanel 同一组），这里只管按顺序发。
-    /// 发送失败照抛（服务端 msg 原样上浮条）；feedback / resolved 是事后记账，失败不回滚已发出的消息
-    func stageSend(_ r: StageSendRequests) async throws -> OkMsg {
-        let sent = try (try await post(r.send.path, r.send.body) as OkMsg).requireOk(tr("发送失败", "Send failed"))
-        _ = try? await post("/api/actions/stage/feedback", r.feedback) as OkMsg
-        if let res = r.resolve { _ = try? await post("/api/actions/state", res) as OkMsg }
-        return sent
-    }
 
     // MARK: - 来源（web sources/api.ts；第一版只读）
 
@@ -381,7 +378,7 @@ final class OwnwardClient: Sendable {
 
     func workItems() async throws -> WorkItemsPayload { try await get("/api/work/items") }
 
-    /// 一件事的详情：任务 / 线程有 item（流水线 + 最终答复）与线程切片；as: / pr: 只有 card
+    /// 一件事的详情：任务 / 线程有 item（任务信息与最终答复），线程另有消息切片；as: / pr: 只有 card
     func workItemDetail(id: String) async throws -> WorkItemDetailResponse { try await get(Self.workItemDetailPath(id)) }
     static func workItemDetailPath(_ id: String) -> String { "/api/work/items/" + pathSegment(id) }
 
@@ -484,15 +481,18 @@ final class OwnwardClient: Sendable {
         try await post("/api/uploads/remove", Self.uploadRemoveBody(scope: scope, name: name))
     }
 
-    /// POST /api/assistant/dispatch-role {roleId, text, images?, uploadScope?}：直接派给这个角色（失败 409 + msg）
-    static func dispatchRoleBody(roleId: String, text: String, images: [OutImage] = [], uploadScope: String? = nil) -> [String: JSONValue] {
+    /// POST /api/assistant/dispatch-role {roleId, text, engine?, images?, uploadScope?}：直接派给这个角色（失败 409 + msg）
+    static func dispatchRoleBody(roleId: String, text: String, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) -> [String: JSONValue] {
         var b: [String: JSONValue] = ["roleId": .string(roleId), "text": .string(text)]
+        if let engine, !engine.provider.isEmpty {
+            b["engine"] = .object(["provider": .string(engine.provider), "model": .string(engine.model), "effort": .string(engine.effort)])
+        }
         if !images.isEmpty { b["images"] = imagesJSON(images) }
         if let uploadScope, !uploadScope.isEmpty { b["uploadScope"] = .string(uploadScope) }
         return b
     }
-    func assistantDispatchRole(roleId: String, text: String, images: [OutImage] = [], uploadScope: String? = nil) async throws -> DispatchRoleResult {
-        try await post("/api/assistant/dispatch-role", Self.dispatchRoleBody(roleId: roleId, text: text, images: images, uploadScope: uploadScope))
+    func assistantDispatchRole(roleId: String, text: String, engine: ActiveEngineSpec? = nil, images: [OutImage] = [], uploadScope: String? = nil) async throws -> DispatchRoleResult {
+        try await post("/api/assistant/dispatch-role", Self.dispatchRoleBody(roleId: roleId, text: text, engine: engine, images: images, uploadScope: uploadScope))
     }
 
     /// POST /api/assistant/choose {askId, roleId}：选角色卡点了谁（卡已处理 / 角色不可用 409 + msg）
@@ -556,10 +556,6 @@ final class OwnwardClient: Sendable {
     }
     func ccAdopt(id: String, adoptToken: String) async throws -> DispatchResult {
         try await post("/api/cc/adopt", ["id": .string(id), "adoptToken": .string(adoptToken)])
-    }
-    /// terminal 任务一键接管到引擎（Terminal 里的会话必须已空闲，否则 409）
-    func adoptTerminal(taskId: String) async throws -> DispatchResult {
-        try await post("/api/task/adopt-terminal", ["id": .string(taskId)])
     }
 
     // MARK: - 派新任务
@@ -721,7 +717,7 @@ final class OwnwardClient: Sendable {
         }
     }
 
-    // MARK: - V4 角色主页 / Topic / 笔记库 / 引擎切换 / Shift 排班
+    // MARK: - V4 角色主页 / 笔记库 / 引擎切换 / Shift 排班
 
     func roleDetail(id: String) async throws -> RoleDetailResponse {
         try await get("/api/roles/" + Self.enc(id))
@@ -729,10 +725,6 @@ final class OwnwardClient: Sendable {
 
     func roleSessions(role: String, limit: Int = 25) async throws -> RoleSessionsResponse {
         try await get("/api/work/role-sessions?role=" + Self.enc(role) + "&includeArchived=1&limit=" + String(limit))
-    }
-
-    func topics() async throws -> TopicsResponse {
-        try await get("/api/orchestrator/topics")
     }
 
     func vaultList() async throws -> [VaultNoteFile] {
@@ -769,6 +761,10 @@ final class OwnwardClient: Sendable {
 
     func vaultTogglePin(path: String, pin: Bool) async throws -> VaultPrefsResponse {
         try await post("/api/vault/prefs", ["op": .string(pin ? "pin" : "unpin"), "path": .string(path)])
+    }
+
+    func vaultSaveTabs(_ tabs: [String]) async throws -> VaultPrefsResponse {
+        try await post("/api/vault/prefs", ["op": .string("tabs"), "tabs": .array(tabs.map(JSONValue.string))])
     }
 
     func vaultFile(path: String) async throws -> VaultFileResponse {
@@ -823,10 +819,6 @@ final class OwnwardClient: Sendable {
         try await post("/api/shifts/" + Self.enc(id) + "/run", [:])
     }
 
-    func setShiftEnabled(id: String, enabled: Bool) async throws -> ShiftMutationResponse {
-        try await post("/api/shifts/" + Self.enc(id), ["enabled": .bool(enabled)])
-    }
-
     func reportDrafts() async throws -> ReportDraftsListResponse {
         try await get("/api/report-drafts")
     }
@@ -845,5 +837,56 @@ final class OwnwardClient: Sendable {
 
     func skipReportDraft(jobId: String, date: String) async throws -> ReportDraftActionResponse {
         try await post("/api/report-drafts/" + Self.enc(jobId) + "/" + Self.enc(date) + "/skip", [:])
+    }
+}
+
+extension OwnwardClient {
+    private static let libraryPath = "/api/library/files"
+
+    func libraryFiles() async throws -> [LibraryFile] {
+        struct Listing: Decodable { let ok: Bool; let files: [LibraryFile] }
+        let listing: Listing = try await get(Self.libraryPath)
+        guard listing.ok else { throw URLError(.badServerResponse) }
+        return listing.files
+    }
+
+    func uploadLibraryFile(_ copy: LibraryCopy, from start: Int64,
+                           progress: @MainActor @Sendable (Int64, Int64) -> Void) async throws -> LibraryFile {
+        try await copy.upload(from: start, send: { [self] offset, size, bytes in
+            var req = makeRequest("\(Self.libraryPath)/\(copy.id)?offset=\(offset)", method: "POST", body: bytes)
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.setValue(pathSegment(copy.name), forHTTPHeaderField: "X-File-Name")
+            req.setValue(String(size), forHTTPHeaderField: "X-File-Size")
+            let (data, response) = try await streamSession.data(for: req, delegate: LibraryRequestDelegate())
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard (200..<300).contains(code) else { throw ApiError(code: code, message: failMessage(code: code, body: data)) }
+            return try decode(data)
+        }, progress: progress)
+    }
+
+    func downloadLibraryFile(_ file: LibraryFile, preview: Bool) async throws -> LibraryCopy {
+        guard UUID(uuidString: file.id) != nil else { throw URLError(.badServerResponse) }
+        let action = preview ? "preview" : "download"
+        var req = makeRequest("\(Self.libraryPath)/\(file.id)/\(action)")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (location, response) = try await streamSession.download(for: req, delegate: LibraryRequestDelegate())
+        defer { try? FileManager.default.removeItem(at: location) }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else {
+            let body = try FileHandle(forReadingFrom: location)
+            defer { try? body.close() }
+            throw ApiError(code: code, message: failMessage(code: code, body: try body.read(upToCount: 4096) ?? Data()))
+        }
+        guard try LibraryCopy.checkedSize(location) == file.size else { throw URLError(.badServerResponse) }
+        var name = file.name
+        if preview {
+            guard response.mimeType == file.preview, let ext = UTType(mimeType: file.preview)?.preferredFilenameExtension else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            name = "preview.\(ext)"
+        }
+        let copy = try LibraryCopy(name: name)
+        try FileManager.default.moveItem(at: location, to: copy.url)
+        return copy
     }
 }

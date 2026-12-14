@@ -278,14 +278,14 @@ struct AssistantModelTests {
         let errCard = try #require(th.first { $0.key == "sh-err-1" })
         let alertCard = try #require(th.first { $0.key == "sh-alert-1" })
 
-        #expect(asThreadState(errCard, combined) == ThreadState(key: .bad, label: "出错了"))
+        #expect(asThreadState(errCard, combined) == ThreadState(key: .bad, label: "定时任务执行出错"))
         #expect(threadBriefTitle(errCard) == "记忆整理员（工作）")
         #expect(shiftMessageBody(errMsg) == "CLI 连接超时")
         #expect(threadSummaryText(errCard) == "CLI 连接超时")
         #expect(threadShiftTaskId(errCard) == "20261205-sh9")
         #expect(threadTaskIds(errCard).isEmpty)
 
-        #expect(asThreadState(alertCard, combined) == ThreadState(key: .warn, label: "定时告警"))
+        #expect(asThreadState(alertCard, combined) == ThreadState(key: .warn, label: "定时任务报告异常"))
         #expect(threadBriefTitle(alertCard) == "记忆整理员（工作）｜每日归档与日会周表草稿")
         #expect(shiftMessageBody(alertMsg) == "飞书授权已过期，无法拉取昨日会议纪要。")
         #expect(threadSummaryText(alertCard) == "飞书授权已过期，无法拉取昨日会议纪要。")
@@ -478,6 +478,34 @@ struct AssistantModelTests {
         #expect(bundle.contains("架构评审报告"))
         #expect(bundle.contains("654321"))
         #expect(formatShareBytes(2048) == "2.0 KB")
+    }
+
+    @Test func 主动提醒卡可续聊与标题去井号_孤立replyTo不可续聊() throws {
+        let gitMsg = m("git-1", "assistant", NOW - 0.5 * H, text: "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree\n- repo-a")
+        let st = AssistantState(
+            messages: ST.messages + [
+                gitMsg,
+                m("u-git-follow", "user", NOW - 0.2 * H, threadId: "git-1", text: "帮我清理已合分支"),
+                m("a-git-follow", "assistant", NOW - 0.1 * H, replyTo: "u-git-follow", threadId: "git-1", text: "已派角色清理"),
+            ],
+            busy: ST.busy,
+            orphans: ST.orphans,
+            resolvedAsks: ST.resolvedAsks
+        )
+        let th = asThreads(st)
+        let u1 = try #require(th.first { $0.key == "u1" })
+        let gone = try #require(th.first { $0.key == "gone" })
+        let gitCard = try #require(th.first { $0.key == "git-1" })
+
+        #expect(canContinueThread(u1) == true)
+        #expect(canContinueThread(gitCard) == true)
+        #expect(canContinueThread(gone) == false)
+        #expect(gitCard.user == nil)
+        #expect(gitCard.turns.count == 2)
+        #expect(threadBriefTitle(gitCard) == "🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree")
+
+        let onlyGit = try #require(asThreads(AssistantState(messages: [gitMsg], busy: [], orphans: [], resolvedAsks: [])).first)
+        #expect(canContinueThread(onlyGit) == true)
     }
 }
 

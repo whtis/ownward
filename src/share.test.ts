@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { findAgentTool } from "./agent-tool-registry.ts";
+import { extractShareTokensFromText } from "./share-envelope.ts";
 import {
   buildShareHtmlCsp,
   checkPasscodeRateLimit,
@@ -12,7 +13,6 @@ import {
   encryptSharePasscode,
   generateSharePasscode,
   listAdminShares,
-  listShares,
   listSharesForContext,
   MAX_SHARE_REVISIONS,
   normalizeShareVisibility,
@@ -27,7 +27,6 @@ import {
   SHARE_PASSCODE_COOKIE,
   SHARE_PASSCODE_REQUIRED_TEXT,
   SHARE_PRIVATE_DENIED_TEXT,
-  SHARE_TOKEN_RE,
   sharePathFor,
   shareVisibilityLabel,
   signPasscodeCookie,
@@ -1276,5 +1275,74 @@ describe("share HTML hosting (3-tier auth, passcode isolation, admin API)", () =
     expect(out.batchDeletedCount).toBe(2);
     expect(out.dup1AfterStatus).toBe(404);
     expect(out.singleStillAliveStatus).toBe(200);
+  });
+
+  test("corrupt share index.json fails closed without overwriting original file or leaving orphan staged dirs", () => {
+    const shareDir = freshDir("ownward-share-corrupt-");
+    const dataRoot = freshDir("ownward-share-corrupt-data-");
+    const indexPath = join(shareDir, "index.json");
+
+    for (const bad of ["{corrupt-share-index", JSON.stringify({ version: 1, items: "not-array" })]) {
+      writeFileSync(indexPath, bad, "utf8");
+      expect(() => publishShare({ title: "新分享", html: "<h1>x</h1>", visibility: "link" }, { root: shareDir, dataRoot })).toThrow(/分享索引文件/);
+      expect(() => publishShare({ shareId: "ValidToken123456789012", html: "<h1>x</h1>" }, { root: shareDir, dataRoot })).toThrow(/分享索引文件/);
+      expect(() => listAdminShares({ root: shareDir, dataRoot })).toThrow(/分享索引文件/);
+      expect(() => deleteShare("ValidToken123456789012", { root: shareDir })).toThrow(/分享索引文件/);
+      expect(() => deleteShares(["ValidToken123456789012"], { root: shareDir })).toThrow(/分享索引文件/);
+      expect(() => pruneExpiredShares({ root: shareDir })).toThrow(/分享索引文件/);
+
+      const up = updateShare("ValidToken123456789012", { title: "改名" }, { root: shareDir, dataRoot });
+      expect(up).toMatchObject({ ok: false, status: 500 });
+      const rb = rollbackShare("ValidToken123456789012", 1, { root: shareDir, dataRoot });
+      expect(rb).toMatchObject({ ok: false, status: 500 });
+
+      expect(readFileSync(indexPath, "utf8")).toBe(bad);
+      expect(readdirSync(shareDir)).toEqual(["index.json"]);
+    }
+  });
+
+  test("extractShareTokensFromText and allowedShareIds authorize in-place update from a fresh task without weakening cross-task protection", () => {
+    expect(extractShareTokensFromText(
+      "请按文档修改 https://own.aittc.cn/share/private/0zBzZf7dmkgWEwHEo_5MLg、https://own.aittc.cn/share/link/AbCdEf1234567890?x=1 和重复的 /share/private/0zBzZf7dmkgWEwHEo_5MLg（忽略 https://example.com/other/abc）",
+    )).toEqual(["0zBzZf7dmkgWEwHEo_5MLg", "AbCdEf1234567890"]);
+
+    const shareDir = freshDir("ownward-share-allow-");
+    const created = publishShare(
+      {
+        title: "历史分享页",
+        html: "<h1>v1</h1>",
+        visibility: "private",
+        source: { taskId: "20261210-l3nn", roleId: "owner-ttc", roleName: "标准巡检 Owner" },
+      },
+      { root: shareDir, baseUrl: "https://own.example.com" },
+    );
+
+    // 未携带用户显式授权的跨任务覆写继续被拦截
+    expect(() => publishShare(
+      {
+        shareId: created.entry.token,
+        html: "<h1>hijack</h1>",
+        callerSource: { taskId: "20261214-new1", roleId: "owner-ttc", roleName: "标准巡检 Owner" },
+        allowedTaskIds: ["20261214-new1"],
+      },
+      { root: shareDir, baseUrl: "https://own.example.com" },
+    )).toThrow(/无权原地更新/);
+
+    // 携带用户原话显式贴出的 allowedShareIds 后，新任务可安全原地更新
+    const updated = publishShare(
+      {
+        shareId: created.entry.token,
+        html: "<h1>v2</h1>",
+        changeNote: "按新指标重算",
+        callerSource: { taskId: "20261214-new1", roleId: "owner-ttc", roleName: "标准巡检 Owner" },
+        allowedTaskIds: ["20261214-new1"],
+        allowedShareIds: [created.entry.token],
+      },
+      { root: shareDir, baseUrl: "https://own.example.com" },
+    );
+    expect(updated).toMatchObject({ action: "updated", revision: 2 });
+    expect(updated.entry.token).toBe(created.entry.token);
+    expect(listSharesForContext({ shareIds: [created.entry.token], root: shareDir, baseUrl: "https://own.example.com" }).map((x) => x.shareId))
+      .toEqual([created.entry.token]);
   });
 });

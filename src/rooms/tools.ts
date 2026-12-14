@@ -35,7 +35,7 @@ function resolveCallerRoomId(caller: ToolCaller, rawRoomId: unknown): string {
 export function registerRoomAgentTools(): void {
 registerAgentTool({
   name: "open_room",
-  description: "开启一个多角色协作室（替代旧 Topic），围绕一件事串联 需求/UI(spec) → 项目研发(dev) → 独立验收(qa) → 一键交付放行卡。仅在需求需要多阶段对齐、跨角色接力或独立验收时使用；简单单步任务仍用 dispatch_task。",
+  description: "开启一个多角色协作室，围绕一件事串联 需求/UI(spec) → 项目研发(dev) → 独立验收(qa) → 一键交付放行卡。仅在需求需要多阶段对齐、跨角色接力或独立验收时使用；简单单步任务仍用 dispatch_task。",
   kinds: ["org-main"],
   lab: "rooms",
   inputSchema: {

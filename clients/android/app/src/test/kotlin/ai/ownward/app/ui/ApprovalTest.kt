@@ -48,7 +48,6 @@ class ApprovalTest {
         )
         center.ingest(listOf(signoff))
         assertFalse(center.canQuickApprove(signoff))
-        assertFalse(center.needsSessionPerm(signoff))
         val perm = center.permOf(signoff)
         assertEquals("signoff", pendingKind(perm))
         assertEquals(listOf("预发布并上线", "暂不发布"), signoffOf(perm).options.map { it.label })

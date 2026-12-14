@@ -81,6 +81,8 @@ class PayloadDecodeTest {
 
     @Test fun `一件事详情：任务卡与线程切片 fromOrd`() {
         val task = decode<WorkItemDetailLite>("work_items_id")
+        assertEquals("exited", task.item?.status)
+        assertEquals("契约快照预置回答", task.item?.final)
         assertEquals("20261104-ctrt", task.card?.id)
         assertEquals("#3a7bd5", task.card?.who?.color)
         val collab = task.collaboration

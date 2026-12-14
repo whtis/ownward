@@ -76,8 +76,6 @@ Features/Agent/ObserveView.swift	会话正被其他端驱动（2 分钟内有写
 Features/Agent/ObserveView.swift	会话读取失败
 Features/Agent/ObserveView.swift	会话还没就绪
 Features/Agent/ObserveView.swift	已接管，但没拿到新会话 id
-Features/Agent/ObserveView.swift	接管到引擎
-Features/Agent/ObserveView.swift	接管后 Terminal 任务收尾，会话转由 ownward 引擎续聊（Terminal 里的会话须已空闲）
 Features/Agent/ObserveView.swift	接管后变成 ownward 会话，可在手机上直接续聊、审批
 Features/Agent/ObserveView.swift	接管续聊
 Features/Agent/ObserveView.swift	无法签发接管凭证
@@ -96,20 +94,12 @@ Features/Roles/RolesView.swift	还没有角色。往一个 git 仓库派任务�
 Features/Roles/RolesView.swift	这个角色有歧义，先在网页角色页处理
 Features/Roles/RolesView.swift	项目 Owner
 Features/Roles/RolesView.swift	领域角色
-Features/Setup/SetupView.swift	daemon 机器上 data/secrets/api-token.txt 的内容
-Features/Setup/SetupView.swift	https://your-domain 或 http://192.168.x.x:4517
-Features/Setup/SetupView.swift	地址格式不对（需要 http:// 或 https:// 开头）
-Features/Setup/SetupView.swift	服务地址
-Features/Setup/SetupView.swift	本地/免鉴权部署可留空
-Features/Setup/SetupView.swift	连接
-Features/Setup/SetupView.swift	连接你的 ownward daemon
 UI/Components.swift	+\(q.images) 图
 UI/Components.swift	\(q.images) 张图片
 UI/Components.swift	⚠ 数据可能过期（Runner 不可达\(errorCode.map { "：\($0)" } ?? "")）
 UI/Components.swift	全部完成
 UI/Components.swift	复制
 UI/Components.swift	排队中 \(queued.count) 条 · 本轮结束自动发出
-UI/Components.swift	搜索任务、会话、对话
 UI/Components.swift	（空）
 UI/Composer.swift	发消息…
 UI/Composer.swift	无法输入

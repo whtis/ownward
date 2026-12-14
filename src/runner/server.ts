@@ -126,7 +126,7 @@ export class RunnerServer {
         for (const frame of frames) socket.data.chain = socket.data.chain.then(() => owner.handle(socket.data, frame)).catch(() => socket.close());
       },
       drain(socket) { owner.flush(socket.data); }, close(socket) { owner.connections.delete(socket.data); }, error(socket) { owner.connections.delete(socket.data); socket.close(); },
-    }}); chmodSync(paths.socket, 0o600); }
+    }}); if (process.platform !== "win32") chmodSync(paths.socket, 0o600); }
     catch (error) { this.listener?.stop(true); this.listener = undefined; if (existsSync(paths.socket) && lstatSync(paths.socket).isSocket()) unlinkSync(paths.socket); this.instanceLock.release(); this.instanceLock = undefined; throw error; }
   }
   stop(): void { this.listener?.stop(true); this.listener = undefined; this.cleanupSocketAndLock(); }
@@ -270,7 +270,7 @@ export class RunnerServer {
     };
     try {
       while (true) {
-        const next = await this.nextProviderEvent(iterator, provider, command); if (next.done) break;
+        const next = await this.nextProviderEvent(iterator); if (next.done) break;
         const { durability: declaredDurability, ...event } = next.value, durability = eventDurability(event.type);
         if (declaredDurability && declaredDurability !== durability) throw Object.assign(new Error(`Provider event durability 与 type 冲突: ${event.type}`), { code: "PROVIDER_PROTOCOL_ERROR" });
         if (brk && event.type === "provider-notice") {
@@ -332,7 +332,7 @@ export class RunnerServer {
       }
     } finally { try { await iterator.return?.(); } catch {} }
   }
-  private async nextProviderEvent(iterator: AsyncIterator<ProviderEventInput>, provider: RunnerProvider, command: RunnerCommandRecord): Promise<IteratorResult<ProviderEventInput>> {
+  private async nextProviderEvent(iterator: AsyncIterator<ProviderEventInput>): Promise<IteratorResult<ProviderEventInput>> {
     const timeoutMs = this.hooks.providerNoProgressMs;
     // 普通 Claude 工具调用可以长时间没有 normalized event。没有可靠 Provider heartbeat 时，默认无限等待。
     if (!timeoutMs || timeoutMs <= 0) return iterator.next();

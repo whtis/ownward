@@ -4,7 +4,14 @@ import { fsyncSync } from "../fs-durable.ts";
 import { join } from "path";
 import { timingSafeEqual } from "crypto";
 
-export function runnerPaths(dataRoot: string) { const dir = join(dataRoot, "runner"); return { dir, socket: join(dir, "runner.sock"), token: join(dir, "capability-token") }; }
+export function runnerPaths(dataRoot: string) {
+  const dir = join(dataRoot, "runner");
+  const diskSocket = join(dir, "runner.sock");
+  const socket = process.platform === "win32" && Buffer.byteLength(diskSocket) >= 100
+    ? `\\\\.\\pipe\\ownward-runner-${new Bun.CryptoHasher("sha256").update(dir.toLowerCase()).digest("hex").slice(0, 32)}`
+    : diskSocket;
+  return { dir, socket, token: join(dir, "capability-token") };
+}
 
 export function ensureRunnerCapability(dataRoot: string): string {
   const { dir, token } = runnerPaths(dataRoot); mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700);

@@ -131,7 +131,6 @@ export function pickTasks<T extends { id: string }>(dev: T[], isLive: (id: strin
 export async function collectAgentSignals(): Promise<{ attention: AttentionItem[]; approvals: ApprovalItem[] }> {
   const { loadTasks } = await import("./dispatch.ts");
   const { createSessionService } = await import("./session-service.ts");
-  const { KernelSessionService } = await import("./kernel/sessions/service.ts");
   const { SessionRepository } = await import("./sessions/repository.ts");
   const { readRunJournalStrictIndexed, reduceRuns } = await import("./runs/repository.ts");
   const repo = new SessionRepository(DATA);

@@ -1,10 +1,7 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=calendar&date=2026-11-18" });
-const g = globalThis as any, saved: Record<string, any> = {};
-const keys = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement", "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-let h: any, render: any, act: any, router: any;
-const calls: { url: string; method: string; body?: string }[] = [];
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
+
+let router: typeof import("../router.ts");
 const rule = { id: "weekly-report", name: "Weekly report", roleId: "biz", scope: "work", instruction: "Prepare a draft", enabled: true, revision: "r1", updatedAt: "2026-11-01T00:00:00.000Z", nextAt: "2026-11-20T06:00:00.000Z", schedule: { kind: "weekly", days: [5], time: "14:00", timezone: "Asia/Shanghai" } };
 const occurrence = { id: "auto-o1", rule, scheduledFor: "2026-11-18T06:00:00.000Z", createdAt: "2026-11-18T06:00:00.000Z", manual: false, state: "ended", runtime: "done", taskId: "original-task", result: { status: "partial", summary: "Missing meeting source", evidence: ["https://example.com/draft", "javascript:alert(1)", "/private/draft.md"] } };
 const entry = { id: "scheduled:weekly-report:2026-11-18T06:00:00.000Z", ruleId: rule.id, name: rule.name, roleId: "biz", scope: "work", scheduledFor: occurrence.scheduledFor, kind: "scheduled", status: "recorded", occurrence };
@@ -41,65 +38,55 @@ const mockShifts: any[] = [
   },
 ];
 let fail = false;
-beforeAll(async () => {
-  for (const k of keys) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const method = init?.method || "GET";
-    const body = typeof init?.body === "string" ? init.body : undefined;
-    calls.push({ url: String(url), method, ...(body ? { body } : {}) });
-    if (String(url) === "/api/shifts" && method === "GET") {
-      return new Response(JSON.stringify({ ok: true, shifts: mockShifts }), { status: 200 });
-    }
-    if (String(url) === "/api/shifts" && method === "POST") {
-      const created = { id: "shift-created-1", enabled: true, state: { nextRunAtMs: null, consecutiveErrors: 0 }, recentRuns: [], ...(body ? JSON.parse(body) : {}) };
+
+const { win, h, render, act, click, until, btnByText, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=calendar&date=2026-11-18",
+  fetch: ({ url, method, body }) => {
+    if (url === "/api/shifts" && method === "GET") return { ok: true, shifts: mockShifts };
+    if (url === "/api/shifts" && method === "POST") {
+      const created = { id: "shift-created-1", enabled: true, state: { nextRunAtMs: null, consecutiveErrors: 0 }, recentRuns: [], ...(body || {}) };
       mockShifts.push(created);
-      return new Response(JSON.stringify({ ok: true, shift: created }), { status: 200 });
+      return { ok: true, shift: created };
     }
-    if (String(url) === "/api/roles") {
-      return new Response(JSON.stringify([
+    if (url === "/api/roles") {
+      return [
         { id: "biz", name: "Business Ops", scope: "work", status: "active", dirs: ["/tmp/work-ops"] },
         { id: "lab", name: "AI Lab", scope: "private", status: "active", dirs: ["/tmp/lab"] },
-      ]), { status: 200 });
+      ];
     }
-    if (String(url) === "/api/providers/catalog") {
-      return new Response(JSON.stringify({ providers: {} }), { status: 200 });
-    }
-    const shiftMatch = /^\/api\/shifts\/([^/]+)$/.exec(String(url));
+    if (url === "/api/providers/catalog") return { providers: {} };
+    const shiftMatch = /^\/api\/shifts\/([^/]+)$/.exec(url);
     if (shiftMatch) {
       const id = decodeURIComponent(shiftMatch[1]!);
       if (method === "GET") {
         const found = mockShifts.find((s) => s.id === id);
-        return found
-          ? new Response(JSON.stringify({ ok: true, shift: found }), { status: 200 })
-          : new Response(JSON.stringify({ ok: false, msg: "找不到该定时任务" }), { status: 404 });
+        return found ? { ok: true, shift: found } : jsonRes({ ok: false, msg: "找不到该定时任务" }, 404);
       }
       if (method === "DELETE") {
         const idx = mockShifts.findIndex((s) => s.id === id);
         if (idx >= 0) mockShifts.splice(idx, 1);
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return { ok: true };
       }
       if (method === "POST" || method === "PATCH") {
-        const patch = body ? JSON.parse(body) : {};
+        const patch = body || {};
         const targetRule = (response.rules as any[]).find((r) => r.id === id);
         const targetShift = mockShifts.find((s) => s.id === id);
-        if (!targetRule && !targetShift) return new Response(JSON.stringify({ ok: false, msg: "找不到该定时任务" }), { status: 404 });
+        if (!targetRule && !targetShift) return jsonRes({ ok: false, msg: "找不到该定时任务" }, 404);
         if (targetRule && typeof patch.enabled === "boolean") targetRule.enabled = patch.enabled;
         if (targetShift) Object.assign(targetShift, patch);
-        return new Response(JSON.stringify({ ok: true, shift: targetShift || targetRule }), { status: 200 });
+        return { ok: true, shift: targetShift || targetRule };
       }
     }
     const calendar = url.startsWith("/api/role-automations/calendar?");
-    const data = calendar ? fail ? { msg: "offline" } : response : url === "/api/work/items" ? { items: [] } : [];
-    return new Response(JSON.stringify(data), { status: calendar && fail ? 503 : 200 });
-  };
-  ({ h, render } = await import("preact")); ({ act } = await import("preact/test-utils"));
-  router = await import("../router.ts"); router.resetRouteForTests();
-  (await import("../time.ts")).configureTime({ timeZone: "Asia/Shanghai" });
+    const data = calendar ? (fail ? { msg: "offline" } : response) : url === "/api/work/items" ? { items: [] } : [];
+    return calendar && fail ? jsonRes(data, 503) : data;
+  },
+  setup: async () => {
+    router = await import("../router.ts");
+    (await import("../time.ts")).configureTime({ timeZone: "Asia/Shanghai" });
+  },
 });
-afterAll(() => { for (const [k, v] of Object.entries(saved)) g[k] = v; win.close(); });
-const click = async (e: Element) => { await act(() => (e as HTMLElement).click()); await act(async () => { await new Promise((r) => setTimeout(r, 5)); }); };
-const button = (root: Element, label: string) => [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+const button = (root: Element, label: string) => btnByText(root, label)!;
 test("calendar renders plan and real result, drills into safe evidence and original task; refresh stays read-only", async () => {
   const { CalendarPage } = await import("./CalendarPage.tsx");
   const root = document.createElement("div"); document.body.append(root);
@@ -169,10 +156,6 @@ test("Today toggles its shared header views and Escape closes a calendar item wi
   bindShortcuts({ go: (tab) => router.navigate({ tab }), back: escBack, openNew: () => {}, openSearch: () => {} });
   router.navigate(router.TODAY_CALENDAR, { fresh: true });
   const root = document.createElement("div"); document.body.append(root);
-  const until = async (check: () => unknown) => {
-    for (let i = 0; i < 40 && !check(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
-    expect(!!check()).toBe(true);
-  };
   try {
     await act(() => render(h(TodayPage, {}), root));
     await until(() => root.querySelector(".nx-calendar"));
@@ -259,7 +242,7 @@ test("disabled schedules render structured card with count, human schedule, raw 
     const enableBtn = [...rows[0]!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "启用")!;
     await click(enableBtn);
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-    expect(calls.some((c) => c.method === "POST" && c.url === "/api/shifts/market-scan" && c.body === JSON.stringify({ enabled: true }))).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.url === "/api/shifts/market-scan" && c.rawBody === JSON.stringify({ enabled: true }))).toBe(true);
     expect(card.querySelector(".nx-cal-disabled-count")?.textContent).toBe("2 项");
     expect(card.querySelectorAll(".nx-cal-disabled-row").length).toBe(2);
 
@@ -300,7 +283,7 @@ test("list view renders all shifts, toggles run history drawer, edits dates sche
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     const editCall = calls.findLast((c) => c.url === "/api/shifts/monthly-draft" && c.method === "POST");
     expect(editCall).toBeTruthy();
-    const editBody = JSON.parse(editCall!.body!);
+    const editBody = editCall!.body;
     expect(editBody.roleId).toBe("biz");
     expect(editBody.schedule.kind).toBe("dates");
 
@@ -329,7 +312,7 @@ test("list view renders all shifts, toggles run history drawer, edits dates sche
     await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     const createCall = calls.findLast((c) => c.url === "/api/shifts" && c.method === "POST");
     expect(createCall).toBeTruthy();
-    expect(JSON.parse(createCall!.body!)).toMatchObject({ name: "早会前状态巡检", roleId: "biz", prompt: "检查昨日遗留阻塞" });
+    expect(createCall!.body).toMatchObject({ name: "早会前状态巡检", roleId: "biz", prompt: "检查昨日遗留阻塞" });
     expect(router.route.value.item).toBeNull();
   } finally {
     await act(() => render(null, root)); root.remove();

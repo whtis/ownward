@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { getJSON, postResult } from "../api.ts";
 import { safeUrl } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
+import { bareLibraryEntry, defaultLibraryRoute } from "../library/tab-order.ts";
 import { navigate } from "../router.ts";
 import { SETTINGS_SECTIONS } from "../settings/sections.ts";
 import { daemonState } from "../state.ts";
@@ -30,7 +31,14 @@ async function runAction(a: string) {
 export function go(item: PalItem) {
   paletteOpen.value = false;
   const tg = item.target;
-  if ("route" in tg) navigate(tg.route);
+  if ("route" in tg) {
+    if (item.key === "page:notes") {
+      bareLibraryEntry.value = true;
+      navigate(defaultLibraryRoute());
+    } else {
+      navigate(tg.route);
+    }
+  }
   else if ("action" in tg) void runAction(tg.action);
   else { const u = safeUrl(tg.href); if (u) location.assign(u); }
 }

@@ -98,6 +98,17 @@ read_android_version() {
   printf '%s\n' "$aver"
 }
 
+read_windows_version() {
+  local cargo_file=$1 tauri_file=$2 cver tver
+  [ -f "$cargo_file" ] || { echo "Release metadata is missing: $cargo_file" >&2; return 1; }
+  [ -f "$tauri_file" ] || { echo "Release metadata is missing: $tauri_file" >&2; return 1; }
+  cver=$(grep -E '^version[[:space:]]*=[[:space:]]*"[^"]+"' "$cargo_file" | head -1 | cut -d'"' -f2)
+  tver=$(read_package_version "$tauri_file") || return 1
+  [ -n "$cver" ] && [ "$cver" = "$tver" ] || { echo "Windows Cargo.toml version ($cver) != tauri.conf.json version ($tver)" >&2; return 1; }
+  [[ "$cver" =~ $SEMVER_RE ]] || { echo "Invalid Windows version in $cargo_file: $cver" >&2; return 1; }
+  printf '%s\n' "$cver"
+}
+
 version_component_gt() {
   local left=$1 right=$2
   if [ "${#left}" -ne "${#right}" ]; then
@@ -220,6 +231,13 @@ ANDROID_VERSION=$(read_android_version "$STAGE/clients/android/app/build.gradle.
 if [ "$SOURCE_VERSION" != "$CHANGELOG_VERSION" ] || [ "$SOURCE_VERSION" != "$IOS_VERSION" ] || [ "$SOURCE_VERSION" != "$ANDROID_VERSION" ]; then
   echo "Release metadata mismatch: package.json=$SOURCE_VERSION, CHANGELOG=$CHANGELOG_VERSION, iOS=$IOS_VERSION, Android=$ANDROID_VERSION" >&2
   exit 65
+fi
+if [ -f "$STAGE/clients/windows/Cargo.toml" ]; then
+  WINDOWS_VERSION=$(read_windows_version "$STAGE/clients/windows/Cargo.toml" "$STAGE/clients/windows/tauri.conf.json") || exit 65
+  if [ "$SOURCE_VERSION" != "$WINDOWS_VERSION" ]; then
+    echo "Release metadata mismatch: package.json=$SOURCE_VERSION, Windows=$WINDOWS_VERSION" >&2
+    exit 65
+  fi
 fi
 TARGET_VERSION=$(read_package_version "$TARGET/package.json") || exit 65
 

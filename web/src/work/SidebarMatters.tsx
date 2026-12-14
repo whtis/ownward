@@ -5,11 +5,14 @@
 // - 每行支持悬停与右键菜单「标为未读 / 标为已读 / 置顶 / 归档」；
 // - 底部固定「超过 7 天未动 · 整理归档」闲置建议条与「已归档 N」入口（点击可检索、打开历史或一键恢复到工作中）。
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { SidebarScroll } from "./SidebarScroll.tsx";
 import { ObserveSidebar } from "../observe/ObserveSidebar.tsx";
-import { asThreads, isThreadArchived, threadBriefTitle } from "../assistant/model.ts";
+import { asThreads, canContinueThread, isThreadArchived, threadBriefTitle } from "../assistant/model.ts";
 import { assistant, refreshAssistant } from "../assistant/store.ts";
+import { modKey } from "../desktop-bridge.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
+import { MoreMenu } from "../MoreMenu.tsx";
 import { paneKind } from "../new/route-kinds.ts";
 import {
   archivedRecent,
@@ -67,12 +70,14 @@ import { Peek } from "./Peek.tsx";
 import {
   aggregateSubtasksSignal,
   buildSidebarGroups,
+  canDismissProject,
   countPendingAttention,
   countPlainUnread,
   effectiveParentSignal,
   filterSidebarPool,
   groupContainingItem,
   hasActiveSubtask,
+  hiddenProjects,
   IDLE_ARCHIVE_DAYS,
   idleArchiveCandidates,
   isAssistantMatter,
@@ -86,7 +91,7 @@ import {
   sliceVisibleGroupItems,
   type SidebarMatterGroup,
 } from "./sidebar-matters-model.ts";
-import { isPinned, loadListAux, pinned, pinRefOfItem, togglePin, type PinnedKind } from "./task-actions.ts";
+import { dismissed, dismissProject, isPinned, loadListAux, pinned, pinRefOfItem, togglePin, type PinnedKind } from "./task-actions.ts";
 import { canIgnoreRow, delegatedOnlyParentIds, effectiveBucket, parentTitleMap, pendingRequestedAtMap } from "./triage-model.ts";
 import { markAllPlainUnread, markUnread } from "./unread-actions.ts";
 
@@ -217,11 +222,19 @@ function MenuCheckIcon() {
 }
 
 function shortAge(lastAt: number | undefined): string {
-  if (!lastAt) return "";
+  if (!lastAt || !Number.isFinite(lastAt)) return "";
   return relAge(lastAt, Date.now(), t) || formatTime(lastAt, "short").slice(0, 5);
 }
 
-export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
+function isoTime(ms: number | undefined): string | undefined {
+  if (!ms || !Number.isFinite(ms)) return undefined;
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+export interface SidebarMattersProps { onNavigate?: () => void; scrollTopRef?: { current: number } }
+
+export function SidebarMatters({ onNavigate, scrollTopRef }: SidebarMattersProps) {
   const r = route.value;
   const mode = groupMode.value;
   const roomsOn = roomsLabEnabled();
@@ -247,6 +260,9 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const [idleSnoozeUntil, setIdleSnoozeUntil] = useState<number>(readIdleSnoozeUntil);
   const [archBusy, setArchBusy] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scrollRef.current && !archiveOpen && scrollTopRef) scrollRef.current.scrollTop = scrollTopRef.current;
+  }, []);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const viewTriggerRef = useRef<HTMLButtonElement>(null);
@@ -333,32 +349,6 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   }, [includeHistory]);
 
   const asState = assistant.value;
-  const allAsThreads = asState ? asThreads(asState).filter((g) => !!g.user && !g.items.some((m) => m.dispatch)) : [];
-  const archivedAsThreads = allAsThreads.filter((g) => isThreadArchived(g, asState));
-
-  const olderAsks: WorkItemX[] = includeHistory && asState
-    ? allAsThreads
-      .filter((g) => !isThreadArchived(g, asState))
-      .map((g) => ({
-        id: `as:${g.key}`,
-        kind: "ask" as const,
-        fromAssistant: true as const,
-        title: g.user!.text.replace(/\s+/g, " ").trim().slice(0, 90),
-        who: { roleName: "Ownward", project: "" },
-        column: "done" as const,
-        reason: "",
-        pending: 0,
-        nodes: [],
-        conclusion: "",
-        lastAt: Date.parse(g.lastTs) || 0,
-        startedAt: g.user!.ts,
-        links: { sessionId: "" },
-        seen: true,
-        fresh: false,
-        acts: ["seen" as const],
-      }))
-    : [];
-
   const isAnyArchived = (id: string, lastAt: number) => {
     if (id.startsWith("as:")) {
       const key = id.slice(3);
@@ -371,7 +361,103 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
     return isArchivedNow(id, lastAt);
   };
 
-  const pool = mergeSidebarPool(board, recent.value, includeHistory, selected, isAnyArchived, olderAsks);
+  const anchoredAsThreads = asState ? asThreads(asState).filter((g) => canContinueThread(g)) : [];
+  const allAsThreads = anchoredAsThreads.filter((g) => !g.items.some((m) => m.dispatch));
+  const archivedAsThreads = allAsThreads.filter((g) => isThreadArchived(g, asState));
+
+  const nonDispatchOlderAsks: WorkItemX[] = includeHistory && asState
+    ? allAsThreads
+      .filter((g) => !isThreadArchived(g, asState))
+      .map((g) => ({
+        id: `as:${g.key}`,
+        kind: "ask" as const,
+        fromAssistant: true as const,
+        title: (g.user?.text || threadBriefTitle(g)).replace(/\s+/g, " ").trim().slice(0, 90),
+        who: { roleName: "Ownward", project: "" },
+        column: "done" as const,
+        reason: "",
+        pending: 0,
+        nodes: [],
+        conclusion: "",
+        lastAt: Date.parse(g.lastTs) || 0,
+        startedAt: g.user?.ts || g.items[0]?.ts || g.lastTs,
+        links: { sessionId: "" },
+        seen: true,
+        fresh: false,
+        acts: ["seen" as const],
+      }))
+    : [];
+
+  const multiDispatchParents = new Map<string, { rootId: string; total: number }>();
+  const multiDispatchOlderAsks: WorkItemX[] = [];
+  if (includeHistory && asState) {
+    const boardIds = new Set(board.map((it) => it.id));
+    const validRecentIds = new Set(
+      recent.value
+        .filter((row) => row.kind !== "role-main" && !isAnyArchived(row.id, row.lastAt))
+        .map((row) => row.id),
+    );
+    for (const g of anchoredAsThreads) {
+      if (isThreadArchived(g, asState)) continue;
+      const rootId = `as:${g.key}`;
+      if (boardIds.has(rootId)) continue;
+      const dispatched = [...new Set(
+        g.items.flatMap((m) => [m.dispatch?.taskId, m.roleProposal?.taskId]).filter((x): x is string => !!x),
+      )];
+      if (dispatched.length < 2) continue;
+      const matched = dispatched.filter((tid) => boardIds.has(tid) || validRecentIds.has(tid));
+      if (!matched.length) continue;
+      const childMaxAt = Math.max(
+        0,
+        ...matched.map((tid) => board.find((b) => b.id === tid)?.lastAt ?? recent.value.find((row) => row.id === tid)?.lastAt ?? 0),
+      );
+      const lastAt = Math.max(Date.parse(g.lastTs) || 0, childMaxAt);
+      const total = 1 + matched.length;
+      for (const tid of matched) multiDispatchParents.set(tid, { rootId, total });
+      multiDispatchOlderAsks.push({
+        id: rootId,
+        kind: "ask",
+        fromAssistant: true,
+        title: (g.user?.text || threadBriefTitle(g)).replace(/\s+/g, " ").trim().slice(0, 90),
+        who: { roleName: "Ownward", project: "" },
+        column: "done",
+        reason: "",
+        pending: 0,
+        nodes: [],
+        conclusion: "",
+        lastAt,
+        startedAt: g.user?.ts || g.items[0]?.ts || g.lastTs,
+        links: { sessionId: "" },
+        seen: true,
+        fresh: false,
+        acts: ["seen"],
+        collaboration: { rootTaskId: rootId, total, running: 0, needsAttention: 0, reported: matched.length, ownColumn: "done", ownFailed: false, ownSeen: true },
+      });
+    }
+  }
+  const olderAsks: WorkItemX[] = [...nonDispatchOlderAsks, ...multiDispatchOlderAsks];
+
+  const rawPool = mergeSidebarPool(board, recent.value, includeHistory, selected, isAnyArchived, olderAsks);
+  const pool = multiDispatchParents.size
+    ? rawPool.map((it) => {
+        const link = it.kind === "task" && !it.collaboration ? multiDispatchParents.get(it.id) : undefined;
+        return link
+          ? {
+              ...it,
+              collaboration: {
+                rootTaskId: link.rootId,
+                total: link.total,
+                running: 0,
+                needsAttention: 0,
+                reported: link.total - 1,
+                ownColumn: it.column,
+                ownFailed: !!it.failed,
+                ownSeen: it.seen,
+              },
+            }
+          : it;
+      })
+    : rawPool;
   const roomCount = roomsOn ? pool.filter((it) => isRoomMatter(it)).length : 0;
   const scopedPool = scopeSidebarPool(pool, scope);
   const delegatedScoped = delegatedOnlyParentIds(scopedPool);
@@ -382,7 +468,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const delegatedParents = delegatedOnlyParentIds(filteredPool);
   const parentTitles = parentTitleMap(pool);
   const plainUnreadIds = plainUnreadIdsOf(scopedPool, delegatedScoped);
-  const groups = scope === "observe"
+  const allGroups = scope === "observe"
     ? []
     : buildSidebarGroups(filteredPool, mode, currentId, {
         expandAll: scope === "room" || kindFilter === "unread" || kindFilter === "pending",
@@ -404,7 +490,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const pinnedIdleCount = pinned.value.length;
 
   // 从 ⌘K / 今日页 / 深链打开位于默认折叠组内的事项时，自动展开对应二级组并保证激活行可见
-  const hitGroup = groupContainingItem(groups, currentId);
+  const hitGroup = groupContainingItem(allGroups, currentId);
+  // 待处理、未读与协作室筛选保留完整结果，和上方计数一致。
+  const projectView = mode === "project" && scope === "all" && kindFilter === "all";
+  const hidden = projectView ? hiddenProjects(pool, allGroups, hitGroup, dismissed.value) : null;
+  const groups = hidden?.size ? allGroups.filter((g) => g.kind !== "project" || !hidden.has(g.label)) : allGroups;
   useLayoutEffect(() => {
     if (!currentId || !hitGroup || archiveOpen) return;
     const openKey = `${openKeyPrefix}${hitGroup.key}`;
@@ -435,7 +525,9 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
   const onScroll = () => {
     if (ctxMenu) setCtxMenu(null);
     const el = scrollRef.current;
-    if (!el || el.scrollHeight - el.scrollTop - el.clientHeight > 48) return;
+    if (!el) return;
+    if (scrollTopRef) scrollTopRef.current = el.scrollTop;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 48) return;
     for (const g of groups) {
       if (!g.collapsible || g.kind === "pinned") continue;
       const openKey = `${openKeyPrefix}${g.key}`;
@@ -493,38 +585,64 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
 
   const decisionOf = (it: WorkItemX) => (it.pending > 0 ? firstPendingFor(it.links?.sessionId || it.id) : null);
 
-  const renderRightSignal = (sig: ReturnType<typeof sidebarRowSignal>, it: WorkItemX, isRoom: boolean) => {
+  const renderRightSignal = (
+    sig: ReturnType<typeof sidebarRowSignal>,
+    it: WorkItemX,
+    isRoom: boolean,
+    opts: { isTwoLine: boolean },
+  ) => {
+    const ageText = shortAge(it.lastAt);
+    const timeEl = ageText ? (
+      <time
+        class="nx-sb-time"
+        title={formatTime(it.lastAt) || undefined}
+        dateTime={isoTime(it.lastAt)}
+      >
+        {ageText}
+      </time>
+    ) : null;
+
     if (sig.kind === "running") {
       return (
-        <span class="nx-sb-matter-m" data-running="true">
-          {isRoom ? roomRunningLabel(it.room?.stage, t) : t("进行中")}
+        <span class="nx-sb-right">
+          {timeEl}
+          <span class="nx-sb-matter-m" data-running="true">
+            {isRoom ? roomRunningLabel(it.room?.stage, t) : t("进行中")}
+          </span>
         </span>
       );
     }
     if (sig.kind === "action" && sig.label) {
       return (
-        <span class="nx-sb-action-tag" data-tone={sig.tone}>
-          {t(sig.label)}
+        <span class="nx-sb-right">
+          {!opts.isTwoLine && timeEl}
+          <span class="nx-sb-action-tag" data-tone={sig.tone}>
+            {t(sig.label)}
+          </span>
         </span>
       );
     }
     if (sig.kind === "unread") {
       const n = sig.unreadCount;
       return (
-        <span
-          class="nx-sb-unread-slot"
-          data-unread-indicator="true"
-          aria-label={n ? t("{0} 条未读", n) : t("未读")}
-        >
-          {n ? (
-            <span class="nx-sb-unread-badge mono">{n > 99 ? "99+" : n}</span>
-          ) : (
-            <span class="nx-sb-unread-dot" aria-hidden="true" />
-          )}
+        <span class="nx-sb-right">
+          {timeEl}
+          <span
+            class="nx-sb-unread-slot"
+            data-unread-indicator="true"
+            aria-label={n ? t("{0} 条未读", n) : t("未读")}
+          >
+            {n ? (
+              <span class="nx-sb-unread-badge mono">{n > 99 ? "99+" : n}</span>
+            ) : (
+              <span class="nx-sb-unread-dot" aria-hidden="true" />
+            )}
+          </span>
         </span>
       );
     }
-    return null;
+    if (!timeEl) return null;
+    return <span class="nx-sb-right">{timeEl}</span>;
   };
 
   const renderMatter = (it: WorkItemX, group?: SidebarMatterGroup, child = false) => {
@@ -565,7 +683,10 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
         : warn
           ? (it.reason ? t(it.reason) : t("等你处理"))
           : "";
-    const waitAge = dec?.requestedAt ? shortAge(Date.parse(dec.requestedAt)) : shortAge(it.lastAt);
+    const waitMs = (dec?.requestedAt ? Date.parse(dec.requestedAt) : 0) || it.lastAt;
+    const waitAge = shortAge(waitMs);
+    const waitTimeFull = waitMs ? formatTime(waitMs) : "";
+    const waitTimeIso = isoTime(waitMs);
     const parentTitle = !child && it.collaboration?.rootTaskId && it.collaboration.rootTaskId !== it.id
       ? parentTitles.get(it.collaboration.rootTaskId) || ""
       : "";
@@ -736,7 +857,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
       </span>
     );
 
-    const rightSignal = renderRightSignal(displaySig, it, isRoom);
+    const rightSignal = renderRightSignal(displaySig, it, isRoom, { isTwoLine });
 
     return (
       <div key={it.id} class="nx-sb-rowwrap" data-peek={peek ? "true" : undefined} data-has-children={children.length > 0 ? "true" : undefined}>
@@ -788,7 +909,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
                 >
                   {parentTitle && <span class="nx-sb-parent-hint">{parentTitle} ›</span>}
                   <span class="nx-sb-peek-txt">{actionSummary}</span>
-                  {waitAge && <span class="nx-sb-peek-age mono">{waitAge}</span>}
+                  {waitAge && (
+                    <time class="nx-sb-peek-age" title={waitTimeFull || undefined} dateTime={waitTimeIso}>
+                      {waitAge}
+                    </time>
+                  )}
                   <svg class="nx-sb-peek-chev" data-open={peek ? "true" : undefined} viewBox="0 0 12 12" aria-hidden="true"><path d="M3.25 4.5 6 7.25 8.75 4.5" /></svg>
                 </button>
               </div>
@@ -854,6 +979,11 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
               <span class="nx-sb-grp-count" data-tone={warnCount ? "warn" : undefined}>{groupCount}</span>
             </span>
           </button>
+          {projectView && canDismissProject(g, hitGroup) && <MoreMenu label="项目操作" entries={[{
+            key: "dismiss", label: "隐藏项目", danger: true,
+            confirm: t("隐藏项目「{0}」？会话保留，有新活动会自动回来", g.label),
+            run: () => dismissProject(g.label),
+          }]} />}
         </div>
         {shown.length > 0 && (
           <div class="nx-sb-matters-sub" data-nested="true">
@@ -891,7 +1021,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
       title: threadBriefTitle(g) || g.key,
       roleOrProject: assistantName(),
       kindLabel: t("主对话"),
-      lastAt: Date.parse(g.lastTs || g.user?.ts || "") || 0,
+      lastAt: Date.parse(g.lastTs || g.user?.ts || g.items[0]?.ts || "") || 0,
     })),
   ].sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
 
@@ -940,7 +1070,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
             aria-label={t("筛选已归档会话")}
             onInput={(e) => setArchiveQuery((e.currentTarget as HTMLInputElement).value)}
           />
-          <div class="nx-sb-matters" ref={scrollRef}>
+          <SidebarScroll scrollRef={scrollRef}>
             {archivedRecentLoading.value && !archivedRows.length ? (
               <div class="nx-sb-empty">{t("正在载入已归档会话…")}</div>
             ) : archivedRecentError.value && !archivedRows.length ? (
@@ -971,7 +1101,15 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
                       <span class="nx-sb-arch-tag">{row.kindLabel}</span>
                     </div>
                     <div class="nx-sb-arch-row-sub">
-                      <span>{[row.roleOrProject, shortAge(row.lastAt)].filter(Boolean).join(" · ")}</span>
+                      <span class="nx-sb-arch-row-meta">
+                        {row.roleOrProject && <span>{row.roleOrProject}</span>}
+                        {row.roleOrProject && shortAge(row.lastAt) && <span aria-hidden="true"> · </span>}
+                        {shortAge(row.lastAt) && (
+                          <time class="nx-sb-arch-time" title={formatTime(row.lastAt) || undefined} dateTime={isoTime(row.lastAt)}>
+                            {shortAge(row.lastAt)}
+                          </time>
+                        )}
+                      </span>
                       <button
                         type="button"
                         class="nx-sb-arch-restore"
@@ -986,7 +1124,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
                 );
               })
             )}
-          </div>
+          </SidebarScroll>
         </div>
         <div class="nx-sb-bottom">
           <button
@@ -1021,7 +1159,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
             data-scoped={viewTriggerScoped ? "true" : undefined}
             aria-haspopup="menu"
             aria-expanded={viewMenuOpen}
-            title={t("切换分组方式或会话范围（⌘G 切换分组）")}
+            title={t("切换分组方式或会话范围（{0} 切换分组）", modKey("G"))}
             onClick={() => setViewMenuOpen((v) => !v)}
           >
             <span>{viewTriggerLabel}</span>
@@ -1043,7 +1181,7 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
                   <MenuCheckIcon />
                   <span>{t("默认分组")}</span>
                 </span>
-                <span class="nx-sb-pop-meta mono">⌘G</span>
+                <span class="nx-sb-pop-meta mono">{modKey("G")}</span>
               </button>
               <button
                 type="button"
@@ -1171,8 +1309,8 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
         </div>
       )}
       {scope !== "observe" && workStale.value && <div class="nx-sb-stale" role="status">{t("列表可能过期")}</div>}
-      <div class="nx-sb-matters" ref={scrollRef} onScroll={onScroll}>
-        {scope === "observe" ? <ObserveSidebar selected={r.item} onOpen={openMatter} visible /> : groups.length === 0 ? (
+      <SidebarScroll scrollRef={scrollRef} onScroll={onScroll}>
+        {scope === "observe" ? <ObserveSidebar selected={r.item} onOpen={openMatter} visible /> : !groups.length && !hidden?.size ? (
           <div class="nx-sb-empty">
             {scope === "room" && roomCount === 0 && workItems.value ? (
               <>
@@ -1215,7 +1353,18 @@ export function SidebarMatters({ onNavigate }: { onNavigate?: () => void }) {
         ) : (
           groups.map(renderGroup)
         )}
-      </div>
+        {!!hidden?.size && (
+          <details class="nx-sb-hidden-projects">
+            <summary>{t("已隐藏项目（{0}）", hidden.size)}</summary>
+            {[...hidden].map((name) => (
+              <div key={name} class="nx-sb-arch-row-top">
+                <span class="nx-sb-arch-row-t" title={name}>{name}</span>
+                <button type="button" class="nx-sb-arch-restore" data-restore-project={name} onClick={() => void dismissProject(name, true)}>{t("恢复项目")}</button>
+              </div>
+            ))}
+          </details>
+        )}
+      </SidebarScroll>
       {scope !== "observe" && (
         <div class="nx-sb-bottom">
           {idleList.length > 0 && !idleSnoozed && (

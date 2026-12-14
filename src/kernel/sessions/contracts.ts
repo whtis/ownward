@@ -3,10 +3,6 @@ import type { SessionProviderId } from "../../sessions/repository.ts";
 
 export type SessionCapability = "stream" | "resume" | "interrupt" | "approval" | "images" | "tools" | "add-dir" | "set-access" | "set-options" | "new-session" | "fork";
 export type KernelGrantedAccess = "workspace" | "full-access" | "bypass";
-export function parseSessionMigrationMode(value: unknown): "off" | "runner" { if (value === undefined) return "runner"; if (value !== "off" && value !== "runner") throw new Error(`未知 sessionRunnerMode: ${String(value)}（仅支持 off/runner）`); return value; }
-/** Runner canary is stable by persisted task identity. Empty allowlist means all tasks when mode=runner. */
-export function validateSessionRunnerTaskIds(value: unknown): string[] { if (value === undefined) return []; if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !id)) throw new Error("sessionRunnerTaskIds 必须是字符串数组"); return [...new Set(value)]; }
-export function effectiveSessionMigrationMode(value: unknown, identities: string | readonly string[], allowlist: unknown): "off" | "runner" { const mode = parseSessionMigrationMode(value), ids = Array.isArray(identities) ? identities : [identities], allowed = validateSessionRunnerTaskIds(allowlist); if (mode !== "runner") return mode; if (!allowed.length) return "runner"; return ids.some((id) => allowed.includes(id)) ? "runner" : "off"; }
 export interface SessionInput { text: string; images?: DevImage[]; clientMutationId?: string; /** 独占一帧、不接走挂起的回合：要能按 clientMutationId 查到它对应的那条命令 */ solo?: boolean; }
 export interface KernelSessionGrants { roots: string[]; access: KernelGrantedAccess; }
 export interface KernelSessionDto {

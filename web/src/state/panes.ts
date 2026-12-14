@@ -5,6 +5,7 @@ export type PaneId =
   | "rail"
   | "drawer"
   | "matters"
+  | "sidePane"
   | "roomBoard"
   | "roles"
   | "notes"
@@ -33,6 +34,7 @@ export const SHELL_PAD_W = 6;
 export const CHAT_MIN_W = 480;
 export const DRAWER_FIT_W = 320;
 export const MATTERS_FIT_W = 300;
+export const SIDE_PANE_FIT_W = 340;
 export const PLUGIN_INSP_FIT_W = 340;
 
 const PREFIX = "ownward-v4-pane-";
@@ -44,6 +46,7 @@ export const PANE_SPECS: Record<PaneId, PaneSpec> = {
   rail: spec("rail-w", 248, 216, 420, undefined, CHAT_MIN_W, 148),
   drawer: spec("drawer-w", 420, 320, 760, 0.58, CHAT_MIN_W),
   matters: spec("matters-w", 300, 240, 460, 0.45, CHAT_MIN_W),
+  sidePane: spec("side-pane-w", 480, 340, 880, 0.58, CHAT_MIN_W),
   roomBoard: spec("room-board-w", 360, 300, 640, 0.5, 420),
   roles: spec("roles-w", 284, 220, 460, 0.45, 420),
   notes: spec("notes-w", 280, 220, 460, 0.45, 420),

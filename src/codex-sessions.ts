@@ -6,7 +6,7 @@ import { join } from "path";
 import type { CcMessage, CcSessionMeta } from "./cc-sessions.ts";
 import { isWithinDataDir } from "./internal-path.ts";
 import { CodexRolloutDecoder, readCodexRolloutWindow } from "./providers/transcript-history.ts";
-import { DATA, log } from "./util.ts";
+import { DATA } from "./util.ts";
 import { humanText, sessionTitle } from "./session-head.ts";
 import { codexSessionRoots } from "./host-homes.ts";
 
@@ -224,5 +224,3 @@ export function readCodexMessages(path: string, after = 0, before?: number, full
   }
   return { messages, offset, truncated, plan, tokens, before: window.before };
 }
-
-export function clearCodexListCache() { listCache = null; }

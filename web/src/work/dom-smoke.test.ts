@@ -1,51 +1,58 @@
 // 组件冒烟（happy-dom）：收件箱四桶画得出来、家族 ×n、按项目、peek 三个键与灰档、手机胶囊、点一行地址跟着变；队列条按 queueId 撤；
 // 请求坞点「本任务都允许」打 /api/decisions/<id> 且 body 正确、409 显示「已在别处处理」；提问单选即答；全程不打旧的审批接口（LEGACY，grep 新前端源码不该出现它的字面量）。
 // 这个文件往 globalThis 装了一整套 DOM，所以在 verify.sh 里单独一个 bun 进程跑（SERIAL_TEST_FILES），不污染别的测试。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=work" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
 /** 旧的审批接口（移动端还在用）。拼出来而不是写字面量：验收要求 grep 新前端源码找不到它 */
 const LEGACY = ["", "api", "dev", "decision"].join("/");
-let h: any, render: any, act: any;
-const flush = () => new Promise((r) => setTimeout(r, 30));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    if (String(url).startsWith("/api/decisions/") && String(url).includes("elsewhere")) {
+const { h, render, act, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=work",
+  defaultReply: { ok: true, queued: [], items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" },
+  fetch: ({ url }) => {
+    if (url.startsWith("/api/decisions/") && url.includes("elsewhere")) {
       const decision = { id: "t1:elsewhere", state: "decided", outcome: { by: "human", choice: "deny", at: new Date().toISOString(), via: "lark" } };
-      return new Response(JSON.stringify({ ok: false, msg: "这条审批已经答过了", errorCode: "DECISION_ALREADY_SETTLED", decision }), { status: 409 });
+      return jsonRes({ ok: false, msg: "这条审批已经答过了", errorCode: "DECISION_ALREADY_SETTLED", decision }, 409);
     }
-    return new Response(JSON.stringify({ ok: true, queued: [], items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+    return undefined;
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
+const flush = () => sleep(30);
 
 const item = (id: string, column: string, o: Record<string, unknown> = {}) => ({
   id, kind: "task", title: `标题 ${id}`, who: { roleName: "api-gateway Owner", project: "api-gateway" }, column, reason: "", pending: 0, nodes: [],
   conclusion: "", lastAt: Date.now() - 60_000, links: { sessionId: id }, seen: false, fresh: false, acts: [], ...o,
 });
 
+async function makeGroupList() {
+  const { route } = await import("../router.ts");
+  const { groupMode, workItems } = await import("../state/work.ts");
+  const { visibleWorkItems } = await import("../state/labs.ts");
+  const { sidebarGroups } = await import("./sidebar-groups-model.ts");
+  const { buildSidebarGroups } = await import("./sidebar-matters-model.ts");
+  const { GroupBlock } = await import("./ListRows.tsx");
+  return function GroupList() {
+    const mode = groupMode.value === "project" ? "project" : "status";
+    const items = visibleWorkItems(workItems.value?.items ?? []);
+    const groups = mode === "project"
+      ? buildSidebarGroups(items, "project", route.value.item).map((group) => ({
+          ...group, project: group.label, count: group.items.length, hidden: 0,
+        }))
+      : sidebarGroups(items, null);
+    const visible = groups.some((gr) => gr.count > 0) ? groups.filter((gr) => gr.count > 0) : groups;
+    return h("div", {}, visible.map((gr) => h(GroupBlock, { key: gr.key, g: gr, all: items, sel: route.value.item })));
+  };
+}
+
 test("收件箱：四桶 + 计数，需要你那行第二行带暖色状态、已完成默认折叠；点一行地址变成 item + 默认视图", async () => {
   const { workItems } = await import("../state/work.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   workItems.value = { items: [item("a", "needs-you", { reason: "待批准", pending: 1 }), item("b", "running"), item("c", "done", { conclusion: "改好了", fresh: true, acts: ["seen"] }), item("d", "done", { seen: true })] as any, columns: { "needs-you": 1, running: 1, done: 2 }, generatedAt: "" };
   const root = document.createElement("div"); document.body.appendChild(root);
   await act(() => render(h(List, {}), root));
-  expect([...root.querySelectorAll(".nx-grp")].map((x) => x.getAttribute("data-key"))).toEqual(["sec:conv", "needs-you", "running", "review", "done"]);   // 顶上固定一个「对话」区（主助手入口）
-  expect([...root.querySelectorAll(".nx-grp-count")].map((x) => x.textContent)).toEqual(["1", "1", "1", "1", "1"]);
+  expect([...root.querySelectorAll(".nx-grp")].map((x) => x.getAttribute("data-key"))).toEqual(["needs-you", "running", "review", "done"]);
+  expect([...root.querySelectorAll(".nx-grp-count")].map((x) => x.textContent)).toEqual(["1", "1", "1", "1"]);
   expect(root.querySelector('.nx-row[data-bucket="needs-you"] .nx-row-st')?.getAttribute("data-tone")).toBe("wait");
   expect(root.querySelector('.nx-row[data-bucket="needs-you"] .nx-glyph')?.getAttribute("data-glyph")).toBe("half");
   expect(root.querySelector('.nx-row[data-bucket="running"] .nx-glyph')?.getAttribute("data-glyph")).toBe("dot");
@@ -61,7 +68,7 @@ test("收件箱：四桶 + 计数，需要你那行第二行带暖色状态、�
 
 test("待看里的普通结论：行首圆圈就是勾选框，点了只标这一条、不打开这件事；失败的、需要你的圆圈不可点，右边也不再有「看过」按钮", async () => {
   const { workItems } = await import("../state/work.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   workItems.value = { items: [
     item("r1", "done", { reason: "", acts: ["seen"] }),
     item("r2", "done", { reason: "", acts: ["seen"] }),
@@ -84,7 +91,7 @@ test("待看里的普通结论：行首圆圈就是勾选框，点了只标这�
 
 test("失败的行带「忽略」：点了打 /api/work/items/seen、不打开这件事；没失败 / 没 seen 动作的不画", async () => {
   const { workItems } = await import("../state/work.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   const before = location.search;
   workItems.value = { items: [
     item("f1", "needs-you", { kind: "ask", failed: true, reason: "出错了", acts: ["assistant", "seen"] }),
@@ -106,7 +113,7 @@ test("失败的行带「忽略」：点了打 /api/work/items/seen、不打开�
 
 test("家族：收件箱只摆代表条、标题后 ×n；点芯片展开族内其它条；按项目分组时组头是 8px 项目色块", async () => {
   const { workItems, setGroupMode, expandedFamilies } = await import("../state/work.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   const fam = (id: string, latest: boolean, lastAt: number) => item(id, "done", { headline: "加 multiply 并补测试", family: { key: "k1", count: 3, ids: ["f1", "f2", "f3"], latest }, lastAt, who: { roleName: "p2 Owner", project: "p2-sandbox" } });
   workItems.value = { items: [fam("f1", true, 30), fam("f2", false, 20), fam("f3", false, 10), item("x", "needs-you", { pending: 1, diffstat: { add: 8, del: 2 } })] as any, columns: { "needs-you": 1, running: 0, done: 3 }, generatedAt: "" };
   const root = document.createElement("div"); document.body.appendChild(root);
@@ -120,7 +127,7 @@ test("家族：收件箱只摆代表条、标题后 ×n；点芯片展开族内�
   expect([...root.querySelectorAll('.nx-row[data-sub="true"]')].map((x) => x.getAttribute("data-id"))).toEqual(["f2", "f3"]);
   expect(location.search).not.toContain("item=f");   // 点芯片不打开那件事（地址里也没有 view）
   await act(() => { setGroupMode("project"); });
-  expect([...root.querySelectorAll(".nx-grp-name")].map((x) => x.textContent)).toEqual(["对话", "api-gateway", "p2-sandbox"]);
+  expect([...root.querySelectorAll(".nx-grp-name")].map((x) => x.textContent)).toEqual(["api-gateway", "p2-sandbox"]);
   expect(root.querySelectorAll(".nx-grp-sq").length).toBe(2);
   await act(() => { setGroupMode("status"); expandedFamilies.value = []; });
   render(null, root);
@@ -134,7 +141,7 @@ const decision = (id: string, o: Record<string, unknown> = {}) => ({
 test("peek：等宽原文 + 理由 + 三个键；rememberLimit=none 时「本任务」灰掉；允许一次 / 拒绝各打 /api/decisions/<id>，答完 peek 收起", async () => {
   const { workItems, togglePeek, peekItem } = await import("../state/work.ts");
   const { pendingDecisions } = await import("../state/decisions.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   workItems.value = { items: [item("p1", "needs-you", { reason: "待批准", pending: 1 }), item("p2", "needs-you", { reason: "待批准", pending: 1 })] as any, columns: { "needs-you": 2, running: 0, done: 0 }, generatedAt: "" };
   pendingDecisions.value = [decision("p1:r1", { rememberLimit: "none" }), decision("p2:r1", { rememberLimit: "any" })] as any;
   const root = document.createElement("div"); document.body.appendChild(root);
@@ -169,7 +176,7 @@ test("peek：拒绝 body 只有 choice；Decision 没带 rememberLimit 时看当
   const { workItems, togglePeek } = await import("../state/work.ts");
   const { pendingDecisions } = await import("../state/decisions.ts");
   const { session } = await import("../state/session.ts");
-  const { List } = await import("./List.tsx");
+  const List = await makeGroupList();
   workItems.value = { items: [item("p3", "needs-you", { reason: "待批准", pending: 1 }), item("p4", "needs-you", { reason: "待上线：verify 通过" })] as any, columns: { "needs-you": 2, running: 0, done: 0 }, generatedAt: "" };
   pendingDecisions.value = [decision("p3:r1")] as any;
   session.value = { id: "p3", dev: { messages: [], turn: "idle", pending: [{ requestId: "r1", decisionId: "p3:r1", rememberLimit: "session" }] } as any, error: "", loadedAt: 0 };
@@ -228,7 +235,7 @@ test("队列条：✕ 按 queueId 撤（规则 11），没带 id 的不画 ✕�
   const dev = { messages: [], turn: "running", control: "ownward", backend: "claude", queued: [{ id: "q-1", text: "排队的话" }, { text: "老 daemon 没 id" }], pending: [{ toolName: "Bash", brief: "Bash: rm -rf x", requestId: "r1" }] };
   session.value = { id: "t1", dev: dev as any, error: "", loadedAt: Date.now() };
   const root = document.createElement("div"); document.body.appendChild(root);
-  await act(() => render(h("div", {}, h(Composer, { item: item("t1", "running"), target: { kind: "session", sessionId: "t1" }, dev, task: null }), h(Dock, { sessionId: "t1" })), root));
+  await act(() => render(h("div", {}, h(Composer, { item: item("t1", "running"), target: { kind: "session", sessionId: "t1" }, dev }), h(Dock, { sessionId: "t1" })), root));
   const xs = root.querySelectorAll(".nx-queue-item button");
   expect(xs.length).toBe(1);
   calls.length = 0;

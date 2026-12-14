@@ -50,61 +50,6 @@ fun investigable(a: Action): Boolean {
     return a.kind == "follow_up" || Regex("\\bCI\\b").containsMatchIn(text) || Regex("失败|crash", RegexOption.IGNORE_CASE).containsMatchIn(text)
 }
 
-/* ---------------- 预制草稿（Staged Actions） ---------------- */
-
-private val STAGE_ERR = mapOf("llm_unavailable" to tr("模型暂时不可用", "The model is temporarily unavailable"), "context_unavailable" to tr("取不到上下文", "Couldn't get context"), "parse" to tr("模型输出解析失败", "Couldn't parse the model output"), "budget" to tr("今日预制额度已用完", "Today's drafting quota is used up"))
-fun stageErr(code: String?): String = STAGE_ERR[code.orEmpty()] ?: code?.ifEmpty { null } ?: tr("未知原因", "unknown reason")
-
-/** tone："" | accent | warn | bad；toggle = 能展开看草稿 */
-data class StageBadge(val tone: String, val text: String, val title: String, val toggle: Boolean)
-
-fun stageBadge(a: Action): StageBadge? {
-    val st = a.stage ?: return null
-    return when (st.status) {
-        "ready" -> StageBadge("accent", tr("草稿就绪", "Draft ready"), tr("展开草稿", "Expand draft"), true)
-        "stale" -> StageBadge("warn", tr("草稿已更新", "Draft updated"), tr("草稿生成后又有新消息，发送前留意；可重新生成", "New messages arrived after the draft was made; check before sending, or regenerate"), true)
-        "running" -> StageBadge("", tr("预制中…", "Drafting…"), "", false)
-        "queued" -> StageBadge("", tr("待预制", "Waiting to draft"), if (!st.error.isNullOrEmpty()) stageErr(st.error) else "", false)
-        "failed" -> StageBadge("bad", tr("预制失败", "Drafting failed"), tr("预制失败：", "Drafting failed: ") + stageErr(st.error), false)
-        else -> null
-    }
-}
-
-/** 卡上折叠态的一行预览：只有就绪 / 已更新才给 */
-fun stagePreview(a: Action): String {
-    val st = a.stage ?: return ""
-    return if (!st.preview.isNullOrEmpty() && (st.status == "ready" || st.status == "stale")) st.preview else ""
-}
-
-data class MailRefId(val id: String, val account: String? = null)
-
-/** mail_id 可写成 `<账号邮箱>:<id>`（同 src/staging.ts parseMailRef） */
-fun mailRef(a: Action): MailRefId? {
-    val s = a.ref.mail_id.orEmpty().trim()
-    if (s.isEmpty()) return null
-    val i = s.lastIndexOf(':')
-    return if (i > 0) MailRefId(s.substring(i + 1), s.substring(0, i)) else MailRefId(s)
-}
-
-sealed class SendPlan {
-    object Copy : SendPlan()
-    data class Mail(val id: String, val account: String? = null, val resolveAfter: Boolean = true) : SendPlan()
-    data class Lark(val chatId: String, val resolveAfter: Boolean) : SendPlan()
-    data class None(val why: String) : SendPlan()
-}
-
-/** 草稿怎么发：review_brief 只复制；Gmail 回邮件；其余回飞书会话；缺 id 不能发（按钮禁用并说明） */
-fun stageSendPlan(a: Action, artKind: String? = null): SendPlan {
-    if ((artKind?.ifEmpty { null } ?: a.stage?.kind) == "review_brief") return SendPlan.Copy
-    if (a.source == "gmail") return mailRef(a)?.let { SendPlan.Mail(it.id, it.account) } ?: SendPlan.None(tr("缺邮件 id，无法直接发送", "Missing the email id; can't send directly"))
-    val chat = a.ref.chat_id?.ifEmpty { null } ?: return SendPlan.None(tr("缺会话 id，无法直接发送", "Missing the chat id; can't send directly"))
-    // /api/lark/send 只收 lark:<chat_id> 这一种 id 的行动项；别的 id 形态发完要自己补一刀 resolved
-    return SendPlan.Lark(chat, resolveAfter = a.id != "lark:$chat")
-}
-
-/** 与原稿一致算「原样采用」，否则算「改过」——预制质量的反馈信号 */
-fun stageOutcome(text: String, body: String): String = if (text.trim() == body.trim()) "sent_as_is" else "edited"
-
 /* ---------------- 页头 ---------------- */
 
 /** 问候按 daemon 时区的钟点（hour 由调用方按 /api/state.timezone 算好传进来） */

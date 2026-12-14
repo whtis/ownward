@@ -7,8 +7,8 @@ import { freePort, isolatedEnv, prepareRoot } from "../test/daemon-fixture.ts";
 import { launchCdp } from "./cdp.ts";
 import { verifyImportedObservation } from "./observe-import-smoke.ts";
 
-async function waitFor(description: string, check: () => Promise<unknown>) {
-  for (let i = 0; i < 150; i++) {
+async function waitFor(description: string, check: () => Promise<unknown>, maxAttempts = 300) {
+  for (let i = 0; i < maxAttempts; i++) {
     if (await check()) return;
     await Bun.sleep(100);
   }
@@ -39,7 +39,7 @@ async function runViewport(viewport: { width: number; height: number }) {
   writeFileSync(join(dirs.bin, "claude"), `#!/bin/sh
 if [ "$1" != "-p" ]; then exit 1; fi
 i=0
-while [ ! -f "$HOME/release-model" ] && [ "$i" -lt 60 ]; do sleep 1; i=$((i+1)); done
+while [ ! -f "$HOME/release-model" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done
 echo '{"overview":"Imported smoke project","candidates":[]}'
 `, { mode: 0o755 });
   const port = await freePort();
@@ -53,7 +53,10 @@ echo '{"overview":"Imported smoke project","candidates":[]}'
     const browser = cdp = await launchCdp();
     await browser.open(base + "/?tab=roles&item=onboarding", { ...viewport, waitMs: 100 });
     const button = 'document.querySelector("[data-act=submit-onboarding-import]")';
-    await waitFor("import button unavailable", () => browser.ev(`(${button} && !${button}.disabled)`));
+    // 手机没有桌面导航栏的状态灯。两种布局都要等到 EventSource 真正连通。
+    await waitFor("import button or live stream unavailable", () => browser.ev(
+      `document.querySelector('.nx-shell')?.dataset.live === "connected" && !!${button} && !${button}.disabled`,
+    ));
     await browser.ev(`${button}.click()`);
     const started = performance.now();
     await waitFor("workbench did not open while import running", () => browser.ev(`location.search.includes("item=assistant") && [...document.querySelectorAll('[data-import-progress="running"]')].some(e => e.getClientRects().length) && !document.querySelector('.nx-ob-card')`));

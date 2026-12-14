@@ -918,7 +918,7 @@ export async function sweepGitHygieneSchedule(deps: GitHygieneDeps = {}): Promis
 export function registerGitHygieneTools(): void {
   registerAgentTool({
     name: "git_hygiene_scan",
-    kinds: ["org-main", "task", "topic-master"],
+    kinds: ["org-main", "task"],
     annotations: { readOnlyHint: true },
     description: "只读扫描多项目 Git 仓库与 Ownward Worktree 的清理状态（未提交改动、未推送提交、已合并未删分支、陈旧分支与残留 Worktree），可选直接生成可访问的 HTML 分享清单。",
     inputSchema: {

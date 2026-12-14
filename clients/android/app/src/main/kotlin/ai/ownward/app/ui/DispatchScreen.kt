@@ -93,7 +93,7 @@ import kotlinx.coroutines.launch
 /** /api/work 只认这三个引擎（src/verticals.ts 白名单）；chat 的 codex-alt 之类第二账号键派任务不可用 */
 private val ENGINES = listOf("claude" to "Claude", "codex" to "Codex", "codebuddy" to "CodeBuddy", "agy" to "Antigravity", "pi" to "pi")
 
-/** 服务端 chat.providers 没配该引擎时的兜底型号表（与 web/app.js 同一份） */
+/** 服务端 /api/providers/catalog 暂不可用时的离线兜底型号表 */
 private val FALLBACK_MODELS = mapOf(
     "claude" to listOf("fable", "opus", "sonnet", "haiku"),
     "codex" to listOf("gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"),
@@ -193,7 +193,7 @@ private const val STANDBY_PROMPT = "你是常驻结对助手。本条只是开�
  * 派新任务（web「派任务」弹窗的手机版）。
  * 固定 bg=true：手机上没有 terminal 通道（terminal 模式会在 daemon 那台机器上弹终端）。
  * 默认值由服务端下发（state.dispatchDefaults），候选目录来自 /api/projects，
- * 型号表复用 /api/chat/providers（同一台机器能用的模型是同一批，不另维护）。
+ * 型号表由服务端 /api/providers/catalog 实时下发（同一台机器能用的模型是同一批，不另维护）。
  * 派发成功直接进会话（onDispatched），不停在列表。
  *
  * 谁来接（src/role-auto.ts）：缺省「自动」——按目录匹配这个仓库的项目 Owner，没有就在派发时建；

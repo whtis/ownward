@@ -58,7 +58,6 @@ final class AssistantStore {
     var state: AssistantState?
     var work: [WorkItem] = []
     var archivedSessions: [String: Int64] = [:]
-    var topics: [TopicView] = []
     var assistantName: String = "Ownward"
     var error: String?
     var notice: String?
@@ -109,10 +108,9 @@ final class AssistantStore {
         }()
         async let workTask = try? client.workItems()
         async let archivedTask = try? client.archivedSessions()
-        async let topicsTask = try? client.topics()
         async let stateTask = try? client.state()
 
-        let (assistantRes, workRes, archivedRes, topicsRes, stateRes) = await (assistantTask, workTask, archivedTask, topicsTask, stateTask)
+        let (assistantRes, workRes, archivedRes, stateRes) = await (assistantTask, workTask, archivedTask, stateTask)
         switch assistantRes {
         case .success(let next):
             if next != state { state = next }
@@ -125,7 +123,6 @@ final class AssistantStore {
         }
         if let w = workRes, w.items != work { work = w.items }
         if let arch = archivedRes, arch.ok, arch.archived != archivedSessions { archivedSessions = arch.archived }
-        if let tp = topicsRes, tp.topics != topics { topics = tp.topics }
         if let snap = stateRes,
            let name = snap.assistantName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty,
@@ -139,7 +136,6 @@ final class AssistantStore {
         let busy = !(state?.busy.isEmpty ?? true)
             || !visibleTurnControls(state).isEmpty
             || (state?.activity.contains { $0.state == "running" } ?? false)
-            || topics.contains { $0.status == "open" || $0.status == "verifying" }
         return busy ? .milliseconds(1500) : .seconds(10)
     }
 
@@ -640,15 +636,6 @@ struct AssistantView: View {
                     }
 
                     if let st {
-                        let threadDispatchedIds: [String: Set<String>] = Dictionary(uniqueKeysWithValues: threads.map { g in
-                            (g.key, Set(g.items.compactMap { $0.dispatch?.taskId }.filter { !$0.isEmpty }))
-                        })
-                        let matchedTopicIds = Set(threads.flatMap { g in
-                            let ids = threadDispatchedIds[g.key] ?? []
-                            return store.topics.filter { ids.contains($0.masterTaskId) }.map(\.id)
-                        })
-                        let orphanTopics = store.topics.filter { $0.status != "done" && !matchedTopicIds.contains($0.id) }
-
                         if !st.busy.isEmpty && !hasTurnControl && st.breaker == nil {
                             HStack(spacing: 10) {
                                 ThinkingDots()
@@ -658,8 +645,6 @@ struct AssistantView: View {
                         }
 
                         ForEach(bento.active) { g in
-                            let ids = threadDispatchedIds[g.key] ?? []
-                            let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
                             AssistantCardShell(
                                 client: client,
                                 g: g, st: st, state: asThreadState(g, st, task: lookup),
@@ -669,7 +654,6 @@ struct AssistantView: View {
                                 continuing: g.key == continuingKey,
                                 unreadIds: unreadBoardIds(for: g),
                                 consults: consults.byThread[g.key] ?? [],
-                                topics: blockTopics,
                                 store: store,
                                 enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                 replyText: $replyText,
@@ -806,8 +790,6 @@ struct AssistantView: View {
 
                         if settledVisible {
                             ForEach(bento.settled) { g in
-                                let ids = threadDispatchedIds[g.key] ?? []
-                                let blockTopics = store.topics.filter { ids.contains($0.masterTaskId) }
                                 AssistantCardShell(
                                     client: client,
                                     g: g, st: st, state: asThreadState(g, st, task: lookup),
@@ -817,7 +799,6 @@ struct AssistantView: View {
                                     continuing: g.key == continuingKey,
                                     unreadIds: unreadBoardIds(for: g),
                                     consults: consults.byThread[g.key] ?? [],
-                                    topics: blockTopics,
                                     store: store,
                                     enginePicker: DraftEnginePicker(client: client, selection: $replyEngines[g.key]),
                                     replyText: $replyText,
@@ -894,11 +875,6 @@ struct AssistantView: View {
 
                         if !consults.other.isEmpty {
                             ConsultCard(list: consults.other, other: true).padding(.horizontal, 12)
-                        }
-                        if !orphanTopics.isEmpty {
-                            ForEach(orphanTopics) { tp in
-                                TopicCardView(topic: tp, work: store.work, openItem: openItem).padding(.horizontal, 12)
-                            }
                         }
                     }
                     Spacer(minLength: 20)
@@ -1646,7 +1622,6 @@ private struct AssistantCardShell: View {
     let continuing: Bool
     let unreadIds: [String]
     let consults: [AssistantActivity]
-    let topics: [TopicView]
     let store: AssistantStore
     let enginePicker: DraftEnginePicker
     @Binding var replyText: String
@@ -1744,7 +1719,7 @@ private struct AssistantCardShell: View {
                         Button(tr("打开会话", "Open session")) { Haptics.tap(); openItem(shiftTaskId) }
                             .font(.owLabelS).buttonStyle(.borderless)
                     }
-                    if g.user != nil {
+                    if canContinueThread(g) {
                         Button(tr("接着说", "Follow up")) { onStartContinue() }
                             .font(.owLabelS).buttonStyle(.borderless)
                     }
@@ -1771,9 +1746,6 @@ private struct AssistantCardShell: View {
                     Text(title).font(.owBodyM.weight(.semibold)).foregroundStyle(OW.text)
                 }
                 if !consults.isEmpty { ConsultCard(list: consults) }
-                ForEach(topics) { tp in
-                    TopicCardView(topic: tp, work: work, openItem: openItem)
-                }
                 ForEach(Array(turns.enumerated()), id: \.element.key) { idx, turn in
                     if idx > 0 { Divider() }
                     if let u = turn.user {
@@ -1908,7 +1880,7 @@ private struct AssistantCardShell: View {
                 }
 
                 HStack(spacing: 12) {
-                    if g.user != nil && !continuing {
+                    if canContinueThread(g) && !continuing {
                         Button(tr("接着这件事说", "Follow up")) { onStartContinue() }
                             .font(.owLabelS).buttonStyle(.borderless)
                     }

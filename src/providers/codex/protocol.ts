@@ -1,6 +1,6 @@
 import { isAbsolute } from "path";
 import type { RunnerAttachmentRef } from "../../runner/attachments.ts";
-import { CODEX_EFFORTS, DEFAULT_CODEX_MODEL, isCodexEffort, isCodexModelEffortPair, MODEL_ID_RE, type CodexEffort } from "../../session-options.ts";
+import { isCodexEffort, isCodexModelEffortPair, MODEL_ID_RE, type CodexEffort } from "../../session-options.ts";
 
 export { CODEX_EFFORTS, CODEX_MODEL_EFFORTS, DEFAULT_CODEX_MODEL } from "../../session-options.ts";
 export type { CodexEffort } from "../../session-options.ts";

@@ -103,7 +103,7 @@ function domainDirectory(): string {
     const dir = grantedDir(option);
     if (!dir || isWithinRoleVault(dir)) continue;
     // A missing/failed repo lookup must never send a domain task into another project's checkout.
-    const r = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"], { stdout: "ignore", stderr: "pipe", timeout: 3500, env: { ...process.env, LC_ALL: "C" } });
+    const r = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"], { stdout: "ignore", stderr: "pipe", timeout: 10_000, env: { ...process.env, LC_ALL: "C" } });
     if (r.exitCode === 128 && r.stderr.toString().includes("not a git repository")) return dir;
   }
   throw new ProposalError("没有已授权的非仓库工作目录。请先设置派发默认目录，再重试。");

@@ -7,7 +7,8 @@ import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journal
 import type { ProviderEventInput, RunnerProvider } from "../../runner/server.ts";
 import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import { classifyVerifyCommand, verifyOutcome } from "../../verify-commands.ts";
-import { killTree } from "../claude-code/adapter.ts";
+import { killTree } from "../../process-tree.ts";
+import { resolveSpawnCommand } from "../../spawn-command.ts";
 import { readAgyTranscript } from "./transcript.ts";
 import { readAgyAgentTools, type AgyMcpServer, type AgyMcpServerStdio } from "../../agent-tools.ts";
 import {
@@ -45,7 +46,7 @@ const MAX_NOSHELL_RECOVERY = 2;
 
 function noShellRecoveryPrompt(tools: readonly string[]): string {
   const list = tools.length ? tools.join("、") : "受限工具";
-  return `【系统提示】刚才调用的工具（${list}）在当前只读主会话（noShell）中被禁止，Antigravity 因此中止了上一步。不要再调用任何 shell 命令、写文件工具或非 Ownward 的第三方 MCP 工具（如 agy-fast）；请仅使用只读文件工具（Read/Grep/Glob）或 Ownward 内置工具（如 list_roles / list_tasks / dispatch_task / dispatch_line / ask_user），直接给用户回复或把任务派给对应角色完成。`;
+  return `【系统提示】刚才调用的工具（${list}）在当前只读主会话（noShell）中被禁止，Antigravity 因此中止了上一步。不要再调用任何 shell 命令、写文件工具或非 Ownward 的第三方 MCP 工具（如 agy-fast）；请仅使用只读文件工具（Read/Grep/Glob）或 Ownward 内置工具（如 list_roles / list_tasks / dispatch_task / ask_user），直接给用户回复或把任务派给对应角色完成。`;
 }
 
 function mergePromptUsage(prev: unknown, next: unknown): unknown {
@@ -878,7 +879,7 @@ export class AgyRunnerProvider implements RunnerProvider {
         cliDir = noShellCliSettings(this.options.dataRoot!, cliRoot);
         args.push("--cli_dir_name", relative(cliRoot, cliDir));
       }
-      proc = Bun.spawn(args, {
+      proc = Bun.spawn(resolveSpawnCommand(args, { env: cleanEnv }), {
         cwd: session.cwd,
         stdin: "pipe",
         stdout: "pipe",

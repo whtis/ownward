@@ -31,11 +31,11 @@ const TIERS: Record<string, SettingTier> = {
   quietHours: "public",
   notify: "public",
   vault: "public",
+  memory: "public",
   share: "advanced",
   gitHygiene: "public",
   heartbeat: "public",
   activeEngine: "public",
-  chat: "public",
   connectors: "public",
   approval: "public",
   assistant: "public",
@@ -61,13 +61,11 @@ function valueType(value: unknown): SettingValueType {
   throw new Error(`不支持的设置默认值类型：${typeof value}`);
 }
 
-const INTERNAL_PATH = /^(?:\/architecture\/(?:sessionRunnerMode|sessionRunnerTaskIds)|\/connectors\/externalPaths$|\/connectors\/lark\/eventKeys$|\/providers\/[^/]+\/version$)/;
+const INTERNAL_PATH = /^(?:\/connectors\/lark\/eventKeys$|\/providers\/[^/]+\/version$)/;
 const ADVANCED_PATH = /^(?:\/dashboard\/|\/triage\/|\/llm\/|\/dispatch\/|\/roles\/|\/watchdog\/|\/engine\/|\/providers\/|\/architecture\/)/;
 const HIGH_RISK_PATH = /(?:\/dispatch\/autoApprove\/(?:enabled|protectedBranches)$|\/dashboard\/(?:port|listen)$|Bin$|\/command$|\/allowedRoots$|\/allowFullAccess$|\/worktreeRoot$|\/vault\/root$|\/share\/root$)/;
 const RESTART_REQUIRED_PATH = /^\/dashboard\/(?:port|listen)$/;
 const SENSITIVE_PATH = /(?:password|secret|token|api[-_]?key|credential)/i;
-
-export const OBJECT_LEAF_PATHS: ReadonlySet<string> = new Set();
 
 function leafTier(path: string, inherited: SettingTier): SettingTier {
   if (INTERNAL_PATH.test(path)) return "internal";
@@ -76,7 +74,7 @@ function leafTier(path: string, inherited: SettingTier): SettingTier {
 }
 
 function node(value: unknown, tier: SettingTier, path = ""): SettingSchemaNode {
-  const type = valueType(value), leaf = type !== "object" || OBJECT_LEAF_PATHS.has(path);
+  const type = valueType(value), leaf = type !== "object";
   const children = !leaf
     ? Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, child]) => {
       const childPath = `${path}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
@@ -100,17 +98,4 @@ export function buildSettingsSchema(defaults: Record<string, unknown>): Settings
     version: SETTINGS_SCHEMA_VERSION,
     nodes: Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, node(value, TIERS[key]!, `/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`)])),
   };
-}
-
-export function schemaLeafPointers(schema: SettingsSchema): string[] {
-  const result: string[] = [];
-  const walk = (children: Record<string, SettingSchemaNode>, prefix: string) => {
-    for (const [key, child] of Object.entries(children)) {
-      const pointer = `${prefix}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
-      if (child.type === "object" && !child.metadata) walk(child.children ?? {}, pointer);
-      else result.push(pointer);
-    }
-  };
-  walk(schema.nodes, "");
-  return result.sort();
 }

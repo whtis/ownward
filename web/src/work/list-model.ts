@@ -1,8 +1,6 @@
-// 收件箱列表的纯逻辑：分组（按状态 / 按项目）、家族代表条、过滤、「全部」模式、角色色、每行的字形与一句状态、默认选中、默认视图、输入对象。
-// 和渲染分开放、有单测（list-model.test.ts）：分组错了会悄悄吞掉一件事，肉眼看不出来。
+// 工作列表的会话补全、家族、角色色与状态投影。
 // 判列 / 标题 / 结论都是服务端投影（src/work-items.ts）给的，这里不重判——只决定怎么排、怎么筛、怎么说。
 import type { DecisionView, DevRecentItem, WorkColumn, WorkItem } from "../types.ts";
-import type { View } from "../route.ts";
 import { approvalPolicy } from "../state/approval-policy.ts";
 import { clipSmart } from "./headline-clip.ts";
 import { DEFAULT_ASSISTANT_NAME, assistantName } from "../state/assistant-name.ts";
@@ -71,27 +69,11 @@ export function recentAsItem(r: DevRecentItem): WorkItem {
   };
 }
 
-/** mode：inbox = 只看看板窗口（最近 3 天）；all = 含更早的会话（搜索时自动含）。source：human = 人工交办，auto = 自动运行，room = 协作室 */
-export type ListFilter = { query: string; role: string; mode: "inbox" | "all"; project?: string; source?: "" | "human" | "auto" | "room" };
-
-/** 搜索：标题 / 一句话标题 / 谁在办 / 项目，大小写不敏感，空格分词都要命中 */
-export function matchesQuery(it: WorkItemX, query: string): boolean {
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (!words.length) return true;
-  const roomTerms = it.room || it.id.startsWith("room:") ? ["协作室", "room"].join(" ") : "";
-  const hay = `${it.title} ${it.headline || ""} ${whoName(it)} ${it.who?.project || ""} ${it.id} ${roomTerms}`.toLowerCase();
-  return words.every((w) => hay.includes(w));
-}
-
 /** 「全部」= 看板上的全部 + recent 里没上看板的会话（同一个会话已经有任务卡或线程卡的不再补） */
 export function mergeAll(items: WorkItem[], recent: DevRecentItem[]): WorkItem[] {
   const covered = new Set(items.map((x) => x.links?.sessionId || x.id));
   const extra = recent.filter((r) => !covered.has(r.id)).map(recentAsItem);
   return [...items, ...extra].sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-}
-
-export function roleOptions(items: WorkItem[]): string[] {
-  return [...new Set(items.map(whoName).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 }
 
 /* ---------------- 分组 ---------------- */
@@ -102,7 +84,6 @@ export const BUCKETS: { key: Bucket; label: string }[] = [
   { key: "pr", label: "PR" },
   { key: "done", label: "已完成" },
 ];
-const RANK: Record<Bucket, number> = { "needs-you": 0, running: 1, review: 2, pr: 3, done: 4 };
 /** 失败（服务端 failed，没看过）：不管在需要你还是降到了待看，都是红 ✕ + 危险色原因（DESIGN §1.10 失败不许折没）。
  *  只认字段，不拿 reason 文案猜——主助手的「没办成 / 出错了 / 被停掉了」就是被正则漏掉的（W8 评审 H1） */
 const failedUnseen = (it: Pick<WorkItem, "seen" | "failed">) => it.failed === true && !it.seen;
@@ -142,65 +123,10 @@ export function projectOf(it: Pick<WorkItem, "kind" | "who">): string {
   return n === DEFAULT_ASSISTANT_NAME ? `${n} 主助手` : n;
 }
 
-const passOf = (f: Pick<ListFilter, "query" | "role" | "project" | "source">) => (it: WorkItemX) =>
-  matchesQuery(it, f.query) && (!f.role || whoName(it) === f.role) && (!f.project || projectOf(it) === f.project)
-  && (!f.source || (f.source === "room" ? Boolean(it.room || it.id.startsWith("room:")) : f.source === "auto" ? !!it.automated : !it.automated));
-
-/** 按状态：四组竖排，组内按服务端的顺序（已完成按时间倒序、只露最近 DONE_SHOWN 条） */
-export function groupByStatus(items: WorkItemX[], f: Pick<ListFilter, "query" | "role" | "project" | "source">): Group[] {
-  const reps = listReps(items, passOf(f), !!f.query.trim());
-  return BUCKETS.map((b) => statusGroup(b, reps.filter((it) => bucketOf(it) === b.key)))
-    .filter((g) => g.key !== "pr" || g.count > 0);
-}
-
-function statusGroup(b: (typeof BUCKETS)[number], list: WorkItemX[], selected?: string | null): Group {
-  if (b.key === "done" || b.key === "pr") list.sort(byTime);
-  const shown = b.key === "done" ? list.slice(0, DONE_SHOWN) : list;
-  const current = selected && list.find((it) => it.id === selected);
-  if (current && !shown.includes(current)) shown.push(current);
-  return { key: b.key, label: b.label, bucket: b.key, items: shown, count: list.length, hidden: list.length - shown.length };
-}
-/** 按项目：每个项目一组；组内 需要你 > 在跑 > 待看 > 已完成 再按时间；组按「最要紧的那条」再按最近动静排 */
-export function groupByProject(items: WorkItemX[], f: Pick<ListFilter, "query" | "role" | "project" | "source">): Group[] {
-  const pass = passOf(f);
-  const m = new Map<string, WorkItemX[]>();
-  for (const it of listReps(items, pass, !!f.query.trim())) {
-    const p = projectOf(it);
-    if (!m.has(p)) m.set(p, []);
-    m.get(p)!.push(it);
-  }
-  const groups: Group[] = [...m].map(([p, list]) => {
-    list.sort((a, b) => RANK[bucketOf(a)] - RANK[bucketOf(b)] || byTime(a, b));
-    return { key: `project:${p}` as const, label: p, project: p, items: list, count: list.length, hidden: 0 };
-  });
-  const latest = (g: Group) => Math.max(0, ...g.items.map((x) => x.lastAt || 0));
-  return groups.sort((a, b) => RANK[bucketOf(a.items[0]!)] - RANK[bucketOf(b.items[0]!)] || latest(b) - latest(a));
-}
-/**
- * 收件箱：按状态或按项目分组（mode）；「全部」模式：不分组，按时间倒序，看过的也在（实际画的是 observe/AllList，这里只为不变量）。
- * 不变量（有测试盯着）：收件箱模式下，每个代表条恰好出现在一个组里；一件都不会被筛选以外的原因吞掉。
- */
-export function groupItems(items: WorkItemX[], recent: DevRecentItem[], f: ListFilter, mode: GroupMode = "status"): Group[] {
-  if (f.mode === "all") {
-    const all = mergeAll(items, recent).filter(passOf(f));
-    return [{ key: "all", label: "全部", items: all, count: all.length, hidden: 0 }];
-  }
-  return mode === "project" ? groupByProject(items, f) : groupByStatus(items, f);
-}
 /** 主助手没派出去的话（kind=ask，每句一张）：只在按状态分组里露「还要处理的」（需要你 / 在跑 / 待看），看过的不再占已完成；
  *  按项目分组里不露——它们属于「对话」区那一行（那一行带「等你」/「正在安排」）。其余照旧 */
 export function visibleForList(items: WorkItemX[], mode: GroupMode): WorkItemX[] {
   return items.filter((it) => it.kind !== "ask" || (mode === "status" && bucketOf(it) !== "done"));
-}
-/** 项目 / 角色下拉的选项：名字 + 条数（代表条），按条数倒序 */
-export function filterOptions(items: WorkItemX[], by: "project" | "role"): { name: string; count: number }[] {
-  const m = new Map<string, number>();
-  for (const it of items) {
-    if (!isRep(it) || it.kind === "ask") continue;
-    const k = by === "project" ? it.who?.project : whoName(it);
-    if (k) m.set(k, (m.get(k) || 0) + 1);
-  }
-  return [...m].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 /** 一组里实际画的行：代表条 + 展开了的家族成员（紧跟在代表条下面，缩进一级） */
 export type ListRow = { it: WorkItemX; sub: boolean };
@@ -217,17 +143,6 @@ export function rowsOf(g: Group, all: WorkItemX[], expanded: readonly string[]):
 /** 可以「全部标为看过」的：待看组里的（有结论没看）。 */
 /** 不含降下来的失败（W8 评审 M4）：失败要一条条看过再标，不许被「全部标为看过」一键清掉（§1.10）——它们的「标记已读」在卡上 */
 export const unseenDone = (g: Group) => g.items.filter((x) => x.column === "done" && !x.seen && !x.failed).map((x) => x.id);
-
-/** 默认选中（DESIGN §11.1）：第一条需要你，没有就最近一条待看；都没有 → null（主区画真空态）。f：当前的搜索 / 角色筛选（今日页点项目进来会带角色） */
-export function defaultSelection(items: WorkItemX[], f: Pick<ListFilter, "query" | "role"> = { query: "", role: "" }): WorkItemX | null {
-  const pass = passOf(f);
-  const reps = listReps(items, pass);
-  return reps.find((it) => bucketOf(it) === "needs-you") || reps.filter((it) => bucketOf(it) === "review").sort(byTime)[0] || null;
-}
-/** 真空态下面那几条「最近已收口」 */
-export function recentClosed(items: WorkItemX[], n = 3): WorkItemX[] {
-  return listReps(items).filter((it) => it.column === "done").sort(byTime).slice(0, n);
-}
 
 /* ---------------- 字形与状态 ---------------- */
 export type StatusTone = "wait" | "run" | "done" | "bad";
@@ -286,16 +201,6 @@ export function capsuleFor(ds: readonly DecisionView[], quickAllow: boolean = ap
   const risky = d.risky === true || d.risk === "high" || (d.rememberLimit !== undefined && d.rememberLimit !== "any");
   const known = d.rememberLimit !== undefined || d.risky !== undefined || d.risk !== undefined;
   return { d, oneTap: quickAllow && d.kind !== "question" && d.kind !== "signoff" && asked && known && !risky };
-}
-
-/** 进来先看什么：等你 / 在跑 → 对话（要你动手、或想看它在干嘛）；有结论 → 结论。ask / PR 卡没有会话，只有结论 */
-export function defaultView(it: Pick<WorkItem, "kind" | "column" | "unjudged"> | null | undefined): View {
-  if (!it || it.unjudged) return "chat";
-  if (it.kind === "ask" || it.kind === "pr") return "conclusion";
-  return it.column === "done" ? "conclusion" : "chat";
-}
-export function availableViews(it: Pick<WorkItem, "kind"> | null | undefined): View[] {
-  return !it || it.kind === "ask" || it.kind === "pr" ? ["conclusion"] : ["conclusion", "chat", "process"];
 }
 
 /** 输入框发到哪：任务 / 线程 → 那个会话；ask 卡 → 主助手；PR 卡 → 没有输入框 */

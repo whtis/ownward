@@ -6,7 +6,8 @@
 // 这里保留审批通道，由 Kernel 按策略自动作答，人只看到真正要拍板的那几种。
 // 拿不准的一律问人：宁可多问一次，不能把一次合主干放过去（规则 9 的反面也成立：不许假装安全）。
 import { homedir, tmpdir } from "os";
-import { isAbsolute, join, normalize } from "path";
+import { isAbsolute, join, normalize, win32 } from "path";
+import { normalizeDriveLetter } from "./path-within.ts";
 import { splitShell, stripWrappers } from "./verify-commands.ts";
 
 export interface PolicyContext {
@@ -26,13 +27,41 @@ export type PolicyVerdict = { decision: "allow"; why: string } | { decision: "as
 const allow = (why: string): PolicyVerdict => ({ decision: "allow", why });
 const ask = (why: string, needPrBase?: string): PolicyVerdict => ({ decision: "ask", why, ...(needPrBase ? { needPrBase } : {}) });
 
-const TMP_ROOTS = [tmpdir(), "/tmp", "/private/tmp", "/var/folders"];
-const SECRET = /(?:^|[\s/'"=])(?:\.ssh\/|\.aws\/|\.gnupg\/|\.netrc\b|\.npmrc\b|\.pypirc\b|id_rsa|id_ed25519|\.env(?:\.[\w-]+)?(?=$|[\s'"])|credentials(?:\.json)?\b|\/secrets?\/|\.codex\/auth\.json|\.claude\/\.credentials|core-token\b|api-token\.txt\b|keychain\b)/i;
-const SECRET_CMD = /^(?:security\s+(?:find-|dump-|export)|op\s+(?:read|item)|gh\s+auth\s+token|printenv\b|env$|set$)/;
+const TMP_ROOTS = [
+  tmpdir(),
+  "/tmp",
+  "/private/tmp",
+  "/var/folders",
+  ...(process.env.TEMP ? [process.env.TEMP] : []),
+  ...(process.env.TMP ? [process.env.TMP] : []),
+];
+const SECRET = /(?:^|[\s\\/'"=])(?:\.ssh[\\/]|\.aws[\\/]|\.gnupg[\\/]|\.netrc\b|\.npmrc\b|\.pypirc\b|id_rsa|id_ed25519|\.env(?:\.[\w-]+)?(?=$|[\s'"])|credentials(?:\.json)?\b|[\\/]secrets?[\\/]|\.codex[\\/]auth\.json|\.claude[\\/]\.credentials|core-token\b|api-token\.txt\b|keychain\b)/i;
+const SECRET_CMD = /^(?:security\s+(?:find-|dump-|export)|cmdkey\s+\/list|op\s+(?:read|item)|gh\s+auth\s+token|printenv\b|env$|set$)/i;
+
+function isWinPathLike(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\");
+}
 
 /** 路径在不在任务能动的目录里（含临时目录）。相对路径按 cwd 算，cwd 就是 roots[0] */
 export function within(path: string, roots: readonly string[], cwd = roots[0]): boolean {
   const home = homedir();
+  const winMode = process.platform === "win32" || isWinPathLike(path) || (cwd ? isWinPathLike(cwd) : false) || roots.some(isWinPathLike);
+  if (winMode) {
+    const winHome = isWinPathLike(home) ? home : (cwd && isWinPathLike(cwd) ? cwd.slice(0, 3) + "Users\\Default" : home);
+    let p = path.replace(/^~(?=[\\/]|$)/, winHome);
+    if (!win32.isAbsolute(p)) {
+      if (!cwd) return false;
+      p = win32.join(cwd, p);
+    }
+    p = normalizeDriveLetter(win32.normalize(p));
+    const candidates = [...roots, ...TMP_ROOTS.filter(isWinPathLike)];
+    return candidates.some((r) => {
+      const n = normalizeDriveLetter(win32.normalize(r)).replace(/\\+$/, "");
+      if (!n) return false;
+      const prefix = /^[A-Za-z]:$/.test(n) ? `${n}\\` : `${n}\\`;
+      return p === n || p === `${n}\\` || p.startsWith(prefix);
+    });
+  }
   let p = path.replace(/^~(?=\/|$)/, home);
   if (!isAbsolute(p)) { if (!cwd) return false; p = join(cwd, p); }
   p = normalize(p);
@@ -54,8 +83,8 @@ const RELEASE: { re: RegExp; why: string }[] = [
   { re: /^(?:\.\/|bash\s+|sh\s+)?\S*(?:deploy|release|publish)\S*\.sh\b/, why: "部署 / 发布脚本" },
   { re: /^(?:own|bin\/own)\s+(?:stage\s+promote|stage\b[^\n]*\s--ship|apply|evolve)\b|^(?:(?:bash|sh)\s+)?(?:\.\/|[\w.~$\/-]*\/)?scripts\/stage\.sh\s+(?:promote\b|[^\n]*--ship\b)|^(?:bash\s+)?(?:\.\/)?install\.sh\b/, why: "Ownward 上生产" },
   { re: /^lark-cli\s+(?:\S+\s+)*?(?:\+?send|reply|message|im\s+\+|im\s+messages|mail\s+\+send|mail\s+send)\b/, why: "发飞书消息 / 邮件" },
-  { re: /^(?:sudo|su)\b/, why: "提权" },
-  { re: /^(?:mkfs|diskutil|shutdown|reboot|launchctl\s+(?:bootout|unload|remove))\b/, why: "改系统" },
+  { re: /^(?:sudo|su|runas)\b/, why: "提权" },
+  { re: /^(?:mkfs|diskutil|shutdown|reboot|launchctl\s+(?:bootout|unload|remove)|schtasks(?:\.exe)?\s+\/(?:create|delete|change)|sc(?:\.exe)?\s+(?:stop|delete|config)|reg(?:\.exe)?\s+(?:add|delete|import)|Stop-Service|Remove-Service)\b/i, why: "改系统" },
 ];
 
 /** git push 的目标分支：显式 refspec 取冒号右边；没写就是当前分支 */
@@ -84,6 +113,7 @@ export function judgeBash(command: string, ctx: PolicyContext): PolicyVerdict {
   if (!cmd) return ask("空命令");
   if (touchesSelfApi(cmd, ctx.selfPorts ?? [4517])) return ask("访问 Ownward 自己的接口");
   if (/\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b/.test(cmd)) return ask("下载即执行（curl | sh）");
+  if (/\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^|]*\|\s*(?:iex|Invoke-Expression)\b/i.test(cmd)) return ask("下载即执行（iwr | iex）");
   // heredoc 的正文是喂给 python / cat 的数据，不是 shell：拿出来单独扫发版和凭据关键字，剩下的才按 shell 判
   const { shell, bodies } = splitHeredocs(cmd);
   for (const b of bodies) { const hit = scanScript(b); if (hit) return ask(`脚本里${hit}`); }
@@ -114,7 +144,7 @@ function scanScript(body: string): string | null {
   if (/\bgit\b[^\n]*\bpush\b/.test(body) && /\b(?:main|master|release)\b/.test(body)) return "有推主干 / release 的字样";
   if (/\bgh\b[^\n]*\b(?:release\s+create|pr\s+merge)\b/.test(body)) return "有发版 / 合 PR 的字样";
   if (/\b(?:npm|pnpm|bun|cargo)\s+publish\b|\bkubectl\s+apply\b|\bterraform\s+apply\b|\bhelm\s+(?:install|upgrade)\b/.test(body)) return "有发布 / 部署的字样";
-  if (/(?:^|[\s/'"=])(?:\.ssh\/|\.aws\/|id_rsa|id_ed25519|\.codex\/auth\.json|\.claude\/\.credentials|core-token|keychain)/i.test(body)) return "碰到凭据";
+  if (/(?:^|[\s\\/'"=])(?:\.ssh[\\/]|\.aws[\\/]|id_rsa|id_ed25519|\.codex[\\/]auth\.json|\.claude[\\/]\.credentials|core-token|keychain)/i.test(body)) return "碰到凭据";
   return null;
 }
 
@@ -181,7 +211,7 @@ function judgeShell(cmd: string, ctx: PolicyContext): PolicyVerdict {
       const target = m[1];
       if (target === "/dev/null" || target.startsWith("&")) continue;
       // 绝对路径看它本身；相对路径跟着 cd 走，cd 到外面了就算外面
-      if (isAbsolute(target.replace(/^~/, "/")) ? !within(target, ctx.roots) : (outside || !within(target, ctx.roots, cwd))) return ask("写到工作区外面");
+      if ((isAbsolute(target.replace(/^~/, "/")) || isWinPathLike(target)) ? !within(target, ctx.roots) : (outside || !within(target, ctx.roots, cwd))) return ask("写到工作区外面");
     }
     if (/\bsed\s+(?:-\S*i|--in-place)/.test(body) && outside) return ask("在工作区外面改文件");
   }

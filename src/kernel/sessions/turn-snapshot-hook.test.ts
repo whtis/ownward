@@ -37,7 +37,7 @@ describe("轮次快照挂点", () => {
       submit: async (_t: any, _s: any, _k: any, _i: any, identity: any) => identity,
       syncCommand: async (_task: string, commandId: string, cursor: number) => done && cursor < 1 ? [{ eventId: "e1", type: "completed", sequence: 1, commandId, at: new Date().toISOString() }] : [],
     };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [join(root, "..")] }, runner);
+    const service = new KernelSessionService(root, { roots: [join(root, "..")] }, runner);
     const receipt = await service.send("task", { text: "改 a.txt" });
     await until(() => readTurnSnapshots(root, "task").some((r) => r.phase === "start"));
     writeFileSync(join(cwd, "a.txt"), "a\nb\n");
@@ -54,7 +54,7 @@ describe("轮次快照挂点", () => {
   test("Runner 拒收（确定失败）不留 start 行", async () => {
     const { root } = fixture();
     const runner: any = { require() {}, waitTerminal: async () => [], syncCommand: async () => [], submit: async () => { throw Object.assign(new Error("rejected"), { code: "RUNNER_REJECTED", outcomeUnknown: false }); } };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [join(root, "..")] }, runner);
+    const service = new KernelSessionService(root, { roots: [join(root, "..")] }, runner);
     await expect(service.send("task", { text: "x" })).rejects.toThrow("rejected");
     await Bun.sleep(300);
     expect(readTurnSnapshots(root, "task")).toEqual([]);

@@ -1,8 +1,8 @@
 // 飞书会话元数据：最近一条消息 / 时间 / ownward 本地未读数。
 // 由 user 轮询和 bot 事件喂入；「点开会话即已读」——飞书真实已读态拿不到，用本地语义近似。
-import { closeSync, openSync, readFileSync, renameSync, writeFileSync } from "fs";
-import { fsyncSync } from "./fs-durable.ts";
-import { dirname, join } from "path";
+import { readFileSync } from "fs";
+import { writeFileAtomic } from "./fs-durable.ts";
+import { join } from "path";
 import { DATA, ensureDir } from "./util.ts";
 
 export interface ChatMeta {
@@ -28,7 +28,7 @@ function load(): Record<string, ChatMeta> {
 
 function save() {
   ensureDir(DATA);
-  const temp=FILE+`.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp, JSON.stringify(cache, null, 2));const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,FILE);const dfd=openSync(dirname(FILE),"r");try{fsyncSync(dfd);}finally{closeSync(dfd);}
+  writeFileAtomic(FILE, JSON.stringify(cache, null, 2));
 }
 
 /** 飞书时间字段两种形态："1784188263201"（ms）或 "2026-07-16 18:19:31" */

@@ -94,6 +94,21 @@ describe("新前端的地址 ↔ 路径", () => {
     expect(noteRelPath("/v", "work/goals.txt")).toBe("");
     expect(noteRoute("/v", "/v/work/memory/goals.md")).toEqual({ tab: "notes", path: "work/memory/goals.md", item: null });
     expect(noteRoute("", "/v/work/memory/goals.md")).toEqual({ tab: "notes", path: null, item: "/v/work/memory/goals.md" });
+
+    // Windows 盘符绝对路径与反斜杠兼容
+    const winVault = "C:\\Users\\Alice\\Documents\\ownward-vault";
+    expect(relFromAbs(winVault, "C:\\Users\\Alice\\Documents\\ownward-vault\\work\\inbox\\a.md")).toBe("work/inbox/a.md");
+    expect(relFromAbs(winVault, "c:\\Users\\Alice\\Documents\\ownward-vault\\notes\\daily.md")).toBe("notes/daily.md");
+    expect(relFromAbs(winVault, "C:\\Users\\Alice\\Documents\\ownward-vault-evil\\a.md")).toBe("");
+    expect(absFromRel(winVault, "work/inbox/a.md")).toBe("C:\\Users\\Alice\\Documents\\ownward-vault\\work\\inbox\\a.md");
+    expect(noteRelPath(winVault, "C:\\Users\\Alice\\Documents\\ownward-vault\\work\\goals.md")).toBe("work/goals.md");
+    expect(noteRelPath(winVault, "C:\\Users\\Alice\\other\\goals.md")).toBe("");
+    expect(fileOf(new Map(), winVault, "C:\\Users\\Alice\\Documents\\ownward-vault\\notes\\deep\\想法.md")).toEqual({
+      path: "C:\\Users\\Alice\\Documents\\ownward-vault\\notes\\deep\\想法.md",
+      name: "想法",
+      dir: "notes/deep",
+      mtime: 0,
+    });
   });
   test("列表里没有的篇目按路径推出名字和目录；树与名字过滤", () => {
     expect(fileOf(new Map(), "/v", "/v/notes/deep/想法.md")).toEqual({ path: "/v/notes/deep/想法.md", name: "想法", dir: "notes/deep", mtime: 0 });
@@ -112,6 +127,10 @@ describe("紧凑列表展开（W8-B2）", () => {
       { path: "/v/README.md", name: "README", dir: "", mtime: 5000 },
     ]);
     expect(expandVaultList({ root: "/", dirs: ["a"], files: [[0, "x", 1]] })[0].path).toBe("/a/x.md");
+    expect(expandVaultList({ root: "C:\\Users\\Alice\\vault", dirs: ["work/inbox", ""], files: [[0, "note", 10], [1, "README", 2]] })).toEqual([
+      { path: "C:\\Users\\Alice\\vault\\work\\inbox\\note.md", name: "note", dir: "work/inbox", mtime: 10_000 },
+      { path: "C:\\Users\\Alice\\vault\\README.md", name: "README", dir: "", mtime: 2_000 },
+    ]);
   });
   test("形状不对（旧 daemon 回数组 / 出错）给空列表，不炸", () => {
     expect(expandVaultList(null)).toEqual([]);

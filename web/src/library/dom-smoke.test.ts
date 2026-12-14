@@ -1,30 +1,18 @@
 // 资料库（笔记 + 分享）DOM 冒烟（happy-dom）：
-// ① 顶部双 Tab（笔记 / 分享）+ 统一搜索 + 跨 Tab 命中一键切换；
+// ① 顶部三 Tab（笔记 / 分享）+ 统一搜索 + 跨 Tab 命中一键切换；
 // ② 分享列表筛选（权限 + 隐藏已过期）、详情三档权限实时切换、显示/隐藏/重置访问码、设为永久；
 // ③ 来源溯源芯片跳回原会话、站内沙箱 iframe（严格不含 allow-same-origin）、纸墨二次确认删除。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-
-const win = new Window({ url: "http://127.0.0.1:4517/library?tab=notes" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "PopStateEvent",
-  "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame",
-  "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const until = async (ok: () => boolean) => { for (let i = 0; i < 60 && !ok(); i++) await act(async () => { await sleep(20); }); };
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
 const SHARE_1 = "ShareTokenOne1234567890";
 const SHARE_2 = "ShareTokenTwo1234567890";
 let shareDb: any[] = [];
-const requests: { method: string; url: string; body: any }[] = [];
+let vaultTabsDb: string[] = ["notes", "shares", "files"];
 
 function resetDb() {
+  vaultTabsDb = ["notes", "shares", "files"];
+  try { localStorage.removeItem("ownward-library-tabs-v1"); } catch { /* ignore */ }
   shareDb = [
     {
       id: SHARE_1,
@@ -85,25 +73,19 @@ function resetDb() {
   ];
 }
 
-beforeAll(async () => {
-  resetDb();
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const method = (init?.method || "GET").toUpperCase();
-    const body = init?.body ? JSON.parse(String(init.body)) : null;
-    requests.push({ method, url: String(url), body });
-    const p = String(url).split("?")[0]!;
-    if (p === "/api/vault/list") return new Response(JSON.stringify({ root: "/v", dirs: ["notes"], files: [[0, "roadmap", 1]] }), { status: 200 });
-    if (p === "/api/vault/prefs") return new Response(JSON.stringify({ ok: true, recent: [], pinned: [] }), { status: 200 });
-    if (p === "/api/vault/search") return new Response(JSON.stringify({ ok: true, hits: [], total: 0, skipped: 0, truncated: false }), { status: 200 });
-    if (p === "/api/shares" && method === "GET") {
-      return new Response(JSON.stringify({ ok: true, shares: shareDb }), { status: 200 });
+const { h, render, act, mount, until, sleep, btnByText: findBtn, calls: requests } = useDomHarness({
+  url: "http://127.0.0.1:4517/library?tab=notes",
+  setup: () => { resetDb(); },
+  fetch: ({ path: p, method, body }) => {
+    if (p === "/api/library/files") return { ok: true, files: [{ id: "test", name: "报告.zip", size: 42, createdAt: Date.now(), preview: "" }] };
+    if (p === "/api/vault/list") return { root: "/v", dirs: ["notes"], files: [[0, "roadmap", 1]] };
+    if (p === "/api/vault/prefs" && method === "POST" && body?.op === "tabs") {
+      vaultTabsDb = Array.isArray(body.tabs) ? body.tabs : vaultTabsDb;
+      return { ok: true, recent: [], pinned: [], tabs: vaultTabsDb };
     }
+    if (p === "/api/vault/prefs") return { ok: true, recent: [], pinned: [], tabs: vaultTabsDb };
+    if (p === "/api/vault/search") return { ok: true, hits: [], total: 0, skipped: 0, truncated: false };
+    if (p === "/api/shares" && method === "GET") return { ok: true, shares: shareDb };
     if (p === "/api/shares/batch-delete" && method === "POST") {
       const ids: string[] = Array.isArray(body?.ids) ? body.ids : [];
       const idSet = new Set(ids);
@@ -117,16 +99,16 @@ beforeAll(async () => {
         }
         return true;
       });
-      return new Response(JSON.stringify({ ok: true, deletedIds, notFoundIds: [], freedBytes, msg: `已删除 ${deletedIds.length} 份分享` }), { status: 200 });
+      return { ok: true, deletedIds, notFoundIds: [], freedBytes, msg: `已删除 ${deletedIds.length} 份分享` };
     }
     if (p.startsWith("/api/shares/") && p.endsWith("/rollback") && method === "POST") {
       const id = decodeURIComponent(p.slice("/api/shares/".length, -"/rollback".length));
       const idx = shareDb.findIndex((x) => x.token === id);
-      if (idx < 0) return new Response(JSON.stringify({ ok: false, msg: "分享不存在" }), { status: 404 });
+      if (idx < 0) return jsonRes({ ok: false, msg: "分享不存在" }, 404);
       const cur = { ...shareDb[idx] };
       const targetRev = Number(body?.revision);
       const snap = (cur.revisions || []).find((r: any) => r.revision === targetRev);
-      if (!snap) return new Response(JSON.stringify({ ok: false, msg: "未找到历史快照" }), { status: 404 });
+      if (!snap) return jsonRes({ ok: false, msg: "未找到历史快照" }, 404);
       const nextRev = Math.max(cur.revision || 1, ...(cur.revisions || []).map((r: any) => r.revision)) + 1;
       const prevArchived = {
         revision: cur.revision || 1,
@@ -143,12 +125,12 @@ beforeAll(async () => {
       cur.bytes = snap.bytes;
       cur.updatedAt = "2026-12-08T10:00:00Z";
       shareDb[idx] = cur;
-      return new Response(JSON.stringify({ ok: true, share: cur, rolledBackTo: targetRev, revision: nextRev }), { status: 200 });
+      return { ok: true, share: cur, rolledBackTo: targetRev, revision: nextRev };
     }
     if (p.startsWith("/api/shares/") && method === "PATCH") {
       const id = decodeURIComponent(p.slice("/api/shares/".length));
       const idx = shareDb.findIndex((x) => x.token === id);
-      if (idx < 0) return new Response(JSON.stringify({ ok: false, msg: "分享不存在" }), { status: 404 });
+      if (idx < 0) return jsonRes({ ok: false, msg: "分享不存在" }, 404);
       const cur = { ...shareDb[idx] };
       let generatedPasscode = false;
       if (body.title) cur.title = body.title;
@@ -176,36 +158,18 @@ beforeAll(async () => {
         cur.expired = false;
       }
       shareDb[idx] = cur;
-      return new Response(JSON.stringify({ ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) }), { status: 200 });
+      return { ok: true, share: cur, ...(generatedPasscode ? { generatedPasscode: true } : {}) };
     }
     if (p.startsWith("/api/shares/") && method === "DELETE") {
       const id = decodeURIComponent(p.slice("/api/shares/".length));
       shareDb = shareDb.filter((x) => x.token !== id);
-      return new Response(JSON.stringify({ ok: true, msg: "分享已删除" }), { status: 200 });
+      return { ok: true, msg: "分享已删除" };
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+    return { ok: true };
+  },
 });
 
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
-});
-
-const mount = async (node: unknown) => {
-  const root = document.createElement("div");
-  document.body.appendChild(root);
-  await act(() => render(node, root));
-  return root;
-};
-
-const findBtn = (root: Element, text: string) =>
-  [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === text) as HTMLButtonElement | undefined;
-
-test("资料库双 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永久/溯源/沙箱预览与删除确认", async () => {
+test("资料库三 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永久/溯源/沙箱预览与删除确认", async () => {
   resetDb();
   requests.length = 0;
   const router = await import("../router.ts");
@@ -222,7 +186,14 @@ test("资料库双 Tab、统一搜索跨 Tab 提示、分享权限/访问码/永
   expect(location.search).toBe("?tab=notes");
 
   const root = await mount(h(LibraryPage, {}));
-  await until(() => root.querySelectorAll(".lib-tabs button").length === 2 && root.querySelector('[data-lib-tab="shares"] .lib-tab-cnt')?.textContent === "2");
+  await until(() => root.querySelectorAll(".lib-tabs button").length === 3 && root.querySelector('[data-lib-tab="shares"] .lib-tab-cnt')?.textContent === "2");
+
+  await act(async () => { (root.querySelector('[data-lib-tab="files"]') as HTMLButtonElement).click(); await sleep(50); });
+  await until(() => !!root.querySelector('.lib-files a[download="报告.zip"]'));
+  expect(location.search).toBe("?tab=files");
+  expect(root.querySelector(".lib-files a")?.getAttribute("href")).toBe("/api/library/files/test/download");
+  expect(root.querySelectorAll('.lib-files input[type="file"]').length).toBe(3);
+  await act(async () => { (root.querySelector('[data-lib-tab="notes"]') as HTMLButtonElement).click(); await sleep(30); });
 
   // 1. 统一搜索：在笔记 Tab 搜「竞品」→ 出现跨 Tab 提示「分享命中 1 →」，点击一键切到分享 Tab
   const searchIn = root.querySelector(".lib-search-in") as HTMLInputElement;
@@ -419,6 +390,97 @@ test("版本展示、历史快照一键回滚与同来源重复分组快捷清�
   expect(root.querySelector(`[data-share-id="${SHARE_1}"]`)).toBeTruthy();
 
   render(null, root);
+  resetSharesStore();
+  resetNotes();
+});
+
+test("资料库页签顺序自定义：菜单排序、拖拽交换、恢复默认与裸 /library 默认首项联动", async () => {
+  resetDb();
+  requests.length = 0;
+  const g = globalThis as any;
+  const PointerEvt = g.PointerEvent || g.MouseEvent;
+  const router = await import("../router.ts");
+  const { daemonState } = await import("../state.ts");
+  const { LibraryPage } = await import("./LibraryPage.tsx");
+  const { resetFilesStore } = await import("./files-store.ts");
+  const { resetSharesStore } = await import("./shares-store.ts");
+  const { resetNotes } = await import("../notes/store.ts");
+
+  resetNotes();
+  resetFilesStore();
+  daemonState.value = { now: "", pid: 1, queue: 0, vaultRoot: "/v" };
+  history.replaceState(null, "", "/library?tab=notes");
+  router.resetRouteForTests();
+
+  const root = await mount(h(LibraryPage, {}));
+  const readOrder = () => [...root.querySelectorAll<HTMLElement>(".lib-tabs button[data-lib-tab]")].map((b) => b.dataset.libTab);
+  await until(() => readOrder().length === 3);
+  expect(readOrder()).toEqual(["notes", "shares", "files"]);
+
+  // 1. 打开自定义顺序弹层，将「文件」连续前移至首位
+  await act(async () => {
+    (root.querySelector('[data-lib-order-btn="true"]') as HTMLButtonElement).click();
+    await sleep(20);
+  });
+  expect(root.querySelector(".lib-order-pop")).toBeTruthy();
+  await act(async () => {
+    (root.querySelector('[data-order-move="files:-1"]') as HTMLButtonElement).click();
+    await sleep(30);
+  });
+  expect(readOrder()).toEqual(["notes", "files", "shares"]);
+  await act(async () => {
+    (root.querySelector('[data-order-move="files:-1"]') as HTMLButtonElement).click();
+    await sleep(30);
+  });
+  expect(readOrder()).toEqual(["files", "notes", "shares"]);
+  expect(root.querySelector('[data-order-item="files"] .lib-order-def')?.textContent).toBe("默认");
+  expect(localStorage.getItem("ownward-library-tabs-v1")).toBe('["files","notes","shares"]');
+  expect(requests.some((r) => r.method === "POST" && r.url === "/api/vault/prefs" && JSON.stringify(r.body) === JSON.stringify({ op: "tabs", tabs: ["files", "notes", "shares"] }))).toBe(true);
+
+  // 2. 指针拖拽页签：将第 3 位的「分享」拖到第 2 位（不误触发切换当前页签）
+  const stubRects = () => {
+    const btns = [...root.querySelectorAll<HTMLElement>(".lib-tabs button[data-lib-tab]")];
+    btns.forEach((btn, idx) => {
+      btn.getBoundingClientRect = () => ({ left: idx * 80, right: idx * 80 + 76, top: 0, bottom: 32, width: 76, height: 32, x: idx * 80, y: 0, toJSON: () => ({}) } as DOMRect);
+    });
+  };
+  stubRects();
+  const sharesBtn = root.querySelector<HTMLButtonElement>('.lib-tabs button[data-lib-tab="shares"]')!;
+  await act(async () => {
+    sharesBtn.dispatchEvent(new PointerEvt("pointerdown", { button: 0, clientX: 190, pointerId: 7, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new PointerEvt("pointermove", { clientX: 90, pointerId: 7, bubbles: true }));
+    window.dispatchEvent(new PointerEvt("pointerup", { clientX: 90, pointerId: 7, bubbles: true }));
+    await sleep(30);
+  });
+  expect(readOrder()).toEqual(["files", "shares", "notes"]);
+  expect(location.search).toBe("?tab=notes");
+  expect(vaultTabsDb).toEqual(["files", "shares", "notes"]);
+
+  // 3. 通用进入 /library（无显式 ?tab=）默认落在排第一位的「文件」页签；显式 /notes 仍进笔记
+  render(null, root);
+  history.replaceState(null, "", "/library");
+  router.resetRouteForTests();
+  expect(location.pathname).toBe("/library");
+  expect(location.search).toBe("?tab=files");
+
+  const root2 = await mount(h(LibraryPage, {}));
+  await until(() => !!root2.querySelector(".lib-files"));
+  expect([...root2.querySelectorAll<HTMLElement>(".lib-tabs button[data-lib-tab]")].map((b) => b.dataset.libTab)).toEqual(["files", "shares", "notes"]);
+
+  // 4. 一键恢复默认顺序
+  await act(async () => {
+    (root2.querySelector('[data-lib-order-btn="true"]') as HTMLButtonElement).click();
+    await sleep(20);
+  });
+  await act(async () => {
+    (root2.querySelector('[data-order-reset="true"]') as HTMLButtonElement).click();
+    await sleep(30);
+  });
+  expect([...root2.querySelectorAll<HTMLElement>(".lib-tabs button[data-lib-tab]")].map((b) => b.dataset.libTab)).toEqual(["notes", "shares", "files"]);
+  expect(vaultTabsDb).toEqual(["notes", "shares", "files"]);
+
+  render(null, root2);
+  resetFilesStore();
   resetSharesStore();
   resetNotes();
 });

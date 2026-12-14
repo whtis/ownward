@@ -109,6 +109,10 @@ describe("W4：笔记 path / 方案论证 vet", () => {
     expect(parseRoute("?tab=shares", "/library")).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: null });
     const sh = parseRoute("?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv", "/library");
     expect(sh).toMatchObject({ tab: "notes", libraryTab: "shares", shareId: "AbCdEfGhIjKlMnOpQrStUv" });
+    const files = mergeRoute(sh, { libraryTab: "files" });
+    expect(routeToUrl(files, "/")).toBe("/library?tab=files");
+    expect(files.shareId).toBeUndefined();
+    expect(mergeRoute(files, { path: "note.md" }).libraryTab).toBeUndefined();
     expect(routeToSearch(sh)).toBe("?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv");
     expect(routeToPathname(sh, "/")).toBe("/library");
     expect(routeToUrl(sh, "/")).toBe("/library?tab=shares&id=AbCdEfGhIjKlMnOpQrStUv");

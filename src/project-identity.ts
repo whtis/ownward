@@ -10,7 +10,8 @@
 //      记忆写在哪、角色就读哪；远程仓库名不同时作为别名（capture 按触达仓库记日志时用的是远程名）。
 import { realpathSync, statSync } from "fs";
 import { homedir } from "os";
-import { basename, dirname, isAbsolute, resolve } from "path";
+import { basename, dirname, isAbsolute, normalize, resolve } from "path";
+import { normalizeDriveLetter } from "./path-within.ts";
 import { scopeForRemote, type Scope } from "./paths.ts";
 import { expandHome } from "./util.ts";
 
@@ -44,14 +45,28 @@ export function remoteRepoName(remoteText: string): string {
 /** 先认 HOME 环境变量（launchd 注入、测试改写都走它；Bun 的 homedir() 不跟着 HOME 变），没有才问系统 */
 function realHome(): string {
   const home = process.env.HOME || homedir();
-  try { return realpathSync(home); } catch { return home; }
+  try { return normalizeDriveLetter(realpathSync(home)); } catch { return normalizeDriveLetter(home); }
 }
 
-function git(dir: string, args: string[]): string | null {
+const GIT_TIMEOUT_MS = 15_000;
+const NON_REPO_STDERR_RE = /not a git repository|must be run in a work tree/i;
+
+function git(dir: string, args: string[], timeoutMs: number): { out: string | null; transient: boolean } {
   try {
-    const r = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "ignore", timeout: 5000 });
-    return r.exitCode === 0 ? new TextDecoder().decode(r.stdout) : null;
-  } catch { return null; }
+    const r = Bun.spawnSync(["git", "-C", dir, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: timeoutMs,
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    if (r.exitCode === 0) return { out: new TextDecoder().decode(r.stdout), transient: false };
+    // 超时或被信号终止属瞬时负载失败，绝不写 5 分钟负缓存；仅 git 明确判定非工作区仓库才负缓存
+    if (r.exitedDueToTimeout || r.signalCode || r.exitCode !== 128) return { out: null, transient: true };
+    const err = new TextDecoder().decode(r.stderr);
+    return { out: null, transient: !NON_REPO_STDERR_RE.test(err) };
+  } catch {
+    return { out: null, transient: true };
+  }
 }
 
 // 派发弹窗每改一次目录就问一遍：三次 git 子进程不贵，但没必要每次都起
@@ -60,43 +75,58 @@ const TTL_MS = 5 * 60_000;
 export function clearProjectIdentityCache() { cache.clear(); }
 
 /** null = 目录不存在 / 不是 git 仓库 / 目录名合不出 slug。
- *  scopeFor 只给单测注入（生产按 vault.workRemoteMatch 判，测试不许吃运行环境的 config.json） */
-export function projectIdentity(dir: string, opts: { scopeFor?: (remoteText: string) => Scope; fresh?: boolean } = {}): ProjectIdentity | null {
+ *  scopeFor 与 timeoutMs 供单测注入（生产按 vault.workRemoteMatch 判，测试不许吃运行环境的 config.json） */
+export function projectIdentity(
+  dir: string,
+  opts: { scopeFor?: (remoteText: string) => Scope; fresh?: boolean; timeoutMs?: number } = {},
+): ProjectIdentity | null {
   // 空串交给 resolve 会变成进程 cwd——daemon 的 cwd 就是 Ownward 自己的仓库，凭空给它认出一个项目
   const raw = String(dir ?? "").trim();
   if (!raw) return null;
   let real: string;
   try {
-    real = realpathSync(resolve(expandHome(raw)));
+    real = normalizeDriveLetter(realpathSync(resolve(expandHome(raw))));
     if (!statSync(real).isDirectory()) return null;
   } catch { return null; }
   const cacheable = !opts.scopeFor;
   const hit = cacheable && !opts.fresh ? cache.get(real) : undefined;
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
-  const value = compute(real, opts.scopeFor ?? scopeForRemote);
-  if (cacheable) cache.set(real, { at: Date.now(), value });
+  const timeoutMs = opts.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : GIT_TIMEOUT_MS;
+  const { value, transient } = compute(real, opts.scopeFor ?? scopeForRemote, timeoutMs);
+  if (cacheable && !transient) cache.set(real, { at: Date.now(), value });
   return value;
 }
 
-function compute(real: string, scopeFor: (remoteText: string) => Scope): ProjectIdentity | null {
-  const out = git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
-  if (!out) return null;
-  const [top, common] = out.split("\n").map((s) => s.trim());
-  if (!top || !isAbsolute(top)) return null;
+function compute(
+  real: string,
+  scopeFor: (remoteText: string) => Scope,
+  timeoutMs: number,
+): { value: ProjectIdentity | null; transient: boolean } {
+  const rev = git(real, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], timeoutMs);
+  if (!rev.out) return { value: null, transient: rev.transient };
+  const [rawTop, rawCommon] = rev.out.split("\n").map((s) => s.trim());
+  const top = rawTop ? normalizeDriveLetter(normalize(rawTop)) : "";
+  const common = rawCommon ? normalizeDriveLetter(normalize(rawCommon)) : "";
+  if (!top || !isAbsolute(top)) return { value: null, transient: false };
   // linked worktree 的 common dir 是主检出的 .git；submodule / 自定义 GIT_DIR 不以 .git 结尾，按本仓库根算
   let root = common && isAbsolute(common) && basename(common) === ".git" ? dirname(common) : top;
-  try { root = realpathSync(root); } catch { root = top; }
+  try { root = normalizeDriveLetter(realpathSync(root)); } catch { root = top; }
   // home 目录本身是仓库（有人这么管 dotfiles）时，~ 下每个普通目录都会被认成同一个项目——
   // 一个「home Owner」吞掉所有不相干的任务比没有 Owner 更糟，直接当没有项目身份
-  if (root === dirname(root) || root === realHome()) return null;
+  if (root === dirname(root) || root === realHome()) return { value: null, transient: false };
   const slug = slugForName(basename(root));
-  if (!slug) return null;
-  const remote = git(root, ["remote", "-v"]) ?? "";
+  if (!slug) return { value: null, transient: false };
+  const rem = git(root, ["remote", "-v"], timeoutMs);
+  if (rem.out === null && rem.transient) return { value: null, transient: true };
+  const remote = rem.out ?? "";
   const repoName = remoteRepoName(remote);
   const alias = slugForName(repoName);
   return {
-    root, scope: scopeFor(remote), slug,
-    aliases: alias && alias !== slug ? [alias] : [],
-    label: repoName || basename(root),
+    value: {
+      root, scope: scopeFor(remote), slug,
+      aliases: alias && alias !== slug ? [alias] : [],
+      label: repoName || basename(root),
+    },
+    transient: false,
   };
 }

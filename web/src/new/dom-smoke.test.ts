@@ -1,18 +1,11 @@
 // W2 组件冒烟（happy-dom）：＋ 选择器的分组 / 搜索 / Enter 进草稿；角色草稿发送打 /api/assistant/dispatch-role 且选中新卡；
 // 派发表单提交打 /api/work 且字段齐（目录 / 描述 / 后台 / 引擎 / worktree / 权限 / 附加目录 / 角色）。
 // 和 work/dom-smoke.test.ts 一样往 globalThis 装整套 DOM，verify.sh 里在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=work" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
 const ROLES = [
-  { id: "erp", name: "ERP Owner", description: "客户管理后台", status: "active", type: "project", origin: "auto", primaryProject: "erp", projects: ["erp"], dirs: ["/ws/erp"] },
+  { id: "erp", name: "ERP Owner", description: "客户管理后台", status: "active", type: "project", origin: "auto", primaryProject: "erp", projects: ["erp"], dirs: ["/ws/erp"], engine: "codex", model: "gpt-5.6-sol", effort: "high" },
   { id: "ops", name: "运维", status: "active", type: "project", origin: "domain", primaryProject: "ops", projects: ["ops"], dirs: ["/ws"] },
   { id: "arch", name: "架构负责人", status: "active", type: "lead", origin: "", projects: ["erp"], dirs: ["/ws/erp", "/ws/web"] },
 ];
@@ -24,46 +17,34 @@ const CATALOG = {
   pi: { label: "pi", source: "disabled", models: [], efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
   enabled: { claude: true, codex: true, codebuddy: true, agy: true, pi: false },
 };
-const reply = (url: string): unknown => {
-  if (url === "/api/assistant/dispatch-role") return { ok: true, taskId: "20261104-newt", msg: "已派给 ERP Owner" };
-  if (url === "/api/roles") return { ok: true, roles: ROLES };
-  if (url === "/api/roles/resolve") return { ok: true, projects: [], auto: { roleId: "erp", name: "ERP Owner", willCreate: false, reason: "" }, cross: null };
-  if (url === "/api/work") return { ok: true, msg: "已派发 [20261104-wkok]", task: { id: "20261104-wkok" } };
-  if (url === "/api/projects") return [{ name: "erp", dir: "/ws/erp" }, { name: "web", dir: "/ws/web" }];
-  if (url === "/api/providers/catalog") return CATALOG;
-  if (url.startsWith("/api/work/items")) return { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" };
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const u = String(url);
-    if (u.startsWith("/api/uploads?") && init?.method === "POST") {
-      const qs = new URLSearchParams(u.split("?")[1] || "");
-      const name = qs.get("name") || "upload";
-      const scope = qs.get("scope") || "";
-      const bytes = init.body instanceof Blob ? init.body.size : String(init.body || "").length;
-      calls.push({ url: u, body: { scope, name, bytes } });
-      return new Response(JSON.stringify({ ok: true, name, bytes }), { status: 200 });
+const { h, render, act, mount, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=work",
+  routes: {
+    "/api/assistant/dispatch-role": { ok: true, taskId: "20261104-newt", msg: "已派给 ERP Owner" },
+    "/api/roles": { ok: true, roles: ROLES },
+    "/api/roles/resolve": { ok: true, projects: [], auto: { roleId: "erp", name: "ERP Owner", willCreate: false, reason: "" }, cross: null },
+    "/api/work": { ok: true, msg: "已派发 [20261104-wkok]", task: { id: "20261104-wkok" } },
+    "/api/projects": [{ name: "erp", dir: "/ws/erp" }, { name: "web", dir: "/ws/web" }],
+    "/api/providers/catalog": CATALOG,
+    "/api/engine/active": { detectedClis: { claude: { installed: true }, codex: { installed: true }, agy: { installed: true }, codebuddy: { installed: true }, pi: { installed: false } } },
+    "/api/work/items": { items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" },
+  },
+  fetch: (req) => {
+    if (req.path === "/api/uploads" && req.method === "POST") {
+      const name = req.params.get("name") || "upload";
+      const scope = req.params.get("scope") || "";
+      const bytes = req.init?.body instanceof Blob ? req.init.body.size : String(req.init?.body || "").length;
+      req.body = { scope, name, bytes };
+      const last = calls.at(-1);
+      if (last) last.body = req.body;
+      return { ok: true, name, bytes };
     }
-    if (u.startsWith("/api/uploads?")) {
-      calls.push({ url: u, body: null });
-      return new Response(JSON.stringify({ ok: true, files: [] }), { status: 200 });
-    }
-    calls.push({ url: u, body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify(reply(u.split("?")[0] === "/api/work/items" ? "/api/work/items" : u)), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+    if (req.path === "/api/uploads") return { ok: true, files: [] };
+    return undefined;
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const setVal = (el: Element | null, v: string) => { const x = el as HTMLInputElement; x.value = v; x.dispatchEvent(new Event("input", { bubbles: true })); x.dispatchEvent(new Event("change", { bubbles: true })); };
 
 test("＋ 选择器：主助手 / 项目 Owner / 领域 / 跨项目 / 其他；搜索收窄；Enter 进那个对象的草稿态", async () => {
@@ -96,6 +77,45 @@ test("角色草稿：写一句发送 → POST /api/assistant/dispatch-role {role
   expect(location.search).toBe("?tab=work&item=20261104-newt");
   expect((root.querySelector(".nx-input") as HTMLTextAreaElement | null)?.value || "").toBe("");
   render(null, root);
+});
+
+test("角色草稿（+ 新建会话）：未覆盖时回显角色默认引擎且不传 engine；手动选模型后透传 engine 三元组", async () => {
+  const { daemonState } = await import("../state.ts");
+  const { Draft } = await import("./Draft.tsx");
+  const prevState = daemonState.value;
+  daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: { provider: "", model: "", effort: "" } };
+  const root = await mount(h(Draft, { itemId: "new:role:erp" }));
+  try {
+    await act(async () => { await sleep(40); });
+    const trigger = root.querySelector(".nx-etp-trigger") as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    expect(trigger.textContent).toContain("Codex · GPT-5.6-Sol · high");
+
+    // 显式选择 Claude / sonnet / low 后透传给 /api/assistant/dispatch-role
+    await act(async () => { trigger.click(); await sleep(30); });
+    const claudeTab = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((el) => el.textContent === "Claude")!;
+    await act(async () => { claudeTab.click(); await sleep(20); });
+    await act(async () => { (root.querySelector('.nx-etp-eff[title="low"]') as HTMLButtonElement).click(); await sleep(20); });
+    const sonnetOpt = [...root.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((el) => el.textContent?.includes("sonnet"))!;
+    await act(async () => { sonnetOpt.click(); await sleep(20); });
+    expect(root.querySelector(".nx-etp-trigger")?.textContent).toContain("Claude · sonnet · low");
+
+    calls.length = 0;
+    await act(async () => {
+      setVal(root.querySelector(".nx-input"), "按所选模型实现导出");
+      (root.querySelector(".nx-composer .nx-btn.primary") as HTMLElement).click();
+      await sleep(40);
+    });
+    expect(calls.find((c) => c.url === "/api/assistant/dispatch-role")?.body).toEqual({
+      roleId: "erp",
+      text: "按所选模型实现导出",
+      engine: { provider: "claude", model: "sonnet", effort: "low" },
+    });
+    expect(calls.some((c) => c.url === "/api/engine/active" && c.body)).toBe(false);
+  } finally {
+    render(null, root);
+    daemonState.value = prevState;
+  }
 });
 
 test("角色草稿支持上传任意文件：文件选择器不限 accept，上传后带 uploadScope 派发并清理草稿 scope", async () => {

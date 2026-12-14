@@ -60,20 +60,28 @@ export async function routeShifts(req: Request, url: URL, ctx: ShiftRouteContext
   if (p !== "/api/shifts" && !p.startsWith("/api/shifts/")) return null;
 
   if (req.method === "GET" && p === "/api/shifts") {
-    const svc = shiftService();
-    const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
-    const draftsByJob = latestDraftsByJob(ctx, svc);
-    return json({ ok: true, shifts: svc.list().map((j) => enrichShift(j, roleNames, draftsByJob)) });
+    try {
+      const svc = shiftService();
+      const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
+      const draftsByJob = latestDraftsByJob(ctx, svc);
+      return json({ ok: true, shifts: svc.list().map((j) => enrichShift(j, roleNames, draftsByJob)) });
+    } catch (e) {
+      return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 500);
+    }
   }
 
   const getItemMatch = /^\/api\/shifts\/([A-Za-z0-9_-]{3,40})$/.exec(p);
   if (req.method === "GET" && getItemMatch) {
-    const svc = shiftService();
-    const job = svc.get(getItemMatch[1]!);
-    if (!job) return json({ ok: false, msg: "找不到该定时任务" }, 404);
-    const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
-    const draftsByJob = latestDraftsByJob(ctx, svc);
-    return json({ ok: true, shift: enrichShift(job, roleNames, draftsByJob) });
+    try {
+      const svc = shiftService();
+      const job = svc.get(getItemMatch[1]!);
+      if (!job) return json({ ok: false, msg: "找不到该定时任务" }, 404);
+      const roleNames = new Map(listRoles().map((r) => [r.id, r.name]));
+      const draftsByJob = latestDraftsByJob(ctx, svc);
+      return json({ ok: true, shift: enrichShift(job, roleNames, draftsByJob) });
+    } catch (e) {
+      return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 500);
+    }
   }
 
   const deny = ctx.humanWriteDenial?.() ?? null;
@@ -112,8 +120,12 @@ export async function routeShifts(req: Request, url: URL, ctx: ShiftRouteContext
       }
     }
     if (req.method === "DELETE") {
-      const ok = shiftService().remove(id);
-      return ok ? json({ ok: true }) : json({ ok: false, msg: "找不到该定时任务" }, 404);
+      try {
+        const ok = shiftService().remove(id);
+        return ok ? json({ ok: true }) : json({ ok: false, msg: "找不到该定时任务" }, 404);
+      } catch (e) {
+        return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 500);
+      }
     }
   }
 

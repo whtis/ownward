@@ -3,37 +3,34 @@
 // happy-dom 不排版：.nx-main 的 scrollHeight / clientHeight / scrollTop 这里自己 stub（scrollTop 按真浏览器夹在 [0, scrollHeight - clientHeight]）。
 // 往 globalThis 装整套 DOM：verify.sh 按 *dom-smoke.test.ts 单独一个 bun 进程跑。
 // 要在 web/ 下跑（cd web && bun test src/work/follow-dom-smoke.test.ts）：吃 web/tsconfig 的 jsxImportSource=preact，从仓库根跑会报找不到 react/jsx-dev-runtime。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any, useFollow: any, JumpLatest: any, replyAnchor: any;
+let useFollow: any, JumpLatest: any, replyAnchor: any;
 
 /** 每个 .nx-main 的排版量：内容高 sh、可视高 ch、滚动位置 top */
 const box = new WeakMap<object, { sh: number; ch: number; top: number }>();
 const metrics = (el: HTMLElement) => { let m = box.get(el); if (!m) box.set(el, (m = { sh: 3000, ch: 500, top: 0 })); return m; };
 const isMain = (el: any) => el?.classList?.contains("nx-main");
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  const P = (win as any).HTMLElement.prototype, E = (win as any).Element.prototype;
-  const orig = { sh: Object.getOwnPropertyDescriptor(E, "scrollHeight")!, top: Object.getOwnPropertyDescriptor(E, "scrollTop")!, ch: Object.getOwnPropertyDescriptor(P, "clientHeight")! };
-  Object.defineProperty(P, "scrollHeight", { configurable: true, get(this: HTMLElement) { return isMain(this) ? metrics(this).sh : orig.sh.get!.call(this); } });
-  Object.defineProperty(P, "clientHeight", { configurable: true, get(this: HTMLElement) { return isMain(this) ? metrics(this).ch : orig.ch.get!.call(this); } });
-  Object.defineProperty(P, "scrollTop", { configurable: true,
-    get(this: HTMLElement) { return isMain(this) ? metrics(this).top : orig.top.get!.call(this); },
-    set(this: HTMLElement, v: number) { if (!isMain(this)) return orig.top.set!.call(this, v); const m = metrics(this); m.top = Math.max(0, Math.min(m.sh - m.ch, v)); } });
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  ({ useFollow, JumpLatest, replyAnchor } = await import("./follow.tsx"));
+const { win, h, render, act, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work",
+  resetRouter: false,
+  setup: async () => {
+    const P = (win as any).HTMLElement.prototype, E = (win as any).Element.prototype;
+    const orig = { sh: Object.getOwnPropertyDescriptor(E, "scrollHeight")!, top: Object.getOwnPropertyDescriptor(E, "scrollTop")!, ch: Object.getOwnPropertyDescriptor(P, "clientHeight")! };
+    Object.defineProperty(P, "scrollHeight", { configurable: true, get(this: HTMLElement) { return isMain(this) ? metrics(this).sh : orig.sh.get!.call(this); } });
+    Object.defineProperty(P, "clientHeight", { configurable: true, get(this: HTMLElement) { return isMain(this) ? metrics(this).ch : orig.ch.get!.call(this); } });
+    Object.defineProperty(P, "scrollTop", {
+      configurable: true,
+      get(this: HTMLElement) { return isMain(this) ? metrics(this).top : orig.top.get!.call(this); },
+      set(this: HTMLElement, v: number) { if (!isMain(this)) return orig.top.set!.call(this, v); const m = metrics(this); m.top = Math.max(0, Math.min(m.sh - m.ch, v)); },
+    });
+    ({ useFollow, JumpLatest, replyAnchor } = await import("./follow.tsx"));
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const flush = () => new Promise((r) => setTimeout(r, 20));
+const flush = () => sleep(20);
 const mount = () => { const root = document.createElement("div"); document.body.appendChild(root); return root; };
 
 /** 最小对话视图：n 条消息、resetKey 换段；和四个真视图一样把 ref / onScroll / data-follow / JumpLatest 挂上 */
@@ -270,5 +267,24 @@ test("移动端软键盘或请求坞收起导致视口变高（clientHeight 变�
   metrics(el).sh = 2600;
   await show(root, 11);
   expect(el.scrollTop).toBe(1500);
+  render(null, root);
+});
+
+test("做完/已归档会话停在答复开头时，发送消息触发 JUMP_EVENT(bottom) 会立刻滚到底部并恢复跟随新消息", async () => {
+  const { JUMP_EVENT } = await import("../shortcuts.ts");
+  const root = mount();
+  await openDone(root, [200, 300], 0); // 停在 msg1 开头（top=100，非底部）
+  const el = main(root);
+  expect(el.scrollTop).toBe(100);
+  // 模拟 Composer 发送前向 [data-follow] 派发 nx-jump(bottom)
+  await act(async () => {
+    el.dispatchEvent(new CustomEvent(JUMP_EVENT, { detail: "bottom" }));
+    await flush();
+  });
+  expect(el.scrollTop).toBe(bottom(el));
+  // 随后乐观消息与服务端消息到达使内容增高：应继续自动贴底跟随，不再被 replyAnchor 拉回
+  metrics(el).sh = 3600;
+  await act(async () => { render(h(Done, { tops: [200, 300, 3200], card: 0 }), root); await flush(); });
+  expect(el.scrollTop).toBe(bottom(el));
   render(null, root);
 });

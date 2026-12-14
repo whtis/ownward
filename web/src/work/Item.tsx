@@ -5,6 +5,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import { topLayer } from "../a11y.ts";
 import { matchSegmentTurnEnd, segmentAlert } from "../conversation/split.ts";
 import { conversationModel } from "../conversation/view-model.ts";
+import { modKey } from "../desktop-bridge.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { DRAWERS } from "../route.ts";
@@ -33,7 +34,7 @@ import { ItemMenu } from "./gaps.tsx";
 import { composeTarget, roleColor, whoName } from "./list-model.ts";
 import { ReportCard } from "./ReportCard.tsx";
 import { RunningCard } from "./RunningCard.tsx";
-import { Collaboration } from "./Collaboration.tsx";
+import { AssistantThreadBar, Collaboration } from "./Collaboration.tsx";
 import { chatScrollMemory } from "./scroll-memory.ts";
 // 面板（四页 + diff 解析 + 过程视图）按需拆 chunk，不进首屏（W6 五块合并后 main.js 237KB 超预算时拆的）。
 // 面板的 CSS 在 styles.ts（chunk 里 import 的 CSS 不会被加载）；选中一件事就预取，≥1440 默认开也不会白一下
@@ -278,7 +279,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
                 data-act="toggle-drawer"
                 data-on={drawerOpen ? "true" : undefined}
                 aria-expanded={drawerOpen}
-                title={t("过程、改动与任务详情（⌘J）")}
+                title={t("过程、改动与任务详情（{0}）", modKey("J"))}
                 onClick={toggleProcessPanel}
               >
                 <svg class="nx-ic" viewBox="0 0 20 20" aria-hidden="true">
@@ -325,6 +326,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
             </div>
           </header>
         )}
+        {target.kind === "session" && <AssistantThreadBar origin={d?.data?.assistantThread} selected={item.id} collaboration={d?.data?.collaboration} />}
         {target.kind === "session" && <Collaboration view={d?.data?.collaboration} selected={item.id} />}
         {target.kind !== "session"
           ? <div class="nx-main nx-scroll"><div class="nx-main-col"><ConclusionView item={item} data={d?.data || null} loading={!!d?.loading} error={d?.error || ""} /></div></div>
@@ -332,7 +334,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
           : <ChatView model={model} dev={dev} agent={agent} item={item} task={task} sessionId={sessionId} activeTurn={panel === "process" ? r.turn ?? latestKey : null} error={sv?.error || ""} head={headCard} memory={chatScrollMemory} />}
         {target.kind === "session" && <Dock sessionId={sessionId} />}
         {/* key：换一件事就是一个新输入框，跨会话复用同一个 DOM 会把 A 发送失败退回的草稿塞进 B（评审 H1） */}
-        <Composer key={item.id} item={item} target={target} dev={dev} task={task}
+        <Composer key={item.id} item={item} target={target} dev={dev}
           above={matterBar ? <div class="nx-rw-quick-slot"><MatterBar item={item} task={task} /></div> : undefined} />
       </section>
       {drawerOpen && isOverlay && <button type="button" class="nx-rw-drawer-backdrop" aria-label={t("关闭面板")} onClick={closeDrawer} />}
@@ -348,7 +350,7 @@ export function Item({ item, drawerOverlay = false }: { item: WorkItem; drawerOv
           overlay={isOverlay}
         />
       )}
-      {drawerOpen && <Drawer overlay={isOverlay} item={item} model={model} dev={dev} task={task} roleSkill={d?.data?.roleSkill} sessionId={sessionId} tab={panel!} />}
+      {drawerOpen && <Drawer overlay={isOverlay} item={item} model={model} dev={dev} task={task} sessionId={sessionId} tab={panel!} />}
     </div>
   );
 }

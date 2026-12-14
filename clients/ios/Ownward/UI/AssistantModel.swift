@@ -197,14 +197,18 @@ func asThreadState(_ g: AssistantThread, _ st: AssistantState, task: TaskLookup 
         let o = turnLast.report!.outcome
         return o == "done" ? ThreadState(key: .done, label: tr("有结论", "Concluded")) : ThreadState(key: .bad, label: outcomeBad[o] ?? tr("没办成", "Didn't get done"))
     }
-    if lastSettledItems.contains(where: isRealErrorMsg) { return ThreadState(key: .bad, label: tr("出错了", "Error")) }
-    if lastSettledItems.contains(where: isShiftAlertMsg) { return ThreadState(key: .warn, label: tr("定时告警", "Shift alert")) }
+    if let error = lastSettledItems.first(where: isRealErrorMsg) {
+        switch error.shift?.status {
+        case "auto_paused": return ThreadState(key: .bad, label: tr("定时任务已自动暂停", "Scheduled task automatically paused"))
+        case "error": return ThreadState(key: .bad, label: tr("定时任务执行出错", "Scheduled task execution error"))
+        default: return ThreadState(key: .bad, label: tr("出错了", "Error"))
+        }
+    }
+    if lastSettledItems.contains(where: isShiftAlertMsg) { return ThreadState(key: .warn, label: tr("定时任务报告异常", "Scheduled task reported a problem")) }
     if let last = g.items.last(where: { $0.report != nil }) {
         let o = last.report!.outcome
         return o == "done" ? ThreadState(key: .done, label: tr("有结论", "Concluded")) : ThreadState(key: .bad, label: outcomeBad[o] ?? tr("没办成", "Didn't get done"))
     }
-    if g.turns.isEmpty && g.items.contains(where: isRealErrorMsg) { return ThreadState(key: .bad, label: tr("出错了", "Error")) }
-    if g.turns.isEmpty && g.items.contains(where: isShiftAlertMsg) { return ThreadState(key: .warn, label: tr("定时告警", "Shift alert")) }
     return ThreadState(key: .done, label: tr("已回复", "Replied"))
 }
 
@@ -371,6 +375,15 @@ struct AssistantHeroCounts: Equatable, Sendable {
     let newCount: Int
 }
 
+/// 这张事卡能否直接续聊（「接着说 / 接着这件事说」）：
+/// 有首问 user、已有后续用户轮次，或由系统/主助手主动发出的独立提醒/告警/汇报卡（无 replyTo、非分隔线）均可续聊；
+/// 仅当原首问已滚出最近记录且只剩带 replyTo 的孤立回复时隐藏续聊入口。
+func canContinueThread(_ g: AssistantThread) -> Bool {
+    if g.user != nil { return true }
+    if g.turns.contains(where: { $0.user != nil }) { return true }
+    return g.items.contains(where: { $0.divider != true && ($0.replyTo?.isEmpty ?? true) })
+}
+
 func threadBriefTitle(_ g: AssistantThread) -> String {
     if g.user == nil, let shiftMsg = g.items.first(where: { $0.shift != nil }) ?? g.items.first {
         if let name = shiftMsg.shift?.jobName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
@@ -384,7 +397,10 @@ func threadBriefTitle(_ g: AssistantThread) -> String {
         }
     }
     let raw = g.user?.text ?? g.items.first?.text ?? ""
-    let line = raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+    let rawLine = raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+    let line = g.user == nil
+        ? rawLine.replacingOccurrences(of: #"^#{1,6}\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+        : rawLine
     if line.count <= 64 { return line }
     return String(line.prefix(63)) + "…"
 }

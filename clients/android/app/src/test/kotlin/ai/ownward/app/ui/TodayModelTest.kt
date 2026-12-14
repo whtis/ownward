@@ -2,22 +2,20 @@ package ai.ownward.app.ui
 
 import ai.ownward.app.data.Action
 import ai.ownward.app.data.ActionRef
-import ai.ownward.app.data.ActionStage
 import ai.ownward.app.data.AttentionItem
 import ai.ownward.app.data.Goal
 import ai.ownward.app.data.GoalsSummary
 import ai.ownward.app.data.StewardInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 用例表 = web/src/today/model.test.ts（同名 describe / test 一一对应；web 独有的货架 / 日程 / 简报 chip 不在移动端） */
+/** 用例表 = web/src/today/model.test.ts（同名 describe / test 一一对应） */
 class TodayModelTest {
     private fun A(id: String = "x", kind: String = "reply", source: String = "lark", title: String = "t", reason: String = "r", state: String = "open",
-                  ref: ActionRef = ActionRef(), stage: ActionStage? = null) =
-        Action(id = id, kind = kind, source = source, title = title, reason = reason, state = state, ref = ref, stage = stage)
+                  ref: ActionRef = ActionRef()) =
+        Action(id = id, kind = kind, source = source, title = title, reason = reason, state = state, ref = ref)
     private fun S(id: String = "s", presence: String = "normal", running: Int = 0, open: Int = 0, gitDirty: Boolean = false, staleLog: Boolean = false, changes: Int = 0) =
         StewardInfo(id = id, name = "S", presence = presence, runningTaskCount = running, openActionCount = open, gitDirty = gitDirty, staleLog = staleLog, changes = changes)
 
@@ -60,31 +58,6 @@ class TodayModelTest {
         assertTrue(investigable(A(reason = "App crash on boot")))
         assertFalse(investigable(A(source = "assistant", kind = "follow_up")))
         assertFalse(investigable(A(kind = "reply", title = "回复张三")))
-    }
-
-    // ---- 预制草稿 ----
-    @Test fun `徽标：就绪 已更新可展开，失败带原因，其余只提示`() {
-        stageBadge(A(stage = ActionStage("ready", "reply_draft")))!!.let { assertTrue(it.toggle); assertEquals("accent", it.tone) }
-        stageBadge(A(stage = ActionStage("stale", "reply_draft")))!!.let { assertTrue(it.toggle); assertEquals("warn", it.tone) }
-        assertEquals("预制失败：今日预制额度已用完", stageBadge(A(stage = ActionStage("failed", "reply_draft", error = "budget")))?.title)
-        assertNull(stageBadge(A()))
-        // 折叠态预览只给就绪 / 已更新
-        assertEquals("好的", stagePreview(A(stage = ActionStage("ready", "reply_draft", preview = "好的"))))
-        assertEquals("", stagePreview(A(stage = ActionStage("running", "reply_draft", preview = "好的"))))
-    }
-
-    @Test fun `怎么发：review_brief 复制；Gmail 认 mail_id（可带账号）；飞书认 chat_id；缺了不能发`() {
-        assertEquals(SendPlan.Copy, stageSendPlan(A(stage = ActionStage("ready", "review_brief"))))
-        assertEquals(SendPlan.Mail("abc", "me@x.com", true), stageSendPlan(A(source = "gmail", ref = ActionRef(mail_id = "me@x.com:abc"))))
-        assertEquals(SendPlan.None("缺邮件 id，无法直接发送"), stageSendPlan(A(source = "gmail")))
-        assertEquals(SendPlan.Lark("oc1", false), stageSendPlan(A("lark:oc1", ref = ActionRef(chat_id = "oc1"))))
-        assertEquals(SendPlan.Lark("oc1", true), stageSendPlan(A("other:1", ref = ActionRef(chat_id = "oc1"))))
-        assertEquals(MailRefId("abc"), mailRef(A(ref = ActionRef(mail_id = "abc"))))
-    }
-
-    @Test fun `原样采用 vs 改过（首尾空白不算改）`() {
-        assertEquals("sent_as_is", stageOutcome(" 好的 \n", "好的"))
-        assertEquals("edited", stageOutcome("好的，明天", "好的"))
     }
 
     // ---- 本周目标 / 项目健康 ----

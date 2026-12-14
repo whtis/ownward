@@ -5,7 +5,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { ApprovalService, DecisionError, type SignoffActionPort } from "./service.ts";
 import { noticeService } from "./notices.ts";
-import { foldDecisions, judge, rememberLimitOf, validateDecide, withRememberLimit } from "./decision.ts";
+import { foldDecisions, judge, rememberLimitOf, validateDecide } from "./decision.ts";
 import { bridgeable, gateOf, settleFromAction, signoffFromAction, signoffId, actionIdOf, type SignoffAction } from "./signoff.ts";
 import { withSignoffs, type WorkItem } from "../../work-items.ts";
 

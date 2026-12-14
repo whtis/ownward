@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
-  askText, assistantGroups, assistantGroupState, buildAssistantOriginContext, classifyTaskAssistantOrigin, clearManualUnread, countUnreadConvoTurns, countUnreadRoomEvents, createThrottle, loadSeenStore, markSeen, markSeenAll, markUnread, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
+  askText, assistantGroups, assistantGroupState, assistantIndex, assistantThreadOrigin, buildAssistantOriginContext, classifyTaskAssistantOrigin, clearManualUnread, computeDeskActiveCount, countUnreadConvoTurns, countUnreadRoomEvents, createThrottle, loadSeenStore, markSeen, markSeenAll, markUnread, projectRoomCard, projectWorkItems, saveSeenStore, splitThreads, withRoleColors, workColumns, workItemTitle,
   type ConvoMsg, type WorkSourceRow,
 } from "./work-items.ts";
 
@@ -114,7 +114,7 @@ describe("需要你的老化", () => {
     expect(by["f-seen"]).toMatchObject({ column: "done", seen: true });
     expect(workColumns(items)).toEqual({ "needs-you": 1, running: 0, done: 2 });
   });
-  test("主助手出错的问同样按 24h 老化；Shift status=alert 判为 warn/定时告警而非出错了", () => {
+  test("主助手出错的问同样按 24h 老化；Shift status=alert 判为 warn/定时任务报告异常而非出错了", () => {
     const st = (h: number) => ({ messages: [{ id: "u", role: "user", text: "查巡检", ts: iso(NOW - h * H) }, { id: "a", role: "assistant", replyTo: "u", text: "出错了", error: true, ts: iso(NOW - h * H) }] });
     expect(projectWorkItems([], st(2), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "needs-you" });
     expect(projectWorkItems([], st(30), null, { since: 0, seen: {} }, NOW)[0]).toMatchObject({ kind: "ask", column: "done", seen: false });
@@ -122,11 +122,27 @@ describe("需要你的老化", () => {
       messages: [
         { id: "sh-alert", role: "assistant", text: "运营日报提示异常", error: true, shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" as const }, ts: iso(NOW - H) },
         { id: "sh-err", role: "assistant", text: "CLI 超时", error: true, shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh2", status: "error" as const }, ts: iso(NOW - H) },
+        { id: "sh-paused", role: "assistant", text: "连续失败", error: true, shift: { jobId: "work-daily-curator", status: "auto_paused" as const }, ts: iso(NOW) },
       ],
     };
     const groups = assistantGroups(shiftSt);
-    expect(assistantGroupState(groups.find((g) => g.key === "sh-alert")!, shiftSt, [])).toEqual({ key: "warn", label: "定时告警" });
-    expect(assistantGroupState(groups.find((g) => g.key === "sh-err")!, shiftSt, [])).toEqual({ key: "bad", label: "出错了" });
+    expect(assistantGroupState(groups.find((g) => g.key === "sh-alert")!, shiftSt, [])).toEqual({ key: "warn", label: "定时任务报告异常" });
+    expect(assistantGroupState(groups.find((g) => g.key === "sh-err")!, shiftSt, [])).toEqual({ key: "bad", label: "定时任务执行出错" });
+    expect(assistantGroupState(groups.find((g) => g.key === "sh-paused")!, shiftSt, [])).toEqual({ key: "bad", label: "定时任务已自动暂停" });
+
+    // 主动发出的提醒/告警卡（无 user 首问、无 replyTo）正常投影进看板侧栏，并剥离 Markdown # 前缀；孤立 replyTo 仍跳过
+    const proactiveSt = {
+      messages: [
+        { id: "git-1", role: "assistant", text: "### 🧹 Git 清理提醒：3 个仓库未提交\n- repo-a", ts: iso(NOW - 0.5 * H) },
+        { id: "sh-alert", role: "assistant", text: "运营日报提示异常", shift: { jobId: "work-daily-curator", jobName: "记忆整理员（工作）", taskId: "t-sh1", status: "alert" as const }, ts: iso(NOW - H) },
+        { id: "a-orphan", role: "assistant", replyTo: "u-gone", text: "首问滚出窗口的残余回复", ts: iso(NOW - 0.2 * H) },
+      ],
+    };
+    const projected = projectWorkItems([], proactiveSt, null, { since: 0, seen: {} }, NOW);
+    const byId = Object.fromEntries(projected.map((x) => [x.id, x]));
+    expect(Object.keys(byId).sort()).toEqual(["as:git-1", "as:sh-alert"]);
+    expect(byId["as:git-1"]).toMatchObject({ kind: "ask", column: "done", title: "🧹 Git 清理提醒：3 个仓库未提交" });
+    expect(byId["as:sh-alert"]).toMatchObject({ kind: "ask", column: "needs-you", reason: "定时任务报告异常", title: "记忆整理员（工作）" });
   });
   test("PR：无论新旧均不进需要你，全部落 done 且 aged=pr（不算待看与需要你计数、不被 3 天窗口裁掉）", () => {
     const prs = [
@@ -602,13 +618,11 @@ describe("家族归并（withFamilies）", () => {
         { id: "del-sub-1", mainTaskId: "t-simple", taskId: "t-delegated", delegationPurpose: "work" } as any,
       ],
       orgTaskIds: new Set(["org-main-1"]),
-      topicMasterTaskIds: new Set(["t-topic-master"]),
     });
 
     expect(classifyTaskAssistantOrigin({ id: "t-org-inflight", mainRequestId: "mreq-org-1" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
     expect(classifyTaskAssistantOrigin({ id: "t-simple" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
     expect(classifyTaskAssistantOrigin({ id: "t-proposal" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
-    expect(classifyTaskAssistantOrigin({ id: "t-topic-master" }, {}, originCtx)).toEqual({ fromAssistant: true, excluded: false });
 
     // 明确排除：普通人工直派、历史 role-main 派发、role-main 自身、外部接管会话、分叉会话、协作子任务、自动例行任务
     expect(classifyTaskAssistantOrigin({ id: "t-direct-modal" }, {}, originCtx)).toEqual({ fromAssistant: false, excluded: false });
@@ -792,5 +806,66 @@ describe("家族归并（withFamilies）", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("主动提醒事卡续聊并行派发多任务（≥2）：继承续聊轮用户原话、以 as:<key> 为父行折叠子任务、单任务维持扁平、顶栏事卡计数按归并", () => {
+    const prompt = "看下四个仓库的未提交代码和未推提交都是啥，看看是不是已经过时了";
+    const st = {
+      messages: [
+        { id: "mxkjlpvh-kze7h", role: "assistant", ts: iso(NOW - 20 * H), text: "### 🧹 Git 清理提醒：4 个仓库未提交/未推送 · 1 个残留 Worktree" },
+        { id: "u-follow", role: "user", ts: iso(NOW - 0.5 * H), threadId: "mxkjlpvh-kze7h", text: prompt },
+        { id: "d-1", role: "assistant", ts: iso(NOW - 0.49 * H), replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "已派发 4 个项目核查", dispatch: { taskId: "t-ui3e", mode: "new" as const } },
+        { id: "d-2", role: "assistant", ts: iso(NOW - 0.49 * H), replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "交给 ownward Owner 了", dispatch: { taskId: "t-jfws", mode: "new" as const } },
+        { id: "d-3", role: "assistant", ts: iso(NOW - 0.49 * H), replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "交给 Billing Owner 了", dispatch: { taskId: "t-adaw", mode: "new" as const } },
+        { id: "d-4", role: "assistant", ts: iso(NOW - 0.49 * H), replyTo: "u-follow", threadId: "mxkjlpvh-kze7h", text: "交给 Portal Owner 了", dispatch: { taskId: "t-6jt4", mode: "new" as const } },
+        { id: "u-single", role: "user", ts: iso(NOW - 0.3 * H), text: "单独改一下配置" },
+        { id: "d-single", role: "assistant", ts: iso(NOW - 0.29 * H), replyTo: "u-single", text: "已交给角色", dispatch: { taskId: "t-single", mode: "new" as const } },
+      ],
+    };
+    const idx = assistantIndex(st);
+    for (const id of ["t-ui3e", "t-jfws", "t-adaw", "t-6jt4"]) {
+      expect(idx.get(id)?.ask).toBe(prompt);
+    }
+
+    const rows: WorkSourceRow[] = [
+      row({ id: "t-ui3e", project: "erp", roleName: "ERP Owner", title: "核查本地改动与分支", task: "只读核查仓库1", modelInput: true, status: "exited", exitCode: 0, lastAt: NOW - 0.4 * H }),
+      row({ id: "t-jfws", project: "internal", roleName: "ownward Owner", title: "核查仓库遗留状态", task: "只读核查仓库2", modelInput: true, status: "exited", exitCode: 0, lastAt: NOW - 0.42 * H }),
+      row({ id: "t-adaw", project: "internal", roleName: "Billing Owner", title: "核查分支与文件清理条件", task: "只读核查仓库3", modelInput: true, status: "running", runnerState: { pending: [], turn: "running" }, lastAt: NOW - 0.38 * H }),
+      row({ id: "t-6jt4", project: "portal", roleName: "Portal Owner", title: "排查未提交改动与工作树", task: "只读核查仓库4", modelInput: true, status: "exited", exitCode: 0, lastAt: NOW - 0.41 * H }),
+      row({ id: "t-single", project: "internal", roleName: "ownward Owner", title: "改配置", task: "单独改一下配置", modelInput: true, status: "exited", exitCode: 0, lastAt: NOW - 0.2 * H }),
+    ];
+
+    const items = projectWorkItems(rows, st, null, { since: 0, seen: {} }, NOW);
+    const byId = Object.fromEntries(items.map((x) => [x.id, x]));
+
+    // 多派发（4 任务）生成 as:mxkjlpvh-kze7h 父行，4 个子任务挂载 rootTaskId="as:mxkjlpvh-kze7h" 且不被误归并成重复家族
+    expect(byId["as:mxkjlpvh-kze7h"]).toMatchObject({
+      kind: "ask",
+      fromAssistant: true,
+      column: "running",
+      reason: "等待 1 项协作回报",
+      collaboration: { rootTaskId: "as:mxkjlpvh-kze7h", total: 5, running: 1, reported: 3, ownColumn: "done" },
+    });
+    for (const id of ["t-ui3e", "t-jfws", "t-adaw", "t-6jt4"]) {
+      expect(byId[id]?.title).toBe(prompt);
+      expect(byId[id]?.collaboration?.rootTaskId).toBe("as:mxkjlpvh-kze7h");
+      expect(byId[id]?.family).toBeUndefined();
+    }
+    // 单任务派发仍维持扁平，不生成多余 as:u-single 父行
+    expect(byId["as:u-single"]).toBeUndefined();
+    expect(byId["t-single"]?.collaboration).toBeUndefined();
+
+    // 顶栏事卡计数按归并：4 任务树算 1 张事卡 + 单任务卡 1 张 = 2 张（而非 5 张）
+    expect(computeDeskActiveCount(items, st, rows)).toBe(2);
+    // 三列计数同样按父行去重：1 项在跑（多派发树）+ 1 项待看（t-single）
+    expect(workColumns(items)).toEqual({ "needs-you": 0, running: 1, done: 1 });
+
+    // 任务详情反查所属主对话事卡及同轮兄弟任务
+    const origin = assistantThreadOrigin("t-jfws", st, rows, items);
+    expect(origin).toMatchObject({
+      id: "as:mxkjlpvh-kze7h",
+      threadId: "mxkjlpvh-kze7h",
+    });
+    expect(origin?.siblings.map((s) => s.taskId)).toEqual(["t-ui3e", "t-jfws", "t-adaw", "t-6jt4"]);
   });
 });

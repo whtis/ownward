@@ -1,8 +1,15 @@
-// 服务地址 + API token 的持久化（对齐 android data/Settings.kt）：地址进 UserDefaults，
-// token 进 Keychain（手机丢了也不裸奔）。token 可空：本地直连/免鉴权部署不需要。
+// 多设备列表与独立凭证持久化（对齐 macOS ConnectionManager 与 android data/Settings.kt）：
+// - 设备元数据（id / 名称 / URL / 最近连接时间）与当前激活设备指针存 UserDefaults；
+// - 每台设备的 API token 独立存入 Keychain（按 `api-token.<profileId>` 隔离，绝不进 UserDefaults）；
+// - 升级平滑迁移：首次加载自动将旧版单设备 `ownward.baseURL` + Keychain `api-token` 迁入设备列表并保持连接。
 import Foundation
 import Observation
 import Security
+
+protocol TokenStoring: AnyObject, Sendable {
+    func read(_ account: String) -> String?
+    func write(_ account: String, _ value: String)
+}
 
 enum Keychain {
     private static let service = "ai.ownward.app"
@@ -36,7 +43,93 @@ enum Keychain {
     }
 }
 
+final class KeychainTokenStore: TokenStoring, Sendable {
+    func read(_ account: String) -> String? { Keychain.read(account) }
+    func write(_ account: String, _ value: String) { Keychain.write(account, value) }
+}
+
+struct ServerProfile: Codable, Hashable, Identifiable, Sendable {
+    let id: String
+    var name: String
+    var baseURL: String
+    var lastConnectedAt: TimeInterval?
+
+    var hostDisplay: String {
+        guard let u = URL(string: baseURL), let host = u.host, !host.isEmpty else { return baseURL }
+        if let port = u.port {
+            let isDefault = (u.scheme?.lowercased() == "https" && port == 443) || (u.scheme?.lowercased() == "http" && port == 80)
+            if !isDefault { return "\(host):\(port)" }
+        }
+        return host
+    }
+
+    var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? hostDisplay : trimmed
+    }
+}
+
+enum ServerProfileError: LocalizedError, Equatable, Sendable {
+    case invalidURL
+    case duplicateURL(String)
+    case notFound
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return tr("地址格式不对（需要 http:// 或 https:// 开头）", "Invalid URL (must start with http:// or https://)")
+        case .duplicateURL(let existingName):
+            return tr("列表中已存在相同地址的设备（\(existingName)）", "A device with this address already exists (\(existingName))")
+        case .notFound:
+            return tr("找不到对应的设备配置", "Device profile not found")
+        }
+    }
+}
+
+enum ServerProfileLogic {
+    /// 统一归一化服务地址：去首尾空白与尾斜杠、scheme/host 小写化，校验 http/https 与有效主机名
+    static func normalizeURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty,
+              var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        comps.scheme = scheme
+        comps.host = host
+        let cleanPath = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        comps.path = cleanPath.isEmpty ? "" : "/\(cleanPath)"
+        return comps.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    static func sameURL(_ lhs: String, _ rhs: String) -> Bool {
+        let a = normalizeURL(lhs) ?? lhs.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let b = normalizeURL(rhs) ?? rhs.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return a.caseInsensitiveCompare(b) == .orderedSame
+    }
+
+    static func relativeConnectedTime(_ ts: TimeInterval, now: TimeInterval = Date().timeIntervalSince1970) -> String {
+        let diff = max(0, Int(now - ts))
+        if diff < 60 { return tr("刚刚", "Just now") }
+        if diff < 3600 {
+            let m = diff / 60
+            return tr("\(m) 分钟前", "\(m)m ago")
+        }
+        if diff < 86400 {
+            let h = diff / 3600
+            return tr("\(h) 小时前", "\(h)h ago")
+        }
+        let d = diff / 86400
+        return tr("\(d) 天前", "\(d)d ago")
+    }
+}
+
+/// 连接身份快照（供 RootView `.id(settings.config)` 与 client 连接池复用判等；不含 name，改名不重建主壳）
 struct ServerConfig: Hashable, Sendable {
+    var profileId: String = ""
     var baseURL: String = ""
     var token: String = ""
     var configured: Bool { !baseURL.isEmpty }
@@ -44,39 +137,294 @@ struct ServerConfig: Hashable, Sendable {
 
 @MainActor @Observable
 final class AppSettings {
-    private static let urlKey = "ownward.baseURL"
-    private static let tokenAccount = "api-token"
+    static let legacyURLKey = "ownward.baseURL"
+    static let legacyTokenAccount = "api-token"
+    static let profilesKey = "ownward.serverProfiles"
+    static let activeProfileIdKey = "ownward.activeServerProfileId"
+    static let migratedKey = "ownward.serverProfilesMigrated"
 
-    private(set) var config: ServerConfig
+    private let defaults: UserDefaults
+    private let tokenStore: any TokenStoring
+
+    private(set) var profiles: [ServerProfile] = []
+    private(set) var activeProfileId: String?
+    private(set) var config = ServerConfig()
     private var cachedClient: (ServerConfig, OwnwardClient)?
+
     /// 设置页发现新版本但用户按了「以后再说」：设置入口亮红点，直到装上新版或再查确认已是最新
     var updateAvailable = false
     /// 设置页换了界面语言就 +1：RootView 按它重建 MainShell（tr() 是画的时候取值，旧树上的字不会自己变）
     var langRevision = 0
-    /// 重建完 MainShell 要落到哪一页（换语言时 = 设置页）。只由新树的 onAppear 消费：不走 LinkInbox，
+    /// 重建完 MainShell 要落到哪一页（换语言或切换设备时 = 设置页）。只由新树的 onAppear 消费：不走 LinkInbox，
     /// 那个旧树也在监听，可能抢先把它清掉
     var routeAfterRebuild: Route?
 
-    init() {
-        let url = UserDefaults.standard.string(forKey: Self.urlKey) ?? ""
-        config = ServerConfig(baseURL: url, token: url.isEmpty ? "" : (Keychain.read(Self.tokenAccount) ?? ""))
+    init(defaults: UserDefaults = .standard, tokenStore: any TokenStoring = KeychainTokenStore()) {
+        self.defaults = defaults
+        self.tokenStore = tokenStore
+        loadAndMigrate()
     }
 
+    static func tokenAccount(for profileId: String) -> String {
+        "\(legacyTokenAccount).\(profileId)"
+    }
+
+    var activeProfile: ServerProfile? {
+        guard let id = activeProfileId else { return nil }
+        return profiles.first(where: { $0.id == id })
+    }
+
+    func profile(id: String) -> ServerProfile? {
+        profiles.first(where: { $0.id == id })
+    }
+
+    func token(for profileId: String) -> String {
+        tokenStore.read(Self.tokenAccount(for: profileId))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    func hasSavedToken(for profileId: String) -> Bool {
+        !token(for: profileId).isEmpty
+    }
+
+    /// 兼容旧调用点：按地址追加或更新设备并立即激活
     func save(baseURL: String, token: String) {
-        let url = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(url, forKey: Self.urlKey)
-        Keychain.write(Self.tokenAccount, tok)
-        config = ServerConfig(baseURL: url, token: tok)
+        _ = try? addOrUpdateDevice(baseURL: baseURL, token: token, name: "", activate: true)
+    }
+
+    /// 新增设备（同地址时原地更新不产生脏重复；新地址追加进列表不覆盖原有设备）
+    @discardableResult
+    func addOrUpdateDevice(
+        baseURL: String,
+        token: String,
+        name: String = "",
+        activate: Bool = true,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) throws -> ServerProfile {
+        guard let normalized = ServerProfileLogic.normalizeURL(baseURL) else {
+            throw ServerProfileError.invalidURL
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let saved: ServerProfile
+        if let idx = profiles.firstIndex(where: { ServerProfileLogic.sameURL($0.baseURL, normalized) }) {
+            profiles[idx].baseURL = normalized
+            if !trimmedName.isEmpty {
+                profiles[idx].name = trimmedName
+            }
+            if activate {
+                profiles[idx].lastConnectedAt = now
+            }
+            if !trimmedToken.isEmpty {
+                tokenStore.write(Self.tokenAccount(for: profiles[idx].id), trimmedToken)
+            }
+            saved = profiles[idx]
+        } else {
+            let profile = ServerProfile(
+                id: UUID().uuidString,
+                name: trimmedName,
+                baseURL: normalized,
+                lastConnectedAt: activate ? now : nil
+            )
+            profiles.insert(profile, at: 0)
+            tokenStore.write(Self.tokenAccount(for: profile.id), trimmedToken)
+            saved = profile
+        }
+
+        persistProfiles()
+        if activate {
+            activeProfileId = saved.id
+            defaults.set(saved.id, forKey: Self.activeProfileIdKey)
+        }
+        syncConfig()
+        return saved
+    }
+
+    /// 编辑已保存设备（token 传 nil 表示沿用原钥匙串令牌，传空串表示显式清除）
+    @discardableResult
+    func updateDevice(
+        id: String,
+        baseURL: String,
+        token: String?,
+        name: String,
+        activate: Bool = false,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) throws -> ServerProfile {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else {
+            throw ServerProfileError.notFound
+        }
+        guard let normalized = ServerProfileLogic.normalizeURL(baseURL) else {
+            throw ServerProfileError.invalidURL
+        }
+        if let conflict = profiles.first(where: { $0.id != id && ServerProfileLogic.sameURL($0.baseURL, normalized) }) {
+            throw ServerProfileError.duplicateURL(conflict.displayName)
+        }
+
+        profiles[idx].baseURL = normalized
+        profiles[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if activate {
+            profiles[idx].lastConnectedAt = now
+        }
+        if let token {
+            tokenStore.write(Self.tokenAccount(for: id), token.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let updated = profiles[idx]
+        persistProfiles()
+        if activate {
+            activeProfileId = id
+            defaults.set(id, forKey: Self.activeProfileIdKey)
+        }
+        syncConfig()
+        return updated
+    }
+
+    /// 仅重命名设备（不改连接标识，不打断当前活跃连接）
+    @discardableResult
+    func renameDevice(id: String, name: String) -> ServerProfile? {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return nil }
+        profiles[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = profiles[idx]
+        persistProfiles()
+        return updated
+    }
+
+    /// 切换当前激活设备（严格单连接互斥：切走时关闭旧连接池）
+    @discardableResult
+    func activateDevice(
+        id: String,
+        fallbackHostName: String? = nil,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) throws -> ServerProfile {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else {
+            throw ServerProfileError.notFound
+        }
+        if profiles[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let host = fallbackHostName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            profiles[idx].name = host
+        }
+        profiles[idx].lastConnectedAt = now
+        let updated = profiles[idx]
+        persistProfiles()
+        activeProfileId = id
+        defaults.set(id, forKey: Self.activeProfileIdKey)
+        syncConfig()
+        return updated
+    }
+
+    /// 删除设备：清理独立钥匙串令牌；若删除的是当前已连接设备，安全断开并回落未连接引导态
+    func deleteDevice(id: String) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles.remove(at: idx)
+        tokenStore.write(Self.tokenAccount(for: id), "")
+        persistProfiles()
+        if activeProfileId == id {
+            activeProfileId = nil
+            defaults.removeObject(forKey: Self.activeProfileIdKey)
+        }
+        syncConfig()
     }
 
     /// 配置不变就复用同一个 client（无状态，但 URLSession 连接池值得共享）
     var client: OwnwardClient? {
         guard config.configured else { return nil }
         if let (c, client) = cachedClient, c == config { return client }
+        cachedClient?.1.close()
+        cachedClient = nil
         guard let client = OwnwardClient(baseURL: config.baseURL, token: config.token) else { return nil }
         cachedClient = (config, client)
         return client
+    }
+
+    // MARK: - 持久化加载与老配置迁移
+
+    private func loadAndMigrate() {
+        if let data = defaults.data(forKey: Self.profilesKey),
+           let decoded = try? JSONDecoder().decode([ServerProfile].self, from: data) {
+            profiles = decoded
+        }
+        activeProfileId = defaults.string(forKey: Self.activeProfileIdKey)
+
+        // 去重潜在脏数据（优先保留当前 activeProfileId）
+        if profiles.count > 1 {
+            var seen = Set<String>()
+            var deduped: [ServerProfile] = []
+            let activeId = activeProfileId
+            let ordered = profiles.sorted { a, b in
+                if a.id == activeId && b.id != activeId { return true }
+                if b.id == activeId && a.id != activeId { return false }
+                return false
+            }
+            for p in ordered {
+                let key = (ServerProfileLogic.normalizeURL(p.baseURL) ?? p.baseURL).lowercased()
+                if seen.insert(key).inserted {
+                    deduped.append(p)
+                }
+            }
+            if deduped.count != profiles.count {
+                profiles = deduped
+                persistProfiles()
+            }
+        }
+
+        // 平滑迁移旧版单设备配置（ownward.baseURL + Keychain "api-token"）→ 设备列表 + 独立 Keychain 账号
+        if !defaults.bool(forKey: Self.migratedKey) {
+            if profiles.isEmpty {
+                let legacyURL = defaults.string(forKey: Self.legacyURLKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !legacyURL.isEmpty {
+                    let cleanURL = ServerProfileLogic.normalizeURL(legacyURL)
+                        ?? legacyURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let legacyToken = tokenStore.read(Self.legacyTokenAccount)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let migrated = ServerProfile(
+                        id: UUID().uuidString,
+                        name: "",
+                        baseURL: cleanURL,
+                        lastConnectedAt: Date().timeIntervalSince1970
+                    )
+                    profiles = [migrated]
+                    activeProfileId = migrated.id
+                    if !legacyToken.isEmpty {
+                        tokenStore.write(Self.tokenAccount(for: migrated.id), legacyToken)
+                    }
+                    persistProfiles()
+                    defaults.set(migrated.id, forKey: Self.activeProfileIdKey)
+                    defaults.removeObject(forKey: Self.legacyURLKey)
+                    tokenStore.write(Self.legacyTokenAccount, "")
+                }
+            }
+            defaults.set(true, forKey: Self.migratedKey)
+        }
+
+        // 校验激活指针：指向不存在的设备时安全清空
+        if let id = activeProfileId, !profiles.contains(where: { $0.id == id }) {
+            activeProfileId = nil
+            defaults.removeObject(forKey: Self.activeProfileIdKey)
+        }
+
+        syncConfig()
+    }
+
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            defaults.set(data, forKey: Self.profilesKey)
+        }
+    }
+
+    private func syncConfig() {
+        let next: ServerConfig
+        if let active = activeProfile {
+            next = ServerConfig(
+                profileId: active.id,
+                baseURL: active.baseURL,
+                token: token(for: active.id)
+            )
+        } else {
+            next = ServerConfig()
+        }
+        if next != config {
+            cachedClient?.1.close()
+            cachedClient = nil
+            config = next
+        }
     }
 }

@@ -77,6 +77,15 @@ describe("listen=all remote authentication", () => {
         staticLanding: landingBody.includes("location.replace(next.href)") && !landingBody.includes("test-code"),
         callbackWithoutSession: await call(html, callback + "&ownward_resume=1"),
         callbackWithSession: await call({ ...html, cookie: "ownward_token=" + token }, callback + "&ownward_resume=1"),
+        files: await Promise.all([
+          call({}, "/api/library/files"),
+          call({ authorization: "Bearer wrong" }, "/api/library/files"),
+          call({ cookie: "ownward_ui_session=" + "a".repeat(64) }, "/api/library/files"),
+          call({ authorization: "Bearer " + token }, "/api/library/files"),
+          call({ ...html, cookie: "ownward_token=" + token }, "/api/library/files"),
+          call({ ...html, cookie: "ownward_token=" + token, authorization: "Bearer wrong" }, "/api/library/files"),
+          call({ ...html, cookie: "ownward_token=" + token, "sec-fetch-site": "cross-site" }, "/api/library/files"),
+        ]),
         local: await call(),
         localBadOrigin: await call({ origin: "https://attacker.example" }, "/api/config/validate", "POST"),
         localGoodOrigin: await call({ origin: "http://127.0.0.1:" + server.port }, "/api/config/validate", "POST"),
@@ -107,6 +116,7 @@ describe("listen=all remote authentication", () => {
         staticLanding: true,
         callbackWithoutSession: 401,
         callbackWithSession: 400, // 测试 state 不存在，已到达受保护的 OAuth 回调处理器
+        files: [401, 401, 401, 200, 200, 401, 403],
         local: 200,
         localBadOrigin: 403,
         localGoodOrigin: 400,

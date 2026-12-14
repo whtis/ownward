@@ -1,35 +1,23 @@
 // W6 C 块冒烟（happy-dom）：主区头卡两种形态（有结论 → 汇报卡；在跑 / 等你 → 进行中卡）、对话里没有审批卡（坞接管）、
 // 坞里有东西时输入框降级、面板四页签与过程页 ⚠ 计数、改动页「评论这一行」把 `> 文件:行` 引进输入框、⌘⇧4 切检查页、✕ 关面板写 drawer=off。
 // 往 globalThis 装整套 DOM：verify.sh 按 *dom-smoke.test.ts 单独一个 bun 进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work" });
 const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Range", "getSelection", "ResizeObserver"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
 const replies: Record<string, { status: number; body: unknown }> = {};
-let h: any, render: any, act: any;
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    const path = String(url).split("?")[0], r = replies[String(url)] || replies[path];   // 完整地址优先（?turn= 的单轮 diff 与任务 diff 同一路径）
-    if (r) return new Response(JSON.stringify(r.body), { status: r.status });
-    return new Response(JSON.stringify({ ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, click: rawClick, until, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work",
+  defaultReply: { ok: true, items: [], columns: { "needs-you": 0, running: 0, done: 0 }, generatedAt: "" },
+  fetch: ({ url, path }) => {
+    const r = replies[url] || replies[path];   // 完整地址优先（?turn= 的单轮 diff 与任务 diff 同一路径）
+    return r ? jsonRes(r.body, r.status) : undefined;
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const flush = () => new Promise((r) => setTimeout(r, 30));
-const click = async (el: Element | null) => { expect(el).not.toBeNull(); await act(async () => { (el as HTMLElement).click(); await flush(); }); };
+const flush = () => sleep(30);
+const click = (el: Element | null) => rawClick(el, 30);
 /** 头部单行顶栏「过程与改动」按钮：直接切换右侧面板 */
 const openProcessFromMenu = async (root: Element) => {
   await click(root.querySelector(".nx-head-tools [data-act='toggle-drawer']"));
@@ -40,8 +28,7 @@ const item = (id: string, column: string, o: Record<string, unknown> = {}) => ({
   id, kind: "task", title: `标题 ${id}`, who: { roleName: "Owner", project: "p2-sandbox" }, column, reason: "", pending: 0, nodes: [],
   conclusion: "", lastAt: Date.now() - 60_000, startedAt: ts(0), links: { sessionId: id }, seen: false, fresh: false, acts: [], ...o,
 });
-const run = (stage: string, artifacts: Record<string, unknown>) => ({ stage, label: stage, n: 1, model: "opus", provider: "claude", startedAt: ts(1), endedAt: ts(30), outcome: "done", note: "", followUp: "", summary: "", artifacts });
-const taskOf = (id: string, o: Record<string, unknown> = {}) => ({ id, title: `标题 ${id}`, task: `标题 ${id}`, roleName: "Owner", roleId: "own", project: "p2-sandbox", projectDir: "/ws/p", branch: `ownward/${id}`, kind: "task", status: "exited", exitCode: 0, startedAt: ts(0), endedAt: ts(60), pending: 0, turn: "idle", final: "", pipeline: null, ...o });
+const taskOf = (id: string, o: Record<string, unknown> = {}) => ({ id, title: `标题 ${id}`, task: `标题 ${id}`, roleName: "Owner", roleId: "own", project: "p2-sandbox", projectDir: "/ws/p", branch: `ownward/${id}`, kind: "task", status: "exited", exitCode: 0, startedAt: ts(0), endedAt: ts(60), pending: 0, turn: "idle", final: "", ...o });
 const devOf = (messages: unknown[], o: Record<string, unknown> = {}) => ({ messages, turn: "idle", control: "ownward", backend: "claude", providerId: "claude", model: "sonnet", pending: [], queued: [], ctxTokens: 40_000, ctxWindow: 1_000_000, approvalMode: "ask", operability: "active", ...o });
 const DIFF = `diff --git a/src/sum.ts b/src/sum.ts\n--- a/src/sum.ts\n+++ b/src/sum.ts\n@@ -1,3 +1,7 @@\n export function sum(a: number, b: number) {\n   return a + b;\n }\n+\n+export function multiply(a: number, b: number) {\n+  return a * b;\n+}\n`;
 
@@ -450,7 +437,7 @@ test("会话内 AGY ask_question：长方案正文保留在主对话、多题问
   ];
   const it = item("t-agy", "done", { conclusion: "Onboarding 完整方案" });
   const root = await open("t-agy", it, taskOf("t-agy", { final: proposal }), devOf(baseMsgs, { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }), { drawer: "off" });
-  for (let i = 0; i < 60 && !root.querySelector(".nx-as-q"); i++) await act(flush);
+  await until(() => root.querySelector(".nx-as-q"));
 
   // 1) 提问前的完整方案正文留在主对话，早先旁白与 Read 进过程（1 条工具记录）
   const assistantBubbles = [...root.querySelectorAll('.nx-chat .nx-msg[data-role="assistant"]')];
@@ -547,7 +534,7 @@ test("AGY 存在未答提问卡时：失败的带图追问不锁死卡片，且�
   ];
   const it = item("t-agy-guard", "done");
   const root = await open("t-agy-guard", it, taskOf("t-agy-guard"), devOf(msgsWithRejected, { backend: "agy", providerId: "agy", model: "gemini-4-carbon" }), { drawer: "off" });
-  for (let i = 0; i < 60 && !root.querySelector(".nx-as-q"); i++) await act(flush);
+  await until(() => root.querySelector(".nx-as-q"));
 
   // 1) 失败轮次不把提问卡误判为已回答，仍可点选提交
   const qCard = root.querySelector(".nx-chat .nx-as-q")!;
@@ -835,4 +822,57 @@ test("过程错误治理全链路：顶栏安静/真失败状态、无假绿勾�
   expect(authRoot.querySelector(".nx-head-tools .nx-head-st")?.textContent).toBe("本轮失败");
   render(null, authRoot);
   navigate({ item: null, drawer: null, turn: null });
+});
+
+test("已归档会话发追问：回车立刻撤销归档态、派发滚底事件并在 /api/dev/messages 回包前乐观上屏且转进行中", async () => {
+  const { archivedAt, resetArchivedIndexForTests } = await import("../role-workspace/store.ts");
+  const { watchSession } = await import("../state/session.ts");
+  const { resetOptimisticSendForTests } = await import("./session-optimistic.ts");
+  const { JUMP_EVENT } = await import("../shortcuts.ts");
+  const { navigate } = await import("../router.ts");
+
+  resetArchivedIndexForTests();
+  resetOptimisticSendForTests();
+  archivedAt.value = { "t-arch-send": Date.now() + 60_000 };
+  replies["/api/sessions/archived"] = { status: 200, body: { ok: true, archived: {}, roomsArchived: {} } };
+  replies["/api/dev/send"] = { status: 200, body: { ok: true, queued: false, restored: true } };
+  replies["/api/dev/messages?id=t-arch-send&tail=1000"] = {
+    status: 200,
+    body: devOf([{ role: "user", text: "历史问", ts: ts(0) }, { role: "assistant", text: "历史答", ts: ts(1) }], { turn: "idle" }),
+  };
+
+  try {
+    watchSession("t-arch-send");
+    await act(flush);
+    const root = await open(
+      "t-arch-send",
+      item("t-arch-send", "done", { lastAt: Date.now() }),
+      taskOf("t-arch-send", { status: "exited", exitCode: 0 }),
+      devOf([{ role: "user", text: "历史问", ts: ts(0) }, { role: "assistant", text: "历史答", ts: ts(1) }], { turn: "idle" }),
+      { drawer: "off" },
+    );
+    // 挂起发送后的 /api/dev/messages 回包，验证乐观上屏与 running 态在慢回包之前就立即可见
+    let jumpedBottom = false;
+    root.querySelector("[data-follow]")?.addEventListener(JUMP_EVENT, (e: Event) => {
+      if ((e as CustomEvent).detail === "bottom") jumpedBottom = true;
+    });
+    const ta = root.querySelector("textarea.nx-input") as HTMLTextAreaElement;
+    ta.value = "归档后立刻继续";
+    calls.length = 0;
+    await click(root.querySelector(".nx-composer .nx-send"));
+
+    expect(jumpedBottom).toBe(true);
+    expect(calls.some((c) => c.url === "/api/dev/send")).toBe(true);
+    expect(archivedAt.value["t-arch-send"]).toBeUndefined();
+    expect(calls.some((c) => c.url === "/api/sessions/archived")).toBe(true);
+    expect([...root.querySelectorAll('.nx-msg[data-role="user"]')].at(-1)?.textContent).toContain("归档后立刻继续");
+    expect(root.querySelector(".nx-running")).not.toBeNull();
+    render(null, root);
+  } finally {
+    watchSession("");
+    resetOptimisticSendForTests();
+    resetArchivedIndexForTests();
+    delete replies["/api/dev/messages?id=t-arch-send&tail=1000"];
+    navigate({ item: null, drawer: null, turn: null });
+  }
 });

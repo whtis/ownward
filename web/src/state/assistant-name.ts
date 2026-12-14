@@ -1,5 +1,5 @@
 // 主助手的显示名：/api/state.assistantName（config assistant.name，缺省 Ownward）。
-// 单独一个只有 signal 的小模块：list-model / all-model 这类纯函数文件也要读它，不能把 state.ts 的副作用带进去。
+// 单独一个只有 signal 的小模块：list-model 这类纯函数文件也要读它，不能把 state.ts 的副作用带进去。
 // 2026-11-05 用户点名：主助手叫 Ownward，和「ownward Owner」角色撞脸，改成可配的名字。
 import { signal } from "@preact/signals";
 

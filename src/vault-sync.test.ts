@@ -31,9 +31,11 @@ function setup(name: string) {
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "vault-sync-test-"));
+  const emptyGitConfig = join(root, "empty.gitconfig");
+  writeFileSync(emptyGitConfig, "");
   // 隔离本机 ~/.gitconfig（pull.rebase / 签名之类会改变行为）
   Object.assign(process.env, {
-    GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: emptyGitConfig, GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
   });
 });

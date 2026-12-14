@@ -14,8 +14,8 @@ import type { WorkTask } from "./dispatch.ts";
 import { isLabEnabled, type LabFeatureId } from "./labs.ts";
 
 /** 带工具的会话种类：role-main = 角色主会话（kind: "role-main" 的任务）；org-main = Ownward 主会话（全局一条）；room-member = 协作室成员 */
-export type AgentSessionKind = "role-main" | "org-main" | "task" | "topic-master" | "room-member";
-export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "topic-master", "room-member"] as const;
+export type AgentSessionKind = "role-main" | "org-main" | "task" | "room-member";
+export const AGENT_SESSION_KINDS: readonly AgentSessionKind[] = ["role-main", "org-main", "task", "room-member"] as const;
 
 /** 调用者：由 /mcp/agent 按 token → session → 任务查出来，工具参数里没有「我是谁」 */
 export interface ToolCaller { mainTask: WorkTask; sessionLive: boolean; kind: AgentSessionKind; sessionId?: string; commandId?: string; runId?: string }

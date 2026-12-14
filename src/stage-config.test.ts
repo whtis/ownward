@@ -12,21 +12,13 @@ const prod = {
   notify: { macos: true, lark: true, larkUserId: "ou_x" },
   heartbeat: { enabled: true, intervalMin: 10 },
   vault: { root: "~/ownward-vault/work-log", autoSync: true, workRemoteMatch: "acme-org" },
-  sources: { lark: { enabled: true }, github: { enabled: true }, gmail: { enabled: true }, stock: { enabled: false, watchlist: ["TSLA.US"] } },
-  connectors: { lark: { enabled: true, pollMin: 3 }, github: { enabled: true }, gmail: { enabled: true } },
+  connectors: { lark: { enabled: true, pollMin: 3 }, github: { enabled: true } },
   plugins: {
     sample: { enabled: true, dataDir: `${PROD}/data/plugins/sample` },
+    other: { enabled: true, dataDir: `${PROD}/data/plugins/other` },
   },
-  verticals: {
-    externalPaths: ["/v/notes-ext/ext"],
-    desk: { enabled: true, deskRoot: "/v/desk", deskData: `${PROD}/data/verticals/desk` },
-    "notes-ext": { enabled: true, coreBaseUrl: "http://127.0.0.1:4521", coreToken: "t" },
-  },
-  proactive: { enabled: true },
-  support: { enabled: true },
-  strategy: { enabled: true },
   assistant: { lark: { enabled: true }, name: "Ownward" },
-  architecture: { allowFullAccess: true, allowedRoots: ["/w"], sessionRunnerMode: "runner" },
+  architecture: { allowFullAccess: true, allowedRoots: ["/w"] },
   dispatch: { worktreeRoot: "~/workspace/.worktrees/", worktreeRetentionDays: 7, defaults: { dir: "~/workspace", permission: "" } },
   activeEngine: { provider: "agy", model: "gemini-4-neon", effort: "medium" },
   providers: { codex: { enabled: true }, agy: { enabled: true } },
@@ -41,31 +33,28 @@ describe("staging config = production config + V4 safety overlay", () => {
     expect(c.prerelease).toEqual({ enabled: true });
     expect(c.dashboard).toEqual({ port: STAGING_PORT, listen: "local" });
     expect(c.notify).toEqual({ macos: false, lark: false, larkUserId: "ou_x" });
-    expect([c.heartbeat.enabled, c.proactive.enabled, c.support.enabled, c.strategy.enabled]).toEqual([false, false, false, false]);
+    expect(c.heartbeat.enabled).toBe(false);
     expect(c.assistant).toEqual({ lark: { enabled: false }, name: "Ownward" });
     expect(overrides).toContain("assistant.lark.enabled");
     expect(c.vault).toEqual({ root: `${DEV}/data/staging-vault`, autoSync: false, workRemoteMatch: "acme-org" });
     expect(c.share).toEqual({ root: `${DEV}/data/staging-share` });
     expect(c.gitHygiene).toEqual({ enabled: false });
-    expect(Object.values(c.sources).map((s: any) => s.enabled)).toEqual([false, false, false, false]);
-    expect(Object.values(c.connectors).map((s: any) => s.enabled)).toEqual([false, false, false]);
+    expect(c.memory).toEqual({ dailyExtract: { enabled: false } });
+    expect(Object.values(c.connectors).map((s: any) => s.enabled)).toEqual([false, false]);
     expect(c.plugins.sample.enabled).toBe(false);
-    expect(c.verticals.desk.enabled).toBe(false);
-    expect(c.verticals["notes-ext"].enabled).toBe(false);
+    expect(c.plugins.other.enabled).toBe(false);
     expect(c.dispatch).toEqual({ worktreeRoot: "~/workspace/.worktrees-staging", worktreeRetentionDays: 0, defaults: { dir: "~/workspace", permission: "" } });
     expect(c.architecture).toEqual(prod.architecture);
     expect(c.activeEngine).toEqual(prod.activeEngine);
     expect(c.providers).toEqual(prod.providers);
     expect(c.owner).toEqual(prod.owner);
-    expect(overrides).toContain("sources.lark.enabled");
-    expect(overrides).not.toContain("sources.stock.enabled");
+    expect(overrides).toContain("connectors.lark.enabled");
   });
 
-  test("paths into the production data dir are rewritten to dev; plugins/extensions can be opted in explicitly", () => {
-    const { config: c } = stagingConfig(prod, { ...opts, allowPlugins: ["desk", "sample"] });
+  test("paths into the production data dir are rewritten to dev; plugins can be opted in explicitly", () => {
+    const { config: c } = stagingConfig(prod, { ...opts, allowPlugins: ["sample"] });
     expect(c.plugins.sample).toEqual({ enabled: true, dataDir: `${DEV}/data/plugins/sample` });
-    expect(c.verticals.desk).toEqual({ enabled: true, deskRoot: "/v/desk", deskData: `${DEV}/data/verticals/desk` });
-    expect(c.verticals["notes-ext"].enabled).toBe(false);
+    expect(c.plugins.other.enabled).toBe(false);
     const { config: d } = stagingConfig({ x: `${PROD}/data-old/a`, y: `${PROD}/data` }, opts);
     expect(d.x).toBe(`${PROD}/data-old/a`);
     expect(d.y).toBe(`${DEV}/data`);
@@ -105,6 +94,7 @@ describe("V4 staging mode in daemon & workbench", () => {
     "m.sweepHarvest()",
     "sweepDaemonTranscripts",
     "sweepMeetingReminders",
+    "sweepDailyMemoryExtract",
     "runHeartbeat()",
     "sweepBreakerNotices",
   ];

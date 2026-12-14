@@ -4,7 +4,7 @@
 import { signal } from "@preact/signals";
 import { getJSON, postResult, type ApiError } from "../api.ts";
 import type { DevRecentItem, WorkItemsPayload } from "../types.ts";
-import type { GroupMode, ListFilter } from "../work/list-model.ts";
+import type { GroupMode } from "../work/list-model.ts";
 import { toast } from "./toast.ts";
 import { sseRetryDelayMs } from "../backoff.ts";
 import { pinned } from "./pinned.ts";
@@ -12,7 +12,6 @@ import { pinned } from "./pinned.ts";
 export const workItems = signal<WorkItemsPayload | null>(null);
 export const workError = signal<string>("");
 export const recent = signal<DevRecentItem[]>([]);
-export const listFilter = signal<ListFilter>({ query: "", role: "", project: "", mode: "inbox" });
 
 /* ---------------- 壳状态（跟人走：localStorage；坏了 / 隐私模式就只管本次） ---------------- */
 function readLS<T>(key: string, ok: (v: unknown) => v is T, fallback: T): T {
@@ -141,7 +140,6 @@ export const listOpen = signal(false);
 const SIDEBAR_KEY = "ownward-role-sidebar-collapsed";
 function readSidebarCollapsed() { try { return localStorage.getItem(SIDEBAR_KEY) === "true"; } catch { return false; } }
 export const sidebarCollapsed = signal(readSidebarCollapsed());
-export const v4ShellActive = signal(false);
 export const toggleList = () => {
   if (typeof matchMedia === "function" && matchMedia("(min-width: 1100px)").matches) {
     sidebarCollapsed.value = !sidebarCollapsed.value;
@@ -169,7 +167,7 @@ export function setWorkItems(p: unknown) {
   if (typeof d.archivedCount === "number") lastArchivedCount = d.archivedCount;
   workItems.value = d; workError.value = ""; clearStale();
   if (Array.isArray(d.pinned)) pinned.value = d.pinned;
-  if (recentLoaded.value || listFilter.value.mode === "all" || listFilter.value.query.trim()) void refreshRecent();
+  if (recentLoaded.value) void refreshRecent();
   // 跨端/跨视图归档或恢复推送到来时，同步刷新本地归档索引、已归档列表与主对话卡片墙状态
   if (prevArchivedCount !== undefined && typeof d.archivedCount === "number" && d.archivedCount !== prevArchivedCount) {
     void import("../role-workspace/store.ts").then((m) => {
@@ -223,11 +221,6 @@ export function refreshRecent(force = false): Promise<void> {
 /** 仅供单测重置按需历史加载标记 */
 export function resetRecentStateForTests() {
   recent.value = []; recentLoaded.value = false; recentLoading.value = false; recentAt = 0; lastArchivedCount = undefined;
-}
-
-export function setFilter(patch: Partial<ListFilter>) {
-  listFilter.value = { ...listFilter.value, ...patch };
-  if (patch.mode === "all" || (patch.query && patch.query.trim())) void refreshRecent(patch.mode === "all");
 }
 
 const onMarkedSeenHooks = new Set<(ids: readonly string[]) => void>();

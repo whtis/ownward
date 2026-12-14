@@ -5,7 +5,7 @@ iPhone 端（iOS 26+，SwiftUI + Liquid Glass），与 `clients/android/` 同一
 侧边栏（☰）：＋ 新建 · 角色 · 来源 · 扩展，底部新对话与设置。
 默认首页「工作」（一件事一行；一件事页分 结论 / 对话 / 过程）、＋ 新建（主助手 / 角色 / 随便问 / 指定目录）、主助手页、
 全局「等你」胶囊条（Decision）、`ownward://` 深链（飞书卡片「在 App 打开」）、
-「今日」（问候 + N 件待办、agent 状态、方案论证、例行、行动卡与预制草稿、本周目标、项目健康；审批不在这里）、
+「今日」（问候和待办计数、agent 状态、待审草稿、PR、定时任务、行动卡、本周目标、项目健康）、
 侧边栏「来源」（通知流 + 飞书会话只读）、Agent 会话续聊（连续工具调用折叠、排队消息可撤回、斜杠命令补全、接管租约、
 跨引擎接力）、派新任务（含远程目录浏览）、旁观 terminal 任务的底层会话并接管到引擎、AI 对话（流式）、
 侧边栏一步切会话。零第三方依赖。
@@ -57,10 +57,10 @@ Ownward/Core       Lang（tr(中文, English) + 设置页语言：跟随系统 /
                    轮询 / 触感 / 图片编码
 Ownward/UI         色板排版 / Markdown 解析+渲染 / 打字机流式文本 / 玻璃 composer / 权限卡 /
                    Feed（工具调用折叠规则）/ Split（主对话 / 过程分轮）/ Slash（斜杠补全规则）/ Sidebar（抽屉）/
-                   AppLink（Route + ownward:// 解析）/ DecisionModel（审批卡、胶囊条一键批准）/ WorkModel / ConclusionModel /
+                   AppLink（Route + ownward:// 解析）/ DecisionModel（审批卡、胶囊条一键批准）/ WorkModel /
                    AssistantModel（主助手分块、ask_user 卡等你回答、「了解情况」挂哪块 / 状态字 / 计时）/ AskModel（ask_user 卡预选 / 开关 / 提交）/ NewModel（＋ 新建的联系人）/ TodayModel（今日：N 件待办、预制草稿怎么发）/
                    SourcesModel（通知流筛选、飞书会话分组）
-Ownward/Features   Setup / Today（今日 + 方案论证 + 例行审稿）/ Sources（通知流 + 飞书只读）/ Agent(「工作」三列 + 任务列表 + 一件事页（结论 / 对话 / 过程）+ 派任务 + 旁观接管) /
+Ownward/Features   Setup / Today（今日、定时任务和草稿审阅）/ Sources（通知流 + 飞书只读）/ Agent(「工作」三列 + 任务列表 + 一件事页 + 派任务 + 旁观接管) /
                    New(＋ 新建 sheet + 草稿态) / Assistant(主助手页) / Approvals(胶囊条 + 面板) / Chat(列表+对话) / Settings /
                    Verticals（侧边栏「扩展」→ 内嵌 WKWebView 打开扩展页面，规则在 Core/Verticals.swift）
 OwnwardTests       Swift Testing 单测（共享表一律 `@Suite(.lang(.zh))` 钉中文，见 LangTrait.swift）；
@@ -68,7 +68,7 @@ OwnwardTests       Swift Testing 单测（共享表一律 `@Suite(.lang(.zh))` �
 ```
 
 纯逻辑单独成文件/成函数（`Feed.swift` / `Split.swift` / `Slash.swift` / `DecisionModel.swift` / `WorkModel.swift` /
-`AppLink.swift` / `AssistantModel.swift` / `AskModel.swift` / `NewModel.swift` / `ConclusionModel.swift` / `TodayModel.swift` / `SourcesModel.swift`，以及 `selectChatProvider` /
+`AppLink.swift` / `AssistantModel.swift` / `AskModel.swift` / `NewModel.swift` / `TodayModel.swift` / `SourcesModel.swift`，以及 `selectChatProvider` /
 `DirPickerNav` / `handoffBlockReason`）是刻意的：这些是**多端必须同口径**的规则
 （web / android / ios），各写各的迟早漂成几种行为，所以都不碰 SwiftUI，
 且有与 android 逐条配对的单测。
@@ -84,7 +84,6 @@ xcrun simctl launch <dev> ai.ownward.app \
                                              # 同一套 linkPlacement 落位：设置 / 来源 / 扩展在今日栈，对话在对话 tab，其余在工作 tab）
   -ownward.debugDrawer 1 \                   # 开着侧边栏启动（抽屉没有 URL 入口）
   -ownward.debugInput "/c" \                 # 预填会话输入框（模拟器没法脚本化打字）
-  -ownward.debugRoutineDraft weekly \        # 今日页启动即打开该例行的审稿页并聚焦编辑区（看键盘避让）
   -ownward.debugViewer 0 \                   # 会话页里第一组消息图片自动全屏打开第 n 张（看图查看器，UI/ImageViewer.swift）
   -ownward.debugZoom 2.5                     # ……加载完直接放大到该倍数（以中心为锚）
 ```
@@ -113,9 +112,7 @@ xcrun simctl launch <dev> ai.ownward.app \
 - 更新检查读 `/api/app/ios`（Android 是 `/api/app/android` + APK 自更新）；iOS 只能跳转安装页。
 - **抽屉只能点 ☰ 拉出，不做左滑边缘手势**：左边缘是系统返回手势的地盘，抢过来会把 NavigationStack
   的滑动返回废掉。详情页的 ☰ 挨在系统返回键右边（Android 是拿 ☰ 替掉返回键，iOS 那颗得留着跟滑动返回配对）。
-- **列表搜索走原生 `.searchable`**（下拉露出搜索栏），Android 是点顶栏放大镜原位替换标题；
-  抽屉里没有 NavigationStack，仍用自绘的 `SearchField` 药丸。过滤口径三处共用 `searchHit`，
-  同一个关键字结果一致——统一的是口径，不是呈现。
+- **工作列表搜索走原生 `.searchable`**（下拉露出搜索栏），Android 点顶栏放大镜原位替换标题。
 - 长按复制走 `.contextMenu`（iOS 标准长按菜单），Android 是 `combinedClickable` + 震动 + Toast。
 - 撤回排队消息失败时用自绘的 Toast 浮条，Android 用 Snackbar；两边都不能挂在错误横幅上——
   会话页 2.5s 一轮轮询，refresh 成功就把 error 清空，挂上去的提示活不过一次轮询。

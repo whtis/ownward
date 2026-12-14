@@ -3,6 +3,7 @@
 // 深链：?tab=notes&path=<vault 相对路径>（route.ts 的 path）。窄屏（<760px）目录与编辑器只显示一个。
 import type { JSX, RefObject } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { modKey } from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { SplitHandle } from "../layout/SplitHandle.tsx";
 import { effectivePaneWidth } from "../state/panes.ts";
@@ -457,13 +458,13 @@ function Editor() {
           )}
         </span>
         <div class="nx-segctl nt-mode-seg" role="group" aria-label={t("视图")}>
-          <button type="button" data-on={reading ? "true" : undefined} aria-pressed={reading} title={t("阅读（⌘E 切换）")} onClick={() => { savePos(); setMode("view"); }}>{t("阅读")}</button>
-          <button type="button" data-on={!reading ? "true" : undefined} aria-pressed={!reading} title={t("编辑（⌘E 切换）")} onClick={() => { savePos(); setMode("edit"); }}>{t("编辑")}</button>
+          <button type="button" data-on={reading ? "true" : undefined} aria-pressed={reading} title={t("阅读（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("view"); }}>{t("阅读")}</button>
+          <button type="button" data-on={!reading ? "true" : undefined} aria-pressed={!reading} title={t("编辑（{0} 切换）", modKey("E"))} onClick={() => { savePos(); setMode("edit"); }}>{t("编辑")}</button>
         </div>
         <span class="nt-save-slot">
           <StatusPill />
           {canSave && (
-            <button type="button" class="nx-btn sm nt-save-btn nt-save-ready" title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("立即保存 ⌘S")}</button>
+            <button type="button" class="nx-btn sm nt-save-btn nt-save-ready" title={t("停手 1 秒多会自动保存")} onClick={() => void saveNote()}>{t("立即保存 {0}", modKey("S"))}</button>
           )}
         </span>
       </div>
@@ -515,14 +516,14 @@ export function NotesPage({ embedded = false }: { embedded?: boolean } = {}) {
   useEffect(() => { void Promise.all([loadList(), loadPrefs()]); }, []);
   useEffect(() => {
     if (booted.current || !root || !listLoaded.value) return;
-    if (r.libraryTab === "shares") return;
+    if (r.libraryTab) return;
     booted.current = true;
     const target = r.path || r.item;
     if (target) openFromRoute(target);
     else if (!sel.value && !opening.value && prefs.value.recent[0]) void openNote(prefs.value.recent[0].path, { quiet: true, replace: true });
   }, [root, listLoaded.value, r.libraryTab]);
   useEffect(() => {
-    if (!booted.current || r.libraryTab === "shares") return;
+    if (!booted.current || r.libraryTab) return;
     const target = r.path || r.item;
     if (target) openFromRoute(target);
   }, [r.path, r.item, r.libraryTab]);

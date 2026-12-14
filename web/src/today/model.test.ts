@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import type { ActionView, DecisionView, RoutineCard, StewardView } from "../types.ts";
+import type { ActionView, DecisionView, StewardView } from "../types.ts";
 import {
-  actionStateBody, activeShiftRows, adoptMessage, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, draftCards, familyCount, investigable, isFamilyLatest, isTaskClass,
-  itemHeadline, mailRef, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, overdueCount, personalNeeds, proactiveStats, projectParts, projectRows, prunePicked, routineAct, signoffActionIds, routineDue, routineRef,
-  routineStatus, scheduleRows, shelfExpiry, snoozeUntilTomorrowMin, stageBadge, stageOutcome, stageSendPlan, todayActions, tzCity, vetRef, type WorkItemX,
+  actionStateBody, activeShiftRows, cardGlyph, decisionKeyState, decisionTitle, decisionWhy, doneToday, familyCount, investigable, isFamilyLatest, isTaskClass,
+  itemHeadline, meetingPlatform, needsBreakdown, needsSummary, needsYou, nextMeetingIn, personalNeeds, projectParts, projectRows, prunePicked, signoffActionIds,
+  scheduleRows, snoozeUntilTomorrowMin, todayActions, tzCity, vetRef, type WorkItemX,
 } from "./model.ts";
 import { needsYouCount } from "../work/list-model.ts";
 
 const A = (p: Partial<ActionView>): ActionView => ({ id: "x", kind: "reply", source: "lark", title: "t", reason: "r", state: "open", createdAt: "", updatedAt: "", ref: {}, ...p });
-const R = (p: Partial<RoutineCard>): RoutineCard => ({ id: "daily", name: "日报", time: "18:00", date: "2026-11-04", isToday: true, overdue: false, nextLabel: "", daysUntil: 0, status: "pending", hasDraft: false, stale: false, ...p });
 const S = (p: Partial<StewardView>): StewardView => ({ id: "s", name: "S", icon: "", type: "project", presence: "normal", summary: "", runningTaskCount: 0, openActionCount: 0, ...p });
 const W = (p: Partial<WorkItemX>): WorkItemX => ({ id: "20261104-ab", kind: "task", title: "修派发弹窗最近目录排序，按最近打开时间", who: { roleName: "ownward Owner", project: "ownward" }, column: "needs-you", reason: "待批准", pending: 1, nodes: [], conclusion: "", lastAt: 1_000, links: { sessionId: "20261104-ab" }, seen: false, fresh: false, acts: ["open"], ...p });
 const D = (p: Partial<DecisionView>): DecisionView => ({ id: "20261104-ab:r1", taskId: "20261104-ab", sessionId: "20261104-ab", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test workbench.test.ts", brief: "Bash: bun test" }, policy: { verdict: "ask", why: "低风险，不出 worktree" }, state: "pending", requestedAt: "2026-11-04T10:00:00Z", ...p });
@@ -46,9 +45,7 @@ describe("行动项：审批类不进今日", () => {
     expect(investigable(A({ source: "assistant", kind: "follow_up" }))).toBe(false);
     expect(investigable(A({ kind: "reply", title: "回复张三" }))).toBe(false);
   });
-  test("routine / vet 引用从 id 与 ref 里认", () => {
-    expect(routineRef("routine:weekly:2026-11-03")).toEqual({ id: "weekly", date: "2026-11-03" });
-    expect(routineRef("routine:weekly")).toBeNull();
+  test("vet 引用从 id 与 ref 里认", () => {
     expect(vetRef(A({ id: "vet:v1" }))).toBe("v1");
     expect(vetRef(A({ id: "x", ref: { vet_id: "v2" } }))).toBe("v2");
     expect(vetRef(A({ id: "x" }))).toBe("");
@@ -183,46 +180,6 @@ describe("需要你的计数口径（W8 A3）", () => {
   });
 });
 
-describe("预制草稿", () => {
-  test("徽标：就绪 / 已更新可展开，失败带原因，其余只提示", () => {
-    expect(stageBadge(A({ stage: { status: "ready", kind: "reply_draft", attempt: 1, updatedAt: "" } }))).toMatchObject({ toggle: true, tone: "accent" });
-    expect(stageBadge(A({ stage: { status: "stale", kind: "reply_draft", attempt: 1, updatedAt: "" } }))).toMatchObject({ toggle: true, tone: "warn" });
-    expect(stageBadge(A({ stage: { status: "failed", kind: "reply_draft", attempt: 1, updatedAt: "", error: "budget" } }))?.title).toBe("预制失败：今日预制额度已用完");
-    expect(stageBadge(A({}))).toBeNull();
-  });
-  test("怎么发：review_brief 复制；Gmail 认 mail_id（可带账号）；飞书认 chat_id；缺了不能发", () => {
-    expect(stageSendPlan(A({ stage: { status: "ready", kind: "review_brief", attempt: 1, updatedAt: "" } }))).toEqual({ kind: "copy" });
-    expect(stageSendPlan(A({ source: "gmail", ref: { mail_id: "me@x.com:abc" } }))).toEqual({ kind: "mail", id: "abc", account: "me@x.com", resolveAfter: true });
-    expect(stageSendPlan(A({ source: "gmail", ref: {} }))).toEqual({ kind: "none", why: "缺邮件 id，无法直接发送" });
-    expect(stageSendPlan(A({ id: "lark:oc1", ref: { chat_id: "oc1" } }))).toEqual({ kind: "lark", chatId: "oc1", resolveAfter: false });
-    expect(stageSendPlan(A({ id: "other:1", ref: { chat_id: "oc1" } }))).toEqual({ kind: "lark", chatId: "oc1", resolveAfter: true });
-    expect(mailRef(A({ ref: { mail_id: "abc" } }))).toEqual({ id: "abc" });
-  });
-  test("原样采用 vs 改过（首尾空白不算改）", () => {
-    expect(stageOutcome(" 好的 \n", "好的")).toBe("sent_as_is");
-    expect(stageOutcome("好的，明天", "好的")).toBe("edited");
-  });
-});
-
-describe("货架 / 主动开工", () => {
-  const now = Date.parse("2026-11-04T10:00:00Z");
-  test("72h 过期倒计时：小时 / 分钟 / 已过期，6 小时内标「快了」", () => {
-    expect(shelfExpiry({ expiresAt: "2026-11-05T10:00:00Z" }, now)).toEqual({ text: "{0} 小时后过期", args: [24], soon: false });
-    expect(shelfExpiry({ expiresAt: "2026-11-04T13:00:00Z" }, now).soon).toBe(true);
-    expect(shelfExpiry({ expiresAt: "2026-11-04T10:20:00Z" }, now)).toEqual({ text: "{0} 分钟后过期", args: [20], soon: true });
-    expect(shelfExpiry({ expiresAt: "2026-11-04T09:00:00Z" }, now).text).toBe("已过期");
-  });
-  test("采纳结果说人话", () => {
-    expect(adoptMessage({ ok: true, taskId: "t" })).toBe("已派任务");
-    expect(adoptMessage({ ok: true, linked: true })).toBe("这件事已经在待办里了，没另开一条");
-    expect(adoptMessage({ ok: false, msg: "建议缺任务描述" })).toBe("建议缺任务描述");
-  });
-  test("规则的账：采纳率 = 采纳 / 本来会开", () => {
-    expect(proactiveStats({ id: "r", role: "x", source: "lark", mode: "observe", stats: { declined: 3, would: 4, adopted: 2, dismissed: 1, auto: 0 } })).toEqual({ judged: 7, would: 4, rate: "2/4", auto: 0 });
-    expect(proactiveStats({ id: "r", role: "x", source: "lark", mode: "observe", stats: { declined: 0, would: 0, adopted: 0, dismissed: 0, auto: 0 } }).rate).toBe("—");
-  });
-});
-
 describe("右栏：项目（只列有动静的）/ 今天已收口", () => {
   test("项目：看板计数 + 管家未提交数；一样都没有的不列；家族非代表条、看过的、PR 只算冲突 / CI / 被要求修改", () => {
     const items = [
@@ -262,42 +219,18 @@ describe("右栏：项目（只列有动静的）/ 今天已收口", () => {
   });
 });
 
-describe("Routine 与日程", () => {
-  test("要动手的：逾期 / 失败 / 今天未写完", () => {
-    expect(routineDue(R({ status: "pending" }))).toBe(true);
-    expect(routineDue(R({ status: "written" }))).toBe(false);
-    expect(routineDue(R({ isToday: false, status: "upcoming", nextLabel: "明天" }))).toBe(false);
-    expect(routineDue(R({ isToday: false, overdue: true, status: "draft" }))).toBe(true);
-    expect(overdueCount([R({ overdue: true, status: "draft" }), R({ overdue: true, status: "writing" }), R({ status: "failed" })])).toBe(2);
-  });
-  test("待你审的草稿：同一 routine 只留最新一张，folded 记提醒了几期", () => {
-    const cards = draftCards([
-      R({ date: "2026-11-02", isToday: false, overdue: true, status: "draft" }), R({ date: "2026-11-04", status: "draft" }), R({ date: "2026-11-03", isToday: false, overdue: true, status: "pending" }),
-      R({ id: "weekly", name: "周报", date: "2026-11-06", isToday: false, status: "upcoming", nextLabel: "周五" }), R({ id: "monthly", name: "月报", status: "failed", isToday: false }),
-    ]);
-    expect(cards.map((c) => [c.r.id, c.r.date, c.folded])).toEqual([["daily", "2026-11-04", 3], ["monthly", "2026-11-04", 1]]);
-  });
-  test("状态标签与该给的按钮", () => {
-    expect(routineStatus(R({ overdue: true, date: "2026-11-02" }))).toEqual({ label: "逾期·{0}", args: ["11-02"], tone: "bad" });
-    expect(routineStatus(R({ status: "draft" })).tone).toBe("warn");
-    expect(routineAct(R({ status: "pending" }))).toBe("generate");
-    expect(routineAct(R({ status: "draft" }))).toBe("review");
-    expect(routineAct(R({ status: "writing", taskId: "t" }))).toBe("task");
-    expect(routineAct(R({ isToday: false, status: "upcoming" }))).toBe("");
-  });
+describe("日程与页头", () => {
   const hm = (iso: string) => iso.slice(11, 16), safe = (u: unknown) => (/^https?:\/\//.test(String(u || "")) ? String(u) : "");
-  test("日程：只有今天的；按时刻排；已过的标 ended；链接只放行 http(s)；入会平台认得出飞书", () => {
+  test("日程：按时刻排；已过的标 ended；链接只放行 http(s)；入会平台认得出飞书", () => {
     const rows = scheduleRows(
       [
         { id: "m", title: "周会", start: "2026-11-04T15:00:00+08:00", end: "2026-11-04T16:00:00+08:00", organizer: "", meetingUrl: "javascript:alert(1)", appLink: "https://x/e" },
         { id: "s", title: "站会", start: "2026-11-04T10:30:00+08:00", end: "2026-11-04T10:45:00+08:00", organizer: "", meetingUrl: "https://vc.feishu.cn/j/1", appLink: "" },
       ],
-      [R({ id: "w", name: "周报", isToday: false, nextLabel: "周五", daysUntil: 2, status: "upcoming", time: "17:00", docUrl: "https://doc" }), R({ id: "d", name: "日报", status: "written", time: "09:00" })],
       hm, safe, "12:00");
-    expect(rows.map((r) => [r.title, r.ended])).toEqual([["日报", true], ["站会", true], ["周会", false]]);
-    expect(rows[1]).toMatchObject({ kind: "meeting", joinUrl: "https://vc.feishu.cn/j/1", platform: "飞书" });
-    expect(rows[2]).toMatchObject({ kind: "meeting", joinUrl: "", docUrl: "https://x/e", when: "15:00", platform: "" });
-    expect(rows[0]).toMatchObject({ kind: "routine", written: true });
+    expect(rows.map((r) => [r.title, r.ended])).toEqual([["站会", true], ["周会", false]]);
+    expect(rows[0]).toMatchObject({ joinUrl: "https://vc.feishu.cn/j/1", platform: "飞书" });
+    expect(rows[1]).toMatchObject({ joinUrl: "", docUrl: "https://x/e", when: "15:00", platform: "" });
     expect(meetingPlatform("https://zoom.us/j/1")).toBe("Zoom");
     expect(meetingPlatform("")).toBe("");
   });

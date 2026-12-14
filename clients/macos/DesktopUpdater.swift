@@ -158,6 +158,24 @@ enum DesktopUpdateLogic {
         return isTrustedDownloadURL(url, feedURL: feedURL)
     }
 
+    /// Converts common Markdown release-note syntax into clean plain text for native NSAlert fallback dialogs.
+    static func plainTextNotes(_ raw: String) -> String {
+        let norm = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var out: [String] = []
+        for line in norm.split(separator: "\n", omittingEmptySubsequences: false) {
+            var s = String(line)
+            if s.trimmingCharacters(in: .whitespaces).hasPrefix("```") { continue }
+            s = s.replacingOccurrences(of: "^\\s*#{1,6}\\s+", with: "", options: .regularExpression)
+            s = s.replacingOccurrences(of: "^(\\s*)[-*+]\\s+", with: "$1• ", options: .regularExpression)
+            s = s.replacingOccurrences(of: "\\[([^\\]]+)\\]\\((https?://[^)\\s]+)\\)", with: "$1", options: .regularExpression)
+            s = s.replacingOccurrences(of: "`([^`]+)`", with: "$1", options: .regularExpression)
+            s = s.replacingOccurrences(of: "\\*\\*([^*]+)\\*\\*", with: "$1", options: .regularExpression)
+            s = s.replacingOccurrences(of: "(^|[^*\\w])\\*([^*\n]+)\\*(?!\\*)", with: "$1$2", options: .regularExpression)
+            out.append(s)
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
@@ -704,7 +722,8 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         let a = NSAlert()
         a.alertStyle = .informational
         let buildText = release.build > 0 ? "（\(release.build)）" : ""
-        let notes = release.notes.isEmpty ? "" : "\n\n更新说明：\n\(release.notes)"
+        let cleanedNotes = DesktopUpdateLogic.plainTextNotes(release.notes)
+        let notes = cleanedNotes.isEmpty ? "" : "\n\n更新说明：\n\(cleanedNotes)"
         a.messageText = "Ownward v\(release.versionName)\(buildText) 已准备就绪"
         if autoSwap {
             a.informativeText = ConnectionManager.shared.isRemote
@@ -732,7 +751,8 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
         a.alertStyle = .informational
         let buildText = release.build > 0 ? "（\(release.build)）" : ""
         let curBuild = localBuild > 0 ? "（\(localBuild)）" : ""
-        let notes = release.notes.isEmpty ? "" : "\n\n更新说明：\n\(release.notes)"
+        let cleanedNotes = DesktopUpdateLogic.plainTextNotes(release.notes)
+        let notes = cleanedNotes.isEmpty ? "" : "\n\n更新说明：\n\(cleanedNotes)"
 
         if installKind == .source {
             a.messageText = "发现公开新版 Ownward v\(release.versionName)\(buildText)"
@@ -1071,6 +1091,9 @@ final class DesktopUpdater: NSObject, URLSessionDownloadDelegate {
             "isRemote": cm.isRemote,
             "serverOrigin": cm.baseURL.absoluteString,
             "serverLabel": cm.serverLabel,
+            "activeProfileId": cm.isRemote ? (cm.activeProfile?.id ?? "") : "",
+            "canConnectRemote": cm.canConnectRemote,
+            "profiles": cm.bridgeProfilesPayload(),
             "clientId": cm.clientId,
             "localNotificationsEnabled": cm.localNotificationsEnabled,
             "version": Config.version,

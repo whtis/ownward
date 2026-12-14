@@ -317,7 +317,13 @@ final class OwnwardPetManager: NSObject {
         menu.addItem(statusLine)
 
         let cm = ConnectionManager.shared
-        let connTitle = cm.isRemote ? "远程主机：\(cm.serverLabel)" : "连接模式：本机"
+        let savedCount = cm.profiles.count
+        let connTitle: String
+        if cm.isRemote {
+            connTitle = savedCount > 1 ? "远程主机：\(cm.serverLabel)（已保存 \(savedCount) 台）" : "远程主机：\(cm.serverLabel)"
+        } else {
+            connTitle = savedCount > 0 ? "连接模式：本机（已保存 \(savedCount) 台远程）" : "连接模式：本机"
+        }
         let connLine = NSMenuItem(title: connTitle, action: nil, keyEquivalent: "")
         connLine.isEnabled = false
         menu.addItem(connLine)

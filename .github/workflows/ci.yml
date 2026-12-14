@@ -27,3 +27,29 @@ jobs:
 
       - name: Run full verification gate (build, typecheck, server & web tests, daemon cold-boot & API probes)
         run: ./verify.sh
+
+  verify-windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Enable Git longpaths on Windows
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Run Windows cross-platform verification gate
+        run: bun scripts/verify-windows.ts
+
+      - name: Run Windows desktop shell & updater Rust unit tests and compilation check
+        run: |
+          cargo test --manifest-path clients/windows/Cargo.toml --no-default-features
+          cargo check --manifest-path clients/windows/Cargo.toml --bins

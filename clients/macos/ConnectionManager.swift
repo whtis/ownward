@@ -4,7 +4,7 @@ import Network
 import Security
 import WebKit
 
-// MARK: - 连接模式与服务器档案（底层预留多主机列表，MVP 聚焦本机 ↔ 远程主机）
+// MARK: - 连接模式与多设备服务器档案（支持多台远程设备列表与单选互斥连接）
 
 enum ConnectionMode: String, Codable, Equatable, Sendable {
     case local
@@ -66,6 +66,8 @@ enum ConnectionError: LocalizedError, Equatable {
     case unauthorized(String)
     case rateLimited(String)
     case incompatibleServer(String)
+    case duplicateURL(String)
+    case profileNotFound
     case network(String)
 
     var errorDescription: String? {
@@ -87,6 +89,10 @@ enum ConnectionError: LocalizedError, Equatable {
             return msg
         case .incompatibleServer(let msg):
             return msg
+        case .duplicateURL(let existingLabel):
+            return "列表中已存在相同地址的设备（\(existingLabel)），请直接切换或编辑该设备"
+        case .profileNotFound:
+            return "找不到对应的设备配置"
         case .network(let msg):
             return msg
         }
@@ -484,9 +490,6 @@ final class ConnectionManager {
     private let isSnapshot: Bool
     private let publishGlobal: Bool
 
-    private let snapshotLock = NSLock()
-    private nonisolated(unsafe) var cachedSnapshot: ConnectionEndpointSnapshot
-
     private(set) var persistedMode: ConnectionMode?
     private(set) var profiles: [ServerProfile] = []
     private(set) var activeProfileId: String?
@@ -550,17 +553,6 @@ final class ConnectionManager {
         let host = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.clientLabel = (host?.isEmpty == false ? host! : ProcessInfo.processInfo.hostName)
 
-        let fallbackLocal = URL(string: "http://127.0.0.1:\(servicePort)")!
-        self.cachedSnapshot = ConnectionEndpointSnapshot(
-            mode: .local,
-            baseURL: fallbackLocal,
-            token: nil,
-            clientId: self.clientId,
-            clientLabel: self.clientLabel,
-            serverLabel: "本机",
-            profileId: nil
-        )
-
         loadAndMigrateState()
         refreshCachedSnapshot()
     }
@@ -575,6 +567,28 @@ final class ConnectionManager {
         activeProfileId = defaults.string(forKey: Keys.activeProfileId)
         if let rawMode = defaults.string(forKey: Keys.mode), let m = ConnectionMode(rawValue: rawMode) {
             persistedMode = m
+        }
+
+        // 去重损坏或重复 URL 条目（优先保留当前 activeProfileId）
+        if profiles.count > 1 {
+            var seen = Set<String>()
+            var deduped: [ServerProfile] = []
+            let activeId = activeProfileId
+            let ordered = profiles.sorted { a, b in
+                if a.id == activeId && b.id != activeId { return true }
+                if b.id == activeId && a.id != activeId { return false }
+                return false
+            }
+            for p in ordered {
+                let key = p.urlString.lowercased()
+                if seen.insert(key).inserted {
+                    deduped.append(p)
+                }
+            }
+            if deduped.count != profiles.count {
+                profiles = deduped
+                saveProfiles()
+            }
         }
 
         // 旧配置平滑迁移：明文 UserDefaults("url"/"token") → ServerProfile + Keychain，并清除明文 token
@@ -606,6 +620,19 @@ final class ConnectionManager {
                 }
                 defaults.removeObject(forKey: Keys.legacyToken)
             }
+        }
+
+        // 校验 activeProfileId 一致性：远程模式下缺失指针时回补首项；指向已删除项时安全回落本机
+        if let activeId = activeProfileId, !profiles.contains(where: { $0.id == activeId }) {
+            activeProfileId = nil
+            defaults.removeObject(forKey: Keys.activeProfileId)
+            if persistedMode == .remote {
+                persistedMode = .local
+                defaults.set(ConnectionMode.local.rawValue, forKey: Keys.mode)
+            }
+        } else if persistedMode == .remote, activeProfileId == nil, let first = profiles.first {
+            activeProfileId = first.id
+            defaults.set(first.id, forKey: Keys.activeProfileId)
         }
 
         // 若本机尚未完成 Ownward 安装，启动期统一收敛为本机模式以先完成安装（保留已迁移的远程档案与钥匙串凭证）
@@ -647,8 +674,32 @@ final class ConnectionManager {
     }
 
     var activeProfile: ServerProfile? {
-        if let id = activeProfileId, let hit = profiles.first(where: { $0.id == id }) { return hit }
-        return profiles.first
+        guard let id = activeProfileId else { return nil }
+        return profiles.first(where: { $0.id == id })
+    }
+
+    func profile(id: String) -> ServerProfile? {
+        profiles.first(where: { $0.id == id })
+    }
+
+    /// 给 Web 设置页桥接使用的安全元数据列表（绝不包含令牌）
+    func bridgeProfilesPayload() -> [[String: Any]] {
+        let activeId = isRemote ? activeProfile?.id : nil
+        return profiles.map { p in
+            var item: [String: Any] = [
+                "id": p.id,
+                "name": p.name,
+                "displayLabel": p.displayLabel,
+                "url": p.urlString,
+                "hostDisplay": p.hostDisplay,
+                "hasToken": savedToken(for: p.id) != nil,
+                "active": activeId == p.id,
+            ]
+            if let ts = p.lastConnectedAt {
+                item["lastConnectedAt"] = ts
+            }
+            return item
+        }
     }
 
     var mode: ConnectionMode {
@@ -733,14 +784,9 @@ final class ConnectionManager {
         tokenStore.loadToken(for: profileId)
     }
 
-    nonisolated func endpointSnapshot() -> ConnectionEndpointSnapshot {
-        snapshotLock.lock()
-        defer { snapshotLock.unlock() }
-        return cachedSnapshot
-    }
-
     private func refreshCachedSnapshot() {
-        let snap = ConnectionEndpointSnapshot(
+        guard publishGlobal else { return }
+        ConnectionEndpointBox.shared.update(ConnectionEndpointSnapshot(
             mode: mode,
             baseURL: baseURL,
             token: currentToken(),
@@ -748,13 +794,7 @@ final class ConnectionManager {
             clientLabel: clientLabel,
             serverLabel: serverLabel,
             profileId: mode == .remote ? activeProfile?.id : nil
-        )
-        snapshotLock.lock()
-        cachedSnapshot = snap
-        snapshotLock.unlock()
-        if publishGlobal {
-            ConnectionEndpointBox.shared.update(snap)
-        }
+        ))
     }
 
     // MARK: - 按 Profile 隔离的 WKWebsiteDataStore（macOS 14+ 原生支持）
@@ -975,7 +1015,7 @@ final class ConnectionManager {
             return
         }
 
-        // 查找是否已有同地址 Profile，用于留空时沿用钥匙串中已保存的令牌
+        // 查找是否已有同地址 Profile：同地址重复添加时更新而非产生脏重复，留空时沿用钥匙串中已保存的令牌
         let existing = profiles.first(where: { $0.urlString.caseInsensitiveCompare(normalizedURL.absoluteString) == .orderedSame })
         let trimmedToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveToken: String? = !trimmedToken.isEmpty ? trimmedToken : existing.flatMap { tokenStore.loadToken(for: $0.id) }
@@ -988,6 +1028,7 @@ final class ConnectionManager {
             case .failure(let err):
                 completion(.failure(err))
             case .success(let handshake):
+                let wasRemote = (self.mode == .remote)
                 let chosenName: String = {
                     let custom = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if !custom.isEmpty { return custom }
@@ -1026,7 +1067,10 @@ final class ConnectionManager {
                 self.defaults.set(profile.id, forKey: Keys.activeProfileId)
                 self.defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
                 self.authState = .ok
-                self.localServiceController.stopLocalServicesIfInstalled()
+                // 仅在「本机 → 远端」切换时停止本机服务；「远端 A → 远端 B」保持远端模式，不重复操作 launchd
+                if !wasRemote {
+                    self.localServiceController.stopLocalServicesIfInstalled()
+                }
                 if self.publishGlobal {
                     DesktopSetup.shared.resetForModeSwitch()
                 }
@@ -1037,17 +1081,244 @@ final class ConnectionManager {
         }
     }
 
-    func clearActiveRemoteCredentials(completion: (@MainActor () -> Void)? = nil) {
-        guard let profile = activeProfile else {
+    /// 一键切换到已保存的某台远程设备（严格单连接互斥；验证失败时保持原连接不动）
+    func switchToProfile(
+        id: String,
+        completion: @escaping @MainActor (Result<ServerProfile, ConnectionError>) -> Void
+    ) {
+        guard canConnectRemote else {
+            completion(.failure(.localInstallationRequired))
+            return
+        }
+        guard let target = profile(id: id) else {
+            completion(.failure(.profileNotFound))
+            return
+        }
+        if mode == .remote && activeProfileId == id && authState == .ok {
+            completion(.success(target))
+            return
+        }
+        let normalizedURL: URL
+        switch ConnectionLogic.normalizeServerURL(target.urlString, enforceATS: true) {
+        case .success(let u):
+            normalizedURL = u
+        case .failure(let err):
+            completion(.failure(err))
+            return
+        }
+        let savedToken = tokenStore.loadToken(for: target.id)
+        let store = websiteDataStore(for: target.id)
+
+        authenticateAndSyncCookies(url: normalizedURL, token: savedToken, targetDataStore: store) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let handshake):
+                guard let idx = self.profiles.firstIndex(where: { $0.id == id }) else {
+                    completion(.failure(.profileNotFound))
+                    return
+                }
+                let wasRemote = (self.mode == .remote)
+                if self.profiles[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !handshake.hostName.isEmpty {
+                    self.profiles[idx].name = handshake.hostName
+                }
+                self.profiles[idx].urlString = normalizedURL.absoluteString
+                self.profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
+                let updated = self.profiles[idx]
+
+                self.saveProfiles()
+                self.activeProfileId = updated.id
+                self.persistedMode = .remote
+                self.defaults.set(updated.id, forKey: Keys.activeProfileId)
+                self.defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
+                self.authState = .ok
+                if !wasRemote {
+                    self.localServiceController.stopLocalServicesIfInstalled()
+                }
+                if self.publishGlobal {
+                    DesktopSetup.shared.resetForModeSwitch()
+                }
+                self.refreshCachedSnapshot()
+                NotificationCenter.default.post(name: Self.stateChanged, object: self)
+                completion(.success(updated))
+            }
+        }
+    }
+
+    /// 仅重命名已保存设备（不发网络请求、不断开当前会话）
+    @discardableResult
+    func renameProfile(id: String, name: String) -> ServerProfile? {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else { return nil }
+        profiles[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = profiles[idx]
+        saveProfiles()
+        if mode == .remote && activeProfileId == id {
+            refreshCachedSnapshot()
+        }
+        NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        return updated
+    }
+
+    /// 编辑已保存设备（仅改名立即落盘；改地址或令牌时验证连通性与权限，阻止与其他条目地址冲突）
+    func updateProfile(
+        id: String,
+        rawURL: String,
+        tokenInput: String,
+        name: String?,
+        activateAfterSave: Bool = false,
+        completion: @escaping @MainActor (Result<ServerProfile, ConnectionError>) -> Void
+    ) {
+        guard let existingIndex = profiles.firstIndex(where: { $0.id == id }) else {
+            completion(.failure(.profileNotFound))
+            return
+        }
+        let existing = profiles[existingIndex]
+        let normalizedURL: URL
+        switch ConnectionLogic.normalizeServerURL(rawURL, enforceATS: true) {
+        case .success(let u):
+            normalizedURL = u
+        case .failure(let err):
+            completion(.failure(err))
+            return
+        }
+
+        if let conflict = profiles.first(where: { $0.id != id && $0.urlString.caseInsensitiveCompare(normalizedURL.absoluteString) == .orderedSame }) {
+            completion(.failure(.duplicateURL(conflict.displayLabel)))
+            return
+        }
+
+        let trimmedToken = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let urlUnchanged = existing.urlString.caseInsensitiveCompare(normalizedURL.absoluteString) == .orderedSame
+        let isCurrentlyActive = (mode == .remote && activeProfileId == id)
+
+        // 仅修改备注且无需验证/切换时，直接本地保存
+        if urlUnchanged && trimmedToken.isEmpty && !activateAfterSave && !(isCurrentlyActive && authState != .ok) {
+            profiles[existingIndex].name = trimmedName
+            let updated = profiles[existingIndex]
+            saveProfiles()
+            if isCurrentlyActive {
+                refreshCachedSnapshot()
+            }
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+            completion(.success(updated))
+            return
+        }
+
+        guard canConnectRemote else {
+            completion(.failure(.localInstallationRequired))
+            return
+        }
+
+        let effectiveToken: String? = !trimmedToken.isEmpty ? trimmedToken : tokenStore.loadToken(for: id)
+        let store = websiteDataStore(for: id)
+
+        authenticateAndSyncCookies(url: normalizedURL, token: effectiveToken, targetDataStore: store) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let handshake):
+                guard let idx = self.profiles.firstIndex(where: { $0.id == id }) else {
+                    completion(.failure(.profileNotFound))
+                    return
+                }
+                let wasRemote = (self.mode == .remote)
+                let oldURL = self.profiles[idx].urlString
+                if oldURL.caseInsensitiveCompare(normalizedURL.absoluteString) != .orderedSame {
+                    self.syncedCookieOrigins.remove(oldURL)
+                }
+                let finalName = !trimmedName.isEmpty ? trimmedName : handshake.hostName
+                self.profiles[idx].name = finalName
+                self.profiles[idx].urlString = normalizedURL.absoluteString
+                if activateAfterSave || (self.mode == .remote && self.activeProfileId == id) {
+                    self.profiles[idx].lastConnectedAt = Date().timeIntervalSince1970
+                }
+                let updated = self.profiles[idx]
+
+                if let tok = effectiveToken, !tok.isEmpty {
+                    do {
+                        try self.tokenStore.saveToken(tok, for: id)
+                    } catch {
+                        completion(.failure(.network(error.localizedDescription)))
+                        return
+                    }
+                }
+                self.saveProfiles()
+
+                if activateAfterSave || (self.mode == .remote && self.activeProfileId == id) {
+                    self.activeProfileId = id
+                    self.persistedMode = .remote
+                    self.defaults.set(id, forKey: Keys.activeProfileId)
+                    self.defaults.set(ConnectionMode.remote.rawValue, forKey: Keys.mode)
+                    self.authState = .ok
+                    if !wasRemote {
+                        self.localServiceController.stopLocalServicesIfInstalled()
+                    }
+                    if self.publishGlobal {
+                        DesktopSetup.shared.resetForModeSwitch()
+                    }
+                }
+                self.refreshCachedSnapshot()
+                NotificationCenter.default.post(name: Self.stateChanged, object: self)
+                completion(.success(updated))
+            }
+        }
+    }
+
+    /// 删除已保存设备：清理钥匙串与隔离存储；若删除的是当前已连接设备，安全断开并回落本机模式
+    func deleteProfile(id: String, completion: (@MainActor () -> Void)? = nil) {
+        guard let idx = profiles.firstIndex(where: { $0.id == id }) else {
             completion?()
             return
         }
+        let wasActiveRemote = (mode == .remote && activeProfileId == id)
+        let removed = profiles.remove(at: idx)
+        tokenStore.deleteToken(for: id)
+        syncedCookieOrigins.remove(removed.urlString)
+        saveProfiles()
+
+        if activeProfileId == id {
+            activeProfileId = nil
+            defaults.removeObject(forKey: Keys.activeProfileId)
+        }
+
+        if publishGlobal, let targetURL = removed.url, let logoutURL = URL(string: targetURL.absoluteString + "/api/auth/logout") {
+            var req = URLRequest(url: logoutURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+            req.httpMethod = "POST"
+            let body = Data("{}".utf8)
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
+            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+        }
+
+        if let uuid = UUID(uuidString: id) {
+            WKWebsiteDataStore.remove(forIdentifier: uuid) { _ in }
+        }
+
+        if wasActiveRemote {
+            chooseLocalMode()
+        } else {
+            refreshCachedSnapshot()
+            NotificationCenter.default.post(name: Self.stateChanged, object: self)
+        }
+        completion?()
+    }
+
+    func clearCredentials(for profileId: String, completion: (@MainActor () -> Void)? = nil) {
+        guard let profile = profile(id: profileId) else {
+            completion?()
+            return
+        }
+        let isActiveRemote = (mode == .remote && activeProfileId == profileId)
         let targetURL = profile.url
         let store = websiteDataStore(for: profile.id)
         tokenStore.deleteToken(for: profile.id)
         syncedCookieOrigins.remove(profile.urlString)
 
-        if let targetURL, let logoutURL = URL(string: targetURL.absoluteString + "/api/auth/logout") {
+        if publishGlobal, let targetURL, let logoutURL = URL(string: targetURL.absoluteString + "/api/auth/logout") {
             var req = URLRequest(url: logoutURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
             req.httpMethod = "POST"
             let body = Data("{}".utf8)
@@ -1066,7 +1337,9 @@ final class ConnectionManager {
             group.notify(queue: .main) {
                 MainActor.assumeIsolated {
                     self?.refreshCachedSnapshot()
-                    self?.authState = .expired("已清除远程凭证，请重新输入访问令牌或切换至本机模式")
+                    if isActiveRemote {
+                        self?.authState = .expired("已清除远程凭证，请重新输入访问令牌或切换至本机模式")
+                    }
                     NotificationCenter.default.post(name: Self.stateChanged, object: self)
                     completion?()
                 }

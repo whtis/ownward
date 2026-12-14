@@ -282,14 +282,14 @@ class AssistantModelTest {
         val errCard = th.first { it.key == "sh-err-1" }
         val alertCard = th.first { it.key == "sh-alert-1" }
 
-        assertEquals(AsState("bad", "出错了"), asThreadState(errCard, combined))
+        assertEquals(AsState("bad", "定时任务执行出错"), asThreadState(errCard, combined))
         assertEquals("记忆整理员（工作）", threadBriefTitle(errCard))
         assertEquals("CLI 连接超时", shiftMessageBody(errMsg))
         assertEquals("CLI 连接超时", threadSummaryText(errCard))
         assertEquals("20261205-sh9", threadShiftTaskId(errCard))
         assertEquals(emptyList<String>(), threadTaskIds(errCard))
 
-        assertEquals(AsState("warn", "定时告警"), asThreadState(alertCard, combined))
+        assertEquals(AsState("warn", "定时任务报告异常"), asThreadState(alertCard, combined))
         assertEquals("记忆整理员（工作）｜每日归档与日会周表草稿", threadBriefTitle(alertCard))
         assertEquals("飞书授权已过期，无法拉取昨日会议纪要。", shiftMessageBody(alertMsg))
         assertEquals("飞书授权已过期，无法拉取昨日会议纪要。", threadSummaryText(alertCard))
@@ -481,6 +481,31 @@ class AssistantModelTest {
         assertTrue(bundle.contains("架构评审报告"))
         assertTrue(bundle.contains("654321"))
         assertEquals("2.0 KB", formatShareBytes(2048))
+    }
+
+    @Test fun `主动提醒卡可续聊与标题去井号，孤立 replyTo 不可续聊`() {
+        val gitMsg = m("git-1", "assistant", NOW - (0.5 * H).toLong(), text = "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree\n- repo-a")
+        val st = ST.copy(
+            messages = ST.messages + listOf(
+                gitMsg,
+                m("u-git-follow", "user", NOW - (0.2 * H).toLong(), threadId = "git-1", text = "帮我清理已合分支"),
+                m("a-git-follow", "assistant", NOW - (0.1 * H).toLong(), replyTo = "u-git-follow", threadId = "git-1", text = "已派角色清理"),
+            ),
+        )
+        val th = asThreads(st)
+        val u1 = th.first { it.key == "u1" }
+        val gone = th.first { it.key == "gone" }
+        val gitCard = th.first { it.key == "git-1" }
+
+        assertTrue(canContinueThread(u1))
+        assertTrue(canContinueThread(gitCard))
+        assertFalse(canContinueThread(gone))
+        assertNull(gitCard.user)
+        assertEquals(2, gitCard.turns.size)
+        assertEquals("🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree", threadBriefTitle(gitCard))
+
+        val onlyGit = asThreads(AssistantState(messages = listOf(gitMsg))).first()
+        assertTrue(canContinueThread(onlyGit))
     }
 }
 

@@ -1,6 +1,6 @@
-// 设置：服务器地址/token（测试并保存）、关于（检查更新 / 源代码 / 项目主页）、页脚署名。
+// 设置：已保存设备列表与单选切换、语言与时区、关于（检查更新 / 源代码 / 项目主页）、页脚署名。
 // 版本号只在页脚出现一次；「检查更新」行的副标题说的是更新状态，不重复当前版本；
-// 检查结果就近显示在「关于」区，不混进服务器区的保存提示。
+// 检查结果就近显示在「关于」区，不混进服务器区的状态提示。
 import SwiftUI
 
 enum AppVersion {
@@ -17,38 +17,58 @@ enum AppVersion {
 private let repoURL = URL(string: "https://github.com/whtis/ownward")!
 private let homepageURL = URL(string: "https://whtis.github.io/ownward/")!
 
+private enum ProfileSheetMode: Identifiable {
+    case add
+    case edit(ServerProfile)
+
+    var id: String {
+        switch self {
+        case .add: return "add"
+        case .edit(let p): return "edit-\(p.id)"
+        }
+    }
+}
+
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(UpdateManager.self) private var updater
     @Environment(\.openURL) private var openURL
-    @State private var url = ""
-    @State private var token = ""
-    @State private var saving = false
-    @State private var message: String?
-    @State private var messageIsError = false
-    @State private var didLoad = false
+    @State private var switchingProfileId: String?
+    @State private var statusMessage: String?
+    @State private var statusIsError = false
+    @State private var editorSheet: ProfileSheetMode?
+    @State private var pendingDelete: ServerProfile?
     @State private var serverTZ: String?         // /api/state.timezone：今日 / 工作 / 来源的时间都按它
     @State private var langChoice = UILang.choice()
 
     var body: some View {
         List {
-            Section(tr("服务器", "Server")) {
-                TextField(tr("服务地址", "Server URL"), text: $url).font(.owBody)
-                    .keyboardType(.URL).textContentType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("API Token", text: $token).font(.owBody)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                if let message {
-                    Text(message).font(.owBodyS)
-                        .foregroundStyle(messageIsError ? OW.danger : OW.success)
+            Section {
+                ForEach(settings.profiles) { profile in
+                    deviceRow(profile)
+                }
+                if let statusMessage {
+                    Text(statusMessage)
+                        .font(.owBodyS)
+                        .foregroundStyle(statusIsError ? OW.danger : OW.success)
                 }
                 Button {
-                    Task { await save() }
+                    Haptics.tap()
+                    statusMessage = nil
+                    editorSheet = .add
                 } label: {
-                    HStack { Text(tr("测试并保存", "Test & Save")); if saving { Spacer(); ProgressView().controlSize(.small) } }
+                    Label(tr("添加设备", "Add Device"), systemImage: "plus.circle")
+                        .font(.owBodyM)
+                        .foregroundStyle(OW.accent)
                 }
-                .disabled(saving)
+                .disabled(switchingProfileId != nil)
+            } header: {
+                Text(tr("服务器与设备", "Devices & Server"))
+            } footer: {
+                Text(tr("同时仅连接一台设备，点选列表项可一键切换。", "Only one device is connected at a time. Tap any saved device to switch."))
+                    .font(.owBodyS)
             }
+
             Section(tr("显示", "Display")) {
                 // 语言：跟随系统 / 中文 / English。换了就重建整棵视图树（已经画出来的字不会自己变），再回到这一页
                 Picker(tr("语言", "Language"), selection: $langChoice) {
@@ -67,6 +87,7 @@ struct SettingsView: View {
                     Text(tr("时间按服务端时区 \(serverTZ) 显示", "Times are shown in the server time zone \(serverTZ)")).font(.owBodyS).foregroundStyle(OW.textDim)
                 }
             }
+
             Section {
                 Button { Task { await checkUpdate() } } label: {
                     HStack(spacing: 12) {
@@ -90,6 +111,7 @@ struct SettingsView: View {
                         .foregroundStyle(aboutIsError ? OW.danger : OW.textDim)
                 }
             }
+
             Section {
                 // 页脚署名（docs/app-guidelines.md「署名」）：居中两行，版本号只在这里出现
                 VStack(spacing: 4) {
@@ -107,13 +129,144 @@ struct SettingsView: View {
         .background(OW.bg)
         .navigationTitle(tr("设置", "Settings"))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            guard !didLoad else { return }
-            didLoad = true
-            url = settings.config.baseURL; token = settings.config.token
+        .sheet(item: $editorSheet) { mode in
+            ServerProfileEditorSheet(mode: mode) { notice in
+                statusMessage = notice
+                statusIsError = false
+            }
+            .environment(settings)
         }
-        .task {
-            if let c = settings.client, let s = try? await c.state(), let tz = s.timezone, !tz.isEmpty { serverTZ = tz }
+        .alert(
+            tr("删除设备", "Delete Device"),
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            presenting: pendingDelete
+        ) { target in
+            Button(tr("删除", "Delete"), role: .destructive) {
+                Haptics.tap()
+                settings.deleteDevice(id: target.id)
+                pendingDelete = nil
+            }
+            Button(tr("取消", "Cancel"), role: .cancel) {
+                pendingDelete = nil
+            }
+        } message: { target in
+            if settings.activeProfileId == target.id {
+                Text(tr("「\(target.displayName)」是当前已连接的设备。删除后将断开连接并清除钥匙串中的令牌，回落到未连接引导页。", "\"\(target.displayName)\" is currently connected. Deleting it will disconnect, clear its Keychain token, and return to setup."))
+            } else {
+                Text(tr("删除「\(target.displayName)」将清除该设备保存在钥匙串中的令牌，不影响当前连接。", "Deleting \"\(target.displayName)\" removes its Keychain token without affecting your current connection."))
+            }
+        }
+        .task(id: settings.config) {
+            serverTZ = nil
+            if let c = settings.client, let s = try? await c.state(), let tz = s.timezone, !tz.isEmpty {
+                serverTZ = tz
+            }
+        }
+    }
+
+    private func deviceRow(_ profile: ServerProfile) -> some View {
+        let isActive = settings.activeProfileId == profile.id
+        let isSwitching = switchingProfileId == profile.id
+
+        return HStack(spacing: 12) {
+            Button {
+                guard !isActive, switchingProfileId == nil else { return }
+                Task { await switchTo(profile) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18))
+                        .foregroundStyle(isActive ? OW.accent : OW.textDim)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(profile.displayName)
+                                .font(.owBodyM.weight(isActive ? .semibold : .regular))
+                                .foregroundStyle(OW.text)
+                                .lineLimit(1)
+                            if isActive {
+                                Text(tr("当前连接", "Connected"))
+                                    .font(.owLabelS)
+                                    .foregroundStyle(OW.success)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(OW.success.opacity(0.12), in: Capsule())
+                            }
+                        }
+                        Text(profile.baseURL)
+                            .font(.owMonoS)
+                            .foregroundStyle(OW.textDim)
+                            .lineLimit(1)
+                        if let ts = profile.lastConnectedAt {
+                            Text(tr("最近连接：\(ServerProfileLogic.relativeConnectedTime(ts))", "Last connected: \(ServerProfileLogic.relativeConnectedTime(ts))"))
+                                .font(.owLabelS)
+                                .foregroundStyle(OW.textDim.opacity(0.85))
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if isSwitching {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(switchingProfileId != nil && !isSwitching)
+
+            Menu {
+                if !isActive {
+                    Button {
+                        Task { await switchTo(profile) }
+                    } label: {
+                        Label(tr("切换到此设备", "Switch to Device"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                Button {
+                    statusMessage = nil
+                    editorSheet = .edit(profile)
+                } label: {
+                    Label(tr("编辑设备", "Edit Device"), systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    pendingDelete = profile
+                } label: {
+                    Label(tr("删除设备", "Delete Device"), systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(OW.textDim)
+                    .frame(width: 32, height: 32)
+            }
+            .disabled(switchingProfileId != nil)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func switchTo(_ profile: ServerProfile) async {
+        switchingProfileId = profile.id
+        statusMessage = nil
+        defer { switchingProfileId = nil }
+
+        let tok = settings.token(for: profile.id)
+        guard let probe = OwnwardClient(baseURL: profile.baseURL, token: tok) else {
+            statusMessage = tr("切换失败：地址格式不对", "Switch failed: invalid URL")
+            statusIsError = true
+            Haptics.error()
+            return
+        }
+        defer { probe.close() }
+        do {
+            let state = try await probe.state()
+            Haptics.success()
+            settings.routeAfterRebuild = .settings
+            try settings.activateDevice(id: profile.id, fallbackHostName: state.hostName)
+        } catch {
+            statusMessage = tr("无法切换到「\(profile.displayName)」：\(error.userMessage)", "Could not switch to \"\(profile.displayName)\": \(error.userMessage)")
+            statusIsError = true
+            Haptics.error()
         }
     }
 
@@ -152,21 +305,6 @@ struct SettingsView: View {
         }
     }
 
-    private func save() async {
-        saving = true; message = nil
-        defer { saving = false }
-        guard let client = OwnwardClient(baseURL: url, token: token) else {
-            message = tr("连接失败：地址格式不对", "Connection failed: invalid URL"); messageIsError = true; Haptics.error(); return
-        }
-        do {
-            _ = try await client.state()
-            settings.save(baseURL: url, token: token)
-            message = tr("已保存", "Saved"); messageIsError = false; Haptics.success()
-        } catch {
-            message = tr("连接失败：\(error.userMessage)", "Connection failed: \(error.userMessage)"); messageIsError = true; Haptics.error()
-        }
-    }
-
     private func checkUpdate() async {
         if updater.hasUpdate {
             updater.openSheet()
@@ -176,5 +314,192 @@ struct SettingsView: View {
         await updater.checkManually(client: client)
         settings.updateAvailable = updater.showMoreBadge
         if updater.hasUpdate { Haptics.success() }
+    }
+}
+
+private struct ServerProfileEditorSheet: View {
+    let mode: ProfileSheetMode
+    let onSaved: (String) -> Void
+
+    @Environment(AppSettings.self) private var settings
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var url = ""
+    @State private var token = ""
+    @State private var clearSavedToken = false
+    @State private var saving = false
+    @State private var error: String?
+
+    private var editingProfile: ServerProfile? {
+        if case .edit(let p) = mode { return p }
+        return nil
+    }
+
+    private var hasExistingToken: Bool {
+        guard let p = editingProfile else { return false }
+        return settings.hasSavedToken(for: p.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(tr("设备名称（可选，留空自动获取主机名）", "Device name (optional, defaults to host name)"), text: $name)
+                        .font(.owBody)
+                    TextField(tr("服务地址（如 https://host 或 http://192.168.x.x:4517）", "Server URL (e.g. https://host or http://192.168.x.x:4517)"), text: $url)
+                        .font(.owBody)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField(
+                        hasExistingToken && !clearSavedToken
+                            ? tr("API Token（留空沿用已保存令牌）", "API Token (leave blank to keep saved)")
+                            : tr("API Token（本地/免鉴权部署可留空）", "API Token (optional for local/no-auth)"),
+                        text: $token
+                    )
+                    .font(.owBody)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .onChange(of: token) { _, val in
+                        if !val.isEmpty { clearSavedToken = false }
+                    }
+                    if hasExistingToken && token.isEmpty {
+                        Toggle(tr("清除已保存的令牌", "Clear saved token"), isOn: $clearSavedToken)
+                            .font(.owBodyS)
+                    }
+                } footer: {
+                    Text(tr("令牌来自主机 data/secrets/api-token.txt，仅保存在本机钥匙串。", "Token comes from data/secrets/api-token.txt on the host and is stored only in Keychain."))
+                        .font(.owBodyS)
+                }
+
+                if let error {
+                    Section {
+                        Text(error)
+                            .font(.owBodyS)
+                            .foregroundStyle(OW.danger)
+                    }
+                }
+            }
+            .navigationTitle(editingProfile == nil ? tr("添加设备", "Add Device") : tr("编辑设备", "Edit Device"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(tr("取消", "Cancel")) { dismiss() }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task { await submit() }
+                    } label: {
+                        if saving {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(editingProfile == nil ? tr("连接", "Connect") : tr("保存", "Save"))
+                        }
+                    }
+                    .disabled(saving || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear {
+                if let p = editingProfile {
+                    name = p.name
+                    url = p.baseURL
+                    token = ""
+                    clearSavedToken = false
+                }
+            }
+        }
+    }
+
+    private func submit() async {
+        saving = true
+        error = nil
+        defer { saving = false }
+
+        guard let normalized = ServerProfileLogic.normalizeURL(url) else {
+            error = ServerProfileError.invalidURL.localizedDescription
+            Haptics.error()
+            return
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let existing = editingProfile {
+            let urlUnchanged = ServerProfileLogic.sameURL(existing.baseURL, normalized)
+            // 仅修改别名时不发网络请求、不断开当前会话
+            if urlUnchanged && trimmedToken.isEmpty && !clearSavedToken {
+                settings.renameDevice(id: existing.id, name: trimmedName)
+                Haptics.success()
+                onSaved(tr("已更新设备名称", "Device name updated"))
+                dismiss()
+                return
+            }
+
+            // 地址冲突先在本地拦截
+            if let conflict = settings.profiles.first(where: { $0.id != existing.id && ServerProfileLogic.sameURL($0.baseURL, normalized) }) {
+                error = ServerProfileError.duplicateURL(conflict.displayName).localizedDescription
+                Haptics.error()
+                return
+            }
+
+            let effectiveToken = clearSavedToken ? "" : (trimmedToken.isEmpty ? settings.token(for: existing.id) : trimmedToken)
+            guard let probe = OwnwardClient(baseURL: normalized, token: effectiveToken) else {
+                error = ServerProfileError.invalidURL.localizedDescription
+                Haptics.error()
+                return
+            }
+            defer { probe.close() }
+            do {
+                let state = try await probe.state()
+                let resolvedName = trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName
+                let tokenUpdate: String? = clearSavedToken ? "" : (trimmedToken.isEmpty ? nil : trimmedToken)
+                let isEditingActive = settings.activeProfileId == existing.id
+                if isEditingActive {
+                    settings.routeAfterRebuild = .settings
+                }
+                try settings.updateDevice(
+                    id: existing.id,
+                    baseURL: normalized,
+                    token: tokenUpdate,
+                    name: resolvedName,
+                    activate: isEditingActive
+                )
+                Haptics.success()
+                onSaved(tr("设备已更新", "Device updated"))
+                dismiss()
+            } catch {
+                self.error = tr("连接失败：\(error.userMessage)", "Connection failed: \(error.userMessage)")
+                Haptics.error()
+            }
+        } else {
+            let existingSame = settings.profiles.first(where: { ServerProfileLogic.sameURL($0.baseURL, normalized) })
+            let effectiveToken = !trimmedToken.isEmpty ? trimmedToken : (existingSame.map { settings.token(for: $0.id) } ?? "")
+            guard let probe = OwnwardClient(baseURL: normalized, token: effectiveToken) else {
+                error = ServerProfileError.invalidURL.localizedDescription
+                Haptics.error()
+                return
+            }
+            defer { probe.close() }
+            do {
+                let state = try await probe.state()
+                let resolvedName = trimmedName.isEmpty ? (state.hostName ?? "") : trimmedName
+                settings.routeAfterRebuild = .settings
+                try settings.addOrUpdateDevice(
+                    baseURL: normalized,
+                    token: trimmedToken,
+                    name: resolvedName,
+                    activate: true
+                )
+                Haptics.success()
+                onSaved(tr("已连接设备", "Device connected"))
+                dismiss()
+            } catch {
+                self.error = tr("连接失败：\(error.userMessage)", "Connection failed: \(error.userMessage)")
+                Haptics.error()
+            }
+        }
     }
 }

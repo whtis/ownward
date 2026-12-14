@@ -24,7 +24,7 @@ export function ctxInfo(dev: Pick<DevMessages, "ctxTokens" | "ctxWindow" | "mode
   if (dev.backend && dev.backend !== "claude") return { text: kb, tone: "", title: "上下文占用（codex 窗口不换算）" };
   const win = dev.ctxWindow && dev.ctxWindow > 0 ? dev.ctxWindow : /haiku/i.test(dev.model || "") ? 200_000 : 1_000_000;
   const pct = Math.round((dev.ctxTokens / win) * 100);
-  return { text: `${kb} · ${pct}%`, tone: pct >= 90 ? "bad" : pct >= 70 ? "warn" : "", title: `上下文占用（窗口 ${win / 1000}k${dev.ctxWindow ? "" : "，按模型估算"}，超阈值会自动压缩）` };
+  return { text: `${kb} · ${pct}%`, tone: pct >= 90 ? "bad" : pct >= 70 ? "warn" : "", title: t("上下文占用（窗口 {0}k{1}，超阈值会自动压缩）", win / 1000, dev.ctxWindow ? "" : t("，按模型估算")) };
 }
 
 export function CtxPill({ dev, quiet }: { dev: DevMessages; quiet?: boolean }) {

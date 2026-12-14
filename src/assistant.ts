@@ -38,9 +38,13 @@ import type { NotifyOptions } from "./notify.ts";
 import { defaultCodexModel } from "./session-options.ts";
 import { roleEngineOf, type RoleProviderId } from "./role-engine.ts";
 import { orgDraftDefault, orgMainTask } from "./org-main.ts";
+import { threadParents } from "./assistant-thread-parents.ts";
+export { threadParents } from "./assistant-thread-parents.ts";
 import { assistantControlTarget, assistantMessageId, assistantBindingFor, assistantSessionBindings, assistantTurnControls, type AssistantControlRequest } from "./assistant-control.ts";
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
 import { getBreakerIncident } from "./heartbeat-breaker.ts";
+import { isArchived } from "./archived-sessions.ts";
+import { SessionRepository } from "./sessions/repository.ts";
 import { roleProposal, roleProposalText, sweepRoleProposals, type RoleProposalView } from "./role-proposals.ts";
 import { reconcileArchivedThreads } from "./archive-sync.ts";
 export { assistantName };
@@ -77,7 +81,7 @@ export interface AssistantMsg {
   cid?: string;               // 客户端去重键：同一句话重试不重复处理
   origin?: AssistantOrigin;   // user 那句从哪来；主助手对它的回话也发回那里（deliver）
   replyTo?: string;           // assistant 回应的是哪句 user
-  /** 归属哪件事（根 user 消息的 id）。首问不带；续聊（点卡片「接着说」、答 ask_user、追加同 taskId、主会话识别续接）指向根 user.id */
+  /** 归属哪件事（根锚点 id：根 user.id 或系统/主助手主动发出的独立消息 id）。首问不带；续聊（点卡片「接着说」、答 ask_user、追加同 taskId、主会话识别续接）指向根锚点 id */
   threadId?: string;
   dispatch?: AssistantDispatch;
   ask?: AssistantAsk;
@@ -198,60 +202,20 @@ export function parseThread(raw: string): AssistantMsg[] {
   return out;
 }
 
-/**
- * 纯函数：计算消息流中每一轮（user.id）归属的事项根 key（与 web/src/assistant/model.ts asThreads、移动端同口径）。
- * 只允许后出现的轮次向先出现的轮次归并（pi < ci），天然无环且保证根永远是这件事最早的一问。
- */
-export function threadParents(msgs: readonly AssistantMsg[]) {
-  const order = new Map<string, number>();
-  const parent = new Map<string, string>();
-  const askOwner = new Map<string, string>();
-  const roleAskOwner = new Map<string, string>();
-  const taskOwner = new Map<string, string>();
-  const noteKey = (k: string) => { if (k && !order.has(k)) order.set(k, order.size); };
-  const link = (child: string, cand: string | undefined) => {
-    if (!child || !cand || child === cand || parent.has(child)) return;
-    const ci = order.get(child), pi = order.get(cand);
-    if (ci !== undefined && pi !== undefined && pi < ci) parent.set(child, cand);
-  };
-  for (const m of msgs) {
-    if (m.divider) continue;
-    const k = m.role === "user" ? m.id : (m.replyTo || m.id);
-    noteKey(k);
-    if (m.role === "user") {
-      if (m.threadId) link(k, m.threadId);
-      if (m.answers?.askId) link(k, askOwner.get(m.answers.askId));
-    } else {
-      if (m.askUser?.id && !askOwner.has(m.askUser.id)) askOwner.set(m.askUser.id, m.threadId || k);
-      if (m.ask && !roleAskOwner.has(m.id)) roleAskOwner.set(m.id, m.threadId || k);
-      if (m.threadId) link(k, m.threadId);
-      if (m.resolves) link(k, roleAskOwner.get(m.resolves));
-      if (m.dispatch?.taskId) {
-        const prev = taskOwner.get(m.dispatch.taskId);
-        if (!prev) taskOwner.set(m.dispatch.taskId, m.threadId || k);
-        else if (m.dispatch.mode === "follow") link(k, prev);
-      }
-    }
-  }
-  const rootOf = (key: string): string => {
-    let cur = key;
-    const seen = new Set<string>();
-    while (parent.has(cur) && !seen.has(cur)) { seen.add(cur); cur = parent.get(cur)!; }
-    return cur;
-  };
-  return { order, parent, rootOf, taskOwner };
-}
+/** 这条消息能否作为主对话一张事卡的根锚点：用户的首问，或由系统/主助手主动发出的独立消息（无 replyTo、非分隔线） */
+export const isThreadAnchorMsg = (m: Pick<AssistantMsg, "role" | "divider" | "replyTo">): boolean =>
+  !m.divider && (m.role === "user" || (m.role === "assistant" && !m.replyTo));
 
-/** 校验并归一候选 threadId 到真实存在的根 user.id；不存在或等于自身（excludeUserId）则返回 undefined */
+/** 校验并归一候选 threadId 到真实存在的根锚点（根 user.id 或主动发出的独立 assistant 提醒 id）；不存在或等于自身（excludeUserId）则返回 undefined */
 export function resolveThreadRoot(all: readonly AssistantMsg[], targetId: string | undefined, excludeUserId?: string): string | undefined {
   const tid = typeof targetId === "string" ? targetId.trim() : "";
   if (!tid) return undefined;
   const hit = all.find((m) => !m.divider && m.id === tid);
   if (!hit) return undefined;
-  const turnKey = hit.role === "user" ? hit.id : hit.replyTo;
-  if (!turnKey || !all.some((m) => m.role === "user" && m.id === turnKey)) return undefined;
+  const turnKey = hit.role === "user" ? hit.id : (hit.replyTo || hit.id);
+  if (!turnKey || !all.some((m) => isThreadAnchorMsg(m) && m.id === turnKey)) return undefined;
   const root = threadParents(all).rootOf(turnKey);
-  if (!root || root === excludeUserId || !all.some((m) => m.role === "user" && m.id === root)) return undefined;
+  if (!root || root === excludeUserId || !all.some((m) => isThreadAnchorMsg(m) && m.id === root)) return undefined;
   return root;
 }
 
@@ -384,7 +348,7 @@ function append(m: AssistantMsg, root = DATA): AssistantMsg {
   notifyWorkChanged("assistant");   // 看板上的一问 / 派发 / 结论变了：SSE work 节流重推
   return m;
 }
-/** 供 Topic × Master 内联卡片与 Shift 异常/显式汇报向主助手线程追加通知消息 */
+/** 供双脑论证内联卡片与 Shift 异常/显式汇报向主助手线程追加通知消息 */
 export function appendAssistantNotice(
   text: string,
   root = DATA,
@@ -474,12 +438,9 @@ const now = () => new Date().toISOString();
 // 起几十个 lark-cli。失败只记日志、不重试、不阻塞处理链：对话记录里这条已经在了，工作台看得到（规则 10：外发是观测通道，
 // 不许为它加重试去和关键路径抢资源）。发什么形状（文字 / 带按钮的卡）由 lark-assistant.ts 决定。
 type Outbound = (origin: AssistantOrigin, m: AssistantMsg) => Promise<boolean>;
-type AssistantNotifyFn = (text: string, opts: NotifyOptions) => Promise<boolean>;
 let outbound: Outbound | null = null;
-let assistantNotifyOverride: AssistantNotifyFn | null = null;
 let outChain: Promise<unknown> = Promise.resolve();
 export function useAssistantOutboundForTest(fn: Outbound | null) { outbound = fn; }
-export function useAssistantNotifyForTest(fn: AssistantNotifyFn | null) { assistantNotifyOverride = fn; }
 
 /** 为主助手卡片回复 / 提问 / 角色提案 / 结论回报生成直达具体事卡（item=as:<threadId>）的 fyi 通知（不刷屏飞书）。 */
 export function buildAssistantCardNotify(m: AssistantMsg, all: readonly AssistantMsg[]): { text: string; opts: NotifyOptions } | null {
@@ -539,11 +500,11 @@ export function buildAssistantCardNotify(m: AssistantMsg, all: readonly Assistan
 }
 
 function emitAssistantCardNotify(m: AssistantMsg, root = DATA): void {
-  if (!assistantNotifyOverride && (root !== DATA || process.env.NODE_ENV === "test")) return;
+  if (root !== DATA || process.env.NODE_ENV === "test") return;
   const payload = buildAssistantCardNotify(m, readThread(root));
   if (!payload) return;
-  const send = assistantNotifyOverride ?? (async (text: string, opts: NotifyOptions) => (await import("./notify.ts")).notify(text, opts));
-  void send(payload.text, payload.opts).catch((e) => log(`assistant notify [${m.id}]: ${errText(e)}`));
+  void import("./notify.ts").then(({ notify }) => notify(payload.text, payload.opts))
+    .catch((e) => log(`assistant notify [${m.id}]: ${errText(e)}`));
 }
 
 /** 排队发出去；resolve 成「发到了没」。链上前一条失败不影响后一条 */
@@ -592,10 +553,18 @@ export function roleBriefs(): RoleBrief[] {
   }));
 }
 function taskBriefs(): TaskBrief[] {
-  return loadTasks().filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "role-main" && t.kind !== "org-main").slice(-25).reverse().map((t) => ({
-    id: t.id, title: String(t.title || t.task || "").split("\n")[0].slice(0, 80), roleId: (t as any).roleId, roleName: (t as any).roleName,
-    project: t.project, status: t.status, startedAt: t.startedAt,
-  }));
+  const repo = new SessionRepository(DATA);
+  const cwdAlive = (t: WorkTask) => {
+    const cwd = repo.getByTaskId(t.id)?.cwd || t.cwd;
+    if (!cwd) return true;
+    try { return statSync(cwd).isDirectory(); } catch { return false; }
+  };
+  return loadTasks()
+    .filter((t) => t.engine && t.kind !== "routine" && t.kind !== "evolve" && t.kind !== "role-main" && t.kind !== "org-main" && !isArchived(t.id, Date.parse(t.endedAt || t.startedAt) || 0) && (t.status === "running" || cwdAlive(t)))
+    .slice(-25).reverse().map((t) => ({
+      id: t.id, title: String(t.title || t.task || "").split("\n")[0].slice(0, 80), roleId: (t as any).roleId, roleName: (t as any).roleName,
+      project: t.project, status: t.status, startedAt: t.startedAt,
+    }));
 }
 function rules(): string {
   try { return readFileSync(join(ROOT, "prompts", "assistant-simple.md"), "utf8"); }
@@ -615,8 +584,8 @@ const orgRecovered = new Set<string>();
 const inFlight = (root = DATA) => new Set([...(root === DATA ? pending : []), ...orgSet(root)]);
 /** 上一次发给主会话失败的原因；发成功就清掉。assistantState().mode 据此报实际生效的路径 */
 let orgFailure: string | null = null;
-/** 主助手走主会话吗：配置成 simple 不走；Runner 模式关着（architecture.sessionRunnerMode=off）也不走——那时 daemon 不跑主会话巡检，发进去永远没下文（评审 L6） */
-export const sessionModeConfigured = (c: { assistant?: { mode?: unknown }; architecture?: { sessionRunnerMode?: unknown } } = cfg) => c.assistant?.mode !== "simple" && c.architecture?.sessionRunnerMode !== "off";
+/** 主助手走主会话吗：配置成 simple 时不走主会话 */
+export const sessionModeConfigured = (c: { assistant?: { mode?: unknown } } = cfg) => c.assistant?.mode !== "simple";
 
 /** 正在处理的句数（内存态，不落盘）：看板 tick 的便宜签名用 */
 export function assistantPendingCount(): number { return inFlight().size; }
@@ -659,12 +628,49 @@ export function textForSend(text: string, resendOf?: string, root = DATA): strin
   if (t.length <= PAYLOAD_TEXT) return t;
   return users.findLast((m) => m.text.length > PAYLOAD_TEXT && clipPayloadText(m.text) === t)?.text ?? t;
 }
+/** 保留末尾 limit 条消息，并补回窗口内消息通过 replyTo / threadId / reportFor / resolves / answers 引用的更早根锚点，防止老事卡续聊撕裂。 */
+export function sliceWindowWithAnchors(visible: readonly AssistantMsg[], limit: number): AssistantMsg[] {
+  if (limit <= 0 || visible.length <= limit) return [...visible];
+  const cut = visible.length - limit;
+  const head = visible.slice(0, cut);
+  const tail = visible.slice(cut);
+  const byId = new Map(head.map((m) => [m.id, m] as const));
+  const askOwner = new Map<string, string>();
+  for (const m of head) {
+    if (m.askUser?.id && !askOwner.has(m.askUser.id)) askOwner.set(m.askUser.id, m.threadId || m.replyTo || m.id);
+  }
+  const { rootOf } = threadParents(head);
+  const wantedRoots = new Set<string>();
+  const addRef = (ref: string | undefined) => {
+    if (!ref || !byId.has(ref)) return;
+    const msg = byId.get(ref)!;
+    const key = msg.role === "user" ? msg.id : (msg.replyTo || msg.id);
+    wantedRoots.add(rootOf(key));
+    wantedRoots.add(ref);
+  };
+  for (const m of tail) {
+    addRef(m.threadId);
+    addRef(m.replyTo);
+    addRef(m.reportFor);
+    addRef(m.resolves);
+    if (m.answers?.askId) addRef(askOwner.get(m.answers.askId));
+  }
+  if (!wantedRoots.size) return tail;
+  const pulled = head.filter((m) => {
+    if (m.divider) return false;
+    if (wantedRoots.has(m.id)) return true;
+    const key = m.role === "user" ? m.id : (m.replyTo || m.id);
+    return wantedRoots.has(rootOf(key));
+  });
+  return [...pulled, ...tail];
+}
+
 export function assistantState(limit = 200, root = DATA) {
   // daemon 刚起、10 秒巡检还没跑过：在途的主会话那几句先找回来，免得头几秒被画成 orphan（找回是异步的，下一次轮询就对了）
   if (root === DATA && !orgRecovered.has(DATA)) void realCommandDeps().then((d) => recoverOrgPending(d)).catch((e) => log(`assistant: 找回主会话在途失败 ${errText(e)}`));
   const all = readThread(root);
   const visible = filterRoutineShiftNotices(all);
-  const s = threadState(visible.slice(-limit), inFlight(root));
+  const s = threadState(sliceWindowWithAnchors(visible, limit), inFlight(root));
   const undelivered = undeliveredMessages(all);
   const messages = withAskAnswers(s.messages, all, undelivered).map((rawMsg) => {
     const m = normalizeShiftNoticeMessage(rawMsg);
@@ -1006,13 +1012,27 @@ async function sendToOrgMain(user: AssistantMsg): Promise<void> {
 /** 老路径：一次性 llmJson 分派（prompts/assistant-simple.md）。fallback = 主会话用不了才走到这，回话标 mode: "simple" */
 async function handleSimple(user: AssistantMsg, fallback = false): Promise<void> {
   const roles = roleBriefs(), tasks = taskBriefs(), all = readThread();
-  const curSlice = currentConversationSlice(all).filter((m) => m.id !== user.id);
+  const visible = filterRoutineShiftNotices(all);
+  const curSlice = currentConversationSlice(visible).filter((m) => m.id !== user.id);
   const { rootOf } = threadParents(curSlice);
-  const rootUsers = new Map<string, AssistantMsg>();
-  for (const m of curSlice) if (m.role === "user") { const r = rootOf(m.id); if (!rootUsers.has(r)) rootUsers.set(r, m); }
-  const cardsSummary = [...rootUsers.entries()].slice(-6).map(([tid, u]) => `- threadId=${tid}：${u.text.replace(/\s+/g, " ").trim().slice(0, 100)}`).join("\n");
-  const history = all.slice(-8).filter((m) => m.id !== user.id)
-    .map((m) => `${m.role === "user" ? "用户" : m.report ? `${m.report.roleName || "角色"}的结果` : "主助手"}：${m.text.slice(0, 400)}${m.dispatch ? `（任务 ${m.dispatch.taskId} → ${m.dispatch.roleName || m.dispatch.roleId || ""}）` : ""}`).join("\n");
+  const rootCards = new Map<string, AssistantMsg>();
+  for (const m of curSlice) {
+    if (!isThreadAnchorMsg(m)) continue;
+    const r = rootOf(m.id);
+    if (!rootCards.has(r)) rootCards.set(r, m);
+  }
+  const cardsSummary = [...rootCards.entries()].slice(-6).map(([tid, u]) => `- threadId=${tid}：${u.text.replace(/\s+/g, " ").trim().slice(0, 100)}`).join("\n");
+  const tailHistory = visible.slice(-8).filter((m) => m.id !== user.id);
+  const tailIds = new Set(tailHistory.map((m) => m.id));
+  const extraThreadMsgs = user.threadId
+    ? (() => {
+        const { rootOf: allRootOf } = threadParents(all);
+        const targetRoot = allRootOf(user.threadId);
+        return all.filter((m) => !m.divider && m.id !== user.id && !tailIds.has(m.id) && allRootOf(m.role === "user" ? m.id : (m.replyTo || m.id)) === targetRoot).slice(-4);
+      })()
+    : [];
+  const history = [...extraThreadMsgs, ...tailHistory]
+    .map((m) => `${m.role === "user" ? "用户" : m.report ? `${m.report.roleName || "角色"}的结果` : !m.replyTo ? "主助手（主动提醒）" : "主助手"}：${m.text.slice(0, !m.replyTo && m.role === "assistant" ? 1600 : 400)}${m.dispatch ? `（任务 ${m.dispatch.taskId} → ${m.dispatch.roleName || m.dispatch.roleId || ""}）` : ""}`).join("\n");
   const prompt = `${rules()}
 
 你在界面上的名字是「${assistantName()}」（用户可能这样称呼你）。
@@ -1046,7 +1066,7 @@ ${plannerView(user.text)}${user.images?.length ? `\n\n（用户附了 ${user.ima
       return;
     }
   }
-  const plan = verbatimForLong(planFromDecision(raw, { roles, tasks, userText: user.text, threadIds: new Set(rootUsers.keys()) }), user.text);
+  const plan = verbatimForLong(planFromDecision(raw, { roles, tasks, userText: user.text, threadIds: new Set(rootCards.keys()) }), user.text);
   await execute(plan, user.id, undefined, fallback);
 }
 

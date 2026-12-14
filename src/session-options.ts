@@ -1,6 +1,6 @@
-import { CODEX_EFFORTS, codexCatalogModel, currentCodexLiveCatalog, isCodexEffort, readCodexCliDefaults, type CodexEffort } from "./codex-catalog.ts";
-import { AGY_EFFORTS, isAgyEffort, isAgyModelEffortPair, type AgyEffort } from "./agy-catalog.ts";
-import { MODEL_ID_RE, PI_EFFORTS, isPiEffort, isPiModelEffortPair, type PiEffort } from "./pi-catalog.ts";
+import { codexCatalogModel, currentCodexLiveCatalog, isCodexEffort, readCodexCliDefaults, type CodexEffort } from "./codex-catalog.ts";
+import { isAgyEffort, isAgyModelEffortPair } from "./agy-catalog.ts";
+import { MODEL_ID_RE, isPiEffort, isPiModelEffortPair } from "./pi-catalog.ts";
 
 export { CODEX_EFFORTS, isCodexEffort, type CodexEffort } from "./codex-catalog.ts";
 export { AGY_EFFORTS, isAgyEffort, isAgyModelEffortPair, type AgyEffort } from "./agy-catalog.ts";
@@ -24,9 +24,6 @@ export function effortsForProvider(providerId: "claude" | "codebuddy"): readonly
  *  未知型号返回 undefined——调用方必须拒绝而不是猜一档：CLI 不认识的档位下发出去就是 400。 */
 export function codexEffortsForModel(model: string | undefined): readonly CodexEffort[] | undefined {
   return codexCatalogModel(model)?.efforts;
-}
-export function codexDefaultEffortForModel(model: string | undefined): CodexEffort | undefined {
-  return codexCatalogModel(model)?.defaultEffort;
 }
 export function isCodexModelEffortPair(model: string | undefined, effort: string | undefined): boolean {
   if (effort === undefined) return true;

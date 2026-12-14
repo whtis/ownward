@@ -27,6 +27,7 @@ import { routeConfig } from "./config/routes.ts";
 import { routeSkills } from "./skills/routes.ts";
 import { routeShifts } from "./shift/routes.ts";
 import { routeReportDrafts } from "./report-drafts.ts";
+import { routeLocalFiles } from "./local-files.ts";
 import { routePlugins } from "./plugins/loader.ts";
 import { routePortfolio } from "./portfolio/index.ts";
 import { highRiskMode, type HighRiskMode } from "./approval.ts";
@@ -79,7 +80,7 @@ export function secureResponse(res: Response, _pathname?: string): Response {
   if (!h.has("X-Frame-Options")) h.set("X-Frame-Options", "DENY");
   if (!h.has("Referrer-Policy")) h.set("Referrer-Policy", "no-referrer");
   if ((h.get("Content-Type") || "").includes("text/html") && !h.has("Content-Security-Policy"))
-    h.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+    h.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   return res;
 }
 
@@ -147,18 +148,37 @@ export interface MacosReleaseMeta {
   forceUpdate: boolean;
 }
 
+export interface WindowsReleaseMeta {
+  ok: true;
+  versionName: string;
+  build: number;
+  arch: string;
+  minWindows: string;
+  notes: string;
+  downloadUrl: string;
+  releaseUrl: string;
+  sha256: string;
+  updateUrl?: string;
+  updateSha256?: string;
+  updateSizeBytes?: number;
+  publishedAt?: string;
+  minRequiredBuild?: number;
+  forceUpdate: boolean;
+}
+
 const DEFAULT_MACOS_FEED_URL = "https://whtis.github.io/ownward/macos.json";
+const DEFAULT_WINDOWS_FEED_URL = "https://whtis.github.io/ownward/windows.json";
 
 function sameOriginUrl(a: URL, b: URL): boolean {
   const port = (u: URL) => u.port || (u.protocol === "https:" ? "443" : "80");
   return a.protocol === b.protocol && a.hostname.toLowerCase() === b.hostname.toLowerCase() && port(a) === port(b);
 }
 
-function isTrustedMacosAssetUrl(raw: string, feed: URL, feedUrl: string): boolean {
+function isTrustedDesktopAssetUrl(raw: string, feed: URL, feedUrl: string, defaultFeedUrl: string): boolean {
   try {
     const u = new URL(raw);
     const official = u.protocol === "https:" && u.hostname.toLowerCase() === "github.com" && u.pathname.startsWith("/whtis/ownward/releases/download/");
-    const customSameOrigin = feedUrl !== DEFAULT_MACOS_FEED_URL && sameOriginUrl(u, feed);
+    const customSameOrigin = feedUrl !== defaultFeedUrl && sameOriginUrl(u, feed);
     return official || customSameOrigin;
   } catch {
     return false;
@@ -179,7 +199,7 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
   } catch {
     return null;
   }
-  if (!isTrustedMacosAssetUrl(downloadUrl, feed, feedUrl)) return null;
+  if (!isTrustedDesktopAssetUrl(downloadUrl, feed, feedUrl, DEFAULT_MACOS_FEED_URL)) return null;
 
   const rawBuild = typeof o.build === "number" ? o.build : typeof o.versionCode === "number" ? o.versionCode : Number(o.build ?? 0);
   const build = Number.isFinite(rawBuild) && rawBuild > 0 ? Math.floor(rawBuild) : 0;
@@ -194,7 +214,7 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
     } catch { /* fallback to default releases page */ }
   }
   const rawUpdateUrl = typeof o.updateUrl === "string" ? o.updateUrl.trim() : "";
-  const updateUrl = rawUpdateUrl && isTrustedMacosAssetUrl(rawUpdateUrl, feed, feedUrl) ? rawUpdateUrl : undefined;
+  const updateUrl = rawUpdateUrl && isTrustedDesktopAssetUrl(rawUpdateUrl, feed, feedUrl, DEFAULT_MACOS_FEED_URL) ? rawUpdateUrl : undefined;
   const updateSha256 = typeof o.updateSha256 === "string" && o.updateSha256.trim() ? o.updateSha256.trim().toLowerCase() : undefined;
   const rawSize = typeof o.updateSizeBytes === "number" ? o.updateSizeBytes : Number(o.updateSizeBytes ?? 0);
   const updateSizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : undefined;
@@ -207,6 +227,62 @@ export function parseMacosReleaseMeta(raw: unknown, feedUrl = DEFAULT_MACOS_FEED
     build,
     arch: typeof o.arch === "string" && o.arch.trim() ? o.arch.trim() : "arm64",
     minMacOS: typeof o.minMacOS === "string" && o.minMacOS.trim() ? o.minMacOS.trim() : "14.0",
+    notes: typeof o.notes === "string" ? o.notes.trim() : "",
+    downloadUrl,
+    releaseUrl,
+    sha256: typeof o.sha256 === "string" ? o.sha256.trim().toLowerCase() : "",
+    forceUpdate: Boolean(o.forceUpdate ?? o.force_update),
+  };
+  if (updateUrl) meta.updateUrl = updateUrl;
+  if (updateSha256) meta.updateSha256 = updateSha256;
+  if (updateSizeBytes) meta.updateSizeBytes = updateSizeBytes;
+  if (publishedAt) meta.publishedAt = publishedAt;
+  if (minRequiredBuild) meta.minRequiredBuild = minRequiredBuild;
+  return meta;
+}
+
+/** 校验 Windows 桌面版更新源元数据：与 macOS 同构，仅允许官方 GitHub Release 或显式自定义 feed 同源下载链接。 */
+export function parseWindowsReleaseMeta(raw: unknown, feedUrl = DEFAULT_WINDOWS_FEED_URL): WindowsReleaseMeta | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  if (o.ok === false) return null;
+  const versionName = typeof o.versionName === "string" ? o.versionName.trim() : "";
+  const downloadUrl = typeof o.downloadUrl === "string" ? o.downloadUrl.trim() : "";
+  if (!versionName || !downloadUrl) return null;
+  let feed: URL;
+  try {
+    feed = new URL(feedUrl);
+  } catch {
+    return null;
+  }
+  if (!isTrustedDesktopAssetUrl(downloadUrl, feed, feedUrl, DEFAULT_WINDOWS_FEED_URL)) return null;
+
+  const rawBuild = typeof o.build === "number" ? o.build : typeof o.versionCode === "number" ? o.versionCode : Number(o.build ?? 0);
+  const build = Number.isFinite(rawBuild) && rawBuild > 0 ? Math.floor(rawBuild) : 0;
+  const rawRel = typeof o.releaseUrl === "string" ? o.releaseUrl.trim() : "";
+  let releaseUrl = "https://github.com/whtis/ownward/releases";
+  if (rawRel) {
+    try {
+      const r = new URL(rawRel);
+      const okRel = (r.protocol === "https:" && r.hostname.toLowerCase() === "github.com" && r.pathname.startsWith("/whtis/ownward"))
+        || (feedUrl !== DEFAULT_WINDOWS_FEED_URL && sameOriginUrl(r, feed));
+      if (okRel) releaseUrl = rawRel;
+    } catch { /* fallback to default releases page */ }
+  }
+  const rawUpdateUrl = typeof o.updateUrl === "string" ? o.updateUrl.trim() : "";
+  const updateUrl = rawUpdateUrl && isTrustedDesktopAssetUrl(rawUpdateUrl, feed, feedUrl, DEFAULT_WINDOWS_FEED_URL) ? rawUpdateUrl : undefined;
+  const updateSha256 = typeof o.updateSha256 === "string" && o.updateSha256.trim() ? o.updateSha256.trim().toLowerCase() : undefined;
+  const rawSize = typeof o.updateSizeBytes === "number" ? o.updateSizeBytes : Number(o.updateSizeBytes ?? 0);
+  const updateSizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.floor(rawSize) : undefined;
+  const publishedAt = typeof o.publishedAt === "string" && o.publishedAt.trim() ? o.publishedAt.trim() : undefined;
+  const rawMinReq = typeof o.minRequiredBuild === "number" ? o.minRequiredBuild : Number(o.minRequiredBuild ?? 0);
+  const minRequiredBuild = Number.isFinite(rawMinReq) && rawMinReq > 0 ? Math.floor(rawMinReq) : undefined;
+  const meta: WindowsReleaseMeta = {
+    ok: true,
+    versionName,
+    build,
+    arch: typeof o.arch === "string" && o.arch.trim() ? o.arch.trim() : "x64",
+    minWindows: typeof o.minWindows === "string" && o.minWindows.trim() ? o.minWindows.trim() : "10.0.19041",
     notes: typeof o.notes === "string" ? o.notes.trim() : "",
     downloadUrl,
     releaseUrl,
@@ -244,13 +320,24 @@ export function shellHtmlWithLang(html: string, lang: UiLangSetting = langSettin
   return html.replace(/^(\s*(?:<!doctype[^>]*>\s*)?<html\b[^>]*?\slang=)(["'])[^"']*\2/i, `$1$2${want}$2`);
 }
 
-/** /api/state 与 SSE state 事件的 payload（src/contract 引用这个类型，改字段要同步改 test/contract 快照） */
-export type StateSnapshot = ReturnType<typeof stateSnapshot>;
+/** 从 config.notify.workbenchUrl 提取公网工作台源（如 https://own.example.com），供前端识别本实例的 /share/ 链接并在页内沙箱分栏预览。 */
+export function workbenchPublicOrigin(raw: unknown = cfg.notify?.workbenchUrl): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  try {
+    const u = new URL(raw.trim());
+    return (u.protocol === "http:" || u.protocol === "https:") ? u.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function stateSnapshot() {
   const s = loadState();
+  const origin = workbenchPublicOrigin();
   return {
     now: new Date().toISOString(),
     pid: process.pid,
+    platform: process.platform,
     hostName: hostname().replace(/\.local$/i, ""),
     ...(releaseIdentityCache ??= releaseIdentity()),
     queue: queueSize(),
@@ -264,6 +351,7 @@ function stateSnapshot() {
     timezone: TZ,   // 前端所有时间格式化按 daemon 的 config.timezone（web/src/time.ts），不用浏览器本地时区
     vaultToday: join(OWNWARD_DIR, `${fmt(new Date(), "date")}.md`),
     vaultRoot: VAULT_ROOT,   // 客户端剥 vault 相对路径用（别在客户端硬编码目录名）
+    ...(origin ? { workbenchOrigin: origin } : {}),
     allowFullAccess: cfg.architecture?.allowFullAccess === true,
     assistantName: assistantName(),   // 主助手的显示名（config assistant.name）：三端都按它画，不硬编码 Ownward
     staging: cfg.prerelease?.enabled === true,   // 预发布实例（../dev）：页面挂标，免得把 dev 当生产用
@@ -416,7 +504,8 @@ export function isHumanOnlyRoute(method: string, path: string): boolean {
   if (method !== "POST") return false;
   return /^\/api\/decisions\/[^/]+$/.test(path) || path === "/api/dev/approval-mode" || path === "/api/dev/set-access"
     || /^\/api\/work\/items\/.+\/note$/.test(path) || path === "/api/actions/choose" || path === "/api/assistant/control"
-    || path === "/api/assistant/role-proposal" || /^\/api\/plugins\/[a-z0-9][a-z0-9-]{1,39}\/toggle$/.test(path)
+    || path === "/api/assistant/role-proposal" || path === "/api/local-files/open" || path === "/api/local-files/reveal"
+    || /^\/api\/plugins\/[a-z0-9][a-z0-9-]{1,39}\/toggle$/.test(path)
     || /^\/api\/plugins\/(?:oauth\/(?:start|complete|disconnect)|custom-apps(?:\/remove)?|link|unlink|views(?:\/(?:pin|toggle|remove|mcp-data))?)$/.test(path);
 }
 /** 人工写接口的门：页面会话（ui_session cookie + same-origin），或远程模式下带对了 token（移动端 Bearer / 远程浏览器 cookie）。
@@ -823,7 +912,7 @@ export function startServer({ webDist = WEB_DIST, port = cfg.dashboard?.port || 
       const port = server.port;
       const url = new URL(req.url);
       const p = url.pathname;
-      // /mcp/agent 的 consult_role 同步等角色主会话答完（最长 assistant.consultTimeoutSec，缺省 300s）。idleTimeout 120 会把
+      // /mcp/agent 会同步等待工具调用完成。idleTimeout 120 会把
       // 还没回响应的请求直接断掉（2026-11-06 实测 Bun 1.4.2：idleTimeout=2、处理 5s 的请求约 4s 被掐，timeout(req, 0) 后正常返回）。
       // 这条路由只认 token、handler 自己有超时，关掉它的空闲上限
       if (p === "/mcp/agent") server.timeout?.(req, 0);
@@ -961,8 +1050,23 @@ location.replace(next.href);
         }
       }
 
+      if (p === "/api/library/files" || p.startsWith("/api/library/files/")) {
+        // 本机直连也必须有 daemon 签发的页面会话；分享凭码 Cookie 不代表实例主人。
+        const site = req.headers.get("sec-fetch-site");
+        const hasAuth = req.headers.has("authorization");
+        if ((hasAuth && (!apiToken || !tokenEq(req.headers.get("authorization")!, "Bearer " + apiToken)))
+          || (!tokenAuthed && !(isLocal && ownsBrowserSession(req))))
+          return json({ ok: false, msg: "请重新登录工作台" }, 401);
+        if ((site && site !== "same-origin" && site !== "none")
+          || (req.method === "POST" && !hasAuth && !req.headers.get("origin")))
+          return json({ ok: false, msg: "请从工作台上传或访问文件" }, 403);
+        const { routeLibraryFiles } = await import("./library-files.ts");
+        return routeLibraryFiles(req, url, DATA);
+      }
+
       if (isHumanOnlyRoute(req.method, p)) {
-        const needsIssuedSession = p === "/api/assistant/control" || p === "/api/assistant/role-proposal";
+        const needsIssuedSession = p === "/api/assistant/control" || p === "/api/assistant/role-proposal"
+          || p === "/api/local-files/open" || p === "/api/local-files/reveal";
         const why = needsIssuedSession ? issuedHumanDenial(req, tokenAuthed) : humanWriteDenial(req, { tokenAuthed });
         if (why) return json({ ok: false, msg: why, errorCode: "HUMAN_ONLY" }, 403);
       }
@@ -1057,6 +1161,27 @@ location.replace(next.href);
           return json({ ok: false, msg: `无法连接更新源：${(err as Error)?.message || String(err)}` }, 502);
         }
       }
+      // Windows 桌面版「检查更新」：未带 ?remote=1 且本地有 data/app/windows.json 时优先返回本地缓存，否则拉取公开更新源
+      if (p === "/api/app/windows") {
+        const forceRemote = url.searchParams.get("remote") === "1";
+        const f = join(DATA, "app", "windows.json");
+        const feedUrl = (process.env.OWNWARD_WINDOWS_UPDATE_URL || DEFAULT_WINDOWS_FEED_URL).trim() || DEFAULT_WINDOWS_FEED_URL;
+        if (!forceRemote && existsSync(f)) {
+          try {
+            const parsed = parseWindowsReleaseMeta(JSON.parse(readFileSync(f, "utf8")), feedUrl);
+            if (parsed) return new Response(JSON.stringify(parsed), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
+          } catch { /* fall through to remote */ }
+        }
+        try {
+          const upstream = await fetch(feedUrl, { headers: { "Accept": "application/json" }, signal: AbortSignal.timeout(8_000) });
+          if (!upstream.ok) return json({ ok: false, msg: `更新源返回异常（HTTP ${upstream.status}）` }, 502);
+          const parsed = parseWindowsReleaseMeta(await upstream.json(), feedUrl);
+          if (!parsed) return json({ ok: false, msg: "更新源元数据格式无效或下载地址未通过校验" }, 502);
+          return new Response(JSON.stringify(parsed), { headers: { "Content-Type": "application/json", "Cache-Control": "no-cache" } });
+        } catch (err) {
+          return json({ ok: false, msg: `无法连接更新源：${(err as Error)?.message || String(err)}` }, 502);
+        }
+      }
       if ((req.method === "GET" || req.method === "HEAD") && p === "/app/ownward.apk") {
         const f = join(DATA, "app", "ownward.apk");
         if (!existsSync(f)) return new Response("not found", { status: 404 });
@@ -1115,21 +1240,35 @@ location.replace(next.href);
         onChanged: () => broadcastInbox("report-drafts"),
       });
       if (reportDraftsResponse) return reportDraftsResponse;
+      const peerIp = server.requestIP(req)?.address || "";
+      const localFilesResponse = await routeLocalFiles(req, url, {
+        isLocal,
+        tokenAuthed,
+        expectedHost: effectiveRequestHost(req, isLoopbackIp(peerIp)),
+        ownsBrowserSession,
+        hasBrowserSessionCookie: (r) => Boolean(browserSessionCookie(r)),
+        issuedHumanDenial,
+      });
+      if (localFilesResponse) return localFilesResponse;
       const isSandboxedOrigin = (r: Request) => r.headers.get("origin") === "null" || r.headers.get("sec-fetch-site") === "cross-site";
       if (req.method === "GET" && p === "/api/shares") {
         if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
-        const { listAdminShares } = await import("./share.ts");
-        const inc = url.searchParams.get("includeExpired") || url.searchParams.get("all");
-        const includeExpired = inc === "1" || inc === "true";
-        const { shares, counts } = listAdminShares({
-          q: url.searchParams.get("q") || undefined,
-          visibility: url.searchParams.get("visibility") || undefined,
-          includeExpired,
-        });
-        return new Response(JSON.stringify({ ok: true, shares, counts }), {
-          status: 200,
-          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-        });
+        try {
+          const { listAdminShares } = await import("./share.ts");
+          const inc = url.searchParams.get("includeExpired") || url.searchParams.get("all");
+          const includeExpired = inc === "1" || inc === "true";
+          const { shares, counts } = listAdminShares({
+            q: url.searchParams.get("q") || undefined,
+            visibility: url.searchParams.get("visibility") || undefined,
+            includeExpired,
+          });
+          return new Response(JSON.stringify({ ok: true, shares, counts }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        } catch (err) {
+          return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
+        }
       }
       if (req.method === "POST" && p === "/api/shares/batch-delete") {
         if (isSandboxedOrigin(req)) return json({ ok: false, msg: "禁止沙箱或跨站访问" }, 403);
@@ -1142,18 +1281,22 @@ location.replace(next.href);
         }
         const ids = body.ids.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
         if (!ids.length) return json({ ok: false, msg: "缺少有效的分享 ID" }, 400);
-        const { deleteShares } = await import("./share.ts");
-        const res = deleteShares(ids);
-        return new Response(JSON.stringify({
-          ok: true,
-          deletedIds: res.deletedIds,
-          notFoundIds: res.notFoundIds,
-          freedBytes: res.freedBytes,
-          msg: res.deletedIds.length ? `已删除 ${res.deletedIds.length} 份分享` : "未找到可删除的分享",
-        }), {
-          status: 200,
-          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-        });
+        try {
+          const { deleteShares } = await import("./share.ts");
+          const res = deleteShares(ids);
+          return new Response(JSON.stringify({
+            ok: true,
+            deletedIds: res.deletedIds,
+            notFoundIds: res.notFoundIds,
+            freedBytes: res.freedBytes,
+            msg: res.deletedIds.length ? `已删除 ${res.deletedIds.length} 份分享` : "未找到可删除的分享",
+          }), {
+            status: 200,
+            headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+          });
+        } catch (err) {
+          return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
+        }
       }
       const shareActionM = req.method === "POST" ? p.match(/^\/api\/shares\/([A-Za-z0-9_-]{20,64})\/(rollback|content)$/) : null;
       if (shareActionM) {
@@ -1220,9 +1363,13 @@ location.replace(next.href);
             headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
           });
         }
-        const { deleteShare } = await import("./share.ts");
-        const ok = deleteShare(id);
-        return json(ok ? { ok: true, msg: "分享已删除" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
+        try {
+          const { deleteShare } = await import("./share.ts");
+          const ok = deleteShare(id);
+          return json(ok ? { ok: true, msg: "分享已删除" } : { ok: false, msg: "分享不存在" }, ok ? 200 : 404);
+        } catch (err) {
+          return json({ ok: false, msg: err instanceof Error ? err.message : String(err) }, 500);
+        }
       }
       if (req.method === "GET" && p === "/api/git-hygiene") {
         const { scanGitHygiene } = await import("./git-hygiene.ts");

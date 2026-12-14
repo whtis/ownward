@@ -1,15 +1,13 @@
 // ApprovalService：审批唯一的入口。Runner 的 approval-requested 一到（consume 钩子 → onRequested）就按
 // 档位 → 策略 → 规则判（decision.ts judge）：能自动答的当场 respondApproval 并记一条 decided Decision，
 // 不进 pending、不弹任何东西；只有真要问人的才写一条 pending Decision，才触发横幅 / 飞书卡 / SSE。
-// 人工作答（网页 / 飞书 / 移动端 / 旧 /api/dev/decision）一律走 decide：幂等，已收敛的再答 409。
+// 人工作答（网页 / 飞书 / 移动端）一律走 decide：幂等，已收敛的再答 409。
 // 60s sweep 只是同一条链的兜底（daemon 重启补漏、6 小时超时、轮次结束 / 别处答过的对账），不是第二套判断。
 //
 // 依赖方向：Kernel 层；Provider 不得反向依赖它。notify / 飞书卡 / Action 只在真实数据根（DATA）上触发，
 // 测试用临时数据根时整条可见性链静默（同 approval-sweep 以前的做法：它们本来就写 DATA）。
-import { readFileSync } from "fs";
-import { join } from "path";
 import { DATA, cfg, log } from "../../util.ts";
-import { auditKey, logDecision, matchRule, rememberLimit, rememberRules, rulesFileFor, type RememberChoice } from "../../approval.ts";
+import { auditKey, logDecision, matchRule, rememberLimit, rememberRules, rulesFileFor } from "../../approval.ts";
 import type { SessionRecord } from "../../sessions/repository.ts";
 import type { SessionService } from "../sessions/contracts.ts";
 import {
@@ -181,8 +179,6 @@ export class ApprovalService {
     const sessionOf = (id: string): SessionRecord | null => { try { return repo.getById(id); } catch { return null; } };
     const payloadOf = (p: PendingApproval): unknown => { try { const raw = eventJournal.readPayload(p.event as any); return raw ? JSON.parse(raw) : null; } catch { return null; } };
 
-    // 升级前旧 sweep 已经为它们发过横幅 / 飞书卡（approval-sweep.json 记着）：判成 pending 也不再发第二次
-    const notifiedBefore = this.dataRoot === DATA ? legacyNotifiedKeys(this.dataRoot) : new Set<string>();
     for (const p of pending) {
       const s = sessionOf(p.sessionId);
       if (!s) continue;
@@ -192,7 +188,7 @@ export class ApprovalService {
       try {
         // 停机超过 6 小时再起来：首见就已超时——直接兜底拒绝收敛，不先发卡再在 60s 后超时（评审第 6 条）
         if (!d && p.stale) await this.expire(this.baseDecision(p, payloadOf(p), s, id), "timeout");
-        else if (!d) await this.intake(p, payloadOf(p), s, notifiedBefore.has(`${p.sessionId}:${p.requestId}`), id);
+        else if (!d) await this.intake(p, payloadOf(p), s, id);
         else if (d.state === "pending" && approvalModeOf(s) === "all-access" && d.kind !== "question") { if (await this.autoAnswer(d, "all-access", payloadOf(p)) === "gone") this.markGone(d); }
         else if (d.state === "pending" && sweep && p.stale) await this.expire(d, "timeout");
       } catch (e) { log(`approval [${id}]: ${errName(e)}`); }
@@ -211,7 +207,6 @@ export class ApprovalService {
         this.commit({ ...d, state: "decided", outcome: { by: "human", choice, at, note: "answered-outside" } });
       }
     }
-    if (sweep && this.dataRoot === DATA) this.settleLegacyActions(pending);
     // 压实保留 journal 里仍在等的请求的 Decision：删掉了，下一轮它会被当成首见重新 intake、再发一次卡（评审第 6 条）
     if (sweep) { try { this.store.compact(this.now(), new Set(pending.map((p) => `${p.sessionId}\0${p.requestId}`))); } catch (e) { log(`decisions compact: ${errName(e)}`); } }
   }
@@ -230,7 +225,7 @@ export class ApprovalService {
   }
 
   /** 首见：判一次。能自动答 → 答 + decided；答不了（Runner 那边已经不在等）就什么也不记；其余 → pending + 可见性 */
-  private async intake(p: PendingApproval, payload: unknown, s: SessionRecord, alreadyNotified = false, id?: string): Promise<void> {
+  private async intake(p: PendingApproval, payload: unknown, s: SessionRecord, id?: string): Promise<void> {
     const { kind, subject, input } = subjectFromPayload(payload), taskId = taskIdOf(s), mode = approvalModeOf(s);
     const base0 = this.baseDecision(p, payload, s, id);
     let verdict = null;
@@ -249,7 +244,6 @@ export class ApprovalService {
     }
     this.commit(base);
     this.startPrecheck(base);
-    if (alreadyNotified) return;
     if (this.deps.onPending) this.deps.onPending(base); else if (this.dataRoot === DATA) defaultOnPending(base);
     void this.notifyPhone(base, false);
   }
@@ -335,25 +329,6 @@ export class ApprovalService {
       if (this.dataRoot === DATA) void import("../../actions.ts").then((m) => m.resolveActionExact(`perm:${d.id}`, v.choice === "allow" ? "approved" : v.choice === "answer" ? "answered" : "denied")).catch(() => {});
       return decided;
     } finally { this.inflight.delete(id); }
-  }
-
-  /** 旧形状（/api/dev/decision、飞书卡）：{allow, message, remember} + taskId/requestId。
-   *  Runner 会话：换算成 decide；没有 Decision 先跑一轮判定链（可能就此被策略答掉 → 409 如实告知）。
-   *  legacy 会话（mode=off）没有 Decision，原样交给 legacy 引擎——它自己有审批状态机和审计。 */
-  async decideLegacy(taskOrSessionId: string, requestId: string, body: { allow: boolean; message?: string; remember?: RememberChoice | null }, via: DecisionVia): Promise<Decision | null> {
-    const repo = await this.repo();
-    let s: SessionRecord | null = null; try { s = repo.getByTaskId(taskOrSessionId) ?? repo.getById(taskOrSessionId); } catch { s = null; }
-    const { effectiveSessionMode } = await import("../../session-service.ts");
-    if (!s || effectiveSessionMode(taskOrSessionId, this.dataRoot) !== "runner") {
-      await (await this.sessions(taskOrSessionId)).respondApproval(taskOrSessionId, requestId, { allow: body.allow, ...(body.message ? { message: body.message } : {}), remember: body.remember ?? null });
-      return null;
-    }
-    const find = () => this.store.byRequestId(s!.id, requestId) ?? this.store.get(decisionId(taskIdOf(s!), requestId));
-    let d = find();
-    if (!d) { await this.onRequested(); d = find(); }
-    if (!d) throw new DecisionError("DECISION_NOT_FOUND", "审批请求不存在或已经处理", 404);
-    const choice = d.kind === "question" ? (body.allow ? "allow" : body.message ? "answer" : "deny") : body.allow ? "allow" : "deny";
-    return this.decide(d.id, { choice, ...(body.message ? { answer: body.message } : {}), remember: body.remember ?? null }, via);
   }
 
   // ---------------- 档位 ----------------
@@ -571,42 +546,6 @@ export class ApprovalService {
     try { await this.remindStale(); } catch (e) { log(`approval remind: ${errName(e)}`); }
     for (const d of this.store.list()) this.startPrecheck(d);
   }
-
-  /** 升级前旧代码开过的 `perm:` Action：对应的审批收敛了就一并收掉（approval-sweep.json 里记着开过哪些） */
-  private settleLegacyActions(pending: PendingApproval[]): void {
-    void (async () => {
-      const { existsSync, renameSync, writeFileSync } = await import("fs");
-      const file = join(this.dataRoot, "kernel", "approval-sweep.json");
-      if (!existsSync(file)) return;
-      let state: { notified?: Record<string, { taskId: string }> } = {};
-      try { state = JSON.parse(readFileSync(file, "utf8")); } catch { return; }
-      const notified = state.notified ?? {};
-      if (!Object.keys(notified).length) return;
-      const live = new Set(pending.map((p) => `${p.sessionId}:${p.requestId}`)), { resolveActionExact } = await import("../../actions.ts");
-      const knownSessions = new Set([...pending.map((p) => p.sessionId), ...this.store.list().map((d) => d.sessionId)]);
-      let dirty = false;
-      for (const [key, entry] of Object.entries(notified)) {
-        const { sessionId, requestId } = splitLegacyKey(key, knownSessions);
-        const d = this.store.byRequestId(sessionId, requestId);
-        if (live.has(key) && (!d || d.state === "pending")) continue;
-        resolveActionExact(`perm:${entry.taskId}:${requestId}`, d?.outcome?.choice === "allow" ? "approved" : d?.state === "expired" ? "timeout" : "answered");
-        delete notified[key]; dirty = true;
-      }
-      if (dirty) { const tmp = `${file}.${process.pid}.tmp`; writeFileSync(tmp, JSON.stringify({ notified }, null, 2), { mode: 0o600 }); renameSync(tmp, file); }
-    })().catch((e) => log(`approval legacy actions: ${errName(e)}`));
-  }
-}
-
-function legacyNotifiedKeys(dataRoot: string): Set<string> {
-  try { const raw = JSON.parse(readFileSync(join(dataRoot, "kernel", "approval-sweep.json"), "utf8")); return new Set(Object.keys(raw?.notified ?? {})); } catch { return new Set(); }
-}
-
-/** 旧 approval-sweep.json 的键是 `${sessionId}:${requestId}` 拼起来的（旧代码写的，格式改不了）。requestId 自己可能带冒号，
- *  按最后一个冒号切会切错（评审第 14 条）：优先取前缀是已知会话 id 的那种切法，都不是就按第一个冒号（会话 id 不含冒号） */
-export function splitLegacyKey(key: string, knownSessions: ReadonlySet<string>): { sessionId: string; requestId: string } {
-  for (let i = key.indexOf(":"); i >= 0; i = key.indexOf(":", i + 1)) if (knownSessions.has(key.slice(0, i))) return { sessionId: key.slice(0, i), requestId: key.slice(i + 1) };
-  const i = key.indexOf(":");
-  return i < 0 ? { sessionId: key, requestId: "" } : { sessionId: key.slice(0, i), requestId: key.slice(i + 1) };
 }
 
 /** 解析一条待审批/拍板 Decision 的精确站内跳转目标：
@@ -696,7 +635,7 @@ function defaultOnPending(d: Decision): void {
 const larkPhone: PhoneNotifier = {
   async send(d, { reminder }) {
     const [m, target] = await Promise.all([import("../../lark-cards.ts"), resolveDecisionNotifyTarget(d, DATA)]);
-    const opts = { reminder, ...(target.itemId !== d.taskId ? { itemId: target.itemId } : {}) };
+    const opts = { reminder, decisionId: d.id, ...(target.itemId !== d.taskId ? { itemId: target.itemId } : {}) };
     if (d.kind === "signoff") return m.sendSignoffCard(d.taskId, d.subject.brief, d.subject.question ?? "", (d.subject.options ?? []).map((o) => o.label), opts);
     if (d.kind === "question") return m.sendQuestionCard(d.taskId, d.requestId, d.subject.question || d.subject.brief, (d.subject.options ?? []).map((o) => o.label), opts);
     return m.sendPermCard(d.taskId, d.requestId, d.subject.brief, d.policy?.verdict === "ask" ? d.policy.why : undefined, opts);

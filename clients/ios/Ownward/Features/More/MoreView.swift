@@ -29,7 +29,7 @@ struct MoreView: View {
                 moreRow(
                     icon: "books.vertical",
                     title: tr("资料库", "Library"),
-                    sub: tr("浏览 Vault 笔记与管理 HTML 分享", "Browse Vault notes & manage HTML shares")
+                    sub: tr("浏览笔记、管理分享与传输文件", "Browse notes, manage shares & transfer files")
                 ) { openRoute(.notes) }
 
                 moreRow(

@@ -10,7 +10,6 @@ import {
   runReleaseTrainForRepo,
   supportsBatchTrain,
   trainLabelForRepo,
-  type ReleaseQueueItem,
   type TrainExecOps,
 } from "./release-train.ts";
 import {
@@ -163,9 +162,9 @@ describe("Batch Merge Train（持久化合车队列、冲突隔离与二分容�
     git(env.prod, "git checkout master");
 
     const qDirect = env.mkItem("dlv-direct", "feat/direct-conflict");
-    const qGood1 = env.mkItem("dlv-good1", "feat/good-1");
+    env.mkItem("dlv-good1", "feat/good-1");
     const qSibling = env.mkItem("dlv-sibling", "feat/sibling-conflict");
-    const qGood2 = env.mkItem("dlv-good2", "feat/good-2");
+    env.mkItem("dlv-good2", "feat/good-2");
 
     let verifyCalls = 0;
     const ops: TrainExecOps = {
@@ -641,7 +640,7 @@ exec "${process.execPath}" "$@"
     git(env.prod, "git add web/public/i18n-en.js && git commit -m 'master i18n advance'");
 
     const q1 = env.mkItem("dlv-i18n-1", "feat/i18n-remote");
-    const q2 = env.mkItem("dlv-i18n-2", "feat/i18n-library");
+    env.mkItem("dlv-i18n-2", "feat/i18n-library");
     const q3 = env.mkItem("dlv-i18n-3", "feat/i18n-samekey");
 
     let verifyCalls = 0;

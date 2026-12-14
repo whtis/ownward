@@ -1,15 +1,8 @@
 // 设置 → 审批 冒烟（happy-dom）：四道门 / 策略四个真开关（config.approval，改了进草稿并走 /api/settings/validate）/ 已记住的授权表（范围徽标、批于链到那件事、旧规则标出来）/
 // 「导出旧规则并清空」先页内确认、确认后先下载再 POST /api/approvals/revoke-many 只带旧规则 id；「全部撤销」取消就不打。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=approvals" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; method: string; body: any }[] = [];
-let h: any, render: any, act: any;
 const NOW = Date.now();
 const RULES = [
   { id: "old-1", scope: "global", kind: "bash", pattern: "git status", createdAt: new Date(NOW - 86400_000 * 9).toISOString(), hits: 3 },
@@ -28,43 +21,29 @@ const SCHEMA = { version: 2, nodes: {
     defaults: { type: "object", tier: "public", default: { permission: "" }, children: { permission: leaf("string", "") } },
   } },
 } };
-const reply = (url: string): unknown => {
-  if (url === "/api/settings/schema") return SCHEMA;
-  if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "dg", effective: { approval: APPROVAL, dispatch: { defaults: { permission: "" } } }, override: {}, provenance: {} };
-  if (url === "/api/settings/operations/current") return { operation: null };
-  if (url === "/api/settings/validate") return { valid: true, issues: [], redactedDiff: [], risk: { level: "low", confirmations: [] } };
-  if (url === "/api/approvals") return RULES;
-  if (url === "/api/decisions") return [];
-  if (url === "/api/approvals/revoke-many") return { ok: true, msg: "已撤销 2 条", revoked: 2, backup: "/tmp/x.json" };
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const u = String(url).split("?")[0]!;
-    calls.push({ url: u, method: init?.method || "GET", body: init?.body ? JSON.parse(String(init.body)) : null });
-    return new Response(JSON.stringify(reply(u)), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, click, until, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=settings&item=approvals",
+  routes: {
+    "/api/settings/schema": SCHEMA,
+    "/api/settings/effective": { schemaVersion: 2, sourceDigest: "dg", effective: { approval: APPROVAL, dispatch: { defaults: { permission: "" } } }, override: {}, provenance: {} },
+    "/api/settings/operations/current": { operation: null },
+    "/api/settings/validate": { valid: true, issues: [], redactedDiff: [], risk: { level: "low", confirmations: [] } },
+    "/api/approvals": RULES,
+    "/api/decisions": [],
+    "/api/approvals/revoke-many": { ok: true, msg: "已撤销 2 条", revoked: 2, backup: "/tmp/x.json" },
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const posts = (u: string) => calls.filter((c) => c.method === "POST" && c.url === u);
-const click = async (el: Element | null | undefined) => { expect(el).toBeTruthy(); await act(async () => { (el as HTMLElement).click(); await sleep(20); }); };
+const posts = (u: string) => calls.filter((c) => c.method === "POST" && c.path === u);
 async function mountApprovals() {
   const { loadControl, discardDraft } = await import("./control-store.ts");
   discardDraft();
   await loadControl(true);
   const { ApprovalsSection } = await import("./ApprovalsSection.tsx");
   const { ConfirmHost } = await import("./Confirm.tsx");
-  const root = document.createElement("div"); document.body.appendChild(root);
-  await act(() => render(h("div", {}, h(ApprovalsSection, {}), h(ConfirmHost, {})), root));
-  await act(async () => { await sleep(30); });
+  const root = await mount(h("div", {}, h(ApprovalsSection, {}), h(ConfirmHost, {})));
+  await until(() => root.querySelectorAll(".nx-set-rules tbody tr").length === 3);
   return root;
 }
 const confirmBox = (root: Element) => root.querySelector(".nx-set-confirm");
@@ -123,7 +102,7 @@ test("导出旧规则（2 条）并清空：先页内确认，不确认不打；
   await click(confirmOk(root));
   expect(downloads).toEqual([{ name: expect.stringContaining("approval-rules-legacy-"), rules: ["old-1", "old-2"] }]);
   expect(posts("/api/approvals/revoke-many").map((c) => c.body)).toEqual([{ ids: ["old-1", "old-2"] }]);
-  expect(calls.filter((c) => c.url === "/api/approvals" && c.method === "GET").length).toBeGreaterThanOrEqual(1);   // 撤完重拉
+  expect(calls.filter((c) => c.path === "/api/approvals" && c.method === "GET").length).toBeGreaterThanOrEqual(1);   // 撤完重拉
   render(null, root);
 });
 

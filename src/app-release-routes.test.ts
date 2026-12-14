@@ -321,7 +321,7 @@ describe("macOS 桌面端更新分发链路（工作流 + Pages 元数据 + 服�
 
   test("pages.yml 监听 macos-release 完成事件，按 build 择优生成 site/macos.json 并兼容无 macos.json 的旧版 Release", () => {
     const pagesYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
-    expect(pagesYml).toContain('workflows: ["android-release", "macos-release"]');
+    expect(pagesYml).toContain('workflows: ["android-release", "macos-release", "windows-release"]');
 
     const pyMatch = pagesYml.match(/python3 - <<'MACOS_PY'\n([\s\S]*?)\n\s*MACOS_PY/);
     expect(pyMatch).not.toBeNull();
@@ -511,6 +511,179 @@ else:
         build: 202612031,
         notes: "远端桌面版说明",
       });
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Windows 桌面端更新分发链路（工作流 + Pages 元数据 + 服务端 /api/app/windows）", () => {
+  test("windows-release.yml 生成 windows.json 含 zip 自更新字段并在默认 tag 说明时回退提取 CHANGELOG.md", () => {
+    const yml = readFileSync(join(REPO_ROOT, ".github", "workflows", "windows-release.yml"), "utf8");
+    const pyMatch = yml.match(/python - "\$NAME" "\$BUILD" "\$ARCH" "\$NOTES" "\$SETUP_SHA" "\$ZIP_SHA" "\$ZIP_SIZE" > dist\/windows\.json <<'WINDOWS_META_PY'\n([\s\S]*?)\n\s*WINDOWS_META_PY/);
+    expect(pyMatch).not.toBeNull();
+    const pyScript = pyMatch![1]
+      .split("\n")
+      .map((line) => line.replace(/^ {10}/, ""))
+      .join("\n");
+
+    const work = mkdtempSync(join(tmpdir(), "ownward-win-rel-yml-"));
+    try {
+      writeFileSync(
+        join(work, "CHANGELOG.md"),
+        "# Changelog\n\n## [4.9.0] — 2026-12-14\n\n- 新增 Windows 原生桌面客户端与静默自更新\n",
+      );
+      const sha = "1".repeat(64);
+      const zipSha = "2".repeat(64);
+      const proc = Bun.spawnSync(["python3", "-c", pyScript, "4.9.0", "202612141", "x64", "Ownward 4.9.0", sha, zipSha, "46137344"], { cwd: work });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
+        ok: true,
+        versionName: "4.9.0",
+        build: 202612141,
+        arch: "x64",
+        minWindows: "10.0.19041",
+        notes: "- 新增 Windows 原生桌面客户端与静默自更新",
+        sha256: sha,
+        updateSha256: zipSha,
+        updateSizeBytes: 46137344,
+      });
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test("pages.yml 生成 site/windows.json，且 parseWindowsReleaseMeta 与 /api/app/windows 严格校验下载源", async () => {
+    const pagesYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "pages.yml"), "utf8");
+    const pyMatch = pagesYml.match(/python3 - <<'WINDOWS_PY'\n([\s\S]*?)\n\s*WINDOWS_PY/);
+    expect(pyMatch).not.toBeNull();
+    const pyScript = pyMatch![1]
+      .split("\n")
+      .map((line) => line.replace(/^ {10}/, ""))
+      .join("\n");
+
+    const work = mkdtempSync(join(tmpdir(), "ownward-pages-windows-"));
+    try {
+      const binDir = join(work, "bin");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(join(work, "site"), { recursive: true });
+      const setupSha = "a".repeat(64);
+      const zipSha = "b".repeat(64);
+      const fakeGh = join(binDir, "gh");
+      writeFileSync(
+        fakeGh,
+        `#!/usr/bin/env python3
+import json, sys
+url = sys.argv[2] if len(sys.argv) > 2 else ""
+if url == "repos/whtis/ownward/releases?per_page=50":
+  print(json.dumps([
+    {
+      "draft": False, "prerelease": False, "tag_name": "v4.9.0", "published_at": "2026-12-14T08:00:00Z",
+      "html_url": "https://github.com/whtis/ownward/releases/tag/v4.9.0",
+      "body": "Windows release body",
+      "assets": [
+        {"name": "Ownward-macOS-arm64.dmg", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-macOS-arm64.dmg"},
+        {"name": "Ownward-Windows-x64-Setup.exe", "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64-Setup.exe"},
+        {"name": "Ownward-Windows-x64.zip", "size": 46137344, "browser_download_url": "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64.zip"},
+        {"name": "windows.json", "url": "https://api.github.com/assets/windows-meta"}
+      ]
+    }
+  ]))
+elif url == "https://api.github.com/assets/windows-meta":
+  print(json.dumps({"ok": True, "versionName": "4.9.0", "build": 202612141, "arch": "x64", "minWindows": "10.0.19041", "notes": "Windows 桌面版首发", "sha256": "${setupSha}", "updateSha256": "${zipSha}", "updateSizeBytes": 46137344}))
+else:
+  sys.exit(2)
+`,
+      );
+      chmodSync(fakeGh, 0o755);
+      const proc = Bun.spawnSync(["python3", "-c", pyScript], {
+        cwd: work,
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+      });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      expect(JSON.parse(readFileSync(join(work, "site", "windows.json"), "utf8"))).toEqual({
+        ok: true,
+        versionName: "4.9.0",
+        build: 202612141,
+        arch: "x64",
+        minWindows: "10.0.19041",
+        notes: "Windows 桌面版首发",
+        downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64-Setup.exe",
+        updateUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64.zip",
+        updateSha256: zipSha,
+        updateSizeBytes: 46137344,
+        publishedAt: "2026-12-14T08:00:00Z",
+        releaseUrl: "https://github.com/whtis/ownward/releases/tag/v4.9.0",
+        sha256: setupSha,
+      });
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+
+    const { parseWindowsReleaseMeta } = await import("./server.ts");
+    expect(parseWindowsReleaseMeta({
+      ok: true,
+      versionName: "4.9.0",
+      build: 202612141,
+      downloadUrl: "https://evil.example.com/Ownward-Setup.exe",
+    })).toBeNull();
+    expect(parseWindowsReleaseMeta({
+      ok: true,
+      versionName: "4.9.0",
+      build: 202612141,
+      downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64-Setup.exe",
+      updateUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64.zip",
+      updateSha256: "ABCDEF",
+      sha256: "123456",
+    })).toMatchObject({
+      ok: true,
+      arch: "x64",
+      minWindows: "10.0.19041",
+      sha256: "123456",
+      updateSha256: "abcdef",
+    });
+
+    const dataRoot = mkdtempSync(join(tmpdir(), "ownward-win-route-"));
+    try {
+      const script = `
+        const feed = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          fetch(req) {
+            if (new URL(req.url).pathname === "/windows.json") {
+              return Response.json({
+                ok: true,
+                versionName: "4.9.0",
+                build: 202612141,
+                notes: "Windows 更新源测试",
+                downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.9.0/Ownward-Windows-x64-Setup.exe",
+                sha256: "${"c".repeat(64)}",
+              });
+            }
+            return new Response("not found", { status: 404 });
+          },
+        });
+        process.env.OWNWARD_WINDOWS_UPDATE_URL = "http://127.0.0.1:" + feed.port + "/windows.json";
+        const { cfg } = await import(${JSON.stringify(join(REPO_ROOT, "src", "util.ts"))});
+        cfg.verticals = { ...(cfg.verticals || {}), dev: { enabled: false }, strategy: { enabled: false }, externalPaths: [] };
+        const { startServer } = await import(${JSON.stringify(join(REPO_ROOT, "src", "server.ts"))});
+        const server = startServer({ port: 0 });
+        try {
+          const res = await fetch("http://127.0.0.1:" + server.port + "/api/app/windows?remote=1");
+          console.log(JSON.stringify({ status: res.status, cache: res.headers.get("cache-control"), body: await res.json() }));
+        } finally {
+          server.stop(true);
+          feed.stop(true);
+        }
+        process.exit(0);
+      `;
+      const dirs = prepareRoot(dataRoot);
+      const proc = Bun.spawnSync([process.execPath, "-e", script], { cwd: REPO_ROOT, env: isolatedEnv(dirs) });
+      expect(proc.exitCode, proc.stderr.toString()).toBe(0);
+      const out = JSON.parse(proc.stdout.toString().trim().split("\n").pop() ?? "");
+      expect(out.status).toBe(200);
+      expect(out.cache).toBe("no-cache");
+      expect(out.body).toMatchObject({ ok: true, versionName: "4.9.0", build: 202612141, arch: "x64", notes: "Windows 更新源测试" });
     } finally {
       rmSync(dataRoot, { recursive: true, force: true });
     }

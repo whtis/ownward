@@ -2,14 +2,13 @@
 // 1. bot 长连接（event consume）：只覆盖 bot 所在会话，实时
 // 2. user 身份轮询（messages-search 时间窗）：覆盖你所有私聊 + 未静音群聊，兜住 bot 看不到的部分
 // 两条腿按 message_id 去重；群消息只收未静音会话（拿不到静音列表时降级为只收 p2p）。
-import { LarkDailyMsg } from "../lark-digest.ts";
 import { parseLarkTs, previewText } from "../lark-state.ts";
 import { OwnwardEvent } from "../spool.ts";
 import { cfg, DATA, fmt, log, run } from "../util.ts";
 import { openAction } from "../actions.ts";
 import type { ConnectorContext, ConnectorEvent } from "../kernel/connectors/contracts.ts";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
-import { fsyncSync } from "../fs-durable.ts";
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { fsyncSync, writeFileAtomic } from "../fs-durable.ts";
 import { createHash } from "crypto";
 import { basename, dirname, join } from "path";
 import { connectorConfig } from "../connector-config.ts";
@@ -131,13 +130,13 @@ export class LarkIngressStore{
   private scrubLegacyRaw(){this.ensureDir();let changed=false;try{for(const file of readdirSync(this.dir).filter(value=>value.endsWith(".json"))){const path=join(this.dir,file);try{const value=JSON.parse(readFileSync(path,"utf8")),safe={...value,payload:durableIngressPayload(value.payload)},raw=JSON.stringify(safe)+"\n";if(raw===readFileSync(path,"utf8"))continue;const temp=`${path}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,raw,{mode:0o600});const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,path);chmodSync(path,0o600);changed=true;}catch{}}if(changed){const fd=openSync(this.dir,"r");try{fsyncSync(fd);}finally{closeSync(fd);}}}catch{}}
   private inventory(){if(this.usage)return this.usage;this.ensureDir();const files:string[]=[];try{files.push(...readdirSync(this.dir).filter(f=>f.endsWith(".json")));}catch{}files.sort((a,b)=>{const aa=Number(a.match(/^(\d+)-/)?.[1]||0),bb=Number(b.match(/^(\d+)-/)?.[1]||0);return aa-bb||a.localeCompare(b);});const sizes=new Map<string,number>(),byHash=new Map<string,string>();let bytes=0;for(const file of files)try{const size=statSync(join(this.dir,file)).size;sizes.set(file,size);bytes+=size;const hash=file.match(/(?:^|-)([a-f0-9]{64})\.json$/)?.[1];if(hash)byHash.set(hash,file);}catch{}return this.usage={files,sizes,byHash,bytes};}
   private nextSeq(){this.ensureDir();const path=join(this.dir,"next-seq"),usage=this.inventory();let seq=Math.max(1,...usage.files.map(file=>Number(file.match(/^(\d+)-/)?.[1]||0)+1));try{seq=Math.max(seq,Number.parseInt(readFileSync(path,"utf8"),10)||1);}catch{}const temp=`${path}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,String(seq+1)+"\n",{mode:0o600});const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,path);return seq;}
-  stage(key:string,payload:Record<string,unknown>):string{const event=larkConnectorEvent(key,payload),hash=createHash("sha256").update(event.id).digest("hex"),usage=this.inventory(),existing=usage.byHash.get(hash),token=typeof payload.token==="string"&&payload.token!=="[REDACTED]"?payload.token:"";if(existing){const path=join(this.dir,existing);if(token)this.ephemeralTokens.set(path,token);return path;}const storedAt=(this.deps.now?.()??new Date()).toISOString(),durable=durableIngressPayload(payload) as Record<string,unknown>,estimate=JSON.stringify({key,payload:durable,storedAt,seq:Number.MAX_SAFE_INTEGER})+"\n";if(usage.files.length>=this.maxFiles||usage.bytes+Buffer.byteLength(estimate)>this.maxBytes)throw Object.assign(new Error("Lark raw ingress capacity reached"),{code:"LARK_INGRESS_CAPACITY"});const seq=this.nextSeq(),name=`${String(seq).padStart(16,"0")}-${hash}.json`,path=join(this.dir,name),raw=JSON.stringify({key,payload:durable,storedAt,seq})+"\n",temp=`${path}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,raw,{mode:0o600});const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,path);const dfd=openSync(dirname(path),"r");try{fsyncSync(dfd);}finally{closeSync(dfd);}if(token)this.ephemeralTokens.set(path,token);const size=Buffer.byteLength(raw);usage.files.push(name);usage.sizes.set(name,size);usage.byHash.set(hash,name);usage.bytes+=size;return path;}
+  stage(key:string,payload:Record<string,unknown>):string{const event=larkConnectorEvent(key,payload),hash=createHash("sha256").update(event.id).digest("hex"),usage=this.inventory(),existing=usage.byHash.get(hash),token=typeof payload.token==="string"&&payload.token!=="[REDACTED]"?payload.token:"";if(existing){const path=join(this.dir,existing);if(token)this.ephemeralTokens.set(path,token);return path;}const storedAt=(this.deps.now?.()??new Date()).toISOString(),durable=durableIngressPayload(payload) as Record<string,unknown>,estimate=JSON.stringify({key,payload:durable,storedAt,seq:Number.MAX_SAFE_INTEGER})+"\n";if(usage.files.length>=this.maxFiles||usage.bytes+Buffer.byteLength(estimate)>this.maxBytes)throw Object.assign(new Error("Lark raw ingress capacity reached"),{code:"LARK_INGRESS_CAPACITY"});const seq=this.nextSeq(),name=`${String(seq).padStart(16,"0")}-${hash}.json`,path=join(this.dir,name),raw=JSON.stringify({key,payload:durable,storedAt,seq})+"\n";writeFileAtomic(path,raw,{mode:0o600});if(token)this.ephemeralTokens.set(path,token);const size=Buffer.byteLength(raw);usage.files.push(name);usage.sizes.set(name,size);usage.byHash.set(hash,name);usage.bytes+=size;return path;}
   project(item:{path:string;value:RawIngress}):RawIngress{const token=this.ephemeralTokens.get(item.path);return token?{...item.value,payload:{...item.value.payload,token}}:item.value;}
   pending(limit=Number.POSITIVE_INFINITY):Array<{path:string;value:RawIngress}>{const out:Array<{path:string;value:RawIngress}>=[],usage=this.inventory(),now=(this.deps.now?.()??new Date()).getTime();for(const file of usage.files.slice()){if(out.length>=limit)break;const path=join(this.dir,file);if(this.inflight.has(path))continue;try{const value=JSON.parse(readFileSync(path,"utf8"));if(typeof value?.key!=="string"||!value.payload||typeof value.payload!=="object")throw new Error("invalid raw ingress");if(value.nextAttemptAt&&Date.parse(value.nextAttemptAt)>now)continue;out.push({path,value});}catch{try{renameSync(path,`${path}.corrupt.${Date.now()}`);}catch{}this.removeUsage(file);}}return out;}
   claim(path:string){if(this.inflight.has(path))return false;this.inflight.add(path);return true;}
   release(path:string){this.inflight.delete(path);}
   private removeUsage(file:string){const usage=this.inventory(),size=usage.sizes.get(file)||0;usage.files=usage.files.filter(value=>value!==file);usage.sizes.delete(file);usage.bytes=Math.max(0,usage.bytes-size);for(const[hash,name]of usage.byHash)if(name===file)usage.byHash.delete(hash);}
-  private rewrite(path:string,value:RawIngress){const raw=JSON.stringify(value)+"\n",temp=`${path}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,raw,{mode:0o600});const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,path);const dfd=openSync(this.dir,"r");try{fsyncSync(dfd);}finally{closeSync(dfd);}const file=basename(path),usage=this.inventory(),before=usage.sizes.get(file)||0,after=Buffer.byteLength(raw);usage.sizes.set(file,after);usage.bytes=Math.max(0,usage.bytes-before+after);}
+  private rewrite(path:string,value:RawIngress){const raw=JSON.stringify(value)+"\n";writeFileAtomic(path,raw,{mode:0o600});const file=basename(path),usage=this.inventory(),before=usage.sizes.get(file)||0,after=Buffer.byteLength(raw);usage.sizes.set(file,after);usage.bytes=Math.max(0,usage.bytes-before+after);}
   quarantine(path:string,reason:string){const dir=join(dirname(this.dir),"raw-ingress-quarantine");this.ensureDir(dir);this.cleanupQuarantine(dir);const target=join(dir,`${basename(path)}.${reason}.${Date.now()}`);try{renameSync(path,target);for(const fsyncDir of[this.dir,dir]){const dfd=openSync(fsyncDir,"r");try{fsyncSync(dfd);}finally{closeSync(dfd);}}}finally{this.ephemeralTokens.delete(path);this.removeUsage(basename(path));this.release(path);}return target;}
   cleanupQuarantine(dir=join(dirname(this.dir),"raw-ingress-quarantine")){const cutoff=(this.deps.now?.()??new Date()).getTime()-(this.deps.quarantineTtlMs??30*24*60*60_000);try{for(const file of readdirSync(dir)){const path=join(dir,file);try{if(statSync(path).mtimeMs<cutoff)unlinkSync(path);}catch{}}}catch{}}
   expired(item:{path:string;value:RawIngress}){const card=item.value.key==="card.action.trigger",ttl=card?(this.deps.cardTtlMs??10*60_000):(this.deps.ttlMs??7*24*60*60_000);if((this.deps.now?.()??new Date()).getTime()-Date.parse(item.value.storedAt)<=ttl)return false;this.quarantine(item.path,card?"expired-card":"expired");if(card){const id=basename(item.path).match(/([a-f0-9]{64})\.json/)?.[1]||createHash("sha256").update(item.path).digest("hex");(this.deps.onExpiredCard??((eventId:string)=>openAction({id:`lark-ingress-expired:${eventId}`,kind:"decide",source:"lark",title:"飞书卡片操作已过期",reason:"卡片回调超过安全重放窗口，已隔离且未自动执行",ref:{}})))(id);}return true;}
@@ -166,9 +165,10 @@ function midnightMs(d: Date): number {
 
 /**
  * 拉「从昨晚 24:00 到今晚 24:00」这一天跟我有关的消息（私聊全收，群聊按未静音/policy 过滤），
- * 落盘到 lark-digest（默认纳入，飞书 tab 可取消勾选排除）。opts.today=true 时拉「今天 00:00→此刻」用于即时预览。
+ * 用于更新会话预览与私聊待回复行动项。opts.today=true 时拉「今天 00:00→此刻」。
  */
-type DailyPullResult={date:string;count:number;items?:LarkDailyMsg[];p2pLast?:any[];error?:string};
+interface LarkDailyItem { id: string; chat_id: string; chat_type: string; chat_name: string; sender: string; ts: number; text: string }
+type DailyPullResult={date:string;count:number;items?:LarkDailyItem[];p2pLast?:any[];error?:string};
 function dailyPullFailure(today:boolean|undefined,date:string,error:unknown):DailyPullResult{if(!today)throw error;const message=error instanceof Error?error.message:String(error);log(`lark daily preview unavailable: ${message}`);return{date,count:0,items:[],p2pLast:[],error:message};}
 export async function pullDailyLark(opts: { today?: boolean; project?:boolean; config?:Record<string,unknown>; runCommand?:typeof run;deadlineMs?:number } = {}): Promise<DailyPullResult> {
   const now = new Date();
@@ -191,7 +191,7 @@ export async function pullDailyLark(opts: { today?: boolean; project?:boolean; c
   if (parsed.ok === false) return dailyPullFailure(opts.today,date,Object.assign(new Error(`lark daily pull API failed: ${String(parsed.error?.message || parsed.error || "unknown error").slice(0, 150)}`), { code: "LARK_DAILY_API_FAILED" }));
 
   const msgs = parsed.data?.messages || parsed.data?.items || [];
-  const out: LarkDailyMsg[] = [];
+  const out: LarkDailyItem[] = [];
   const p2pLast = new Map<string, any>();  // p2p 会话 → 当天最后一条（含我发的），用于生成/对账回复催办
   const previews: { chat_id: string; text: string; ts: string; sender: string }[] = [];
   for (const m of msgs) {
@@ -210,14 +210,11 @@ export async function pullDailyLark(opts: { today?: boolean; project?:boolean; c
       chat_name: m.chat_partner?.name || m.chat_name || m.sender?.name || "会话",
       sender: m.sender?.name || "", ts: parseLarkTs(m.create_time),
       text: previewText(m.content),
-      // 默认纳入日报（AI 自行判相关性），用户在飞书 tab 取消勾选 = 排除。
-      // 勾选制上线一周实际勾选数恒为 0——人不会每天做这道手工题，改为自动纳入。
-      selected: true,
     });
   }
   const facts={date,items:out,p2pLast:[...p2pLast.entries()],previews};
   if(opts.project!==false)await (await import("../connectors/lark-policy.ts")).projectDailyLarkFacts(facts,myReactionOn);
-  log(`lark daily pull: ${date} 收 ${out.length} 条相关消息（待勾选）`);
+  log(`lark daily pull: ${date} 收 ${out.length} 条相关消息`);
   return { date, count: out.length,...(opts.project===false?facts:{}) };
 }
 

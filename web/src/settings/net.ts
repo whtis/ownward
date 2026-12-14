@@ -24,9 +24,3 @@ export async function raw<T = any>(path: string, init: RequestInit = {}): Promis
 export const rawGet = <T = any>(path: string) => raw<T>(path);
 export const rawPost = <T = any>(path: string, body: unknown) =>
   raw<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
-
-/** 幂等键：同 api.ts mutationId 的退路（非安全上下文没有 randomUUID） */
-export function randomKey(): string {
-  try { if (typeof crypto?.randomUUID === "function") return `${Date.now()}-${crypto.randomUUID()}`; } catch { /* 非安全上下文 */ }
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
-}

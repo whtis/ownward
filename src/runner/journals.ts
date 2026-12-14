@@ -4,7 +4,6 @@ import { basename, dirname, join } from "path";
 import { DurableJsonlJournal, stableJson, withRunnerFileLock, type JournalDiagnostic, type JournalRead, type JournalTailRepair } from "./durable-journal.ts";
 import { RUNNER_MAX_BLOB_BYTES } from "./protocol.ts";
 
-export const RUNNER_JOURNAL_SCHEMA_VERSION = 1 as const;
 export type RunnerCommandKind = "start-run" | "resume-run" | "send-input" | "interrupt" | "approval-response" | "add-dir" | "set-access" | "set-options" | "new-session";
 export interface RunnerCommandRecord {
   schemaVersion: 1; commandId: string; kind: RunnerCommandKind; acceptedAt: string;
@@ -78,23 +77,26 @@ export function runnerBlobPath(root: string, family: "inputs" | "payloads" | "at
   return join(root, "runner", family, `${sha256}.blob`);
 }
 
-/** 读/查重路径解析：payloads 优先查 2-hex 分片路径，不存在时无缝回退旧平铺路径，保持历史数据零迁移可用。 */
-export function resolveRunnerBlobPath(root: string, family: "inputs" | "payloads" | "attachments", sha256: string): string {
-  const preferred = runnerBlobPath(root, family, sha256);
-  if (family !== "payloads" || existsSync(preferred)) return preferred;
-  const legacyFlat = join(root, "runner", "payloads", `${sha256}.blob`);
-  return existsSync(legacyFlat) ? legacyFlat : preferred;
+/** 校验逻辑 payload ref 与 sha256 并定位到 2-hex 分片物理路径。 */
+export function resolveRunnerPayloadBlobPath(root: string, ref: string, sha256: string): string {
+  const m = /^payloads\/([a-f0-9]{64})\.blob$/.exec(ref);
+  if (!m || m[1] !== sha256) throw new Error("payload ref 非法");
+  return runnerBlobPath(root, "payloads", sha256);
 }
 
-/** 返回某个 blob ref 在磁盘上实际存在的所有物理路径（含分片与旧平铺并存时的双路径），供隔离/清理使用。 */
+/** 读取并解析 2-hex 分片 payload JSON（供 usage-stats 与 insights 共用定位，可选启用 SHA-256 严格校验）。 */
+export function readRunnerPayloadJson(root: string, ref: string, sha256: string, opts: { verifySha256?: boolean } = {}): unknown {
+  const content = readFileSync(resolveRunnerPayloadBlobPath(root, ref, sha256), "utf8");
+  if (opts.verifySha256 !== false && hash(content) !== sha256) throw new Error("payload sha256 不符");
+  return JSON.parse(content);
+}
+
+/** 返回某个 blob ref 在磁盘上实际存在的物理路径（供隔离/清理使用）。 */
 export function existingRunnerBlobPaths(root: string, ref: string): string[] {
   const m = /^(inputs|payloads|attachments)\/([a-f0-9]{64})\.blob$/.exec(ref);
   if (!m) return [];
-  const family = m[1] as "inputs" | "payloads" | "attachments", sha256 = m[2]!;
-  const candidates = family === "payloads"
-    ? [runnerBlobPath(root, "payloads", sha256), join(root, "runner", "payloads", `${sha256}.blob`)]
-    : [runnerBlobPath(root, family, sha256)];
-  return candidates.filter((p) => existsSync(p));
+  const file = runnerBlobPath(root, m[1] as "inputs" | "payloads" | "attachments", m[2]!);
+  return existsSync(file) ? [file] : [];
 }
 
 function durableBlob(root: string, family: "inputs" | "payloads", content: string): { ref: string; sha256: string; bytes: number } {
@@ -102,14 +104,14 @@ function durableBlob(root: string, family: "inputs" | "payloads", content: strin
   mkdirSync(runner, { recursive: true, mode: 0o700 }); chmodSync(runner, 0o700);
   mkdirSync(familyDir, { recursive: true, mode: 0o700 }); chmodSync(familyDir, 0o700);
   if (bytes > RUNNER_MAX_BLOB_BYTES) throw new Error("Runner blob 超过大小上限");
-  const existing = resolveRunnerBlobPath(root, family, sha256);
+  const existing = runnerBlobPath(root, family, sha256);
   if (existsSync(existing)) {
     const found = readFileSync(existing, "utf8");
     if (hash(found) !== sha256) throw new Error("Runner blob hash 冲突或文件损坏");
     chmodSync(existing, 0o600);
     return { ref: `${family}/${sha256}.blob`, sha256, bytes };
   }
-  const file = runnerBlobPath(root, family, sha256), dir = dirname(file);
+  const file = existing, dir = dirname(file);
   if (dir !== familyDir) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
   const tmp = join(dir, `.${basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`), data = Buffer.from(content);
   const fd = openSync(tmp, "wx", 0o600);
@@ -126,15 +128,7 @@ function durableBlob(root: string, family: "inputs" | "payloads", content: strin
 function readBlob(root: string, family: "inputs" | "payloads", ref: string, sha256: string, bytes: number): string {
   const match = new RegExp(`^${family}/([a-f0-9]{64})\\.blob$`).exec(ref);
   if (!match || match[1] !== sha256 || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error("Runner blob 引用非法");
-  const target = resolveRunnerBlobPath(root, family, sha256);
-  let content: string;
-  try {
-    content = readFileSync(target, "utf8");
-  } catch (e: any) {
-    // 兼容并发平铺→分片硬链接迁移刚好 unlink(flat) 的极小窗口：重查分片路径一次
-    if (family === "payloads" && e?.code === "ENOENT") content = readFileSync(runnerBlobPath(root, "payloads", sha256), "utf8");
-    else throw e;
-  }
+  const content = readFileSync(runnerBlobPath(root, family, sha256), "utf8");
   if (hash(content) !== sha256 || Buffer.byteLength(content) !== bytes) throw new Error("Runner blob hash/bytes 校验失败");
   return content;
 }
@@ -306,7 +300,9 @@ export function auditRunnerBlobs(dataRoot: string): RunnerBlobAudit {
     const dir = join(runner, family); if (!existsSync(dir)) continue;
     chmodSync(dir, 0o700);
     for (const name of readdirSync(dir)) {
-      if (family === "payloads" && /^[a-f0-9]{2}$/.test(name)) {
+      if (family === "payloads") {
+        if (name.includes(".tmp")) { tempFiles.push(`payloads/${name}`); continue; }
+        if (!/^[a-f0-9]{2}$/.test(name)) continue;
         const sub = join(dir, name);
         let isDir = false;
         try { isDir = statSync(sub).isDirectory(); } catch { continue; }
@@ -388,11 +384,6 @@ function foldEventHistory(events: readonly RunnerEventRecord[], byCommand: Map<s
     } catch (e) { diagnostics.push(crossDiagnostic(index + 1, event.eventId, e)); }
   }
 }
-function validateEventHistory(events: readonly RunnerEventRecord[], commands: readonly RunnerCommandRecord[]): JournalDiagnostic[] {
-  const diagnostics: JournalDiagnostic[] = [];
-  foldEventHistory(events, new Map(commands.map((c) => [c.commandId, c])), new Map<string, EventState>(), diagnostics, 0);
-  return diagnostics;
-}
 /** 增量交叉校验的备忘：只在「两个 journal 都同 inode 且只增长、且上次没有任何诊断」时复用。
  *  上次无诊断意味着已处理前缀里每条 event 都成功查到了 command；command 记录不可变、只追加，
  *  所以新增 command 不可能让已通过的前缀反过来失败。一旦出现诊断就退回全量，fail closed。 */
@@ -407,7 +398,7 @@ export function grewInPlace(before: string, after: string): boolean {
 /** 事件归档：热 journal 只留最近 RETENTION_DAYS 天，更早的**整条命令**移进
  *  `runner/archive/sessions/<sessionId>.jsonl`。一条都不删——旧会话打开时按需回读。
  *
- *  为什么必须整条命令一起搬：validateEventHistory 要求每个 (commandId, runId) 的 sequence
+ *  为什么必须整条命令一起搬：foldEventHistory 要求每个 (commandId, runId) 的 sequence
  *  从 1 连续，只搬走一半会让留下的部分立刻判为损坏。
  *  为什么只搬已终结的命令：还在跑的命令随时会追加新事件，搬走就等于把活跃会话搞坏。
  *  为什么归档时可跳过冗余 delta：对已终结且已有 message-completed 的命令，delta 只是流式打字机分片，

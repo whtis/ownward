@@ -20,7 +20,7 @@ export const SMOKE_PAGES: { label: string; path: string }[] = [{ label: "next", 
   { label: "next-settings-general", path: "/?tab=settings&item=general" },
   { label: "next-settings-labs", path: "/?tab=settings&item=labs" },
   { label: "next-settings-status", path: "/?tab=settings&item=status" },
-  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-insights", path: "/?tab=plugins&item=insights" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/notes" }, { label: "next-library", path: "/library" }, { label: "next-library-shares", path: "/library?tab=shares" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
+  { label: "next-plugins", path: "/?tab=plugins" }, { label: "next-plugins-views", path: "/?tab=plugins&item=views" }, { label: "next-portfolio", path: "/?tab=plugins&item=portfolio" }, { label: "next-insights", path: "/?tab=plugins&item=insights" }, { label: "next-sources", path: "/?tab=plugins&item=sources" }, { label: "next-notes", path: "/notes" }, { label: "next-library", path: "/library" }, { label: "next-library-files", path: "/library?tab=files" }, { label: "next-library-shares", path: "/library?tab=shares" }, { label: "next-roles", path: "/?tab=roles" }, { label: "next-role-management", path: "/?tab=work&item=roles" }];
 
 /** 「一件事」页要一个真实存在的 id：取被测 daemon 看板上的第一张卡（任务 / 线程优先，它们有会话可拉）；看板空着就不测这一页 */
 export async function smokeItemPage(base: string): Promise<{ label: string; path: string } | null> {
@@ -60,19 +60,24 @@ export async function loadPage(base: string, path: string, tab: string, root: st
     "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-component-update",
     "--enable-logging=stderr", "--v=0", `${base}${path}`], { stdout: "ignore", stderr: "pipe" });
   const reader = proc.stderr.getReader(), decoder = new TextDecoder(), began = Date.now();
-  let stderr = "", firstConsole = 0, pending = reader.read();
-  for (;;) {
-    const now = Date.now();
-    if ((firstConsole && now - firstConsole >= settleMs) || now - began >= maxMs) break;
-    const next = await Promise.race([pending, Bun.sleep(250).then(() => null)]);
-    if (next === null) continue;
-    if (next.done) break;
-    stderr += decoder.decode(next.value, { stream: true });
-    if (!firstConsole && /:CONSOLE/.test(stderr)) firstConsole = Date.now();
-    pending = reader.read();
+  let stderr = "", firstConsole = 0;
+  try {
+    let pending = reader.read();
+    for (;;) {
+      const now = Date.now();
+      if ((firstConsole && now - firstConsole >= settleMs) || /net::ERR_/.test(stderr) || now - began >= maxMs) break;
+      const next = await Promise.race([pending, Bun.sleep(250).then(() => null)]);
+      if (next === null) continue;
+      if (next.done) break;
+      stderr += decoder.decode(next.value, { stream: true });
+      if (!firstConsole && /:CONSOLE/.test(stderr)) firstConsole = Date.now();
+      pending = reader.read();
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    proc.kill("SIGKILL");
+    await proc.exited;
   }
-  proc.kill("SIGKILL");
-  await proc.exited;
   const errors = consoleFailures(stderr);
   // 页面压根没加载（daemon 挂了/连不上）时 console 一行都不会有——没有报错不等于通过
   if (!firstConsole && !/net::ERR_/.test(stderr)) errors.unshift(`页面 ${maxMs / 1000}s 内没有产生任何 console 输出，疑似没加载起来`);
@@ -81,18 +86,18 @@ export async function loadPage(base: string, path: string, tab: string, root: st
 }
 
 /** 角色工作区（DESIGN §7）：左侧按状态列事项，中间原生聊天，右侧当前角色事项（默认关、可整列关掉）；不设常驻右会话栏。
- *  过程默认关闭，打开覆盖聊天而不挤宽；工作侧栏任意宽度可收起恢复，<1100 为浮层。
+ *  桌面只挂载外栏，手机只挂载工作区内栏。1040px 时事项栏应停靠，较宽的过程面板应浮起。
  *  右侧事项栏按实际空间：视口 − 轨 − 左栏占列宽 − 300 ≥ 480 才占一列，否则右侧浮层；打开 / 关闭都不改路由，关闭必须释放整列。
  *  path 必须是会话类的一件事（任务 / 线程），PR 页没有过程面板。只使用本机 Google Chrome。 */
 export const LAYOUT_WIDTHS = [
-  { width: 1440, height: 900 }, { width: 1280, height: 800 }, { width: 1024, height: 768 },
-  { width: 840, height: 768 }, { width: 390, height: 844 },
+  { width: 1440, height: 900 }, { width: 1280, height: 800 }, { width: 1040, height: 768 },
+  { width: 1024, height: 768 }, { width: 840, height: 768 }, { width: 390, height: 844 },
 ] as const;
 /** 右栏占列的实际空间规则（与 Workspace.tsx / panes.ts 一致）：视口 − 轨 − 左栏占列宽 − 右栏底限 ≥ 聊天下限。 */
 export const RAIL_WIDTH = 64, V4_WIDE_RAIL = 254, MATTERS_WIDTH = 300, DRAWER_FIT_WIDTH = 320, CHAT_MIN_WIDTH = 480;
 export function mattersColumnExpected(width: number, leftWidth: number): boolean {
   const rail = width > 640 ? V4_WIDE_RAIL : RAIL_WIDTH;
-  return width >= 1100 && width - rail - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
+  return width > 640 && width - rail - leftWidth - MATTERS_WIDTH >= CHAT_MIN_WIDTH;
 }
 export function drawerColumnExpected(width: number, leftWidth: number): boolean {
   const rail = width > 640 ? V4_WIDE_RAIL : RAIL_WIDTH;
@@ -114,7 +119,8 @@ export function roleLayoutFailures(width: number, got: RoleLayoutReading, opened
   const errors: string[] = [];
   if (!got?.work) return ["没渲染出角色工作区（.nx-work.nx-role-workspace 不在）"];
   if (!got.center) errors.push("主区没有原生会话（.nx-rw-center .nx-item-wrap）");
-  if (!got.rolesPresent) errors.push("左侧缺少角色列表");
+  if (!got.rolesPresent) errors.push("当前布局应只挂载一套工作侧栏");
+  if (width > 640 && !got.roles) errors.push("桌面工作侧栏不可见");
   // 事项树不许再嵌在左侧；右侧栏默认必须是关的（这一条就是「旧的常驻右栏」的反面）
   if (got.mattersInLeft) errors.push("左侧仍在嵌事项树（应只在右侧栏）");
   if (got.mattersPanel) errors.push("右侧事项栏默认没有关闭");
@@ -245,20 +251,24 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       await cdp.open(`${base}${path}`, { width: w.width, height: w.height, waitMs: settleMs });
       const read = () => cdp.ev<RoleLayoutReading>(`(() => {
         const work = document.querySelector(".nx-work.nx-role-workspace"), find = (s) => work && work.querySelector(s), shown = ${visible};
-        const center = find(".nx-rw-center"), itemEl = find(".nx-rw-center .nx-item"), drawer = find(".nx-rw-center .nx-drawer"), drawerBackdrop = find(".nx-rw-center .nx-rw-drawer-backdrop"), roles=find(".nx-role-list"), matters=find(".nx-rw-aside"), mattersToggle=find(".nx-rw-matters-toggle"), mattersBackdrop=find(".nx-rw-matters-backdrop");
+        const center = find(".nx-rw-center"), itemEl = find(".nx-rw-center .nx-item"), drawer = find(".nx-rw-center .nx-drawer"), drawerBackdrop = find(".nx-rw-center .nx-rw-drawer-backdrop"), matters=find(".nx-rw-aside"), mattersToggle=find(".nx-rw-matters-toggle"), mattersBackdrop=find(".nx-rw-matters-backdrop");
+        const phone = ${w.width <= 640};
+        const roles = phone ? find("#nx-role-sidebar[data-work-sidebar]") : document.querySelector(".nx-rail.nx-sidebar [data-work-sidebar]");
+        const rolesPresent = !!roles && document.querySelectorAll("[data-work-sidebar]").length === 1;
         const c=center&&center.getBoundingClientRect(), it=itemEl&&itemEl.getBoundingClientRect(), d=drawer&&drawer.getBoundingClientRect(), r=roles&&roles.getBoundingClientRect(), m=matters&&matters.getBoundingClientRect();
         const headBar = find(".nx-rw-center .nx-head-bar"), panelTabs = drawer?.querySelector(".nx-panel-tabs");
         const headH = headBar ? headBar.getBoundingClientRect().height : 0, tabsH = panelTabs ? panelTabs.getBoundingClientRect().height : 0;
         const toggle=[...document.querySelectorAll(${JSON.stringify(roleControls)})].find(shown), expanded=toggle&&toggle.getAttribute('aria-expanded');
         const matterExpanded=mattersToggle&&mattersToggle.getAttribute('aria-expanded');
-        return { work: !!work, center: shown(find(".nx-rw-center .nx-item-wrap")), rolesPresent: !!roles, sessionsPresent: !!find(".nx-role-sessions"),
+        return { work: !!work, center: shown(find(".nx-rw-center .nx-item-wrap")), rolesPresent, sessionsPresent: !!find(".nx-role-sessions"),
           mattersToggle: !!mattersToggle && shown(mattersToggle), mattersToggleExpanded: matterExpanded==='true'?true:matterExpanded==='false'?false:null,
-          mattersPanel: !!matters && shown(matters), mattersInLeft: !!find(".nx-role-list .nx-rw-matters"),
+          mattersPanel: !!matters && shown(matters), mattersInLeft: !!roles?.querySelector(".nx-rw-matters, .nx-rw-aside"),
           mattersOverlay: !!matters && ['absolute','fixed'].includes(getComputedStyle(matters).position),
           mattersRightOfCenter: !!c && !!m && m.width>0 && m.left >= c.right - 1,
           mattersBackdrop: !!mattersBackdrop && shown(mattersBackdrop),
           mattersRows: matters ? matters.querySelectorAll('.nx-rw-session').length : 0,
-          mattersWidth: m && m.width>0 ? m.width : 0, leftWidth: r && r.width>0 ? r.width : 0,
+          // 桌面外栏宽度已计入 V4_WIDE_RAIL，不能再从主区宽度扣一次。
+          mattersWidth: m && m.width>0 ? m.width : 0, leftWidth: phone && r && r.width>0 ? r.width : 0,
           drawer: shown(drawer), overlay: !!drawer && drawer.getAttribute("data-overlay") === "true",
           drawerRightOfItem: !!it && !!d && d.width>0 && d.left >= it.right - 1,
           drawerBackdrop: !!drawerBackdrop && shown(drawerBackdrop),
@@ -281,7 +291,8 @@ export async function layoutChecks(base: string, path: string, settleMs = 7_000)
       };
       let got = await read();
       const clicked = await openProcessFromMenu();
-      const opened = clicked ? await until((s) => s.drawer) : await read();
+      // 浮层从右侧滑入，刚可见时仍可能越过主区右边缘。等它进入主区再断言几何位置。
+      const opened = clicked ? await until((s) => s.drawer && (!s.overlay || s.overlayWithinCenter)) : await read();
       const errors = [...cdp.takeExceptions().map((e) => `Uncaught ${e}`), ...roleLayoutFailures(w.width, got, opened)];
       if (!clicked) errors.push("没有找到会话的「过程与改动」菜单入口");
       if (opened.drawer) {
@@ -414,23 +425,39 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
     if (!button) return false;
     button.click(); return true;
   })()`);
-  const ready = async (expr: string) => {
-    const end = Date.now() + 4_000;
+  const ready = async (expr: string, timeoutMs = 6_000) => {
+    const end = Date.now() + timeoutMs;
     do { if (await cdp.ev<boolean>(expr)) return true; await Bun.sleep(50); } while (Date.now() < end);
     return false;
+  };
+  const openNewPicker = async (phone: boolean) => {
+    const end = Date.now() + 6_000;
+    let nextTryAt = 0;
+    while (Date.now() < end) {
+      if (await cdp.ev<boolean>(exists(".nx-picker .nx-contact-s"))) return true;
+      if (Date.now() >= nextTryAt && !await cdp.ev<boolean>(exists(".nx-picker"))) {
+        if (phone) {
+          // NewShortcut 在 pickerOpen 为 true 时幂等忽略重复按键；挂载竞态下安全重派直到弹窗出现
+          await cdp.ev("document.body?.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }))");
+        } else {
+          await click(".nx-new-btn");
+        }
+        nextTryAt = Date.now() + 350;
+      }
+      await Bun.sleep(50);
+    }
+    return await cdp.ev<boolean>(exists(".nx-picker .nx-contact-s"));
   };
   try {
     for (const size of LAYOUT_WIDTHS) {
       const errors: string[] = [];
       const phone = size.width <= 640;
       await cdp.open(`${base}/?tab=work&item=work-library`, { ...size, waitMs: 120 });
-      if (!await ready(`new URLSearchParams(location.search).get('tab') === 'work' && new URLSearchParams(location.search).get('item') === 'assistant' && !document.querySelector('[data-act="work-library"]')${phone ? "" : " && document.querySelector('.nx-shell')?.getAttribute('data-rail') === 'wide'"}`)) {
+      if (!await ready(`new URLSearchParams(location.search).get('tab') === 'work' && new URLSearchParams(location.search).get('item') === 'assistant' && !document.querySelector('[data-act="work-library"]') && !!document.querySelector('.nx-shell') && ${phone ? exists(".nx-bar") : "document.querySelector('.nx-shell')?.getAttribute('data-rail') === 'wide'"}`)) {
         errors.push("旧 work-library 书签未规范化回主对话或未保持宽侧栏");
       }
-      // 手机在主助手详情页收起了导航与新建浮钮；用同一选择器的键盘入口。
-      if (phone) await cdp.ev("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true }))");
-      else await click(".nx-new-btn");
-      if (!await ready(exists(".nx-picker .nx-contact-s"))) errors.push("新建联系人选择器未打开");
+      // 手机在主助手详情页收起了导航与新建浮钮；待外壳挂载稳定后走键盘入口并在未弹出时限次重派。
+      if (!await openNewPicker(phone)) errors.push("新建联系人选择器未打开");
       else {
         const centered = await cdp.ev<boolean>(`(() => {
           const panel = document.querySelector('.nx-picker');
@@ -471,9 +498,9 @@ export async function navigationChecks(base: string): Promise<{ width: number; e
       if (!await click('.nx-td-view [data-view="todos"]') || !await ready(exists('.nx-td-layout'))) errors.push("今日未切到待办");
       if (!await click('.nx-td-view [data-view="calendar"]') || !await ready(exists('.nx-cal-grid.week'))) errors.push("今日未切到默认周视图");
       if (phone) {
-        if (!await cdp.ev(`JSON.stringify([...document.querySelectorAll('.nx-bar .nx-bar-item')].filter(el => el.getClientRects().length).map(el => el.dataset.navKey)) === '["work","today","chat"]'`)) errors.push("手机底栏不是工作、今日、对话三项");
-        if (!await click('.nx-m-more .nx-more-btn') || !await click('.nx-m-more [data-key="roles"]')) errors.push("手机更多菜单缺少角色入口");
-      } else if (!await click('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) errors.push("桌面轨第三项不是角色");
+        if (!await ready(`JSON.stringify([...document.querySelectorAll('.nx-bar .nx-bar-item')].filter(el => el.getClientRects().length).map(el => el.dataset.navKey)) === '["work","today","chat"]'`)) errors.push("手机底栏不是工作、今日、对话三项");
+        if (!await ready(exists('.nx-m-more .nx-more-btn')) || !await click('.nx-m-more .nx-more-btn') || !await ready(exists('.nx-m-more [data-key="roles"]')) || !await click('.nx-m-more [data-key="roles"]')) errors.push("手机更多菜单缺少角色入口");
+      } else if (!await ready(exists('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) || !await click('.nx-rail [aria-keyshortcuts="3"][data-nav-key="roles"]')) errors.push("桌面轨第三项不是角色");
       if (!await ready(exists('.nx-roles-directory input[type="search"]'))) errors.push("角色导航未打开独立角色目录");
       if (await cdp.ev(`${exists('[data-work-sidebar]')} || ${exists('.nx-cal-grid')}`)) errors.push("角色页渲染了工作侧栏或日历");
       errors.push(...cdp.takeExceptions().map((e) => `Uncaught ${e}`));
@@ -492,6 +519,11 @@ export async function smokeSessionItem(base: string): Promise<string | null> {
 
 if (import.meta.main) {
   const base = (process.argv[2] || "http://127.0.0.1:4519").replace(/\/+$/, "");
+  const probe = await fetch(`${base}/api/state`, { signal: AbortSignal.timeout(3_000) }).catch(() => null);
+  if (!probe || !probe.ok) {
+    console.error(`❌ 无法连接被测服务 ${base}/api/state（status=${probe?.status ?? "unreachable"}）。请先运行 own stage --ref <分支> 拉起 :4519 预发布服务并完成 bun run build:web。`);
+    process.exit(1);
+  }
   const root = mkdtempSync(join(tmpdir(), "ownward-stage-smoke-"));
   let failed = 0;
   try {

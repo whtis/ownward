@@ -1,9 +1,11 @@
 // 「工作」页能点的动作 → 现有接口。每个动作都把结果说出来（toast）：做成了说做成了，排队了说排队了，
 // 撤不到（409 QUEUE_ITEM_GONE）、输入权不在这（403）照实说——规则 9，不吞成「成功」，也不静默 no-op。
 // 审批 / 提问走 state/decisions.ts（唯一入口 POST /api/decisions/:id），这里不放审批动作。
-import { getJSON, mutationId, postResult, type ApiError } from "../api.ts";
+import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { refreshSession } from "../state/session.ts";
+import { acceptOptimisticSend, beginOptimisticSend, boostSessionPoll, clearOptimisticSend } from "./session-optimistic.ts";
+import { applySyncedArchiveState, archivedAt, archivedRecentLoaded, loadArchivedIndex, refreshArchivedRecent } from "../role-workspace/store.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork } from "../state/work.ts";
 import { clearManualUnreadGuard } from "./unread-actions.ts";
@@ -16,19 +18,39 @@ export type SendOutcome = { ok: boolean; queued?: boolean; msg?: string };
 /** 发到会话。忙时服务端入队（queued=true），不是失败。
  *  cmid：调用方（Composer）把它和那份原文绑在一起，失败后原样重发时复用——服务端按它去重，不会入队两条（规则 11 / 评审 M2） */
 export async function sendToSession(id: string, text: string, images: ComposerImage[], cmid = mutationId(), uploadScope?: string): Promise<SendOutcome> {
-  const r = await postResult<{ queued?: boolean; msg?: string }>("/api/dev/send", {
+  const trimmed = text.trim();
+  const isResetCmd = trimmed === "/new" || trimmed === "/clear";
+  const wasArchived = id in archivedAt.value;
+  const echoText = !isResetCmd && (trimmed || images.length)
+    ? (images.length ? `📎×${images.length}${trimmed ? ` ${trimmed}` : ""}` : text)
+    : "";
+  const hasOptimistic = !isResetCmd && beginOptimisticSend(id, cmid, echoText);
+  const r = await postResult<{ queued?: boolean; msg?: string; restored?: boolean }>("/api/dev/send", {
     id, text,
     ...(images.length ? { images: images.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     ...(uploadScope ? { uploadScope } : {}),
     clientMutationId: cmid,
   });
-  refreshSession();
   if (!r.ok) {
+    if (hasOptimistic) clearOptimisticSend(id, cmid);
+    refreshSession();
     toast(t(r.msg || "没发出去"), "bad");
     return { ok: false, msg: r.msg };
   }
-  if (r.queued) toast(t("agent 忙，已入队（本轮结束自动发出）"));
+  if (r.queued) {
+    if (hasOptimistic) clearOptimisticSend(id, cmid);
+    toast(t("agent 忙，已入队（本轮结束自动发出）"));
+  } else {
+    if (hasOptimistic) acceptOptimisticSend(id, cmid);
+    else boostSessionPoll(id);
+  }
+  refreshSession();
   clearManualUnreadGuard([id]);
+  if (wasArchived || r.restored) {
+    applySyncedArchiveState([id], [], true);
+    void loadArchivedIndex(true);
+    if (archivedRecentLoaded.value) void refreshArchivedRecent(true);
+  }
   void refreshWork();
   return { ok: true, queued: !!r.queued };
 }
@@ -82,20 +104,14 @@ export async function newTaskFrom(opts: { roleId?: string; projectDir?: string }
     : await postResult<{ taskId?: string; task?: { id: string }; msg?: string }>("/api/work", { dir: opts.projectDir, task: text, bg: true, role: "auto" });
   if (!r.ok) { toast(t(r.msg || "没开出来"), "bad"); return null; }
   toast(t(r.msg || "已开新任务"));
+  const createdId = r.taskId || r.task?.id || null;
+  if (createdId) boostSessionPoll(createdId);
   void refreshWork();
-  return r.taskId || r.task?.id || null;
+  return createdId;
 }
 
 export async function repoAct(id: string, action: "commit" | "push" | "pr", msg?: string): Promise<boolean> {
   const r = await postResult<{ msg?: string }>("/api/dev/repo/act", { id, action, ...(msg ? { msg } : {}) });
   toast(t(r.msg || (r.ok ? "完成" : "失败")), r.ok ? "info" : "bad");
   return r.ok;
-}
-
-export async function repoDiff(id: string): Promise<string | null> {
-  try {
-    const r = await getJSON<{ ok: boolean; text?: string; msg?: string }>(`/api/dev/repo/diff?id=${encodeURIComponent(id)}`);
-    if (!r.ok) { toast(t(r.msg || "diff 获取失败"), "bad"); return null; }
-    return r.text || t("(无改动)");
-  } catch (e) { toast(t("diff 获取失败：{0}", (e as ApiError).message), "bad"); return null; }
 }

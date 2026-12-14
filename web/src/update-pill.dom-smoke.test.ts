@@ -2,33 +2,12 @@
 // 1. 桌面壳 bundled ready 态渲染胶囊、点击展开 Popover 并在存在运行中任务时展示护栏提示；
 // 2. 点「重启并更新」「退出时安装」「× 跳过」触发对应原生桥接指令，dismissedBuild 匹配后胶囊自动隐藏；
 // 3. 浏览器模式下 daemonState.build 变化显示「刷新加载新版界面」胶囊。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=assistant" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "HTMLButtonElement", "Element", "Node", "Text", "Event", "KeyboardEvent",
-  "MouseEvent", "CustomEvent", "addEventListener", "removeEventListener", "dispatchEvent", "SVGElement",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-beforeAll(async () => {
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-});
-
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
+const { h, render, act, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=assistant",
+  resetRouter: false,
 });
 
 test("桌面壳 ready 态显示低调胶囊、展示运行中任务护栏并支持重启/退出安装/版本级静音", async () => {
@@ -69,7 +48,7 @@ test("桌面壳 ready 态显示低调胶囊、展示运行中任务护栏并支�
           available: {
             versionName: "4.8.0",
             build: 202612081,
-            notes: "- 支持静默自动更新\n- 优化性能",
+            notes: "- **支持静默自动更新**：新增 `own stage` 与 [发行说明](https://github.com/whtis/ownward/releases)\n- 优化性能 <img src=x onerror=alert(1)>",
             downloadUrl: "https://github.com/whtis/ownward/releases/download/v4.8.0/Ownward-macOS-arm64.dmg",
             updateUrl: "https://github.com/whtis/ownward/releases/download/v4.8.0/Ownward-macOS-arm64.zip",
             updateSizeBytes: 50 * 1024 * 1024,
@@ -91,6 +70,14 @@ test("桌面壳 ready 态显示低调胶囊、展示运行中任务护栏并支�
       await sleep(10);
     });
     expect(root.querySelector(".nx-upd-pop")).not.toBeNull();
+    const popNotes = root.querySelector(".nx-upd-pop-notes.nx-md")!;
+    expect(popNotes).not.toBeNull();
+    expect(popNotes.querySelectorAll("ul > li").length).toBe(2);
+    expect(popNotes.querySelector("strong")?.textContent).toBe("支持静默自动更新");
+    expect(popNotes.querySelector("code")?.textContent).toBe("own stage");
+    expect(popNotes.querySelector('a[href="https://github.com/whtis/ownward/releases"]')?.textContent).toBe("发行说明");
+    expect(popNotes.textContent).not.toContain("**");
+    expect(popNotes.querySelector("img, script")).toBeNull();
     expect(root.querySelector('[data-running-guard="true"]')?.textContent).toContain("1");
 
     // 点击「重启并更新」

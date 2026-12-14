@@ -57,7 +57,7 @@ export interface WorkItem {
     devTaskId?: string;
   };
 }
-export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string; pinned?: import("./work/task-types.ts").PinnedView[]; archivedCount?: number }
+export interface WorkItemsPayload { items: WorkItem[]; columns: { "needs-you": number; running: number; done: number }; generatedAt: string; pinned?: import("./work/task-types.ts").PinnedView[]; archivedCount?: number; deskActiveCount?: number }
 
 /** /api/dev/recent 的一行（「全部」模式补上没上看板的会话） */
 export interface DevRecentItem {
@@ -136,7 +136,23 @@ export interface CollaborationView {
   rootTaskId: string; truncated: boolean; running: number; needsAttention: number; reported: number; lastAt: number;
   nodes: { id: string; taskId: string | null; parentTaskId: string | null; depth: number; title: string; roleName: string; purpose: "work" | "review" | "research"; state: "running" | "waiting" | "reported" | "ended" | "failed" | "unknown" | "missing"; summary: string; prUrl: string }[];
 }
-export interface WorkItemDetailResponse { ok: boolean; msg?: string; item?: WorkItemDetail | null; card?: WorkItem | null; ask?: string; report?: string; thread?: WorkThreadSlice | null; collaboration?: CollaborationView | null; roleSkill?: import("./settings/types.ts").RoleSkillTask }
+export interface AssistantThreadSibling {
+  taskId: string;
+  title: string;
+  headline: string;
+  roleName: string;
+  project: string;
+  column: WorkColumn;
+  failed?: true;
+}
+export interface AssistantThreadOrigin {
+  id: string;
+  threadId: string;
+  title: string;
+  headline: string;
+  siblings: AssistantThreadSibling[];
+}
+export interface WorkItemDetailResponse { ok: boolean; msg?: string; item?: WorkItemDetail | null; card?: WorkItem | null; ask?: string; report?: string; thread?: WorkThreadSlice | null; collaboration?: CollaborationView | null; assistantThread?: AssistantThreadOrigin | null }
 
 export interface BreakerIncident {
   status: "paused" | "wait"; incidentId: string; reason: string; retryAt: string | null;
@@ -192,17 +208,13 @@ export interface RepoStatus {
 }
 export interface UsageWindow { label: string; percent: number; resetsAt?: string }
 export interface UsageResponse { ok?: boolean; claude?: { windows: UsageWindow[]; plan?: string } | null; codex?: { windows: UsageWindow[]; plan?: string } | null }
-/** /api/providers/catalog 的一家：claude 的 models 是字符串，codex 的是带 efforts 的对象 */
-export interface ProviderCatalogEntry { label?: string; models?: (string | { slug: string; displayName?: string; efforts?: string[] })[]; efforts?: string[] }
-export type ProviderCatalog = Record<string, ProviderCatalogEntry | Record<string, boolean>>;
-/** 失败信封（src/contract/common.ts ApiError） */
-export interface ApiFail { ok: false; msg?: string; errorCode?: string; code?: string }
 
 /* ============ W2：发起这一侧（＋ 新建 / 派发 / 主助手 / 随便问 / 旁观）用到的形状 ============ */
 /** GET /api/roles 的一个角色（src/roles.ts Role 的子集） */
 export interface RoleView {
   id: string; name: string; description?: string; color?: string; type?: string; origin?: string; status?: string;
   primaryProject?: string; projects?: string[]; dirs?: string[]; conflict?: boolean; mainSession?: boolean; mainTaskId?: string; mainCanDiscard?: boolean;
+  engine?: string; model?: string; effort?: string;
 }
 /** POST /api/roles/resolve（src/role-auto.ts RolePreview） */
 export interface RolePreview {
@@ -288,42 +300,19 @@ export interface FsDirs { ok: boolean; msg?: string; path: string | null; parent
 
 /* ============ W3：今日（src/contract/today.ts） ============ */
 export type ActionKind = "reply" | "review" | "approve" | "follow_up" | "decide";
-export interface ActionStageView {
-  status: "queued" | "running" | "ready" | "failed" | "stale"; kind: "reply_draft" | "review_brief";
-  attempt: number; updatedAt: string; error?: string; preview?: string; outcome?: string;
-}
 /** GET /api/actions 的一条（src/actions.ts Action） */
 export interface ActionView {
   id: string; kind: ActionKind; source: string; title: string; reason: string;
   state: "open" | "snoozed" | "processing" | "resolved" | "dismissed";
   createdAt: string; updatedAt: string; snoozedUntil?: string; expiresAt?: string;
   ref: { chat_id?: string; task_id?: string; url?: string; mail_id?: string; note?: string; investigated_at?: string; vet_id?: string; role_id?: string };
-  stage?: ActionStageView; options?: string[];
+  options?: string[];
 }
-/** GET /api/actions/stage?id= 的草稿正文（src/actions.ts StageArtifact） */
-export interface StageArtifactView { actionId: string; kind: string; createdAt: string; body: string; caveats: string[]; basis: { label: string; at?: string }[] }
-export interface ShelfItemView {
-  id: string; category: "suggestion" | "risk" | "pattern"; title: string; detail: string; createdAt: string; expiresAt: string;
-  actionSuggestion?: { kind: "task" | "action"; label: string; dir?: string; prompt?: string; role?: string };
-}
-export interface ProactiveRuleView { id: string; role: string; source: string; mode: "off" | "observe" | "auto"; configured?: string; stats: { declined: number; would: number; adopted: number; dismissed: number; auto: number } }
-export interface ProactiveOverview { enabled: boolean; rules: ProactiveRuleView[] }
-export interface GoalView { id: string; text: string; done: boolean; project?: string }
-export interface GoalsView { week: string; updatedAt?: string; goals: GoalView[] }
 export interface StewardView {
   id: string; name: string; icon: string; type: "lead" | "project"; presence: string; summary: string;
   runningTaskCount: number; openActionCount: number; gitDirty?: boolean; changes?: number; daysSinceLog?: number; staleLog?: boolean;
 }
-export interface AttentionView { taskId: string; project: string; kind: string; title: string; detail: string; age: number; since: number }
 export interface MeetingView { id: string; title: string; start: string; end: string; organizer: string; meetingUrl: string; appLink: string }
-/** GET /api/routines 的一张卡（src/routines.ts todayRoutines） */
-export interface RoutineCard {
-  id: string; name: string; docUrl?: string; time: string; date: string; period?: string;
-  isToday: boolean; overdue: boolean; nextLabel: string; daysUntil: number; status: string;
-  hasDraft: boolean; error?: string; taskId?: string; stale: boolean;
-}
-/** GET /api/routines/draft?id=&date= */
-export interface RoutineDraftView { ok?: boolean; draft?: string; stale?: boolean; materialDays?: string[]; materialPeople?: string[]; sources?: { url?: string; hash?: string; fetchedAt?: string }[]; warnings?: string[] }
 /** GET /api/system/verticals 的 navigation（src/verticals.ts ExternalVerticalNavigationItem） */
 export interface VerticalNavItem { verticalId: string; id: string; label: string; href: string; state: "ready" | "degraded" }
 /** GET /api/search 的一条命中 */

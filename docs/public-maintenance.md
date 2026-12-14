@@ -27,7 +27,8 @@ The directories a maintainer verifies when cutting a public release:
 - `ARCHITECTURE.md` — single source of truth for Ownward V4 architecture and
   subsystem boundaries.
 - `src/` — daemon, Kernel, Runner (`src/runner/`), dynamic engine router &
-  CLI probe (`src/config/`), Topic × Master orchestrator (`src/orchestrator/`),
+  CLI probe (`src/config/`), dual-brain debate tool (`src/orchestrator/`),
+  multi-role collaboration rooms (`src/rooms/`),
   unified `Shift` scheduler (`src/shift/`), file-convention plugin loader
   (`src/plugins/`), and providers (`claude-code`, `codex`, `agy`).
 - `web/` — Preact + signals workbench (`web/src/`, `web/public/`,
@@ -35,6 +36,9 @@ The directories a maintainer verifies when cutting a public release:
   (`bun run build:web`) and is never committed.
 - `clients/macos/` — zero-dependency Swift WKWebView desktop shell
   (`clients/macos/build.sh`).
+- `clients/windows/` — Tauri v2 + Edge WebView2 Windows desktop shell, local
+  `Runner` + `daemon` supervisor, Inno Setup installer, and detached atomic
+  `.zip` self-updater (`clients/windows/build.ps1`).
 - `clients/ios/`, `clients/android/` — optional 4-tab mobile clients sharing
   pure-logic expected-value tables with `web/src` (see `SELF.md` rule 12).
 - `examples/plugins/oncall-triage/` — reference company-neutral V4
@@ -49,6 +53,7 @@ Keep these version strings aligned for every public release:
   `OwnwardVersionName` (plus `Ownward/Resources/Info.plist` synced via
   `xcodegen generate`)
 - `clients/android/app/build.gradle.kts` → `versionName`
+- `clients/windows/Cargo.toml` & `clients/windows/tauri.conf.json` → `version`
 - the top `## [x.y.z]` entry in `CHANGELOG.md`
 
 Before tagging a public release (`vX.Y.Z`):
@@ -88,7 +93,7 @@ bash scripts/public-release.sh --target /path/to/public-ownward --dry-run
 bash scripts/public-release.sh --target /path/to/public-ownward [--with-android] [--co-author "Name <email>"]
 ```
 
-Pushing `vX.Y.Z` to `whtis/ownward` triggers `.github/workflows/macos-release.yml` (builds `Ownward-macOS-arm64.dmg`, `.sha256`, and `macos.json`, then creates/updates the `Latest` GitHub Release), which automatically triggers `.github/workflows/pages.yml` to refresh `site/macos.json` for desktop in-app update checks.
+Pushing `vX.Y.Z` to `whtis/ownward` triggers `.github/workflows/macos-release.yml` and `.github/workflows/windows-release.yml` (building `Ownward-macOS-arm64.{dmg,zip}` + `macos.json` and `Ownward-Windows-x64-{Setup.exe,zip}` + `windows.json`, then creating/updating the unified `Latest` GitHub Release), which automatically triggers `.github/workflows/pages.yml` to refresh `site/macos.json` and `site/windows.json` for desktop in-app update checks.
 
 For direct `git push` from a development clone, install `scripts/pre-push` as its
 executable Git `pre-push` hook. With the default hooks directory, run this from

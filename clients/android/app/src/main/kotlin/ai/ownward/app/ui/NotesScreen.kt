@@ -25,6 +25,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.PushPin
@@ -64,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -88,6 +92,46 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+val DEFAULT_LIBRARY_TABS = listOf("notes", "shares", "files")
+private const val LIBRARY_TABS_PREF_KEY = "library_tabs_v1"
+
+fun normalizeLibraryTabOrder(raw: List<String>): List<String> {
+    val out = mutableListOf<String>()
+    for (item in raw) {
+        if (item in DEFAULT_LIBRARY_TABS && item !in out) out += item
+    }
+    for (key in DEFAULT_LIBRARY_TABS) {
+        if (key !in out) out += key
+    }
+    return out
+}
+
+fun moveLibraryTabOrder(order: List<String>, tab: String, delta: Int): List<String> {
+    val cur = normalizeLibraryTabOrder(order).toMutableList()
+    val from = cur.indexOf(tab)
+    if (from < 0) return cur
+    val target = (from + delta).coerceIn(0, cur.lastIndex)
+    if (from == target) return cur
+    cur.removeAt(from)
+    cur.add(target, tab)
+    return cur
+}
+
+private fun loadCachedLibraryTabs(context: android.content.Context): List<String> {
+    val raw = context.getSharedPreferences("ownward_prefs", android.content.Context.MODE_PRIVATE)
+        .getString(LIBRARY_TABS_PREF_KEY, null)
+        ?.split(",")
+        .orEmpty()
+    return normalizeLibraryTabOrder(raw)
+}
+
+private fun saveCachedLibraryTabs(context: android.content.Context, tabs: List<String>) {
+    context.getSharedPreferences("ownward_prefs", android.content.Context.MODE_PRIVATE)
+        .edit()
+        .putString(LIBRARY_TABS_PREF_KEY, normalizeLibraryTabOrder(tabs).joinToString(","))
+        .apply()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NotesScreen(
@@ -96,11 +140,20 @@ fun NotesScreen(
     onOpenNote: (String) -> Unit,
     onOpenRoute: (AppRoute) -> Unit = {},
 ) {
-    var activeTab by rememberSaveable { mutableStateOf("notes") } // notes | shares
+    val context = LocalContext.current
+    var tabOrder by remember { mutableStateOf(loadCachedLibraryTabs(context)) }
+    var activeTab by rememberSaveable { mutableStateOf(tabOrder.first()) } // notes | shares | files
+    var userPickedTab by rememberSaveable { mutableStateOf(false) }
+    var showOrderDialog by remember { mutableStateOf(false) }
     var files by remember { mutableStateOf<List<VaultNoteFile>>(emptyList()) }
     var pinned by remember { mutableStateOf<List<String>>(emptyList()) }
     var recentPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var query by rememberSaveable { mutableStateOf("") }
+    var fileQuery by rememberSaveable { mutableStateOf("") }
+    val currentQuery = if (activeTab == "files") fileQuery else query
+    fun changeQuery(value: String) {
+        if (activeTab == "files") fileQuery = value else query = value
+    }
     var searchHits by remember { mutableStateOf<List<VaultSearchHit>>(emptyList()) }
     var searchingFullText by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
@@ -132,8 +185,31 @@ fun NotesScreen(
         pDef.await()?.takeIf { it.ok }?.let { prefs ->
             pinned = prefs.pinned
             recentPaths = prefs.recent.map { it.path }
+            if (prefs.tabs.isNotEmpty()) {
+                val synced = normalizeLibraryTabOrder(prefs.tabs)
+                tabOrder = synced
+                saveCachedLibraryTabs(context, synced)
+                if (!userPickedTab) activeTab = synced.first()
+            }
         }
         loading = false
+    }
+
+    fun applyTabOrder(next: List<String>) {
+        val normalized = normalizeLibraryTabOrder(next)
+        if (normalized == tabOrder) return
+        tabOrder = normalized
+        saveCachedLibraryTabs(context, normalized)
+        scope.launch {
+            val saved = runCatching { client.vaultSaveTabs(normalized) }.getOrNull()
+            if (saved != null && saved.ok && saved.tabs.isNotEmpty()) {
+                val synced = normalizeLibraryTabOrder(saved.tabs)
+                tabOrder = synced
+                saveCachedLibraryTabs(context, synced)
+            } else {
+                snackbar.showSnackbar(tr("页签顺序保存失败", "Failed to save tab order"))
+            }
+        }
     }
 
     suspend fun loadShares() {
@@ -208,45 +284,133 @@ fun NotesScreen(
                     navigationIcon = {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, tr("返回", "Back")) }
                     },
+                    actions = {
+                        IconButton(onClick = { showOrderDialog = true }) {
+                            Icon(Icons.Filled.MoreVert, tr("自定义页签顺序", "Customize tab order"))
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                 )
                 SingleChoiceSegmentedButtonRow(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
                 ) {
-                    SegmentedButton(
-                        selected = activeTab == "notes",
-                        onClick = { activeTab = "notes" },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    ) { Text(tr("笔记 (${files.size})", "Notes (${files.size})")) }
-                    SegmentedButton(
-                        selected = activeTab == "shares",
-                        onClick = { activeTab = "shares" },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    ) { Text(tr("分享 (${shares.size})", "Shares (${shares.size})")) }
+                    tabOrder.forEachIndexed { idx, key ->
+                        SegmentedButton(
+                            selected = activeTab == key,
+                            onClick = {
+                                userPickedTab = true
+                                activeTab = key
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = tabOrder.size),
+                            icon = {},
+                        ) {
+                            val label = when (key) {
+                                "notes" -> tr("笔记 (${files.size})", "Notes (${files.size})")
+                                "shares" -> tr("分享 (${shares.size})", "Shares (${shares.size})")
+                                else -> tr("文件", "Files")
+                            }
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
                 OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
+                    value = currentQuery,
+                    onValueChange = ::changeQuery,
                     singleLine = true,
                     placeholder = {
                         Text(
-                            if (activeTab == "notes") tr("搜索笔记标题、正文或分享…", "Search notes or shares…")
+                            if (activeTab == "files") tr("搜索文件名…", "Search filenames…")
+                            else if (activeTab == "notes") tr("搜索笔记标题、正文或分享…", "Search notes or shares…")
                             else tr("搜索分享标题、来源或笔记…", "Search shares, source or notes…"),
                         )
                     },
                     leadingIcon = { Icon(Icons.Filled.Search, null) },
                     trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Clear, tr("清空", "Clear")) }
+                        if (currentQuery.isNotEmpty()) {
+                            IconButton(onClick = { changeQuery("") }) { Icon(Icons.Filled.Clear, tr("清空", "Clear")) }
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 )
-                ErrorBanner(if (activeTab == "notes") error else sharesError)
+                if (activeTab != "files") ErrorBanner(if (activeTab == "notes") error else sharesError)
             }
         },
     ) { padding ->
+        if (showOrderDialog) {
+            AlertDialog(
+                onDismissRequest = { showOrderDialog = false },
+                title = { Text(tr("页签顺序", "Tab order")) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            tr("排在首位的页签作为默认打开页，顺序在电脑与手机间同步。", "The first tab opens by default and syncs across desktop and mobile."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        tabOrder.forEachIndexed { idx, key ->
+                            val shortTitle = when (key) {
+                                "notes" -> tr("笔记", "Notes")
+                                "shares" -> tr("分享", "Shares")
+                                else -> tr("文件", "Files")
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = ownwardColors.Surface1,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("${idx + 1}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(20.dp))
+                                    Text(shortTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                    if (idx == 0) {
+                                        Text(
+                                            tr("默认", "Default"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(end = 6.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { applyTabOrder(moveLibraryTabOrder(tabOrder, key, -1)) },
+                                        enabled = idx > 0,
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(Icons.Filled.KeyboardArrowUp, tr("前移", "Move earlier"))
+                                    }
+                                    IconButton(
+                                        onClick = { applyTabOrder(moveLibraryTabOrder(tabOrder, key, 1)) },
+                                        enabled = idx < tabOrder.lastIndex,
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        Icon(Icons.Filled.KeyboardArrowDown, tr("后移", "Move later"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (tabOrder != DEFAULT_LIBRARY_TABS) {
+                        TextButton(onClick = { applyTabOrder(DEFAULT_LIBRARY_TABS) }) {
+                            Text(tr("恢复默认", "Reset"))
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showOrderDialog = false }) {
+                        Text(tr("完成", "Done"))
+                    }
+                },
+            )
+        }
+        // 切换页签时保留当前传输，切换连接时清空文件列表与临时副本。
+        androidx.compose.runtime.key(client) {
+            LibraryFilesTab(client, activeTab == "files", fileQuery.trim(), Modifier.fillMaxSize().padding(padding))
+        }
+        if (activeTab == "files") return@Scaffold
         if (activeTab == "notes" && loading && files.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
@@ -261,14 +425,14 @@ fun NotesScreen(
                 if (activeTab == "notes" && shareQueryHits > 0) {
                     item(key = "cross-shares") {
                         TextButton(
-                            onClick = { activeTab = "shares" },
+                            onClick = { userPickedTab = true; activeTab = "shares" },
                             modifier = Modifier.padding(horizontal = 12.dp),
                         ) { Text(tr("分享命中 $shareQueryHits 项 →", "$shareQueryHits share matches →")) }
                     }
                 } else if (activeTab == "shares" && noteQueryHits > 0) {
                     item(key = "cross-notes") {
                         TextButton(
-                            onClick = { activeTab = "notes" },
+                            onClick = { userPickedTab = true; activeTab = "notes" },
                             modifier = Modifier.padding(horizontal = 12.dp),
                         ) { Text(tr("笔记命中 $noteQueryHits 项 →", "$noteQueryHits note matches →")) }
                     }

@@ -11,7 +11,8 @@ import { probeInstalledClis, resolveCliBinary, type CliProbeSnapshot } from "./c
 import { notify } from "./notify.ts";
 import { CONFIG_ROOT, ROOT, cfg, log, run, updateState } from "./util.ts";
 
-export type LlmEngine = "claude" | "codex" | "codebuddy" | "agy";
+export const LLM_ENGINES = ["claude", "codex", "codebuddy", "agy"] as const;
+export type LlmEngine = typeof LLM_ENGINES[number];
 export interface ProviderResult { value: any | null; error?: string }
 const FAILOVER_NOTICE_COOLDOWN_MS = 6 * 3600_000;
 
@@ -146,7 +147,7 @@ export function resolveLlmEngine(
 }
 
 /** opts.timeoutMs：默认 3 分钟够日报/周报；月度复盘这种十万字素材的长稿要给更久，由调用方按素材量决定。
- *  opts.model：只对 claude 引擎生效的型号覆盖（小而频繁的判断类活用 haiku，别占决策模型的额度）；备用引擎不认它 */
+ *  opts.model：仅对对应主引擎生效的型号覆盖（小而频繁的判断类活用轻量型号，别占决策模型的额度）；备用引擎或自动降级到的另一家 CLI 型号体系不同，不透传它 */
 export async function llmJson(prompt: string, opts: { timeoutMs?: number; quiet?: boolean; model?: string; engine?: LlmEngine;
   /** 只给测试：替换 reportFailover 的状态写入 / 通知，断言切换后确实留了 notice 并推送 */
   failoverDeps?: Parameters<typeof reportFailover>[4];
@@ -158,13 +159,15 @@ export async function llmJson(prompt: string, opts: { timeoutMs?: number; quiet?
     log("llm skipped: no CLI installed (install agy, claude, or codex)");
     return null;
   }
+  const configuredEngine: LlmEngine = (LLM_ENGINES as readonly string[]).includes(cfg.llm?.engine) ? cfg.llm.engine : "claude";
+  const modelOwner: LlmEngine = opts.engine ?? configuredEngine;
   const rawFallback = fallbackEngineOf(engine, cfg.llm?.fallbackEngine);
   const fallback = rawFallback && rawFallback !== engine && isLlmCliInstalled(rawFallback, probe) ? rawFallback : null;
   const timeoutMs = opts.timeoutMs ?? 180_000;
   return runWithFailover(
     engine,
     fallback,
-    (provider) => queryProviderJson(provider, prompt, { timeoutMs, model: provider === "claude" && provider === engine ? opts.model : undefined }),
+    (provider) => queryProviderJson(provider, prompt, { timeoutMs, model: provider === engine && provider === modelOwner ? opts.model : undefined }),
     opts.quiet ? async () => {} : (state, primary, fb, error) => reportFailover(state, primary, fb, error, opts.failoverDeps),
     opts.quiet ? () => {} : clearFailoverNotice,
     opts.onFailure,

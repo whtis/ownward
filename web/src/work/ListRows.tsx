@@ -2,15 +2,15 @@
 import { Fragment, type JSX } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../i18n.ts";
-import { expandedFamilies, groupOpen, markSeen, peekItem, setFilter, sidebarPeek, toggleFamily, toggleGroup, togglePeek } from "../state/work.ts";
+import { expandedFamilies, groupOpen, markSeen, peekItem, sidebarPeek, toggleFamily, toggleGroup, togglePeek } from "../state/work.ts";
 import { formatTime } from "../time.ts";
 import type { WorkItem } from "../types.ts";
 import { firstPendingFor } from "../state/decisions.ts";
 import { pendingSentence } from "./decision-model.ts";
 import { PinIcon, PinMark, pinEntry } from "./gaps.tsx";
 import { MoreMenu } from "../MoreMenu.tsx";
-import { dismissProject, isPinned, pinRefOfItem } from "./task-actions.ts";
-import { bucketOf, diffstatOf, familyCount, glyphOf, headlineOf, NO_PROJECT, relAge, roleColor, rowStatus, rowsOf, unseenDone, type Bucket, type Glyph, type Group, type WorkItemX } from "./list-model.ts";
+import { isPinned, pinRefOfItem } from "./task-actions.ts";
+import { bucketOf, diffstatOf, familyCount, glyphOf, headlineOf, relAge, roleColor, rowStatus, rowsOf, unseenDone, type Bucket, type Glyph, type Group, type WorkItemX } from "./list-model.ts";
 import { openItem, Peek } from "./Peek.tsx";
 import { assistantName } from "../state/assistant-name.ts";
 
@@ -162,8 +162,6 @@ export function GroupBlock({ g, all, sel, disclosure, onOpen, searching = false 
           <span class="nx-grp-chev">{open ? t("收起") : t("展开 ›")}</span>
         </button>
         {toMark.length > 0 && <button type="button" class="nx-link" onClick={() => void markSeen(toMark)}>{t("全部标为看过")}</button>}
-        {g.project && g.label !== NO_PROJECT && <button type="button" class="nx-link" title={t("只看这一组，其余先不显示")} onClick={() => setFilter({ project: g.project })}>{t("只看")}</button>}
-        {g.project && g.label !== NO_PROJECT && g.label !== assistantName() && <MoreMenu label="项目操作" entries={[{ key: "dismiss", label: "隐藏项目", danger: true, run: () => dismissProject(g.project!), confirm: t("隐藏项目「{0}」？会话保留，有新活动会自动回来", g.project!) }]} />}
       </header>
       {(open || rows.length > 0) && (
         <div class="nx-grp-body">

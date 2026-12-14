@@ -9,7 +9,7 @@ const root = join(import.meta.dir, "..");
 const source = (file: string) => readFileSync(join(root, file), "utf8");
 
 describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回流仍在", () => {
-  test("① 不加载已删除的旧版话题层与角色常驻主会话；V4 挂载 Topic × Master 编排工具", () => {
+  test("① 不加载已删除的话题层与角色常驻主会话；orchestrator 仅保留双脑论证工具", () => {
     expect(AGENT_TOOL_MODULES).not.toContain("./topics.ts");
     expect(AGENT_TOOL_MODULES).toEqual([
       "./org-main.ts",
@@ -24,14 +24,13 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
       "./rooms/tools.ts",
       "./insights/mcp-tool.ts",
     ]);
-    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master", "room-member"]);
+    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "room-member"]);
   });
 
-  test("② /api/topics 不再注册：workbench.ts 里没有该路由；handleWorkbench 返回 null（外层 404，而不是 405/500）", async () => {
-    const wb = source("src/workbench.ts");
+  test("② /api/topics 不再注册：workbench 路由里没有该路由；handleWorkbench 返回 null（外层 404，而不是 405/500）", async () => {
+    const wb = ["src/workbench.ts", "src/assistant/routes.ts", "src/approvals/routes.ts", "src/work/routes.ts", "src/gateway/routes.ts"].map(source).join("\n");
     expect(wb).not.toContain("/api/topics");
     expect(wb).not.toContain("topicRoute");
-    // /api/assistant/choose 之后直接是 /api/approvals：没有半截 topic 405 兜底误吞后续路由
     expect(wb).toContain("/api/approvals");
     const { handleWorkbench } = await import("./workbench.ts");
     for (const [path, method] of [["/api/topics", "GET"], ["/api/topics", "POST"], ["/api/topics/tp-0123abcd", "GET"], ["/api/topics/tp-0123abcd/close", "POST"]]) {
@@ -41,7 +40,7 @@ describe("批 3「协作减薄」：话题层已移除、dispatch_task 结论回
   });
 
   test("③ 普通角色事项只新增 task 工具集，不恢复 topic-task 或 topicId", () => {
-    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "topic-master", "room-member"]);
+    expect(AGENT_SESSION_KINDS).toEqual(["role-main", "org-main", "task", "room-member"]);
     for (const file of ["src/agent-mcp.ts", "src/dispatch.ts"]) {
       const text = source(file);
       expect(text).not.toContain('"topic-task"');

@@ -1,5 +1,5 @@
 // Ownward 主会话（org-main.ts）：全局只建一条、建失败回滚；工具的 id 只认服务端查表；派发限额与去重；
-// 「这一轮是哪句 user」的解法（userMsgIdOf，包 B 的 consult_role 同一规则）；指令信封与未读结论。
+// 「这一轮是哪句 user」的解法（userMsgIdOf）；指令信封与未读结论。
 // 依赖整份注入（useOrgMainDepsForTest），不碰真实 tasks.json / Runner / vault。
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
@@ -40,8 +40,8 @@ function world(over: Partial<OrgMainDeps> & { list?: WorkTask[]; users?: Assista
     root, tasks: () => list, addTask: (t) => { list.push(t); }, removeTask: (id) => { const i = list.findIndex((t) => t.id === id); if (i >= 0) list.splice(i, 1); },
     updateTask: (id, patch) => { patches.push({ id, patch }); const t = list.find((x) => x.id === id); if (t) Object.assign(t, patch); },
     vaultRoot: () => "/vault", sessionOf: (id) => (id === ORG.id || list.some((t) => t.id === id && t.kind === "org-main") ? { id: "s-org", nativeRef: null } : null),
+    cwdExists: () => true,
     roles: async () => roles,
-    consultable: async (id) => !id.startsWith("domain-"),
     commands: () => (over.current ? [turn(`assistant:${over.current}`)] : []),
     userMsg: async (id) => users.find((u) => u.id === id),
     images: async (m) => (m?.images ?? []).map(() => ({ media_type: "image/png", data: "AA==" })),
@@ -138,9 +138,27 @@ describe("ensureOrgMain", () => {
     expect(fallback.mode).toBe("claude-bg");
     expect(sessions[0]?.providerId).toBe("claude");
   });
+  test("assistant.provider 显式指定时优先于 activeEngine；留空则自动跟随 activeEngine", async () => {
+    const defaults = cfg.dispatch.defaults, active = cfg.activeEngine, assistant = structuredClone(cfg.assistant);
+    restoreDefaults = () => { cfg.dispatch.defaults = defaults; cfg.activeEngine = active; cfg.assistant = assistant; };
+    const sessions: Parameters<OrgMainDeps["createSession"]>[0][] = [];
+    world({ list: [], sessionOf: () => null, grant: async () => {}, createSession: async (input) => { sessions.push(input); return { id: input.taskId }; } });
+
+    cfg.activeEngine = { provider: "agy", model: "gemini-4-neon", effort: "high" };
+    cfg.assistant = { ...assistant, provider: "codex", model: "gpt-5.6-sol" };
+    const pinned = await ensureOrgMain();
+    expect(pinned.mode).toBe("codex-bg");
+    expect(pinned.model).toBe("gpt-5.6-sol");
+    expect(sessions[0]).toMatchObject({ providerId: "codex", model: "gpt-5.6-sol" });
+    expect(sessions[0]?.effort).toBeUndefined();
+
+    // 切回 assistant.provider=""：新草稿自动跟回 activeEngine（不把旧 assistant.model 串给 agy）
+    cfg.assistant = { ...assistant, provider: "", model: "codex/gpt-6.1-sol" };
+    expect(orgDraftDefault().engine).toEqual({ provider: "agy", model: "gemini-4-neon", effort: "high" });
+  });
 });
 
-describe("userMsgIdOf（包 B consult_role 同一规则）", () => {
+describe("userMsgIdOf", () => {
   test("取没终结的回合命令里最新的一条，assistant:<id> 解出 id", () => {
     expect(userMsgIdOf([turn("assistant:u1", true, "2026-11-06T01:00:00Z"), turn("assistant:u2", false, "2026-11-06T01:01:00Z")])).toBe("u2");
     expect(userMsgIdOf([turn("assistant:u1", false, "2026-11-06T01:00:00Z"), turn("assistant:u2", false, "2026-11-06T01:01:00Z")])).toBe("u2");
@@ -267,11 +285,11 @@ describe("工具：id 只认服务端查表", () => {
     expect(r.roles[0].tasks).toEqual([{ id: "a", title: "修排序", status: "进行中" }]);
     expect(r.roles[1].tasks).toBeUndefined();
   });
-  test("list_roles：consultable = 有 git 仓库（能 consult_role），origin 原样带上；判不出来按 false", async () => {
+  test("list_roles：保留已退役的 consultable 字段为 false，origin 原样带上", async () => {
     const domain: RoleBrief = { id: "domain-erp", name: "ERP 领域", origin: "domain", dir: "/Users/dev/workspace" };
-    world({ roles: async () => [...roles, domain, { id: "broken", name: "坏的" }], consultable: async (id) => { if (id === "broken") throw new Error("git 超时"); return !id.startsWith("domain-"); } });
+    world({ roles: async () => [...roles, domain] });
     const r: any = await listRolesTool(caller());
-    expect(r.roles.map((x: any) => [x.id, x.consultable])).toEqual([["owner-internal", true], ["owner-voice-bot", true], ["domain-erp", false], ["broken", false]]);
+    expect(r.roles.map((x: any) => [x.id, x.consultable])).toEqual([["owner-internal", false], ["owner-voice-bot", false], ["domain-erp", false]]);
     expect(r.roles[2].origin).toBe("domain");
   });
   test("不是 org-main 调的：拒绝", async () => {
@@ -387,6 +405,66 @@ describe("follow_task", () => {
     expect(readLedger(w.root)[0].outcome).toBe("failed");
     world({ list: [ORG, task("t1")], send: async () => { throw Object.assign(new Error("超时"), { outcomeUnknown: true }); } });
     expect(await followTaskTool(caller(), { task_id: "t1", message: "y" })).toMatchObject({ note: expect.stringContaining("不要重发") });
+  });
+  test("原工作目录已被清理：list_tasks 自动排除空闲失效任务，follow_task 同步拒绝且不污染台账与 modelInput，卡提示标出需新开任务", async () => {
+    const w = world({
+      list: [
+        ORG,
+        task("t-alive", { roleId: "owner-internal", cwd: "/w/alive", status: "exited" }),
+        task("t-gone", { roleId: "owner-internal", cwd: "/w/gone", status: "exited" }),
+        task("t-running", { roleId: "owner-internal", cwd: "/w/gone-run", status: "running" }),
+      ],
+      cwdExists: (cwd) => cwd === "/w/alive",
+      snapshot: async () => ({ turn: "running", pending: [] }),
+    });
+    const listed: any = await listTasksTool(caller(), "owner-internal");
+    expect(listed.tasks.map((t: any) => t.task_id)).toEqual(["t-running", "t-alive"]);
+
+    await expect(followTaskTool(caller(), { task_id: "t-gone", message: "按新口径改一下" }))
+      .rejects.toThrow(/原工作目录已不存在.*dispatch_task/);
+    expect(w.sent).toHaveLength(0);
+    expect(w.patches).toHaveLength(0);
+    expect(readLedger(w.root)).toHaveLength(0);
+
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    const rows: AssistantMsg[] = [
+      { id: "u-card-dead", role: "user", text: "之前做的任务", ts: "2026-12-10T09:00:00Z" },
+      { id: "a-card-dead", role: "assistant", text: "已派给 ownward Owner", ts: "2026-12-10T09:01:00Z", replyTo: "u-card-dead", dispatch: { taskId: "t-gone", roleName: "ownward Owner", mode: "new" } },
+    ];
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+    const contMsg: AssistantMsg = { id: "u-card-dead-2", role: "user", text: "改一下", ts: "2026-12-14T09:00:00Z", threadId: "u-card-dead" };
+    const out = await orgMainOutgoing(ORG, contMsg.text, { nativeRef: "n1", busy: false }, w.root, () => "# 指令", contMsg);
+    expect(out.text).toContain("t-gone（原工作目录已清理，需改用 dispatch_task 开新任务）");
+  });
+  test("用户原话显式贴出历史分享链接时，dispatch_task 将 shareIds 写入台账并自动注入 <ownward-share-context>", async () => {
+    const shareDir = mkdtempSync(join(tmpdir(), "ownward-org-share-url-"));
+    const prevShare = cfg.share;
+    cfg.share = { root: shareDir, defaultVisibility: "passcode", defaultExpireDays: 30 };
+    try {
+      const { publishShare } = await import("./share.ts");
+      const pub = publishShare(
+        {
+          title: "标准落地 Demo",
+          html: "<h1>V1</h1>",
+          visibility: "private",
+          source: { taskId: "20261210-l3nn", roleId: "owner-internal", roleName: "ownward Owner" },
+        },
+        { root: shareDir, baseUrl: "https://own.example.com" },
+      );
+      const userText = `修改一下 https://own.example.com/share/private/${pub.entry.token} 里的统计口径`;
+      const w = world({
+        users: [user("u-share-url", userText)],
+        current: "u-share-url",
+      });
+      await dispatchTaskTool(caller(), { role: "owner-internal", instruction: "按新指标重写统计页并原地更新原分享" });
+      expect(w.dispatched).toHaveLength(1);
+      expect(w.dispatched[0]!.prompt).toContain("<ownward-share-context>");
+      expect(w.dispatched[0]!.prompt).toContain(`share_id=${pub.entry.token}`);
+      expect(readLedger(w.root)[0]).toMatchObject({ kind: "start", shareIds: [pub.entry.token] });
+    } finally {
+      cfg.share = prevShare;
+      rmSync(shareDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -539,5 +617,69 @@ describe("orgMainOutgoing：指令信封与未读结论", () => {
       cfg.share = prevShare;
       rmSync(shareDir, { recursive: true, force: true });
     }
+  });
+
+  test("主动提醒卡（Git 清理提醒 / Shift 异常卡）续聊：复用当天 nativeRef 时仍带完整主动提醒正文，且进入【当前对话卡片】索引", async () => {
+    const w = world({ list: [{ ...ORG }] });
+    const t = w.list[0]!;
+    (await orgMainOutgoing(t, "首句", { nativeRef: null, busy: false }, w.root, instr)).commit();
+    mkdirSync(join(w.root, "assistant"), { recursive: true });
+    const longGitNotice = [
+      "### 🧹 Git 清理提醒：30 个仓库未提交/未推送 · 10 个残留 Worktree · 499 条已合分支未删",
+      "**未提交 / 未推送**：",
+      ...Array.from({ length: 8 }, (_, i) => `- \`private/repo-${i}\`（\`main\`）：${i + 10} 处未提交，空闲 ${i + 1}d`),
+      "**残留 Worktree**：",
+      "- `ai-agent-lab-20261211-y01y`（unmerged）：12 个提交还没合进主检出或远端",
+      "- `internal-20261206-ijqt`（unmerged）：3 个提交还没合进主检出或远端",
+      "**可清理分支 / Stash**：",
+      "- `private/ownup`：6 条已合分支、1 条陈旧分支",
+      "",
+      "完整交互清单（免登）：https://own.example.com/share/link/git-token-123（如需我派对应角色清理已合分支或 worktree，直接回复即可）",
+    ].join("\n");
+    const rows: AssistantMsg[] = [
+      { id: "sh-routine", role: "assistant", text: "### 🔔 定时播报 · 常规汇总\n今日正常完成。", ts: "2026-12-11T08:00:00Z" },
+      { id: "git-1", role: "assistant", text: longGitNotice, ts: "2026-12-11T15:00:00Z" },
+      { id: "sh-err", role: "assistant", text: "CLI 连接超时，飞书同步失败", error: true, shift: { jobId: "probe", jobName: "线上探针", taskId: "20261211-sh9", status: "error" }, ts: "2026-12-11T15:05:00Z" },
+    ];
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+    // 1) 首次从 Git 清理提醒卡点「接着说」（即使 nativeRef 已存在且 busy=true），完整携带提醒正文、Worktree 列表与分享链接
+    const contGit: AssistantMsg = { id: "u-clean-1", role: "user", text: "帮我把残留 worktree 清掉", ts: "2026-12-11T15:40:00Z", threadId: "git-1" };
+    const gitOut = await orgMainOutgoing(t, contGit.text, { nativeRef: "daily-session", busy: true }, w.root, instr, contGit);
+    expect(gitOut.text).toContain("【当前消息在续事项卡片 thread_id=git-1】");
+    expect(gitOut.text).toContain("该卡主动提醒：");
+    expect(gitOut.text).toContain("主助手（主动提醒）");
+    expect(gitOut.text).toContain("ai-agent-lab-20261211-y01y");
+    expect(gitOut.text).toContain("https://own.example.com/share/link/git-token-123");
+    expect(gitOut.text.endsWith("\n\n帮我把残留 worktree 清掉")).toBe(true);
+
+    // 2) Shift 纯错误主动告警卡（error: true、无 user 首问）续聊不返回空白上下文，带错误正文与关联定时任务 ID
+    const contErr: AssistantMsg = { id: "u-err-1", role: "user", text: "排查一下超时原因", ts: "2026-12-11T15:41:00Z", threadId: "sh-err" };
+    const errOut = await orgMainOutgoing(t, contErr.text, { nativeRef: "daily-session", busy: false }, w.root, instr, contErr);
+    expect(errOut.text).toContain("【当前消息在续事项卡片 thread_id=sh-err】");
+    expect(errOut.text).toContain("线上探针");
+    expect(errOut.text).toContain("CLI 连接超时，飞书同步失败");
+    expect(errOut.text).toContain("关联定时执行任务：20261211-sh9");
+
+    // 3) 底部裸发也能在【当前对话卡片】索引里看到主动提醒卡（且过滤掉隐藏的常规播报）
+    const bare: AssistantMsg = { id: "u-bare", role: "user", text: "把刚才提醒里的已合分支删了", ts: "2026-12-11T15:42:00Z" };
+    const bareOut = await orgMainOutgoing(t, bare.text, { nativeRef: "daily-session", busy: false }, w.root, instr, bare);
+    expect(bareOut.text).toContain("【当前对话卡片");
+    expect(bareOut.text).toContain("thread_id=git-1");
+    expect(bareOut.text).toContain("提醒:");
+    expect(bareOut.text).not.toContain("thread_id=sh-routine");
+
+    // 4) 第二轮在同一 nativeRef 续聊该主动提醒卡：不再重复整段主动提醒历史，只带轻量摘要
+    const rowsTurn2: AssistantMsg[] = [
+      ...rows,
+      contGit,
+      { id: "a-clean-1", role: "assistant", replyTo: "u-clean-1", threadId: "git-1", text: "先确认要删哪几个 worktree？", ts: "2026-12-11T15:41:00Z" },
+    ];
+    writeFileSync(join(w.root, "assistant", "thread.jsonl"), rowsTurn2.map((x) => JSON.stringify(x)).join("\n") + "\n");
+    const contGit2: AssistantMsg = { id: "u-clean-2", role: "user", text: "全部清理", ts: "2026-12-11T15:43:00Z", threadId: "git-1" };
+    const gitOut2 = await orgMainOutgoing(t, contGit2.text, { nativeRef: "daily-session", busy: false }, w.root, instr, contGit2);
+    expect(gitOut2.text).toContain("【当前消息在续事项卡片 thread_id=git-1】");
+    expect(gitOut2.text).not.toContain("该卡最近的对话");
+    expect(gitOut2.text).toContain("先确认要删哪几个 worktree？");
   });
 });

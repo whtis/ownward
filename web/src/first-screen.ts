@@ -9,7 +9,6 @@ export const FIRST_SCREEN_FALLBACK_MS = 3_000;
 export function firstScreenDone() {
   if (done) return;
   done = true;
-  // 再让一帧：主数据刚进 signal，先把它画出来
   // 再让一帧：主数据刚进 signal，先把它画出来。后台标签页 / 无头环境 rAF 可能不来，100ms 兜底
   let ran = false;
   const run = () => { if (ran) return; ran = true; for (const fn of waiters.splice(0)) { try { fn(); } catch (e) { console.error(e); } } };
@@ -23,9 +22,4 @@ export function afterFirstScreen(fn: () => void) {
   waiters.push(fn);
 }
 
-export function firstScreenPending(): boolean { return !done; }
-
 if (typeof setTimeout === "function") setTimeout(firstScreenDone, FIRST_SCREEN_FALLBACK_MS);
-
-/** 测试用：回到「首屏还没好」 */
-export function resetFirstScreenForTests() { done = false; waiters.length = 0; }

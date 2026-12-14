@@ -11,13 +11,21 @@
 // 所以这里保持逐字比较，不引入 POSIX 上会放宽语义的大小写折叠。
 import { sep } from "path";
 
+/** Windows 下 Git 常吐出小写盘符 `c:\...` 而 `realpathSync` 吐出大写 `C:\...`；
+ *  仅对盘符首字母做大写归一，不在 POSIX 或文件名上做任何大小写折叠。 */
+export function normalizeDriveLetter(p: string): string {
+  return /^[a-z]:(?=[\\/]|$)/.test(p) ? p[0].toUpperCase() + p.slice(1) : p;
+}
+
 /** target 在 root 之内，或就是 root 本身。 */
 export function isWithin(root: string, target: string): boolean {
-  if (target === root) return true;
-  return target.startsWith(root.endsWith(sep) ? root : root + sep);
+  const r = normalizeDriveLetter(root);
+  const t = normalizeDriveLetter(target);
+  if (t === r) return true;
+  return t.startsWith(r.endsWith(sep) ? r : r + sep);
 }
 
 /** target 严格在 root 之内（等于 root 不算）。 */
 export function isStrictlyWithin(root: string, target: string): boolean {
-  return target !== root && isWithin(root, target);
+  return normalizeDriveLetter(target) !== normalizeDriveLetter(root) && isWithin(root, target);
 }

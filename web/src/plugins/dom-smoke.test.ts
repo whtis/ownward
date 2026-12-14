@@ -1,21 +1,9 @@
 // 插件中心与声明式自定义功能视图 DOM 冒烟测试：
 // 覆盖左侧目录导航、「已安装（飞书/GitHub/Gmail/股票 + IBKR/长桥 + 本地插件）」、类型/搜索筛选、侧滑检查器抽屉、
 // 切到声明式「资产总览」渲染净值与持仓、以及一键固定到左侧导航栏。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=plugins" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent",
-  "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame",
-  "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-const fetchedUrls: string[] = [];
 let portfolioPinned = false;
 
 const INSIGHTS_FIXTURE = (days: number) => ({
@@ -257,86 +245,49 @@ const PORTFOLIO_FIXTURE = {
   ],
 };
 
-beforeAll(async () => {
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    fetchedUrls.push(String(url));
-    const parsedUrl = new URL(String(url), "http://127.0.0.1:4517");
-    const p = parsedUrl.pathname;
-    if (p === "/api/plugins/apps") {
-      return new Response(JSON.stringify({
-        ok: true,
-        apps: [
-          { id: "ibkr", name: "IBKR 盈透证券", description: "盈透只读连接器", category: "broker", mcpUrl: "https://api.ibkr.com/v1/api/mcp-public", builtin: true, readOnly: true, status: "connected", hasRefreshToken: true },
-          { id: "longbridge", name: "长桥证券 Longbridge", description: "长桥只读连接器", category: "broker", mcpUrl: "https://mcp.longbridge.com", builtin: true, readOnly: true, status: "disconnected", hasRefreshToken: false },
-        ],
-      }), { status: 200 });
-    }
-    if (p === "/api/plugins") {
-      return new Response(JSON.stringify({
-        ok: true,
-        pluginsRoot: "~/.ownward/plugins",
-        plugins: [
-          {
-            id: "ownup",
-            name: "Ownup 量化与期权分析",
-            version: "2.0.0",
-            description: "只读量化分析插件",
-            displayDir: "~/.ownward/plugins/ownup → ~/workspace/private/ownup",
-            isSymlink: true,
-            manifestFormat: "ownward",
-            enabled: true,
-            state: "ready",
-            tools: ["ownup_signals", "ownup_option_walls"],
-            larkPrefixes: [],
-            roles: ["ownup", "domain-invest-life"],
-            allowedCommands: ["uv", "zt"],
-            hasSkill: true,
-            shiftsCount: 0,
-            monitorsCount: 1,
-          },
-        ],
-      }), { status: 200 });
-    }
-    if (p === "/api/plugins/views") {
-      return new Response(JSON.stringify(VIEWS_FIXTURE()), { status: 200 });
-    }
-    if (p === "/api/plugins/views/pin" && init?.method === "POST") {
-      const body = JSON.parse(String(init.body || "{}"));
-      portfolioPinned = !!body.pinned;
-      return new Response(JSON.stringify(VIEWS_FIXTURE()), { status: 200 });
-    }
-    if (p === "/api/portfolio") {
-      return new Response(JSON.stringify(PORTFOLIO_FIXTURE), { status: 200 });
-    }
-    if (p === "/api/insights") {
-      const days = Number(parsedUrl.searchParams.get("days") || "7") || 7;
-      return new Response(JSON.stringify(INSIGHTS_FIXTURE(days)), { status: 200 });
-    }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+const { win, h, render, act, until, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=plugins",
+  routes: {
+    "/api/plugins/apps": {
+      ok: true,
+      apps: [
+        { id: "ibkr", name: "IBKR 盈透证券", description: "盈透只读连接器", category: "broker", mcpUrl: "https://api.ibkr.com/v1/api/mcp-public", builtin: true, readOnly: true, status: "connected", hasRefreshToken: true },
+        { id: "longbridge", name: "长桥证券 Longbridge", description: "长桥只读连接器", category: "broker", mcpUrl: "https://mcp.longbridge.com", builtin: true, readOnly: true, status: "disconnected", hasRefreshToken: false },
+      ],
+    },
+    "/api/plugins": {
+      ok: true,
+      pluginsRoot: "~/.ownward/plugins",
+      plugins: [
+        {
+          id: "ownup",
+          name: "Ownup 量化与期权分析",
+          version: "2.0.0",
+          description: "只读量化分析插件",
+          displayDir: "~/.ownward/plugins/ownup → ~/workspace/private/ownup",
+          isSymlink: true,
+          manifestFormat: "ownward",
+          enabled: true,
+          state: "ready",
+          tools: ["ownup_signals", "ownup_option_walls"],
+          larkPrefixes: [],
+          roles: ["ownup", "domain-invest-life"],
+          allowedCommands: ["uv", "zt"],
+          hasSkill: true,
+          shiftsCount: 0,
+          monitorsCount: 1,
+        },
+      ],
+    },
+    "/api/plugins/views": () => VIEWS_FIXTURE(),
+    "POST /api/plugins/views/pin": ({ body }: { body: any }) => {
+      portfolioPinned = !!body?.pinned;
+      return VIEWS_FIXTURE();
+    },
+    "/api/portfolio": PORTFOLIO_FIXTURE,
+    "/api/insights": ({ params }: { params: URLSearchParams }) => INSIGHTS_FIXTURE(Number(params.get("days") || "7") || 7),
+  },
 });
-
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
-});
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function until(pred: () => boolean, timeoutMs = 1500) {
-  const end = Date.now() + timeoutMs;
-  while (!pred() && Date.now() < end) {
-    await act(async () => { await sleep(25); });
-  }
-}
 
 test("插件中心「已安装」展示渠道/连接器/本地插件与检查器抽屉，切到「资产总览」支持固定到左侧栏", async () => {
   const { daemonState } = await import("../state.ts");
@@ -409,8 +360,8 @@ test("插件中心「已安装」展示渠道/连接器/本地插件与检查器
   const callbackChannel = new BroadcastChannel("ownward-oauth");
   try {
     callbackChannel.postMessage({ type: "ownward-oauth-complete", ok: true, appId: "ibkr" });
-    await until(() => fetchedUrls.includes("/api/portfolio?refresh=1"));
-    expect(fetchedUrls).toContain("/api/portfolio?refresh=1");
+    await until(() => calls.some((c) => c.url === "/api/portfolio?refresh=1"));
+    expect(calls.map((c) => c.url)).toContain("/api/portfolio?refresh=1");
   } finally {
     callbackChannel.close();
   }
@@ -447,7 +398,7 @@ test("插件中心「已安装」展示渠道/连接器/本地插件与检查器
   const btn30 = root.querySelector('[data-control="days"][data-value="30"]') as HTMLElement;
   expect(btn30).not.toBeNull();
   await act(async () => { btn30.click(); });
-  await until(() => fetchedUrls.some((u) => u.includes("/api/insights?days=30")) && root.querySelector('[data-metric-id="total-tasks"] .nx-dv-kpi-val')?.textContent === "48");
+  await until(() => calls.some((c) => c.url.includes("/api/insights?days=30")) && root.querySelector('[data-metric-id="total-tasks"] .nx-dv-kpi-val')?.textContent === "48");
 
   // 角色健康度筛选「休眠」只剩休眠角色，且 integer 保留 0 不变 "—"
   const roleSec = root.querySelector('[data-section-id="role-health"]')!;

@@ -7,7 +7,7 @@ import { RunnerAgentStateProjector, toolBrief } from "./runner-consumer.ts";
 const session: any = { id: "s1", providerId: "claude", control: "ownward" };
 function project(events: { type: string; body?: unknown; commandKind?: string; reason?: string; commandId?: string; exitCode?: number }[], providerId = "claude") {
   const payloads = new Map<string, unknown>();
-  const p = new RunnerAgentStateProjector({ ...session, providerId } as any, (e: any) => payloads.get(e.eventId), (id) => ({ kind: "start-run" }) as any);
+  const p = new RunnerAgentStateProjector({ ...session, providerId } as any, (e: any) => payloads.get(e.eventId), () => ({ kind: "start-run" }) as any);
   events.forEach((e, i) => {
     const eventId = `e${i}`;
     if (e.body !== undefined) payloads.set(eventId, e.body);
@@ -68,13 +68,30 @@ describe("RunnerAgentStateProjector 消息展开", () => {
     expect(s.messages[0]).toMatchObject({ role: "system", name: "error" });
   });
 
-  test("provider-notice 相同或包含关系的连续系统消息自动去重", () => {
+  test("provider-notice 相同或包含关系的连续系统消息自动去重（仅限同轮 commandId，跨轮绝不吞掉后续轮报错）", () => {
     const s = project([
-      { type: "provider-notice", body: { category: "rate_limited", message: "You've hit your session limit" } },
-      { type: "provider-notice", body: { category: "api_error", result: "You've hit your session limit" } },
+      { type: "provider-notice", commandId: "c1", body: { category: "rate_limited", message: "You've hit your session limit" } },
+      { type: "provider-notice", commandId: "c1", body: { category: "api_error", result: "You've hit your session limit" } },
     ]);
     expect(s.messages).toHaveLength(1);
     expect(s.messages[0].text).toBe("⚠️ 撞到限流：You've hit your session limit");
+
+    // 2026-12-14 实撞回归：连续三轮因 cwd 不存在在启动前秒挂（用户消息尚未合并进 messages），
+    // 每轮各自的 provider-notice 必须独立保留，不能被上一轮的同类系统报错跨轮去重吞掉
+    const multi = project([
+      { type: "dispatching", commandId: "c1" },
+      { type: "provider-notice", commandId: "c1", body: { category: "run_rejected", reason: "provider_input_invalid", message: "Antigravity cwd 不存在或不是目录" } },
+      { type: "failed", commandId: "c1", reason: "provider_input_invalid" },
+      { type: "dispatching", commandId: "c2" },
+      { type: "provider-notice", commandId: "c2", body: { category: "run_rejected", reason: "provider_input_invalid", message: "Antigravity cwd 不存在或不是目录" } },
+      { type: "failed", commandId: "c2", reason: "provider_input_invalid" },
+      { type: "dispatching", commandId: "c3" },
+      { type: "provider-notice", commandId: "c3", body: { category: "run_rejected", reason: "provider_input_invalid", message: "Antigravity cwd 不存在或不是目录" } },
+      { type: "failed", commandId: "c3", reason: "provider_input_invalid" },
+    ], "agy");
+    expect(multi.messages).toHaveLength(3);
+    expect(multi.messages.every((m: any) => m.role === "system" && m.name === "error" && m.text.includes("Antigravity cwd 不存在或不是目录"))).toBe(true);
+    expect(multi.turnEnds).toHaveLength(3);
   });
 
   test("session-updated 带出 commands/model；request 级 usage 带出 ctxTokens（turn 级不覆盖）", () => {
@@ -600,5 +617,36 @@ describe("失败的 turn 不许在界面上无声无息", () => {
     expect(cx.messages[1]).toMatchObject({ name: "$", toolName: "$", callId: "cx-2", outcome: "ok", exitCode: 0 });
     expect(cx.messages[2]).toMatchObject({ name: "✎ 文件", callId: "cx-3", outcome: "ok", editedPaths: ["src/x.ts"] });
     expect(cx.messages[3]).toMatchObject({ name: "⚠️ ownward/list_roles", toolName: "ownward/list_roles", callId: "cx-4", outcome: "error", text: "boom" });
+  });
+
+  test("turn 命令进入 dispatching 即投影为 running（覆盖 AGY 冷启动 initialize 握手窗口），控制命令与自动 /compact 不受影响", () => {
+    const t0 = Date.parse("2026-12-11T07:16:29.000Z");
+    const s1 = project([{ type: "dispatching", commandId: "c1" }], "agy");
+    expect(s1.turn).toBe("running");
+    expect(s1.alive).toBe(true);
+    expect(s1.turnStartedAt).toBe(Date.parse("2026-08-20T00:00:00.000Z"));
+
+    // started 到达后保持 running 并以 started 时刻校准 turnStartedAt
+    const s2 = project([{ type: "dispatching", commandId: "c1" }, { type: "started", commandId: "c1" }], "agy");
+    expect(s2.turn).toBe("running");
+    expect(s2.alive).toBe(true);
+    expect(s2.turnStartedAt).toBe(Date.parse("2026-08-20T00:00:01.000Z"));
+
+    // started 前直接 failed（如 CLI 无法启动）：回落 idle 且留下报错
+    const s3 = project([{ type: "dispatching", commandId: "c1" }, { type: "failed", commandId: "c1", reason: "provider_unavailable" }], "agy");
+    expect(s3.turn).toBe("idle");
+    expect(s3.alive).toBe(false);
+    expect(s3.turnStartedAt).toBeUndefined();
+    expect(s3.messages.at(-1)).toMatchObject({ role: "system", name: "error" });
+
+    // 控制命令（set-options）的 dispatching 不应把会话闪成 running
+    const p = new RunnerAgentStateProjector(
+      { id: "s1", providerId: "agy", nativeRef: null, cwd: "/tmp", control: "ownward", recoverable: true, taskIds: ["t1"], source: "native", createdAt: new Date(t0).toISOString(), updatedAt: new Date(t0).toISOString() },
+      () => null,
+      () => ({ kind: "set-options" }),
+    );
+    p.apply({ schemaVersion: 1, eventId: "ctrl-d", sequence: 1, type: "dispatching", at: new Date(t0).toISOString(), commandId: "c-ctrl", runId: "r-ctrl", sessionId: "s1", providerId: "agy" });
+    expect(p.state().turn).toBe("idle");
+    expect(p.state().alive).toBe(false);
   });
 });

@@ -47,10 +47,10 @@ import ai.ownward.app.ui.theme.ownwardColors
 import kotlinx.coroutines.launch
 
 /**
- * 旁观 + 接管（对齐 web/tasks.js 的 pollCcObserve / adoptCc / adoptTerminal）。
+ * 旁观 + 接管。
  * 两种入口：
  *  - 外部会话（ccId）：本机 Terminal/clawd 跑的 Claude 或 Codex 会话，只读增量跟读；「接管续聊」= 签凭证 → 接管成 ownward 任务
- *  - terminal 任务（taskId）：ownward 派到 Terminal 窗口的任务，底层 Claude 会话 id 由服务端认领；「接管到引擎」一步到位
+ *  - 历史 terminal 任务（taskId）：只读增量跟读底层 Claude 会话
  * 接管成功后 onAdopted(新任务 id)，调用方直接跳会话页续聊。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -164,19 +164,15 @@ fun ObserveScreen(
     }
 
     fun adopt() {
-        if (adopting) return
+        if (adopting || isTerminal) return
         adopting = true
         scope.launch {
             try {
-                val r = if (isTerminal) {
-                    client.adoptTerminal(taskId!!)
-                } else {
-                    val id = sessionId ?: error("会话还没就绪")
-                    val cap = client.ccAdoptCapability(id)
-                    val token = cap.adoptToken
-                    if (!cap.ok || token.isNullOrBlank()) error(cap.msg.ifBlank { "无法签发接管凭证" })
-                    client.ccAdopt(id, token)
-                }
+                val id = sessionId ?: error("会话还没就绪")
+                val cap = client.ccAdoptCapability(id)
+                val token = cap.adoptToken
+                if (!cap.ok || token.isNullOrBlank()) error(cap.msg.ifBlank { "无法签发接管凭证" })
+                val r = client.ccAdopt(id, token)
                 if (!r.ok) {
                     error = r.msg
                 } else {
@@ -231,34 +227,33 @@ fun ObserveScreen(
             }
         },
         bottomBar = {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .glassBar()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-            ) {
-                Text(
-                    when {
-                        meta?.active == true -> "会话正被其他端驱动（2 分钟内有写入），空闲后才能接管"
-                        isTerminal -> "接管后 Terminal 任务收尾，会话转由 ownward 引擎续聊（Terminal 里的会话须已空闲）"
-                        else -> "接管后变成 ownward 会话，可在手机上直接续聊、审批"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (meta?.active == true) ownwardColors.Warn else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-                Button(
-                    onClick = ::adopt,
-                    enabled = !adopting && (sessionId != null || isTerminal),
-                    modifier = Modifier.fillMaxWidth(),
+            if (!isTerminal) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .glassBar()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    if (adopting) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text("正在接管…")
-                    } else {
-                        Text(if (isTerminal) "接管到引擎" else "接管续聊")
+                    Text(
+                        if (meta?.active == true) "会话正被其他端驱动（2 分钟内有写入），空闲后才能接管"
+                        else "接管后变成 ownward 会话，可在手机上直接续聊、审批",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (meta?.active == true) ownwardColors.Warn else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    Button(
+                        onClick = ::adopt,
+                        enabled = !adopting && sessionId != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (adopting) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("正在接管…")
+                        } else {
+                            Text("接管续聊")
+                        }
                     }
                 }
             }

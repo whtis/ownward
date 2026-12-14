@@ -1,0 +1,271 @@
+# Windows Desktop Setup (.exe) & silent auto-update (.zip) build and release.
+# Triggered alongside macos-release.yml on formal vX.Y.Z tags in whtis/ownward.
+name: windows-release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+      - "windows-v*"
+      - "windows-test*"
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: "Optional GitHub Release tag to publish assets to (e.g. windows-v4.9.0+202612101)"
+        required: false
+        type: string
+      source_run_id:
+        description: "Optional completed windows-release run ID to reuse artifact from (skips Windows build)"
+        required: false
+        type: string
+
+concurrency:
+  group: windows-release-${{ github.ref }}-${{ github.event.inputs.publish_tag || 'build' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.source_run_id == ''
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RELEASE: ${{ github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+    steps:
+      - name: Enable Git longpaths on Windows
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/windows
+          cache-on-failure: "true"
+
+      - name: Ensure Inno Setup compiler is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Read version and validate tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME=$(python -c 'import json; print(json.load(open("package.json", encoding="utf-8"))["version"])')
+          BUILD=$(awk '/versionCode = [0-9]+/ {print $3; exit}' clients/android/app/build.gradle.kts)
+          [ -n "$NAME" ] && [[ "$BUILD" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing version or build number"; exit 1; }
+          if [ "$RELEASE" = "true" ]; then
+            EXPECT="v${NAME}"
+            [ "$GITHUB_REF_NAME" = "$EXPECT" ] || { echo "::error::tag $GITHUB_REF_NAME does not match package.json version ($EXPECT)"; exit 1; }
+          fi
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
+          {
+            echo "name=$NAME"
+            echo "build=$BUILD"
+            echo "arch=x64"
+            echo "prerelease=$PRE"
+            echo "setup=Ownward-Windows-x64-Setup.exe"
+            echo "zip=Ownward-Windows-x64.zip"
+          } >> "$GITHUB_OUTPUT"
+          echo "Windows desktop $NAME ($BUILD) arch=x64 ref=$GITHUB_REF_NAME release=$RELEASE"
+
+      - name: Build Windows Setup.exe and atomic self-update ZIP
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_PFX_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+          WINDOWS_AZURE_SIGN_DLIB: ${{ secrets.WINDOWS_AZURE_SIGN_DLIB }}
+          WINDOWS_AZURE_SIGN_METADATA: ${{ secrets.WINDOWS_AZURE_SIGN_METADATA }}
+        run: |
+          pwsh -File clients/windows/build.ps1 -Version "${{ steps.ver.outputs.name }}" -BuildNumber "${{ steps.ver.outputs.build }}" -OutDir dist
+
+      - name: Package Windows release metadata
+        shell: bash
+        env:
+          SETUP_NAME: ${{ steps.ver.outputs.setup }}
+          ZIP_NAME: ${{ steps.ver.outputs.zip }}
+          NAME: ${{ steps.ver.outputs.name }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          ARCH: ${{ steps.ver.outputs.arch }}
+        run: |
+          set -euo pipefail
+          [ -f "dist/$SETUP_NAME" ] || { echo "::error::Missing built installer: dist/$SETUP_NAME"; exit 1; }
+          [ -f "dist/$ZIP_NAME" ] || { echo "::error::Missing built update ZIP: dist/$ZIP_NAME"; exit 1; }
+          SETUP_SHA=$(awk '{print $1}' "dist/${SETUP_NAME}.sha256")
+          ZIP_SHA=$(awk '{print $1}' "dist/${ZIP_NAME}.sha256")
+          ZIP_SIZE=$(python -c 'import os,sys; print(os.path.getsize(sys.argv[1]))' "dist/$ZIP_NAME")
+          NOTES=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            NOTES=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | python -c 'import sys; print(sys.stdin.read().strip())')
+          fi
+          python - "$NAME" "$BUILD" "$ARCH" "$NOTES" "$SETUP_SHA" "$ZIP_SHA" "$ZIP_SIZE" > dist/windows.json <<'WINDOWS_META_PY'
+          import json, pathlib, re, sys
+          name, build, arch, notes, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4].strip(), sys.argv[5].strip()
+          update_sha = sys.argv[6].strip() if len(sys.argv) > 6 else ""
+          update_size = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7].isdigit() else 0
+          generic = {f"release: Ownward {name}", f"Ownward {name}", f"Ownward {name} ({build})"}
+          if (not notes or notes in generic) and pathlib.Path("CHANGELOG.md").is_file():
+            txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+            m = re.search(rf"^##\s+\[{re.escape(name)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", txt, flags=re.M | re.S)
+            if m and m.group(1).strip():
+              notes = m.group(1).strip()
+          meta = {
+            "ok": True,
+            "versionName": name,
+            "build": build,
+            "arch": arch,
+            "minWindows": "10.0.19041",
+            "notes": notes,
+            "sha256": sha,
+          }
+          if update_sha:
+            meta["updateSha256"] = update_sha
+          if update_size > 0:
+            meta["updateSizeBytes"] = update_size
+          print(json.dumps(meta, ensure_ascii=False))
+          WINDOWS_META_PY
+          {
+            echo "### Windows Desktop (x64 / Windows 10 2004+ & Windows 11)"
+            echo
+            echo '```'
+            cat "dist/${SETUP_NAME}.sha256"
+            cat "dist/${ZIP_NAME}.sha256"
+            echo '```'
+            echo
+            echo "- 安装与升级：免管理员权限安装，双击 \`$SETUP_NAME\` 即可完成部署；已安装用户会在后台自动静默预下载并一键重启更新。"
+            echo "- 若首次打开出现 Windows SmartScreen 提示，核对上方 SHA-256 后点击「更多信息 → 仍要运行」。"
+          } > dist/WINDOWS_SECTION.md
+          {
+            echo "## Ownward $NAME ($BUILD)"
+            echo
+            if [ -n "$NOTES" ]; then echo "$NOTES"; echo; fi
+            cat dist/WINDOWS_SECTION.md
+          } > dist/WINDOWS_RELEASE_NOTES.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ownward-windows-release
+          path: |
+            dist/Ownward-Windows-*.exe
+            dist/Ownward-Windows-*.exe.sha256
+            dist/Ownward-Windows-*.zip
+            dist/Ownward-Windows-*.zip.sha256
+            dist/windows.json
+            dist/WINDOWS_SECTION.md
+            dist/WINDOWS_RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: >-
+      !cancelled() && (
+        (github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success') ||
+        (startsWith(github.ref, 'refs/tags/windows-v') && needs.build.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_tag != '' && (
+          (github.event.inputs.source_run_id != '' && needs.build.result == 'skipped') ||
+          (github.event.inputs.source_run_id == '' && needs.build.result == 'success')
+        ))
+      )
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-publish-${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_tag) || github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag comes from main
+        if: github.repository == 'whtis/ownward' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          TAG_COMMIT=$(git rev-list -n 1 "$GITHUB_REF")
+          git merge-base --is-ancestor "$TAG_COMMIT" origin/main || {
+            echo "::error::Formal desktop release tag must point to a commit reachable from main"; exit 1
+          }
+
+      - name: Download artifact from current run
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.source_run_id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ownward-windows-release
+          path: dist
+
+      - name: Download artifact from existing source run
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.source_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.inputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::Invalid source_run_id: $SOURCE_RUN_ID"; exit 1; }
+          mkdir -p dist
+          gh run download "$SOURCE_RUN_ID" -R "$GITHUB_REPOSITORY" -n ownward-windows-release -D dist
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          SETUP=$(find dist -maxdepth 1 -type f -name 'Ownward-Windows-*.exe' -print -quit)
+          [ -n "$SETUP" ] || { echo "::error::artifact missing Windows Setup.exe"; exit 1; }
+          SHA_FILE="${SETUP}.sha256"
+          [ -f "$SHA_FILE" ] || { echo "::error::artifact missing Setup sha256"; exit 1; }
+          (cd dist && sha256sum -c "$(basename "$SHA_FILE")")
+          ZIP=$(find dist -maxdepth 1 -type f -name 'Ownward-Windows-*.zip' -print -quit)
+          ZIP_SHA_FILE="${ZIP}.sha256"
+          ASSETS=("$SETUP" "$SHA_FILE" dist/windows.json)
+          if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+            ASSETS+=("$ZIP")
+            if [ -f "$ZIP_SHA_FILE" ]; then
+              (cd dist && sha256sum -c "$(basename "$ZIP_SHA_FILE")")
+              ASSETS+=("$ZIP_SHA_FILE")
+            fi
+          fi
+          NAME=$(python3 -c 'import json; print(json.load(open("dist/windows.json"))["versionName"])')
+          PRE=false; case "$NAME" in *-*) PRE=true;; esac
+          TITLE="Ownward Windows $NAME"
+          if [[ "$TAG" == v* ]]; then TITLE="Ownward $NAME"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release already exists; uploading Windows assets"
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            EXISTING_BODY=$(gh release view "$TAG" --json body -q .body || true)
+            EDIT_ARGS=(--title "$TITLE")
+            if [ -f dist/WINDOWS_SECTION.md ] && [[ "$EXISTING_BODY" != *"### Windows Desktop"* ]]; then
+              printf '%s\n\n%s\n' "$EXISTING_BODY" "$(cat dist/WINDOWS_SECTION.md)" > dist/MERGED_RELEASE_NOTES.md
+              EDIT_ARGS+=(--notes-file dist/MERGED_RELEASE_NOTES.md)
+            fi
+            if [ "$PRE" = "false" ]; then EDIT_ARGS+=(--latest); fi
+            gh release edit "$TAG" "${EDIT_ARGS[@]}"
+          else
+            ARGS=(--title "$TITLE" --notes-file dist/WINDOWS_RELEASE_NOTES.md)
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+              ARGS+=(--verify-tag)
+            else
+              ARGS+=(--target "$GITHUB_SHA")
+            fi
+            if [ "$PRE" = "true" ]; then
+              ARGS+=(--prerelease --latest=false)
+            else
+              ARGS+=(--latest)
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" "${ARGS[@]}"
+          fi
+          gh release view "$TAG" --json url -q .url

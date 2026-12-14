@@ -14,7 +14,7 @@ import { llmJson } from "./llm.ts";
 import { ALL_SCOPES, inboxDir, projectDir, SCOPES_ON, scopeForRemote, VAULT_ROOT, type Scope } from "./paths.ts";
 import { projectReadmeSkeleton } from "./project-knowledge.ts";
 import { captureRouteLines, configuredRoutes, pickRoute, routesFor, type ProjectRoute } from "./project-routes.ts";
-import { DATA, cfg, ensureDir, fmt, log, writeFileAtomic } from "./util.ts";
+import { DATA, ensureDir, fmt, log, writeFileAtomic } from "./util.ts";
 import { loadTasks } from "./dispatch.ts";
 
 const STATE_FILE = join(DATA, "capture.json");

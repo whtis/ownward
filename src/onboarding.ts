@@ -10,6 +10,8 @@ import { createHash, randomUUID } from "crypto";
 import { homedir } from "os";
 import { basename, dirname, isAbsolute, join } from "path";
 import { probeInstalledClis, type CliProbeSnapshot, type ProbedCliId } from "./config/cli-probe.ts";
+import { killProcessByTimeout } from "./process-tree.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 import { applyConfigPatches, loadSettings, type SettingsFiles } from "./config/index.ts";
 import { currentEffectiveEngine } from "./engine-router.ts";
 import { fsyncSync, writeFileAtomic } from "./fs-durable.ts";
@@ -169,12 +171,13 @@ function defaultListObserved(): Promise<ObservedSessionSummary[]> {
 
 async function defaultSpawnInstall(cmd: string[], timeoutMs: number): Promise<{ code: number; stderr: string }> {
   try {
-    const proc = Bun.spawn(cmd, {
+    const env = { ...process.env, HOME: process.env.HOME || homedir() };
+    const proc = Bun.spawn(resolveSpawnCommand(cmd, { env }), {
       stdout: "ignore",
       stderr: "pipe",
-      env: { ...process.env, HOME: process.env.HOME || homedir() },
+      env,
     });
-    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, timeoutMs);
+    const timer = setTimeout(() => { killProcessByTimeout(proc); }, timeoutMs);
     const [code, stderrBuf] = await Promise.all([
       proc.exited,
       new Response(proc.stderr).text().catch(() => ""),
@@ -300,8 +303,13 @@ export async function scanOnboardingState(welcome = false) {
     titles: string[];
   }>();
 
+  const byCwd = new Map<string, ProjectIdentity | null>();
   for (const s of sessions) {
-    const id = s.identity === undefined ? deps.identityOf(s.cwd) : s.identity;
+    let id = s.identity;
+    if (id === undefined) {
+      if (!byCwd.has(s.cwd)) byCwd.set(s.cwd, deps.identityOf(s.cwd));
+      id = byCwd.get(s.cwd) ?? null;
+    }
     if (!id || isWithinRoleVault(id.root)) continue;
     const key = `${id.scope}:${id.slug}`;
     let bucket = byKey.get(key);
@@ -368,7 +376,10 @@ export async function installOnboardingCli(cliId: string) {
   const bunBin = process.execPath || "bun";
   let res = await deps.spawnInstall([bunBin, "add", "-g", def.pkg], 90_000);
   if (res.code !== 0) {
-    const npmPrefix = join(process.env.HOME || homedir(), ".npm-global");
+    const home = process.env.HOME || homedir();
+    const npmPrefix = process.platform === "win32"
+      ? join(process.env.APPDATA || join(home, "AppData", "Roaming"), "npm")
+      : join(home, ".npm-global");
     mkdirSync(npmPrefix, { recursive: true });
     res = await deps.spawnInstall(["npm", "install", "-g", "--prefix", npmPrefix, def.pkg], 90_000);
   }

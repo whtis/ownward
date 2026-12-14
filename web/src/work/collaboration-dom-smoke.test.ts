@@ -1,15 +1,15 @@
-import { afterAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
-import type { CollaborationView } from "../types.ts";
+import { expect, test } from "bun:test";
+import type { AssistantThreadOrigin, CollaborationView } from "../types.ts";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=root" });
-const global = globalThis as any, saved: Record<string, unknown> = {};
-for (const key of ["window", "document", "location", "history", "navigator", "localStorage", "HTMLElement", "Element", "Node", "Text", "Event", "MouseEvent", "CustomEvent", "addEventListener", "removeEventListener", "dispatchEvent"]) {
-  saved[key] = global[key]; const value = (win as any)[key]; global[key] = typeof value === "function" && /^[a-z]/.test(key) ? value.bind(win) : value;
-}
-afterAll(() => { for (const key of Object.keys(saved)) global[key] = saved[key]; win.close(); });
-const { h, render } = await import("preact"), { act } = await import("preact/test-utils");
-const { Collaboration } = await import("./Collaboration.tsx");
+let AssistantThreadBar: typeof import("./Collaboration.tsx").AssistantThreadBar;
+let Collaboration: typeof import("./Collaboration.tsx").Collaboration;
+const { h, render, act } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=root",
+  setup: async () => {
+    ({ AssistantThreadBar, Collaboration } = await import("./Collaboration.tsx"));
+  },
+});
 const view: CollaborationView = { rootTaskId: "root", lastAt: 1, running: 0, reported: 0, needsAttention: 1, truncated: false, nodes: [
   { id: "root", taskId: "root", parentTaskId: null, depth: 0, title: "修复统计", roleName: "统计 Owner", purpose: "work", state: "ended", summary: "", prUrl: "" },
   { id: "review", taskId: "review", parentTaskId: "root", depth: 1, title: "<img src=x onerror=alert(1)>", roleName: "评审 Owner", purpose: "review", state: "failed", summary: "生产回读失败，尚未验收", prUrl: "javascript:alert(1)" },
@@ -59,5 +59,38 @@ test("无异常且子任务已回报时：折叠态仍统计已回报数并直�
   expect(backChip.textContent).toContain("主事项");
   await act(() => backChip.click());
   expect(new URLSearchParams(location.search).get("item")).toBe("root");
+  await act(() => render(null, root)); root.remove();
+});
+
+test("AssistantThreadBar：在子任务详情展示「← 主对话」事卡回跳入口及同轮兄弟任务切换芯片", async () => {
+  const origin: AssistantThreadOrigin = {
+    id: "as:mxkjlpvh-kze7h",
+    threadId: "mxkjlpvh-kze7h",
+    title: "🧹 Git 清理提醒：4 个仓库未提交/未推送",
+    headline: "🧹 Git 清理提醒：4 个仓库未提交/未推送",
+    siblings: [
+      { taskId: "20261213-jfws", title: "看下四个仓库", headline: "核查仓库遗留状态", roleName: "ownward Owner", project: "internal", column: "done" },
+      { taskId: "20261213-ui3e", title: "看下四个仓库", headline: "核查本地改动与分支", roleName: "ERP Owner", project: "erp", column: "running" },
+      { taskId: "20261213-adaw", title: "看下四个仓库", headline: "核查分支与文件清理条件", roleName: "Billing Owner", project: "billing", column: "needs-you", failed: true },
+    ],
+  };
+  const root = document.createElement("div"); document.body.appendChild(root);
+  await act(() => render(h(AssistantThreadBar, { origin, selected: "20261213-jfws" }), root));
+
+  const parentBtn = root.querySelector<HTMLButtonElement>('[data-act="open-assistant-thread"]')!;
+  expect(parentBtn).not.toBeNull();
+  expect(parentBtn.textContent).toContain("主对话");
+  expect(parentBtn.textContent).toContain("Git 清理提醒");
+
+  const sibBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-act="open-assistant-sibling"]')];
+  expect(sibBtns.map((b) => b.dataset.taskId)).toEqual(["20261213-ui3e", "20261213-adaw"]);
+  expect(sibBtns[0]?.dataset.state).toBe("running");
+  expect(sibBtns[1]?.dataset.state).toBe("failed");
+
+  await act(() => sibBtns[0]!.click());
+  expect(new URLSearchParams(location.search).get("item")).toBe("20261213-ui3e");
+
+  await act(() => parentBtn.click());
+  expect(new URLSearchParams(location.search).get("item")).toBe("as:mxkjlpvh-kze7h");
   await act(() => render(null, root)); root.remove();
 });

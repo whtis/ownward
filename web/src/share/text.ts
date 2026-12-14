@@ -93,6 +93,10 @@ export function htmlToMd(node: Node): string {
     if (n.nodeType !== 1 && n.nodeType !== 11) return "";
     if (n.nodeType === 11) return kids(n);
     const el = n as Element, tag = el.tagName.toLowerCase();
+    if (tag === "button" && el.classList?.contains("nx-local-file")) {
+      const name = (el.querySelector(".nx-lf-name")?.textContent || el.textContent || "").trim();
+      return name ? `\`${name}\`` : "";
+    }
     if (/^(img|button|svg|script|style|input|textarea)$/.test(tag)) return "";
     if (tag === "br") return "\n";
     if (tag === "pre") return `\n\`\`\`\n${(el.textContent || "").replace(/\n$/, "")}\n\`\`\`\n\n`;

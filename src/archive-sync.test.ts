@@ -234,6 +234,12 @@ describe("archive-sync：主对话事卡与侧边栏会话双向归档同步", (
     expect(restored).toEqual({ restoredTask: true, syncedThreadIds: ["u-res"] });
     expect(readArchivedThreads(root)["u-res"]).toBeUndefined();
     expect(archivedSessions(root)["t-resurrect"]).toBeUndefined();
+
+    // 若外层已先同步 restoreSession(taskId)，传入 alreadyRestoredTask: true 仍会连带恢复已归档主卡
+    writeJson(root, "assistant/archived.json", { "u-res": "2026-12-10T09:00:00.000Z" });
+    const restoredAsync = await restoreTaskAndLinkedThreads("t-resurrect", root, { alreadyRestoredTask: true });
+    expect(restoredAsync).toEqual({ restoredTask: true, syncedThreadIds: ["u-res"] });
+    expect(readArchivedThreads(root)["u-res"]).toBeUndefined();
   });
 
   test("升级为协作室的主卡片：协作室与主卡片归档/恢复双向同步，运行中协作室拒绝归档主卡", async () => {

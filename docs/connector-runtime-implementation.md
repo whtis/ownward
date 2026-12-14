@@ -6,7 +6,7 @@ Kernel 契约位于 `src/kernel/connectors/`：严格 manifest、整数 `kernelA
 
 领域消费由唯一的 Domain Dispatcher 负责：priority card 与普通事件各自串行、共享原子 journal 锁，因此 card 不会被 nightly 等长投影阻塞，Triage 也不再是第二个投影入口。普通事件入队后异步投影，durable spool 负责崩溃恢复；card 则等待即时内存投影完成。daemon 重启时从 ready/processing spool 恢复，有界状态快照记录实例 owner/lease：同 owner 的有效 lease 才跳过，旧 owner 即使 lease 未过期也立即显式收敛为 unknown/terminal。GitHub/daily 等幂等投影已知失败最多重试三次；card callback 非幂等，第一次失败即 terminal + Action，不做即时重放。系统只承诺 at-least-once ingest，不宣称 exactly-once。
 
-外部 Connector 与外部 Vertical 使用同一信任原则：绝对路径仅代表被发现；默认 disabled，且必须 `enabled:true` + `trusted:true` 双门后才能执行。外部代码不被 daemon 同进程 import，而是在独立 Connector Host 子进程中通过 capability-authenticated、1 MiB framed Unix IPC 调用 manifest 已获授的异步 `publish/checkpoint/secret/reportHealth/log`。每个 source 的 poll/连接结果通过 `reportHealth` 主动进入 Runtime；显式 `probe()` 也能探测，`health()` 只返回纯只读快照。关闭采用 TERM→有界 KILL→wait→临时目录清理，start/stop 之间有跨 connector barrier。该边界不是 OS sandbox。
+内置采集源运行在同进程受控生命周期内：通过 `LifecycleCapability` 与 `AbortSignal` 管理写权限与关闭边界，每个 source 的 poll/连接结果通过 `reportHealth` 主动进入 Runtime；显式 `probe()` 也能探测，`health()` 只返回纯只读快照。start/stop 之间有跨 connector barrier。自定义领域集成通过 `~/.ownward/plugins/` 文件约定插件与远程 MCP 网关承载，不再启动独立外部 Connector Host 子进程。
 
 first-party Lark/GitHub/Gmail/stock manifest 已登记，旧 `sources.*` 配置继续作为兼容配置入口。daemon 只启动 Connector Registry 一条采集链；旧 `startX` 入口也只委托同一个 Registry。长连接消息、卡片回调和 Lark nightly 都产标准事件，Action/未读/digest 在 policy consumer 投影。GitHub snapshot ID 带 boot + emission nonce，即使 checkpoint 损坏被隔离、observation 回退，也不会与 accepted 历史相撞。旧扁平 key 与新 namespace-qualified key 的硬匹配只存在于 domain consumer/Lark reaction filter，并有双格式 fixture；Triage/digest 不按 key 解 payload。
 

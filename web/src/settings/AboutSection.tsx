@@ -3,8 +3,12 @@
 // - 普通浏览器内通过 GET /api/app/macos?remote=1 拉取公开更新源并对比当前版本；
 // - 检查更新行副标题只写更新状态，不重复当前版本号（页脚已出现一次）；外链保留源码与项目主页。
 import { useEffect, useState } from "preact/hooks";
-import { safeUrl } from "../conversation/md.ts";
-import { desktopBridge, openDesktopConnectionSettings } from "../desktop-bridge.ts";
+import { mdHtml, safeUrl } from "../conversation/md.ts";
+import {
+  desktopBridge,
+  openDesktopConnectionSettings,
+  type DesktopServerProfile,
+} from "../desktop-bridge.ts";
 import { t } from "../i18n.ts";
 import { daemonState } from "../state.ts";
 import { Panel } from "./bits.tsx";
@@ -26,10 +30,14 @@ export interface MacosReleaseInfo {
 
 export interface DesktopUpdateBridgeState {
   isDesktop: boolean;
+  platform?: "macos" | "windows";
   mode?: "local" | "remote";
   isRemote?: boolean;
   serverOrigin?: string;
   serverLabel?: string;
+  activeProfileId?: string;
+  canConnectRemote?: boolean;
+  profiles?: DesktopServerProfile[];
   localNotificationsEnabled?: boolean;
   version?: string;
   build?: number;
@@ -93,6 +101,9 @@ export function AboutSection() {
           isRemote: bridge.isRemote,
           serverOrigin: bridge.serverOrigin,
           serverLabel: bridge.serverLabel,
+          activeProfileId: bridge.activeProfileId,
+          canConnectRemote: bridge.canConnectRemote,
+          profiles: bridge.profiles,
           localNotificationsEnabled: bridge.localNotificationsEnabled,
           version: bridge.version,
           build: bridge.build,
@@ -100,6 +111,7 @@ export function AboutSection() {
         }
       : null,
   );
+  const [switchingId, setSwitchingId] = useState("");
   const [webPhase, setWebPhase] = useState<"idle" | "checking" | "upToDate" | "available" | "failed">("idle");
   const [webRelease, setWebRelease] = useState<MacosReleaseInfo | null>(null);
   const [webErr, setWebErr] = useState("");
@@ -109,18 +121,27 @@ export function AboutSection() {
     if (!b) return;
     const onState = (e: Event) => {
       const detail = (e as CustomEvent<DesktopUpdateBridgeState>).detail;
-      if (detail && typeof detail === "object") setNativeState(detail);
+      if (detail && typeof detail === "object") {
+        setNativeState(detail);
+        setSwitchingId("");
+      }
     };
     window.addEventListener("ownward:desktop-update", onState);
     b.post?.("getState");
     return () => window.removeEventListener("ownward:desktop-update", onState);
   }, []);
 
-  const st = daemonState.value as { version?: string; build?: string } | null;
+  const st = daemonState.value as { version?: string; build?: string; platform?: string } | null;
   const isDesktop = !!bridge;
+  const isWindowsClient = (nativeState?.platform || bridge?.platform) === "windows"
+    || (!isDesktop && (st?.platform === "win32" || (typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent || ""))));
   const isRemote = !!(nativeState?.isRemote ?? bridge?.isRemote ?? (nativeState?.mode === "remote" || bridge?.mode === "remote"));
   const serverLabel = nativeState?.serverLabel || bridge?.serverLabel || "";
   const serverOrigin = nativeState?.serverOrigin || bridge?.serverOrigin || "";
+  const canConnectRemote = nativeState?.canConnectRemote ?? bridge?.canConnectRemote ?? true;
+  const profiles: DesktopServerProfile[] = Array.isArray(nativeState?.profiles)
+    ? nativeState.profiles
+    : (Array.isArray(bridge?.profiles) ? bridge.profiles : []);
   const phase = isDesktop ? (nativeState?.phase || "idle") : webPhase;
   const available = isDesktop ? (nativeState?.available || null) : webRelease;
   const errorText = isDesktop ? (nativeState?.error || "") : webErr;
@@ -134,7 +155,8 @@ export function AboutSection() {
     }
     setWebPhase("checking");
     setWebErr("");
-    const r = await rawGet<MacosReleaseInfo & { ok?: boolean; msg?: string }>("/api/app/macos?remote=1");
+    const feedRoute = isWindowsClient ? "/api/app/windows?remote=1" : "/api/app/macos?remote=1";
+    const r = await rawGet<MacosReleaseInfo & { ok?: boolean; msg?: string }>(feedRoute);
     if (!r.ok || !r.body?.ok || !r.body.versionName) {
       setWebPhase("failed");
       setWebErr(r.body?.msg || r.message || t("检查更新失败"));
@@ -193,7 +215,9 @@ export function AboutSection() {
     if (phase === "ready") {
       return autoSwapReady
         ? t("v{0} 已在后台校验就绪，可重启更新或退出时自动安装", available?.versionName || "")
-        : t("安装包已通过校验并打开，请拖入「应用程序」替换后重启");
+        : (isWindowsClient
+            ? t("安装包已通过校验并打开，请按安装向导完成更新后重启")
+            : t("安装包已通过校验并打开，请拖入「应用程序」替换后重启"));
     }
     if (phase === "available" && available) {
       return available.build > 0
@@ -202,6 +226,9 @@ export function AboutSection() {
     }
     if (phase === "upToDate") return t("已是最新版本");
     if (phase === "failed") return t("检查未完成");
+    if (isWindowsClient) {
+      return isRemote ? t("检查本机 Windows 桌面客户端更新（不影响远端主机服务）") : t("检查最新 Windows 桌面版本");
+    }
     return isRemote ? t("检查本机 macOS 桌面客户端更新（不影响远端主机服务）") : t("检查最新 macOS 桌面版本");
   })();
 
@@ -232,10 +259,92 @@ export function AboutSection() {
               </span>
             </div>
             <div class="nx-set-about-acts">
+              {canConnectRemote && (
+                <button
+                  type="button"
+                  class="nx-btn sm"
+                  data-act="add-device"
+                  onClick={() => bridge?.post?.("openConnectionSettings", { mode: "add" })}
+                >
+                  {t("添加设备")}
+                </button>
+              )}
               <button type="button" class="nx-btn sm" data-act="open-connection-settings" onClick={openDesktopConnectionSettings}>
                 {t("连接与服务器…")}
               </button>
             </div>
+          </div>
+        )}
+        {isDesktop && profiles.length > 0 && (
+          <div class="nx-set-devices" data-about-devices="true">
+            <div class="nx-set-device-row" data-device-id="local" data-active={!isRemote ? "true" : undefined}>
+              <span class="nx-set-device-dot" data-on={!isRemote ? "true" : undefined} aria-hidden="true" />
+              <div class="nx-set-device-main">
+                <div class="nx-set-device-title">
+                  <b>{t("本机模式")}</b>
+                  {!isRemote && <span class="nx-tag">{t("当前连接")}</span>}
+                </div>
+                <span class="nx-dim mono">127.0.0.1</span>
+              </div>
+              <div class="nx-set-about-acts">
+                {isRemote && (
+                  <button
+                    type="button"
+                    class="nx-btn sm"
+                    data-act="switch-device-local"
+                    disabled={!!switchingId}
+                    onClick={() => {
+                      setSwitchingId("local");
+                      bridge?.post?.("switchToLocal");
+                    }}
+                  >
+                    {switchingId === "local" ? t("切换中…") : t("切换")}
+                  </button>
+                )}
+              </div>
+            </div>
+            {profiles.map((p) => {
+              const active = isRemote && (p.active === true || p.id === (nativeState?.activeProfileId || bridge?.activeProfileId));
+              return (
+                <div class="nx-set-device-row" key={p.id} data-device-id={p.id} data-active={active ? "true" : undefined}>
+                  <span class="nx-set-device-dot" data-on={active ? "true" : undefined} aria-hidden="true" />
+                  <div class="nx-set-device-main">
+                    <div class="nx-set-device-title">
+                      <b>{p.displayLabel || p.hostDisplay || p.url}</b>
+                      {active && <span class="nx-tag">{t("当前连接")}</span>}
+                    </div>
+                    <span class="nx-dim mono">{p.hostDisplay || p.url}</span>
+                  </div>
+                  <div class="nx-set-about-acts">
+                    {!active && (
+                      <button
+                        type="button"
+                        class="nx-btn sm"
+                        data-act="switch-device"
+                        data-profile-id={p.id}
+                        disabled={!canConnectRemote || !!switchingId}
+                        onClick={() => {
+                          setSwitchingId(p.id);
+                          bridge?.post?.("switchToProfile", { profileId: p.id });
+                        }}
+                      >
+                        {switchingId === p.id ? t("切换中…") : t("切换")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="nx-btn sm ghost"
+                      data-act="edit-device"
+                      data-profile-id={p.id}
+                      disabled={!!switchingId}
+                      onClick={() => bridge?.post?.("openConnectionSettings", { mode: "edit", profileId: p.id })}
+                    >
+                      {t("编辑")}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
         {isDesktop && isRemote && (
@@ -247,7 +356,7 @@ export function AboutSection() {
                 checked={nativeState?.localNotificationsEnabled !== false}
                 onChange={(e) => toggleLocalNotify((e.currentTarget as HTMLInputElement).checked)}
               />
-              <span>{t("在此 Mac 上接收系统通知")}</span>
+              <span>{isWindowsClient ? t("在此 Windows 设备上接收系统通知") : t("在此 Mac 上接收系统通知")}</span>
             </label>
           </div>
         )}
@@ -305,9 +414,15 @@ export function AboutSection() {
 
         {available && (phase === "available" || phase === "downloading" || phase === "ready") && (
           <div class="nx-set-about-notes">
-            {available.notes && <p>{available.notes}</p>}
+            {available.notes?.trim() && (
+              <div class="nx-set-about-notes-md nx-md" dangerouslySetInnerHTML={{ __html: mdHtml(available.notes.trim()) }} />
+            )}
             {isSource && (
-              <p class="nx-dim">{t("当前为源码安装，建议使用 git pull 或 own stage 升级；也可下载桌面 DMG。")}</p>
+              <p class="nx-dim">
+                {isWindowsClient
+                  ? t("当前为源码安装，建议使用 git pull 升级；也可前往发行页下载 Windows 桌面安装包。")
+                  : t("当前为源码安装，建议使用 git pull 或 own stage 升级；也可下载桌面 DMG。")}
+              </p>
             )}
             <div class="nx-set-acts">
               <a class="nx-use-link" href={safeUrl(available.releaseUrl || RELEASES_URL) || RELEASES_URL} target="_blank" rel="noopener noreferrer">

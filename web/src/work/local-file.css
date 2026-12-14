@@ -1,0 +1,344 @@
+/* 对话中的行内本地文件链接与就地预览弹窗（DESIGN.md 纸墨 / 石墨克制风格）。
+ * 全部走 /style.css 变量，零硬编码色值，卡片 1px 边无阴影，阴影只留给原生 <dialog> 弹层。 */
+
+/* ============ 行内可点击 file:// 文件标签 ============ */
+.nx-md button.nx-local-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  vertical-align: -2px;
+  margin: 0 1px;
+  padding: 1px 7px 1px 5px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.nx-md button.nx-local-file:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
+}
+.nx-md button.nx-local-file:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.nx-lf-svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: .85;
+}
+.nx-lf-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nx-lf-line {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 可点击的用户上传附件卡 */
+.nx-file-card[data-clickable="true"] {
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.nx-file-card[data-clickable="true"]:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
+}
+.nx-file-card[data-clickable="true"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* ============ 本地文件预览弹窗 ============ */
+.nx-lf-dialog {
+  --nx-dialog-w: 920px;
+  height: min(82vh, 760px);
+  height: min(82dvh, 760px);
+}
+.nx-lf-head {
+  align-items: flex-start;
+  gap: 10px;
+}
+.nx-lf-head-ico {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin-top: 1px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-row);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+}
+.nx-lf-head-ico svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.nx-lf-head-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nx-lf-head-meta .nx-dialog-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nx-lf-head-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.nx-lf-meta-bits {
+  flex: none;
+  color: var(--text-secondary);
+}
+.nx-lf-meta-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nx-lf-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+}
+.nx-lf-bar-l, .nx-lf-bar-r {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.nx-lf-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--sf-1);
+}
+[data-theme="light"] .nx-lf-body {
+  background: var(--sf-2);
+}
+
+.nx-lf-trunc {
+  flex: none;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.nx-lf-md-wrap {
+  padding: 18px 22px 24px;
+}
+
+.nx-lf-code {
+  padding: 10px 0 18px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.nx-lf-cline {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  padding: 0 16px 0 0;
+}
+.nx-lf-cline[data-hi="true"] {
+  background: var(--accent-soft);
+}
+.nx-lf-gutter {
+  padding: 0 12px 0 8px;
+  text-align: right;
+  color: var(--text-tertiary);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.nx-lf-ctext {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+.nx-lf-pre {
+  margin: 0;
+  padding: 14px 18px 20px;
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.nx-lf-img-wrap {
+  flex: 1 1 auto;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--bg-canvas);
+}
+.nx-lf-img {
+  max-width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  border-radius: var(--radius-row);
+  border: 1px solid var(--border-subtle);
+}
+
+.nx-lf-state {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 24px;
+  text-align: center;
+}
+.nx-lf-state[data-tone="bad"] .nx-lf-state-title {
+  color: var(--danger);
+}
+.nx-lf-state-ico {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-panel);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+}
+.nx-lf-state-ico svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.nx-lf-state-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.nx-lf-state-msg {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  max-width: 48ch;
+}
+.nx-lf-state-path {
+  font-size: 11.5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.nx-lf-state-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.nx-lf-kv {
+  margin: 10px 0 0;
+  width: min(560px, 100%);
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 6px 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-row);
+  background: var(--surface-2);
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.nx-lf-kv dt {
+  color: var(--text-tertiary);
+}
+.nx-lf-kv dd {
+  margin: 0;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.nx-lf-note {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  max-width: 52ch;
+}
+
+.nx-lf-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px 22px;
+}
+.nx-lf-skel-line {
+  height: 13px;
+  border-radius: 4px;
+  background: var(--surface-3);
+}
+
+@media (max-width: 640px) {
+  .nx-lf-dialog {
+    height: min(88dvh, 760px);
+  }
+  .nx-lf-bar {
+    padding: 8px 14px;
+  }
+  .nx-lf-md-wrap {
+    padding: 14px 16px 20px;
+  }
+  .nx-lf-cline {
+    grid-template-columns: 40px minmax(0, 1fr);
+    padding-right: 10px;
+  }
+  .nx-lf-kv {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+}

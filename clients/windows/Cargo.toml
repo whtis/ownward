@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "ownward-windows"
+version = "4.10.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["Tis Wu"]
+description = "Ownward native Windows desktop shell, local Runner+daemon supervisor, and silent atomic auto-updater"
+default-run = "Ownward"
+
+[features]
+default = ["desktop-shell"]
+desktop-shell = [
+  "dep:tauri",
+  "dep:tauri-build",
+  "dep:tauri-plugin-single-instance",
+  "dep:tauri-plugin-notification",
+  "dep:png",
+]
+
+[lib]
+name = "ownward_windows"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Ownward"
+path = "src/main.rs"
+required-features = ["desktop-shell"]
+
+[[bin]]
+name = "ownward-updater-helper"
+path = "src/bin/updater_helper.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+ureq = { version = "2.10", features = ["json"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+png = { version = "0.17", optional = true }
+tauri = { version = "2.2", features = ["tray-icon", "image-png", "custom-protocol"], optional = true }
+tauri-plugin-single-instance = { version = "2.2", optional = true }
+tauri-plugin-notification = { version = "2.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security_Credentials",
+  "Win32_Graphics_Dwm",
+  "Win32_System_Threading",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [], optional = true }

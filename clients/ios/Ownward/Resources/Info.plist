@@ -40,12 +40,16 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>拍摄照片或视频上传到个人资料库</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>拍摄视频时录入声音</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>把查看的图片存到相册</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>选择图片发给 agent 或 AI 对话</string>
+	<string>选择照片或视频上传到资料库，或选择图片用于对话</string>
 	<key>OwnwardVersionName</key>
-	<string>4.9.0</string>
+	<string>4.10.0</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

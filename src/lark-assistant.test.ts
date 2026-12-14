@@ -1,7 +1,6 @@
 // 飞书私聊 → 主助手：准入是规则（只认你本人的私聊文字、排查助手先挑），接管后一句话交给 assistantSend 并带上来路；
 // 回话按形状发回（选角色卡带按钮、派了 / 结论带「打开任务」、直接回答是一行文字）。真调 lark-cli 的那半全部注入。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { AssistantMsg } from "./assistant.ts";
 import { deliverToLark, handleAssistantIntake, isAssistantMessage, outboundFor, postText, useLarkAssistantForTest } from "./lark-assistant.ts";
 import { normalizeLarkPayload } from "./sources/lark.ts";
 import { cfg, taskLink } from "./util.ts";

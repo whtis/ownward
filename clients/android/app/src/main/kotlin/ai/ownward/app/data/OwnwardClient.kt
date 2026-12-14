@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -85,6 +86,16 @@ class OwnwardClient(
         .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
+    internal val library = LibraryApi(uploadHttp, ::req, ::failMsg)
+
+    /** 切换设备或断开连接时主动取消全部在途请求并清空连接池 */
+    fun close() {
+        for (c in listOf(http, releaseProbeHttp, streamHttp, uploadHttp)) {
+            c.dispatcher.cancelAll()
+            c.connectionPool.evictAll()
+        }
+    }
+
     private fun req(path: String): Request.Builder =
         Request.Builder()
             .url(baseUrl.trimEnd('/') + path)
@@ -151,22 +162,11 @@ class OwnwardClient(
     /** 行动卡 完成 / 暂缓 / 忽略：web today/store setActionState 同一个请求体（actionStateBody：暂缓一律 120 分钟） */
     suspend fun setActionState(id: String, state: String): OkMsg =
         post<OkMsg>("/api/actions/state", ai.ownward.app.ui.actionStateBody(id, state)).requireOk()
-    /** 草稿发完补一刀 resolved：web StagePanel send 原样 {id, state:"resolved"}（不带 snoozeMin） */
-    suspend fun resolveAction(id: String): OkMsg =
-        post<OkMsg>("/api/actions/state", buildJsonObject { put("id", id); put("state", "resolved") }).requireOk()
     suspend fun goals(): GoalsSummary = get("/api/goals")
     suspend fun stewards(): StewardsResponse = get("/api/roles/stewards")
-    /** 行动卡的预制草稿正文（web today/ActionCard loadStage 同一路径） */
-    suspend fun actionStage(id: String): StageArtifact = get("/api/actions/stage?id=" + id.urlEnc())
-    /** 草稿发出去之后的质量反馈：sent_as_is | edited | discarded */
-    suspend fun stageFeedback(id: String, outcome: String): OkMsg =
-        post("/api/actions/stage/feedback", buildJsonObject { put("id", id); put("outcome", outcome) })
     /** 飞书回复：POST /api/lark/send {chat_id, text}（失败抛 ApiException，msg 是服务端原话） */
     suspend fun larkSend(chatId: String, text: String): OkMsg =
         post<OkMsg>("/api/lark/send", larkSendBody(chatId, text)).requireOk()
-    /** Gmail 回信：POST /api/gmail/reply {id, text, account?} */
-    suspend fun gmailReply(id: String, text: String, account: String?): OkMsg =
-        post<OkMsg>("/api/gmail/reply", gmailReplyBody(id, text, account)).requireOk()
 
     // ---- 来源（只读）：源没开 / 出错时服务端回 {ok:false,msg}，折成异常照实说 ----
     suspend fun larkChats(): List<LarkChat> = list("/api/lark/chats")
@@ -296,10 +296,6 @@ class OwnwardClient(
     suspend fun ccAdopt(id: String, adoptToken: String): DispatchResult =
         post("/api/cc/adopt", buildJsonObject { put("id", id); put("adoptToken", adoptToken) })
 
-    /** terminal 任务一键接管到引擎（Terminal 里的会话必须已空闲，否则 409） */
-    suspend fun adoptTerminal(taskId: String): DispatchResult =
-        post("/api/task/adopt-terminal", buildJsonObject { put("id", taskId) })
-
     /**
      * 撤回一条还没发出的排队消息。只能按 queueId 撤、不能按下标——手里的队列是轮询快照，
      * 下标随时会因为本轮结束、队列合并发出而错位。
@@ -382,10 +378,11 @@ class OwnwardClient(
     suspend fun assistantDispatchRole(
         roleId: String,
         text: String,
+        engine: ActiveEngineSpec? = null,
         images: List<OutImage> = emptyList(),
         uploadScope: String? = null,
     ): AssistantResult =
-        post("/api/assistant/dispatch-role", ai.ownward.app.ui.assistantDispatchRoleBody(roleId, text, images, uploadScope))
+        post("/api/assistant/dispatch-role", ai.ownward.app.ui.assistantDispatchRoleBody(roleId, text, engine, images, uploadScope))
 
     suspend fun assistantChoose(askId: String, roleId: String): AssistantResult =
         post("/api/assistant/choose", ai.ownward.app.ui.assistantChooseBody(askId, roleId))
@@ -693,16 +690,13 @@ class OwnwardClient(
         return this
     }
 
-    // ---- V4 角色主页 / Topic / 笔记库 / 引擎切换 / Shift 排班 ----
+    // ---- V4 角色主页 / 笔记库 / 引擎切换 / Shift 排班 ----
 
     suspend fun roleDetail(id: String): RoleDetailResponse =
         get("/api/roles/" + id.urlEnc())
 
     suspend fun roleSessions(role: String, limit: Int = 25): RoleSessionsResponse =
         get("/api/work/role-sessions?role=" + role.urlEnc() + "&includeArchived=1&limit=$limit")
-
-    suspend fun topics(): TopicsResponse =
-        get("/api/orchestrator/topics")
 
     suspend fun vaultList(): List<VaultNoteFile> {
         val obj = get<JsonObject>("/api/vault/list")
@@ -733,6 +727,12 @@ class OwnwardClient(
         post("/api/vault/prefs", buildJsonObject {
             put("op", if (pin) "pin" else "unpin")
             put("path", path)
+        })
+
+    suspend fun vaultSaveTabs(tabs: List<String>): VaultPrefsResponse =
+        post("/api/vault/prefs", buildJsonObject {
+            put("op", "tabs")
+            put("tabs", buildJsonArray { tabs.forEach { add(JsonPrimitive(it)) } })
         })
 
     suspend fun vaultFile(path: String): VaultFileResponse =
@@ -776,9 +776,6 @@ class OwnwardClient(
     suspend fun runShift(id: String): ShiftMutationResponse =
         post("/api/shifts/" + id.urlEnc() + "/run", buildJsonObject {})
 
-    suspend fun setShiftEnabled(id: String, enabled: Boolean): ShiftMutationResponse =
-        post("/api/shifts/" + id.urlEnc(), buildJsonObject { put("enabled", enabled) })
-
     suspend fun reportDrafts(): ReportDraftsListResponse = get("/api/report-drafts")
 
     suspend fun reportDraft(jobId: String, date: String): ReportDraftDetailResponse =
@@ -795,6 +792,3 @@ class OwnwardClient(
 }
 
 fun larkSendBody(chatId: String, text: String): JsonObject = buildJsonObject { put("chat_id", chatId); put("text", text) }
-
-fun gmailReplyBody(id: String, text: String, account: String?): JsonObject =
-    buildJsonObject { put("id", id); put("text", text); if (!account.isNullOrEmpty()) put("account", account) }

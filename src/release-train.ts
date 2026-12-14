@@ -5,7 +5,7 @@
 // - 某分支合并冲突时隔离剔除（若因同班前序分支冲突则暂缓待前序结果明确后复测），不阻塞其余分支；
 // - 整班验证失败且含多分支时自动二分（bisect）定位故障分支，让健康分支照常上线。
 import { createHash } from "crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { writeFileAtomic } from "./fs-durable.ts";
 import { tryAutoResolveStructuredConflicts } from "./merge-structured.ts";

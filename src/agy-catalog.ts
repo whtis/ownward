@@ -10,6 +10,8 @@ import { homedir } from "os";
 import { join } from "path";
 import { MODEL_ID_RE } from "./pi-catalog.ts";
 import { AGY_EFFORTS, type AgyEffort } from "./providers/agy/protocol.ts";
+import { killProcessByTimeout } from "./process-tree.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 
 export { AGY_EFFORTS, type AgyEffort };
 
@@ -106,8 +108,8 @@ export function probeAgyCatalog(command: readonly string[], options: { enabled?:
       if (!command.length || !command[0]) throw new Error("命令为空");
       const cleanEnv: Record<string, string | undefined> = { ...(options.env ?? process.env) };
       for (const k of Object.keys(cleanEnv)) if (k.startsWith("ANTIGRAVITY_")) delete cleanEnv[k];
-      const proc = Bun.spawn([...command, "models"], { env: cleanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-      const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, PROBE_TIMEOUT_MS);
+      const proc = Bun.spawn(resolveSpawnCommand([...command, "models"], { env: cleanEnv }), { env: cleanEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      const timer = setTimeout(() => { killProcessByTimeout(proc); }, PROBE_TIMEOUT_MS);
       const [stdout, stderr, code] = await Promise.all([
         new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
         new Response(proc.stderr as ReadableStream<Uint8Array>).text(),

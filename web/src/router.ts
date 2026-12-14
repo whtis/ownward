@@ -66,7 +66,8 @@ export function navigateToPath(path: string, opts: { replace?: boolean; via?: st
   const search = qIdx >= 0 ? raw.slice(qIdx) : "";
   const normPathname = rawPathname.replace(/\/+$/, "") || "/";
   if (!search && normPathname !== "/library" && normPathname !== "/notes") return false;
-  const next = parseRoute(search, rawPathname || "/");
+  let next = parseRoute(search, rawPathname || "/");
+  if (!search && normPathname === "/library") next = applyPreferredLibTab(next);
   const cur = route.value;
   const url = routeToUrl(next, location.pathname);
   if (sameRoute(next, cur) && url === location.pathname + location.search) {
@@ -99,8 +100,25 @@ function init() {
   }
 }
 
+export function preferredLibTab(): "shares" | "files" | null {
+  try {
+    const f = JSON.parse(localStorage.getItem("ownward-library-tabs-v1") || "[]")[0];
+    if (f === "shares" || f === "files") return f;
+  } catch { /* ignore */ }
+  return null;
+}
+
+function applyPreferredLibTab(r: Route): Route {
+  (globalThis as { __owBareLib?: boolean }).__owBareLib = true;
+  const f = preferredLibTab();
+  return f ? { ...r, libraryTab: f } : r;
+}
+
 function syncLocation() {
-  route.value = parseRoute(location.search, location.pathname);
+  const norm = location.pathname.replace(/\/+$/, "") || "/";
+  let next = parseRoute(location.search, location.pathname);
+  if (norm === "/library" && !location.search) next = applyPreferredLibTab(next);
+  route.value = next;
   // 规范化只改地址不改 state：刷新回来 history.state 里的来处要留着
   const expectedPath = routeToPathname(route.value, location.pathname);
   const search = routeToSearch(route.value);

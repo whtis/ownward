@@ -19,6 +19,11 @@ if (fakePrompt === "EOF") { send({ type: "thread.started", thread_id: native });
 // 真 codex 起进程到吐第一行要一两秒（读配置 / 鉴权）：SILENT_LONG 模拟这段静默，用户在这时点停
 if (fakePrompt === "SILENT_LONG") { await Bun.sleep(30_000); process.exit(0); }
 send({ type: "thread.started", thread_id: native }); send({ type: "turn.started" });
+if (fakePrompt === "STDERR_RACE_FAILED") {
+  process.stderr.write("Credentials have expired: race without sleep\n");
+  send({ type: "turn.failed", error: { message: "race" } });
+  process.exit(1);
+}
 if (fakePrompt === "AUTH_STDERR_COMPLETED" || fakePrompt === "RATE_LIMIT_ERROR") {
   process.stderr.write("Credentials have expired: retrying with a refreshed credential\n");
   await Bun.sleep(30);

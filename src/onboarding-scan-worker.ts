@@ -21,13 +21,15 @@ self.onmessage = async ({ data }: MessageEvent<ScanRequest>) => {
       self.postMessage({ result: texts });
       return;
     }
+    const byCwd = new Map<string, ReturnType<typeof projectIdentity>>();
     const sessions = [
       ...listCcSessions(80).map((s) => ({ ...s, provider: "claude" })),
       ...listCodexSessions(60).map((s) => ({ ...s, provider: "codex" })),
       ...listAgySessions(60).map((s) => ({ ...s, provider: "agy" })),
-    ].filter((s) => s.cwd).map((s) => ({
-      ...s, title: s.title || s.firstUser || "", identity: projectIdentity(s.cwd),
-    })).sort((a, b) => b.mtime - a.mtime);
+    ].filter((s) => s.cwd).map((s) => {
+      if (!byCwd.has(s.cwd)) byCwd.set(s.cwd, projectIdentity(s.cwd));
+      return { ...s, title: s.title || s.firstUser || "", identity: byCwd.get(s.cwd) ?? null };
+    }).sort((a, b) => b.mtime - a.mtime);
     self.postMessage({ result: sessions });
   } catch (error) {
     self.postMessage({ error: error instanceof Error ? error.message : String(error) });

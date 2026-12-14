@@ -71,7 +71,7 @@ describe("Runner 会话的忙时输入队列", () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await service.send("task", { text: "第一句" });
       expect(await until(() => seen.length === 1)).toBeTrue();
       expect(await service.send("task", { text: "第二句" })).toEqual({ queued: true });
@@ -96,7 +96,7 @@ describe("Runner 会话的忙时输入队列", () => {
     } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await service.send("task", { text: "第一句" });
       expect(await until(() => seen.length === 1)).toBeTrue(); await Bun.sleep(50);
       expect((await service.send("task", { text: "第二句" })).queued).toBe(false);
@@ -108,7 +108,7 @@ describe("Runner 会话的忙时输入队列", () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await service.send("task", { text: "开工" });
       expect(await until(() => seen.length === 1)).toBeTrue();
       for (const text of ["先做A", "再做B", "/compact"]) await service.send("task", { text });
@@ -123,7 +123,7 @@ describe("Runner 会话的忙时输入队列", () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await service.send("task", { text: "开工" });
       expect(await until(() => seen.length === 1)).toBeTrue();
       await service.send("task", { text: "说错了这条" }); await service.send("task", { text: "这条要留着" });
@@ -141,7 +141,7 @@ describe("Runner 会话的忙时输入队列", () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       const first = await service.send("task", { text: "开工", clientMutationId: "m1" });
       expect(await until(() => seen.length === 1)).toBeTrue();
       expect(await service.send("task", { text: "开工", clientMutationId: "m1" })).toEqual(first);   // 重试复用同一 identity，不排队
@@ -158,7 +158,6 @@ describe("Runner 会话的忙时输入队列", () => {
       import {cfg} from ${JSON.stringify(join(process.cwd(), "src/util.ts"))};
       import {handleWorkbench} from ${JSON.stringify(join(process.cwd(), "src/workbench.ts"))};
       import {RunnerServer} from ${JSON.stringify(join(process.cwd(), "src/runner/server.ts"))};
-      cfg.architecture.sessionRunnerMode="runner"; cfg.architecture.sessionRunnerTaskIds=[];
       const seen=[]; let release; const held=new Promise(r=>{release=r;});
       const provider={async *execute(command,input){const first=seen.push(JSON.parse(input).text)===1;
         const f=(type)=>({eventId:command.commandId+":"+type,type,at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId});
@@ -193,7 +192,7 @@ describe("Runner 会话的忙时输入队列", () => {
     const root = fresh(); seed(root); const seen: string[] = []; let release!: () => void;
     const server = new RunnerServer(root, () => heldProvider(seen, new Promise<void>((r) => { release = r; }))); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await service.send("task", { text: "开工" });
       expect(await until(() => seen.length === 1)).toBeTrue();
       await service.send("task", { text: "本轮结束再说" });

@@ -2,7 +2,7 @@
 import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
 import { timingSafeEqual } from "crypto";
-import { DATA, cfg, ensureDir, expandHome, log, run } from "./util.ts";
+import { DATA, cfg, ensureDir, log } from "./util.ts";
 import { loadTasks, type WorkTask } from "./dispatch.ts";
 import { agentToolsFile, toolNamesOf, type AgentToolsFile } from "./agent-tools.ts";
 import { agentToolListFor, agentToolNamesFor, disabledLabForTool, findAgentTool, loadAgentTools, type AgentSessionKind, type ToolCaller } from "./agent-tool-registry.ts";
@@ -20,13 +20,6 @@ export function isWorkTask(t: Pick<WorkTask, "kind">): boolean {
   return t.kind !== "role-main" && t.kind !== "org-main";
 }
 
-export function roleSessionAccess(): "full-access" | "workspace" {
-  return cfg.architecture?.allowFullAccess === true ? "full-access" : "workspace";
-}
-export function roleSessionPermission(): "bypass" | undefined {
-  return roleSessionAccess() === "full-access" ? "bypass" : undefined;
-}
-
 // ---- 台账：data/roles/main-requests.jsonl，只追加。requested → task → reported → read ----
 export type MainOutcome = CommandOutcome;
 export interface MainRequest {
@@ -41,6 +34,8 @@ export interface MainRequest {
   mutationId?: string;
   userMsgId?: string;
   threadId?: string;
+  /** 用户原话中显式提及的 Ownward 分享 token，允许新派发的任务原地更新对应分享页。 */
+  shareIds?: string[];
   outcome?: MainOutcome;
   report?: string;
   truncated?: boolean;
@@ -49,7 +44,7 @@ export interface MainRequest {
   read?: boolean;
 }
 export type LedgerEvent =
-  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; threadId?: string; delegationPurpose?: "work" | "review" | "research" }
+  | { ev: "requested"; id: string; roleId: string; mainTaskId: string; kind: "start" | "continue"; text: string; at: string; taskId?: string; mutationId?: string; userMsgId?: string; threadId?: string; shareIds?: string[]; delegationPurpose?: "work" | "review" | "research" }
   | { ev: "task"; id: string; taskId: string; mutationId: string; at: string }
   | { ev: "reported"; id: string; outcome: MainOutcome; report: string; truncated?: boolean; title?: string; at: string }
   | { ev: "read"; ids: string[]; at: string }
@@ -92,32 +87,6 @@ export class MainError extends Error {
 }
 
 export const newRequestId = () => `mreq-${crypto.randomUUID().slice(0, 12)}`;
-
-type RepoIo = { run: typeof run; now: () => number };
-const REPO_DIR_TTL_MS = 5 * 60_000;
-const repoDirCache = new Map<string, { ok: boolean; at: number }>();
-export function resetRepoDirCacheForTest(): void { repoDirCache.clear(); }
-
-export async function roleRepoLookup(role: { dirs: string[] }, io: RepoIo = { run, now: Date.now }): Promise<{ dir: string | null; unsure: boolean }> {
-  let unsure = false;
-  for (const d of role.dirs.map((x) => expandHome(x))) {
-    const hit = repoDirCache.get(d), now = io.now();
-    let ok: boolean;
-    if (hit && now - hit.at < REPO_DIR_TTL_MS) ok = hit.ok;
-    else {
-      const r = await io.run(["git", "-C", d, "rev-parse", "--is-inside-work-tree"], { timeoutMs: 10_000 });
-      ok = r.code === 0;
-      if (ok || r.code === 128) repoDirCache.set(d, { ok, at: now });
-      else unsure = true;
-    }
-    if (ok) return { dir: d, unsure: false };
-  }
-  return { dir: null, unsure };
-}
-
-export async function roleRepoDir(role: { dirs: string[] }, io: RepoIo = { run, now: Date.now }): Promise<string | null> {
-  return (await roleRepoLookup(role, io)).dir;
-}
 
 export const taskStatus = (t: WorkTask, s: any): string =>
   (s?.pending || []).length ? "等用户批准"
@@ -196,26 +165,10 @@ let sweepDirty = false;
 export async function sweepRequests(deps: SweepDeps, root = DATA, now = Date.now()): Promise<number> {
   let n = 0;
   const tasks = deps.tasks();
-  const newlyReported: MainRequest[] = [];
   const existingLedger = readLedger(root);
   for (const r of existingLedger) {
     if (r.outcome) continue;
     try { n += await sweepOne(r); } catch (e) { log(`agent ledger sweep [${r.id}]: ${(e as Error)?.message || e}`); }
-  }
-  // 补齐恢复路径：不仅唤醒本轮 newlyReported，也扫描「已由 V3 或重启前写入 reported、但尚未 read 且仍属于未结 Topic」的回报
-  const pendingWakeupById = new Map<string, MainRequest>();
-  for (const r of existingLedger) {
-    if (r.outcome && !r.read) pendingWakeupById.set(r.id, r);
-  }
-  for (const r of newlyReported) pendingWakeupById.set(r.id, r);
-  const toDeliver = [...pendingWakeupById.values()];
-  if (toDeliver.length) {
-    try {
-      const { deliverPendingWakeups } = await import("./orchestrator/wakeup.ts");
-      await deliverPendingWakeups(toDeliver, { root, tasks: () => tasks });
-    } catch (e) {
-      log(`agent ledger wakeup failed: ${(e as Error)?.message || e}`);
-    }
   }
   return n;
 
@@ -225,7 +178,6 @@ export async function sweepRequests(deps: SweepDeps, root = DATA, now = Date.now
     const report = (outcome: MainOutcome, text: string, title?: string, truncated?: boolean) => {
       const reportedAt = new Date(now).toISOString();
       appendLedger({ ev: "reported", id: r.id, outcome, report: text, ...(truncated ? { truncated } : {}), ...(title ? { title } : {}), at: reportedAt }, root);
-      newlyReported.push({ ...r, ...(taskId ? { taskId } : {}), ...(mutationId ? { mutationId } : {}), outcome, report: text, ...(truncated ? { truncated } : {}), ...(title ? { title } : {}), reportedAt });
       count++;
     };
     let taskId = r.taskId, mutationId = r.mutationId;
@@ -301,10 +253,14 @@ async function callerFor(req: Request): Promise<ToolCaller | null> {
   const mainTask = loadTasks().find((t) =>
     session.taskIds.includes(t.id)
     && (!activeTaskId || t.id === activeTaskId)
-    && (t.kind === "org-main" || (t.engine && !t.kind && !t.verticalId && (t.roleId || grantKind === "topic-master")))
+    && (t.kind === "org-main" || (t.engine && !t.kind && !t.verticalId && t.roleId))
   );
   if (!mainTask) return null;
-  const kind: AgentSessionKind = mainTask.kind === "org-main" ? "org-main" : grantKind === "topic-master" ? "topic-master" : "task";
+  const kind: AgentSessionKind = mainTask.kind === "org-main"
+    ? "org-main"
+    : grantKind === "room-member" && mainTask.roomId
+      ? "room-member"
+      : "task";
   const command = active.find((c) => c.taskId === mainTask.id);
   return { mainTask, kind, sessionId: session.id, sessionLive: !!command, ...(command ? { commandId: command.commandId, runId: command.runId } : {}) };
 }

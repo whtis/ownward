@@ -64,7 +64,6 @@ import ai.ownward.app.data.Action
 import ai.ownward.app.data.AttentionItem
 import ai.ownward.app.data.GoalsSummary
 import ai.ownward.app.data.StewardInfo
-import ai.ownward.app.data.StageArtifact
 import ai.ownward.app.data.Meeting
 import ai.ownward.app.data.OwnwardClient
 import ai.ownward.app.data.ReportDraftDetail
@@ -1049,18 +1048,7 @@ private fun AttentionRow(item: AttentionItem, onOpenTask: (String) -> Unit) {
     }
 }
 
-/** 草稿面板的状态：读取中 / 读不到 / 读到了（text 是人正在改的那份） */
-private sealed class StageView {
-    object Loading : StageView()
-    data class Failed(val msg: String) : StageView()
-    data class Ready(val art: StageArtifact, val text: String) : StageView()
-}
-
-/**
- * 一张行动卡：kind 标签 + 来源 + 标题 + 理由（必须显示：误判会摧毁信任）。
- * 预制草稿（web today/ActionCard 同一套）：卡上先露一行「草稿预览」（折叠），点徽标 / 「展开草稿」才读正文；
- * 正文可改，「发送」永远要人点（红线 4），发送走 sendStagedDraft（路径 / body 与 web 逐字一样），失败把服务端 msg 原样显示在卡上。
- */
+/** 一张行动卡：kind 标签 + 来源 + 标题 + 理由（必须显示：误判会摧毁信任）。 */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun ActionCard(
@@ -1071,22 +1059,10 @@ private fun ActionCard(
 ) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val kindLabel = KIND_LABEL[a.kind] ?: a.kind
-    val badge = stageBadge(a)
-    val preview = stagePreview(a)
-    var stage by remember(a.id) { mutableStateOf<StageView?>(null) }
     var busy by remember(a.id) { mutableStateOf(false) }
     var error by remember(a.id) { mutableStateOf<String?>(null) }
-    var notice by remember(a.id) { mutableStateOf<String?>(null) }
 
-    fun loadStage() {
-        stage = StageView.Loading
-        scope.launch {
-            stage = try { client.actionStage(a.id).let { StageView.Ready(it, it.body) } }
-            catch (e: Exception) { StageView.Failed(tr("草稿读取失败：", "Failed to read the draft: ") + (e.message ?: tr("未知原因", "unknown reason"))) }
-        }
-    }
     fun setState(state: String) {
         if (busy) return
         busy = true; error = null
@@ -1103,93 +1079,20 @@ private fun ActionCard(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
     ) {
         Column(Modifier.padding(12.dp)) {
-            // 卡头（类型 · 来源 · 徽标）+ 标题 + 理由合成一个读屏元素；下面的按钮各自一个焦点
+            // 卡头（类型 · 来源）+ 标题 + 理由合成一个读屏元素；下面的按钮各自一个焦点
             Column(Modifier.semantics(mergeDescendants = true) {}) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(kindLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text(a.source, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.weight(1f))
-                badge?.let { b ->
-                    val c = when (b.tone) { "accent" -> MaterialTheme.colorScheme.primary; "warn" -> ownwardColors.Warn; "bad" -> ownwardColors.Danger; else -> MaterialTheme.colorScheme.onSurfaceVariant }
-                    Text(
-                        b.text, style = MaterialTheme.typography.labelSmall, color = c,
-                        modifier = if (b.toggle) Modifier.minimumInteractiveComponentSize()
-                            .clickable(role = Role.Button) { if (stage != null) stage = null else loadStage() } else Modifier,
-                    )
-                    Spacer(Modifier.width(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(kindLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(a.source, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.weight(1f))
+                    if (a.state == "snoozed") Text(tr("已暂缓", "Snoozed"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
                 }
-                if (a.state == "snoozed") Text(tr("已暂缓", "Snoozed"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(a.title, style = MaterialTheme.typography.bodyMedium)
-            if (a.reason.isNotBlank()) Text(a.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            badge?.takeIf { !it.toggle && it.title.isNotEmpty() }?.let {
-                Text(it.title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            }
-
-            when (val v = stage) {
-                null -> if (preview.isNotEmpty()) {
-                    Spacer(Modifier.height(6.dp))
-                    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.fillMaxWidth().clickable { loadStage() }) {
-                        Column(Modifier.padding(8.dp)) {
-                            Text(tr("草稿预览", "Draft preview"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            Text(preview, style = MaterialTheme.typography.bodySmall, maxLines = 3)
-                            Text(tr("展开草稿 ›", "Expand draft ›"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-                StageView.Loading -> Text(tr("正在读取草稿…", "Loading draft…"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 6.dp))
-                is StageView.Failed -> Text(v.msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(vertical = 6.dp))
-                is StageView.Ready -> {
-                    val plan = stageSendPlan(a, v.art.kind)
-                    Spacer(Modifier.height(6.dp))
-                    if (a.stage?.status == "stale") Text(tr("草稿生成后又有新动态，建议核对后再用", "There's new activity since the draft was made; review it before using"), style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn)
-                    if (v.art.basis.isNotEmpty()) Text(tr("基于：", "Based on: ") + v.art.basis.joinToString(tr("；", "; ")) { it.label + (it.at?.let { at -> " ($at)" } ?: "") },
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    v.art.caveats.forEach { Text("· $it", style = MaterialTheme.typography.labelSmall, color = ownwardColors.Warn) }
-                    OutlinedTextField(
-                        value = v.text,
-                        onValueChange = { stage = v.copy(text = it) },
-                        enabled = !busy,
-                        label = { Text(if (plan is SendPlan.Copy) tr("Review 意见草稿", "Review comment draft") else tr("回复草稿", "Reply draft")) },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                        if (plan is SendPlan.Copy) {
-                            TextButton(enabled = !busy, onClick = {
-                                if (v.text.isBlank()) { error = tr("意见内容为空", "The comment is empty"); return@TextButton }
-                                clipboard.setText(androidx.compose.ui.text.AnnotatedString(v.text.trim()))
-                                scope.launch { runCatching { client.stageFeedback(a.id, stageOutcome(v.text, v.art.body)) } }
-                                notice = tr("已复制 Review 意见", "Review comment copied")
-                            }) { Text(tr("复制意见", "Copy comment")) }
-                        } else {
-                            TextButton(enabled = !busy && plan !is SendPlan.None, onClick = {
-                                busy = true; error = null
-                                scope.launch {
-                                    val msg = sendStagedDraft(client, a, v.art.kind, v.art.body, v.text)
-                                    busy = false
-                                    if (msg != null) error = msg else { stage = null; notice = tr("已发送", "Sent"); onChanged() }
-                                }
-                            }) { Text(if (a.source == "gmail") tr("发送邮件回复", "Send email reply") else tr("发送回复", "Send reply"), fontWeight = FontWeight.SemiBold) }
-                            if (plan is SendPlan.None) Text(plan.why, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(enabled = !busy, onClick = {
-                            scope.launch { runCatching { client.stageFeedback(a.id, "discarded") } }
-                            stage = null; notice = tr("已放弃草稿", "Draft discarded")
-                        }) { Text(tr("放弃草稿", "Discard draft"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        TextButton(onClick = { stage = null }) { Text(tr("收起", "Collapse")) }
-                    }
-                }
+                Spacer(Modifier.height(4.dp))
+                Text(a.title, style = MaterialTheme.typography.bodyMedium)
+                if (a.reason.isNotBlank()) Text(a.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 3) }
-            notice?.let { Text(it, color = ownwardColors.Success, style = MaterialTheme.typography.labelSmall) }
 
             // 窄屏 / 大字号下按钮换行，不横向滚出屏幕（滚出去的按钮读屏和手指都够不着）
             FlowRow(Modifier.fillMaxWidth()) {

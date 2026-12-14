@@ -3,11 +3,10 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realp
 import { tmpdir } from "os";
 import { join } from "path";
 import { readRunJournalStrict, RunRepository } from "../../runs/repository.ts";
-import { migrateLegacySessions, SessionRepository } from "../../sessions/repository.ts";
+import { SessionRepository } from "../../sessions/repository.ts";
 import type { RunnerEventRecord } from "../../runner/journals.ts";
 import { archiveRunnerEvents, RunnerCommandJournal, RunnerEventJournal } from "../../runner/journals.ts";
 import { clearStableRunnerSnapshotCache, KernelSessionService, onRunnerApprovalRequested, onRunnerTurnTerminal, readStableRunnerSnapshot, shellQuote, SESSION_STATE_CACHE_LIMIT } from "./service.ts";
-import { effectiveSessionMigrationMode } from "./contracts.ts";
 import { cfg } from "../../util.ts";
 import { createBreaker } from "../../heartbeat-breaker.ts";
 import { inputForRunner, KernelSessionPolicyError, projectRunnerEvent, PROVIDER_CAPABILITIES, RunnerAgentStateProjector, RunnerSessionConsumer, validateDirectoryGrant } from "./runner-consumer.ts";
@@ -45,12 +44,11 @@ describe("Kernel SessionService migration modes", () => {
   test("three-provider handoff chain projects identically for state, states and restart without exposing bootstrap input",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const first=repo.reserve({taskId:"task",providerId:"claude",cwd});writeInitialHistory(root,{sessionId:first.id,providerId:"claude",nativeRef:"bootstrap",messages:[{role:"user",text:"goal",ts:"2026-08-01T00:00:00.000Z"}]});const second=repo.handoff({taskId:"task",expectedSessionId:first.id,providerId:"codex",reason:"quota"}).current;writeInitialHistory(root,{sessionId:second.id,providerId:"codex",nativeRef:"bootstrap",messages:[{role:"assistant",text:"middle",ts:"2026-08-01T00:01:00.000Z"}]});const third=repo.handoff({taskId:"task",expectedSessionId:second.id,providerId:"codebuddy",reason:"fallback"}).current;writeInitialHistory(root,{sessionId:third.id,providerId:"codebuddy",nativeRef:"bootstrap",messages:[{role:"assistant",text:"current",ts:"2026-08-01T00:02:00.000Z"}]});const bridge=new SessionRunnerBridgeStore(root),identity={commandId:"handoff-bootstrap",runId:"handoff-run"};bridge.reserve({taskId:"task",sessionId:third.id,providerId:"codebuddy",kind:"start-run",serializedInput:JSON.stringify({text:"SECRET TRANSCRIPT",images:[]}),clientMutationId:`handoff:${second.id}:codebuddy`,identity});new RunnerCommandJournal(root).accept({...identity,kind:"start-run",sessionId:third.id,providerId:"codebuddy",input:JSON.stringify({text:"SECRET TRANSCRIPT",images:[]})});bridge.advance("handoff-bootstrap",0,true);const service=new KernelSessionService(root),single=await service.state("task"),batch=(await service.states(["task"])).get("task")!,restarted=await new KernelSessionService(root).state("task");for(const state of[single,batch,restarted]){expect(state.messages.map(m=>m.text)).toEqual(["goal","已从 claude 接力到 codex：quota","middle","已从 codex 接力到 codebuddy：fallback","current"]);expect(JSON.stringify(state)).not.toContain("SECRET TRANSCRIPT");expect(state.providerId).toBe("codebuddy");
       // 谱系：链上三条按时间序，前两条标注接力时刻与原因，只有最后一条 current；还没绑 nativeRef 的如实给 null 而不是编命令
       expect(state.lineage!.map(e=>[e.sessionId,e.providerId,e.current,e.reason??null,e.nativeRef,e.resume])).toEqual([[first.id,"claude",false,"quota",null,null],[second.id,"codex",false,"fallback",null,null],[third.id,"codebuddy",true,null,null,null]]);expect(state.lineage![0].handedOffAt).toBe(second.handoff!.at);expect(state.lineage![2].handedOffAt).toBeUndefined();}});
-  test("lineage carries each predecessor's native ref and a provider-specific resume command, including refs rotated by /new",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const first=repo.reserve({taskId:"task",providerId:"claude",cwd,model:"opus",effort:"high"});repo.bind({taskId:"task",providerId:"claude",nativeRef:"claude-old",cwd,control:"ownward"});repo.clearNativeRef(first.id);repo.bind({taskId:"task",providerId:"claude",nativeRef:"claude-new",cwd,control:"ownward"});const second=repo.handoff({taskId:"task",expectedSessionId:first.id,providerId:"codex",model:"gpt-5.6-sol",effort:"low",reason:"limit"}).current;repo.bind({taskId:"task",providerId:"codex",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650",cwd,control:"ownward"});const state=await new KernelSessionService(root).state("task"),[claude,codex]=state.lineage!;
+  test("lineage carries each predecessor's native ref and a provider-specific resume command, including refs rotated by /new",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const first=repo.reserve({taskId:"task",providerId:"claude",cwd,model:"opus",effort:"high"});repo.bind({taskId:"task",providerId:"claude",nativeRef:"claude-old",cwd,control:"ownward"});repo.clearNativeRef(first.id);repo.bind({taskId:"task",providerId:"claude",nativeRef:"claude-new",cwd,control:"ownward"});repo.handoff({taskId:"task",expectedSessionId:first.id,providerId:"codex",model:"gpt-5.6-sol",effort:"low",reason:"limit"});repo.bind({taskId:"task",providerId:"codex",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650",cwd,control:"ownward"});const state=await new KernelSessionService(root).state("task"),[claude,codex]=state.lineage!;
     expect(claude).toMatchObject({providerId:"claude",model:"opus",effort:"high",nativeRef:"claude-new",current:false,reason:"limit",cwd});expect(claude.resume!.cmd).toBe(`cd ${shellQuote(cwd)} && claude --resume 'claude-new'`);expect(claude.previousRefs!.map(r=>[r.nativeRef,r.resume.cmd])).toEqual([["claude-old",`cd ${shellQuote(cwd)} && claude --resume 'claude-old'`]]);
     expect(codex).toMatchObject({providerId:"codex",model:"gpt-5.6-sol",effort:"low",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650",current:true});expect(codex.resume!.cmd).toContain("codex");expect(codex.resume!.cmd).toContain("019ffae9-ad07-7ef0-ab0a-761b9a426650");expect(codex.resume).toEqual(state.resume);});
   test("initial history normalizes legacy roles, quarantines malformed snapshots, and permits nativeRef rotation",()=>{const root=fresh();writeInitialHistory(root,{sessionId:"history",providerId:"claude",nativeRef:"old",messages:[{role:"thinking",text:"reason",ts:"2026-08-01T00:00:00Z"}]});expect(readInitialHistorySnapshot(root,"history")?.messages).toMatchObject([{role:"assistant",text:"reason"}]);writeInitialHistory(root,{sessionId:"history",providerId:"claude",nativeRef:"new",messages:[{role:"assistant",text:"answer",ts:"2026-08-01T00:00:01Z"}]});expect(readInitialHistorySnapshot(root,"history")?.nativeRef).toBe("new");writeFileSync(join(root,"session-history/broken.json"),"{");expect(readInitialHistorySnapshot(root,"broken")).toBeNull();expect(existsSync(join(root,"session-history/broken.json"))).toBeFalse();});
-  test("composition root caches native identities independently of the legacy allowlist",()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"cache",providerId:"claude",nativeRef:"native",cwd});const previous=cfg.architecture.sessionRunnerTaskIds;try{cfg.architecture.sessionRunnerTaskIds=[];const a=createSessionService("cache",[root],root),b=createSessionService("cache",[root],root);expect(a).toBe(b);cfg.architecture.sessionRunnerTaskIds=["other"];expect(createSessionService("cache",[root],root)).toBe(a);}finally{cfg.architecture.sessionRunnerTaskIds=previous;}});
-  test("native identities bypass the legacy canary for state, send and control",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"native",providerId:"claude",nativeRef:"native-ref",cwd});const previousMode=cfg.architecture.sessionRunnerMode,previousIds=cfg.architecture.sessionRunnerTaskIds;try{cfg.architecture.sessionRunnerMode="runner";cfg.architecture.sessionRunnerTaskIds=["other"];const service=createSessionService("native",[root],root);expect((await service.state("native")).providerId).toBe("claude");for(const call of[()=>service.send("native",{text:"hello"}),()=>service.acquireControl("native","observing")]){try{await call();}catch(error:any){expect(error?.code).not.toBe("SESSION_CANARY_NOT_GRANTED");}}}finally{cfg.architecture.sessionRunnerMode=previousMode;cfg.architecture.sessionRunnerTaskIds=previousIds;}});
+  test("composition root caches service instances per dataRoot and granted roots",()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"cache",providerId:"claude",nativeRef:"native",cwd});const a=createSessionService("cache",[root],root),b=createSessionService("cache",[root],root);expect(a).toBe(b);});
   test("composition root cache is bounded and evicts the least recently used service",()=>{const firstRoot=fresh(),cwd=join(firstRoot,"repo");mkdirSync(cwd);new SessionRepository(firstRoot).bind({taskId:"cache-lru",providerId:"claude",nativeRef:"native",cwd});const first=createSessionService("cache-lru",[firstRoot],firstRoot);for(let i=0;i<SESSION_SERVICE_CACHE_LIMIT;i++){const root=fresh(),dir=join(root,"repo");mkdirSync(dir);new SessionRepository(root).bind({taskId:`cache-${i}`,providerId:"claude",nativeRef:`native-${i}`,cwd:dir});createSessionService(`cache-${i}`,[root],root);}expect(createSessionService("cache-lru",[firstRoot],firstRoot)).not.toBe(first);});
   test("per-service state cache is bounded and disposable",async()=>{const root=fresh(),repo=new SessionRepository(root),service=new KernelSessionService(root);for(let i=0;i<SESSION_STATE_CACHE_LIMIT+8;i++){const cwd=join(root,`repo-${i}`);mkdirSync(cwd);repo.reserve({taskId:`state-${i}`,providerId:"claude",cwd});await service.state(`state-${i}`);}expect(service.cacheSizeForTest()).toBe(SESSION_STATE_CACHE_LIMIT);service.dispose();expect(service.cacheSizeForTest()).toBe(0);});
   test("per-session signature: appends to another session keep the cache; same-session appends only apply the new events", async () => {
@@ -90,48 +88,6 @@ describe("Kernel SessionService migration modes", () => {
   test("resume shell arguments use single-quote escaping", () => { expect(shellQuote("a'b$`c")).toBe("'a'\"'\"'b$`c'"); });
   test("runner state uses the shared interactive Codex resume command",async()=>{const root=fresh(),cwd=join(root,"repo"),a="00000000-0000-4000-8000-000000000011",b="00000000-0000-4000-8000-000000000012";mkdirSync(cwd);new SessionRepository(root).bind({taskId:"default",providerId:"codex",nativeRef:a,providerHome:"codex",cwd});new SessionRepository(root).bind({taskId:"alternate",providerId:"codex",nativeRef:b,providerHome:"codex-alt",cwd});const service=new KernelSessionService(root);expect((await service.state("default")).resume?.cmd).toBe(`cd '${cwd}' && codex resume '${a}'`);expect((await service.state("alternate")).resume?.cmd).toBe(`cd '${cwd}' && CODEX_HOME="$HOME/.codex-alt" codex resume '${b}'`);});
   test("runner state uses CodeBuddy rather than Codex for CodeBuddy resume",async()=>{const root=fresh(),cwd=join(root,"repo"),nativeRef="codebuddy-session";mkdirSync(cwd);new SessionRepository(root).bind({taskId:"codebuddy",providerId:"codebuddy",nativeRef,cwd});const resume=(await new KernelSessionService(root).state("codebuddy")).resume;expect(resume).toEqual({id:nativeRef,tool:"codebuddy",cmd:`cd '${cwd}' && codebuddy --resume '${nativeRef}'`});});
-  test("runner canary selection is stable and empty allowlist explicitly means all", () => {
-    expect(effectiveSessionMigrationMode("off", "a", ["a"])).toBe("off");
-    expect(effectiveSessionMigrationMode("runner", "a", [])).toBe("runner");
-    expect(effectiveSessionMigrationMode("runner", "a", ["a"])).toBe("runner");
-    expect(effectiveSessionMigrationMode("runner", "b", ["a"])).toBe("off");
-    expect(() => effectiveSessionMigrationMode("runner", "a", [""])).toThrow("sessionRunnerTaskIds");
-    expect(effectiveSessionMigrationMode("off", "a", undefined)).toBe("off");
-    expect(() => effectiveSessionMigrationMode("off", "a", {})).toThrow("sessionRunnerTaskIds");
-  });
-
-  test("canonical Session allowlist gives every shared task alias one effective mode", async () => {
-    const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "older", mode: "claude-bg", cwd }, { id: "newer", mode: "claude-bg", cwd }])); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks/older.session.json"), JSON.stringify({ toolSessionId: "shared" })); writeFileSync(join(root, "tasks/newer.session.json"), JSON.stringify({ toolSessionId: "shared" })); new SessionRepository(root).reconcile();
-    const service = new KernelSessionService(root, { mode: "runner", taskIds: ["older"] });
-    expect((await service.state("newer")).providerId).toBe("claude");
-    await expect(new KernelSessionService(root, { mode: "runner", taskIds: ["other"] }).state("older")).rejects.toMatchObject({ code: "SESSION_CANARY_NOT_GRANTED" });
-  });
-
-  test("off mode fails closed with LEGACY_BACKEND_REMOVED across reads and mutations (batch 1)", async () => {
-    const root = fresh(); seed(root);
-    const off = new KernelSessionService(root, { mode: "off" });
-    const calls: (() => Promise<unknown>)[] = [
-      () => off.state("task"),
-      () => off.states(["task"]),
-      () => off.send("task", { text: "hello" }),
-      () => off.resume("task", { text: "hello" }),
-      () => off.interrupt("task"),
-      () => off.respondApproval("task", "request", { allow: true }),
-      () => off.addDirectory("task", root),
-      () => off.acquireControl("task", "ownward"),
-      () => off.setAccess("task", "workspace"),
-      () => off.newSession("task"),
-      () => off.removeQueued("task", "q1"),
-    ];
-    for (const call of calls) await expect(call()).rejects.toMatchObject({ code: "LEGACY_BACKEND_REMOVED" });
-  });
-
-  test("invalid migration mode fails at construction", () => { const root = fresh(); expect(() => new KernelSessionService(root, { mode: "invalid" as any })).toThrow("未知 sessionRunnerMode"); });
-
-  test("off mode state never falls back to legacy sidecars after engine removal (batch 1)", async () => {
-    const root = fresh(); mkdirSync(join(root, "tasks")); writeFileSync(join(root, "tasks.json"), JSON.stringify([{ id: "newer", mode: "claude-bg", cwd: root }])); writeFileSync(join(root, "tasks/newer.session.json"), JSON.stringify({ toolSessionId: "shared", messages: [{ role: "assistant", text: "newer" }] }));
-    await expect(new KernelSessionService(root, { mode: "off" }).state("newer")).rejects.toMatchObject({ code: "LEGACY_BACKEND_REMOVED" });
-  });
 
   test("create/adopt return stable DTO and enforce Kernel cwd grants", async () => {
     const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); const consumer: any = { readHistory: async () => [{ role: "system", text: "history" }] }; const service = new KernelSessionService(root, {}, consumer);
@@ -175,37 +131,37 @@ describe("Kernel SessionService migration modes", () => {
     await expect(service.adopt({taskId:"outside",providerId:"codex",nativeRef:"00000000-0000-4000-8000-000000000002",providerHome:tmpdir(),cwd},{roots:[root],access:"workspace"})).rejects.toMatchObject({code:"SESSION_CWD_NOT_GRANTED"});
   });
 
-  test("same-provider model/effort change reconfigures in place (no successor, native ref kept) while identical options stay rejected",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const original=repo.reserve({taskId:"task",providerId:"codex",cwd,model:"gpt-5.6-sol",effort:"low"});repo.bind({taskId:"task",providerId:"codex",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650",cwd,control:"ownward"});const seen:string[]=[],provider:RunnerProvider={async *execute(command,input){seen.push(`${command.kind}:${input}`);yield{eventId:`${command.commandId}:started`,type:"started",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};yield{eventId:`${command.commandId}:done`,type:"completed",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}},server=new RunnerServer(root,()=>provider);server.start();try{const service=new KernelSessionService(root,{mode:"runner",roots:[root]});await expect(service.handoff("task",{providerId:"codex",model:"gpt-5.6-sol",effort:"low"})).rejects.toMatchObject({code:"SESSION_HANDOFF_SAME_PROVIDER"});await expect(service.reconfigure("task",{effort:"low"})).rejects.toMatchObject({code:"SESSION_RECONFIGURE_NOOP"});await expect(service.reconfigure("task",{model:"gpt-5.5",effort:"ultra"})).rejects.toMatchObject({code:"PROVIDER_INPUT_INVALID"});
+  test("same-provider model/effort change reconfigures in place (no successor, native ref kept) while identical options stay rejected",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const original=repo.reserve({taskId:"task",providerId:"codex",cwd,model:"gpt-5.6-sol",effort:"low"});repo.bind({taskId:"task",providerId:"codex",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650",cwd,control:"ownward"});const seen:string[]=[],provider:RunnerProvider={async *execute(command,input){seen.push(`${command.kind}:${input}`);yield{eventId:`${command.commandId}:started`,type:"started",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};yield{eventId:`${command.commandId}:done`,type:"completed",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}},server=new RunnerServer(root,()=>provider);server.start();try{const service=new KernelSessionService(root,{roots:[root]});await expect(service.handoff("task",{providerId:"codex",model:"gpt-5.6-sol",effort:"low"})).rejects.toMatchObject({code:"SESSION_HANDOFF_SAME_PROVIDER"});await expect(service.reconfigure("task",{effort:"low"})).rejects.toMatchObject({code:"SESSION_RECONFIGURE_NOOP"});await expect(service.reconfigure("task",{model:"gpt-5.5",effort:"ultra"})).rejects.toMatchObject({code:"PROVIDER_INPUT_INVALID"});
     const result=await service.handoff("task",{providerId:"codex",effort:"xhigh"}),current=new SessionRepository(root).getByTaskId("task")!;expect(result).toMatchObject({queued:false,sessionId:original.id,providerId:"codex",inPlace:true});expect(current).toMatchObject({id:original.id,model:"gpt-5.6-sol",effort:"xhigh",nativeRef:"019ffae9-ad07-7ef0-ab0a-761b9a426650"});expect(current.handoff).toBeUndefined();expect(new SessionRepository(root).list()).toHaveLength(1);
     // 只下发真正变化的键；Provider 收到的是 set-options 而不是新会话首轮
     expect(seen).toEqual(['set-options:{"effort":"xhigh"}']);
     const direct=await service.reconfigure("task",{model:"gpt-6-astra"});expect(direct).toMatchObject({sessionId:original.id,providerId:"codex",model:"gpt-6-astra",effort:"xhigh"});expect(new SessionRepository(root).getByTaskId("task")).toMatchObject({model:"gpt-6-astra",effort:"xhigh"});expect(seen.at(-1)).toBe('set-options:{"model":"gpt-6-astra"}');
     const state=await service.state("task");expect(state).toMatchObject({model:"gpt-6-astra",effort:"xhigh"});expect(state.handoff).toBeUndefined();expect(state.messages.some(message=>message.name==="handoff")).toBeFalse();}finally{server.stop();}});
-  test("reconfigure definite Runner failure leaves persisted options unchanged; observing control and pending approvals are refused",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.reserve({taskId:"cfg",providerId:"claude",cwd,model:"sonnet",effort:"medium"});const success:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity,waitTerminal:async()=>[],syncCommand:async()=>[]};const failed:any={...success,waitTerminal:async()=>{throw Object.assign(new Error("definite"),{code:"RUNNER_CONTROL_FAILED",outcomeUnknown:false});}};await expect(new KernelSessionService(root,{mode:"runner",roots:[root]},failed).reconfigure("cfg",{model:"opus"})).rejects.toThrow("definite");expect(new SessionRepository(root).getByTaskId("cfg")).toMatchObject({model:"sonnet",effort:"medium"});
-    const service=new KernelSessionService(root,{mode:"runner",roots:[root]},success);await service.reconfigure("cfg",{model:"opus",effort:"high"});expect(new SessionRepository(root).getByTaskId("cfg")).toMatchObject({model:"opus",effort:"high"});
+  test("reconfigure definite Runner failure leaves persisted options unchanged; observing control and pending approvals are refused",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.reserve({taskId:"cfg",providerId:"claude",cwd,model:"sonnet",effort:"medium"});const success:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity,waitTerminal:async()=>[],syncCommand:async()=>[]};const failed:any={...success,waitTerminal:async()=>{throw Object.assign(new Error("definite"),{code:"RUNNER_CONTROL_FAILED",outcomeUnknown:false});}};await expect(new KernelSessionService(root,{roots:[root]},failed).reconfigure("cfg",{model:"opus"})).rejects.toThrow("definite");expect(new SessionRepository(root).getByTaskId("cfg")).toMatchObject({model:"sonnet",effort:"medium"});
+    const service=new KernelSessionService(root,{roots:[root]},success);await service.reconfigure("cfg",{model:"opus",effort:"high"});expect(new SessionRepository(root).getByTaskId("cfg")).toMatchObject({model:"opus",effort:"high"});
     repo.setControl("cfg","observing");await expect(service.reconfigure("cfg",{model:"haiku"})).rejects.toMatchObject({code:"SESSION_CONTROL_REQUIRED"});expect(new SessionRepository(root).getByTaskId("cfg")?.model).toBe("opus");});
 
   test("concurrent handoffs CAS the same predecessor and submit exactly one successor",async()=>{
     const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const original=repo.reserve({taskId:"task",providerId:"claude",cwd});let active=0,maxActive=0;const executed:string[]=[];
     const provider:RunnerProvider={async *execute(command){active++;maxActive=Math.max(maxActive,active);executed.push(command.sessionId);try{yield{eventId:`${command.commandId}:started`,type:"started",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};await Bun.sleep(30);yield{eventId:`${command.commandId}:done`,type:"completed",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}finally{active--;}}},server=new RunnerServer(root,()=>provider);server.start();
-    try{const service=new KernelSessionService(root,{mode:"runner",roots:[root]}),results=await Promise.allSettled([service.handoff("task",{providerId:"codex",reason:"first"}),service.handoff("task",{providerId:"codebuddy",reason:"second"})]);await Bun.sleep(80);expect(results.filter(result=>result.status==="fulfilled")).toHaveLength(1);const rejected=results.find(result=>result.status==="rejected") as PromiseRejectedResult;expect(rejected.reason).toMatchObject({code:"SESSION_HANDOFF_STALE"});const sessions=new SessionRepository(root).list(),current=sessions.find(session=>session.taskIds.includes("task"))!;expect(current.handoff?.predecessorId).toBe(original.id);expect(sessions.filter(session=>session.handoff?.predecessorId===original.id)).toHaveLength(1);expect(sessions.filter(session=>session.taskIds.includes("task"))).toHaveLength(1);expect(new RunnerCommandJournal(root).readStrict()).toHaveLength(1);expect(executed).toEqual([current.id]);expect(maxActive).toBe(1);}finally{server.stop();}
+    try{const service=new KernelSessionService(root,{roots:[root]}),results=await Promise.allSettled([service.handoff("task",{providerId:"codex",reason:"first"}),service.handoff("task",{providerId:"codebuddy",reason:"second"})]);await Bun.sleep(80);expect(results.filter(result=>result.status==="fulfilled")).toHaveLength(1);const rejected=results.find(result=>result.status==="rejected") as PromiseRejectedResult;expect(rejected.reason).toMatchObject({code:"SESSION_HANDOFF_STALE"});const sessions=new SessionRepository(root).list(),current=sessions.find(session=>session.taskIds.includes("task"))!;expect(current.handoff?.predecessorId).toBe(original.id);expect(sessions.filter(session=>session.handoff?.predecessorId===original.id)).toHaveLength(1);expect(sessions.filter(session=>session.taskIds.includes("task"))).toHaveLength(1);expect(new RunnerCommandJournal(root).readStrict()).toHaveLength(1);expect(executed).toEqual([current.id]);expect(maxActive).toBe(1);}finally{server.stop();}
   });
 
   test("definite handoff submit rejection abandons bridge before rollback and permits later writes",async()=>{
     const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);const original=repo.reserve({taskId:"task",providerId:"claude",cwd}),client:any={request:async()=>{throw Object.assign(new Error("rejected"),{code:"RUNNER_COMMAND_CONFLICT"});},close(){}};
-    const service=new KernelSessionService(root,{mode:"runner",roots:[root]},new RunnerSessionConsumer(root,()=>client,()=>"handoff-rejected"));
+    const service=new KernelSessionService(root,{roots:[root]},new RunnerSessionConsumer(root,()=>client,()=>"handoff-rejected"));
     await expect(service.handoff("task",{providerId:"codex"})).rejects.toMatchObject({code:"RUNNER_COMMAND_CONFLICT",outcomeUnknown:false});
-    const command=new SessionRunnerBridgeStore(root).list().find(item=>item.errorCode==="RUNNER_COMMAND_CONFLICT")!;expect(command).toMatchObject({terminal:true,errorCode:"RUNNER_COMMAND_CONFLICT"});expect(new SessionRepository(root).getByTaskId("task")?.id).toBe(original.id);expect((new KernelSessionService(root,{mode:"off"}) as any).pendingLegacyRunner(undefined,"task")).toBeFalse();expect(repo.setControl("task","observing").control).toBe("observing");expect(repo.setControl("task","ownward").control).toBe("ownward");
+    const command=new SessionRunnerBridgeStore(root).list().find(item=>item.errorCode==="RUNNER_COMMAND_CONFLICT")!;expect(command).toMatchObject({terminal:true,errorCode:"RUNNER_COMMAND_CONFLICT"});expect(new SessionRepository(root).getByTaskId("task")?.id).toBe(original.id);expect(repo.setControl("task","observing").control).toBe("observing");expect(repo.setControl("task","ownward").control).toBe("ownward");
   });
 
   test("handoff projection preserves complete chronological history",async()=>{
     const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);let current=repo.reserve({taskId:"task",providerId:"claude",cwd});writeInitialHistory(root,{sessionId:current.id,providerId:current.providerId,nativeRef:"history-0",messages:[{role:"user",text:"origin-message",ts:"2026-08-01T00:00:00.000Z"}]});
     const providers=["codex","codebuddy","claude"] as const;for(let i=1;i<=18;i++){const next=providers[(i-1)%providers.length]!;current=repo.handoff({taskId:"task",expectedSessionId:current.id,providerId:next,reason:`hop-${i}`}).current;writeInitialHistory(root,{sessionId:current.id,providerId:current.providerId,nativeRef:`history-${i}`,messages:[{role:"assistant",text:`message-${i}`,ts:`2026-08-01T00:${String(i).padStart(2,"0")}:00.000Z`}]});}
-    const service=new KernelSessionService(root,{mode:"runner"}),states=[await service.state("task"),(await service.states(["task"])).get("task")!,await new KernelSessionService(root,{mode:"runner"}).state("task")];for(const state of states){expect(state.messages.some(message=>message.text==="origin-message")).toBeTrue();expect(state.messages.filter(message=>message.name==="handoff")).toHaveLength(18);expect(state.messages.some(message=>message.name==="history")).toBeFalse();}
-    const bounded=repo.reserve({taskId:"bounded",providerId:"claude",cwd});writeInitialHistory(root,{sessionId:bounded.id,providerId:"claude",nativeRef:"bounded-history",messages:Array.from({length:250},(_,index)=>({role:"assistant" as const,text:`bounded-${index}-${"x".repeat(600)}`,ts:new Date(1700000000000+index).toISOString()}))});const state=await new KernelSessionService(root,{mode:"runner"}).state("bounded");expect(state.messages).toHaveLength(250);expect(state.messages[0].text).toContain("bounded-0-");expect(state.messages.at(-1)?.text).toContain("bounded-249-");
-    const large=repo.reserve({taskId:"large",providerId:"claude",cwd});const huge="y".repeat(130_000);writeInitialHistory(root,{sessionId:large.id,providerId:"claude",nativeRef:"large-history",messages:[{role:"user",text:huge,ts:"2026-08-02T00:00:00.000Z"}]});expect((await new KernelSessionService(root,{mode:"runner"}).state("large")).messages[0].text).toBe(huge);
+    const service=new KernelSessionService(root,{}),states=[await service.state("task"),(await service.states(["task"])).get("task")!,await new KernelSessionService(root,{}).state("task")];for(const state of states){expect(state.messages.some(message=>message.text==="origin-message")).toBeTrue();expect(state.messages.filter(message=>message.name==="handoff")).toHaveLength(18);expect(state.messages.some(message=>message.name==="history")).toBeFalse();}
+    const bounded=repo.reserve({taskId:"bounded",providerId:"claude",cwd});writeInitialHistory(root,{sessionId:bounded.id,providerId:"claude",nativeRef:"bounded-history",messages:Array.from({length:250},(_,index)=>({role:"assistant" as const,text:`bounded-${index}-${"x".repeat(600)}`,ts:new Date(1700000000000+index).toISOString()}))});const state=await new KernelSessionService(root,{}).state("bounded");expect(state.messages).toHaveLength(250);expect(state.messages[0].text).toContain("bounded-0-");expect(state.messages.at(-1)?.text).toContain("bounded-249-");
+    const large=repo.reserve({taskId:"large",providerId:"claude",cwd});const huge="y".repeat(130_000);writeInitialHistory(root,{sessionId:large.id,providerId:"claude",nativeRef:"large-history",messages:[{role:"user",text:huge,ts:"2026-08-02T00:00:00.000Z"}]});expect((await new KernelSessionService(root,{}).state("large")).messages[0].text).toBe(huge);
   });
-  test("legacy non-UUID Codex row stays visible/read-only and survives legal copy-forward",async()=>{const root=fresh(),cwd=join(root,"repo"),stamp=new Date().toISOString(),alias="bad-alias",oldValid="00000000-0000-4000-8000-000000000077",bad={id:"bad",providerId:"codex",nativeRef:"not-a-uuid",previousRefs:[oldValid],cwd,control:"ownward",taskIds:["bad",alias],recoverable:true,source:"legacy",createdAt:stamp,updatedAt:stamp};mkdirSync(cwd);writeFileSync(join(root,"sessions.json"),JSON.stringify({schemaVersion:1,sessions:[bad,{id:"healthy",providerId:"claude",nativeRef:"healthy-ref",previousRefs:[],cwd,control:"ownward",taskIds:["healthy"],recoverable:true,source:"legacy",createdAt:stamp,updatedAt:stamp}]}));writeInitialHistory(root,{sessionId:"bad",providerId:"codex",nativeRef:"not-a-uuid",messages:[{role:"assistant",text:"local history",ts:stamp}]});const repo=new SessionRepository(root);expect(repo.list().map(s=>s.id).sort()).toEqual(["bad","healthy"]);expect(repo.getByTaskId(alias)).toMatchObject({id:"bad",nativeRef:null,isolated:"invalid-codex-native-ref"});expect((await new KernelSessionService(root,{mode:"runner"}).state(alias))).toMatchObject({messages:[{text:"local history"}],operability:"read-only",errorCode:"SESSION_RECORD_UNOPERABLE"});repo.setControl("healthy","observing");repo.bind({taskId:"healthy",providerId:"claude",nativeRef:"healthy-new",cwd});repo.reserve({taskId:"new",providerId:"claude",cwd});for(const call of[()=>repo.reserve({taskId:alias,providerId:"codex" as const,cwd}),()=>repo.bind({taskId:"other",providerId:"codex" as const,nativeRef:oldValid,cwd}),()=>repo.clearNativeRef("bad")])expect(call).toThrow("SESSION_RECORD_UNOPERABLE");const report=repo.reconcile();expect(report.conflicts).toContainEqual({key:"bad",reason:"legacy-codex-native-ref-invalid-read-only-skipped"});const rows=JSON.parse(readFileSync(join(root,"kernel/sessions.json"),"utf8")).sessions;expect(rows.find((row:any)=>row.id==="bad")).toEqual(bad);expect(new SessionRepository(root).getByTaskId("healthy")).toMatchObject({control:"observing",nativeRef:"healthy-new"});expect(new SessionRepository(root).getDiagnostics()).toEqual([{key:"bad",reason:"legacy-codex-native-ref-invalid-read-only-skipped"}]);});
+  test("legacy non-UUID Codex row stays visible/read-only and survives legal repository mutations",async()=>{const root=fresh(),cwd=join(root,"repo"),stamp=new Date().toISOString(),alias="bad-alias",oldValid="00000000-0000-4000-8000-000000000077",bad={id:"bad",providerId:"codex",nativeRef:"not-a-uuid",previousRefs:[oldValid],cwd,control:"ownward",taskIds:["bad",alias],recoverable:true,source:"legacy",createdAt:stamp,updatedAt:stamp};mkdirSync(cwd);mkdirSync(join(root,"kernel"),{recursive:true});writeFileSync(join(root,"kernel/sessions.json"),JSON.stringify({schemaVersion:1,sessions:[bad,{id:"healthy",providerId:"claude",nativeRef:"healthy-ref",previousRefs:[],cwd,control:"ownward",taskIds:["healthy"],recoverable:true,source:"legacy",createdAt:stamp,updatedAt:stamp}]}));writeInitialHistory(root,{sessionId:"bad",providerId:"codex",nativeRef:"not-a-uuid",messages:[{role:"assistant",text:"local history",ts:stamp}]});const repo=new SessionRepository(root);expect(repo.list().map(s=>s.id).sort()).toEqual(["bad","healthy"]);expect(repo.getByTaskId(alias)).toMatchObject({id:"bad",nativeRef:null,isolated:"invalid-codex-native-ref"});expect((await new KernelSessionService(root).state(alias))).toMatchObject({messages:[{text:"local history"}],operability:"read-only",errorCode:"SESSION_RECORD_UNOPERABLE"});repo.setControl("healthy","observing");repo.bind({taskId:"healthy",providerId:"claude",nativeRef:"healthy-new",cwd});repo.reserve({taskId:"new",providerId:"claude",cwd});for(const call of[()=>repo.reserve({taskId:alias,providerId:"codex" as const,cwd}),()=>repo.bind({taskId:"other",providerId:"codex" as const,nativeRef:oldValid,cwd}),()=>repo.clearNativeRef("bad")])expect(call).toThrow("SESSION_RECORD_UNOPERABLE");const rows=JSON.parse(readFileSync(join(root,"kernel/sessions.json"),"utf8")).sessions;expect(rows.find((row:any)=>row.id==="bad")).toEqual(bad);expect(new SessionRepository(root).getByTaskId("healthy")).toMatchObject({control:"observing",nativeRef:"healthy-new"});expect(new SessionRepository(root).getDiagnostics()).toEqual([{key:"bad",reason:"legacy-codex-native-ref-invalid-read-only-skipped"}]);});
 
   test("adopt durably binds identity then copy-forwards initial history idempotently", async () => {
     const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd); let reads = 0;
@@ -232,13 +188,23 @@ describe("Kernel SessionService migration modes", () => {
   });
 
   test("legacy durable Provider marker is unavailable and later real history replaces it",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"marked",providerId:"claude",nativeRef:"native-marker",cwd});const store=JSON.parse(readFileSync(join(root,"kernel/sessions.json"),"utf8"));store.sessions[0].source="adopted";writeFileSync(join(root,"kernel/sessions.json"),JSON.stringify(store));mkdirSync(join(root,"session-history"));writeFileSync(join(root,"session-history/marked.json"),JSON.stringify({schemaVersion:1,sessionId:"marked",providerId:"claude",nativeRef:"native-marker",messages:[{role:"system",name:"history",text:"failed"}],copiedAt:"2026-08-01T00:00:00Z"}));const service=new KernelSessionService(root,{}, {readHistory:async()=>[{role:"assistant",text:"real"}]} as any);expect((await service.state("marked")).messages[0]?.text).toBe("real");expect(JSON.parse(readFileSync(join(root,"session-history/marked.json"),"utf8"))).toMatchObject({status:"ok",messages:[{text:"real"}]});});
-  test("nativeRef rotation refreshes copied history and preserves the previous ref",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.bind({taskId:"rotated",providerId:"claude",nativeRef:"native-A",cwd,source:"adopted"});writeInitialHistory(root,{sessionId:"rotated",providerId:"claude",nativeRef:"native-A",messages:[{role:"assistant",text:"history A"}]});repo.bind({taskId:"rotated",providerId:"claude",nativeRef:"native-B",cwd,source:"adopted"});const runner:any={readHistory:async(input:any)=>[{role:"assistant",text:`history ${input.nativeRef.at(-1)}`}]};const state=await new KernelSessionService(root,{mode:"runner"},runner).state("rotated");expect(state.messages.map(message=>message.text)).toEqual(["history B"]);expect(readInitialHistorySnapshot(root,"rotated")?.nativeRef).toBe("native-B");expect(new SessionRepository(root).getByTaskId("rotated")?.previousRefs).toContain("native-A");});
+  test("source=legacy session falls back to tasks/<id>.session.json sidecar when CLI native transcript was pruned",async()=>{
+    const root=fresh(),cwd=join(root,"repo"),stamp="2026-08-14T00:00:00.000Z";
+    mkdirSync(cwd,{recursive:true});mkdirSync(join(root,"kernel"),{recursive:true});mkdirSync(join(root,"tasks"),{recursive:true});
+    writeFileSync(join(root,"kernel/sessions.json"),JSON.stringify({schemaVersion:1,sessions:[{id:"leg-1",providerId:"claude",nativeRef:"pruned-uuid",previousRefs:[],cwd,control:"ownward",taskIds:["leg-1"],recoverable:true,source:"legacy",createdAt:stamp,updatedAt:stamp,legacy:{metaFiles:["leg-1.session.json"]}}]}));
+    writeFileSync(join(root,"tasks/leg-1.session.json"),JSON.stringify({toolSessionId:"pruned-uuid",messages:[{role:"user",text:"历史提问",ts:stamp},{role:"assistant",text:"历史回答",ts:stamp}]}));
+    const degradedRunner:any={readHistory:async()=>[{role:"system",name:"history",text:"⚠️ Claude 历史读取失败：原生 transcript 不存在"}]};
+    const state=await new KernelSessionService(root,{},degradedRunner).state("leg-1");
+    expect(state.messages.map((m)=>([m.role,m.text]))).toEqual([["user","历史提问"],["assistant","历史回答"]]);
+    expect(readInitialHistorySnapshot(root,"leg-1")).toMatchObject({status:"ok",messages:[{text:"历史提问"},{text:"历史回答"}]});
+  });
+  test("nativeRef rotation refreshes copied history and preserves the previous ref",async()=>{const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.bind({taskId:"rotated",providerId:"claude",nativeRef:"native-A",cwd,source:"adopted"});writeInitialHistory(root,{sessionId:"rotated",providerId:"claude",nativeRef:"native-A",messages:[{role:"assistant",text:"history A"}]});repo.bind({taskId:"rotated",providerId:"claude",nativeRef:"native-B",cwd,source:"adopted"});const runner:any={readHistory:async(input:any)=>[{role:"assistant",text:`history ${input.nativeRef.at(-1)}`}]};const state=await new KernelSessionService(root,{},runner).state("rotated");expect(state.messages.map(message=>message.text)).toEqual(["history B"]);expect(readInitialHistorySnapshot(root,"rotated")?.nativeRef).toBe("native-B");expect(new SessionRepository(root).getByTaskId("rotated")?.previousRefs).toContain("native-A");});
 
   test("native first turn never copy-forwards transcript over Runner events",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);const repo=new SessionRepository(root),session=repo.reserve({taskId:"native",providerId:"claude",cwd});let reads=0;const service=new KernelSessionService(root,{}, {readHistory:async()=>{reads++;return[{role:"assistant",text:"duplicate"}]}} as any);expect((await service.state(session.id)).messages).toEqual([]);expect(reads).toBe(0);});
   test("forced refresh cannot bypass the native initial-history guard",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);const session=new SessionRepository(root).reserve({taskId:"native-refresh",providerId:"claude",cwd});let reads=0;const service=new KernelSessionService(root,{}, {readHistory:async()=>{reads++;return[{role:"assistant",text:"duplicate"}]}} as any);expect((await service.refreshHistory(session.id)).messages).toEqual([]);expect(reads).toBe(0);expect(existsSync(join(root,"session-history/native-refresh.json"))).toBeFalse();});
 
-  test("successful new-session persists reset cursor and clears old history for Claude and Codex; failure preserves it",async()=>{for(const providerId of["claude","codex"] as const){const root=fresh(),cwd=join(root,"repo"),ref=providerId==="codex"?"00000000-0000-4000-8000-000000000088":"claude-old";mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId,nativeRef:ref,cwd});writeInitialHistory(root,{sessionId:"task",providerId,nativeRef:ref,messages:[{role:"assistant",text:"old history"}]});const provider:RunnerProvider={async *execute(command){yield{eventId:`${command.commandId}:started`,type:"started",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};yield{eventId:`${command.commandId}:done`,type:"completed",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}};const server=new RunnerServer(root,()=>provider);server.start();try{const service=new KernelSessionService(root,{mode:"runner",roots:[root]});await service.newSession("task");const reset=new SessionRepository(root).getByTaskId("task")!;expect(reset).toMatchObject({nativeRef:null,recoverable:false});expect(reset.historyResetCommandId).toBeString();expect((await service.state("task")).messages).toEqual([]);expect((await new KernelSessionService(root,{mode:"runner"}).state("task")).messages).toEqual([]);await service.send("task",{text:"fresh"});expect(new SessionRunnerBridgeStore(root).list("task").at(-1)?.kind).toBe("start-run");}finally{server.stop();}}
-    const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"keep-me",cwd});const failed:RunnerProvider={async *execute(command){yield{eventId:`${command.commandId}:failed`,type:"failed",reason:"provider_unavailable",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}};const server=new RunnerServer(root,()=>failed);server.start();try{await expect(new KernelSessionService(root,{mode:"runner"}).newSession("task")).rejects.toMatchObject({code:"RUNNER_CONTROL_FAILED"});expect(new SessionRepository(root).getByTaskId("task")?.nativeRef).toBe("keep-me");}finally{server.stop();}
+  test("successful new-session persists reset cursor and clears old history for Claude and Codex; failure preserves it",async()=>{for(const providerId of["claude","codex"] as const){const root=fresh(),cwd=join(root,"repo"),ref=providerId==="codex"?"00000000-0000-4000-8000-000000000088":"claude-old";mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId,nativeRef:ref,cwd});writeInitialHistory(root,{sessionId:"task",providerId,nativeRef:ref,messages:[{role:"assistant",text:"old history"}]});const provider:RunnerProvider={async *execute(command){yield{eventId:`${command.commandId}:started`,type:"started",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};yield{eventId:`${command.commandId}:done`,type:"completed",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}};const server=new RunnerServer(root,()=>provider);server.start();try{const service=new KernelSessionService(root,{roots:[root]});await service.newSession("task");const reset=new SessionRepository(root).getByTaskId("task")!;expect(reset).toMatchObject({nativeRef:null,recoverable:false});expect(reset.historyResetCommandId).toBeString();expect((await service.state("task")).messages).toEqual([]);expect((await new KernelSessionService(root,{}).state("task")).messages).toEqual([]);await service.send("task",{text:"fresh"});expect(new SessionRunnerBridgeStore(root).list("task").at(-1)?.kind).toBe("start-run");}finally{server.stop();}}
+    const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"keep-me",cwd});const failed:RunnerProvider={async *execute(command){yield{eventId:`${command.commandId}:failed`,type:"failed",reason:"provider_unavailable",at:new Date().toISOString(),commandId:command.commandId,runId:command.runId,sessionId:command.sessionId,providerId:command.providerId};}};const server=new RunnerServer(root,()=>failed);server.start();try{await expect(new KernelSessionService(root,{}).newSession("task")).rejects.toMatchObject({code:"RUNNER_CONTROL_FAILED"});expect(new SessionRepository(root).getByTaskId("task")?.nativeRef).toBe("keep-me");}finally{server.stop();}
   });
   test("reset command cursor hides older same-timestamp events and keeps later messages after restart",async()=>{
     const root=fresh(),cwd=join(root,"repo"),stamp="2026-08-17T00:00:00.000Z";
@@ -257,15 +223,12 @@ describe("Kernel SessionService migration modes", () => {
     add("fresh","start-run");
     started("fresh");
     events.append({eventId:"fresh-message",type:"message-completed",at:stamp,commandId:"fresh",runId:"run-fresh",sessionId:"task",providerId:"claude",payload:JSON.stringify({text:"fresh"})});
-    expect((await new KernelSessionService(root,{mode:"runner"}).state("task")).messages.map(message=>message.text)).toEqual(["fresh","fresh"]);
+    expect((await new KernelSessionService(root,{}).state("task")).messages.map(message=>message.text)).toEqual(["fresh","fresh"]);
   });
-  test("pending history reset fails writes closed and restart settles durable terminal exactly once",async()=>{for(const terminal of["completed","failed"] as const){const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.bind({taskId:"task",providerId:"claude",nativeRef:"old-ref",cwd});const commands=new RunnerCommandJournal(root),events=new RunnerEventJournal(root),command=commands.accept({commandId:`reset-${terminal}`,kind:"new-session",runId:`run-${terminal}`,sessionId:"task",providerId:"claude",input:"{}"}).record;repo.beginHistoryReset("task",command.commandId);const service=new KernelSessionService(root,{mode:"runner"});await expect(service.send("task",{text:"must not resume old"})).rejects.toMatchObject({code:"SESSION_HISTORY_RESET_PENDING"});events.append({eventId:`started-${terminal}`,type:"started",at:"2026-08-17T00:00:00.000Z",commandId:command.commandId,runId:command.runId,sessionId:"task",providerId:"claude"});events.append({eventId:`terminal-${terminal}`,type:terminal,at:"2026-08-17T00:00:00.001Z",commandId:command.commandId,runId:command.runId,sessionId:"task",providerId:"claude",...(terminal==="failed"?{reason:"provider_unavailable" as const}:{})});await new KernelSessionService(root,{mode:"runner"}).state("task");const settled=new SessionRepository(root).getByTaskId("task")!;expect(settled.pendingHistoryReset).toBeUndefined();expect(settled.nativeRef).toBe(terminal==="completed"?null:"old-ref");expect(settled.historyResetCommandId).toBe(terminal==="completed"?command.commandId:undefined);await new KernelSessionService(root,{mode:"runner"}).state("task");}});
+  test("pending history reset fails writes closed and restart settles durable terminal exactly once",async()=>{for(const terminal of["completed","failed"] as const){const root=fresh(),cwd=join(root,"repo"),repo=new SessionRepository(root);mkdirSync(cwd);repo.bind({taskId:"task",providerId:"claude",nativeRef:"old-ref",cwd});const commands=new RunnerCommandJournal(root),events=new RunnerEventJournal(root),command=commands.accept({commandId:`reset-${terminal}`,kind:"new-session",runId:`run-${terminal}`,sessionId:"task",providerId:"claude",input:"{}"}).record;repo.beginHistoryReset("task",command.commandId);const service=new KernelSessionService(root,{});await expect(service.send("task",{text:"must not resume old"})).rejects.toMatchObject({code:"SESSION_HISTORY_RESET_PENDING"});events.append({eventId:`started-${terminal}`,type:"started",at:"2026-08-17T00:00:00.000Z",commandId:command.commandId,runId:command.runId,sessionId:"task",providerId:"claude"});events.append({eventId:`terminal-${terminal}`,type:terminal,at:"2026-08-17T00:00:00.001Z",commandId:command.commandId,runId:command.runId,sessionId:"task",providerId:"claude",...(terminal==="failed"?{reason:"provider_unavailable" as const}:{})});await new KernelSessionService(root,{}).state("task");const settled=new SessionRepository(root).getByTaskId("task")!;expect(settled.pendingHistoryReset).toBeUndefined();expect(settled.nativeRef).toBe(terminal==="completed"?null:"old-ref");expect(settled.historyResetCommandId).toBe(terminal==="completed"?command.commandId:undefined);await new KernelSessionService(root,{}).state("task");}});
 
-  test("off mode rejects new create/adopt and full access is granted at creation boundary", async () => {
+  test("full access is granted at creation boundary", async () => {
     const root = fresh(), cwd = join(root, "repo"); mkdirSync(cwd);
-    const off = new KernelSessionService(root, { mode: "off" });
-    await expect(off.create({ taskId: "new", providerId: "claude", cwd }, { roots: [root], access: "workspace" })).rejects.toMatchObject({ code: "SESSION_RUNNER_DISABLED" });
-    await expect(off.adopt({ taskId: "new", providerId: "codex", nativeRef: "native", cwd }, { roots: [root], access: "workspace" })).rejects.toMatchObject({ code: "SESSION_RUNNER_DISABLED" });
     const previous = cfg.architecture.allowFullAccess; cfg.architecture.allowFullAccess = false;
     try { await expect(new KernelSessionService(root).create({ taskId: "full", providerId: "claude", cwd }, { roots: [root], access: "full-access" })).rejects.toMatchObject({ code: "SESSION_ACCESS_NOT_GRANTED" }); }
     finally { cfg.architecture.allowFullAccess = previous; }
@@ -290,7 +253,7 @@ describe("Kernel SessionService migration modes", () => {
   test("daemon restart resumes strictly from persisted nativeRef/providerId", async () => {
     const root = fresh(), { cwd } = seed(root, "codex"); new SessionRepository(root).bind({ taskId: "task", providerId: "codex", nativeRef: "00000000-0000-4000-8000-000000000001", cwd }); const calls: any[] = [];
     const fake: any = { request: async (_kind: string, body: any) => { calls.push(body); persistTestDispatch(root, body); return { kind: "accepted", body: { commandId: body.commandId } }; }, close() {} };
-    const restarted = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => fake));
+    const restarted = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => fake));
     await restarted.resume("task", { text: "continue" });
     expect(calls[0]).toMatchObject({ kind: "resume-run", providerId: "codex", sessionId: "task" });
     expect(JSON.parse(calls[0].input).nativeRef).toBe("00000000-0000-4000-8000-000000000001");
@@ -299,7 +262,7 @@ describe("Kernel SessionService migration modes", () => {
   test("same pending turn reuses durable identity and consumer cursor reaches terminal across Service restart", async () => {
     const root = fresh(), { session } = seed(root), provider: RunnerProvider = { async *execute(command) { yield { eventId: `${command.commandId}:start`, type: "started", at: "2026-08-16T00:00:01.000Z", commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; yield { eventId: `${command.commandId}:native`, type: "session-updated", at: "2026-08-16T00:00:02.000Z", commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId, nativeRef: "native-during-turn", payload: JSON.stringify({ nativeRef: "native-during-turn" }) }; await Bun.sleep(40); yield { eventId: `${command.commandId}:done`, type: "completed", at: "2026-08-16T00:00:03.000Z", commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; } };
     const server = new RunnerServer(root, () => provider); server.start();
-    try { const firstService = new KernelSessionService(root, { mode: "runner", roots: [session.cwd] }), first = await firstService.send("task", { text: "same", clientMutationId: "retry-1" }); await Bun.sleep(20); expect(new SessionRepository(root).getByTaskId("task")?.nativeRef).toBe("native-during-turn"); const retry = await new KernelSessionService(root, { mode: "runner", roots: [session.cwd] }).send("task", { text: "same", clientMutationId: "retry-1" }); expect(retry).toEqual(first); await Bun.sleep(100); await new KernelSessionService(root, { mode: "runner", roots: [session.cwd] }).resumePending(); const bridge = new SessionRunnerBridgeStore(root).list("task"); expect(bridge).toHaveLength(1); expect(bridge[0]).toMatchObject({ commandId: first.commandId, runId: first.runId, terminal: true, cursor: 4, clientMutationId: "retry-1" }); expect(readRunJournalStrict(root).filter((e) => e.type === "command-accepted")).toHaveLength(1); }
+    try { const firstService = new KernelSessionService(root, { roots: [session.cwd] }), first = await firstService.send("task", { text: "same", clientMutationId: "retry-1" }); await Bun.sleep(20); expect(new SessionRepository(root).getByTaskId("task")?.nativeRef).toBe("native-during-turn"); const retry = await new KernelSessionService(root, { roots: [session.cwd] }).send("task", { text: "same", clientMutationId: "retry-1" }); expect(retry).toEqual(first); await Bun.sleep(100); await new KernelSessionService(root, { roots: [session.cwd] }).resumePending(); const bridge = new SessionRunnerBridgeStore(root).list("task"); expect(bridge).toHaveLength(1); expect(bridge[0]).toMatchObject({ commandId: first.commandId, runId: first.runId, terminal: true, cursor: 4, clientMutationId: "retry-1" }); expect(readRunJournalStrict(root).filter((e) => e.type === "command-accepted")).toHaveLength(1); }
     finally { server.stop(); }
   });
 
@@ -308,7 +271,7 @@ describe("Kernel SessionService migration modes", () => {
     const provider: RunnerProvider = { async *execute(command) { executions++; yield { eventId: `${command.commandId}:start`, type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; yield { eventId: `${command.commandId}:unknown`, type: "unknown-outcome", reason: "runner_lost_ownership", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" }), first = await service.send("task", { text: "retry me" });
+      const service = new KernelSessionService(root, {}), first = await service.send("task", { text: "retry me" });
       for (let i = 0; i < 50 && !new SessionRunnerBridgeStore(root).list("task")[0]?.terminal; i++) await Bun.sleep(10);
       expect(new SessionRunnerBridgeStore(root).list("task")[0]?.terminal).toBe(true);
       const second = await service.send("task", { text: "retry me" });
@@ -325,7 +288,7 @@ describe("Kernel SessionService migration modes", () => {
     new RunnerCommandJournal(root).accept({ commandId: "role-cmd", kind: "start-run", runId: "role-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text, images: [] }) });
     new RunRepository(root).append({ schemaVersion: 1, eventId: "role-accepted", type: "command-accepted", at: "2026-10-14T00:00:00.000Z", commandId: "role-cmd", runId: "role-run", taskId: "task", sessionId: "task", providerId: "claude" });
     new SessionRunnerBridgeStore(root).reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: JSON.stringify({ text, images: [] }), identity: { commandId: "role-cmd", runId: "role-run" } });
-    const state = await new KernelSessionService(root, { mode: "runner" }).state("task");
+    const state = await new KernelSessionService(root, {}).state("task");
     expect(state.messages.map((m) => [m.role, m.text])).toEqual([["system", "已带上角色「x Owner」的记忆（项目：x）"], ["user", "修登录页闪退"]]);
     expect(state.messages[0].name).toBe("role");
     expect(JSON.stringify(state)).not.toContain("SECRET_ROLE_MEMORY");
@@ -338,7 +301,7 @@ describe("Kernel SessionService migration modes", () => {
     new RunnerCommandJournal(root).accept({ commandId: "empty-cmd", kind: "start-run", runId: "empty-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text, images: [] }) });
     new RunRepository(root).append({ schemaVersion: 1, eventId: "empty-accepted", type: "command-accepted", at: "2026-10-14T00:00:00.000Z", commandId: "empty-cmd", runId: "empty-run", taskId: "task", sessionId: "task", providerId: "claude" });
     new SessionRunnerBridgeStore(root).reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: JSON.stringify({ text, images: [] }), identity: { commandId: "empty-cmd", runId: "empty-run" } });
-    const state = await new KernelSessionService(root, { mode: "runner" }).state("task");
+    const state = await new KernelSessionService(root, {}).state("task");
     expect(state.messages.filter((m) => m.name === "role")).toEqual([]);
     expect(JSON.stringify(state)).not.toContain("SECRET_ROLE_MEMORY");
   });
@@ -357,7 +320,7 @@ describe("Kernel SessionService migration modes", () => {
     bridge.advance(identity.commandId, 0, true);
     const sent: string[] = [];
     const runner: any = { require() {}, submit: async (_task: any, _session: any, _kind: any, payload: any, id: any) => { sent.push(JSON.stringify(payload)); return id; }, waitTerminal: async () => [], syncCommand: async () => [] };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const service = new KernelSessionService(root, { roots: [root] }, runner);
     await service.handoff("task", { providerId: "codex", reason: "switch" });
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("SECRET_ROLE_MEMORY");                    // 新 Provider 拿得到角色记忆
@@ -371,7 +334,7 @@ describe("Kernel SessionService migration modes", () => {
   test("Runner read falls back to durable local state when the socket is unavailable", async () => {
     const root = fresh(); seed(root); const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root); commands.accept({ commandId: "local", kind: "start-run", runId: "local-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text: "x" }) }); new RunRepository(root).append({ schemaVersion: 1, eventId: "local-accepted", type: "command-accepted", at: "2026-08-16T00:00:00.000Z", commandId: "local", runId: "local-run", taskId: "task", sessionId: "task", providerId: "claude" }); events.append({ eventId: "local-start", type: "started", at: "2026-08-16T00:00:01.000Z", commandId: "local", runId: "local-run", sessionId: "task", providerId: "claude" }); events.append({ eventId: "local-message", type: "message-completed", at: "2026-08-16T00:00:02.000Z", commandId: "local", runId: "local-run", sessionId: "task", providerId: "claude", payload: JSON.stringify({ text: "durable" }) });
     const bridge = new SessionRunnerBridgeStore(root); bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: JSON.stringify({ text: "x" }), identity: { commandId: "local", runId: "local-run" } });
-    const state = await new KernelSessionService(root, { mode: "runner" }).state("task"); expect(state).toMatchObject({ stale: true, errorCode: "RUNNER_UNAVAILABLE", messages: [{ role: "assistant", text: "durable" }, { role: "user", text: "x" }], turn: "running" });
+    const state = await new KernelSessionService(root, {}).state("task"); expect(state).toMatchObject({ stale: true, errorCode: "RUNNER_UNAVAILABLE", messages: [{ role: "assistant", text: "durable" }, { role: "user", text: "x" }], turn: "running" });
   });
 
   test("cwd grants and full access are Kernel policy, not provider input", async () => {
@@ -384,19 +347,19 @@ describe("Kernel SessionService migration modes", () => {
     const previousFullAccess = cfg.architecture.allowFullAccess;
     cfg.architecture.allowFullAccess = false;
     try {
-      const service = new KernelSessionService(root, { mode: "runner", roots: [cwd] });
+      const service = new KernelSessionService(root, { roots: [cwd] });
       await expect(service.setAccess("task", "bypass")).rejects.toMatchObject({ code: "SESSION_ACCESS_NOT_GRANTED" });
     } finally { cfg.architecture.allowFullAccess = previousFullAccess; }
-    const noRoots = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => { clients++; throw new Error("must not connect"); }));
+    const noRoots = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => { clients++; throw new Error("must not connect"); }));
     await expect(noRoots.addDirectory("task", cwd)).rejects.toMatchObject({ code: "SESSION_CWD_NOT_GRANTED" });
     expect(clients).toBe(0);
   });
-  test("successful add-dir/set-access persist grants while definite failure leaves them unchanged",async()=>{const root=fresh(),cwd=join(root,"repo"),extra=join(root,"extra");mkdirSync(cwd);mkdirSync(extra);const repo=new SessionRepository(root);repo.reserve({taskId:"grants",providerId:"claude",cwd,access:"workspace"});const success:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity,waitTerminal:async()=>[]};const previous=cfg.architecture.allowFullAccess;cfg.architecture.allowFullAccess=true;try{const service=new KernelSessionService(root,{mode:"runner",roots:[root]},success);await service.addDirectory("grants",extra);await service.setAccess("grants","full-access");expect(new SessionRepository(root).getByTaskId("grants")).toMatchObject({access:"full-access",extraDirs:[realpathSync(extra)]});const failed:any={...success,waitTerminal:async()=>{throw Object.assign(new Error("definite"),{code:"RUNNER_CONTROL_FAILED",outcomeUnknown:false});}};await expect(new KernelSessionService(root,{mode:"runner",roots:[root]},failed).setAccess("grants","workspace")).rejects.toThrow("definite");expect(new SessionRepository(root).getByTaskId("grants")?.access).toBe("full-access");}finally{cfg.architecture.allowFullAccess=previous;}});
+  test("successful add-dir/set-access persist grants while definite failure leaves them unchanged",async()=>{const root=fresh(),cwd=join(root,"repo"),extra=join(root,"extra");mkdirSync(cwd);mkdirSync(extra);const repo=new SessionRepository(root);repo.reserve({taskId:"grants",providerId:"claude",cwd,access:"workspace"});const success:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity,waitTerminal:async()=>[]};const previous=cfg.architecture.allowFullAccess;cfg.architecture.allowFullAccess=true;try{const service=new KernelSessionService(root,{roots:[root]},success);await service.addDirectory("grants",extra);await service.setAccess("grants","full-access");expect(new SessionRepository(root).getByTaskId("grants")).toMatchObject({access:"full-access",extraDirs:[realpathSync(extra)]});const failed:any={...success,waitTerminal:async()=>{throw Object.assign(new Error("definite"),{code:"RUNNER_CONTROL_FAILED",outcomeUnknown:false});}};await expect(new KernelSessionService(root,{roots:[root]},failed).setAccess("grants","workspace")).rejects.toThrow("definite");expect(new SessionRepository(root).getByTaskId("grants")?.access).toBe("full-access");}finally{cfg.architecture.allowFullAccess=previous;}});
 
   test("Codex approval fails capability gate before any Runner connection", async () => {
     const root = fresh(); seed(root, "codex"); let clients = 0;
     const runner = new RunnerSessionConsumer(root, () => { clients++; throw new Error("unexpected"); });
-    const service = new KernelSessionService(root, { mode: "runner" }, runner);
+    const service = new KernelSessionService(root, {}, runner);
     await expect(service.respondApproval("task", "request", { allow: true })).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
     expect(clients).toBe(0);
   });
@@ -412,7 +375,7 @@ describe("Kernel SessionService migration modes", () => {
     for (const capability of PROVIDER_CAPABILITIES.codebuddy) expect(CLAUDE_PROVIDER_CAPABILITIES.has(capability as never)).toBe(true);
     const root = fresh(); seed(root, "codebuddy");
     const runner = new RunnerSessionConsumer(root, () => { throw new Error("unexpected"); });
-    const service = new KernelSessionService(root, { mode: "runner" }, runner);
+    const service = new KernelSessionService(root, {}, runner);
     const error = await service.respondApproval("task", "request", { allow: true }).then(() => null, (e) => e);
     expect(error?.code).not.toBe("PROVIDER_CAPABILITY_UNSUPPORTED");
   });
@@ -424,7 +387,7 @@ describe("Kernel SessionService migration modes", () => {
     const root = fresh(), { cwd } = seed(root, "pi");
     let clients = 0;
     const runner = new RunnerSessionConsumer(root, () => { clients++; throw new Error("unexpected"); });
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const service = new KernelSessionService(root, { roots: [root] }, runner);
     await expect(service.respondApproval("task", "request", { allow: true })).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
     await expect(service.addDirectory("task", cwd)).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
     await expect(service.setAccess("task", "full-access")).rejects.toMatchObject({ code: "PROVIDER_CAPABILITY_UNSUPPORTED" });
@@ -437,7 +400,7 @@ describe("Kernel SessionService migration modes", () => {
   test("control uncertainty preserves receipt, does not drift grants, and approval forwards remember", async () => {
     const root = fresh(), { cwd, session } = seed(root); const extra = join(root, "extra"); mkdirSync(extra); const bodies: any[] = [];
     const unavailable: any = { request: async () => { throw Object.assign(new Error("lost"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" }); }, close() {} };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, new RunnerSessionConsumer(root, () => unavailable, (() => { let n = 0; return () => `id-${++n}`; })()));
+    const service = new KernelSessionService(root, { roots: [root] }, new RunnerSessionConsumer(root, () => unavailable, (() => { let n = 0; return () => `id-${++n}`; })()));
     const uncertain = service.addDirectory("task", extra); await expect(uncertain).rejects.toMatchObject({ outcomeUnknown: true }); try { await uncertain; } catch (error: any) { expect(error.commandId).toBeString(); expect(new SessionRunnerBridgeStore(root).list("task").some((c) => c.commandId === error.commandId && c.kind === "add-dir" && !c.terminal)).toBe(true); }
     expect(new SessionRepository(root).getByTaskId("task")?.extraDirs ?? []).not.toContain(realpathSync(extra));
     const fake: any = { request: async (_kind: string, body: any) => { bodies.push(body); return { kind: "accepted" }; }, close() {} };
@@ -452,7 +415,7 @@ describe("Kernel SessionService migration modes", () => {
     repo.bind({ taskId: "task", providerId: "claude", nativeRef: "old-ref", cwd });
     const queue = new SessionInputQueueStore(root), item = parseQueued("keep draft"); queue.push("task", item);
     const fake: any = { request: async () => { throw Object.assign(new Error("paused"), { code: "RUNNER_BREAKER_PAUSED" }); }, close() {} };
-    const service = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => fake));
+    const service = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => fake));
     await expect(service.newSession("task")).rejects.toMatchObject({ code: "RUNNER_BREAKER_PAUSED", outcomeUnknown: false });
     expect(repo.getByTaskId("task")).toMatchObject({ nativeRef: "old-ref" });
     expect(repo.getByTaskId("task")?.pendingHistoryReset).toBeUndefined();
@@ -470,7 +433,7 @@ describe("Kernel SessionService migration modes", () => {
         throw Object.assign(new Error("ack lost"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" });
       }, close() {},
     };
-    const service = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => client));
+    const service = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => client));
     const input = { text: "run once", clientMutationId: "lost-ack" };
     const accepted = await service.send("task", input);
     expect(accepted).toMatchObject({ queued: false, commandId: expect.any(String), runId: expect.any(String) });
@@ -486,13 +449,13 @@ describe("Kernel SessionService migration modes", () => {
     let writes = 0;
     const client: any = { async request() { writes++; throw Object.assign(new Error("ack lost"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" }); }, async queryCommand() { return { body: { events: [] } }; }, close() {} };
     const consumer = new RunnerSessionConsumer(root, () => client);
-    const firstService = new KernelSessionService(root, { mode: "runner" }, consumer);
+    const firstService = new KernelSessionService(root, {}, consumer);
     await firstService.resumePending();
     for (let i = 0; i < 50 && writes === 0; i++) await Bun.sleep(5);
     const command = bridge.list("task")[0];
     expect(queue.pendingBatch("task")).toMatchObject({ commandId: command.commandId, items: [first, second] });
     expect(queue.list("task")).toEqual([later]);
-    const restarted = new KernelSessionService(root, { mode: "runner" }, consumer);
+    const restarted = new KernelSessionService(root, {}, consumer);
     expect(await restarted.removeQueued("task", first.id)).toMatchObject({ removed: false });
     expect(await restarted.removeQueued("task", later.id)).toMatchObject({ removed: true });
     await restarted.resumePending();
@@ -507,7 +470,7 @@ describe("Kernel SessionService migration modes", () => {
     for (const [type, id] of [["command-accepted", "a"], ["run-started", "s"]] as const) runs.append({ schemaVersion: 1, eventId: id, type, at: now, taskId: "task", sessionId: "task", providerId: "claude", runId: "next-run", commandId: "next-command" });
     let target: string | undefined;
     const runner: any = { async interrupt(_session: unknown, runId: string, receipt: unknown) { target = runId; return receipt; }, async waitTerminal() {} };
-    const service = new KernelSessionService(root, { mode: "runner" }, runner);
+    const service = new KernelSessionService(root, {}, runner);
     for (const stale of ["previous-run", "previous-command"]) await expect(service.interrupt("task", stale)).rejects.toMatchObject({ code: "SESSION_RUN_CHANGED" });
     expect(target).toBeUndefined();
     await service.interrupt("task", "next-command");
@@ -527,7 +490,7 @@ describe("Kernel SessionService migration modes", () => {
     raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw));
     server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" });
+      const service = new KernelSessionService(root, {});
       await expect(service.interrupt("task", command.runId)).rejects.toMatchObject({ code: "SESSION_RUN_CHANGED" });
       expect((await service.state("task")).queued).toMatchObject([{ id: item.id }]);
       expect(await service.removeQueued("task", item.id)).toMatchObject({ removed: true });
@@ -540,7 +503,7 @@ describe("Kernel SessionService migration modes", () => {
   });
 
   test("explicit aged drain records unknown outcome without deleting evidence", async () => {
-    const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root), reserved = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt", identity: { commandId: "stuck-command", runId: "stuck-run" } }).command, file = join(root, "session-runner-bridge.json"); const raw = JSON.parse(readFileSync(file, "utf8")); raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw)); const service = new KernelSessionService(root, { mode: "off" });
+    const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root), reserved = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt", identity: { commandId: "stuck-command", runId: "stuck-run" } }).command, file = join(root, "session-runner-bridge.json"); const raw = JSON.parse(readFileSync(file, "utf8")); raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw)); const service = new KernelSessionService(root, {});
     await expect(service.drainUnknown({ sessionId: "task", commandId: reserved.commandId, confirm: "wrong" })).rejects.toMatchObject({ code: "SESSION_DRAIN_CONFIRM_REQUIRED" });
     expect(await service.drainUnknown({ sessionId: "task", commandId: reserved.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ commandId: "stuck-command", runId: "stuck-run", outcome: "unknown-outcome" });
     expect(bridge.list("task")[0].terminal).toBe(true); expect(readFileSync(join(root, "session-drain-audit.jsonl"), "utf8")).toContain("stuck-command"); expect(existsSync(file)).toBe(true);
@@ -549,7 +512,7 @@ describe("Kernel SessionService migration modes", () => {
   test("drain reconciles a real terminal event and audits its actual outcome", async () => {
     const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root), command = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "new-session", serializedInput: "{}", identity: { commandId: "finished-command", runId: "finished-run" } }).command, commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
     commands.accept({ commandId: command.commandId, kind: "new-session", runId: command.runId, sessionId: "task", providerId: "claude", input: "{}" }); events.append({ eventId: "finished-start", type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: "task", providerId: "claude" }); events.append({ eventId: "finished-done", type: "completed", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: "task", providerId: "claude" });
-    expect(await new KernelSessionService(root, { mode: "off" }).drainUnknown({ sessionId: "task", commandId: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ outcome: "completed" });
+    expect(await new KernelSessionService(root, {}).drainUnknown({ sessionId: "task", commandId: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).toMatchObject({ outcome: "completed" });
     expect(JSON.parse(readFileSync(join(root, "session-drain-audit.jsonl"), "utf8").trim()).outcome).toBe("completed");
   });
 
@@ -558,7 +521,7 @@ describe("Kernel SessionService migration modes", () => {
     const provider: RunnerProvider = { async *execute(command) { yield { eventId: `${command.commandId}:start`, type: "started", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; await held; yield { eventId: `${command.commandId}:done`, type: "completed", at: new Date().toISOString(), commandId: command.commandId, runId: command.runId, sessionId: command.sessionId, providerId: command.providerId }; } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner" }), receipt = await service.send("task", { text: "hold" });
+      const service = new KernelSessionService(root, {}), receipt = await service.send("task", { text: "hold" });
       for (let i = 0; i < 50 && !new RunnerEventJournal(root).readStrict().some((e) => e.commandId === receipt.commandId && e.type === "started"); i++) await Bun.sleep(10);
       const file = join(root, "session-runner-bridge.json"), raw = JSON.parse(readFileSync(file, "utf8")); raw.commands[0].createdAt = "2026-01-01T00:00:00.000Z"; writeFileSync(file, JSON.stringify(raw));
       await expect(service.drainUnknown({ sessionId: "task", commandId: receipt.commandId, confirm: "MARK_UNKNOWN_OUTCOME" })).rejects.toMatchObject({ code: "SESSION_DRAIN_ACTIVE" });
@@ -569,7 +532,7 @@ describe("Kernel SessionService migration modes", () => {
   test("drain verifies age and does not treat a missing socket with a live lock as unowned", async () => {
     const root = fresh(); seed(root); const bridge = new SessionRunnerBridgeStore(root);
     const command = bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt" }).command;
-    const service = new KernelSessionService(root, { mode: "off" });
+    const service = new KernelSessionService(root, {});
     const input = { sessionId: "task", commandId: command.commandId, confirm: "MARK_UNKNOWN_OUTCOME" };
     await expect(service.drainUnknown(input)).rejects.toMatchObject({ code: "SESSION_DRAIN_TOO_RECENT" });
     const file = join(root, "session-runner-bridge.json"), raw = JSON.parse(readFileSync(file, "utf8"));
@@ -580,7 +543,7 @@ describe("Kernel SessionService migration modes", () => {
   });
 
   test("Runner control lease is durable while active Run prevents ownership races", async () => {
-    const root = fresh(); seed(root); const service = new KernelSessionService(root, { mode: "runner" });
+    const root = fresh(); seed(root); const service = new KernelSessionService(root, {});
     expect(await service.acquireControl("task", "observing")).toMatchObject({ sessionId: "task", control: "observing" }); expect(new SessionRepository(root).getByTaskId("task")?.control).toBe("observing");
     const runs = new RunRepository(root); runs.append({ schemaVersion: 1, eventId: "lease-a", type: "command-accepted", at: "2026-08-16T00:00:00.000Z", commandId: "lease-command", runId: "lease-run", taskId: "task", sessionId: "task", providerId: "claude" }); runs.append({ schemaVersion: 1, eventId: "lease-d", type: "run-dispatching", at: "2026-08-16T00:00:01.000Z", commandId: "lease-command", runId: "lease-run", taskId: "task", sessionId: "task", providerId: "claude" }); runs.append({ schemaVersion: 1, eventId: "lease-s", type: "run-started", at: "2026-08-16T00:00:02.000Z", commandId: "lease-command", runId: "lease-run", taskId: "task", sessionId: "task", providerId: "claude" });
     expect(await service.acquireControl("task", "observing")).toMatchObject({ control: "observing" });
@@ -588,7 +551,7 @@ describe("Kernel SessionService migration modes", () => {
   });
 
   test("释放/接管输入权在常驻投影器上立刻可见（增量投影不许吐旧租约）", async () => {
-    const root = fresh(); seed(root); const service = new KernelSessionService(root, { mode: "runner" });
+    const root = fresh(); seed(root); const service = new KernelSessionService(root, {});
     expect((await service.state("task")).control).toBe("ownward");   // 先投影一次：投影器从此常驻复用
     await service.acquireControl("task", "observing");
     // 记录已经是 observing，投影再吐 ownward 的话：网页上「接管输入」按钮不回来，而写路径按记录判租约直接拒
@@ -599,8 +562,8 @@ describe("Kernel SessionService migration modes", () => {
     expect((await service.states(["task"])).get("task")?.control).toBe("ownward");
   });
 
-  test("follow-up durable accept reopens an exited Task before any later sync",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);writeFileSync(join(root,"tasks.json"),JSON.stringify([{id:"task",project:"p",projectDir:cwd,cwd,task:"x",mode:"claude-bg",engine:true,startedAt:"2026-08-17T00:00:00.000Z",endedAt:"2026-08-17T00:01:00.000Z",status:"exited",exitCode:0,commandId:"old",runId:"old-run"}]));new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"native",cwd});const fake:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity};const receipt=await new KernelSessionService(root,{mode:"runner"},fake).send("task",{text:"follow up"});const task=JSON.parse(readFileSync(join(root,"tasks.json"),"utf8"))[0];expect(task).toMatchObject({status:"running",launchState:"accepted",commandId:receipt.commandId,runId:receipt.runId,uncertain:false});expect(task.endedAt).toBeUndefined();expect(task.exitCode).toBeUndefined();});
-  test("Task projection lock/corruption cannot turn durable accepted send into client failure",async()=>{for(const mode of["busy","corrupt"] as const){const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"native",cwd});if(mode==="corrupt")writeFileSync(join(root,"tasks.json"),"{");else{writeFileSync(join(root,"tasks.json"),JSON.stringify([{id:"task",project:"p",projectDir:cwd,cwd,task:"x",mode:"claude-bg",engine:true,startedAt:"now",status:"exited"}]));const lock=join(root,".tasks.write.lock");mkdirSync(lock);writeFileSync(join(lock,"owner.json"),JSON.stringify({pid:process.pid,createdAt:Date.now(),token:"held"}));}let syncs=0,submits=0;const fake:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>{submits++;return identity;},syncCommand:async()=>{syncs++;return[{sequence:1,type:"completed"}]}};const receipt=await new KernelSessionService(root,{mode:"runner"},fake).send("task",{text:"accepted"});expect(receipt).toMatchObject({commandId:expect.any(String),runId:expect.any(String)});await Bun.sleep(10);expect(submits).toBe(1);expect(syncs).toBeGreaterThan(0);expect(new SessionRunnerBridgeStore(root).list("task")).toHaveLength(1);}});
+  test("follow-up durable accept reopens an exited Task before any later sync",async()=>{const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);writeFileSync(join(root,"tasks.json"),JSON.stringify([{id:"task",project:"p",projectDir:cwd,cwd,task:"x",mode:"claude-bg",engine:true,startedAt:"2026-08-17T00:00:00.000Z",endedAt:"2026-08-17T00:01:00.000Z",status:"exited",exitCode:0,commandId:"old",runId:"old-run"}]));new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"native",cwd});const fake:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>identity};const receipt=await new KernelSessionService(root,{},fake).send("task",{text:"follow up"});const task=JSON.parse(readFileSync(join(root,"tasks.json"),"utf8"))[0];expect(task).toMatchObject({status:"running",launchState:"accepted",commandId:receipt.commandId,runId:receipt.runId,uncertain:false});expect(task.endedAt).toBeUndefined();expect(task.exitCode).toBeUndefined();});
+  test("Task projection lock/corruption cannot turn durable accepted send into client failure",async()=>{for(const mode of["busy","corrupt"] as const){const root=fresh(),cwd=join(root,"repo");mkdirSync(cwd);new SessionRepository(root).bind({taskId:"task",providerId:"claude",nativeRef:"native",cwd});if(mode==="corrupt")writeFileSync(join(root,"tasks.json"),"{");else{writeFileSync(join(root,"tasks.json"),JSON.stringify([{id:"task",project:"p",projectDir:cwd,cwd,task:"x",mode:"claude-bg",engine:true,startedAt:"now",status:"exited"}]));const lock=join(root,".tasks.write.lock");mkdirSync(lock);writeFileSync(join(lock,"owner.json"),JSON.stringify({pid:process.pid,createdAt:Date.now(),token:"held"}));}let syncs=0,submits=0;const fake:any={require(){},submit:async(_task:any,_session:any,_kind:any,_input:any,identity:any)=>{submits++;return identity;},syncCommand:async()=>{syncs++;return[{sequence:1,type:"completed"}]}};const receipt=await new KernelSessionService(root,{},fake).send("task",{text:"accepted"});expect(receipt).toMatchObject({commandId:expect.any(String),runId:expect.any(String)});await Bun.sleep(10);expect(submits).toBe(1);expect(syncs).toBeGreaterThan(0);expect(new SessionRunnerBridgeStore(root).list("task")).toHaveLength(1);}});
   test("turn idempotency only reuses an explicit client mutation id", () => {
     const root = fresh(), bridge = new SessionRunnerBridgeStore(root), base = { taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run" as const, serializedInput: "same" };
     const a = bridge.reserve(base), b = bridge.reserve(base); expect(b.reused).toBe(false); expect(b.command.commandId).not.toBe(a.command.commandId);
@@ -626,7 +589,7 @@ describe("Kernel SessionService migration modes", () => {
       queryCommand: async (commandId: string) => ({ body: { events: events.readStrict().filter((e) => e.commandId === commandId), truncated: false } }),
       close() {},
     };
-    const service = new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => client));
+    const service = new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => client));
     await expect(service.respondApproval(current.id, "request", { allow: true })).resolves.toMatchObject({ queued: false });
     expect(new SessionRunnerBridgeStore(root).list(current.id).find((c) => c.kind === "approval-response")?.taskId).toBe("task");
   });
@@ -637,7 +600,7 @@ describe("Kernel SessionService migration modes", () => {
     new SessionRunnerBridgeStore(root).reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "start-run", serializedInput: "prompt", identity: { commandId: "turn", runId: "run" } });
     const runner: any = { syncCommand: async () => ++pulls === 1 ? [{ sequence: 1, type: "approval-requested" }] : [{ sequence: 2, type: "completed" }] };
     onRunnerApprovalRequested((dataRoot) => seen.push(dataRoot));
-    try { await new KernelSessionService(root, { mode: "runner" }, runner).resumePending(); } finally { onRunnerApprovalRequested(null); }
+    try { await new KernelSessionService(root, {}, runner).resumePending(); } finally { onRunnerApprovalRequested(null); }
     expect(seen).toEqual([root]);
   });
 
@@ -663,7 +626,7 @@ describe("Kernel SessionService migration modes", () => {
     };
     const previous = cfg.architecture.allowFullAccess, seen: string[] = []; cfg.architecture.allowFullAccess = true; onRunnerApprovalRequested((dataRoot) => seen.push(dataRoot));
     try {
-      const result = await new KernelSessionService(root, { mode: "runner" }, new RunnerSessionConsumer(root, () => client)).setAccess("task", "full-access");
+      const result = await new KernelSessionService(root, {}, new RunnerSessionConsumer(root, () => client)).setAccess("task", "full-access");
       expect(result).toMatchObject({ providerId: "claude", running: true, approved: 1 });
       expect(answered).toEqual(["tool-req"]);
       expect(JSON.parse(commands.readInput(commands.readStrict().find((c) => c.kind === "set-access")!)!)).toEqual({ access: "bypass" });
@@ -822,10 +785,10 @@ describe("Kernel SessionService fork", () => {
     bridge.reserve({ taskId: "origin", sessionId: "origin", providerId: "claude", kind: "resume-run", serializedInput: JSON.stringify({ text: "busy", images: [] }), identity: { commandId: "origin-cmd", runId: "origin-run" } });
     const recordBefore = repo.getById("origin"), bridgeBefore = JSON.stringify(bridge.list("origin"));
     const runner: any = { require: (providerId: "claude", capability: any) => { if (!PROVIDER_CAPABILITIES[providerId].has(capability)) throw new Error("unsupported"); }, submit: async () => { throw new Error("fork must not submit anything"); }, syncCommand: async () => { throw new Error("fork must not sync the origin"); } };
-    const dto = await new KernelSessionService(root, { mode: "runner", roots: [root] }, runner).fork("origin", { taskId: "fork" }, { roots: [root], access: "workspace" });
+    const dto = await new KernelSessionService(root, { roots: [root] }, runner).fork("origin", { taskId: "fork" }, { roots: [root], access: "workspace" });
     expect(dto).toMatchObject({ id: "fork", providerId: "claude", nativeRef: null, cwd, model: "opus", effort: "high", taskIds: ["fork"] });
     expect(new SessionRepository(root).getById("origin")).toEqual(recordBefore!); expect(JSON.stringify(bridge.list("origin"))).toBe(bridgeBefore);
-    const state = await new KernelSessionService(root, { mode: "runner", roots: [root] }, runner).state("fork");
+    const state = await new KernelSessionService(root, { roots: [root] }, runner).state("fork");
     expect(state.messages.map((m) => [m.role, m.name ?? null, m.text.slice(0, 12)])).toEqual([["user", null, "goal"], ["assistant", null, "answer"], ["system", "fork", "已从原会话分叉：以上是分"]]);
     const forked = new SessionRepository(root).getById("fork")!;
     expect(inputForRunner(root, forked, { text: "next" })).toMatchObject({ forkFrom: "origin-ref" }); expect("nativeRef" in inputForRunner(root, forked, { text: "next" })).toBe(false);
@@ -838,7 +801,7 @@ describe("Kernel SessionService fork", () => {
       yield { ...base, eventId: `${command.commandId}:start`, type: "started", at: "2026-10-09T00:00:01.000Z" }; yield { ...base, eventId: `${command.commandId}:native`, type: "session-updated", at: "2026-10-09T00:00:02.000Z", nativeRef: "fork-native", payload: JSON.stringify({ nativeRef: "fork-native" }) }; yield { ...base, eventId: `${command.commandId}:done`, type: "completed", at: "2026-10-09T00:00:03.000Z" }; } };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner", roots: [root] }); await service.fork("origin", { taskId: "fork" }, { roots: [root], access: "workspace" });
+      const service = new KernelSessionService(root, { roots: [root] }); await service.fork("origin", { taskId: "fork" }, { roots: [root], access: "workspace" });
       await service.send("fork", { text: "hello fork" }); await Bun.sleep(150);
       expect(calls[0]!.kind).toBe("start-run"); expect(JSON.parse(calls[0]!.input)).toMatchObject({ text: "hello fork", cwd, forkFrom: "origin-ref" });
       const repo = new SessionRepository(root); expect(repo.getById("fork")).toMatchObject({ nativeRef: "fork-native", fork: { pending: false } }); expect(repo.getById("origin")?.nativeRef).toBe("origin-ref");
@@ -847,15 +810,15 @@ describe("Kernel SessionService fork", () => {
   test("拒绝：原会话没跑完过一轮 / codex 未开开关 / codebuddy 不支持 / 目录超出授权", async () => {
     const root = fresh(), runner: any = { require: (providerId: "claude" | "codex" | "codebuddy", capability: any) => { if (!PROVIDER_CAPABILITIES[providerId].has(capability)) throw new KernelSessionPolicyError("PROVIDER_CAPABILITY_UNSUPPORTED", "unsupported"); } };
     const fresh1 = join(root, "fresh"); mkdirSync(fresh1); new SessionRepository(root).reserve({ taskId: "no-ref", providerId: "claude", cwd: fresh1 });
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner), grants = { roots: [root], access: "workspace" as const };
+    const service = new KernelSessionService(root, { roots: [root] }, runner), grants = { roots: [root], access: "workspace" as const };
     await expect(service.fork("no-ref", { taskId: "f1" }, grants)).rejects.toMatchObject({ code: "SESSION_FORK_NATIVE_REF_REQUIRED" });
     for (const [providerId, code] of [["codex", "SESSION_FORK_UNSUPPORTED"], ["codebuddy", "PROVIDER_CAPABILITY_UNSUPPORTED"]] as const) {
       const r = fresh(); origin(r, providerId); const previous = cfg.providers?.codex?.fork; if (cfg.providers?.codex) cfg.providers.codex.fork = false;
-      try { await expect(new KernelSessionService(r, { mode: "runner", roots: [r] }, runner).fork("origin", { taskId: "f" }, { roots: [r], access: "workspace" })).rejects.toMatchObject({ code }); expect(new SessionRepository(r).getById("f")).toBeNull(); }
+      try { await expect(new KernelSessionService(r, { roots: [r] }, runner).fork("origin", { taskId: "f" }, { roots: [r], access: "workspace" })).rejects.toMatchObject({ code }); expect(new SessionRepository(r).getById("f")).toBeNull(); }
       finally { if (cfg.providers?.codex) cfg.providers.codex.fork = previous; }
     }
     const r2 = fresh(); origin(r2); const outside = fresh();
-    await expect(new KernelSessionService(r2, { mode: "runner", roots: [outside] }, runner).fork("origin", { taskId: "f" }, { roots: [outside], access: "workspace" })).rejects.toThrow();
+    await expect(new KernelSessionService(r2, { roots: [outside] }, runner).fork("origin", { taskId: "f" }, { roots: [outside], access: "workspace" })).rejects.toThrow();
     expect(new SessionRepository(r2).getById("f")).toBeNull();
   });
 });
@@ -874,7 +837,7 @@ describe("onRunnerTurnTerminal 终态事件唤醒", () => {
     };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+      const service = new KernelSessionService(root, { roots: [root] });
       const sent = await service.send("task", { text: "hello terminal hook" });
       for (let i = 0; i < 60 && !seen.length; i++) await Bun.sleep(15);
       expect(seen).toHaveLength(1);
@@ -905,7 +868,7 @@ describe("onRunnerTurnTerminal 终态事件唤醒", () => {
     };
     const server = new RunnerServer(root, () => provider); server.start();
     try {
-      const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+      const service = new KernelSessionService(root, { roots: [root] });
       const res = await service.send("task", { text: "/compact", clientMutationId: "compact:task:1", solo: true });
       const bridge = new SessionRunnerBridgeStore(root);
       for (let i = 0; i < 60 && !bridge.isTerminal(res.commandId!); i++) await Bun.sleep(15);
@@ -934,7 +897,7 @@ describe("onRunnerTurnTerminal 终态事件唤醒", () => {
     bridge.reserve({ taskId: "task", sessionId: "task", providerId: "claude", kind: "resume-run", serializedInput: autoInput, clientMutationId: "compact:task:1", identity: { commandId: "c-auto", runId: "r-auto" } });
     commands.accept({ commandId: "c-auto", kind: "resume-run", runId: "r-auto", sessionId: "task", providerId: "claude", input: autoInput }, "2026-12-08T03:01:06.287Z");
     events.append({ eventId: "e-4", type: "started", at: "2026-12-08T03:01:06.388Z", commandId: "c-auto", runId: "r-auto", sessionId: "task", providerId: "claude" });
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const service = new KernelSessionService(root, { roots: [root] });
     const mid = service.projectForIndex("task")!.state;
     expect(mid.turn).toBe("idle");
     expect(mid.lastActivityAt).toBe(Date.parse("2026-12-08T03:00:27.607Z"));
@@ -982,13 +945,13 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     events.append({ eventId: "big-mc", type: "message-completed", at: "2026-12-01T00:00:03.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude", payload: JSON.stringify({ role: "assistant", text: "final answer" }) });
     events.append({ eventId: "big-end", type: "completed", at: "2026-12-01T00:00:04.000Z", commandId: "big-cmd", runId: "big-run", sessionId: "task", providerId: "claude" });
 
-    const s1 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const s1 = new KernelSessionService(root, { roots: [root] });
     const st1 = await s1.state("task");
     expect(st1.messages.some((m) => m.role === "assistant" && m.text === "final answer")).toBe(true);
     expect(s1.projectionStatsForTest().rebuilds).toBe(1);
 
     // 模拟 daemon 重启 / LRU 淘汰：全新实例冷读应直接命中磁盘快照，不触发 rebuild
-    const s2 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const s2 = new KernelSessionService(root, { roots: [root] });
     const st2 = await s2.state("task");
     expect(st2.messages).toEqual(st1.messages);
     expect(s2.projectionStatsForTest().rebuilds).toBe(0);
@@ -997,7 +960,7 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     const cacheDir = join(root, "runner", "projection-cache");
     const key = new Bun.CryptoHasher("sha256").update("task").digest("hex");
     writeFileSync(join(cacheDir, `${key}.json`), "{broken json");
-    const s3 = new KernelSessionService(root, { mode: "runner", roots: [root] });
+    const s3 = new KernelSessionService(root, { roots: [root] });
     const st3 = await s3.state("task");
     expect(st3.messages).toEqual(st1.messages);
     expect(s3.projectionStatsForTest().rebuilds).toBe(1);
@@ -1011,7 +974,7 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     const runner: any = {
       syncCommand: async () => { syncCalls++; await Bun.sleep(25); return [{ sequence: 1, type: "completed" }]; },
     };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const service = new KernelSessionService(root, { roots: [root] }, runner);
     const [a, b] = await Promise.all([service.state("task"), service.state("task")]);
     expect(syncCalls).toBe(1);
     a.messages.push({ role: "user", text: "mutated" } as any);
@@ -1087,7 +1050,7 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
         return { commandId: cmd.commandId, runId: cmd.runId };
       },
     };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, runner);
+    const service = new KernelSessionService(root, { roots: [root] }, runner);
     const res = await service.reconfigure("codex-reconf", { model: "gpt-5.5" });
     expect(res).toMatchObject({ model: "gpt-5.5" });
     expect(res.effort).toBeUndefined();
@@ -1112,5 +1075,58 @@ describe("投影磁盘快照与并发 state() 单飞合并", () => {
     projectRunnerEvent(replayRoot, "codex-replay", done);
     expect(replayRepo.getByTaskId("codex-replay")?.model).toBe("gpt-5.5");
     expect(replayRepo.getByTaskId("codex-replay")?.effort).toBeUndefined();
+  });
+
+  test("loadState() 在 dispatching 窗口即返回 running 并复用稳定快照，后续新事件立即可见", async () => {
+    const root = fresh(); seed(root);
+    const commands = new RunnerCommandJournal(root), events = new RunnerEventJournal(root);
+    commands.accept({ commandId: "cold-cmd", kind: "start-run", runId: "cold-run", sessionId: "task", providerId: "claude", input: JSON.stringify({ text: "冷启动首问" }) }, "2026-12-11T07:16:29.367Z");
+    events.append({ eventId: "cold-d", type: "dispatching", at: "2026-12-11T07:16:29.398Z", commandId: "cold-cmd", runId: "cold-run", sessionId: "task", providerId: "claude" });
+
+    const service = new KernelSessionService(root, { roots: [root] });
+    const mid = await service.state("task");
+    expect(mid.turn).toBe("running");
+    expect(mid.alive).toBe(true);
+    expect(mid.messages.at(-1)).toMatchObject({ role: "user", text: "冷启动首问" });
+
+    events.append({ eventId: "cold-s", type: "started", at: "2026-12-11T07:16:35.974Z", commandId: "cold-cmd", runId: "cold-run", sessionId: "task", providerId: "claude" });
+    events.append({ eventId: "cold-m", type: "message-completed", at: "2026-12-11T07:16:40.000Z", commandId: "cold-cmd", runId: "cold-run", sessionId: "task", providerId: "claude", payload: JSON.stringify({ role: "assistant", text: "已收到" }) });
+    events.append({ eventId: "cold-c", type: "completed", at: "2026-12-11T07:16:41.000Z", commandId: "cold-cmd", runId: "cold-run", sessionId: "task", providerId: "claude" });
+
+    const done = await service.state("task");
+    expect(done.turn).toBe("idle");
+    expect(done.messages.at(-1)).toMatchObject({ role: "assistant", text: "已收到" });
+  });
+
+  test("send() 前置校验工作目录存活：目录被清理后同步抛出 SESSION_CWD_UNAVAILABLE 且不写入 bridge/队列/Runner，sessionError 映射为 409", async () => {
+    const root = fresh();
+    const { cwd } = seed(root);
+    rmSync(cwd, { recursive: true, force: true });
+    let submitted = 0;
+    const runner: any = {
+      require: () => {},
+      submit: async () => { submitted++; return { commandId: "c", runId: "r" }; },
+      syncCommand: async () => [],
+    };
+    const service = new KernelSessionService(root, { roots: [root] }, runner);
+    let caught: any = null;
+    try {
+      await service.send("task", { text: "咋样了" });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(KernelSessionPolicyError);
+    expect(caught.code).toBe("SESSION_CWD_UNAVAILABLE");
+    expect(caught.message).toContain("会话工作目录已不存在");
+    expect(submitted).toBe(0);
+    expect(new SessionRunnerBridgeStore(root).list("task")).toHaveLength(0);
+    expect(new SessionInputQueueStore(root).list("task")).toHaveLength(0);
+
+    const { sessionError } = await import("../../workbench.ts");
+    const res = sessionError(caught);
+    expect(res.status).toBe(409);
+    const body = await res.json() as any;
+    expect(body).toMatchObject({ ok: false, errorCode: "SESSION_CWD_UNAVAILABLE" });
+    expect(body.msg).toContain("会话工作目录已不存在");
   });
 });

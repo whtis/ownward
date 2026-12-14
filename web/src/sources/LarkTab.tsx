@@ -1,6 +1,6 @@
-// 飞书：左边会话列表（待处理 / 已处理、单聊 / 群聊筛选、未读、删除、清除已读）+ 会前提醒卡；右边消息流或「今日总结」（勾选进日报）。
-// 消息 8s 轮询、增量合并（lark-model.ts mergeLarkMsgs），发送前页内确认；有预制回复草稿可以一键填进回复框。
-// 窄屏（<760px）列表和会话只显示一个（data-view）。接口照旧 web/lark.js。
+// 飞书：左边会话列表（待处理 / 已处理、单聊 / 群聊筛选、未读、删除、清除已读）+ 会前提醒卡；右边消息流。
+// 消息 8s 轮询、增量合并（lark-model.ts mergeLarkMsgs），发送前页内确认。
+// 窄屏（<760px）列表和会话只显示一个（data-view）。
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ApiError } from "../api.ts";
 import { safeUrl } from "../conversation/md.ts";
@@ -10,11 +10,11 @@ import { effectivePaneWidth } from "../state/panes.ts";
 import { toast } from "../state/toast.ts";
 import { ageText, formatTime } from "../time.ts";
 import { Md } from "../work/bits.tsx";
-import { larkChats, larkDelete, larkDigest, larkDigestAll, larkDigestPull, larkDigestToggle, larkDoc, larkDocSave, larkHideRead, larkMessages, larkSend, todayMeetings } from "./api.ts";
+import { larkChats, larkDelete, larkDoc, larkDocSave, larkHideRead, larkMessages, larkSend, todayMeetings } from "./api.ts";
 import { ListSkeleton } from "../skeleton.tsx";
 import { ConfirmSend, usePoll } from "./bits.tsx";
-import { badgeText, digestByChat, feishuDocs, filterChats, larkTsMs, mergeLarkMsgs, optimisticMsg, splitChats, upcomingMeetings, type ChatFilter } from "./lark-model.ts";
-import type { LarkChat, LarkDigest, LarkMsg, Meeting } from "./types.ts";
+import { badgeText, feishuDocs, filterChats, larkTsMs, mergeLarkMsgs, optimisticMsg, splitChats, upcomingMeetings, type ChatFilter } from "./lark-model.ts";
+import type { LarkChat, LarkMsg, Meeting } from "./types.ts";
 
 const tr = (k: string, ...a: Array<string | number>) => t(k, ...a);
 
@@ -71,62 +71,6 @@ function DocChips({ urls, previews, onPreview }: { urls: string[]; previews: Map
           </div>
         );
       })}
-    </div>
-  );
-}
-
-function DigestPanel() {
-  const [d, setD] = useState<LarkDigest | null>(null), [err, setErr] = useState(""), [busy, setBusy] = useState(false);
-  const load = () => larkDigest().then((x) => { setD({ date: x.date, messages: Array.isArray(x.messages) ? x.messages : [] }); setErr(""); }, (e) => setErr((e as ApiError).message));
-  useEffect(() => { void load(); }, []);
-  if (err) return <div class="nx-state" data-state="error">{t("今日总结没载进来：{0}", err)}<div><button type="button" class="nx-btn sm" onClick={() => void load()}>{t("重试")}</button></div></div>;
-  if (!d) return <ListSkeleton rows={6} label={t("正在加载今日总结…")} />;
-  const msgs = d.messages, n = msgs.filter((m) => m.selected).length;
-  // 先在本地改，服务端没认就改回去并照实说（规则 9）
-  const setSel = async (ids: string[], v: boolean) => {
-    const before = d;
-    setD({ ...d, messages: msgs.map((m) => (ids.includes(m.id) ? { ...m, selected: v } : m)) });
-    const rs = await Promise.all(ids.map((id) => larkDigestToggle(d.date, id, v)));
-    const bad = rs.filter((r) => !r.ok);
-    if (bad.length) { setD(before); toast(t("{0} 条没改成：{1}", bad.length, bad[0].ok ? "" : bad[0].msg), "bad"); }
-  };
-  const all = async (v: boolean) => {
-    const r = await larkDigestAll(d.date, v);
-    toast(r.ok ? r.msg || t("已更新") : t("没改成：{0}", r.msg), r.ok ? "info" : "bad");
-    void load();
-  };
-  const pull = async () => {
-    setBusy(true); toast(t("收割中…"));
-    const r = await larkDigestPull();
-    setBusy(false);
-    toast(r.ok ? r.msg || t("完成") : t("没收成：{0}", r.msg), r.ok ? "info" : "bad");
-    if (r.ok) void load();
-  };
-  return (
-    <div class="nx-src-digest">
-      <div class="nx-src-digest-bar">
-        <span class="nx-dim">{t("{0} · 已选 {1} / {2} 条进日报", d.date || "", n, msgs.length)}</span>
-        <span class="nx-spacer" />
-        <button type="button" class="nx-btn sm ghost" onClick={() => void all(true)}>{t("全选")}</button>
-        <button type="button" class="nx-btn sm ghost" onClick={() => void all(false)}>{t("全不选")}</button>
-        <button type="button" class="nx-btn sm" disabled={busy} title={t("手动拉取今天此刻之前的飞书消息")} onClick={() => void pull()}>{t("重新收割")}</button>
-      </div>
-      <p class="nx-dim">{t("日报只取勾选的私聊消息；取消勾选就不进今晚的日报。")}</p>
-      {!msgs.length ? <div class="nx-state">{t("今日暂无飞书消息（可点「重新收割」手动拉取）")}</div> : digestByChat(msgs).map((g) => (
-        <section key={g.chatId} class="nx-src-digest-grp">
-          <label class="nx-check-l nx-src-digest-h">
-            <input type="checkbox" checked={g.state === "all"} ref={(el) => { if (el) el.indeterminate = g.state === "some"; }}
-              onChange={(e) => void setSel(g.msgs.map((m) => m.id), (e.target as HTMLInputElement).checked)} />
-            <b>{g.name}</b><span class="nx-dim">{g.msgs.filter((m) => m.selected).length}/{g.msgs.length}</span>
-          </label>
-          {g.msgs.map((m) => (
-            <label key={m.id} class="nx-src-digest-msg">
-              <input type="checkbox" checked={!!m.selected} onChange={(e) => void setSel([m.id], (e.target as HTMLInputElement).checked)} />
-              <span class="nx-src-digest-body"><span class="nx-dim">{m.sender || ""} · {m.ts ? formatTime(typeof m.ts === "number" ? m.ts : larkTsMs(m.ts), "time") : ""}</span><span>{m.text || ""}</span></span>
-            </label>
-          ))}
-        </section>
-      ))}
     </div>
   );
 }
@@ -229,7 +173,7 @@ function ChatView({ chat, onBack, onDeleted, onRead }: { chat: LarkChat; onBack:
 export function LarkTab() {
   const [chats, setChats] = useState<LarkChat[] | null>(null), [err, setErr] = useState("");
   const [filter, setFilter] = useState<ChatFilter>("all"), [q, setQ] = useState("");
-  const [sel, setSel] = useState<string | null>(null), [digest, setDigest] = useState(false);
+  const [sel, setSel] = useState<string | null>(null);
   const [meetings, setMeetings] = useState<Meeting[]>([]), [now, setNow] = useState(Date.now());
   const load = () => larkChats().then((c) => { setChats(c); setErr(""); }, (e) => setErr((e as Error).message || String(e)));
   useEffect(() => {
@@ -241,7 +185,7 @@ export function LarkTab() {
 
   const list = filterChats(chats || [], filter, q), { pending, done } = splitChats(list);
   const cur = sel ? (chats || []).find((c) => c.chat_id === sel) || null : null;
-  const open = (id: string) => { setSel(id); setDigest(false); };
+  const open = (id: string) => { setSel(id); };
   const del = async (c: LarkChat) => {
     const r = await larkDelete(c.chat_id);
     toast(r.ok ? r.msg || t("已删除") : t("没删成：{0}", r.msg), r.ok ? "info" : "bad");
@@ -253,7 +197,7 @@ export function LarkTab() {
     if (r.ok) void load();
   };
   const hint = err ? (/enabled|未启用|lark-cli/i.test(err) || !chats ? t("飞书会话没载进来：{0}（没开飞书源的话，在设置里打开 connectors.lark）", err) : t("会话列表刷新失败：{0}", err)) : "";
-  const detail = digest || !!cur;
+  const detail = !!cur;
   const splitRef = useRef<HTMLDivElement>(null);
   const srcW = effectivePaneWidth("sources");
   return (
@@ -264,7 +208,6 @@ export function LarkTab() {
             {(["all", "p2p", "group"] as ChatFilter[]).map((f) => <button key={f} type="button" class="nx-chip" data-on={filter === f ? "true" : undefined} aria-pressed={filter === f} onClick={() => setFilter(f)}>{t(f === "all" ? "全部" : f === "p2p" ? "单聊" : "群聊")}</button>)}
           </div>
           <span class="nx-spacer" />
-          <button type="button" class="nx-btn sm" data-on={digest ? "true" : undefined} aria-pressed={digest} onClick={() => { setDigest(!digest); if (!digest) setSel(null); }}>{t("今日总结")}</button>
           <button type="button" class="nx-btn sm ghost" title={t("隐藏所有已读（来新消息自动浮回）")} onClick={() => void hideRead()}>{t("清除已读")}</button>
         </div>
         <input class="nx-search" type="search" value={q} placeholder={t("找会话：名字 / 最近一句")} aria-label={t("搜索飞书会话")} onInput={(e) => setQ((e.target as HTMLInputElement).value)} />
@@ -286,12 +229,7 @@ export function LarkTab() {
         targetRef={splitRef}
         className="nx-split-hide-760"
       />
-      {digest ? (
-        <section class="nx-src-detail" aria-label={t("今日总结")}>
-          <header class="nx-src-dhead"><button type="button" class="nx-back nx-icon-btn" aria-label={t("返回会话列表")} onClick={() => setDigest(false)}>‹</button><b class="nx-src-dtitle">{t("今日总结 · 勾选进日报")}</b></header>
-          <div class="nx-src-scroll"><DigestPanel /></div>
-        </section>
-      ) : cur ? (
+      {cur ? (
         <ChatView key={cur.chat_id} chat={cur} onBack={() => setSel(null)} onDeleted={() => { setSel(null); void load(); }}
           onRead={() => setChats((cs) => cs && cs.map((c) => (c.chat_id === cur.chat_id && c.unread ? { ...c, unread: 0 } : c)))} />
       ) : (

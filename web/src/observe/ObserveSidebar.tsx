@@ -3,7 +3,7 @@ import { afterFirstScreen } from "../first-screen.ts";
 import { t } from "../i18n.ts";
 import { tasks } from "../state.ts";
 import { loadListAux, pinKey, pinned } from "../work/task-actions.ts";
-import { observeRows } from "./all-model.ts";
+import { observeRows } from "./model.ts";
 import { ConversationRow } from "./ConversationRow.tsx";
 import { ccSessions, ccSessionsError, refreshCcSessions, useCcSessions } from "./store.ts";
 

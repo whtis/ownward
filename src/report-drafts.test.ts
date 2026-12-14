@@ -213,4 +213,31 @@ describe("report-drafts", () => {
       useShiftServiceForTest(null);
     }
   });
+
+  test("损坏的 report-drafts-state.json 显式报错且绝不静默清空覆盖原文件", async () => {
+    const stateFile = join(dataRoot, "report-drafts-state.json");
+    for (const bad of ["{corrupt-json", JSON.stringify({ version: 1, records: [] })]) {
+      writeFileSync(stateFile, bad, "utf8");
+      expect(() => listReportDrafts({ runsRoot, dataRoot })).toThrow(/report-drafts 状态文件/);
+      expect(() => getReportDraft("work-daily-curator", "2026-12-03", { runsRoot, dataRoot })).toThrow(/report-drafts 状态文件/);
+      expect(() => skipReportDraft("work-daily-curator", "2026-12-03", { runsRoot, dataRoot })).toThrow(/report-drafts 状态文件/);
+      await expect(approveReportDraftWrite("work-daily-curator", "2026-12-03", { runsRoot, dataRoot })).rejects.toThrow(/report-drafts 状态文件/);
+
+      const getRes = await routeReportDrafts(
+        new Request("http://127.0.0.1:4517/api/report-drafts"),
+        new URL("http://127.0.0.1:4517/api/report-drafts"),
+        { runsRoot, dataRoot },
+      );
+      expect(getRes?.status).toBe(500);
+      expect((await getRes!.json() as { ok: boolean }).ok).toBe(false);
+
+      const skipRes = await routeReportDrafts(
+        new Request("http://127.0.0.1:4517/api/report-drafts/work-daily-curator/2026-12-03/skip", { method: "POST" }),
+        new URL("http://127.0.0.1:4517/api/report-drafts/work-daily-curator/2026-12-03/skip"),
+        { runsRoot, dataRoot, humanWriteDenial: () => null },
+      );
+      expect(skipRes?.status).toBe(400);
+      expect(readFileSync(stateFile, "utf8")).toBe(bad);
+    }
+  });
 });

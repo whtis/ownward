@@ -1,25 +1,13 @@
 // 统一可拖拽分割条 DOM 冒烟测试（happy-dom）：拖拽调宽、双击复位、键盘调整、吸附折叠与全局拖拽态清理。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work" });
-win.happyDOM.setViewport({ width: 1440, height: 900 });
 const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage",
-  "HTMLElement", "Element", "Node", "Event", "KeyboardEvent", "MouseEvent", "PointerEvent",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; g[k] = (win as any)[k] ?? (k === "PointerEvent" ? (win as any).MouseEvent : undefined); }
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-});
-
-afterAll(() => {
-  for (const k of KEYS) { if (saved[k] === undefined) delete g[k]; else g[k] = saved[k]; }
+const { h, render, act } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work",
+  width: 1440,
+  height: 900,
+  resetRouter: false,
 });
 
 test("SplitHandle supports pointer drag, dblclick reset, keyboard resize, and snap-collapse", async () => {

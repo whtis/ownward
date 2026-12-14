@@ -8,13 +8,15 @@ English | [简体中文](README.zh-CN.md)
 > **Breaking Upgrade Notice: Ownward 4.0 is NOT compatible with `1.x`.**
 > V4 redesigns the local runtime store (`data/`), configuration schema (`config.json`), and client wire contracts — in-place upgrades from `1.x` are not supported. If you are running `1.x`, back up your existing `data/` and vault directories first, run a clean `./install.sh`, and update to the `4.0.0` mobile app. To stay on the legacy line, check out tag [`v1.8.1`](https://github.com/whtis/ownward/releases/tag/v1.8.1).
 
-![Ownward V4 Workbench: Main Assistant, Topic multi-role orchestration, and live 3-tuple engine switcher](docs/assets/screenshot-workbench.png)
+![Ownward V4 Workbench: Main Assistant, multi-role Room collaboration, and live 3-tuple engine switcher](docs/assets/screenshot-workbench.png)
 
 ---
 
 ## Up and running in 3 minutes
 
 **Apple Silicon Macs running macOS 14 or later** can [download the desktop DMG](https://github.com/whtis/ownward/releases/latest/download/Ownward-macOS-arm64.dmg). Drag Ownward to Applications and open it. The window shows local service setup and then opens onboarding. If macOS blocks an unnotarized build, verify the SHA-256 on the release page, then choose **Open Anyway** under **System Settings → Privacy & Security**.
+
+**Windows 10 / 11 (x64)** can [download the desktop installer (`Setup.exe`)](https://github.com/whtis/ownward/releases/latest/download/Ownward-Windows-x64-Setup.exe). It installs per-user without UAC, supervises local `Runner + daemon` from the system tray (or connects to a remote Ownward host), and auto-updates in the background. If SmartScreen warns on an unsigned build, verify the SHA-256 on the release page, then click **More info → Run anyway**.
 
 **Zero-ceremony out of the box**:
 - **Works with whichever CLI you already have**: log in to **any single** supported CLI — **Antigravity (`agy`)**, **Claude Code (`claude`)**, **Codex (`codex`)**, or **CodeBuddy**. Ownward probes installed CLIs dynamically at runtime (and even boots cleanly before any CLI is installed).
@@ -27,7 +29,7 @@ cd ownward
 ```
 
 <details>
-<summary>Linux / foreground mode & optional native clients (macOS app · iOS · Android · CLI)</summary>
+<summary>Linux / foreground mode & optional native clients (macOS / Windows apps · iOS · Android · CLI)</summary>
 
 - **Linux / foreground mode (no `launchd`)**: run `./install.sh --no-launchd && bun run daemon`, and start the isolated session runner in a second terminal with `bun src/runner/entry.ts`.
 - **macOS source install**: `./install.sh` opens Ownward.app after starting the services. Use `./install.sh --browser` for the browser interface.
@@ -44,10 +46,10 @@ cd ownward
 
 ## What you get at a glance
 
-### 1. Live 3-tuple engine switching, cross-engine handoff & Topic orchestration
+### 1. Live 3-tuple engine switching, cross-engine handoff & multi-role collaboration
 
 - **Instant `Engine · Model · Effort` switching**: hot-swap your active default engine from the sidebar or tune model/effort inside a session in `<5ms`. Hit a rate limit? Hand the session over to another engine in one click with bounded context and live Git awareness.
-- **Topic × Master workflows**: for multi-service initiatives, a Master role runs dual-brain plan critique (Debate), coordinates parallel Worker tasks, and verifies Git & test outcomes read-only before wrap-up (shown in the hero screenshot above).
+- **Dual-brain critique & multi-role Rooms**: run heterogenous dual-brain plan critique (`debate_plan`), coordinate parallel role tasks, and run multi-stage spec → dev → read-only QA signoff in Rooms (shown in the hero screenshot above).
 - **External CLI observation & takeover**: `claude`, `agy`, and `codex` sessions started in external terminals appear automatically under **Sources** for live read-only watching and one-click takeover.
 
 ### 2. Isolated execution with human approval gates
@@ -70,7 +72,7 @@ Review ready-to-merge PRs, candidate project memories, agenda items, and recurri
 | --- | :---: | :---: | :---: | :---: | :---: |
 | Dispatch, live stream, approve & wrap up | ✓ | ✓ | ✓ | ✓ | ✓\* |
 | In-session model / effort tuning & cross-engine handoff | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Unified MCP tool injection (Topic / Shift / Plugins) | ✓ | ✓ | ✓ | ✓ | — |
+| Unified MCP tool injection (Rooms / Shift / Plugins) | ✓ | ✓ | ✓ | ✓ | — |
 | External terminal session discovery, watch & takeover | ✓ | ✓ | ✓ | — | — |
 
 \* `pi` has no sandbox or human-approval protocol, so `add-dir`, `set-access`, `images` and approval requests are rejected explicitly with `PROVIDER_CAPABILITY_UNSUPPORTED`. `pi` is opt-in (`providers.pi.enabled` defaults to `false`) and models are discovered live from `pi --list-models`.
@@ -90,5 +92,5 @@ bun install --frozen-lockfile && ./verify.sh
 - **Architecture & codebase map**: [ARCHITECTURE.md](ARCHITECTURE.md) · [SELF.md](SELF.md)
 - **Configuration & Feishu / GitHub / Gmail connectors**: [Configuration guide](docs/configuration.md) · [Remote access guide](docs/remote-access.md)
 - **Zero-boilerplate plugin example**: [examples/plugins/oncall-triage](examples/plugins/oncall-triage)
-- **Native client guides**: [macOS](clients/macos/README.md) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
+- **Native client guides**: [macOS](clients/macos/README.md) · [Windows](clients/windows) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
 - **Changelog & contributing**: [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)

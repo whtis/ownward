@@ -1,12 +1,13 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=a1" });
 const g = globalThis as any;
-const keys = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement", "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "PopStateEvent", "MutationObserver", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
 const calls: { path: string; body: any }[] = [];
-const metadata = [{ id: "a", name: "周报助手", status: "active", dirs: ["/ws/a"], mainSession: true, mainTaskId: "main-a" }, { id: "b", name: "项目 Owner", status: "active", dirs: ["/ws/b"], mainTaskId: "main-b", mainSession: true }, { id: "old", name: "历史助手", status: "archived" }];
+const metadata: Array<{ id: string; name: string; status: string; dirs?: string[]; mainSession?: boolean; mainTaskId?: string; engine?: string; model?: string; effort?: string }> = [
+  { id: "a", name: "周报助手", status: "active", dirs: ["/ws/a"], mainSession: true, mainTaskId: "main-a", engine: "codex", model: "gpt-5.6-sol", effort: "high" },
+  { id: "b", name: "项目 Owner", status: "active", dirs: ["/ws/b"], mainTaskId: "main-b", mainSession: true },
+  { id: "old", name: "历史助手", status: "archived" },
+];
 const card = (id: string, roleId: string | undefined = "a") => ({ id, kind: "task", title: `事项 ${id}`, who: { roleId, roleName: roleId === "b" ? "项目 Owner" : "周报助手" }, column: id === "created-main-a" ? "done" : "running", reason: "", pending: 0, nodes: [], conclusion: "", lastAt: 10, links: { sessionId: id }, seen: true, fresh: false, acts: [] });
 const cards = [card("a1"), card("a2"), card("a3"), card("b1", "b"), card("none", "")];
 let idle = false;                     // true：看板卡与行都不在跑（归档用例）
@@ -21,7 +22,6 @@ let attention: { count: number; taskId: string; requestedAt: string } | undefine
 let mainOpenReply: { ok: boolean; taskId?: string; msg?: string } = { ok: true, taskId: "created-main-a" };
 let delayedRole = "", releaseRole: (() => void) | null = null, delayedSignal: AbortSignal | null | undefined;
 let delayMain = false, releaseMain: (() => void) | null = null;
-let h: any, render: any, act: any;
 let roleStore: typeof import("../roles/store.ts");
 let independentSearchTotal: number | null = null;
 let historicalMain: { id: string; roleId: string; onFirstPage: boolean } | null = null;
@@ -34,9 +34,6 @@ let catalogFailure: "" | "network" | "shape" = "";
 let delayCatalog = false, releaseCatalog: (() => void) | null = null;
 let createFailure = false;
 let createdRole: { id: string; name: string; status: string } | null = null;
-const sleep = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(predicate: () => unknown) { for (let i = 0; i < 100 && !predicate(); i++) await act(async () => { await sleep(); }); expect(!!predicate()).toBe(true); }
-async function click(element: Element | null) { expect(element).not.toBeNull(); await act(async () => { (element as HTMLElement).click(); await sleep(); }); }
 function decision() { return { id: "a3:r1", taskId: "a3", sessionId: "a3", requestId: "r1", kind: "bash", subject: { toolName: "Bash", command: "bun test", brief: "Bash" }, policy: { verdict: "ask", why: "运行测试" }, state: "pending", requestedAt: "2026-11-14T00:00:00Z", rememberLimit: "session" }; }
 async function response(path: string, init?: RequestInit) {
   const url = new URL(path, "http://localhost"); const body = init?.body ? JSON.parse(String(init.body)) : null;
@@ -111,21 +108,30 @@ async function response(path: string, init?: RequestInit) {
   if (url.pathname === "/api/cc/session") data = { messages: [{ role: "user", text: "旁观消息原文" }], offset: 19, truncated: false };
   if (url.pathname === "/api/cc/adopt-capability") data = { ok: true, adoptToken: "fixture-capability" };
   if (url.pathname === "/api/cc/adopt") data = { ok: true, task: { id: "adopted-test" } };
+  if (url.pathname === "/api/providers/catalog") data = {
+    claude: { label: "Claude Code", source: "cli-help", models: ["opus", "sonnet", "haiku"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+    codex: { label: "Codex", source: "cli-models", defaultModel: "gpt-5.6-sol", models: [{ slug: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], defaultEffort: "low" }] },
+    agy: { label: "Antigravity", source: "cli-models", defaultModel: "gemini-4-carbon", models: ["gemini-4-carbon", "gemini-4-neon"], efforts: ["low", "medium", "high", "xhigh"], modelEfforts: { "gemini-4-carbon": ["low", "medium", "high"], "gemini-4-neon": ["low", "medium", "high", "xhigh"] }, modelInfo: { "gemini-4-carbon": { displayName: "Gemini 4 Carbon", defaultEffort: "medium" }, "gemini-4-neon": { displayName: "Gemini 4 Neon", defaultEffort: "high" } } },
+    enabled: { claude: true, codex: true, agy: true, codebuddy: false, pi: false },
+  };
+  if (url.pathname === "/api/engine/active" && (!init?.method || init.method === "GET")) data = { detectedClis: { claude: { installed: true }, codex: { installed: true }, agy: { installed: true }, codebuddy: { installed: false }, pi: { installed: false } } };
+  if (url.pathname === "/api/assistant/dispatch-role") data = { ok: true, taskId: "dispatched-new-1", msg: "已派给 周报助手" };
+  if (url.pathname === "/api/dev/send") data = { ok: true };
   return new Response(JSON.stringify(data));
 }
-beforeAll(async () => {
-  for (const key of keys) { saved[key] = g[key]; const v = (win as any)[key]; g[key] = typeof v === "function" && /^[a-z]/.test(key) ? v.bind(win) : v; }
-  saved.fetch = g.fetch; g.fetch = response;
-  roleStore = await import("../roles/store.ts");
-  ({ h, render } = await import("preact")); ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
-  // 真实的焦点层协议与全局快捷键（Escape 优先级、Tab 陷阱都要走生产绑定，不直接调 setMattersOpen）
-  const { bindA11y } = await import("../a11y.ts");
-  const { bindShortcuts } = await import("../shortcuts.ts");
-  const { escBack, peekWorkRow } = await import("../app.tsx");
-  const router = await import("../router.ts");
-  bindA11y(document);
-  bindShortcuts({ go: (tab) => router.navigate({ tab }), back: escBack, peek: peekWorkRow, openNew: () => {}, openSearch: () => {} }, document);
+const { win, h, render, act, until, click, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=a1",
+  fetch: ({ url, init }) => response(url, init),
+  setup: async () => {
+    roleStore = await import("../roles/store.ts");
+    // 真实的焦点层协议与全局快捷键（Escape 优先级、Tab 陷阱都要走生产绑定，不直接调 setMattersOpen）
+    const { bindA11y } = await import("../a11y.ts");
+    const { bindShortcuts } = await import("../shortcuts.ts");
+    const { escBack, peekWorkRow } = await import("../app.tsx");
+    const router = await import("../router.ts");
+    bindA11y(document);
+    bindShortcuts({ go: (tab) => router.navigate({ tab }), back: escBack, peek: peekWorkRow, openNew: () => {}, openSearch: () => {} }, document);
+  },
 });
 beforeEach(async () => {
   const state = await import("../state/work.ts");
@@ -159,18 +165,17 @@ beforeEach(async () => {
   win.dispatchEvent(new Event("resize"));
 });
 afterEach(() => { win.happyDOM.setViewport({ width: 1024, height: 768 }); win.dispatchEvent(new Event("resize")); });
-afterAll(() => { for (const [key, value] of Object.entries(saved)) g[key] = value; win.close(); });
 let root: HTMLElement;
-async function mount(item: string | null = "a1") {
+async function mount(item: string | null = "a1", desktopSidebar = false) {
   if (root) render(null, root);
   const { navigate } = await import("../router.ts"); navigate({ tab: "work", item, drawer: null });
   const { WorkPage } = await import("../work/WorkPage.tsx");
   const { RolesPage } = await import("./RolesPage.tsx");
   const { route } = await import("../router.ts");
-  const Shell = () => route.value.tab === "work" ? h(WorkPage, {}) : route.value.tab === "roles" ? h(RolesPage, {}) : null;
+  const Shell = () => route.value.tab === "work" ? h(WorkPage, { desktopSidebar }) : route.value.tab === "roles" ? h(RolesPage, {}) : null;
   root = document.createElement("div"); document.body.appendChild(root);
   await act(async () => { render(h(Shell, {}), root); await sleep(); });
-  await until(() => root.querySelector(".nx-rw-role"));
+  await until(() => root.querySelector(desktopSidebar ? ".nx-head-bar" : ".nx-rw-role"));
 }
 async function showRoles() {
   const router = await import("../router.ts");
@@ -1542,9 +1547,12 @@ test("Work sidebar rows show last message time across running, needs-you, review
     }
     expect(sidebar.querySelector('.nx-row[data-id="notime-1"] .nx-row-time')).toBeNull();
     // 非 compact 列表仍将时间放在第二行，不在标题行重复显示
-    const { List } = await import("../work/List.tsx");
+    const { GroupBlock } = await import("../work/ListRows.tsx");
+    const { sidebarGroups } = await import("../work/sidebar-groups-model.ts");
     const listBox = document.createElement("div");
-    await act(async () => { render(h(List, {}), listBox); await sleep(); });
+    const items = (state.workItems.value?.items || []) as any;
+    const revGroup = sidebarGroups(items, null).find((gr) => gr.key === "review")!;
+    await act(async () => { render(h(GroupBlock, { g: revGroup, all: items, sel: null }), listBox); await sleep(); });
     const libRow = listBox.querySelector('.nx-row[data-id="rev-1"]')!;
     expect(libRow.querySelector(".nx-row-l1 .nx-row-time")).toBeNull();
     expect(libRow.querySelector(".nx-row-me time.mono")?.textContent).toBe(ageOf(reviewAt));
@@ -1628,16 +1636,14 @@ test("single-line session header unites process and matters toggles with mutual 
 });
 
 test("wide desktop docks both process drawer and matters aside with unified resizable split handles", async () => {
-  const state = await import("../state/work.ts");
   const panes = await import("../state/panes.ts");
-  state.v4ShellActive.value = true;
   panes.setRailCollapsed(false);
   panes.resetPaneWidth("rail");
   panes.resetPaneWidth("drawer");
   panes.resetPaneWidth("matters");
   resizeTo(1440, 900);
   try {
-    await mount("a2");
+    await mount("a2", true);
     await openProcessFromMenu();
     await until(() => root.querySelector(".nx-drawer"));
     expect(root.querySelector(".nx-item-wrap")?.getAttribute("data-drawer-mode")).toBe("column");
@@ -1668,7 +1674,113 @@ test("wide desktop docks both process drawer and matters aside with unified resi
     expect(root.querySelector(".nx-drawer")?.getAttribute("data-overlay")).toBeNull();
   } finally {
     panes.setRailCollapsed(false);
-    state.v4ShellActive.value = false;
+    render(null, root);
+  }
+});
+
+test("RoleChat 新派模式支持引擎/模型/深度选择并透传后端，未覆盖沿用默认，续聊模式隐藏选择器", async () => {
+  const { daemonState } = await import("../state.ts");
+  const prevState = daemonState.value;
+  activeA = null;
+  entryHistory = [
+    { ...recent(card("hist-1")), status: "exited", runnerState: { pending: [], turn: "idle" }, archived: false },
+  ];
+  daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: { provider: "", model: "", effort: "" } };
+  try {
+    await mount("a1");
+    await showRoles();
+    await click(roleButton("周报助手"));
+    await until(() => root.querySelector(".nx-rc-quick"));
+
+    // 1. 默认处于「续聊」模式：不显示新会话模型选择器，发送走 /api/dev/send 且不带 engine
+    expect(root.querySelector('[data-act="role-engine-picker"]')).toBeNull();
+    const input = () => root.querySelector<HTMLInputElement>(".nx-rc-quick-in")!;
+    const modeBtn = (label: string) => [...root.querySelectorAll<HTMLButtonElement>(".nx-rc-mode-btn")].find((b) => b.textContent === label)!;
+    const submitBtn = () => root.querySelector<HTMLButtonElement>(".nx-rc-send-btn")!;
+
+    // 2. 切到「新派」：出现模型芯片，未覆盖时按角色默认（Codex · GPT-5.6-Sol · high）回显
+    await click(modeBtn("新派"));
+    await until(() => root.querySelector('[data-act="role-engine-picker"]'));
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.textContent).toContain("Codex · GPT-5.6-Sol · high");
+
+    // 2a. 当全局 activeEngine 激活时，芯片实时回显全局活跃档位（与服务端 activeEngine > role 优先级一致）
+    await act(async () => {
+      daemonState.value = { now: "", pid: 1, queue: 0, activeEngine: { provider: "agy", model: "gemini-4-carbon", effort: "high" } };
+      await sleep();
+    });
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.textContent).toContain("AGY · Gemini 4 Carbon · high");
+
+    // 3. 未手动选择模型直接新派：请求体不携带 engine（交给服务端按默认链解析）
+    calls.length = 0;
+    await act(async () => {
+      input().value = "默认引擎跑一版";
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+      await sleep();
+    });
+    await click(submitBtn());
+    await until(() => calls.some((c) => c.path === "/api/assistant/dispatch-role"));
+    expect(calls.find((c) => c.path === "/api/assistant/dispatch-role")?.body).toEqual({
+      roleId: "a",
+      text: "默认引擎跑一版",
+    });
+
+    // 4. 回到角色页，切「新派」并打开选择器，选 Claude / sonnet / low，再切到「续聊」验证浮层关闭且不误传
+    await showRoles();
+    await click(roleButton("周报助手"));
+    await until(() => root.querySelector(".nx-rc-quick"));
+    await click(modeBtn("新派"));
+    await click(root.querySelector('[data-act="role-engine-picker"]'));
+    await until(() => document.body.querySelector(".nx-etp-pop"));
+    const pop = () => document.body.querySelector(".nx-etp-pop")!;
+    await click([...pop().querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Claude")!);
+    await click(pop().querySelector<HTMLButtonElement>('.nx-etp-eff[title="low"]')!);
+    await click([...pop().querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.includes("sonnet"))!);
+    expect(document.body.querySelector(".nx-etp-pop")).toBeNull();
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.textContent).toContain("Claude · sonnet · low");
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.getAttribute("data-override")).toBe("true");
+    // 不改全局 activeEngine
+    expect(daemonState.value?.activeEngine).toEqual({ provider: "agy", model: "gemini-4-carbon", effort: "high" });
+    expect(calls.some((c) => c.path === "/api/engine/active" && c.body)).toBe(false);
+
+    // 切回「续聊」：选择器隐藏，若此时发送只走 /api/dev/send 不带 engine
+    await click(modeBtn("续聊"));
+    expect(root.querySelector('[data-act="role-engine-picker"]')).toBeNull();
+    // 再切回「新派」：保留刚才选好的覆盖项，发送时真实透传 engine 三元组
+    await click(modeBtn("新派"));
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.textContent).toContain("Claude · sonnet · low");
+    calls.length = 0;
+    await act(async () => {
+      input().value = "用 Claude sonnet low 新开任务";
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+      await sleep();
+    });
+    await click(submitBtn());
+    await until(() => calls.some((c) => c.path === "/api/assistant/dispatch-role"));
+    expect(calls.find((c) => c.path === "/api/assistant/dispatch-role")?.body).toEqual({
+      roleId: "a",
+      text: "用 Claude sonnet low 新开任务",
+      engine: { provider: "claude", model: "sonnet", effort: "low" },
+    });
+
+    // 5. 无续聊历史时直接进入新派模式，点选「自动」恢复默认回显
+    entryHistory = [];
+    await showRoles();
+    await click(roleButton("周报助手"));
+    await until(() => root.querySelector('[data-act="role-engine-picker"]'));
+    expect(root.querySelector(".nx-rc-mode")).toBeNull();
+    await click(root.querySelector('[data-act="role-engine-picker"]'));
+    await until(() => document.body.querySelector(".nx-etp-pop"));
+    await click([...pop().querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Claude")!);
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.getAttribute("data-override")).toBe("true");
+    await click([...pop().querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "自动")!);
+    expect(document.body.querySelector(".nx-etp-pop")).toBeNull();
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.getAttribute("data-override")).toBeNull();
+    expect(root.querySelector('[data-act="role-engine-picker"]')?.textContent).toContain("AGY · Gemini 4 Carbon · high");
+  } finally {
+    activeA = undefined;
+    entryHistory = undefined;
+    daemonState.value = prevState;
+    document.body.querySelectorAll(".nx-etp-pop").forEach((el) => el.remove());
     render(null, root);
   }
 });

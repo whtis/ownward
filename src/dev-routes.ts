@@ -285,7 +285,14 @@ export async function routeDevDomain(req: Request, url: URL): Promise<Response |
     const body = await req.json() as { id: string };
     const path = findFlightRecord(body.id || "");
     if (!path) return json({ ok: false, msg: "还没有飞行记录（任务结束后自动生成）" }, 404);
-    Bun.spawn(["open", `obsidian://open?path=${encodeURIComponent(path)}`]);
+    const uri = `obsidian://open?path=${encodeURIComponent(path)}`;
+    if (process.platform === "win32") {
+      Bun.spawn(["cmd.exe", "/c", "start", "", uri], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    } else if (process.platform === "darwin") {
+      Bun.spawn(["open", uri], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    } else {
+      Bun.spawn(["xdg-open", uri], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    }
     return json({ ok: true, msg: "已在 Obsidian 打开飞行记录" });
   }
   return null;

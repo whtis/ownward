@@ -77,13 +77,3 @@ const DOC_RE = /https?:\/\/[^\s<>"]*(?:feishu\.cn|larksuite\.com)[^\s<>"#]*\/(?:
 export function feishuDocs(text: string): string[] {
   return [...new Set((text || "").match(DOC_RE) || [])];
 }
-
-/** 日报勾选：按会话聚合，给会话级的「全选 / 部分 / 没选」 */
-export function digestByChat<T extends { chat_id: string; chat_name?: string; selected?: boolean }>(msgs: T[]): { chatId: string; name: string; msgs: T[]; state: "all" | "some" | "none" }[] {
-  const groups = new Map<string, T[]>();
-  for (const m of msgs) { const k = m.chat_id || ""; if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(m); }
-  return [...groups.entries()].map(([chatId, list]) => {
-    const n = list.filter((m) => m.selected).length;
-    return { chatId, name: list[0]?.chat_name || chatId, msgs: list, state: n === 0 ? "none" : n === list.length ? "all" : "some" };
-  });
-}

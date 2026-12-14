@@ -1,5 +1,6 @@
 // 工作页加载详情与会话；Workspace 管左侧分类导航和右侧角色事项。
 import { useEffect, useRef, useState } from "preact/hooks";
+import { effect } from "@preact/signals";
 import { t } from "../i18n.ts";
 import { navigate, route } from "../router.ts";
 import { panelOpen, toggleDrawer } from "../state/drawer.ts";
@@ -16,6 +17,7 @@ import { composeTarget } from "./list-model.ts";
 import { Capsule } from "./Peek.tsx";
 import { startUsage } from "./meters.tsx";
 import { Workspace } from "../role-workspace/Workspace.tsx";
+import { syncSessionFromWork } from "./session-optimistic.ts";
 
 // 先画工作列表。只有打开一件事时才载入对话、输入框和报告卡。
 const Item = lazyPage<Parameters<typeof ItemView>[0]>(() => import("./Item.tsx").then((m) => m.Item));
@@ -40,7 +42,7 @@ function Missing({ id }: { id: string }) {
   );
 }
 
-export function WorkPage() {
+export function WorkPage({ desktopSidebar = false }: { desktopSidebar?: boolean }) {
   const it = selectedItem.value, r = route.value;
   const target = composeTarget(it);
   // 看板还没回来时，地址里的一件事先按「任务 id = 会话 id」猜一个会话号（线程卡 <任务>#<n> 取任务）：会话 DTO 与看板 / 详情并行拉，
@@ -66,6 +68,7 @@ export function WorkPage() {
   }, []);
   // 选中会话才轮询；离开「工作」页（组件卸载）就停
   useEffect(() => { watchSession(sid); }, [sid]);
+  useEffect(() => effect(() => { const w = workItems.value; if (w) syncSessionFromWork(w); }), []);
   useEffect(() => () => watchSession(""), []);
   // 首屏主数据到了（看板 + 选中的会话），次要请求（额度 / 扩展入口 / 置顶）才放行（first-screen.ts）
   const sess = session.value, boardIn = !!data;   // 在渲染里读：signal 变了这一页才重画、下面的 effect 才再判一次
@@ -116,7 +119,7 @@ export function WorkPage() {
 
   return (
     <div ref={wrap} class="nx-work nx-role-workspace" style={`--nx-list-w:${listW}px`} data-has-item={r.item ? "true" : undefined} data-drawer={panel ? "true" : undefined} data-list-open={listOpen.value ? "true" : undefined}>
-      <Workspace item={it} width={listW} onResize={startDrag} onResizeKey={(e) => { if (e.key === "ArrowLeft") { e.preventDefault(); setW(listW - 16); } else if (e.key === "ArrowRight") { e.preventDefault(); setW(listW + 16); } }}>
+      <Workspace desktopSidebar={desktopSidebar} item={it} width={listW} onResize={startDrag} onResizeKey={(e) => { if (e.key === "ArrowLeft") { e.preventDefault(); setW(listW - 16); } else if (e.key === "ArrowRight") { e.preventDefault(); setW(listW + 16); } }}>
         {r.item ? (paneKind(r.item) ? <SpecialPane item={r.item} /> : it ? <Item key={it.id} item={it} drawerOverlay /> : <Missing id={r.item} />) : null}
       </Workspace>
       {listOpen.value && <div class="nx-list-backdrop" onClick={() => { listOpen.value = false; }} />}

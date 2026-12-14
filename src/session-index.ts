@@ -113,7 +113,9 @@ export class SessionIndexStore {
     mkdirSync(dirname(file), { recursive: true });
     // 打不开（文件不是库 / 半截写坏）或 schema 不对：删库重建。它只是派生物，重扫一遍就回来了。
     let ok = false;
-    try { this.db = SessionIndexStore.open(file); ok = this.schemaCurrent(); if (!ok) this.db.close(); } catch { ok = false; }
+    if (existsSync(file)) {
+      try { this.db = SessionIndexStore.open(file); ok = this.schemaCurrent(); if (!ok) this.db.close(false); } catch { try { this.db?.close(false); } catch {} ok = false; }
+    }
     if (!ok) { this.wipe(); this.db = SessionIndexStore.open(file); this.db.exec(SCHEMA_SQL); this.db.run("insert into meta(key, value) values ('schema', ?)", [String(SESSION_INDEX_SCHEMA)]); }
     try { this.refreshPreviewsIfStale(); } catch (error) { log(`session index: 预览重算失败，沿用旧末句（${error instanceof Error ? error.message : error}）`); }
   }
@@ -128,18 +130,28 @@ export class SessionIndexStore {
       this.db.run("insert into meta(key, value) values ('preview', ?) on conflict(key) do update set value = excluded.value", [String(PREVIEW_RULES_VERSION)]);
     })();
   }
-  private static open(file: string): Database { const db = new Database(file, { create: true }); db.run("pragma journal_mode = wal"); db.run("pragma synchronous = normal"); db.run("pragma busy_timeout = 2000"); return db; }
+  private static open(file: string): Database {
+    const db = new Database(file, { create: true });
+    try { db.run("pragma journal_mode = wal"); db.run("pragma synchronous = normal"); db.run("pragma busy_timeout = 2000"); return db; }
+    catch (error) { try { db.close(false); } catch {} throw error; }
+  }
   private schemaCurrent(): boolean {
     try {
-      if (!this.db.query("select name from sqlite_master where type = 'table' and name = 'meta'").get()) return false;
-      const row = this.db.query<{ value: string }, []>("select value from meta where key = 'schema'").get();
-      return row?.value === String(SESSION_INDEX_SCHEMA);
+      const check = this.db.prepare("select name from sqlite_master where type = 'table' and name = 'meta'");
+      try { if (!check.get()) return false; } finally { check.finalize(); }
+      const meta = this.db.prepare<{ value: string }, []>("select value from meta where key = 'schema'");
+      try { return meta.get()?.value === String(SESSION_INDEX_SCHEMA); } finally { meta.finalize(); }
     } catch { return false; }
   }
-  private wipe(): void { for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true }); }
+  private wipe(): void {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true }); return; }
+      catch (e: any) { if (process.platform === "win32" && (e?.code === "EBUSY" || e?.code === "EPERM") && attempt < 4) { Bun.gc(true); Bun.sleepSync(20 * (attempt + 1)); continue; } throw e; }
+    }
+  }
   /** 删库重来：schema 升级、库损坏、或用户点「重建索引」。 */
-  reset(): void { this.messageDigests.clear(); this.asksBeforeMemo.clear(); this.db.close(); this.wipe(); this.db = SessionIndexStore.open(this.file); this.db.exec(SCHEMA_SQL); this.db.run("insert into meta(key, value) values ('schema', ?)", [String(SESSION_INDEX_SCHEMA)]); this.refreshPreviewsIfStale(); }
-  close(): void { this.db.close(); }
+  reset(): void { this.messageDigests.clear(); this.asksBeforeMemo.clear(); this.close(); this.wipe(); this.db = SessionIndexStore.open(this.file); this.db.exec(SCHEMA_SQL); this.db.run("insert into meta(key, value) values ('schema', ?)", [String(SESSION_INDEX_SCHEMA)]); this.refreshPreviewsIfStale(); }
+  close(): void { this.db.close(false); if (process.platform === "win32") Bun.gc(true); }
 
   get(key: string): SessionIndexRow | null { const row = this.db.query("select * from sessions where key = ?").get(key) as any; return row ? rowOf(this.healPreview(row)) : null; }
   list(): SessionIndexRow[] { return (this.db.query("select * from sessions").all() as any[]).map((r) => rowOf(this.healPreview(r))); }
@@ -306,7 +318,6 @@ export function sessionIndex(dataRoot = DATA): SessionIndexStore {
   }
   return store;
 }
-export function resetSessionIndexForTest(dataRoot = DATA): void { stores.get(dataRoot)?.close(); stores.delete(dataRoot); services.delete(dataRoot); sweeps.delete(dataRoot); void import("./kernel/sessions/service.ts").then((m) => m.clearStableRunnerSnapshotCache(dataRoot)).catch(() => {}); }
 const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const fileSignature = (file: string): string | null => { try { const st = statSync(file); return `${st.size}:${st.mtimeMs}`; } catch { return null; } };
 const CODEX_ROLLOUT_QUIET_MS = 120_000;   // 正在被 codex 写的 rollout（几十 MB）别每次都整份重解析，等它安静下来
@@ -360,7 +371,7 @@ async function runSweep(dataRoot: string, roots: string[], force: boolean): Prom
   if (runnerSessions.length) {
     try {
       const { KernelSessionService, readStableRunnerSnapshot } = await import("./kernel/sessions/service.ts");
-      let service = services.get(dataRoot); if (!service) { service = new KernelSessionService(dataRoot, { mode: "runner", roots, taskIds: [] }); services.set(dataRoot, service); }
+      let service = services.get(dataRoot); if (!service) { service = new KernelSessionService(dataRoot, { roots }); services.set(dataRoot, service); }
       const snapshot = readStableRunnerSnapshot(dataRoot);
       for (const session of runnerSessions) {
         report.scanned++;

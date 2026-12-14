@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
-import { fsyncSync } from "../../fs-durable.ts";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync } from "fs";
+import { fsyncSync, writeFileAtomic } from "../../fs-durable.ts";
 import { dirname, join } from "path";
 import type { ConnectorCheckpoint, ConnectorEvent } from "./contracts.ts";
 
@@ -8,13 +8,12 @@ export class ConnectorDataError extends Error { constructor(public readonly code
 
 function atomicJson(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  writeFileSync(temp, JSON.stringify(value));
-  const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}
-  renameSync(temp, path);
-  const dirFd=openSync(dirname(path),"r");try{fsyncSync(dirFd);}finally{closeSync(dirFd);}
+  writeFileAtomic(path, JSON.stringify(value));
 }
-function atomicText(path:string,value:string):void{mkdirSync(dirname(path),{recursive:true});const temp=`${path}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,value);const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,path);const dirFd=openSync(dirname(path),"r");try{fsyncSync(dirFd);}finally{closeSync(dirFd);}}
+function atomicText(path: string, value: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileAtomic(path, value);
+}
 function mergeCheckpoint(previous:ConnectorCheckpoint|undefined|null,next:ConnectorCheckpoint,preserveMetadata=true):ConnectorCheckpoint{if(!previous)return structuredClone(next);const nextIsNewer=Date.parse(next.updatedAt)>=Date.parse(previous.updatedAt),newer=nextIsNewer?next:previous,older=nextIsNewer?previous:next;return{...structuredClone(newer),metadata:preserveMetadata?{...(older.metadata??{}),...(newer.metadata??{})}:structuredClone(newer.metadata)};}
 function pendingOrder(a:string,b:string):number{const ar=a.startsWith("priority.")?0:1,br=b.startsWith("priority.")?0:1;if(ar!==br)return ar-br;try{const av=BigInt(a.match(/\d+/)?.[0]||"0"),bv=BigInt(b.match(/\d+/)?.[0]||"0");return av<bv?-1:av>bv?1:a.localeCompare(b);}catch{return a.localeCompare(b);}}
 function missing(error:unknown):boolean{return typeof error==="object"&&error!==null&&(error as any).code==="ENOENT";}

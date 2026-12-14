@@ -1,34 +1,15 @@
 // 协作室（RoomPane）组件冒烟（happy-dom，由 verify.sh 在 web/ 目录下独立执行）。
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { Window } from "happy-dom";
 import { h, render } from "preact";
 import { paneKind } from "../new/route-kinds.ts";
+import { installDomWindow, sleep as tick } from "../../test/dom-harness.ts";
 
-let win: Window;
-let origFetch: typeof fetch;
+let dom: ReturnType<typeof installDomWindow>;
 let daemonStateSig: { value: any } | null = null;
 let prevState: any;
 
 beforeEach(async () => {
-  win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=room:rm-20261205-abc123" });
-  Object.assign(globalThis, {
-    window: win,
-    document: win.document,
-    navigator: win.navigator,
-    HTMLElement: win.HTMLElement,
-    HTMLInputElement: win.HTMLInputElement,
-    HTMLTextAreaElement: win.HTMLTextAreaElement,
-    HTMLSelectElement: win.HTMLSelectElement,
-    Event: win.Event,
-    KeyboardEvent: win.KeyboardEvent,
-    location: win.location,
-    history: win.history,
-    localStorage: win.localStorage,
-    matchMedia: win.matchMedia.bind(win),
-    requestAnimationFrame: (fn: FrameRequestCallback) => setTimeout(() => fn(0), 0),
-    cancelAnimationFrame: clearTimeout,
-  });
-  origFetch = globalThis.fetch;
+  dom = installDomWindow({ url: "http://127.0.0.1:4517/?tab=work&item=room:rm-20261205-abc123" });
   const { daemonState } = await import("../state.ts");
   daemonStateSig = daemonState;
   prevState = daemonState.value;
@@ -37,11 +18,8 @@ beforeEach(async () => {
 
 afterEach(() => {
   if (daemonStateSig) daemonStateSig.value = prevState;
-  globalThis.fetch = origFetch;
-  win.close();
+  dom.restore();
 });
-
-const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 
 describe("RoomPane 协作室视图与新建页冒烟", () => {
   test("paneKind 正确路由 new:room 与 room:<id>", () => {

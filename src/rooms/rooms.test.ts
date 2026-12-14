@@ -580,4 +580,158 @@ describe("Room 协作室引擎与黑板", () => {
     await ingestRoomEvent(room.id, { channel: { kind: "ownward-web" }, actor: { kind: "human", name: "你" }, text: "请继续完善", via: "web" });
     expect(getRoom(room.id, root)?.archived).toBeUndefined();
   });
+
+  test("handleAgentMcp 真实鉴权路由：协作室席位按 room-member 暴露并可调用 room_* 与 request_delivery，普通 task 会话不可见", async () => {
+    const isoRoot = mkdtempSync(join(tmpdir(), "ownward-room-mcp-"));
+    try {
+      const data = join(isoRoot, "data"), home = join(isoRoot, "home"), repo = join(isoRoot, "repo");
+      mkdirSync(data, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(join(repo, "README.md"), "# demo\n");
+      for (const args of [
+        ["init", "-q"],
+        ["add", "README.md"],
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "init"],
+      ]) {
+        expect(Bun.spawnSync(["git", "-C", repo, ...args]).exitCode).toBe(0);
+      }
+
+      const script = `
+        const { DATA, cfg } = await import("./src/util.ts");
+        const { readFileSync } = await import("fs");
+        cfg.labs = { rooms: true };
+        const D = await import("./src/dispatch.ts");
+        const RM = await import("./src/agent-mcp.ts");
+        const { loadAgentTools } = await import("./src/agent-tool-registry.ts");
+        const { agentToolsFile } = await import("./src/agent-tools.ts");
+        const { createNewSessionService } = await import("./src/session-service.ts");
+        const { saveRoom, writeBlackboardMarkdown, readBlackboard } = await import("./src/rooms/store.ts");
+
+        await loadAgentTools();
+        const now = new Date().toISOString();
+        const roomId = "rm-20261211-mcp1";
+        saveRoom({
+          id: roomId,
+          title: "MCP 鉴权测试室",
+          goal: "验证 room-member 身份解析",
+          scope: "",
+          project: "repo",
+          repoDir: ${JSON.stringify(repo)},
+          stage: "dev",
+          status: "running",
+          deliveryPolicy: "gated",
+          autoShipAfterQa: false,
+          participants: [
+            { seat: "dev", roleId: "owner-a", roleName: "研发", mode: "rw", status: "running", taskId: "task-room", branch: "ownward/task-room", worktreeDir: ${JSON.stringify(repo)} },
+          ],
+          activeSeat: "dev",
+          activeRoleId: "owner-a",
+          activeTaskId: "task-room",
+          budget: { autoHops: 0, maxAutoHops: 6, rejectLoops: 0, maxRejectLoops: 2 },
+          channels: [{ kind: "ownward-web" }],
+          createdAt: now,
+          updatedAt: now,
+          createdBy: "human",
+        }, DATA);
+        writeBlackboardMarkdown(roomId, "brief", "# Brief\\nhello\\n", DATA);
+
+        D.addTask({
+          id: "task-room", roleId: "owner-a", roleScope: "", roleName: "研发",
+          mode: "claude-bg", engine: true, project: "repo", projectDir: ${JSON.stringify(repo)}, cwd: ${JSON.stringify(repo)},
+          branch: "ownward/task-room", task: "协作室研发", status: "running", startedAt: now,
+          roomId, roomSeat: "dev",
+        });
+        D.addTask({
+          id: "task-plain", roleId: "owner-a", roleScope: "", roleName: "研发",
+          mode: "claude-bg", engine: true, project: "repo", projectDir: ${JSON.stringify(repo)}, cwd: ${JSON.stringify(repo)},
+          task: "普通单任务", status: "running", startedAt: now,
+        });
+        D.addTask({
+          id: "task-spoof", roleId: "owner-a", roleScope: "", roleName: "研发",
+          mode: "claude-bg", engine: true, project: "repo", projectDir: ${JSON.stringify(repo)}, cwd: ${JSON.stringify(repo)},
+          task: "无 roomId 伪造 grantKind", status: "running", startedAt: now,
+        });
+
+        const svc = createNewSessionService([${JSON.stringify(repo)}, DATA]);
+        const sesRoom = await svc.create({ taskId: "task-room", providerId: "claude", cwd: ${JSON.stringify(repo)}, control: "ownward" }, { roots: [${JSON.stringify(repo)}], access: "workspace" });
+        const sesPlain = await svc.create({ taskId: "task-plain", providerId: "claude", cwd: ${JSON.stringify(repo)}, control: "ownward" }, { roots: [${JSON.stringify(repo)}], access: "workspace" });
+        const sesSpoof = await svc.create({ taskId: "task-spoof", providerId: "claude", cwd: ${JSON.stringify(repo)}, control: "ownward" }, { roots: [${JSON.stringify(repo)}], access: "workspace" });
+
+        RM.grantAgentTools(sesRoom.id, DATA, false, { kind: "room-member" });
+        RM.grantAgentTools(sesPlain.id, DATA, false, { kind: "task" });
+        RM.grantAgentTools(sesSpoof.id, DATA, false, { kind: "room-member" });
+
+        const tokOf = (sid) => JSON.parse(readFileSync(agentToolsFile(DATA, sid), "utf8")).token;
+        async function rpc(token, method, params) {
+          const r = await RM.handleAgentMcp(new Request("http://localhost/mcp/agent", {
+            method: "POST",
+            headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          }));
+          return { status: r.status, body: await r.json() };
+        }
+
+        const roomList = await rpc(tokOf(sesRoom.id), "tools/list", {});
+        const plainList = await rpc(tokOf(sesPlain.id), "tools/list", {});
+        const spoofList = await rpc(tokOf(sesSpoof.id), "tools/list", {});
+
+        const boardCall = await rpc(tokOf(sesRoom.id), "tools/call", { name: "room_read_board", arguments: {} });
+        const postCall = await rpc(tokOf(sesRoom.id), "tools/call", {
+          name: "room_post",
+          arguments: { summary: "完成自测", dev_handoff: { summary: "已提交修改", verifyOk: true } },
+        });
+        const deliveryCall = await rpc(tokOf(sesRoom.id), "tools/call", {
+          name: "request_delivery",
+          arguments: { summary: "请求挂出交付放行卡" },
+        });
+        const plainRoomCall = await rpc(tokOf(sesPlain.id), "tools/call", { name: "room_read_board", arguments: { room_id: roomId } });
+
+        console.log(JSON.stringify({
+          roomTools: roomList.body.result.tools.map((t) => t.name),
+          plainTools: plainList.body.result.tools.map((t) => t.name),
+          spoofTools: spoofList.body.result.tools.map((t) => t.name),
+          boardCall: JSON.parse(boardCall.body.result.content[0].text),
+          postCall: JSON.parse(postCall.body.result.content[0].text),
+          deliveryCall: JSON.parse(deliveryCall.body.result.content[0].text),
+          plainRoomError: plainRoomCall.body.error,
+          savedSummary: readBlackboard(roomId, DATA).devHandoff?.summary ?? null,
+        }));
+      `;
+
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OWNWARD_")));
+      const cwd = join(import.meta.dir, "..", "..");
+      const proc = Bun.spawn([process.execPath, "-e", script], {
+        cwd,
+        env: { ...env, HOME: home, OWNWARD_DATA_ROOT: data, OWNWARD_CONFIG_ROOT: data, OWNWARD_SOURCE_ROOT: cwd },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      expect(await proc.exited, stderr).toBe(0);
+      const out = JSON.parse(stdout.trim().split("\n").at(-1)!);
+
+      expect(out.roomTools).toEqual(expect.arrayContaining(["room_read_board", "room_post", "room_handoff", "room_request_decision", "request_delivery"]));
+      expect(out.roomTools).not.toContain("open_room");
+      expect(out.roomTools).not.toContain("delegate_task");
+
+      expect(out.plainTools).not.toContain("room_read_board");
+      expect(out.plainTools).not.toContain("room_post");
+      expect(out.plainTools).not.toContain("room_handoff");
+      expect(out.plainTools).not.toContain("room_request_decision");
+      expect(out.plainTools).toContain("request_delivery");
+
+      // 无 roomId 的任务即使授权文件写 room-member 也降级按普通 task 解析
+      expect(out.spoofTools).not.toContain("room_read_board");
+      expect(out.spoofTools).toContain("delegate_task");
+
+      expect(out.boardCall.room.id).toBe("rm-20261211-mcp1");
+      expect(out.postCall).toMatchObject({ ok: true, room_id: "rm-20261211-mcp1", updated_artifacts: ["dev-handoff"] });
+      expect(out.savedSummary).toBe("已提交修改");
+      expect(out.deliveryCall).toMatchObject({ ok: true });
+      expect(out.plainRoomError?.code).toBe(-32602);
+    } finally {
+      rmSync(isoRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -8,6 +8,7 @@ enum EngineSheetMode {
 struct DraftEnginePicker: View {
     let client: OwnwardClient
     @Binding var selection: ActiveEngineSpec?
+    var defaultLabel: String? = nil
     @State private var presented = false
 
     var body: some View {
@@ -17,7 +18,7 @@ struct DraftEnginePicker: View {
             Label(
                 selection.map {
                     [$0.model.isEmpty ? $0.provider : $0.model, $0.effort].filter { !$0.isEmpty }.joined(separator: " · ")
-                } ?? tr("默认模型", "Default model"),
+                } ?? (defaultLabel?.isEmpty == false ? defaultLabel! : tr("默认模型", "Default model")),
                 systemImage: "cpu"
             )
                 .font(.owLabelS).lineLimit(1)

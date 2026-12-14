@@ -19,13 +19,6 @@ import { draft, fields, frozen, loadControl, loadErr, schema, setField, shownAt,
 
 const tr = (k: string, ...a: (string | number)[]) => t(k, ...a);
 
-/** 规则的生效范围：本任务（带任务 id）/ 2 小时内（剩多久）/ 全局（同 旧 web/system.js approvalScopeLabel） */
-export function scopeLabel(r: ApprovalRuleView, now = Date.now()): string {
-  if (r.scope === "session") return r.sessionId ? `${t("本任务")} · ${r.sessionId}` : t("本任务");
-  if (r.expiresAt) return t("2 小时内 · 剩 {0} 分钟", Math.max(1, Math.round((Date.parse(r.expiresAt) - now) / 60000)));
-  return t("全局");
-}
-
 /** 四道人工门（AGENTS.md 红线 4）：文案照画板 */
 const GATES: { n: number; title: string; desc: string }[] = [
   { n: 1, title: "evolve 上线", desc: "自我改动必须人工 promote 到生产" },

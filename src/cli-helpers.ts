@@ -272,7 +272,7 @@ const COMMAND_HELP: Record<string, string> = {
   ].join("\n"),
   work: [
     '用法: own work <项目目录> "<任务描述>" [--bg] [--engine <agy|claude|codex|codebuddy|pi>] [--codex] [--model <模型>] [--effort <深度>] [--worktree|--no-worktree] [--branch <名>] [--role <角色id>|--no-role] [--json]',
-    "派发新任务（默认在 macOS Terminal 打开交互会话；加 --bg 走常驻 Runner 后台隔离 worktree）。",
+    "派发新任务（默认在本机终端打开交互会话；加 --bg 走常驻 Runner 后台隔离 worktree）。",
     "示例:",
     '  own work ~/workspace/my-repo "补全单测" --bg --engine agy',
     '  own work . "排查登录超时" --bg --role owner-internal --model opus --effort high',
@@ -355,10 +355,6 @@ const COMMAND_HELP: Record<string, string> = {
     "用法: own runner-compact [--dry-run] [--delete-orphans] [--no-shard] [--no-legacy-index] [--retention-days <N>] [--json]",
     "整理 Runner 热事件归档、payload 分片、孤儿文件与历史废弃索引。",
   ].join("\n"),
-  "sessions-migrate": [
-    "用法: own sessions-migrate [--apply] [--explain] [--resolve=<keep-newest|archive-legacy>] [--resolve-file=<path>] [--limit=<N>] [--json]",
-    "V3→V4 历史会话迁移与冲突检查/落盘。",
-  ].join("\n"),
   "test-notify": [
     "用法: own test-notify [测试文案]",
     "发送一条飞书测试通知，校验飞书通知通道是否连通。",
@@ -417,7 +413,6 @@ export function formatHelp(topic?: string): string {
     "  plugins <list|link|unlink|enable|disable|monitors-now>",
     "  approvals <export|clear --yes>",
     "  runner-compact [--dry-run] [--delete-orphans] [...]",
-    "  sessions-migrate [--apply] [--explain] [...]",
     "",
     "查看子命令详情: own help <命令> 或 own <命令> --help",
   ].join("\n");

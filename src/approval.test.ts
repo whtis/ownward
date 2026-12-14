@@ -266,7 +266,7 @@ describe("W6：规则带来源 + 批量撤销", () => {
     const b = mergeRule([legacy], { choice: "global", kind: "bash", pattern: "git status", from }, T0 + 1000);
     expect(b.changed).toBe(true);
     expect(b.rule).toMatchObject({ id: "old", taskId: from.taskId });
-    // 没带来源的（旧入口 addRule）照旧不写
+    // 没带来源时不写来源字段
     expect(mergeRule([], { choice: "session", sessionId: "s", kind: "bash", pattern: "ls" }, T0).rule.taskId).toBeUndefined();
   });
   test("revokeRules：按 id 批量撤、先备份整张表、记一条 revoke 审计；不存在的 id 不算、一条没撤到不动文件", async () => {

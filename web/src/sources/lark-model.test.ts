@@ -1,6 +1,6 @@
 // 飞书 tab 纯逻辑：时间戳归一、消息增量合并（去重 / 时间序 / 乐观气泡认领 / 新增计数）、会话筛选分组、会前提醒、文档链接、日报按会话聚合。
 import { describe, expect, test } from "bun:test";
-import { digestByChat, feishuDocs, filterChats, larkTsMs, mergeLarkMsgs, optimisticMsg, splitChats, unreadTotal, upcomingMeetings } from "./lark-model.ts";
+import { feishuDocs, filterChats, larkTsMs, mergeLarkMsgs, optimisticMsg, splitChats, unreadTotal, upcomingMeetings } from "./lark-model.ts";
 import type { LarkChat, LarkMsg } from "./types.ts";
 
 const m = (id: string, ts: number, text = id, mine = false): LarkMsg => ({ id, sender: mine ? "我" : "张三", ts: String(ts), text, mine });
@@ -93,12 +93,4 @@ test("会前提醒：进行中 + 30 分钟内要开的，按开始时间排", ()
 test("飞书文档链接：docx / wiki / docs，去重；别的链接不算", () => {
   const txt = "看下 https://x.feishu.cn/docx/AbC123 还有 https://x.feishu.cn/wiki/W9) 和 https://x.feishu.cn/docx/AbC123 以及 https://example.com/docx/1";
   expect(feishuDocs(txt)).toEqual(["https://x.feishu.cn/docx/AbC123", "https://x.feishu.cn/wiki/W9"]);
-});
-
-test("日报勾选按会话聚合：全选 / 部分 / 没选", () => {
-  const g = digestByChat([
-    { id: "1", chat_id: "a", chat_name: "张三", selected: true }, { id: "2", chat_id: "a", selected: false },
-    { id: "3", chat_id: "b", chat_name: "李四", selected: true }, { id: "4", chat_id: "c", selected: false },
-  ]);
-  expect(g.map((x) => [x.chatId, x.name, x.state])).toEqual([["a", "张三", "some"], ["b", "李四", "all"], ["c", "c", "none"]]);
 });

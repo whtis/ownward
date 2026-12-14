@@ -33,7 +33,7 @@ const BODY: Record<SettingsSection, LazyComp<object>> = {
   general: section(() => import("./GeneralSection.tsx").then((m) => m.GeneralSection)),
   notify: plain("notify"),
   approvals: section(() => import("./ApprovalsSection.tsx").then((m) => m.ApprovalsSection)),
-  models: plain("models"),
+  models: section(() => import("./ModelsSection.tsx").then((m) => m.ModelsSection)),
   assistant: plain("assistant"),
   dispatch: section(() => import("./DispatchSection.tsx").then((m) => m.DispatchSection)),
   labs: section(() => import("./LabsSection.tsx").then((m) => m.LabsSection)),

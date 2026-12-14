@@ -28,7 +28,11 @@ export function compactVaultList(root: string, files: Pick<VaultFile, "name" | "
     if (i === undefined) { i = dirs.length; dirs.push(f.dir); at.set(f.dir, i); }
     return [i, f.name, Math.round(f.mtime / 1000)];
   });
-  return { root: normalize(root).replace(/\/+$/, "") || "/", dirs, files: rows };
+  const normalizedRoot = normalize(root);
+  const trimmedRoot = /^[A-Za-z]:\\+$/.test(normalizedRoot)
+    ? normalizedRoot.slice(0, 3)
+    : normalizedRoot.replace(/[\\/]+$/, "") || "/";
+  return { root: trimmedRoot, dirs, files: rows };
 }
 
 /** /api/vault/list 最多回多少篇（按修改时间倒序）；超出的仍能被全文搜索和反链扫到 */
@@ -250,9 +254,40 @@ export function saveVaultNote(full: string, content: string, baseMtime?: number)
   return { ok: true, mtime: intMtimeMs(statSync(full).mtimeMs) };
 }
 
-/** 「最近打开 / 收藏」：存 vault 相对路径，换 vault 根目录也不失效；落 data/，手机和电脑共用一份 */
-export type NotePrefs = { recent: { rel: string; at: string }[]; pinned: string[] };
+/** 「最近打开 / 收藏 / 资料库页签顺序」：存 vault 相对路径与页签序列，落 data/，手机和电脑共用一份 */
+export const LIBRARY_TABS = ["notes", "shares", "files"] as const;
+export type LibraryTabKey = (typeof LIBRARY_TABS)[number];
+export type NotePrefs = { recent: { rel: string; at: string }[]; pinned: string[]; tabs?: LibraryTabKey[] };
 export const RECENT_CAP = 20, PINNED_CAP = 50;
+
+export function normalizeLibraryTabOrder(raw: unknown): LibraryTabKey[] {
+  const out: LibraryTabKey[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if ((LIBRARY_TABS as readonly unknown[]).includes(item) && !out.includes(item as LibraryTabKey)) {
+        out.push(item as LibraryTabKey);
+      }
+    }
+  }
+  for (const key of LIBRARY_TABS) {
+    if (!out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+export function parseLibraryTabOrder(raw: unknown): LibraryTabKey[] | null {
+  if (!Array.isArray(raw) || raw.length !== LIBRARY_TABS.length) return null;
+  const seen = new Set<LibraryTabKey>();
+  const out: LibraryTabKey[] = [];
+  for (const item of raw) {
+    if (!(LIBRARY_TABS as readonly unknown[]).includes(item)) return null;
+    const key = item as LibraryTabKey;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
 
 export function readNotePrefs(file: string): NotePrefs {
   try {
@@ -260,8 +295,8 @@ export function readNotePrefs(file: string): NotePrefs {
     const recent = Array.isArray(raw?.recent)
       ? raw.recent.filter((r: any) => typeof r?.rel === "string" && typeof r?.at === "string").slice(0, RECENT_CAP) : [];
     const pinned = Array.isArray(raw?.pinned) ? raw.pinned.filter((p: any) => typeof p === "string").slice(0, PINNED_CAP) : [];
-    return { recent, pinned };
-  } catch { return { recent: [], pinned: [] }; }
+    return { recent, pinned, tabs: normalizeLibraryTabOrder(raw?.tabs) };
+  } catch { return { recent: [], pinned: [], tabs: [...LIBRARY_TABS] }; }
 }
 
 export function applyNotePref(prefs: NotePrefs, op: "open" | "pin" | "unpin", rel: string, now = new Date()): NotePrefs {
@@ -270,10 +305,14 @@ export function applyNotePref(prefs: NotePrefs, op: "open" | "pin" | "unpin", re
   return { ...prefs, pinned: op === "pin" ? [rel, ...rest].slice(0, PINNED_CAP) : rest };
 }
 
+export function applyNoteTabs(prefs: NotePrefs, tabs: readonly LibraryTabKey[]): NotePrefs {
+  return { ...prefs, tabs: normalizeLibraryTabOrder(tabs) };
+}
+
 export function writeNotePrefs(file: string, prefs: NotePrefs) {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ version: 1, ...prefs }, null, 2));
+  writeFileSync(tmp, JSON.stringify({ version: 1, ...prefs, tabs: normalizeLibraryTabOrder(prefs.tabs) }, null, 2));
   renameSync(tmp, file);
 }
 
@@ -284,5 +323,6 @@ export function notePrefsView(root: string, prefs: NotePrefs, exists: (p: string
     ok: true,
     recent: prefs.recent.map((r) => ({ path: abs(r.rel), at: r.at })).filter((r) => exists(r.path)),
     pinned: prefs.pinned.map(abs).filter((p) => exists(p)),
+    tabs: normalizeLibraryTabOrder(prefs.tabs),
   };
 }

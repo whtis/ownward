@@ -4,36 +4,115 @@
 // 注释不算；正则字面量不算（只做粗判：/ 前是 ( , = : [ ! & | ? { } ; 或行首）。不追求完整 JS 词法——漏抽的会在测试的白名单里显形。
 import { readFileSync, writeFileSync } from "fs";
 const CJK = /[㐀-鿿]/;
+const REGEX_PREV_KW = new Set(["return", "case", "throw", "typeof", "void", "delete", "in", "of", "instanceof", "yield", "await", "else"]);
 
-export function stripComments(code: string): string {
-  let out = "", i = 0;
-  const n = code.length;
-  while (i < n) {
-    const c = code[i]!, d = code[i + 1];
-    if (c === "/" && d === "/") { while (i < n && code[i] !== "\n") i++; continue; }
-    if (c === "/" && d === "*") { const e = code.indexOf("*/", i + 2); i = e < 0 ? n : e + 2; continue; }
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < n && code[j] !== c) { if (code[j] === "\\") j++; if (c !== "`" && code[j] === "\n") break; j++; }
-      out += code.slice(i, j + 1); i = j + 1; continue;
-    }
-    out += c; i++;
+function canStartRegex(src: string, pos: number): boolean {
+  let k = pos - 1;
+  while (k >= 0 && /\s/.test(src[k]!)) k--;
+  if (k < 0) return true;
+  const ch = src[k]!;
+  // 注意不包含 < 与 >，避免把 TSX 的 </tag> 误判成正则起点
+  if ("(,=:[!&|?{};~+-*%^".includes(ch)) return true;
+  if (/[A-Za-z0-9_$]/.test(ch)) {
+    const e = k;
+    while (k >= 0 && /[A-Za-z0-9_$]/.test(src[k]!)) k--;
+    return REGEX_PREV_KW.has(src.slice(k + 1, e + 1));
   }
-  return out;
+  return false;
+}
+
+function skipRegexLiteral(src: string, i: number): number {
+  const n = src.length;
+  const next = src[i + 1] ?? "";
+  if (!next || next === "/" || next === "*" || next === ">" || /\s/.test(next)) return i + 1;
+  let j = i + 1, inClass = false;
+  while (j < n) {
+    const c = src[j]!;
+    if (c === "\\") { j += 2; continue; }
+    if (c === "\n") return i + 1;
+    if (c === "[") { inClass = true; j++; continue; }
+    if (c === "]") { inClass = false; j++; continue; }
+    if (c === "/" && !inClass) {
+      j++;
+      while (j < n && /[a-z]/i.test(src[j]!)) j++;
+      return j;
+    }
+    j++;
+  }
+  return i + 1;
+}
+
+function unescapeLiteral(raw: string): string {
+  return raw.replace(/\\n/g, "\n").replace(/\\(["'`\\])/g, "$1");
 }
 
 export function extractStrings(code: string, tsx: boolean): string[] {
-  const src = stripComments(code), out: string[] = [];
-  for (const m of src.matchAll(/"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\]|\\.)*)`/g)) {
-    let s = m[1] ?? m[2] ?? m[3] ?? "";
-    if (m[3] !== undefined) { let k = 0; s = s.replace(/\$\{[^}]*\}/g, () => `{${k++}}`); }
-    s = s.replace(/\\n/g, "\n").replace(/\\(["'`\\])/g, "$1");
-    if (CJK.test(s)) out.push(s);
+  const out: string[] = [];
+  const n = code.length;
+  let masked = "";
+
+  // 递归词法扫描：跳过注释与正则字面量（防止 /[*_`~]/g 中的反引号或 /^https:\/\// 中的 // 把后续字面量整段吞掉），
+  // 同时对模板字符串 `${...}` 按花括号配对递归抽取内嵌动态键与外层 {N} 模板。
+  function scanRange(start: number, stopAtBrace: boolean): number {
+    let i = start, braceDepth = 0;
+    while (i < n) {
+      const c = code[i]!, d = code[i + 1];
+      if (stopAtBrace) {
+        if (c === "{") { braceDepth++; masked += "{"; i++; continue; }
+        if (c === "}") {
+          if (braceDepth === 0) return i;
+          braceDepth--; masked += "}"; i++; continue;
+        }
+      }
+      if (c === "/" && d === "/") { while (i < n && code[i] !== "\n") i++; continue; }
+      if (c === "/" && d === "*") { const e = code.indexOf("*/", i + 2); i = e < 0 ? n : e + 2; continue; }
+      if (c === "/" && canStartRegex(code, i)) {
+        const end = skipRegexLiteral(code, i);
+        if (end > i + 1) { masked += '""'; i = end; continue; }
+      }
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        while (j < n && code[j] !== c) {
+          if (code[j] === "\\") j++;
+          if (code[j] === "\n") break;
+          j++;
+        }
+        const s = unescapeLiteral(code.slice(i + 1, j));
+        if (CJK.test(s)) out.push(s);
+        masked += '""';
+        i = j + 1;
+        continue;
+      }
+      if (c === "`") {
+        let j = i + 1, tpl = "", slot = 0;
+        while (j < n && code[j] !== "`") {
+          if (code[j] === "\\") { tpl += code.slice(j, j + 2); j += 2; continue; }
+          if (code[j] === "$" && code[j + 1] === "{") {
+            tpl += `{${slot++}}`;
+            j = scanRange(j + 2, true) + 1;
+            continue;
+          }
+          tpl += code[j]!;
+          j++;
+        }
+        const s = unescapeLiteral(tpl);
+        if (CJK.test(s)) out.push(s);
+        masked += '""';
+        i = j + 1;
+        continue;
+      }
+      masked += c;
+      i++;
+    }
+    return i;
   }
+
+  scanRange(0, false);
   if (tsx) {
-    // JSX 文本：> 文本 <（不跨 { }）
-    const noStr = src.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '""');
-    for (const m of noStr.matchAll(/>([^<>{}]*)</g)) { const s = m[1]!.replace(/\s+/g, " ").trim(); if (CJK.test(s)) out.push(s); }
+    for (const m of masked.matchAll(/>([^<>{}]*)</g)) {
+      const s = m[1]!.replace(/\s+/g, " ").trim();
+      if (CJK.test(s)) out.push(s);
+    }
   }
   return out;
 }
@@ -69,12 +148,9 @@ export function loadDict(path: string): Record<string, string> {
 /** 全部带汉字的引号字面量，含模板 `${…}` 里嵌着的（extractStrings 把 ${…} 整体记成 {N}、不看里面：
  *  `${ok ? "已纳入" : "已移出"}` 这种只有在这里才抽得到）。两路取并集：extractStrings 的结果 + 去注释后的源码里逐个 "…" / '…'
  *  （模板正文里的引号可能把这一路抽歪，所以再单独扫一遍每个 ${…} 的内容）。只求不漏，抽歪的半截串查不中词典、不会进结果。 */
+/** 全部带汉字的引号与模板字面量（含 `${…}` 内嵌动态串）。extractStrings 已做完整词法与递归模板抽取，直接去重返回。 */
 export function extractAllLiterals(code: string): string[] {
-  const src = stripComments(code), out = new Set(extractStrings(code, false));
-  const quoted = (s: string) => { for (const m of s.matchAll(/"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g)) { const v = (m[1] ?? m[2] ?? "").replace(/\\n/g, "\n").replace(/\\(["'`\\])/g, "$1"); if (CJK.test(v)) out.add(v); } };
-  quoted(src);
-  for (const m of src.matchAll(/`((?:[^`\\]|\\.)*)`/g)) for (const e of m[1]!.matchAll(/\$\{([^}]*)\}/g)) quoted(e[1]!);
-  return [...out];
+  return [...new Set(extractStrings(code, false))];
 }
 
 /** 服务端回给界面的串（第 ② 段，保守版）：src 下全部非测试 .ts 与 prompts/pipelines/*.js 里的中文字面量（extractAllLiterals）。前端 t(r.msg) / t(hint.text) /

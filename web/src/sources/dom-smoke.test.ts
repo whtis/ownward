@@ -1,16 +1,9 @@
 // W4 来源页冒烟（happy-dom）：飞书回复必须先确认才打 /api/lark/send（取消就不发）；发送失败原文放回输入框、照实说；
 // 邮件 tab 只在 sources.gmail 开着时出现；通知流筛选 chip 生效、滚下去时 SSE 新条目先计数不插入，点「N 条新事件」才并入。
 // 装 globals 的写法同 new/dom-smoke.test.ts；verify.sh 在 web/ 下单独一个进程跑（WEB_DOM_TEST_FILES）。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=sources" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: { url: string; body: any }[] = [];
-let h: any, render: any, act: any;
 let sendOk = true;
 const CHATS = [
   { chat_id: "oc_1", name: "张三", mode: "p2p", last_text: "周报呢", last_ts: Date.now() - 60_000, last_sender: "张三", unread: 2 },
@@ -22,38 +15,23 @@ const FEED = [
   { ts: "2026-11-04T07:02:00Z", kind: "notify", source: "dispatch", text: "❌ 编码任务结束 [p2] 加 multiply\n退出码 1，分支 ownward/a", channels: [] },
   { ts: "2026-11-04T07:01:00Z", kind: "notify", source: "dispatch", text: "❌ 编码任务结束 [p2] 加 multiply\n退出码 1，分支 ownward/b", channels: [] },
 ];
-const reply = (url: string, method: string): { status: number; body: unknown } => {
-  const p = url.split("?")[0];
-  if (p === "/api/lark/chats") return { status: 200, body: CHATS };
-  if (p === "/api/lark/messages") return { status: 200, body: [{ id: "om_1", sender: "张三", ts: String(Date.now() - 60_000), text: "周报呢", mine: false }] };
-  if (p === "/api/lark/send") return sendOk ? { status: 200, body: { ok: true, msg: "已发送" } } : { status: 500, body: { ok: false, msg: "lark-cli 没登录" } };
-  if (p === "/api/calendar/today") return { status: 200, body: [] };
-  if (p === "/api/actions") return { status: 200, body: [] };
-  if (p === "/api/feed") return { status: 200, body: FEED };
-  return { status: 200, body: method === "GET" ? [] : { ok: true } };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
-    const r = reply(String(url), init?.method || "GET");
-    return new Response(JSON.stringify(r.body), { status: r.status });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, settle: rawSettle, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=sources",
+  routes: {
+    "/api/lark/chats": CHATS,
+    "/api/lark/messages": [{ id: "om_1", sender: "张三", ts: String(Date.now() - 60_000), text: "周报呢", mine: false }],
+    "/api/lark/send": () => (sendOk ? { ok: true, msg: "已发送" } : jsonRes({ ok: false, msg: "lark-cli 没登录" }, 500)),
+    "/api/calendar/today": [],
+    "/api/actions": [],
+    "/api/feed": FEED,
+  },
+  defaultReply: ({ method }: { method: string }) => (method === "GET" ? [] : { ok: true }),
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const setVal = (el: Element | null, v: string) => { const x = el as HTMLTextAreaElement; x.value = v; x.dispatchEvent(new Event("input", { bubbles: true })); };
 const click = (el: Element | null | undefined) => { if (!el) throw new Error("没找到要点的元素"); (el as HTMLElement).click(); };
-/** 一次点击后面跟着 effect → fetch → setState 好几跳；分几次 act 冲刷，免得断言跑在渲染前面 */
-const settle = async () => { for (let i = 0; i < 4; i++) await act(async () => { await sleep(30); }); };
+const settle = () => rawSettle(4, 30);
 const sends = () => calls.filter((c) => c.url === "/api/lark/send");
 
 test("飞书：点发送先出确认（不发）；取消回到输入框；确认才 POST /api/lark/send {chat_id, text}", async () => {

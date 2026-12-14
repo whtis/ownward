@@ -19,7 +19,6 @@ let abortLoopSession: string | null = null;
 let currentModel = "gemini-4-carbon";
 let currentEffort = "medium";
 let currentMode = "default";
-let activePromptId: number | string | null = null;
 let cancelCurrent = false;
 let resumedInProc = false;
 let lastMcpServers: any[] = [];
@@ -54,7 +53,6 @@ function configOptions() {
 }
 
 async function handlePrompt(id: number | string, sessionId: string, prompt: any[]) {
-  activePromptId = id;
   cancelCurrent = false;
   const textBlock = prompt.find((b) => b?.type === "text");
   const text = String(textBlock?.text ?? "");
@@ -67,19 +65,16 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
     const nonce = canaryMatch[1]!;
     send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: nonce } } } });
     send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 12 } } });
-    activePromptId = null;
     return;
   }
 
   if (text.includes("AUTH_FAIL")) {
     send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } });
-    activePromptId = null;
     return;
   }
 
   if (text.includes("PENDING_QUESTION_IMG_FAIL")) {
     send({ jsonrpc: "2.0", id, error: { code: -32602, message: "Images can't answer the agent's pending question; reply in text" } });
-    activePromptId = null;
     return;
   }
 
@@ -93,7 +88,6 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
     for (let i = 0; i < 100; i++) {
       if (cancelCurrent) {
         send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled", usage: { inputTokens: 12, outputTokens: 1, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 13 } } });
-        activePromptId = null;
         return;
       }
       await Bun.sleep(20);
@@ -196,7 +190,6 @@ async function handlePrompt(id: number | string, sessionId: string, prompt: any[
       usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 50, cachedWriteTokens: 10, thoughtTokens: 5, totalTokens: 180 },
     },
   });
-  activePromptId = null;
 }
 
 const reader = (Bun.stdin.stream() as ReadableStream<Uint8Array>).getReader();

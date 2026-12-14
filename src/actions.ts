@@ -1,47 +1,18 @@
 // Action 状态层：ownward 的一等对象——「需要 owner 行动的事」。
 // 只做确定性准入（不让 AI 猜）；打开≠完成，来源动作真正发生才 resolve。
 // 状态机: open → snoozed(到时回 open) / processing → resolved / dismissed
-import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
-import { createHash } from "crypto";
-import { fsyncSync } from "./fs-durable.ts";
+import { readFileSync } from "fs";
+import { writeFileAtomic } from "./fs-durable.ts";
 import { join } from "path";
 import { DATA, ensureDir, log } from "./util.ts";
 
 export type ActionKind = "reply" | "review" | "approve" | "follow_up" | "decide";
 export type ActionState = "open" | "snoozed" | "processing" | "resolved" | "dismissed";
 
-export type StageStatus = "queued" | "running" | "ready" | "failed" | "stale";
-export type StageError = "llm_unavailable" | "context_unavailable" | "parse" | "budget";
-
-/** 预处理阶段的摘要状态，挂在 Action 上；正文另存 data/stages/，避免 actions.json 膨胀 */
-export interface ActionStage {
-  status: StageStatus;
-  kind: "reply_draft" | "review_brief";
-  inputSig?: string;       // 生成时的输入签名，CAS 写回用
-  attempt: number;
-  updatedAt: string;
-  error?: StageError;
-  preview?: string;
-  outcome?: "sent_as_is" | "edited" | "discarded";
-}
-
-export interface StageArtifact {
-  v: 1;
-  actionId: string;
-  kind: ActionStage["kind"];
-  inputSig: string;
-  createdAt: string;
-  engine: string;
-  model: string;
-  body: string;
-  caveats: string[];
-  basis: { label: string; at?: string }[];
-}
-
 export interface Action {
   id: string;              // 确定性 id：来源+实体，天然去重
   kind: ActionKind;
-  source: string;          // 来源标签:lark/github/gmail/dispatch/evolve,vertical 也可以用自己的(如 desk)
+  source: string;          // 来源标签:lark/github/dispatch/evolve,vertical 也可以用自己的(如 desk)
   title: string;
   reason: string;          // 为什么出现在这里——必须展示，误判会摧毁信任
   state: ActionState;
@@ -49,9 +20,8 @@ export interface Action {
   updatedAt: string;
   snoozedUntil?: string;
   resolution?: string;     // 怎么完成的（replied/reviewed/applied/harvested/manual）
-  /** mail_id 可写成 `<账号邮箱>:<message id>` 指定 Gmail 账号；investigated_at = task_id 是「一键排查」派的 */
+  /** investigated_at = task_id 是「一键排查」派的 */
   ref: { chat_id?: string; task_id?: string; url?: string; mail_id?: string; note?: string; investigated_at?: string; vet_id?: string; role_id?: string /* 打开这个角色的项目候选区 */ };
-  stage?: ActionStage;
   /** 决策卡：人点其中一个。外接扩展开的回调扩展的 /api/verticals/<source>/decision；Kernel 自己开的走 choice-handlers.ts 的处理器 */
   options?: string[];
   /** 没有来源巡检替它收尾的行动（货架采纳开的那种）到点自动收掉，不然会永远挂着 */
@@ -82,31 +52,7 @@ function load(): Action[] {
 
 function save() {
   ensureDir(DATA);
-  const temp=`${FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;writeFileSync(temp,JSON.stringify(cache,null,2));const fd=openSync(temp,"r");try{fsyncSync(fd);}finally{closeSync(fd);}renameSync(temp,FILE);const dfd=openSync(DATA,"r");try{fsyncSync(dfd);}finally{closeSync(dfd);}
-}
-
-const STAGES = join(DATA, "stages");
-/** id 来自外部来源，可能含 / 等字符——哈希成定长文件名 */
-const stageFile = (actionId: string) => join(STAGES, `${createHash("sha256").update(actionId).digest("hex").slice(0, 16)}.json`);
-
-export function getStageArtifact(actionId: string): StageArtifact | null {
-  try {
-    const a = JSON.parse(readFileSync(stageFile(actionId), "utf8")) as StageArtifact;
-    return a?.actionId === actionId ? a : null;   // 哈希截断碰撞时不认别人的产物
-  } catch { return null; }
-}
-
-export function saveStageArtifact(artifact: StageArtifact): void {
-  ensureDir(STAGES);
-  const file = stageFile(artifact.actionId), temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  writeFileSync(temp, JSON.stringify(artifact, null, 2));
-  const fd = openSync(temp, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temp, file);
-  const dfd = openSync(STAGES, "r"); try { fsyncSync(dfd); } finally { closeSync(dfd); }
-}
-
-export function deleteStageArtifact(actionId: string): void {
-  rmSync(stageFile(actionId), { force: true });
+  writeFileAtomic(FILE, JSON.stringify(cache, null, 2));
 }
 
 /** 开启（或复活确认）一条行动。相同 id 已 open/snoozed 时只更新内容；已 resolved/dismissed 的不复活（新一轮事件应带新 id）。 */
@@ -124,8 +70,6 @@ export function openAction(a: Omit<Action, "state" | "createdAt" | "updatedAt">,
         if (Number.isFinite(prevMs) && (!Number.isFinite(nowMs) || nowMs <= prevMs)) now = new Date(prevMs + 1).toISOString();
       }   // 复活=重新开始，旧的过期时刻不能带过来，否则下一次 sweep 立刻又收掉
       if (a.expiresAt) cur.expiresAt = a.expiresAt;
-      // 输入变了（reason 换了 / 新一轮复活），已备好的预处理不再可信
-      if ((cur.reason !== a.reason || options.revive) && cur.stage?.status === "ready") { cur.stage.status = "stale"; cur.stage.updatedAt = now; }
       cur.title = a.title; cur.reason = a.reason; cur.updatedAt = now;
       if (Array.isArray(a.options) && a.options.length) cur.options = [...a.options];   // 同一张卡换了一轮（停下 → 待上线）选项跟着换；没给的不动
       if (a.ref && Object.keys(a.ref).length) cur.ref = { ...cur.ref, ...a.ref };   // 打开方补了新的直达入口（如 role_id）也要跟上；已回填的 task_id 等不丢
@@ -168,32 +112,12 @@ export function resolveActionExact(id: string, resolution: string): boolean {
   return true;
 }
 
-/** 写回预处理阶段。expect.inputSig 做 CAS：期间输入已变（签名不符）就丢弃这次结果。终态 Action 不再接受写入。 */
-export function setActionStage(id: string, stage: ActionStage, expect?: { inputSig?: string }): boolean {
-  const cur = load().find((x) => x.id === id);
-  if (!cur || cur.state === "resolved" || cur.state === "dismissed") return false;
-  if (expect?.inputSig && cur.stage?.inputSig && cur.stage.inputSig !== expect.inputSig) return false;
-  cur.stage = { ...stage };
-  cur.updatedAt = new Date().toISOString();
-  save();
-  return true;
-}
-
 /** 合并改 ref（一键排查回填 task_id 等）。终态 Action 不再接受。 */
 export function patchActionRef(id: string, patch: Partial<Action["ref"]>): boolean {
   const cur = load().find((x) => x.id === id);
   if (!cur || cur.state === "resolved" || cur.state === "dismissed") return false;
   cur.ref = { ...cur.ref, ...patch };
   cur.updatedAt = new Date().toISOString();
-  save();
-  return true;
-}
-
-/** 记下 owner 怎么用了这份预处理。发出回复往往紧跟着 resolve，所以终态 Action 也接受（不动 updatedAt，免得拖慢 7 天清理）。 */
-export function setStageOutcome(id: string, outcome: NonNullable<ActionStage["outcome"]>): boolean {
-  const cur = load().find((x) => x.id === id);
-  if (!cur?.stage) return false;
-  cur.stage.outcome = outcome;
   save();
   return true;
 }
@@ -228,24 +152,13 @@ export function setActionStates(ids: readonly string[], state: "snoozed" | "dism
   return hit.length;
 }
 
-/** V4 已移除旧 routines 引擎（由 Shift + /api/report-drafts 替代）；历史遗留的 routine:* 行动卡不再有对应草稿面板 */
-export function isLegacyRoutineActionId(id: string): boolean {
-  return id.startsWith("routine:");
-}
-
-/** 到期的 snoozed 回到 open；带 expiresAt 的到点收掉；旧 V3 routine:* 行动项自动收敛；清理 7 天前的终态记录 */
+/** 到期的 snoozed 回到 open；带 expiresAt 的到点收掉；清理 7 天前的终态记录 */
 export function sweepActions() {
   const list = load();
   const now = Date.now();
   let dirty = false;
   const changed: [Action, ActionChange][] = [];
   for (const a of list) {
-    if ((a.state === "open" || a.state === "snoozed") && isLegacyRoutineActionId(a.id)) {
-      a.state = "resolved"; a.resolution = "retired_v3_routine"; a.updatedAt = new Date().toISOString(); dirty = true;
-      log(`action resolved (retired_v3_routine): ${a.id}`);
-      changed.push([a, "settle"]);
-      continue;
-    }
     if ((a.state === "open" || a.state === "snoozed") && a.expiresAt && Date.parse(a.expiresAt) <= now) {
       a.state = "resolved"; a.resolution = "expired"; a.updatedAt = new Date().toISOString(); dirty = true;
       log(`action resolved (expired): ${a.id}`);
@@ -259,7 +172,6 @@ export function sweepActions() {
   }
   const before = list.length;
   const expired = (a: Action) => ["resolved", "dismissed"].includes(a.state) && now - Date.parse(a.updatedAt) > 7 * 86_400_000;
-  for (const a of list) if (expired(a)) deleteStageArtifact(a.id);
   cache = list.filter((a) => !expired(a));
   if (dirty || cache.length !== before) save();
   for (const [a, c] of changed) emit(a, c);
@@ -284,16 +196,4 @@ export function listActions(includeRecentDone = true): Action[] {
   const done = list.filter((a) => ["resolved", "dismissed"].includes(a.state) && Date.parse(a.updatedAt) > dayAgo);
   done.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return [...open, ...done];
-}
-
-/** 严格模式读取 Actions：文件存在但损坏时抛错，避免收件箱采样把损坏当成空列表。 */
-export function listActionsStrict(includeRecentDone = false): Action[] {
-  if (existsSync(FILE)) {
-    try {
-      JSON.parse(readFileSync(FILE, "utf8"));
-    } catch (e) {
-      throw new Error(`actions.json 损坏或格式错误: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-  return listActions(includeRecentDone);
 }

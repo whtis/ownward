@@ -10,19 +10,13 @@ import { safeUrl } from "../conversation/md.ts";
 import { DirPicker } from "../new/DirPicker.tsx";
 import type { ApprovalMode, DevMessages, WorkItem } from "../types.ts";
 import { MODES, modeAvailability } from "./decision-model.ts";
-import { adoptTerminal, addDir, finishTerminal, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome, type PinnedKind } from "./task-actions.ts";
+import { addDir, isPinned, loadListAux, openFlight, setAccess, setApprovalMode, taskFacts, threadLink, togglePin, unsubscribeThread, type DevThreadsView, type Outcome, type PinnedKind } from "./task-actions.ts";
 import { afterFirstScreen } from "../first-screen.ts";
 import { Entries, MoreMenu, type MenuEntry } from "../MoreMenu.tsx";
 
-/** terminal 任务的收尾 / 接管、飞行记录：头部菜单与抽屉任务页共用一份判断（同旧 web sessionActionBtns） */
+/** 飞行记录：头部菜单与抽屉任务页共用一份判断 */
 export function taskEntries(id: string): MenuEntry[] {
   const f = taskFacts(id), out: MenuEntry[] = [];
-  if (f?.mode === "terminal") {
-    if (f.status === "running") out.push({ key: "done", label: "结束并收割", danger: true, run: () => finishTerminal(id),
-      confirm: "结束这个 terminal 任务并收割？不会杀 Terminal 里的进程，窗口请自行关闭。" });
-    out.push({ key: "adopt", label: "接管到引擎", run: () => adoptTerminal(id),
-      confirm: "把这个 terminal 任务的 Claude 会话接管到引擎续聊？Terminal 里还开着会被拒绝（避免两端同时驱动），接管后原任务标为结束。" });
-  }
   if (f?.flightState === "written" && !isRemoteSession()) out.push({ key: "flight", label: "飞行记录", run: () => openFlight(id) });
   return out;
 }

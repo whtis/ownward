@@ -308,14 +308,6 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
 }
 .nx-set-confirm-acts { display: flex; justify-content: flex-end; gap: 8px; }
 
-/* Routine */
-.nx-set-routine { display: flex; flex-direction: column; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
-.nx-set-routine:last-child { border-bottom: 0; }
-.nx-set-routine header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
-.nx-set-routine header .nx-set-switch { margin-left: auto; }
-.nx-set-days { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--text-secondary); }
-.nx-set-days label { display: inline-flex; align-items: center; gap: 3px; }
-
 /* 皮肤 */
 .nx-set-mode-bar { margin-bottom: 4px; }
 .nx-set-mode-lbl { font-size: 13px; font-weight: 500; color: var(--text-primary); }
@@ -363,8 +355,7 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
   .nx-set-confirm-body { padding: 12px 16px 14px; }
 }
 
-/* fix2 设置页：演进输入框、改调度就地表单 */
-.nx-set-evolve { width: 100%; box-sizing: border-box; }
+/* fix2 设置页：改调度就地表单 */
 .nx-set-card:has([data-spec-editor]) { flex-wrap: wrap; }
 .nx-set-card [data-spec-editor] { flex-basis: 100%; }
 .nx-set-card [data-spec-editor] .nx-set-input { width: 110px; }
@@ -509,8 +500,50 @@ textarea.nx-set-input { height: auto; padding: 6px 8px; resize: vertical; font-s
   border: 1px solid var(--border-subtle); border-radius: var(--radius-control); background: var(--surface-2);
   font-size: 12.5px; line-height: 1.55; color: var(--text-secondary);
 }
-.nx-set-about-notes p { margin: 0; white-space: pre-wrap; }
+.nx-set-about-notes > p { margin: 0; white-space: pre-wrap; }
+.nx-set-about-notes-md { min-width: 0; overflow-wrap: anywhere; }
+.nx-set-about-notes-md .md .md-p { margin: 2px 0; line-height: 1.55; }
+.nx-set-about-notes-md .md .md-gap { height: 6px; }
+.nx-set-about-notes-md .md .md-h1,
+.nx-set-about-notes-md .md .md-h2 { font-size: 13.5px; font-weight: 600; line-height: 1.4; color: var(--text-primary); margin: 8px 0 3px; }
+.nx-set-about-notes-md .md .md-h3,
+.nx-set-about-notes-md .md .md-h4 { font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--text-primary); margin: 6px 0 2px; }
+.nx-set-about-notes-md .md strong { font-weight: 600; color: var(--text-primary); }
+.nx-set-about-notes-md .md ul,
+.nx-set-about-notes-md .md ol { margin: 4px 0; padding-left: 18px; }
+.nx-set-about-notes-md .md li { margin: 3px 0; line-height: 1.55; }
+.nx-set-about-notes-md .md li > ul,
+.nx-set-about-notes-md .md li > ol { margin: 2px 0; padding-left: 16px; }
+.nx-set-about-notes-md .md code {
+  font-size: 11.5px; color: var(--text-primary);
+  background: var(--surface-3); border: 1px solid var(--border-subtle);
+  border-radius: 4px; padding: 0.5px 4px;
+}
+.nx-set-about-notes-md .md pre.md-code { font-size: 11.5px; padding: 7px 9px; margin: 5px 0; }
+.nx-set-about-notes-md .md pre.md-code code { background: none; border: 0; padding: 0; }
+.nx-set-about-notes-md .md a { color: var(--accent); text-decoration: none; }
+.nx-set-about-notes-md .md a:hover { text-decoration: underline; }
 .nx-set-about-prefs {
   display: flex; flex-direction: column; gap: 6px; padding: 10px 0;
   border-bottom: 1px solid var(--border-subtle); font-size: 13px; color: var(--text-secondary);
 }
+.nx-set-devices {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.nx-set-device-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-row);
+  background: var(--surface-1); font-size: 13px; color: var(--text-primary);
+}
+.nx-set-device-row[data-active="true"] {
+  background: var(--surface-2); border-color: var(--border-default);
+}
+.nx-set-device-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--border-strong);
+}
+.nx-set-device-dot[data-on="true"] { background: var(--success); }
+.nx-set-device-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.nx-set-device-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nx-set-device-title b { font-weight: 500; color: var(--text-primary); }
+.nx-set-device-main .nx-dim { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

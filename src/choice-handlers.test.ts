@@ -1,4 +1,4 @@
-// 内置选项处理器（choice-handlers.ts）：注入假的 applyEvolve / interrupt 等依赖，不真跑
+// 内置选项处理器（choice-handlers.ts）：注入假的 interrupt 等依赖，不真跑
 import { describe, expect, test } from "bun:test";
 import type { Action } from "./actions.ts";
 import type { ChoiceCtx } from "./action-choice.ts";
@@ -10,11 +10,8 @@ function rig(tasks: Task[], over: Partial<ChoiceDeps> = {}) {
   const calls: string[] = [], logs: string[] = [], notices: unknown[] = [];
   const deps: ChoiceDeps = {
     task: (id) => tasks.find((t) => t.id === id),
-    applyEvolve: async (id) => { calls.push(`apply:${id}`); return "已合并并进入发布事务"; },
     interrupt: async (id) => { calls.push(`interrupt:${id}`); },
     markSeen: async (id) => { calls.push(`seen:${id}`); return { marked: [id] }; },
-    resendWake: async (id) => { calls.push(`resend:${id}`); return { ok: true, msg: "送到了" }; },
-    restartDaemon: async () => { calls.push("restart"); return "helper 已接手"; },
     recordNotice: (n) => { notices.push(n); },
     log: (m) => { logs.push(m); },
     clock: () => "11-04 17:02",
@@ -53,7 +50,7 @@ describe("选项文案", () => {
 describe("evolve 上线门（红线 4）", () => {
   const a = act("evolve:e1", "evolve", optionsOf(EVOLVE_READY)), ev = { id: "e1", kind: "evolve" };
   test("人的入口只有 web / lark / mobile", () => { expect([...HUMAN_VIA].sort()).toEqual(["lark", "mobile", "web"]); });
-  test("api / vertical 来源一律拒绝（403），applyEvolve 不被调用；不上线也不行", async () => {
+  test("api / vertical 来源一律拒绝（403）；不上线也不行", async () => {
     const r = rig([ev]);
     for (const via of ["api", "vertical"] as const) {
       expect(await r.run(a, EVOLVE_READY.apply, via)).toMatchObject({ ok: false, status: 403 });
@@ -62,17 +59,12 @@ describe("evolve 上线门（红线 4）", () => {
     expect(r.calls).toEqual([]);
     expect(r.notices).toEqual([]);
   });
-  test("人点上线 = applyEvolve（/api/evolve/apply 同一个函数）", async () => {
+  test("人点上线：V4 显式拒绝且卡不关", async () => {
     const r = rig([ev]);
-    expect(await r.run(a, EVOLVE_READY.apply, "web")).toEqual({ ok: true, msg: "已合并并进入发布事务" });
-    expect(r.calls).toEqual(["apply:e1"]);
-  });
-  test("applyEvolve 抛错：如实回，卡不关", async () => {
-    const r = rig([ev], { applyEvolve: async () => { throw new Error("verify 状态为 fail，不能上线"); } });
-    expect(await r.run(a, EVOLVE_READY.apply)).toEqual({ ok: false, msg: "没能上线：verify 状态为 fail，不能上线", status: 409 });
+    expect(await r.run(a, EVOLVE_READY.apply, "web")).toEqual({ ok: false, msg: "没能上线：V4 已移除自演进快照上线，请在源码分支直接提交", status: 409 });
     expect(r.settled()).toBe(0);
   });
-  test("已上线过 / 不是演进任务：不调 applyEvolve", async () => {
+  test("已上线过 / 不是演进任务：显式拒绝", async () => {
     const r = rig([{ ...ev, applied: true }, { id: "x1", kind: undefined }]);
     expect(await r.run(a, EVOLVE_READY.apply)).toMatchObject({ ok: false });
     expect(await r.run(act("evolve:x1", "evolve", optionsOf(EVOLVE_READY)), EVOLVE_READY.apply)).toMatchObject({ ok: false, status: 400 });
@@ -108,12 +100,10 @@ describe("任务失败 / 卡住", () => {
     expect(m.calls).toEqual(["interrupt:w1"]);
     expect(await rig([{ id: "w1", status: "running" }], { interrupt: async () => { throw new Error("会话不在了"); } }).run(a, TASK_STUCK.interrupt)).toMatchObject({ ok: false, status: 502, msg: "没能中断：会话不在了" });
   });
-  test("常规巡检可能卡住了：重启 daemon 走 restart；重启出错 502；知道了只关卡（不当成重送）", async () => {
+  test("存量巡检健康卡：重启 daemon 显式拒绝；知道了只关卡", async () => {
     const card = act("wake:health:req:1", "dispatch", optionsOf(WAKE_HEALTH));
     const r = rig([]);
-    expect(await r.run(card, WAKE_HEALTH.restart)).toMatchObject({ ok: true });
-    expect(r.calls).toEqual(["restart"]);
-    expect(await rig([], { restartDaemon: async () => { throw new Error("helper 不在"); } }).run(card, WAKE_HEALTH.restart)).toMatchObject({ ok: false, status: 502 });
+    expect(await r.run(card, WAKE_HEALTH.restart)).toEqual({ ok: false, msg: "没能重启：请使用 launchctl kickstart 重启进程", status: 409 });
     const k = rig([]);
     expect(await k.run(card, WAKE_HEALTH.ack)).toMatchObject({ ok: true });
     expect(k.calls).toEqual([]);
@@ -133,14 +123,9 @@ describe("任务失败 / 卡住", () => {
 
 describe("结论送达兜底（wake:<对象>）", () => {
   const a = act("wake:req:mreq-1", "dispatch", optionsOf(WAKE_STUCK));
-  test("重新送一次 = resendWake；送到了 ok（卡由 chooseActionOption 关），没到原话回 409、卡留着", async () => {
+  test("重新送一次：V4 显式拒绝回 409、卡留着", async () => {
     const r = rig([]);
-    expect(await r.run(a, WAKE_STUCK.resend)).toEqual({ ok: true, msg: "送到了" });
-    expect(r.calls).toEqual(["resend:wake:req:mreq-1"]);
-    const miss = rig([], { resendWake: async () => ({ ok: false, msg: "又送了一次还是没到，卡在：结论没投影到主对话。去任务里看看。" }) });
-    expect(await miss.run(a, WAKE_STUCK.resend)).toEqual({ ok: false, msg: "又送了一次还是没到，卡在：结论没投影到主对话。去任务里看看。", status: 409 });
-    const boom = rig([], { resendWake: async () => { throw new Error("台账读不出来"); } });
-    expect(await boom.run(a, WAKE_STUCK.resend)).toMatchObject({ ok: false, status: 409, msg: "没送成：台账读不出来" });
+    expect(await r.run(a, WAKE_STUCK.resend)).toEqual({ ok: false, msg: "V4 已升级通知链路，无需手动重送", status: 409 });
   });
   test("知道了：只关卡；不认识的选项 400；两个选项都不记 notice（不是给任务 agent 的决定）；扩展开的同前缀卡不认", async () => {
     const r = rig([]);

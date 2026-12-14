@@ -44,11 +44,10 @@ cleanup(){ rm -f "$TMP_PLIST";[ -z "$BACKUP" ]||rm -f "$BACKUP"; }
 on_exit(){ rc=$?;trap - EXIT ERR;if [ "$rc" -ne 0 ]&&[ "$TRANSACTION" = 1 ]&&[ "$COMMITTED" = 0 ];then echo "Daemon install failed; restoring previous launchd definition" >&2;restore_previous||{ cleanup;echo "❌ previous daemon restore failed" >&2;exit 70;};fi;cleanup;exit "$rc"; }
 trap on_exit EXIT;trap 'exit $?' ERR;trap 'exit 130' INT;trap 'exit 143' TERM
 
-# Enforce session runner configuration and Runner health when sessionRunnerMode=runner.
-SESSION_MODE="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";import{parseSessionMigrationMode,validateSessionRunnerTaskIds}from"./src/kernel/sessions/contracts.ts";const m=parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode);if(m==="runner")validateSessionRunnerTaskIds(cfg.architecture?.sessionRunnerTaskIds);console.log(m)')"
+# Enforce Runner health before installing daemon.
 REQUIRED_PROVIDERS="$(cd "$ROOT"&&OWNWARD_CONFIG_ROOT="$CONFIG_ROOT" "$BUN" -e 'import{cfg}from"./src/util.ts";console.log(Object.entries(cfg.providers??{}).filter(([,v])=>v?.enabled!==false).map(([id])=>id==="claude-code"?"claude":id).filter(id=>id==="claude"||id==="codex").join(" "))')"
 runner_status(){ local args=();for provider in $REQUIRED_PROVIDERS;do args+=(--required-provider "$provider");done;(cd "$ROOT"&&OWNWARD_DATA_ROOT="$DATA_ROOT" "$BUN" src/runner/health.ts --expected-build "$RUNNER_BUILD_IDENTITY" ${args[@]+"${args[@]}"}); }
-if [ "$SESSION_MODE" = runner ];then STATUS="$(runner_status)";fi
+STATUS="$(runner_status)"
 
 cp "$ROOT/launchd/ownward.plist.template" "$TMP_PLIST"
 sed -e "s|__LABEL__|$LABEL|g" -e "s|__ROOT__|$ROOT|g" -e "s|__DATA_ROOT__|$DATA_ROOT|g" -e "s|__SOURCE_ROOT__|$SOURCE_ROOT|g" -e "s|__CONFIG_ROOT__|$CONFIG_ROOT|g" -e "s|__BUILD_IDENTITY__|$BUILD_IDENTITY|g" -e "s|__HOME__|$HOME|g" -e "s|__BUN__|$BUN|g" -e "s|__PATH__|$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin|g" "$TMP_PLIST" > "$TMP_PLIST.rendered"

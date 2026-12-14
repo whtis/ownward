@@ -1,5 +1,5 @@
 // GitHub 通知轮询。采集只发布标准 ConnectorEvent；去重/checkpoint 由 Kernel 持久化。
-import { cfg, log, run } from "../util.ts";
+import { run } from "../util.ts";
 import type { ConnectorContext, ConnectorEvent } from "../kernel/connectors/contracts.ts";
 import { githubNotificationCommands, parseGithubNotifications } from "../github-notifications.ts";
 import { randomUUID } from "crypto";
@@ -12,10 +12,6 @@ function digest(value: unknown): string {
 
 function htmlUrl(apiUrl?: string): string | undefined {
   return apiUrl?.replace("api.github.com/repos/", "github.com/").replace("/pulls/", "/pull/");
-}
-
-export function startGithub() {
-  void import("../connectors.ts").then((m)=>m.startConnectors()).catch((e)=>log(`github connector start: ${e instanceof Error?e.name:"unknown"}`));
 }
 
 export async function collectGithub(ctx: ConnectorContext, execute = run): Promise<void> {

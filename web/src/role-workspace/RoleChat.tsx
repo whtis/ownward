@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
+import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
 import { mutationId, postResult } from "../api.ts";
 import { t } from "../i18n.ts";
 import { lazyPage } from "../lazy.tsx";
+import { caps, modelDisplayName, refreshCatalog, resolveDraftEngineDefault } from "../new/catalog.ts";
 import { addUploads, clearUploads, isImageFile, kb, removeUpload, uploadsFor } from "../new/uploads.ts";
 import type { RolePage as RolePageType } from "../roles/RolePage.tsx";
 import { roleUsable } from "../roles/model.ts";
 import { roleById } from "../roles/store.ts";
 import { closeRoleHistory, navigate, route } from "../router.ts";
+import { daemonState } from "../state.ts";
+import { boostSessionPoll } from "../work/session-optimistic.ts";
 import { toast } from "../state/toast.ts";
 import { refreshWork, workItems } from "../state/work.ts";
 import { RoleObservations } from "../observe/ObserveSidebar.tsx";
@@ -43,7 +48,10 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
   const [drag, setDrag] = useState(false);
   const [sendMode, setSendMode] = useState<"continue" | "new">("continue");
   const [sending, setSending] = useState(false);
+  const [engineOverride, setEngineOverride] = useState<EngineTuple | null>(null);
+  const [engineOpen, setEngineOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const engineChipRef = useRef<HTMLButtonElement>(null);
   const up = useMemo(() => uploadsFor(`role-quick:${roleId}`), [roleId]);
   const openSession = onOpen ?? ((id: string) => navigate({ item: id, drawer: null, turn: null }));
   const onEntry = (signal: AbortSignal) => !signal.aborted && route.value.tab === (onOpen ? "roles" : "work") && route.value.item === itemId;
@@ -56,6 +64,8 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
     setQuickImages([]);
     setDrag(false);
     setSendMode("continue");
+    setEngineOverride(null);
+    setEngineOpen(false);
     moreReq.current?.abort();
     setExtra(null);
     setLoadingMore(false);
@@ -121,6 +131,29 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
       ? { id: latestV4Row.id, title: (board.find((c) => c.id === latestV4Row.id && c.kind === "task") ? headlineOf(board.find((c) => c.id === latestV4Row.id && c.kind === "task")!) : "") || latestV4Row.title || latestV4Row.id }
       : null;
   const effMode = continuable && sendMode === "continue" ? "continue" : "new";
+  useEffect(() => {
+    if (canCreate) void refreshCatalog();
+  }, [canCreate]);
+  useEffect(() => {
+    if (effMode !== "new" || tab !== "sessions") setEngineOpen(false);
+  }, [effMode, tab]);
+  const ds = daemonState.value;
+  const defaultEngine = resolveDraftEngineDefault(
+    {
+      activeEngine: ds?.activeEngine,
+      role,
+      dispatchDefaults: ds?.dispatchDefaults as { provider?: string; codex?: boolean; model?: string; effort?: string } | undefined,
+    },
+    caps.value,
+  );
+  const effectiveEngine = engineOverride ?? defaultEngine;
+  const engineLabel = effectiveEngine.provider
+    ? [
+        ENGINE_SHORT[effectiveEngine.provider] || effectiveEngine.provider,
+        effectiveEngine.model ? modelDisplayName(caps.value, effectiveEngine.provider, effectiveEngine.model) : "",
+        effectiveEngine.effort,
+      ].filter(Boolean).join(" · ")
+    : (effectiveEngine.model || t("默认引擎"));
   const quickFiles = up.files.value;
   const quickUploading = up.uploading.value;
   const hasQuickPayload = Boolean(quickText.trim() || quickImages.length || quickFiles.length);
@@ -172,13 +205,15 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
         setQuickImages([]);
         if (uploadScope) clearUploads(upTarget);
         toast(t("已发送到当前会话"));
-        await refreshWork();
+        boostSessionPoll(continuable.id);
+        void refreshWork();
         openSession(continuable.id);
         return;
       }
       const r = await postResult<{ taskId?: string; msg?: string }>("/api/assistant/dispatch-role", {
         roleId,
         text,
+        ...(engineOverride ? { engine: engineOverride } : {}),
         ...(wireImages.length ? { images: wireImages } : {}),
         ...(uploadScope ? { uploadScope } : {}),
       });
@@ -188,9 +223,12 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
       }
       setQuickText("");
       setQuickImages([]);
+      setEngineOverride(null);
+      setEngineOpen(false);
       if (uploadScope) clearUploads(upTarget);
       toast(t(r.msg || "已派出"));
-      await refreshWork();
+      if (r.taskId) boostSessionPoll(r.taskId);
+      void refreshWork();
       if (r.taskId) openSession(r.taskId);
     } finally {
       setSending(false);
@@ -301,17 +339,7 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
                   {quickUploading > 0 && <span class="nx-chip nx-dim">{t("正在上传 {0} 个文件…", quickUploading)}</span>}
                 </div>
               )}
-              <div class="nx-rc-quick-row">
-                {continuable && (
-                  <div class="nx-rc-mode" role="group" aria-label={t("发送方式")}>
-                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "continue" ? "true" : undefined} title={continuable.title} onClick={() => setSendMode("continue")}>{t("续聊")}</button>
-                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "new" ? "true" : undefined} onClick={() => setSendMode("new")}>{t("新派")}</button>
-                  </div>
-                )}
-                <input ref={fileRef} type="file" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addQuickFiles([...(inp.files || [])]); inp.value = ""; }} />
-                <button type="button" class="nx-btn sm ghost nx-attach" disabled={sending} title={t("添加图片或文件（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
-                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
-                </button>
+              <div class="nx-rc-quick-input-row">
                 <input
                   type="text"
                   class="nx-rc-quick-in"
@@ -329,6 +357,52 @@ export function RoleChat({ itemId, initial, name, onOpen }: {
                     void addQuickFiles(pasted);
                   }}
                 />
+              </div>
+              <div class="nx-rc-quick-bar">
+                {continuable && (
+                  <div class="nx-rc-mode" role="group" aria-label={t("发送方式")}>
+                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "continue" ? "true" : undefined} title={continuable.title} onClick={() => setSendMode("continue")}>{t("续聊")}</button>
+                    <button type="button" class="nx-rc-mode-btn" data-on={effMode === "new" ? "true" : undefined} onClick={() => setSendMode("new")}>{t("新派")}</button>
+                  </div>
+                )}
+                <input ref={fileRef} type="file" multiple hidden aria-hidden="true" tabIndex={-1} onChange={(e) => { const inp = e.currentTarget; void addQuickFiles([...(inp.files || [])]); inp.value = ""; }} />
+                <button type="button" class="nx-btn sm ghost nx-attach" disabled={sending} title={t("添加图片或文件（也可以粘贴或拖进来）")} aria-label={t("附件")} onClick={() => fileRef.current?.click()}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13.5 6.5 8 12a2 2 0 0 0 3 3l6-6a4 4 0 0 0-6-6L5 9a6 6 0 0 0 8.5 8.5" /></svg>
+                </button>
+                {effMode === "new" && (
+                  <span class="nx-pop-anchor">
+                    <button
+                      ref={engineChipRef}
+                      type="button"
+                      class="nx-chip nx-eng-chip nx-etp-trigger"
+                      data-act="role-engine-picker"
+                      data-override={engineOverride ? "true" : undefined}
+                      disabled={sending}
+                      aria-expanded={engineOpen ? "true" : "false"}
+                      title={t("选择本次发送的模型与思考深度")}
+                      onClick={() => setEngineOpen((v) => !v)}
+                    >
+                      <span>{engineLabel}</span>
+                      <span class="nx-eng-chev" aria-hidden="true">▾</span>
+                    </button>
+                    {engineOpen && (
+                      <EngineTuplePicker
+                        mode="draft"
+                        portal
+                        anchor={engineChipRef.current}
+                        ariaLabel={t("本次发送的引擎")}
+                        value={effectiveEngine}
+                        saving={sending}
+                        onClose={() => setEngineOpen(false)}
+                        onApply={(next, opts) => {
+                          setEngineOverride(next.provider ? next : null);
+                          if (!opts?.keepOpen) setEngineOpen(false);
+                        }}
+                      />
+                    )}
+                  </span>
+                )}
+                <span class="nx-spacer" />
                 <button type="submit" class={hasQuickPayload && !sending && quickUploading === 0 ? "nx-btn sm primary nx-rc-send-btn" : "nx-btn sm nx-rc-send-btn"} disabled={sending || quickUploading > 0 || !hasQuickPayload}>
                   {sending ? t("发送中…") : t(effMode === "continue" ? "续聊发送" : "新派任务")}
                 </button>

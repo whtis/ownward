@@ -5,6 +5,7 @@
 .nx-collaboration-summary[data-attention="true"] { color: var(--attention-ink); font-weight: 500; }
 .nx-collaboration-details > summary .nx-collaboration-expand { margin-left: auto; color: var(--accent); }
 .nx-collaboration-strip { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 9px; }
+.nx-collaboration-origin > .nx-collaboration-strip { padding: 8px 12px; }
 .nx-collaboration-chip {
   display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0;
   padding: 4px 9px; border: 1px solid var(--border-subtle); border-radius: var(--radius-control);

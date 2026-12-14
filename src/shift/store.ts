@@ -17,30 +17,33 @@ export function newShiftId(): string {
 export function loadShifts(root = DATA): ShiftJob[] {
   const f = shiftsFile(root);
   if (!existsSync(f)) return [];
+  let raw: Partial<ShiftStoreFile>;
   try {
-    const raw = JSON.parse(readFileSync(f, "utf8")) as Partial<ShiftStoreFile>;
-    if (!raw || !Array.isArray(raw.jobs)) return [];
-    return raw.jobs.filter((j): j is ShiftJob =>
-      !!j && typeof j === "object" && typeof j.id === "string" && typeof j.name === "string" && !!j.schedule
-    ).map((j) => ({
-      ...j,
-      recentRuns: Array.isArray(j.recentRuns) ? j.recentRuns.slice(-MAX_RECENT_RUNS) : [],
-      state: {
-        nextRunAtMs: j.state?.nextRunAtMs ?? null,
-        runningAtMs: j.state?.runningAtMs ?? null,
-        runningTaskId: j.state?.runningTaskId ?? null,
-        runningMutationId: j.state?.runningMutationId ?? null,
-        runningScheduledFor: j.state?.runningScheduledFor ?? null,
-        persistentTaskId: j.state?.persistentTaskId ?? null,
-        lastRunAtMs: j.state?.lastRunAtMs ?? null,
-        ...(j.state?.lastStatus ? { lastStatus: j.state.lastStatus } : {}),
-        ...(j.state?.lastError ? { lastError: j.state.lastError } : {}),
-        consecutiveErrors: Number(j.state?.consecutiveErrors) || 0,
-      },
-    }));
-  } catch {
-    return [];
+    raw = JSON.parse(readFileSync(f, "utf8")) as Partial<ShiftStoreFile>;
+  } catch (e) {
+    throw new Error(`shifts.json 损坏 (${f}): ${e instanceof Error ? e.message : String(e)}`);
   }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.jobs)) {
+    throw new Error(`shifts.json 结构非法 (${f}): 缺少 jobs 数组`);
+  }
+  return raw.jobs.filter((j): j is ShiftJob =>
+    !!j && typeof j === "object" && typeof j.id === "string" && typeof j.name === "string" && !!j.schedule
+  ).map((j) => ({
+    ...j,
+    recentRuns: Array.isArray(j.recentRuns) ? j.recentRuns.slice(-MAX_RECENT_RUNS) : [],
+    state: {
+      nextRunAtMs: j.state?.nextRunAtMs ?? null,
+      runningAtMs: j.state?.runningAtMs ?? null,
+      runningTaskId: j.state?.runningTaskId ?? null,
+      runningMutationId: j.state?.runningMutationId ?? null,
+      runningScheduledFor: j.state?.runningScheduledFor ?? null,
+      persistentTaskId: j.state?.persistentTaskId ?? null,
+      lastRunAtMs: j.state?.lastRunAtMs ?? null,
+      ...(j.state?.lastStatus ? { lastStatus: j.state.lastStatus } : {}),
+      ...(j.state?.lastError ? { lastError: j.state.lastError } : {}),
+      consecutiveErrors: Number(j.state?.consecutiveErrors) || 0,
+    },
+  }));
 }
 
 export function saveShifts(jobs: ShiftJob[], root = DATA): void {

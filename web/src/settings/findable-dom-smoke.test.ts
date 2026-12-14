@@ -2,44 +2,27 @@
 // 导航顶上的搜索框搜「评审」能把 /pipeline/coding/skip 找出来、就地勾选进草稿；搜不到给空态，Esc 清空回到原分节。
 // 2026-11-09 重排后：组头点了带 field= 跳过去定位第一个命中；分节自己画控件的（审批策略）给定位链接。
 // schema 用 config.default.json 现场生成（同 daemon 的 GET /api/settings/schema），不连生产端口。装法照同目录 dom-smoke.test.ts。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
 import { buildSettingsSchema } from "../../../src/config/schema.ts";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=dispatch" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement", "Image"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
 const CONF = await Bun.file(new URL("../../../config.default.json", import.meta.url)).json();
 const SCHEMA = buildSettingsSchema(CONF);
-const reply = (url: string): unknown => {
-  if (url === "/api/settings/schema") return SCHEMA;
-  if (url === "/api/settings/effective") return { schemaVersion: 2, sourceDigest: "d", effective: CONF, override: {}, provenance: {} };
-  if (url === "/api/settings/operations/current") return { operation: null };
-  if (url === "/api/settings/validate") return { valid: true, issues: [], normalizedPatches: [] };
-  return { ok: true };
-};
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string) => new Response(JSON.stringify(reply(String(url).split("?")[0]!)), { status: 200 });
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 可能是上一个文件加载的：按这个文件的 location 重来一遍
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount, until, sleep, inputValue } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=settings&item=dispatch",
+  routes: {
+    "/api/settings/schema": SCHEMA,
+    "/api/settings/effective": { schemaVersion: 2, sourceDigest: "d", effective: CONF, override: {}, provenance: {} },
+    "/api/settings/operations/current": { operation: null },
+    "/api/settings/validate": { valid: true, issues: [], normalizedPatches: [] },
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
-const until = async (pred: () => unknown) => { for (let i = 0; i < 150 && !pred(); i++) await act(async () => { await sleep(20); }); expect(!!pred()).toBe(true); };
-const mount = async (node: unknown) => { const root = document.createElement("div"); document.body.appendChild(root); await act(() => render(node, root)); return root; };
 const field = (root: Element, ptr: string) => [...root.querySelectorAll(".nx-set-field")].find((x) => x.querySelector(".nx-set-ptr")?.textContent === ptr) as HTMLElement | undefined;
 const search = async (root: Element, v: string) => {
   const i = root.querySelector(".nx-set-search-in") as HTMLInputElement;
-  await act(async () => { i.value = v; i.dispatchEvent(new Event("input", { bubbles: true })); await sleep(10); });
+  await inputValue(i, v, "input", 10);
   return i;
 };
 

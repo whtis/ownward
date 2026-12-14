@@ -4,8 +4,8 @@
 // - 纯浏览器访问：检测 SSE daemonState.build 变化（服务端刚升级）时提供极简「刷新加载新版界面」胶囊。
 // - 严守 web/DESIGN.md：不使用 --attention 琥珀暖色、不使用危险红、不脉冲、无渐变。
 import { useEffect, useRef, useState } from "preact/hooks";
-import { safeUrl } from "./conversation/md.ts";
-import { desktopBridge, type DesktopBridgeGlobal } from "./desktop-bridge.ts";
+import { mdHtml, safeUrl } from "./conversation/md.ts";
+import { desktopBridge } from "./desktop-bridge.ts";
 import { t } from "./i18n.ts";
 import { daemonState } from "./state.ts";
 import { toast } from "./state/toast.ts";
@@ -228,7 +228,7 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
   };
 
   const sizeLabel = formatSizeMB(rel.updateSizeBytes);
-  const notesPreview = (rel.notes || "").split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 4).join("\n");
+  const notesPreview = (rel.notes || "").trim();
 
   return (
     <div class="nx-upd-wrap" ref={wrapRef} data-slim={slim ? "true" : undefined}>
@@ -290,7 +290,9 @@ export function UpdatePill({ slim = false }: { slim?: boolean }) {
             </span>
           </div>
 
-          {notesPreview && <p class="nx-upd-pop-notes">{notesPreview}</p>}
+          {notesPreview && (
+            <div class="nx-upd-pop-notes nx-md" dangerouslySetInnerHTML={{ __html: mdHtml(notesPreview) }} />
+          )}
 
           <div class="nx-upd-pop-link">
             <a href={safeUrl(rel.releaseUrl || RELEASES_URL) || RELEASES_URL} target="_blank" rel="noopener noreferrer">

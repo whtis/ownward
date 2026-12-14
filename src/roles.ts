@@ -186,13 +186,6 @@ function insideRoles(p: string, scope: Scope): boolean {
   return isStrictlyWithin(rolesDir(scope, vault.root), p);
 }
 
-function readCap(file: string, cap: number): string {
-  try {
-    const t = readFileSync(file, "utf8").trim();
-    return t.length > cap ? t.slice(0, cap) + "\n…(截断)" : t;
-  } catch { return ""; }
-}
-
 /** 角色自己的三份 markdown：先剥 frontmatter 再截断，避免 YAML 头白吃正文预算；只有标题和引导语的种子文件不算有内容 */
 function readRoleDoc(file: string, cap: number): { text: string; truncated: boolean } {
   let raw = "";

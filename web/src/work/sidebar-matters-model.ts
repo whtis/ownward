@@ -6,7 +6,7 @@
 // - 当前选中事项保底可见：深链 / ⌘K / 今日页跳进折叠组或分页之后时，精准定位所在组并确保激活行可见。
 import type { DecisionView, DevRecentItem } from "../types.ts";
 import type { SidebarKindFilter, SidebarScope } from "../state/work.ts";
-import { bucketOf, headlineOf, mergeAll, NO_PROJECT, projectOf, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
+import { bucketOf, headlineOf, mergeAll, projectOf, roleColor, type Bucket, type GroupMode, type WorkItemX } from "./list-model.ts";
 import type { PinnedView } from "./task-types.ts";
 import { compareNeedsYou, delegatedOnlyParentIds, effectiveBucket, resolvePinnedItems } from "./triage-model.ts";
 
@@ -227,15 +227,6 @@ export function isPlainUnreadItem(
 ): boolean {
   const sig = sidebarRowSignal(it, delegatedParents, undefined, { hasVisibleChildren: rootsWithKids?.has(it.id) === true });
   return sig.kind === "unread" && (!it.automated || it.manualUnread === true);
-}
-
-/** 是否属于「未读或待处理」需关注项（兼容辅助函数） */
-export function isUnreadOrActionItem(
-  it: WorkItemX,
-  delegatedParents?: ReadonlySet<string>,
-  rootsWithKids?: ReadonlySet<string>,
-): boolean {
-  return isPendingAttentionItem(it, delegatedParents, rootsWithKids) || isPlainUnreadItem(it, delegatedParents, rootsWithKids);
 }
 
 /** 提取可安全纳入一键「全部已读」的普通未读事项 id（严格排除待处理/失败/进行中/PR/后台成功例行） */
@@ -662,6 +653,7 @@ export function buildProjectSidebarGroups(
   }
 
   const groups: { group: SidebarMatterGroup; latestAt: number }[] = [];
+  const needsAttention = (it: WorkItemX) => isPendingAttentionItem(it, delegatedParents);
   for (const [name, list] of byGroup) {
     if (!list.length) continue;
     for (const it of list) claimed.add(it.id);
@@ -695,7 +687,7 @@ export function buildProjectSidebarGroups(
         collapsible: true,
         defaultOpen: Boolean(opts.expandProjects),
         color: roleColor(undefined, name),
-        attentionCount: list.filter((it) => eff(it) === "needs-you").length + childList.filter((c) => eff(c) === "needs-you").length,
+        attentionCount: list.filter(needsAttention).length + childList.filter(needsAttention).length,
         runningCount: list.filter((it) => eff(it) === "running").length + childList.filter((c) => eff(c) === "running").length,
         items: list,
         ...(childrenByRoot ? { childrenByRoot } : {}),
@@ -716,6 +708,34 @@ export function buildSidebarGroups(
   return mode === "project"
     ? buildProjectSidebarGroups(pool, selectedId, { ...opts, expandProjects: opts.expandProjects ?? opts.expandAll })
     : buildStatusSidebarGroups(pool, selectedId, { ...opts, expandDone: opts.expandDone ?? opts.expandAll });
+}
+
+/** 只有真实项目组可以隐藏。保留当前会话和待处理入口，避免深链选中行或审批跟着消失。 */
+export function canDismissProject(g: SidebarMatterGroup, selected: SidebarMatterGroup | null): boolean {
+  return g.kind === "project" && g !== selected && !g.attentionCount
+    && g.items.every((it) => it.kind !== "ask" && !!it.who?.project);
+}
+
+/** 先分完组再隐藏，置顶始终独立。项目有新活动（包括被置顶、家族合并或挂在父行下的任务）就自动回来。 */
+export function hiddenProjects(
+  pool: readonly WorkItemX[],
+  groups: readonly SidebarMatterGroup[],
+  selected: SidebarMatterGroup | null,
+  dismissed: Readonly<Record<string, number>>,
+): Set<string> {
+  const hidden = new Set<string>();
+  for (const g of groups) {
+    const at = dismissed[g.label];
+    if (!Number.isFinite(at) || !(at > 0) || !canDismissProject(g, selected)) continue;
+    // 跨项目协作的子任务挂在父组，不能只按它自己的项目名找更新。
+    if (Object.values(g.childrenByRoot ?? {}).some((children) => children.some((c) => c.lastAt > at))) continue;
+    hidden.add(g.label);
+  }
+  if (hidden.size) for (const it of pool) {
+    const project = it.who?.project;
+    if (project && hidden.has(project) && it.lastAt > dismissed[project]!) hidden.delete(project);
+  }
+  return hidden;
 }
 
 /** 查找某个事项（或挂载在其父事项下的协作子任务）所在的二级分组（供深链 / ⌘K 跳转时自动展开折叠组） */

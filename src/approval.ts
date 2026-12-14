@@ -307,10 +307,6 @@ export function rememberRules(choice: RememberChoice, sessionId: string | undefi
   for (const k of keys) { const r = rememberRule(choice, sessionId, k.kind, k.pattern, rulesFile, from); if (k.pattern === primary.pattern && k.kind === primary.kind) out = r; }
   return out ?? rememberRule(choice, sessionId, primary.kind, primary.pattern, rulesFile, from);
 }
-/** 旧入口：按 scope 记永久规则（= rememberRule 的 session / global） */
-export function addRule(args: { scope: RuleScope; sessionId?: string; kind: RuleKind; pattern: string }): ApprovalRule {
-  return rememberRule(args.scope, args.sessionId, args.kind, args.pattern);
-}
 
 /** 列出全部规则（新→旧） */
 export function listRules(): ApprovalRule[] {

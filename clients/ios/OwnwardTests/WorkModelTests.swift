@@ -195,16 +195,6 @@ struct WorkModelTests {
         ]
         let hits = v4WorkSections([thread], recent: recent, source: .hand, query: "登录").flatMap { $0.items + $0.seen }.map(\.id)
         #expect(hits == ["s1#2", "older-human"])
-
-        var r1Old = item("a1", "done", title: "[定时] 每日记忆整理", lastAt: 1000, automated: true)
-        r1Old.who.roleId = "mem-work"
-        var r1New = item("a2", "done", title: "[定时] 每日记忆整理", lastAt: 2000, automated: true)
-        r1New.who.roleId = "mem-work"
-        var r2 = item("a3", "done", title: "[定时] 每日记忆整理", lastAt: 1500, automated: true)
-        r2.who.roleId = "mem-priv"
-        let blocked = item("a4", "needs-you", title: "[定时] 异常告警", lastAt: 3000, automated: true)
-        let reports = routineReports([r1Old, r1New, r2, blocked])
-        #expect(reports.map { "\($0.item.id):\($0.count)" } == ["a2:2", "a3:1"])
     }
 
     @Test func V4合一事项页协作子任务挂载与详情条摘要_共享表() throws {

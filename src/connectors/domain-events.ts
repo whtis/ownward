@@ -9,9 +9,8 @@ import {
   renameSync,
   statSync,
   unlinkSync,
-  writeFileSync,
 } from "fs";
-import { fsyncSync } from "../fs-durable.ts";
+import { fsyncSync, writeFileAtomic } from "../fs-durable.ts";
 import { createHash } from "crypto";
 import { dirname, join } from "path";
 import { listActions, openAction, resolveAction } from "../actions.ts";
@@ -86,24 +85,10 @@ function inboxPath(root: string, id: string) {
   return join(root, "connectors", "domain-inbox", `${hash(id)}.json`);
 }
 function atomic(path: string, value: unknown, deps: ProjectDeps = {}) {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  writeFileSync(temp, JSON.stringify(value) + "\n");
-  const fd = openSync(temp, "r");
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(temp, path);
-  const dir = dirname(path),
-    dfd = openSync(dir, "r");
-  try {
-    fsyncSync(dfd);
-    deps.onDirectoryFsync?.(dir);
-  } finally {
-    closeSync(dfd);
-  }
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true });
+  writeFileAtomic(path, JSON.stringify(value) + "\n");
+  deps.onDirectoryFsync?.(dir);
 }
 function loadRow(root: string, id: string): Row | undefined {
   try {

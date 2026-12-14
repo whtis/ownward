@@ -4,6 +4,8 @@
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { expandPluginMacros, isReadOnlyMcpTool, sanitizeMcpInputSchema, type ToolAccessPolicy } from "./schema-sanitize.ts";
+import { killProcessTree } from "../process-tree.ts";
+import { resolveSpawnCommand } from "../spawn-command.ts";
 import { log } from "../util.ts";
 
 export interface StdioMcpServerSpec {
@@ -124,7 +126,7 @@ export class StdioMcpClient {
     }
     this.pending.clear();
     if (p) {
-      try { p.kill(); } catch {}
+      void killProcessTree(p);
     }
   }
 
@@ -135,12 +137,13 @@ export class StdioMcpClient {
       return;
     }
     this.stderrTail = "";
-    const child = Bun.spawn([this.spec.command, ...this.spec.args], {
+    const spawnEnv = { ...process.env, ...this.spec.env, NO_COLOR: "1" };
+    const child = Bun.spawn(resolveSpawnCommand([this.spec.command, ...this.spec.args], { env: spawnEnv }), {
       cwd: this.spec.cwd,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, ...this.spec.env, NO_COLOR: "1" },
+      env: spawnEnv,
     });
     this.proc = child;
 

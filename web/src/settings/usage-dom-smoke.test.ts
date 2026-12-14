@@ -1,17 +1,9 @@
 // 设置 → 用量冒烟（happy-dom）：固定 fixture 渲染 UsageSection，断言指标牌 / 图例 / 两张图 / 表格 / 覆盖率提示 / 跳任务的链接，
 // 以及 404（统计接口还没就绪 + 重试）、读失败、全 0 三种状态都有话（规则 9）。装法照同目录 gaps-dom-smoke.test.ts。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { jsonRes, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=settings&item=usage" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLInputElement", "HTMLSelectElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-const calls: string[] = [];
 let reply: (url: string) => { status: number; body: unknown };
-let h: any, render: any, act: any;
-
 const Z = { cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: null };
 const day = (d: string, i: number, o: number, turns: number, costUsd: number | null = null) => ({ day: d, turns, inputTokens: i, cacheReadTokens: Math.round(i * 0.8), cacheCreateTokens: Math.round(i * 0.05), outputTokens: o, costUsd, tasks: 1, sessions: 2 });
 const STATS = {
@@ -34,38 +26,29 @@ const STATS = {
 };
 const EMPTY = { ...STATS, totals: { turns: 0, inputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0, outputTokens: 0, costUsd: null, sessions: 0, tasks: 0, consults: 0, dispatches: 0 },
   byDay: STATS.byDay.map((d) => ({ ...d, inputTokens: 0, outputTokens: 0, turns: 0, cacheReadTokens: 0, cacheCreateTokens: 0, costUsd: null, tasks: 0, sessions: 0 })), byRole: [], byModel: [], byKind: [], topSessions: [], coverage: { turns: 0, turnsWithModel: 0, turnsWithCost: 0, firstDetailedAt: null } };
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string) => {
-    calls.push(String(url));
-    const r = reply(String(url));
-    return new Response(typeof r.body === "string" ? r.body : JSON.stringify(r.body), { status: r.status });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../router.ts")).resetRouteForTests();
+const { h, render, act, mount: mountNode, settle, click: rawClick, sleep, calls } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=settings&item=usage",
+  fetch: ({ url }) => {
+    const r = reply(url);
+    return typeof r.body === "string" ? new Response(r.body, { status: r.status }) : jsonRes(r.body, r.status);
+  },
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 async function mount() {
   const { UsageSection } = await import("./UsageSection.tsx");
-  const root = document.createElement("div"); document.body.appendChild(root);
-  await act(async () => { render(h(UsageSection, {}), root); await sleep(20); });
-  await settle();   // 取数在 effect 里发：act 收尾才跑 effect，回包要再等一拍
+  const root = await mountNode(h(UsageSection, {}));
+  await settle();
   return root;
 }
-const settle = () => act(async () => { await sleep(30); });
-const click = async (el: Element | null | undefined) => { expect(el).toBeTruthy(); await act(async () => { (el as HTMLElement).click(); await sleep(20); }); await settle(); };
+const click = async (el: Element | null | undefined) => { await rawClick(el, 20); await settle(1, 30); };
 const text = (el: Element | null | undefined) => (el?.textContent || "").replace(/\s+/g, " ").trim();
 
 test("有数据：指标牌、图例、每天柱、按角色条、两张小表、会话表、覆盖率提示都在；7 / 30 天切换重新取数", async () => {
   reply = () => ({ status: 200, body: STATS });
   calls.length = 0;
   const root = await mount();
-  expect(calls).toEqual(["/api/stats?days=7"]);
+  expect(calls.map((c) => c.url)).toEqual(["/api/stats?days=7"]);
   // 控件行：7 天按下、范围、更新于
   const wins = [...root.querySelectorAll(".nx-use-win-b")];
   expect(wins.map((b) => [text(b), b.getAttribute("aria-pressed")])).toEqual([["7 天", "true"], ["30 天", "false"]]);
@@ -122,7 +105,7 @@ test("有数据：指标牌、图例、每天柱、按角色条、两张小表�
   expect([route.value.tab, route.value.item]).toEqual(["work", "20261104-ab12"]);
   // 切 30 天：重新取数
   await click(wins[1]);
-  expect(calls[calls.length - 1]).toBe("/api/stats?days=30");
+  expect(calls.at(-1)?.url).toBe("/api/stats?days=30");
   expect(root.querySelector(".nx-use-win-b[data-on]")?.textContent).toBe("30 天");
   render(null, root);
 });

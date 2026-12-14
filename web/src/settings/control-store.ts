@@ -1,10 +1,11 @@
 // 控制面的状态与请求（旧 web/settings.js loadSettings / validateDraft / applySettings / pollSettingsOperation 的移植）。
 // 草稿只在本页内存里：切分节不丢，离开设置页（组件卸载）也不丢，整页刷新才丢——和旧 web 一样，beforeunload 时有草稿就拦一下。
 import { computed, signal } from "@preact/signals";
+import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
 import { capOf, caps, knownDefaultEffort, providerEfforts, refreshCatalog } from "../new/catalog.ts";
-import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withValue, type Draft, type Field } from "./control-model.ts";
-import { randomKey, rawGet, rawPost } from "./net.ts";
+import { flattenSchema, footerState, isFrozen, isTerminal, patchesOf, valueAt, withRemove, withValue, type Draft, type Field } from "./control-model.ts";
+import { rawGet, rawPost } from "./net.ts";
 import type { SettingsOperation, SettingsSchema, SettingsSnapshot, SettingsValidation } from "./types.ts";
 
 export type Validation = (SettingsValidation & { state?: "validating"; stale?: boolean }) | null;
@@ -60,22 +61,74 @@ async function validateNow() {
   validation.value = r.ok ? r.body : { valid: false, stale: r.status === 409, issues: (r.body as any)?.issues || [{ path: "", message: r.message }] };
 }
 
-/** 改一个字段。派发默认引擎变了，模型 / 深度跟着回到那家的默认（旧 settingChanged 的联动：2026-09-05「codex + opus」） */
+function cascadeProviderTuple(
+  d: Draft,
+  prefix: "/activeEngine" | "/dispatch/defaults",
+  providerValue: unknown,
+): Draft {
+  const p = String(providerValue || "");
+  const cap = capOf(caps.value, p || "claude");
+  const model = p ? (cap.cliDefault?.model || cap.defaultModel || "") : "";
+  let next = withValue(d, `${prefix}/model`, model, snap.value);
+  next = withValue(next, `${prefix}/effort`, p ? knownDefaultEffort(caps.value, p, model) : "", snap.value);
+  return next;
+}
+
+function cascadeModelEffort(d: Draft, prefix: "/activeEngine" | "/dispatch/defaults", modelValue: unknown): Draft {
+  const p = String(shown(`${prefix}/provider`, d) || "");
+  const nextModel = String(modelValue || "");
+  const curEffort = String(shown(`${prefix}/effort`, d) || "");
+  const allowed = p ? providerEfforts(caps.value, p, nextModel) : [];
+  const nextEffort = p ? (curEffort && allowed.includes(curEffort) ? curEffort : knownDefaultEffort(caps.value, p, nextModel)) : "";
+  return withValue(d, `${prefix}/effort`, nextEffort, snap.value);
+}
+
+/** 改一个字段。引擎变了，关联模型 / 深度同步收敛，避免出现跨引擎串配（如 codex + opus 或切换后台引擎后残留 haiku） */
 export function setField(pointer: string, value: unknown) {
+  const prevLlmEngine = pointer === "/llm/engine" ? String(shown("/llm/engine", draft.value) || "claude") : "";
   let d = withValue(draft.value, pointer, value, snap.value);
   if (pointer === "/dispatch/defaults/provider") {
-    const p = String(value || "");
-    const cap = capOf(caps.value, p || "claude");
-    const model = p ? (cap.cliDefault?.model || cap.defaultModel || "") : "";
-    d = withValue(d, "/dispatch/defaults/model", model, snap.value);
-    d = withValue(d, "/dispatch/defaults/effort", p ? knownDefaultEffort(caps.value, p, model) : "", snap.value);
+    d = cascadeProviderTuple(d, "/dispatch/defaults", value);
   } else if (pointer === "/dispatch/defaults/model") {
-    const p = String(shown("/dispatch/defaults/provider", d) || "");
-    const nextModel = String(value || "");
-    const curEffort = String(shown("/dispatch/defaults/effort", d) || "");
-    const allowed = p ? providerEfforts(caps.value, p, nextModel) : [];
-    const nextEffort = p ? (curEffort && allowed.includes(curEffort) ? curEffort : knownDefaultEffort(caps.value, p, nextModel)) : "";
-    d = withValue(d, "/dispatch/defaults/effort", nextEffort, snap.value);
+    d = cascadeModelEffort(d, "/dispatch/defaults", value);
+  } else if (pointer === "/activeEngine/provider") {
+    d = cascadeProviderTuple(d, "/activeEngine", value);
+  } else if (pointer === "/activeEngine/model") {
+    d = cascadeModelEffort(d, "/activeEngine", value);
+  } else if (pointer === "/assistant/provider") {
+    const p = String(value || "");
+    if (!p) {
+      d = withValue(d, "/assistant/model", "", snap.value);
+    } else {
+      const curModel = String(shown("/assistant/model", d) || "");
+      const knownModels = capOf(caps.value, p).models;
+      if (curModel && !knownModels.includes(curModel)) d = withValue(d, "/assistant/model", "", snap.value);
+    }
+  } else if (pointer === "/llm/engine") {
+    const nextEngine = String(value || "claude");
+    const curRoleMatch = String(shown("/llm/roleMatchModel", d) || "");
+    if (curRoleMatch && nextEngine !== prevLlmEngine && !capOf(caps.value, nextEngine).models.includes(curRoleMatch)) {
+      d = withValue(d, "/llm/roleMatchModel", "", snap.value);
+    }
+  }
+  draft.value = d; scheduleValidate();
+}
+
+/** 沿用默认值：删掉本机覆盖；若是引擎字段，同步清空依赖它的模型 / 深度，防止触发「未选引擎不能设思考深度」校验错误 */
+export function resetField(pointer: string) {
+  let d = withRemove(draft.value, pointer);
+  const clearDependent = (dep: string) => {
+    if (!shown(dep, d)) return;
+    d = snap.value?.provenance?.[dep] === "override" ? withRemove(d, dep) : withValue(d, dep, "", snap.value);
+  };
+  if (pointer === "/activeEngine/provider") {
+    clearDependent("/activeEngine/model");
+    clearDependent("/activeEngine/effort");
+  } else if (pointer === "/dispatch/defaults/provider") {
+    clearDependent("/dispatch/defaults/model");
+    clearDependent("/dispatch/defaults/effort");
+  } else if (pointer === "/assistant/provider") {
+    clearDependent("/assistant/model");
   }
   draft.value = d; scheduleValidate();
 }
@@ -107,6 +160,17 @@ export async function approveAndApply() {
   discardDraft();
   toast(r.body?.restartRequired ? "设置已保存，重启 daemon 后生效（令牌见 data/secrets/api-token.txt）" : "设置已实时生效");
   await loadControl(true);
+  const nextActive = (snap.value?.effective as { activeEngine?: { provider?: unknown; model?: unknown; effort?: unknown } } | undefined)?.activeEngine;
+  if (daemonState.value && nextActive) {
+    daemonState.value = {
+      ...daemonState.value,
+      activeEngine: {
+        provider: String(nextActive.provider || ""),
+        model: String(nextActive.model || ""),
+        effort: String(nextActive.effort || ""),
+      },
+    };
+  }
   void refreshCatalog(true);
 }
 

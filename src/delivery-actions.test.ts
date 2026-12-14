@@ -156,11 +156,8 @@ describe("交付动作卡与一键发布执行器", () => {
 
     const deps: ChoiceDeps = {
       task: (id) => tasks.find((t) => t.id === id),
-      applyEvolve: async () => "ok",
       interrupt: async () => {},
       markSeen: async () => ({ marked: [] }),
-      resendWake: async () => ({ ok: true, msg: "ok" }),
-      restartDaemon: async () => "ok",
       recordNotice: () => {},
       log: () => {},
       clock: () => "12-05 02:00",

@@ -1,11 +1,9 @@
 // Kernel 自己开的决策卡：点了哪个选项就真的去做那件事（action-choice.ts 的 registerChoiceHandler 注册表；第一次作答时懒加载本文件）。
-// 每个处理器都和网页上对应按钮走同一条函数，不另写一份逻辑：
-//   evolve:<taskId>     「上线」= dispatch.ts applyEvolve（/api/evolve/apply 经 verticals 网关调的同一个函数）；「不上线」关卡 + 记 notice。
-//                       四道人工门之一（AGENTS.md 红线 4）：只认人的入口（web / lark / mobile），api / vertical 一律拒绝
+//   evolve:<taskId>     四道人工门之一（AGENTS.md 红线 4）：只认人的入口（web / lark / mobile），api / vertical 一律拒绝；
+//                       V4 已移除快照演进上线，「上线」显式拒绝且卡不关，「不上线」关卡 + 记 notice。
 //   task-fail:<taskId>  「知道了」关卡 + 标看过（/api/work/items/seen 同一函数）
 //   watchdog:<taskId>   「中断本轮」= 会话 interrupt（/api/dev/interrupt 同一条）；「再等等」只关卡（看门狗按 escalatedAt 一小时内不再找人）
-//   wake:<对象>          结论送达兜底（wake-guard.ts）：「重新送一次」= 兜底巡检同一条重送路径 + 当场再判，没送到如实说卡在哪、卡留着；
-//                       「知道了」只关卡（告警已落盘，同一个对象不再开卡）
+//   wake:<对象>          历史结论送达兜底存量卡：「重新送一次 / 重启 daemon」显式拒绝且卡不关，「知道了」正常关卡
 // 副作用前都核实：卡仍开着（chooseActionOption 已拦）、任务还在。依赖都可注入（测试不真跑）。
 import type { Action } from "./actions.ts";
 import { registerChoiceHandler, type ChoiceCtx, type ChoiceResult } from "./action-choice.ts";
@@ -17,13 +15,8 @@ import { isRoomsLabEnabled, labDisabledMessage } from "./labs.ts";
 type TaskLite = { id: string; kind?: string; status?: string; applied?: boolean; verify?: string };
 export interface ChoiceDeps {
   task(id: string): TaskLite | undefined;
-  applyEvolve(taskId: string): Promise<string>;
   interrupt(taskId: string): Promise<void>;
   markSeen(taskId: string): Promise<{ marked: string[] }>;
-  /** 结论送达兜底的卡再送一次（wake-guard.ts resendWake）：ok = 这次送到了 */
-  resendWake(actionId: string): Promise<{ ok: boolean; msg: string }>;
-  /** 重启 daemon（restart.ts requestRestart，和设置页「重启」同一条）：清掉内存里卡住的巡检标记 */
-  restartDaemon(): Promise<string>;
   recordNotice(input: { taskId: string; kind: "note"; source: NoticeSource; text: string }): void;
   log(msg: string): void;
   /** 「11-04 17:02」：notice 里的时刻（notices.ts noticeTime） */
@@ -39,7 +32,6 @@ export { HUMAN_VIA };
 const taskOf = (a: Action) => a.ref?.task_id || a.id.slice(a.id.indexOf(":") + 1);
 const ok = (msg: string): ChoiceResult => ({ ok: true, msg });
 const fail = (msg: string, status = 409): ChoiceResult => ({ ok: false, msg, status });
-const wrap = (r: { ok: boolean; msg: string }): ChoiceResult => (r.ok ? ok(r.msg) : fail(r.msg));
 
 export interface BuiltinHandler { name: string; match: (a: Action) => boolean; handle: (a: Action, option: string, ctx: ChoiceCtx) => Promise<ChoiceResult>; ownsNotice?: (a: Action, option: string) => boolean }
 
@@ -69,15 +61,9 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
         if (t.kind !== "evolve") return fail("这不是演进任务", 400);
         if (option === EVOLVE_READY.apply) {
           if (t.applied) return fail("已经上线过了");
-          try {
-            const msg = await d.applyEvolve(id);
-            d.log(`choice [${a.id}] 上线（via ${ctx.via}）：${msg}`);
-            return ok(msg);
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            d.log(`choice [${a.id}] 上线没成：${msg}`);
-            return fail(`没能上线：${msg}`);
-          }
+          const msg = "V4 已移除自演进快照上线，请在源码分支直接提交";
+          d.log(`choice [${a.id}] 拒绝上线（via ${ctx.via}）：${msg}`);
+          return fail(`没能上线：${msg}`);
         }
         if (option === EVOLVE_READY.skip) {
           d.recordNotice({ taskId: id, kind: "note", source: ctx.via, text: `用户在 ${d.clock()} 决定这次演进不上线` });
@@ -132,17 +118,17 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
       async handle(a, option) {
         if (a.id.startsWith("wake:health:")) {
           if (option === WAKE_HEALTH.restart) {
-            try { const msg = await d.restartDaemon(); d.log(`choice [${a.id}] 重启 daemon：${msg}`); return ok(`已请求重启 daemon：${msg}`); }
-            catch (e) { const msg = e instanceof Error ? e.message : String(e); d.log(`choice [${a.id}] 重启没成：${msg}`); return fail(`没能重启：${msg}`, 502); }
+            const msg = "请使用 launchctl kickstart 重启进程";
+            d.log(`choice [${a.id}] 拒绝重启：${msg}`);
+            return fail(`没能重启：${msg}`);
           }
           if (option === WAKE_HEALTH.ack) { d.log(`choice [${a.id}] 知道了`); return ok("知道了：24 小时内同一类不会再提醒"); }
           return fail(`不认识的选项「${option}」`, 400);
         }
         if (option === WAKE_STUCK.resend) {
-          let r: { ok: boolean; msg: string };
-          try { r = await d.resendWake(a.id); } catch (e) { r = { ok: false, msg: `没送成：${e instanceof Error ? e.message : e}` }; }
-          d.log(`choice [${a.id}] 重新送一次：${r.ok ? "送到了" : "没到"} ${r.msg}`);
-          return wrap(r);
+          const msg = "V4 已升级通知链路，无需手动重送";
+          d.log(`choice [${a.id}] 拒绝重送：${msg}`);
+          return fail(msg);
         }
         if (option === WAKE_STUCK.ack) { d.log(`choice [${a.id}] 知道了`); return ok("知道了：这张卡收起来了，同一件事不会再开卡"); }
         return fail(`不认识的选项「${option}」`, 400);
@@ -207,7 +193,6 @@ export function builtinChoiceHandlers(d: ChoiceDeps): BuiltinHandler[] {
 export function realChoiceDeps(): ChoiceDeps {
   return {
     task(id) { return dispatchMod!.loadTasks().find((t) => t.id === id) as TaskLite | undefined; },
-    applyEvolve: async () => { throw new Error("V4 已移除自演进快照上线，请在源码分支直接提交"); },
     async interrupt(id) {
       const [{ createSessionService }, { cfg }] = await Promise.all([import("./session-service.ts"), import("./util.ts")]);
       await createSessionService(id, cfg.architecture?.allowedRoots ?? []).interrupt(id);
@@ -218,8 +203,6 @@ export function realChoiceDeps(): ChoiceDeps {
       const ids = snap.items.filter((x) => x.id === id || x.id.startsWith(`${id}#`) || x.links?.sessionId === id).map((x) => x.id);
       return ids.length ? W.markWorkItemsSeen(ids) : { marked: [] };
     },
-    resendWake: async () => ({ ok: false, msg: "V4 已升级通知链路，无需手动重送" }),
-    restartDaemon: async () => { throw new Error("请使用 launchctl kickstart 重启进程"); },
     recordNotice: (input) => { noticesMod!.recordNotice(input); },
     log: (msg) => utilMod!.log(msg),
     clock: () => noticesMod!.noticeTime(Date.now()),

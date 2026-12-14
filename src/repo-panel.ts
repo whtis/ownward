@@ -2,7 +2,9 @@
 // 全部在任务的 cwd 里执行；worktree 清理有脏检查。
 import { isStrictlyWithin } from "./path-within.ts";
 import { existsSync } from "fs";
+import { homedir } from "os";
 import { join, normalize } from "path";
+import { resolveCliBinary } from "./config/cli-probe.ts";
 import { loadTasks, updateTask } from "./dispatch.ts";
 import { resolveTaskGitBase } from "./git-base.ts";
 import { DATA, log, run } from "./util.ts";
@@ -30,7 +32,7 @@ export interface RepoStatus {
 function taskCwd(id: string): { cwd: string; projectDir: string } {
   const t = loadTasks().find((x) => x.id === id);
   if (!t) throw new Error("任务不存在");
-  if (t.workspaceKind === "scratch" || t.mainWorkspace === "isolated") throw new Error("这是非代码工作区，没有 Git 仓库");
+  if (t.workspaceKind === "scratch") throw new Error("这是非代码工作区，没有 Git 仓库");
   if (!existsSync(t.cwd)) throw new Error("工作目录已不存在（可能已清理）");
   return { cwd: t.cwd, projectDir: t.projectDir };
 }
@@ -113,33 +115,34 @@ export async function openInEditor(id: string, file?: string): Promise<string> {
     target = normalize(join(cwd, file));
     if (!isStrictlyWithin(cwd, target)) throw new Error("非法文件路径");   // 防目录逃逸
   }
-  for (const cmd of [
-    file ? ["/usr/local/bin/code", "-g", target] : ["/usr/local/bin/code", cwd],
-    ["open", "-a", "Visual Studio Code", target],
-  ]) {
+  const args = file ? ["-g", target] : [cwd];
+  const candidates: string[][] = [];
+  if (process.platform === "win32") {
+    const resolved = resolveCliBinary("code");
+    if (resolved) candidates.push([resolved, ...args]);
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+    const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+    for (const p of [
+      join(localAppData, "Programs", "Microsoft VS Code", "bin", "code.cmd"),
+      join(localAppData, "Programs", "Microsoft VS Code", "Code.exe"),
+      join(programFiles, "Microsoft VS Code", "bin", "code.cmd"),
+      join(programFiles, "Microsoft VS Code", "Code.exe"),
+    ]) {
+      if (existsSync(p)) candidates.push([p, ...args]);
+    }
+  } else {
+    const resolved = resolveCliBinary("code");
+    if (resolved) candidates.push([resolved, ...args]);
+    candidates.push(["/usr/local/bin/code", ...args]);
+    if (process.platform === "darwin") {
+      candidates.push(["open", "-a", "Visual Studio Code", target]);
+    }
+  }
+  for (const cmd of candidates) {
     const r = await run(cmd, { timeoutMs: 10_000 });
     if (r.code === 0) return "已在 VSCode 打开";
   }
-  throw new Error("VSCode 打不开（code CLI 与 open -a 都失败）");
-}
-
-/** 一轮结束后的改动摘要（相对轮开始的 head，含 agent 本轮 commit 的部分）：无改动/非 git 仓库返回 null。
- *  首行 shortstat，随后 name-status 文件行（M\tpath），未跟踪文件加 ? 前缀。喂消息流的「本轮改动卡片」。 */
-export async function turnChanges(cwd: string, base: string): Promise<string | null> {
-  const g = (args: string[]) => run(["git", "-C", cwd, ...args], { timeoutMs: 15_000 });
-  const [stat, names, untracked] = await Promise.all([
-    g(["diff", "--shortstat", base]),
-    g(["diff", "--name-status", base]),
-    g(["ls-files", "--others", "--exclude-standard"]),
-  ]);
-  if (stat.code !== 0) return null;
-  const files = names.stdout.trim();
-  const extra = untracked.stdout.trim();
-  if (!files && !extra) return null;
-  const lines = [stat.stdout.trim() || "新增未跟踪文件"];
-  if (files) lines.push(...files.split("\n").slice(0, 20));
-  if (extra) lines.push(...extra.split("\n").slice(0, 10).map((f) => `?\t${f}`));
-  return lines.join("\n");
+  throw new Error("VSCode 打不开（未检测到可用的 code CLI 或 Visual Studio Code 应用）");
 }
 
 export type RepoAction = "commit" | "push" | "pr" | "clean";
@@ -213,7 +216,14 @@ export async function repoAct(id: string, action: RepoAction, msg?: string): Pro
     if (cwd === projectDir) throw new Error("原地任务没有 worktree 可清");
     const dirty = await g(["status", "--porcelain"]);
     if (dirty.stdout.trim()) throw new Error("worktree 有未提交改动，先 commit 或明确放弃");
-    const r = await run(["git", "-C", projectDir, "worktree", "remove", cwd], { timeoutMs: 30_000 });
+    let r = await run(["git", "-C", projectDir, "worktree", "remove", cwd], { timeoutMs: 30_000 });
+    if (r.code !== 0 && process.platform === "win32" && /EBUSY|permission denied|used by another process|unlink/i.test(r.stderr)) {
+      for (const waitMs of [350, 900]) {
+        await Bun.sleep(waitMs);
+        r = await run(["git", "-C", projectDir, "worktree", "remove", cwd], { timeoutMs: 30_000 });
+        if (r.code === 0) break;
+      }
+    }
     if (r.code !== 0) throw new Error(r.stderr.slice(0, 200));
     updateTask(id, { status: "done" });
     void import("./turn-snapshots.ts").then((m) => m.removeTurnSnapshots(DATA, id)).catch(() => {});

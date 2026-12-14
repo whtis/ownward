@@ -83,13 +83,16 @@ function stateFilePath(dataRoot = DATA): string {
 function loadStateFile(dataRoot = DATA): DraftStateFile {
   const file = stateFilePath(dataRoot);
   if (!existsSync(file)) return { version: 1, records: {} };
+  let raw: unknown;
   try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    if (raw && typeof raw === "object" && raw.records && typeof raw.records === "object") {
-      return { version: 1, records: raw.records as Record<string, DraftStateRecord> };
-    }
-  } catch { /* ignore corrupt state */ }
-  return { version: 1, records: {} };
+    raw = JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new Error(`report-drafts 状态文件损坏 (${file}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !("records" in raw) || !(raw as any).records || typeof (raw as any).records !== "object" || Array.isArray((raw as any).records)) {
+    throw new Error(`report-drafts 状态文件结构非法 (${file})`);
+  }
+  return { version: 1, records: (raw as any).records as Record<string, DraftStateRecord> };
 }
 
 function saveStateFile(state: DraftStateFile, dataRoot = DATA): void {
@@ -105,7 +108,7 @@ export function draftKey(jobId: string, date: string): string {
 }
 
 export function parseDraftKey(raw: string): { jobId: string; date: string } | null {
-  const s = String(raw || "").trim();
+  const s = raw.trim();
   const idx = s.lastIndexOf(":");
   if (idx <= 0) return null;
   const jobId = s.slice(0, idx);
@@ -122,12 +125,11 @@ function resolveDraftPath(jobId: string, date: string, runsRoot: string): string
 }
 
 /** 从草稿 Markdown 中提取在线文档链接、差异摘要与核心正文预览 */
-export function parseDraftMarkdown(content: string): {
+export function parseDraftMarkdown(text: string): {
   docUrl?: string;
   diffSummary: string;
   preview: string;
 } {
-  const text = String(content || "");
   const docMatch = text.match(/https:\/\/[A-Za-z0-9.-]*(?:feishu\.cn|larksuite\.com)\/[^\s)>\]"']+/);
   const docUrl = docMatch?.[0]?.replace(/[.,;，。；]+$/, "");
 
@@ -328,7 +330,7 @@ export function getReportDraft(
   const key = draftKey(jobId, date);
   const resolved = resolveDraftRecord(key, state, tasksById);
   if (resolved.mutated) {
-    try { saveStateFile(state, dataRoot); } catch { /* ignore */ }
+    try { saveStateFile(state, dataRoot); } catch (e) { log(`report-drafts state save failed: ${e}`); }
   }
   const parsed = parseDraftMarkdown(content);
   const sourceTaskId = matchSourceTaskId(jobId, date, st.mtimeMs, shiftsById);
@@ -362,12 +364,11 @@ export function saveReportDraft(
   const runsRoot = reportDraftsRunsRoot(opts.runsRoot);
   const file = resolveDraftPath(jobId, date, runsRoot);
   if (!file || !existsSync(file)) throw new Error("找不到该草稿文件");
-  const text = String(content ?? "");
-  if (!text.trim()) throw new Error("草稿正文不能为空");
-  if (Buffer.byteLength(text, "utf8") > MAX_DRAFT_BYTES) throw new Error("草稿内容过长");
+  if (!content.trim()) throw new Error("草稿正文不能为空");
+  if (Buffer.byteLength(content, "utf8") > MAX_DRAFT_BYTES) throw new Error("草稿内容过长");
 
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, text, "utf8");
+  writeFileSync(tmp, content, "utf8");
   renameSync(tmp, file);
 
   const updated = getReportDraft(jobId, date, opts);
@@ -497,17 +498,25 @@ export async function routeReportDrafts(
   };
 
   if (req.method === "GET" && p === "/api/report-drafts") {
-    const includeClosed = url.searchParams.get("all") === "1";
-    const drafts = listReportDrafts({ ...opts, includeClosed });
-    return json({ ok: true, drafts });
+    try {
+      const includeClosed = url.searchParams.get("all") === "1";
+      const drafts = listReportDrafts({ ...opts, includeClosed });
+      return json({ ok: true, drafts });
+    } catch (e) {
+      return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 500);
+    }
   }
 
   const itemMatch = /^\/api\/report-drafts\/([A-Za-z0-9_-]{1,64})\/(\d{4}-\d{2}-\d{2})$/.exec(p);
   if (itemMatch) {
     const [, jobId, date] = itemMatch;
     if (req.method === "GET") {
-      const draft = getReportDraft(jobId!, date!, opts);
-      return draft ? json({ ok: true, draft }) : json({ ok: false, msg: "找不到该草稿" }, 404);
+      try {
+        const draft = getReportDraft(jobId!, date!, opts);
+        return draft ? json({ ok: true, draft }) : json({ ok: false, msg: "找不到该草稿" }, 404);
+      } catch (e) {
+        return json({ ok: false, msg: e instanceof Error ? e.message : String(e) }, 500);
+      }
     }
     if (req.method === "PUT" || req.method === "POST") {
       const deny = ctx.humanWriteDenial?.() ?? null;

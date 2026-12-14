@@ -1,5 +1,3 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "fs";
-import { isAbsolute, join, relative, sep } from "path";
 import { appendEvent, queueSize, type OwnwardEvent } from "../../spool.ts";
 import {
   CONNECTOR_KERNEL_API_VERSION,
@@ -10,9 +8,7 @@ import {
   type ConnectorStatus,
 } from "./contracts.ts";
 import { ConnectorDataError, ConnectorStore } from "./storage.ts";
-import { ConnectorHostClient } from "./host-client.ts";
 import { LifecycleCapability } from "./lifecycle.ts";
-import { runExtensionMigration } from "./migration.ts";
 import { emitCoreLog } from "../observability/contracts.ts";
 import { connectorConfig } from "../../connector-config.ts";
 
@@ -58,20 +54,11 @@ export function parseConnectorManifest(raw: unknown): ConnectorManifest {
     !m.name.trim() ||
     !VERSION.test(m.version) ||
     m.kernelApiVersion !== CONNECTOR_KERNEL_API_VERSION ||
-    typeof m.entry !== "string" ||
-    (!m.entry && m.entry !== "builtin")
+    m.entry !== "builtin"
   )
     throw new ConnectorPolicyError(
       "CONNECTOR_MANIFEST_INVALID",
       "manifest 字段非法",
-    );
-  if (
-    m.entry !== "builtin" &&
-    (isAbsolute(m.entry) || m.entry.split(/[\\/]/).includes(".."))
-  )
-    throw new ConnectorPolicyError(
-      "CONNECTOR_ENTRY_DENIED",
-      "entry 必须位于 connector root",
     );
   if (
     !Array.isArray(m.capabilities) ||
@@ -125,13 +112,11 @@ export interface ConnectorRuntimeOptions {
   dataRoot: string;
   config?: Record<string, any>;
   builtins: BuiltinConnector[];
-  externalPaths?: string[];
   maxPendingEvents?: number;
   startTimeoutMs?: number;
   stopTimeoutMs?: number;
   healthTimeoutMs?: number;
   restartBaseMs?: number;
-  hostStableMs?: number;
   drainBaseMs?: number;
   drainMaxMs?: number;
   secretEnvAllowlist?: Record<string, string[]>;
@@ -151,18 +136,14 @@ type PublishResult = {
 };
 interface Loaded {
   manifest: ConnectorManifest;
-  source: "builtin" | "external";
-  root?: string;
-  load?: () => Promise<Connector>;
+  source: "builtin";
+  load: () => Promise<Connector>;
   module?: Connector;
-  host?: ConnectorHostClient;
   store: ConnectorStore;
   lifecycle?: LifecycleCapability;
   status: ConnectorStatus;
   healthDetail?: Record<string, unknown>;
   abort?: AbortController;
-  stableTimer?: ReturnType<typeof setTimeout>;
-  crashAlerted?: boolean;
   stopPromise?: Promise<void>;
   drainFailures?: number;
   writeTail?: Promise<void>;
@@ -278,60 +259,6 @@ export class ConnectorRuntime {
       });
       this.audit("connector-discovered", manifest.id, "discover", "builtin connector discovered");
     }
-    for (const raw of this.options.externalPaths ?? []) {
-      try {
-        if (!isAbsolute(raw))
-          throw new ConnectorPolicyError(
-            "CONNECTOR_PATH_NOT_ABSOLUTE",
-            "absolute path required",
-          );
-        const root = realpathSync(raw);
-        if (!statSync(root).isDirectory())
-          throw new ConnectorPolicyError(
-            "CONNECTOR_PATH_INVALID",
-            "not directory",
-          );
-        const manifest = parseConnectorManifest(
-          JSON.parse(
-            readFileSync(join(root, "ownward.connector.json"), "utf8"),
-          ),
-        );
-        const entry = realpathSync(join(root, manifest.entry)),
-          rel = relative(root, entry);
-        if (
-          rel === ".." ||
-          rel.startsWith(`..${sep}`) ||
-          isAbsolute(rel) ||
-          !statSync(entry).isFile()
-        )
-          throw new ConnectorPolicyError(
-            "CONNECTOR_ENTRY_DENIED",
-            "entry 不存在或越界",
-          );
-        if (this.loaded.has(manifest.id))
-          throw new ConnectorPolicyError("CONNECTOR_ID_CONFLICT", manifest.id);
-        this.loaded.set(manifest.id, {
-          manifest,
-          source: "external",
-          root,
-          store: new ConnectorStore(this.options.dataRoot, manifest.id),
-          status: {
-            id: manifest.id,
-            name: manifest.name,
-            version: manifest.version,
-            source: "external",
-            state: "discovered",
-            consecutiveFailures: 0,
-            accepted: 0,
-            duplicates: 0,
-            queueDepth: 0,
-          },
-        });
-        this.audit("connector-discovered", manifest.id, "discover", "external connector discovered");
-      } catch (e: any) {
-        this.audit("connector-discovery-failed", "unknown", "discover", "external connector rejected", e?.code || "CONNECTOR_DISCOVERY_FAILED");
-      }
-    }
     return this.statuses();
   }
   async start(): Promise<void> {
@@ -352,12 +279,9 @@ export class ConnectorRuntime {
   private async disposeInstance(item: Loaded) {
     item.lifecycle?.revoke();
     item.abort?.abort();
-    const host = item.host,
-      mod = item.module;
-    item.host = undefined;
+    const mod = item.module;
     item.module = undefined;
-    if (host) await host.stop();
-    else if (mod)
+    if (mod)
       await deadline(
         mod.stop?.(),
         this.options.stopTimeoutMs ?? 2_000,
@@ -372,24 +296,16 @@ export class ConnectorRuntime {
       item.status.state = "disabled";
       return;
     }
-    if (item.host || item.module) await this.disposeInstance(item);
+    if (item.module) await this.disposeInstance(item);
     if (!this.current(generation)) return;
     const cfg = connectorConfig(this.options.config ?? {}, item.manifest.id);
     if (cfg?.enabled !== true) {
       item.status.state = "disabled";
       return;
     }
-    if (item.source === "external") {
-      if (cfg?.trusted !== true) {
-        item.status.state = "discovered";
-        item.status.errorCode = "CONNECTOR_TRUST_CONFIRMATION_REQUIRED";
-        return;
-      }
-    }
     item.status.state = "starting";
     this.audit("connector-starting", item.manifest.id, "start", "connector start initiated");
-    let restartAfterStart = false,
-      startDiagnosticFailure = false;
+    let startDiagnosticFailure = false;
     const failuresAtStart = item.status.consecutiveFailures;
     try {
       try {
@@ -411,89 +327,8 @@ export class ConnectorRuntime {
       const lifecycle = new LifecycleCapability("connector", item.manifest.id);
       item.lifecycle = lifecycle;
       const ctx = this.context(item, cfg, lifecycle);
-      if (item.source === "external") {
-        let activated = false;
-        const host = new ConnectorHostClient(
-          item.root!,
-          item.manifest,
-          ctx,
-          () => {
-            if (this.stopped || item.host !== host) return;
-            item.lifecycle?.revoke();
-            item.host = undefined;
-            item.stableTimer && clearTimeout(item.stableTimer);
-            item.stableTimer = undefined;
-            item.status.state = "degraded";
-            item.status.errorCode = "CONNECTOR_HOST_EXITED";
-            item.status.lastFailureAt = new Date().toISOString();
-            item.status.consecutiveFailures++;
-            this.audit("connector-host-exited", item.manifest.id, "host", "connector host exited", "CONNECTOR_HOST_EXITED");
-            if (item.status.consecutiveFailures >= 3 && !item.crashAlerted) {
-              item.crashAlerted = true;
-              this.options.onAlert?.(
-                item.manifest.id,
-                "CONNECTOR_HOST_CRASH_LOOP",
-              );
-            }
-            if (activated) this.scheduleRestart(item);
-            else restartAfterStart = true;
-          },
-        );
-        item.host = host;
-        const { enabled: _enabled, trusted: _trusted, ...domainConfig } = cfg;
-        await host.launch(this.options.startTimeoutMs ?? 5_000);
-        this.audit("connector-host-started", item.manifest.id, "host-start", "external connector host started");
-        const description = await host.describe(
-          this.options.startTimeoutMs ?? 5_000,
-        );
-        try {
-          this.audit("connector-migration-started", item.manifest.id, "migrate", "connector migration gate entered");
-          await runExtensionMigration({
-            dataRoot: this.options.dataRoot,
-            kind: "connector",
-            id: item.manifest.id,
-            version: item.manifest.version,
-            migrate: description.hasMigration
-              ? async ({ migrationId, storage }) => {
-                  host.setStorage(storage);
-                  await host.migrate(
-                    domainConfig,
-                    migrationId,
-                    this.options.startTimeoutMs ?? 5_000,
-                  );
-                }
-              : undefined,
-          });
-          this.audit("connector-migration-completed", item.manifest.id, "migrate", "connector migration gate completed");
-        } catch (error) {
-          throw Object.assign(new Error("connector migration failed"), {
-            code: "CONNECTOR_MIGRATION_FAILED",
-            cause: error,
-          });
-        }
-        host.setStorage(undefined);
-        await host.activate(domainConfig, this.options.startTimeoutMs ?? 5_000);
-        if (!this.current(generation)) {
-          await this.disposeInstance(item);
-          return;
-        }
-        if (item.host !== host)
-          throw new ConnectorPolicyError(
-            "CONNECTOR_HOST_EXITED",
-            "host exited during start",
-          );
-        activated = true;
-        if (item.status.state !== "degraded") item.status.state = "ready";
-        this.audit("connector-ready", item.manifest.id, "start", "connector ready");
-        item.stableTimer = setTimeout(
-          () => this.markHealthy(item),
-          this.options.hostStableMs ?? 30_000,
-        );
-        this.scheduleDrain(item);
-        return;
-      }
       const mod = await deadline(
-        item.load!(),
+        item.load(),
         this.options.startTimeoutMs ?? 5_000,
         "CONNECTOR_LOAD_TIMEOUT",
       );
@@ -507,34 +342,6 @@ export class ConnectorRuntime {
         return;
       }
       item.module = mod;
-      try {
-        this.audit("connector-migration-started", item.manifest.id, "migrate", "connector migration gate entered");
-        await runExtensionMigration({
-          dataRoot: this.options.dataRoot,
-          kind: "connector",
-          id: item.manifest.id,
-          version: item.manifest.version,
-          migrate: mod.migrate
-            ? async ({ migrationId, storage }) =>
-                deadline(
-                  mod.migrate!({
-                    migrationId,
-                    storage,
-                    config: Object.freeze(structuredClone(cfg)),
-                    log: (op, msg) => this.audit("connector-migration-log", item.manifest.id, op, msg),
-                  }),
-                  this.options.startTimeoutMs ?? 5_000,
-                  "CONNECTOR_MIGRATION_TIMEOUT",
-                )
-            : undefined,
-        });
-        this.audit("connector-migration-completed", item.manifest.id, "migrate", "connector migration gate completed");
-      } catch (error: any) {
-        throw Object.assign(new Error("connector migration failed"), {
-          code: "CONNECTOR_MIGRATION_FAILED",
-          cause: error,
-        });
-      }
       await deadline(
         mod.start(ctx),
         this.options.startTimeoutMs ?? 5_000,
@@ -558,15 +365,8 @@ export class ConnectorRuntime {
         await this.disposeInstance(item);
         return;
       }
-      if (restartAfterStart) {
-        this.scheduleRestart(item);
-        return;
-      }
       item.status.errorCode = String(e?.code || "CONNECTOR_START_FAILED");
-      item.status.state =
-        item.status.errorCode === "CONNECTOR_MIGRATION_FAILED"
-          ? "migration_failed"
-          : "failed";
+      item.status.state = "failed";
       item.status.errorMessage = clean(
         String(e?.message || e?.name || "start failed"),
       );
@@ -577,22 +377,14 @@ export class ConnectorRuntime {
         event: "connector-lifecycle-failed",
         moduleType: "connector",
         moduleId: item.manifest.id,
-        operation:
-          item.status.state === "migration_failed" ? "migrate" : "start",
+        operation: "start",
         errorClass: item.status.errorCode,
         msg: "connector lifecycle failed",
       });
-      if (
-        item.status.state !== "migration_failed" &&
-        item.status.consecutiveFailures <= 5
-      ) {
-        // 还会重启：下一次 startOne 顶部会 disposeInstance，这里不必清（清了反而多做一次 host.stop）
+      if (item.status.consecutiveFailures <= 5) {
         this.scheduleRestart(item);
       } else {
-        // 终态（迁移失败 / 连续失败超限）不再重启：必须主动 dispose，否则 external host 子进程 +
-        // socket 目录会一直挂着（没有后续 startOne 来清），随崩溃循环累积。dispose 后 restartConnector 仍可手动恢复。
-        if (item.status.state !== "migration_failed")
-          this.options.onAlert?.(item.manifest.id, "CONNECTOR_START_TERMINAL");
+        this.options.onAlert?.(item.manifest.id, "CONNECTOR_START_TERMINAL");
         try { await this.disposeInstance(item); } catch {}
       }
     }
@@ -629,7 +421,6 @@ export class ConnectorRuntime {
   private markHealthy(item: Loaded) {
     item.status.lastSuccessAt = new Date().toISOString();
     item.status.consecutiveFailures = 0;
-    item.crashAlerted = false;
     item.status.errorCode = undefined;
     item.status.errorMessage = undefined;
     if (["starting", "degraded", "failed"].includes(item.status.state))
@@ -1036,8 +827,6 @@ export class ConnectorRuntime {
   private stopItem(item: Loaded): Promise<void> {
     if (item.stopPromise) return item.stopPromise;
     item.stopPromise = (async () => {
-      if (item.stableTimer) clearTimeout(item.stableTimer);
-      item.stableTimer = undefined;
       item.status.state = "stopping";
       try {
         await this.disposeInstance(item);
@@ -1073,16 +862,14 @@ export class ConnectorRuntime {
   /** Executes connector-owned probes. Unlike health(), this is an explicit state transition. */
   async probe(): Promise<void> {
     for (const item of this.loaded.values()) {
-      const probe = item.host
-        ? () => item.host!.health(this.options.healthTimeoutMs ?? 2_000)
-        : item.module?.health
-          ? () =>
-              deadline(
-                item.module!.health!(),
-                this.options.healthTimeoutMs ?? 2_000,
-                "CONNECTOR_HEALTH_TIMEOUT",
-              )
-          : undefined;
+      const probe = item.module?.health
+        ? () =>
+            deadline(
+              item.module!.health!(),
+              this.options.healthTimeoutMs ?? 2_000,
+              "CONNECTOR_HEALTH_TIMEOUT",
+            )
+        : undefined;
       if (!probe) {
         item.healthDetail ??= {
           status: "unknown",

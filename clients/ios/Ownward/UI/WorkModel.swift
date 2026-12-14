@@ -236,7 +236,7 @@ func isItemPinned(_ it: WorkItem, pinned: [PinnedSession]) -> Bool {
     return pinned.contains { $0.kind == p.kind && $0.ref == p.ref }
 }
 
-// MARK: - V4 移动端「事项」合一页规则（与 web/src/work/mobile-model.ts、android ui/WorkModel.kt 同一张表）
+// MARK: - V4 移动端「事项」合一页规则（与 Android WorkModel.kt 对齐）
 
 enum WorkSourceFilter: String, CaseIterable, Sendable {
     case hand, auto, all
@@ -558,17 +558,6 @@ func isMobilePlainUnread(
 ) -> Bool {
     let sig = mobileRowSignal(it, delegatedParents: delegatedParents, pendingSet: pendingSet, hasVisibleChildren: rootsWithKids.contains(it.id))
     return sig.kind == .unread && passMobileSourceForUnread(it, source: source)
-}
-
-func isMobileUnreadOrAction(
-    _ it: WorkItem,
-    delegatedParents: Set<String> = [],
-    pendingSet: Set<String> = [],
-    rootsWithKids: Set<String> = [],
-    source: WorkSourceFilter = .hand
-) -> Bool {
-    isMobilePendingAction(it, delegatedParents: delegatedParents, pendingSet: pendingSet, rootsWithKids: rootsWithKids)
-        || isMobilePlainUnread(it, delegatedParents: delegatedParents, pendingSet: pendingSet, rootsWithKids: rootsWithKids, source: source)
 }
 
 /// 移动端顶部「待处理 N」计数（仅统计明确待处理动作条目，不含 PR 与普通未读）
@@ -903,34 +892,7 @@ func v4WorkSections(
     )
 }
 
-// MARK: - 今日 · 例行回报（×N 归并）与笔记辅助纯函数
-
-struct RoutineReportEntry: Equatable, Sendable, Identifiable {
-    let key: String
-    let item: WorkItem
-    var count: Int
-    var id: String { item.id }
-}
-
-func routineReports(_ items: [WorkItem]) -> [RoutineReportEntry] {
-    let autoItems = items
-        .filter { $0.automated == true && $0.column != "needs-you" }
-        .sorted { $0.lastAt > $1.lastAt }
-    var order: [String] = []
-    var byKey: [String: RoutineReportEntry] = [:]
-    for it in autoItems {
-        let title = it.title.isEmpty ? it.id : it.title
-        let k = "\(it.who.roleId ?? "")::\(title)"
-        if var existing = byKey[k] {
-            existing.count += 1
-            byKey[k] = existing
-        } else {
-            order.append(k)
-            byKey[k] = RoutineReportEntry(key: k, item: it, count: 1)
-        }
-    }
-    return order.compactMap { byKey[$0] }
-}
+// MARK: - 笔记辅助纯函数
 
 func noteNameMatches(_ files: [VaultNoteFile], query: String) -> [VaultNoteFile] {
     let terms = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)

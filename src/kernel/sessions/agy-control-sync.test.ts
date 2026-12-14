@@ -77,7 +77,7 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
     server.start();
     cleanups.push(async () => { await provider.close(); server.stop(); });
 
-    const service = new KernelSessionService(dataRoot, { mode: "runner", roots: [repo] });
+    const service = new KernelSessionService(dataRoot, { roots: [repo] });
     await service.create({ taskId: "task-agy", providerId: "agy", cwd: repo }, { roots: [repo], access: "workspace" });
 
     // 1) Ownward 跑第 1 轮
@@ -154,7 +154,6 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
         expect(new TextDecoder().decode(chunk.value)).toContain("LOCKED");
         // 3a) 终端正在跑轮次（RUNNING）时拒绝接管且不杀进程
         const cliService = new KernelSessionService(dataRoot, {
-          mode: "runner",
           roots: [repo],
           agyLockRelease: { isReleasableHolder: (p) => p.pid === holder.pid },
         });

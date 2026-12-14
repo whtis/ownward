@@ -5,6 +5,89 @@
 
 const ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const esc = (s: unknown): string => String(s ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+const unescBasic = (s: string): string => s.replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+
+const LINE_FRAG_RE = /^L(\d+)(?:-L?(\d+))?$/i;
+
+export interface ParsedFileUri {
+  path: string;
+  name: string;
+  lineStart?: number;
+  lineEnd?: number;
+  lineLabel?: string;
+}
+
+/** 解析本机 file:///... 或 file://localhost/... 链接，返回规范化后的路径与可选行号范围；远程主机或非法路径返回 null。 */
+export function parseLocalFileUri(raw: string): ParsedFileUri | null {
+  const s = String(raw || "").trim();
+  if (!/^file:\/\//i.test(s)) return null;
+  let rest = s.slice(7);
+  let lineStart: number | undefined;
+  let lineEnd: number | undefined;
+  let lineLabel: string | undefined;
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx >= 0) {
+    const frag = rest.slice(hashIdx + 1).trim();
+    const lm = LINE_FRAG_RE.exec(frag);
+    if (lm) {
+      const a = Number.parseInt(lm[1]!, 10);
+      const b = lm[2] ? Number.parseInt(lm[2], 10) : a;
+      if (Number.isFinite(a) && a >= 1) {
+        lineStart = a;
+        lineEnd = Number.isFinite(b) && b >= a ? b : a;
+        lineLabel = lineEnd > lineStart ? `L${lineStart}-L${lineEnd}` : `L${lineStart}`;
+      }
+    }
+    rest = rest.slice(0, hashIdx);
+  }
+  const qIdx = rest.indexOf("?");
+  if (qIdx >= 0) rest = rest.slice(0, qIdx);
+
+  let rawPath = "";
+  if (rest.startsWith("/")) {
+    rawPath = rest.replace(/^\/+([A-Za-z]:\/)/, "$1").replace(/^\/+/, "/");
+  } else if (/^localhost\//i.test(rest)) {
+    rawPath = rest.slice("localhost".length).replace(/^\/+([A-Za-z]:\/)/, "$1").replace(/^\/+/, "/");
+  } else {
+    return null;
+  }
+
+  let path = rawPath;
+  try { path = decodeURIComponent(rawPath); } catch { /* 保留原串，避免合法含裸 % 的文本解析崩掉 */ }
+  // eslint-disable-next-line no-control-regex
+  if (!path || /[\x00-\x1f\x7f]/.test(path)) return null;
+  const trimmed = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const name = trimmed.split("/").pop() || trimmed;
+  return { path: trimmed, name, ...(lineStart !== undefined ? { lineStart, lineEnd, lineLabel } : {}) };
+}
+
+const FILE_PILL_SVG: Record<UserFileKind, string> = {
+  doc: `<path d="M5 2.5h4.5L13 6v7.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13M6.2 9.2h3.8M6.2 11.6h2.6"/>`,
+  sheet: `<rect x="2.5" y="3.5" width="11" height="9" rx="1.2"/><path d="M2.5 6.8h11M6.5 6.8v5.7"/>`,
+  slide: `<rect x="2.5" y="3.2" width="11" height="7.6" rx="1.2"/><path d="M8 10.8v2.4M5.6 13.2h4.8"/>`,
+  code: `<path d="M5.8 5.2 3 8l2.8 2.8M10.2 5.2 13 8l-2.8 2.8M9 4.2 7 11.8"/>`,
+  archive: `<path d="M3.2 3.8h9.6a.8.8 0 0 1 .8.8v1.6H2.4V4.6a.8.8 0 0 1 .8-.8ZM3.6 6.2h8.8v6a.8.8 0 0 1-.8.8H4.4a.8.8 0 0 1-.8-.8v-6ZM6.8 8.8h2.4"/>`,
+  image: `<rect x="2.5" y="3.5" width="11" height="9" rx="1.2"/><path d="M2.8 10.8 6 7.8l2.4 2.2 1.6-1.4 3.2 2.5"/>`,
+  media: `<rect x="2.5" y="3.5" width="11" height="9" rx="1.2"/><path d="M6.8 6.2 10.6 8 6.8 9.8V6.2Z"/>`,
+  file: `<path d="M5 2.5h4.5L13 6v7.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13"/>`,
+};
+
+function renderLocalFilePill(parsed: ParsedFileUri, escapedLabel: string): string {
+  const kind = fileMeta(parsed.name).kind;
+  const fullTip = parsed.lineLabel ? `${parsed.path}#${parsed.lineLabel}` : parsed.path;
+  const lineAttr = parsed.lineStart !== undefined
+    ? ` data-local-line="${parsed.lineEnd && parsed.lineEnd > parsed.lineStart ? `${parsed.lineStart}-${parsed.lineEnd}` : String(parsed.lineStart)}"`
+    : "";
+  const plainLabel = unescBasic(escapedLabel);
+  const showLine = parsed.lineLabel && !plainLabel.includes(parsed.lineLabel) && !plainLabel.includes(`:${parsed.lineStart}`);
+  const lineBadge = showLine ? `<span class="nx-lf-line mono">${parsed.lineLabel}</span>` : "";
+  return `<button type="button" class="nx-local-file" data-local-file="${esc(parsed.path)}"${lineAttr} data-file-kind="${kind}" title="${esc(fullTip)}">` +
+    `<svg class="nx-lf-svg" viewBox="0 0 16 16" aria-hidden="true">${FILE_PILL_SVG[kind]}</svg>` +
+    `<span class="nx-lf-name">${escapedLabel}</span>${lineBadge}</button>`;
+}
+
+const MD_FILE_LINK_RE = /\[([^\]]+)\]\((file:\/\/(?:[^()\s]+|\([^()\s]*\))+)\)/gi;
+const BARE_FILE_URI_RE = /file:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>"'\u0000\u0001　-〿＀-￯-])+/gi;
 
 function inline(raw: string): string {
   let s = esc(raw);
@@ -14,11 +97,20 @@ function inline(raw: string): string {
   s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   const links: string[] = [];   // 护住已组装的 <a> / 文件标签，免得裸链接规则再把属性里的 URL 包一层
   s = s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (_, t: string, u: string) => `\u0001${links.push(`<a href="${u}" target="_blank" rel="noopener">${t}</a>`) - 1}\u0001`);
-  // 本地 file:// 链接（Claude / Codex / AGY 常输出 [name](file:///abs/path#L10)）：浏览器拦跨源 file://，收成行内代码标签并把完整路径放悬停提示
-  s = s.replace(/\[([^\]]+)\]\(file:\/\/([^)\s]+)\)/g, (_, t: string, p: string) => {
+  // 本地 file:// 链接（Claude / Codex / AGY 常输出 [name](file:///abs/path#L10)）：渲染成可点击的文件按钮，由工作台就地预览/下载/访达定位
+  s = s.replace(MD_FILE_LINK_RE, (_, t: string, u: string) => {
     const label = t.replace(/\u0000(\d+)\u0000/g, (__, n: string) => codes[+n]);
-    const cleanPath = p.replace(/^\/+([A-Za-z]:\/)/, "$1").replace(/^\/+/, "/");
-    return `\u0001${links.push(`<code title="${cleanPath}">${label}</code>`) - 1}\u0001`;
+    const parsed = parseLocalFileUri(unescBasic(u));
+    if (!parsed) return `\u0001${links.push(`<code>${label}</code>`) - 1}\u0001`;
+    return `\u0001${links.push(renderLocalFilePill(parsed, label)) - 1}\u0001`;
+  });
+  // 裸 file:// 链接：遇到全角标点或空白截断，句尾半角标点不计入路径
+  s = s.replace(BARE_FILE_URI_RE, (u0: string) => {
+    const tail = u0.match(/[.,;:!?)\]'*]+$/)?.[0] || "";
+    const u = u0.slice(0, u0.length - tail.length);
+    const parsed = parseLocalFileUri(unescBasic(u));
+    if (!parsed) return u0;
+    return `\u0001${links.push(renderLocalFilePill(parsed, esc(parsed.name))) - 1}\u0001${tail}`;
   });
   // 裸链接：中文里 URL 常紧跟全角标点，遇到全角字符或转义后的 <>" 就截断；句尾的半角标点不算进链接
   s = s.replace(/https?:\/\/(?:(?!&(?:lt|gt|quot);)[^\s<>\u0000\u0001　-〿＀-￯-])+/g, (u0: string) => {

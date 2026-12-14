@@ -12,9 +12,9 @@
  * 归档出去的事件早在它还在热 journal 时就摄取过了，所以 archive/ 只在建库那一次扫。
  */
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync } from "fs";
 import { dirname, join } from "path";
-import { resolveRunnerBlobPath, runnerBlobPath } from "./runner/journals.ts";
+import { readRunnerPayloadJson } from "./runner/journals.ts";
 import { DATA, fmt, log, TZ } from "./util.ts";
 
 export const USAGE_STATS_SCHEMA = 2;   // 2：加 seen 表 + meta.tz
@@ -65,23 +65,40 @@ export class UsageStore {
   constructor(readonly file: string, readonly tz: string = TZ) {
     mkdirSync(dirname(file), { recursive: true });
     let ok = false;
-    try { this.db = UsageStore.open(file); ok = this.schemaCurrent() && this.getMeta("tz") === tz; if (!ok) this.db.close(); } catch { ok = false; }
+    if (existsSync(file)) {
+      try { this.db = UsageStore.open(file); ok = this.schemaCurrent() && this.readMetaOnce("tz") === tz; if (!ok) this.db.close(false); } catch { try { this.db?.close(false); } catch {} ok = false; }
+    }
     if (!ok) this.create();
   }
-  private static open(file: string): Database { const db = new Database(file, { create: true }); db.run("pragma journal_mode = wal"); db.run("pragma synchronous = normal"); db.run("pragma busy_timeout = 2000"); return db; }
+  private static open(file: string): Database {
+    const db = new Database(file, { create: true });
+    try { db.run("pragma journal_mode = wal"); db.run("pragma synchronous = normal"); db.run("pragma busy_timeout = 2000"); return db; }
+    catch (error) { try { db.close(false); } catch {} throw error; }
+  }
+  private readMetaOnce(key: string): string | undefined {
+    const stmt = this.db.prepare<{ value: string }, [string]>("select value from meta where key = ?");
+    try { return stmt.get(key)?.value; } finally { stmt.finalize(); }
+  }
   private schemaCurrent(): boolean {
     try {
-      if (!this.db.query("select name from sqlite_master where type = 'table' and name = 'meta'").get()) return false;
-      return this.db.query<{ value: string }, []>("select value from meta where key = 'schema'").get()?.value === String(USAGE_STATS_SCHEMA);
+      const check = this.db.prepare("select name from sqlite_master where type = 'table' and name = 'meta'");
+      try { if (!check.get()) return false; } finally { check.finalize(); }
+      return this.readMetaOnce("schema") === String(USAGE_STATS_SCHEMA);
     } catch { return false; }
   }
+  static wipeFiles(file: string): void {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try { for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true }); return; }
+      catch (e: any) { if (process.platform === "win32" && (e?.code === "EBUSY" || e?.code === "EPERM") && attempt < 4) { Bun.gc(true); Bun.sleepSync(20 * (attempt + 1)); continue; } throw e; }
+    }
+  }
   private create(): void {
-    for (const suffix of ["", "-wal", "-shm"]) rmSync(this.file + suffix, { force: true });
+    UsageStore.wipeFiles(this.file);
     this.db = UsageStore.open(this.file); this.db.exec(SCHEMA_SQL); this.setMeta("schema", String(USAGE_STATS_SCHEMA)); this.setMeta("tz", this.tz);
   }
   /** 删库重来：库坏了 / schema 升级。它只是派生物，重扫一遍就回来了 */
-  reset(): void { try { this.db.close(); } catch { /* 已经坏了 */ } this.create(); }
-  close(): void { this.db.close(); }
+  reset(): void { try { this.close(); } catch { /* 已经坏了 */ } this.create(); }
+  close(): void { this.db.close(false); if (process.platform === "win32") Bun.gc(true); }
   getMeta(key: string): string | undefined { return this.db.query<{ value: string }, [string]>("select value from meta where key = ?").get(key)?.value; }
   setMeta(key: string, value: string): void { this.db.run("insert into meta(key, value) values (?, ?) on conflict(key) do update set value = excluded.value", [key, value]); }
   /** 已入库或已看过（不收）的事件：重扫时直接跳过，不读 payload */
@@ -182,18 +199,7 @@ function usageEvent(raw: unknown): { eventId: string; at: string; sessionId: str
   return { eventId, at, sessionId, commandId, providerId, payloadRef, payloadSha256 };
 }
 function readPayload(root: string, ref: string, sha256: string): unknown {
-  const m = PAYLOAD_REF.exec(ref);
-  if (!m || m[1] !== sha256) throw new Error("payload ref 非法");
-  const target = resolveRunnerBlobPath(root, "payloads", sha256);
-  let content: string;
-  try {
-    content = readFileSync(target, "utf8");
-  } catch (e: any) {
-    if (e?.code === "ENOENT") content = readFileSync(runnerBlobPath(root, "payloads", sha256), "utf8");
-    else throw e;
-  }
-  if (new Bun.CryptoHasher("sha256").update(content).digest("hex") !== sha256) throw new Error("payload sha256 不符");
-  return JSON.parse(content);
+  return readRunnerPayloadJson(root, ref, sha256, { verifySha256: true });
 }
 /** usage payload → 一轮。request 级（以及不认识的 scope）返回 null；codex 没 scope 的当一轮 */
 export function turnFromUsage(ev: { eventId: string; at: string; sessionId: string; commandId: string; providerId: string }, body: unknown): { turn: UsageTurn; models: UsageTurnModel[] } | null {
@@ -228,7 +234,7 @@ export function usageStore(root = DATA): UsageStore {
   let store = stores.get(root);
   if (!store) {
     try { store = new UsageStore(storeFile(root)); }
-    catch (error) { log(`usage stats: 打不开台账，删库重建（${error instanceof Error ? error.message : error}）`); for (const s of ["", "-wal", "-shm"]) rmSync(storeFile(root) + s, { force: true }); store = new UsageStore(storeFile(root)); }
+    catch (error) { log(`usage stats: 打不开台账，删库重建（${error instanceof Error ? error.message : error}）`); UsageStore.wipeFiles(storeFile(root)); store = new UsageStore(storeFile(root)); }
     stores.set(root, store);
   }
   return store;
@@ -255,7 +261,6 @@ export async function sweepUsage(opts: { root?: string; maxAgeMs?: number } = {}
   })().then((r) => { slot.last = r; return r; }).finally(() => { slot.inflight = undefined; });
   return slot.inflight;
 }
-export function lastUsageSweep(root = DATA): UsageSweepReport | undefined { return sweeps.get(root)?.last; }
 
 async function runSweep(root: string): Promise<UsageSweepReport> {
   const started = Date.now(), store = usageStore(root);

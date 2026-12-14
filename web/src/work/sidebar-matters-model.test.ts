@@ -11,6 +11,7 @@ import {
   filterSidebarPool,
   groupContainingItem,
   hasActiveSubtask,
+  hiddenProjects,
   IDLE_ARCHIVE_DAYS,
   idleArchiveCandidates,
   isAssistantMatter,
@@ -61,6 +62,34 @@ const recentRow = (id: string, over: Partial<DevRecentItem> = {}): DevRecentItem
   msgs: 4,
   last: "已完成",
   ...over,
+});
+
+test("隐藏项目只影响普通项目组，置顶、选中、待处理与主助手仍可见", () => {
+  const first = item("first", "done", { lastAt: 100, seen: true });
+  const pin = item("pin", "done", { lastAt: 60, seen: true });
+  const ask = item("as:main", "done", { kind: "ask", lastAt: 10 });
+  const pool = [first, pin, ask];
+  const groups = buildSidebarGroups(pool, "project", null, { pinned: [{ kind: "task", ref: pin.id, pinnedAt: 50 }] });
+  const dismissed = Object.fromEntries(groups.map((g) => [g.label, 100]));
+  expect([...hiddenProjects(pool, groups, null, dismissed)]).toEqual(["internal"]);
+  expect(hiddenProjects(pool, groups, groupContainingItem(groups, "first"), dismissed).size).toBe(0);
+  expect(hiddenProjects([first, { ...pin, lastAt: 101 }], groups, null, dismissed).size).toBe(0);
+  const special = [item("special", "done", { who: { project: "constructor", roleName: "" } })];
+  expect(hiddenProjects(special, buildSidebarGroups(special, "project"), null, {}).size).toBe(0);
+  const waiting = [item("approval", "needs-you", { pending: 1, lastAt: 90 })];
+  expect(hiddenProjects(waiting, buildSidebarGroups(waiting, "project"), null, dismissed).size).toBe(0);
+});
+
+test("跨项目子任务更新或出错时父组不隐藏，过期未读失败仍按待处理计数", () => {
+  const collaboration = { rootTaskId: "parent", total: 2, running: 0, needsAttention: 0, reported: 1 };
+  const parent = item("parent", "done", { lastAt: 50, seen: true, collaboration });
+  const child = item("child", "done", { lastAt: 101, seen: true, collaboration, who: { roleName: "B", project: "other" } });
+  const failed = item("failed", "done", { failed: true, seen: false, lastAt: 80 });
+  for (const pool of [[failed], [parent, child], [parent, { ...child, lastAt: 80, failed: true, seen: false }]]) {
+    const groups = buildSidebarGroups(pool, "project");
+    expect(groups[0]!.attentionCount).toBe(pool.some((it) => it.failed) ? 1 : 0);
+    expect(hiddenProjects(pool, groups, null, { internal: 100 }).size).toBe(0);
+  }
 });
 
 describe("V4 侧栏三分类模型（Y 原行稳态 × 状态 / 项目）", () => {
@@ -281,6 +310,18 @@ describe("V4 侧栏三分类模型（Y 原行稳态 × 状态 / 项目）", () =
     expect(projGroups.map((g) => g.key)).toEqual(["project:internal"]);
     expect(projGroups[0]!.childrenByRoot?.["p-run"]?.map((x) => x.id)).toEqual(["c-unread"]);
     expect(groupContainingItem(projGroups, "c-unread")?.key).toBe("project:internal");
+  });
+
+  test("子任务单独命中时保留，读过的会话有新进展时重新出现在未读中", () => {
+    const collaboration = { rootTaskId: "parent", total: 2, running: 0, needsAttention: 0, reported: 1 };
+    const parent = item("parent", "done", { seen: true, collaboration });
+    const child = item("child", "done", { seen: true, collaboration, acts: ["seen"] });
+    expect(filterSidebarPool([parent, child], "unread")).toEqual([]);
+
+    const updated = { ...child, seen: false, lastAt: child.lastAt + 1 };
+    const unread = filterSidebarPool([parent, updated], "unread");
+    expect(plainUnreadIdsOf(unread)).toEqual(["child"]);
+    expect(buildSidebarGroups(unread, "status", null, { unreadOnly: true })[0]?.items.map((it) => it.id)).toEqual(["child"]);
   });
 
   test("协作室识别、侧栏筛查过滤与只看协作室时默认展开工作与项目组", () => {

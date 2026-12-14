@@ -56,12 +56,12 @@ export interface DelegationDeps {
   start: (role: Collaborator, dir: string, text: string, requestId: string, link: NonNullable<WorkTask["delegation"]>) => Promise<WorkTask>;
 }
 
-export function taskScope(task: WorkTask, roles: Collaborator[]): Scope | null {
+function taskScope(task: WorkTask): Scope | null {
   return task.roleScope === "work" || task.roleScope === "private" || task.roleScope === "" ? task.roleScope : null;
 }
 export function collaboratorRoles(task: WorkTask, roles: Collaborator[]): Collaborator[] {
   if (task.automation) return [];
-  const scope = taskScope(task, roles);
+  const scope = taskScope(task);
   const source = roles.find((r) => r.id === task.roleId);
   return scope === null || !source || source.status !== "active" || source.conflict || source.scope !== scope ? [] : roles.filter((r) => r.status === "active" && !r.conflict && r.scope === scope && r.id !== task.roleId);
 }

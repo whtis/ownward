@@ -12,8 +12,8 @@ export interface NoteHits extends VaultFile { matches: LineHit[] }
 export interface VaultSearch { ok: boolean; msg?: string; q?: string; hits: NoteHits[]; total: number; skipped: number; truncated: boolean }
 /** GET /api/vault/backlinks?path= */
 export interface VaultBacklinks { ok: boolean; msg?: string; hits: NoteHits[]; skipped: number }
-/** GET / POST /api/vault/prefs：绝对路径（已不存在的篇目不回） */
-export interface VaultPrefs { ok: boolean; msg?: string; recent: { path: string; at: string }[]; pinned: string[] }
+/** GET / POST /api/vault/prefs：绝对路径（已不存在的篇目不回）与资料库页签顺序 */
+export interface VaultPrefs { ok: boolean; msg?: string; recent: { path: string; at: string }[]; pinned: string[]; tabs?: ("notes" | "shares" | "files")[] }
 /** POST /api/vault/save：成功 { ok, msg, mtime }；409 VAULT_CONFLICT 带磁盘现在的 mtime，VAULT_GONE 不带 */
 export type VaultSave = { ok: true; msg?: string; mtime: number } | { ok: false; msg: string; code?: "VAULT_CONFLICT" | "VAULT_GONE"; mtime?: number };
 /** POST /api/vault/new { name, dir? } → 绝对路径 */

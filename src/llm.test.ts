@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { isFailoverEligible, llmJson, parseJson, providerError, queryProviderJson, repairJsonLossless, reportFailover, runWithFailover, safeProviderReason, shouldNotifyFailover } from "./llm.ts";
+import { isFailoverEligible, llmJson, parseJson, providerError, queryProviderJson, repairJsonLossless, reportFailover, runWithFailover, safeProviderReason } from "./llm.ts";
 import { cfg } from "./util.ts";
 
 /** 生产原话（daemon.log，2026-10-20 起 38 次，旧正则一次没认出来、0 次切到 codex） */
@@ -218,6 +218,63 @@ else console.log(output);
       else expect(args[args.indexOf("--effort") + 1]).toBe("low");
     }
   } finally { cfg.llm = previousLlm; cfg.providers.agy = previousAgy; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("llmJson 对非 Claude 主引擎也透传 opts.model，但自动换 CLI 时绝不把旧引擎型号传给另一家", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ownward-llm-model-owner-"));
+  const bin = join(dir, "echo-cli");
+  const missingBin = join(dir, "missing-claude");
+  const previousLlm = structuredClone(cfg.llm);
+  const previousProviders = structuredClone(cfg.providers);
+  const previousActive = structuredClone(cfg.activeEngine);
+  const previousDispatch = structuredClone(cfg.dispatch);
+  writeFileSync(bin, `#!${process.execPath}
+const args = process.argv.slice(2);
+const output = JSON.stringify({ args });
+const i = args.indexOf("--output-last-message");
+if (i >= 0) await Bun.write(args[i + 1], output);
+else console.log(output);
+`, { mode: 0o755 });
+  try {
+    // 钉死全部 provider 命令与默认引擎，避免主/dev 检出的本机 config.json（如 claude-magpie）污染探针
+    cfg.activeEngine = { provider: "", model: "", effort: "" };
+    cfg.dispatch = { ...previousDispatch, defaults: { ...previousDispatch?.defaults, provider: "", model: "", effort: "" } };
+    cfg.providers = {
+      ...previousProviders,
+      "claude-code": { ...previousProviders?.["claude-code"], command: [missingBin] },
+      codex: { ...previousProviders?.codex, command: [bin] },
+      agy: { ...previousProviders?.agy, command: [bin] },
+      codebuddy: { ...previousProviders?.codebuddy, enabled: false, command: [missingBin] },
+      pi: { ...previousProviders?.pi, enabled: false, command: [missingBin] },
+    };
+
+    // 1. llm.engine=codex 时，opts.model（如 roleMatchModel）应传给 codex -m
+    cfg.llm = { ...previousLlm, engine: "codex", claudeBin: missingBin, codexBin: bin, codexModel: "gpt-5.6-sol" };
+    const codexRes = await llmJson("match role", { quiet: true, timeoutMs: 10_000, model: "gpt-5.6-luna" });
+    expect(codexRes?.args).toContain("-m");
+    expect(codexRes?.args[codexRes.args.indexOf("-m") + 1]).toBe("gpt-5.6-luna");
+
+    // 2. llm.engine=agy 时，opts.model 应传给 agy --model
+    cfg.providers.codex = { ...cfg.providers.codex, command: [missingBin] };
+    cfg.llm = { ...previousLlm, engine: "agy", claudeBin: missingBin, codexBin: missingBin, agyModel: "gemini-4-carbon" };
+    const agyRes = await llmJson("match role", { quiet: true, timeoutMs: 10_000, model: "gemini-4-neon" });
+    expect(agyRes?.args).toContain("--model");
+    expect(agyRes?.args[agyRes.args.indexOf("--model") + 1]).toBe("gemini-4-neon");
+
+    // 3. llm.engine=claude 但本机没装 claude 与 agy → 自动回退到 codex 时，不把给 claude 配的 haiku 传给 codex
+    cfg.providers.agy = { ...cfg.providers.agy, command: [missingBin] };
+    cfg.providers.codex = { ...cfg.providers.codex, command: [bin] };
+    cfg.llm = { ...previousLlm, engine: "claude", claudeBin: missingBin, codexBin: bin, codexModel: "gpt-5.6-sol" };
+    const fallbackRes = await llmJson("match role", { quiet: true, timeoutMs: 10_000, model: "haiku" });
+    expect(fallbackRes?.args).not.toContain("haiku");
+    expect(fallbackRes?.args[fallbackRes.args.indexOf("-m") + 1]).toBe("gpt-5.6-sol");
+  } finally {
+    cfg.llm = previousLlm;
+    cfg.providers = previousProviders;
+    cfg.activeEngine = previousActive;
+    cfg.dispatch = previousDispatch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe("llmJson 解析：只做无损修复，截断输出一律 null", () => {

@@ -226,7 +226,7 @@ function isScaffold(e: any, text: string): boolean {
 }
 
 /** 工具输入摘要：一行说清 agent 在干什么 */
-function toolBrief(name: string, input: any): string {
+function toolBrief(input: any): string {
   if (!input || typeof input !== "object") return "";
   const v = input.command || input.file_path || input.path || input.pattern || input.url
     || input.prompt || input.description || input.query || "";
@@ -275,7 +275,7 @@ export function readCcMessages(path: string, after = 0, before?: number, fullTex
           if (lines.length) messages.push({ role: "tool", name: "📋 任务清单", text: lines.join("\n"), ts: e.timestamp });
           continue;
         }
-        messages.push({ role: "tool", name: c.name, text: toolBrief(c.name, c.input), ts: e.timestamp });
+        messages.push({ role: "tool", name: c.name, text: toolBrief(c.input), ts: e.timestamp });
       }
     } else if (e.type === "user") {
       // reject sentinel：toolUseResult 为 string = 用户拒绝了工具；下一行的 interrupted 提示跳过

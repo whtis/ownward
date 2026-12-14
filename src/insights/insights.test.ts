@@ -9,7 +9,6 @@ import { appendLedger } from "../agent-mcp.ts";
 import { logDecision } from "../approval.ts";
 import { appendAsk } from "../ask-ledger.ts";
 import { DecisionStore } from "../kernel/approval/store.ts";
-import { createTopic, recordTopicVerification } from "../orchestrator/topics.ts";
 import { RunnerCommandJournal, RunnerEventJournal } from "../runner/journals.ts";
 import { RunRepository } from "../runs/repository.ts";
 import { SessionIndexStore } from "../session-index.ts";
@@ -235,8 +234,6 @@ describe("sweepInsights + computeInsights 全维度统计与隐私边界", () =>
       modelInput: true,
       at: daysAgo(1),
     }, f.root);
-    const tp = createTopic({ title: "重构专题", goal: "完成调度与监控重构", masterTaskId: "t-multi", dir: f.root }, f.root);
-    recordTopicVerification(tp.id, { taskId: "t-multi", passed: true, gitClean: true, commitsAhead: 1, changedFiles: 3, conflictFiles: [], exitCode: 0, notes: ["ok"], verifiedAt: daysAgo(1) }, f.root);
 
     appendMcpCall({ at: daysAgo(1), tool: "list_roles", callerKind: "org-main", taskId: "org-1", roleId: "", ok: true, durationMs: 12 }, f.root);
     appendMcpCall({ at: daysAgo(1), tool: "list_tasks", callerKind: "org-main", taskId: "org-1", roleId: "", ok: true, durationMs: 28 }, f.root);

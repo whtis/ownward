@@ -4,6 +4,8 @@ import { emitCoreLog } from "../../kernel/observability/contracts.ts";
 import type { RunnerCommandRecord, RunnerReasonCode } from "../../runner/journals.ts";
 import type { ProviderEventInput, RunnerHistoryMessage, RunnerProvider } from "../../runner/server.ts";
 import { readPiTranscriptAsync } from "../transcript-history-async.ts";
+import { signalProcessTree } from "../../process-tree.ts";
+import { resolveSpawnCommand } from "../../spawn-command.ts";
 import {
   buildPiArgs, parsePiNewSession, parsePiSendInput, parsePiSetOptions, parsePiStartInput, PI_PROVIDER_CAPABILITIES, PI_PROVIDER_ID, piNativeRef, withPiOptions,
   type PiOptions,
@@ -164,9 +166,10 @@ export class PiRunnerProvider implements RunnerProvider {
     s.turn = t;
     try {
       const noShell = readPiNoShell(this.options.dataRoot, s.id);
-      const args = buildPiArgs(this.command, { sessionId: plannedSessionId, text: prompt, options: s.options, ...(forkFrom ? { forkFrom } : {}), noShell });
+      const spawnEnv = { ...this.env };
+      const args = resolveSpawnCommand(buildPiArgs(this.command, { sessionId: plannedSessionId, text: prompt, options: s.options, ...(forkFrom ? { forkFrom } : {}), noShell }), { env: spawnEnv });
       let proc: Bun.Subprocess;
-      try { proc = Bun.spawn(args, { cwd: s.cwd, env: { ...this.env }, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true }); }
+      try { proc = Bun.spawn(args, { cwd: s.cwd, env: spawnEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32" }); }
       catch { throw fail("PROVIDER_UNAVAILABLE", "无法启动 pi CLI"); }
       t.proc = proc;
       if (s.options.extraDirs.length) { this.metrics.notices++; q.push(this.event(c, "provider-notice", { payload: JSON.stringify({ category: "provider_warning", message: `pi 没有额外目录协议，以下目录未授权给 pi：${s.options.extraDirs.join("、")}` }) }, "best-effort")); }
@@ -365,7 +368,7 @@ export class PiRunnerProvider implements RunnerProvider {
   }
   private sameOptions(a: PiOptions, b: PiOptions): boolean { return JSON.stringify(a) === JSON.stringify(b); }
   private touch(t: Turn): void { t.lastActivityAt = Date.now(); }
-  private signal(t: Turn, signal: NodeJS.Signals): boolean { const pid = t.proc?.pid; if (!pid) return false; try { process.kill(-pid, signal); return true; } catch { try { t.proc!.kill(signal); return true; } catch { return false; } } }
+  private signal(t: Turn, signal: NodeJS.Signals): boolean { return signalProcessTree(t.proc, signal); }
   private armWatchdog(t: Turn): void { if (this.options.idleTimeoutMs <= 0) return; const interval = Math.max(10, Math.min(60_000, Math.floor(this.options.idleTimeoutMs / 4))); t.watchdog = setInterval(() => { if (t.terminal || t.timedOut || Date.now() - t.lastActivityAt <= this.options.idleTimeoutMs) return; t.timedOut = true; this.signal(t, "SIGTERM"); setTimeout(() => { if (!t.terminal) this.signal(t, "SIGKILL"); }, this.options.interruptGraceMs); }, interval); }
   private logDrop(t: Turn, reason: string): void { emitCoreLog({ event: "pi-frame-dropped", moduleType: "provider", moduleId: this.id, operation: "decode-frame", runId: t.command.runId, sessionId: t.command.sessionId, eventId: t.command.commandId, errorClass: "PROVIDER_FRAME_DROPPED", msg: `reason=${reason} total=${this.metrics.droppedFrames}` }); }
 }

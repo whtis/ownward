@@ -96,6 +96,6 @@ describe("run 的超时", () => {
 
 describe("worktreeAddArgs", () => {
   test("没有 ref：和以前一样从 HEAD 开，不带 --no-track", () => {
-    expect(worktreeAddArgs("/r", "/w", "b", null)).toEqual(["git", "-C", "/r", "worktree", "add", "-b", "b", "/w"]);
+    expect(worktreeAddArgs("/r", "/w", "b", null, "darwin")).toEqual(["git", "-C", "/r", "worktree", "add", "-b", "b", "/w"]);
   });
 });

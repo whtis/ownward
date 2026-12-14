@@ -47,28 +47,62 @@ export async function launchCdp(opts: { lang?: string; port?: number } = {}): Pr
   if (!page) { await cleanup(); throw new Error(`Chrome 20 秒内没开出调试端口 ${port}`); }
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   let seq = 0;
-  const waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+  const waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  const rejectWaiting = (reason: string) => {
+    for (const [, w] of waiting) { clearTimeout(w.timer); w.rej(new Error(reason)); }
+    waiting.clear();
+  };
+  const loadWaiters = new Set<() => void>();
   let errors: string[] = [], exceptions: string[] = [];
   ws.onmessage = (e) => {
     const m = JSON.parse(String(e.data));
-    if (m.id && waiting.has(m.id)) { const w = waiting.get(m.id)!; waiting.delete(m.id); m.error ? w.rej(new Error(m.error.message)) : w.res(m.result); }
+    if (m.id && waiting.has(m.id)) {
+      const w = waiting.get(m.id)!;
+      waiting.delete(m.id);
+      clearTimeout(w.timer);
+      m.error ? w.rej(new Error(m.error.message)) : w.res(m.result);
+    }
+    if (m.method === "Page.loadEventFired") { for (const fn of [...loadWaiters]) { loadWaiters.delete(fn); fn(); } }
     if (m.method === "Runtime.exceptionThrown") { const x = String(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text).slice(0, 200); errors.push(x); exceptions.push(x); }
     if (m.method === "Runtime.consoleAPICalled" && m.params?.type === "error") errors.push(m.params.args.map((a: any) => a.value ?? a.description).join(" ").slice(0, 200));
   };
-  await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("CDP WebSocket 连不上")); });
-  const send = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((res, rej) => { const i = ++seq; waiting.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params })); });
-  await send("Page.enable"); await send("Runtime.enable");
+  const send = (method: string, params: Record<string, unknown> = {}) => new Promise<any>((res, rej) => {
+    if (ws.readyState !== WebSocket.OPEN) { rej(new Error(`CDP WebSocket 未连接 (${method})`)); return; }
+    const i = ++seq;
+    const timer = setTimeout(() => { if (waiting.delete(i)) rej(new Error(`CDP 命令超时 (30s): ${method}`)); }, 30_000);
+    timer.unref?.();
+    waiting.set(i, { res, rej, timer });
+    ws.send(JSON.stringify({ id: i, method, params }));
+  });
+  try {
+    await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("CDP WebSocket 连不上")); ws.onclose = () => rej(new Error("CDP WebSocket 已断开")); });
+    ws.onclose = () => rejectWaiting("CDP WebSocket 已断开");
+    ws.onerror = () => rejectWaiting("CDP WebSocket 异常");
+    await send("Page.enable"); await send("Runtime.enable");
+  } catch (e) {
+    rejectWaiting("CDP 初始化失败");
+    try { ws.close(); } catch { /* 已断 */ }
+    await cleanup();
+    throw e;
+  }
   const ev = async <T,>(expression: string) => (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }))?.result?.value as T;
   return {
     send, ev,
     open: async (url, o = {}) => {
       await send("Emulation.setDeviceMetricsOverride", { width: o.width || 1440, height: o.height || 900, deviceScaleFactor: 1, mobile: false });
-      await send("Page.navigate", { url });
+      let onLoad!: () => void;
+      const loaded = new Promise<void>((res) => { onLoad = res; loadWaiters.add(res); });
+      try {
+        await send("Page.navigate", { url });
+        await Promise.race([loaded, Bun.sleep(10_000)]);
+      } finally {
+        loadWaiters.delete(onLoad);
+      }
       await Bun.sleep(o.waitMs ?? 7_000);
     },
     screenshot: async () => Buffer.from((await send("Page.captureScreenshot", { format: "png" })).data, "base64"),
     takeErrors: () => { const out = [...new Set(errors)]; errors = []; exceptions = []; return out; },
     takeExceptions: () => { const out = [...new Set(exceptions)]; errors = []; exceptions = []; return out; },
-    close: async () => { try { ws.close(); } catch { /* 已断 */ } await cleanup(); },
+    close: async () => { rejectWaiting("CDP 已关闭"); try { ws.close(); } catch { /* 已断 */ } await cleanup(); },
   };
 }

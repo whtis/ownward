@@ -27,7 +27,7 @@ import { ensureProjectHome } from "./project-memory.ts";
 import { wrapRoleContext } from "./role-context.ts";
 import { pluginSkillContextForRole } from "./plugins/loader.ts";
 import {
-  activeVault, createRole, listRoles, resolveRole, roleIdInUse, roleKindLabel, roleMemoryPack, ROLE_ID_RE, taskMemory, updateRole,
+  activeVault, createRole, listRoles, resolveRole, roleIdInUse, roleKindLabel, ROLE_ID_RE, taskMemory, updateRole,
   type Fail, type Result, type Role } from "./roles.ts";
 import { cfg, DATA, log } from "./util.ts";
 
@@ -41,8 +41,11 @@ let identityOf: (dir: string) => ProjectIdentity | null = realResolver;
 let dataRoot = DATA;
 /** 领域匹配的模型调用：输入 prompt，输出解析好的 JSON（失败/超时给 null） */
 export type DomainLlm = (prompt: string) => Promise<any | null>;
-// 弹窗边打字边预览，一次派发可能问好几轮：用 llm.roleMatchModel（默认 haiku），别占决策模型的额度
-const realLlm: DomainLlm = async (prompt) => (await import("./llm.ts")).llmJson(prompt, { timeoutMs: 45_000, quiet: true, model: cfg.llm?.roleMatchModel || "haiku" });
+// 弹窗边打字边预览，一次派发可能问好几轮：优先用 llm.roleMatchModel，留空则跟随后台 AI 默认模型（绝不给非 Claude 引擎硬塞 haiku）
+const realLlm: DomainLlm = async (prompt) => {
+  const model = typeof cfg.llm?.roleMatchModel === "string" && cfg.llm.roleMatchModel.trim() ? cfg.llm.roleMatchModel.trim() : undefined;
+  return (await import("./llm.ts")).llmJson(prompt, { timeoutMs: 45_000, quiet: true, ...(model ? { model } : {}) });
+};
 let domainLlm: DomainLlm = realLlm;
 /** 单测注入假的「目录 → 项目身份」、临时数据根、假模型与派发等待上限；传 null 恢复生产。业务代码永远不要调用。 */
 export function useRoleAutoForTest(opts: { identity?: (dir: string) => ProjectIdentity | null; dataRoot?: string; llm?: DomainLlm; dispatchWaitMs?: number; previewWaitMs?: number } | null) {

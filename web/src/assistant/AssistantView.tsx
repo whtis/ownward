@@ -18,7 +18,7 @@ import { refreshPending } from "../state/decisions.ts";
 import { toast } from "../state/toast.ts";
 import { markSeen, recentLoaded, refreshRecent, refreshWork, workItems } from "../state/work.ts";
 import { ageText, formatTime } from "../time.ts";
-import type { AskPick, AssistantActivity, AssistantMsg, AssistantState, WorkItem } from "../types.ts";
+import type { AskPick, AssistantActivity, AssistantMsg, AssistantState } from "../types.ts";
 import {
   applySyncedArchiveState,
   archivedRecentLoaded,
@@ -52,6 +52,7 @@ import {
   asThreads,
   asThreadState,
   askKeyOf,
+  canContinueThread,
   consultAnswerIsMd,
   consultElapsed,
   consultRoles,
@@ -69,7 +70,10 @@ import {
   splitBentoThreads,
   stabilizeBentoOrder,
   threadBriefTitle,
+  threadDispatches,
+  threadFollowUpPrompt,
   threadPrimaryRole,
+  threadRoles,
   threadShiftTaskId,
   threadSummaryText,
   threadTaskIds,
@@ -85,7 +89,6 @@ import { assistantName, setAssistantName } from "../state/assistant-name.ts";
 import { roomsLabEnabled, visibleWorkItems } from "../state/labs.ts";
 import { daemonState } from "../state.ts";
 import { WelcomeCard } from "./WelcomeCard.tsx";
-import { TopicCard, useTopics, type TopicView } from "./TopicCard.tsx";
 
 type DeskScope = "all" | "assistant";
 const DESK_SCOPE_KEY = "ownward-v4-desk-scope";
@@ -294,9 +297,9 @@ function ConsultCard({ list, other }: { list: AssistantActivity[]; other?: boole
   );
 }
 
-function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, onResend, onAnswer }: {
+function TurnBody({ turn, st, consults, resolved, go, onChoose, onResend, onAnswer }: {
   turn: ThreadTurn; st: AssistantState; consults: AssistantActivity[]; resolved: ReadonlySet<string>;
-  topicsByTask: ReadonlyMap<string, TopicView>; go: (taskId: string) => void;
+  go: (taskId: string) => void;
   onChoose: (a: string, r: string) => void; onResend: (id: string) => void; onAnswer: OnAnswer;
 }) {
   const [qOpen, setQOpen] = useState(false);
@@ -326,7 +329,6 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
       ) : turn.items.some((m) => !!m.replyTo) ? <div class="nx-dim">{t("较早的一问（已不在最近的记录里）")}</div> : null}
       {consults.length > 0 && <ConsultCard list={consults} />}
       {turn.items.map((m) => {
-        const matchedTopic = m.dispatch ? topicsByTask.get(m.dispatch.taskId) : undefined;
         const bodyText = m.shift ? shiftMessageBody(m) : m.text;
         return isRealErrorMsg(m) && !m.roleProposal ? <div key={m.id} class="nx-alert" data-kind="error" role="alert">{bodyText}
           {(m.delivery === "breaker-rejected" || m.delivery === "engine-rejected") && u && canRetry && <button type="button" class="nx-btn sm ghost" disabled={!!st.breaker} onClick={() => onResend(u.id)}>{t("重发")}</button>}
@@ -339,9 +341,7 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
             <div class="nx-cv-body">
               <div class="nx-cv-who"><b>{assistantName()}</b><span class="mono">{hhmm(m.ts)}</span>{m.mode === "simple" && <span class="nx-as-simple" title={t(SIMPLE_WHY)}>{t("简化模式")}</span>}</div>
               {m.roleProposal ? <RoleProposal m={m} go={go} /> : m.askUser ? <AskUser m={m} onAnswer={onAnswer} /> : <Md text={bodyText} class="nx-doc" />}
-              {m.dispatch && (matchedTopic
-                ? <TopicCard topic={matchedTopic} roleFallback={m.dispatch.roleName || m.dispatch.project} go={go} />
-                : <DispatchCard d={m.dispatch} go={go} />)}
+              {m.dispatch && <DispatchCard d={m.dispatch} go={go} />}
               {m.ask && <AskCard m={m} resolved={resolved.has(m.id)} onChoose={onChoose} />}
             </div>
           </div>
@@ -353,11 +353,11 @@ function TurnBody({ turn, st, consults, resolved, topicsByTask, go, onChoose, on
 
 /** 单张委托卡：默认待拍板/异常/聚焦/续聊跨双列展开，其余在双栏 Bento 墙中呈紧凑瓷砖，点击原地跨双列展开并在卡内追问 */
 function BentoCard({
-  g, st, seenAt, localSeenKeys, focus, expanded, continuing, consults, topicsByTask,
+  g, st, seenAt, localSeenKeys, focus, expanded, continuing, consults,
   onToggleExpand, onContinue, onCancelContinue, onSendReply, onChoose, onResend, onAnswer, onArchive,
 }: {
   g: Thread; st: AssistantState; seenAt: string; localSeenKeys: ReadonlySet<string>; focus: boolean; expanded: boolean; continuing: boolean;
-  consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>;
+  consults?: AssistantActivity[];
   onToggleExpand: (key: string, pinOpen?: boolean) => void;
   onContinue: (g: Thread) => void;
   onCancelContinue: () => void;
@@ -371,6 +371,7 @@ function BentoCard({
   const unreadIds = unreadWorkIdsFor(g);
   const archived = isThreadArchived(g, st);
   const s = asThreadState(g, st, taskLookup);
+  const canContinue = canContinueThread(g);
   const canArchive = !archived && (s.key === "done" || s.key === "bad" || s.key === "warn") && !hasActiveLinkedWork(g);
   const fresh = asIsUnreadNew(g, seenAt, unreadIds.length ? new Set(threadTaskIds(g)) : undefined, st, localSeenKeys);
   const resolved = new Set(st.resolvedAsks || []);
@@ -380,9 +381,11 @@ function BentoCard({
   const activeLine = activeTurn ? activeTurnCompactSummary(activeTurn, Date.now(), t) : "";
   const go = (taskId: string) => { navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
   const title = threadBriefTitle(g);
-  const roleInfo = threadPrimaryRole(g);
+  const followUpPrompt = threadFollowUpPrompt(g);
+  const roles = threadRoles(g);
+  const roleInfo = roles[0] ?? threadPrimaryRole(g);
   const summary = threadSummaryText(g);
-  const lastDispatch = [...g.items].reverse().find((m) => !!m.dispatch)?.dispatch || null;
+  const dispatches = threadDispatches(g);
   const primaryTaskId = threadTaskIds(g).at(-1) || "";
   const openTaskId = primaryTaskId || threadShiftTaskId(g);
   const age = g.lastTs ? ageText(Date.parse(g.lastTs), Date.now(), t) : "";
@@ -398,21 +401,34 @@ function BentoCard({
           <span class="mono nx-dim">{age}</span>
         </div>
         <button type="button" class="nx-bento-tile-title" data-act="expand-card" onClick={() => onToggleExpand(g.key)}>{title || t("无标题委托")}</button>
-        {(roleInfo || (consults && consults.length > 0)) && (
+        {followUpPrompt && (
+          <div class="nx-bento-tile-ask" title={followUpPrompt} onClick={() => onToggleExpand(g.key)}>
+            {t("追问：")}{followUpPrompt}
+          </div>
+        )}
+        {(roles.length > 0 || (consults && consults.length > 0)) && (
           <div class="nx-bento-tile-meta">
-            {roleInfo?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${roleColor(roleInfo.name, roleInfo.project)}`} aria-hidden="true" />{roleInfo.project}</span>}
-            {roleInfo?.name && roleInfo.name !== roleInfo.project && <span class="nx-chip">{roleInfo.name}</span>}
+            {roles.map((rInfo) => (
+              <span key={`${rInfo.project}:${rInfo.name}`} class="nx-chip">
+                {rInfo.project && <i class="nx-sw" style={`--c:${roleColor(rInfo.name, rInfo.project)}`} aria-hidden="true" />}
+                {rInfo.project && rInfo.name && rInfo.name !== rInfo.project ? `${rInfo.project} · ${rInfo.name}` : (rInfo.project || rInfo.name)}
+              </span>
+            ))}
             {consults && consults.some((a) => a.state === "running") && <span class="nx-chip">{t("正在了解情况")}</span>}
           </div>
         )}
         {activeLine && <div class="nx-bento-tile-live" role="status" onClick={() => onToggleExpand(g.key)}>{activeLine}</div>}
         {summary && <div class="nx-bento-tile-sum" onClick={() => onToggleExpand(g.key)}>{summary}</div>}
-        {lastDispatch && <DispatchCard d={lastDispatch} go={go} />}
+        {dispatches.length > 0 && (
+          <div class="nx-bento-dispatches">
+            {dispatches.map((d) => <DispatchCard key={d.taskId} d={d} go={go} />)}
+          </div>
+        )}
         <div class="nx-bento-tile-ft">
           <button type="button" class="nx-btn sm ghost" data-act="expand-card" onClick={() => onToggleExpand(g.key)}>{t("展开详情")}</button>
-          {!!g.user && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("追问")}</button>}
+          {canContinue && <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("追问")}</button>}
           <span class="nx-spacer" />
-          {openTaskId && !lastDispatch && <button type="button" class="nx-link" onClick={() => go(openTaskId)}>{t("打开会话 ›")}</button>}
+          {openTaskId && dispatches.length === 0 && <button type="button" class="nx-link" onClick={() => go(openTaskId)}>{t("打开会话 ›")}</button>}
           {canArchive && (
             <button type="button" class="nx-btn sm nx-head-done nx-head-archive" data-act="card-archive" title={t("归档此会话，移出工作中（仍可搜回）")} onClick={() => onArchive(g, true)}>
               <DeskArchiveIcon />
@@ -462,12 +478,13 @@ function BentoCard({
         const hasLaterReply = turns.slice(idx + 1).some((x) => x.items.length > 0);
         const foldable = turns.length > 1 && turnAutoFoldable(turn, st, hasLaterReply, taskLookup);
         const turnOpen = openTurns[turn.key] ?? !foldable;
+        const firstLabel = !turn.user && turn.items.some((m) => !m.divider && !m.replyTo) ? t("主动提醒") : t("初问");
         if (!turnOpen) {
           const sum = turnFoldSummary(turn);
           return (
             <button key={turn.key} type="button" class="nx-as-turn-fold" data-turn={turn.key} aria-expanded="false" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: true }))}>
               <span class="nx-as-cons-chev" aria-hidden="true">›</span>
-              <span class="nx-as-turn-tag">{idx === 0 ? t("初问") : t("第 {0} 轮", idx + 1)}</span>
+              <span class="nx-as-turn-tag">{idx === 0 ? firstLabel : t("第 {0} 轮", idx + 1)}</span>
               <span class="nx-as-turn-q">{sum.prompt || t("较早的一问（已不在最近的记录里）")}</span>
               <span class="nx-as-turn-st">{t(sum.status)}</span>
             </button>
@@ -477,11 +494,11 @@ function BentoCard({
           <Fragment key={turn.key}>
             {(idx > 0 || foldable) && (
               <div class="nx-as-turn-sep">
-                <span>{idx === 0 ? t("初问") : t("第 {0} 轮", idx + 1)}</span>
+                <span>{idx === 0 ? firstLabel : t("第 {0} 轮", idx + 1)}</span>
                 {foldable && <button type="button" class="nx-link" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: false }))}>{t("收起这轮")}</button>}
               </div>
             )}
-            <TurnBody turn={turn} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} topicsByTask={topicsByTask} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
+            <TurnBody turn={turn} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
           </Fragment>
         );
       })}
@@ -491,7 +508,6 @@ function BentoCard({
             item={pseudoItem(`assistant:${g.key}`, assistantName())}
             target={{ kind: "assistant" }}
             dev={null}
-            task={null}
             breaker={st.breaker}
             onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
             above={
@@ -507,7 +523,7 @@ function BentoCard({
         </div>
       )}
       <div class="nx-as-foot nx-as-tail">
-        {!!g.user && !continuing && (
+        {canContinue && !continuing && (
           <button type="button" class="nx-btn sm ghost nx-as-cont" data-act="continue-thread" onClick={() => onContinue(g)}>{t("接着这件事说")}</button>
         )}
         {openTaskId && <button type="button" class="nx-link" onClick={() => go(openTaskId)}>{t("打开完整会话 ›")}</button>}
@@ -624,11 +640,11 @@ function WorkBentoCard({
 }
 
 function FocusedCardView({
-  g, st, seenAt, localSeenKeys, consults, topicsByTask, asking,
+  g, st, seenAt, localSeenKeys, consults, asking,
   onSendReply, onChoose, onResend, onAnswer, onArchive, onShare,
 }: {
   g: Thread; st: AssistantState; seenAt: string; localSeenKeys: ReadonlySet<string>;
-  consults?: AssistantActivity[]; topicsByTask: ReadonlyMap<string, TopicView>;
+  consults?: AssistantActivity[];
   asking: string[];
   onSendReply: (threadKey: string, ...message: Parameters<ComposerSend>) => Promise<boolean>;
   onChoose: (a: string, r: string) => void;
@@ -654,8 +670,11 @@ function FocusedCardView({
   const go = (taskId: string) => { navigate({ item: `as:${g.key}` }, { replace: true }); navigate({ item: taskId, turn: null }); };
   const title = boardAskItem?.headline || threadBriefTitle(g);
   const rawPrompt = String(g.user?.text || "").replace(/\s+/g, " ").trim();
-  const roleInfo = threadPrimaryRole(g);
+  const followUpPrompt = threadFollowUpPrompt(g);
+  const roles = threadRoles(g);
+  const roleInfo = roles[0] ?? threadPrimaryRole(g);
   const shiftTaskId = threadShiftTaskId(g);
+  const firstMessage = g.user ?? g.items[0];
   const allCardMsgs = turns.flatMap(({ user, items }) => (user ? [user, ...items] : items));
   const follow = useFollow(`${turns.length}|${allCardMsgs.length}|${g.lastTs}|${hasTurn ? 1 : 0}`, `as:${g.key}`);
   const focusScrollRef = follow.ref;
@@ -665,15 +684,28 @@ function FocusedCardView({
       <header class="nx-item-head nx-as-focus-head">
         <BackButton />
         <div class="nx-head-main nx-as-focus-main">
-          <h1 id="nx-item-title" class="nx-head-title" title={rawPrompt || title}>{title || t("无标题委托")}</h1>
-          {rawPrompt && rawPrompt !== title && <div class="nx-head-sub" title={rawPrompt}>{t("原话：")}{rawPrompt}</div>}
+          <h1 id="nx-item-title" class="nx-head-title" title={rawPrompt || followUpPrompt || title}>{title || t("无标题委托")}</h1>
+          {rawPrompt && rawPrompt !== title
+            ? <div class="nx-head-sub" title={rawPrompt}>{t("原话：")}{rawPrompt}</div>
+            : followUpPrompt && <div class="nx-head-sub" title={followUpPrompt}>{t("追问：")}{followUpPrompt}</div>}
           <div class="nx-head-chips">
             <span class="nx-as-st" data-state={s.key}>{t(s.label)}</span>
             {fresh && <span class="nx-new">{t("新结论")}</span>}
             {turns.length > 1 && <span class="nx-chip mono">{t("{0} 轮", turns.length)}</span>}
-            {roleInfo?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${roleColor(roleInfo.name, roleInfo.project)}`} aria-hidden="true" />{roleInfo.project}</span>}
-            {roleInfo?.name && roleInfo.name !== roleInfo.project && <span class="nx-chip">{roleInfo.name}</span>}
-            {g.user?.ts && <span class="nx-head-time mono">{t("{0} 起", hhmm(g.user.ts))}</span>}
+            {roles.length > 1
+              ? roles.map((rInfo) => (
+                  <span key={`${rInfo.project}:${rInfo.name}`} class="nx-chip">
+                    {rInfo.project && <i class="nx-sw" style={`--c:${roleColor(rInfo.name, rInfo.project)}`} aria-hidden="true" />}
+                    {rInfo.project && rInfo.name && rInfo.name !== rInfo.project ? `${rInfo.project} · ${rInfo.name}` : (rInfo.project || rInfo.name)}
+                  </span>
+                ))
+              : (
+                <>
+                  {roleInfo?.project && <span class="nx-chip"><i class="nx-sw" style={`--c:${roleColor(roleInfo.name, roleInfo.project)}`} aria-hidden="true" />{roleInfo.project}</span>}
+                  {roleInfo?.name && roleInfo.name !== roleInfo.project && <span class="nx-chip">{roleInfo.name}</span>}
+                </>
+              )}
+            {firstMessage?.ts && <span class="nx-head-time mono">{t(firstMessage.shift ? "{0} 收到" : "{0} 起", hhmm(firstMessage.ts))}</span>}
           </div>
         </div>
         <div class="nx-head-tools">
@@ -715,12 +747,13 @@ function FocusedCardView({
               const hasLaterReply = turns.slice(idx + 1).some((x) => x.items.length > 0);
               const foldable = turns.length > 1 && turnAutoFoldable(turn, st, hasLaterReply, taskLookup);
               const turnOpen = openTurns[turn.key] ?? !foldable;
+              const firstLabel = !turn.user && turn.items.some((m) => !m.divider && !m.replyTo) ? t("主动提醒") : t("初问");
               if (!turnOpen) {
                 const sum = turnFoldSummary(turn);
                 return (
                   <button key={turn.key} type="button" class="nx-as-turn-fold" data-turn={turn.key} aria-expanded="false" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: true }))}>
                     <span class="nx-as-cons-chev" aria-hidden="true">›</span>
-                    <span class="nx-as-turn-tag">{idx === 0 ? t("初问") : t("第 {0} 轮", idx + 1)}</span>
+                    <span class="nx-as-turn-tag">{idx === 0 ? firstLabel : t("第 {0} 轮", idx + 1)}</span>
                     <span class="nx-as-turn-q">{sum.prompt || t("较早的一问（已不在最近的记录里）")}</span>
                     <span class="nx-as-turn-st">{t(sum.status)}</span>
                   </button>
@@ -730,11 +763,11 @@ function FocusedCardView({
                 <Fragment key={turn.key}>
                   {(idx > 0 || foldable) && (
                     <div class="nx-as-turn-sep">
-                      <span>{idx === 0 ? t("初问") : t("第 {0} 轮", idx + 1)}</span>
+                      <span>{idx === 0 ? firstLabel : t("第 {0} 轮", idx + 1)}</span>
                       {foldable && <button type="button" class="nx-link" onClick={() => setOpenTurns((p) => ({ ...p, [turn.key]: false }))}>{t("收起这轮")}</button>}
                     </div>
                   )}
-                  <TurnBody turn={turn} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} topicsByTask={topicsByTask} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
+                  <TurnBody turn={turn} st={st} consults={activityForTurn(consults, turn.key, idx === 0, turnKeys)} resolved={resolved} go={go} onChoose={onChoose} onResend={onResend} onAnswer={onAnswer} />
                 </Fragment>
               );
             })}
@@ -750,7 +783,6 @@ function FocusedCardView({
         item={pseudoItem(`assistant:${g.key}`, assistantName())}
         target={{ kind: "assistant" }}
         dev={null}
-        task={null}
         breaker={st.breaker}
         onBreakerReset={() => { void refreshAssistant(); void refreshWork(); }}
         above={archived ? (
@@ -890,9 +922,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
   }, [continuing, composerOpen]);
 
   const st = assistant.value;
-  const topics = useTopics(st?.messages.length || 0);
-  const topicsByTask = new Map<string, TopicView>();
-  for (const tp of topics) if (tp.masterTaskId) topicsByTask.set(tp.masterTaskId, tp);
   // 主对话 Bento 卡片墙始终完整呈现全部事项卡片（与 iOS / Android 同口径），不被历史 /new 分隔线清空首页
   const threads = st ? asThreads(st) : [];
   const consults = activityByThread(st), asking = runningRoles(st);
@@ -1130,7 +1159,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
   };
 
   const renderedTaskIds = new Set(threads.flatMap((g) => threadTaskIds(g)));
-  const orphanTopics = topics.filter((tp) => tp.status !== "done" && !renderedTaskIds.has(tp.masterTaskId));
   // 主对话「全部工作中」视图：纳入未被主助手事卡覆盖的活跃角色直派会话（排除 PR / 静默例行 / 协作室 / 子任务 / 已归档）
   const directRoleItems = visibleWorkItems(workItems.value?.items as WorkItemX[] | undefined).filter((it) => {
     if (it.kind === "pr" || it.kind === "ask" || it.room) return false;
@@ -1246,8 +1274,19 @@ export function AssistantView({ itemId }: { itemId: string }) {
 
   const sendReplyToThread = async (threadKey: string, ...[text, imgs, cmid, engine, uploadScope]: Parameters<ComposerSend>) => {
     const res = await sendToAssistant(text, cmid, imgs, threadKey, engine, uploadScope);
-    if (res.ok) { setContinuing(null); setFilter("all"); }
+    if (res.ok) {
+      setContinuing(null);
+      setFilter("all");
+      setExpandedKeys((p) => ({ ...p, [threadKey]: true }));
+    }
     await Promise.all([refreshAssistant(), refreshWork()]);
+    if (res.ok) {
+      resetCardOrder(false);
+      requestAnimationFrame(() => {
+        const card = scrollRef.current?.querySelector<HTMLElement>(`.nx-as-block[data-key="${escapeAttr(threadKey)}"]`);
+        card?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+      });
+    }
     return res.ok;
   };
 
@@ -1300,7 +1339,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
         seenAt={seenAt}
         localSeenKeys={localSeenKeys}
         consults={consults.byThread.get(focused.key)}
-        topicsByTask={topicsByTask}
         asking={asking}
         onSendReply={sendReplyToThread}
         onChoose={(a, r) => void choose(a, r)}
@@ -1323,7 +1361,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
       expanded={isCardExpanded(g)}
       continuing={continuing?.key === g.key}
       consults={consults.byThread.get(g.key)}
-      topicsByTask={topicsByTask}
       onToggleExpand={toggleExpand}
       onContinue={startContinue}
       onCancelContinue={() => { captureCardAnchor(g.key); setContinuing(null); }}
@@ -1486,7 +1523,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
                   item={pseudoItem("assistant", assistantName())}
                   target={{ kind: "assistant" }}
                   dev={null}
-                  task={null}
                   breaker={st?.breaker}
                   onBreakerReset={() => { setComposerOpen(true); void refreshAssistant(); void refreshWork(); }}
                   placeholder={t("跟 {0} 说要办的事（Enter 发送，Shift+Enter 换行）", assistantName())}
@@ -1590,7 +1626,6 @@ export function AssistantView({ itemId }: { itemId: string }) {
                 </div>
               );
             })}
-            {orphanTopics.map((tp) => <div key={tp.id} data-span="2"><TopicCard topic={tp} go={(id) => navigate({ item: id, turn: null })} /></div>)}
             {st && assistantError.value && <div data-span="2" class="nx-stale">{t("刷新失败，下面是上一次拿到的内容：{0}", assistantError.value)}</div>}
             {busy && !hasTurn && !st?.breaker && (
               <div data-span="2" class="nx-live-line" data-state="run">

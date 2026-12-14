@@ -205,13 +205,10 @@ struct UpdateSheet: View {
 
                     if !rel.notes.isEmpty {
                         ScrollView {
-                            Text(rel.notes)
-                                .font(.owBodyS)
-                                .foregroundStyle(OW.text)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            MarkdownText(text: rel.notes)
                                 .padding(12)
                         }
-                        .frame(maxHeight: 180)
+                        .frame(maxHeight: 220)
                         .background(OW.surface2, in: RoundedRectangle(cornerRadius: OWRadius.s, style: .continuous))
                     }
 

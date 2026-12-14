@@ -7,11 +7,6 @@ import { isWithin } from "./path-within.ts";
 
 const roleWorkspaceBase = (home = homedir()) => join(home, ".ownward", "workspaces");
 
-export function isRoleWorkspacePath(path: string, actual: string): boolean {
-  const canonicalBase = roleWorkspaceBase(realpathSync(homedir()));
-  return isWithin(roleWorkspaceBase(), resolve(path)) || isWithin(canonicalBase, resolve(path)) || isWithin(canonicalBase, actual);
-}
-
 export function roleWorkspaceRoot(dataRoot = DATA, opts: { create?: boolean } = {}): string {
   const namespace = new Bun.CryptoHasher("sha256").update(resolve(dataRoot)).digest("hex").slice(0, 20);
   const root = join(roleWorkspaceBase(), namespace);

@@ -28,7 +28,7 @@ import { assistantName } from "./assistant-name.ts";
 import { BRAND_FAVICON_LINK_TAG, injectShareBrandHead } from "./brand-icon.ts";
 import { isStrictlyWithin } from "./path-within.ts";
 import { getRole } from "./roles.ts";
-import type { ShareContextBrief } from "./share-envelope.ts";
+import { extractShareTokensFromText, type ShareContextBrief } from "./share-envelope.ts";
 import { cfg, DATA, ensureDir, expandHome, log, workbenchUrl } from "./util.ts";
 
 export type ShareVisibility = "private" | "passcode" | "link";
@@ -167,6 +167,8 @@ export interface PublishShareInput {
   callerSource?: ShareSource;
   callerIsOrgMain?: boolean;
   allowedTaskIds?: readonly string[];
+  /** 用户原话中显式贴出的分享 token（经主会话台账/当前轮次确认），允许新开任务原地更新对应分享页 */
+  allowedShareIds?: readonly string[];
 }
 
 export interface PublishShareResult {
@@ -224,8 +226,6 @@ export const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{20,64}$/;
 export const SHARE_PASSCODE_COOKIE = "ownward_share_code";
 export const SHARE_PRIVATE_DENIED_TEXT = "此页面为私密分享，仅工作台本人可查看";
 export const SHARE_PASSCODE_REQUIRED_TEXT = "此页面需要访问码才能查看";
-/** 保留导出名给历史测试或外部引用对照（已不再引导输入 Ownward 主令牌） */
-export const SHARE_AUTH_REQUIRED_TEXT = SHARE_PRIVATE_DENIED_TEXT;
 /** 6 位默认去歧义访问码字符集：大写字母 + 数字，剔除 0/O/1/I/L */
 export const SHARE_PASSCODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 export const SHARE_PASSCODE_RE = /^[\x21-\x7e]{4,32}$/;
@@ -666,55 +666,57 @@ function normalizeRevisionSnapshots(raw: unknown): ShareRevisionSnapshot[] | und
 function readIndex(root: string): ShareIndexFile {
   const file = indexFilePath(root);
   if (!existsSync(file)) return { version: 1, items: [] };
+  let raw: unknown;
   try {
-    const raw = JSON.parse(readFileSync(file, "utf8"));
-    const items: ShareEntry[] = [];
-    if (Array.isArray(raw?.items)) {
-      for (const x of raw.items) {
-        if (!x || typeof x !== "object") continue;
-        const e = x as Record<string, unknown>;
-        if (typeof e.token !== "string" || !SHARE_TOKEN_RE.test(e.token)) continue;
-        if (typeof e.relDir !== "string" || !e.relDir) continue;
-        if (typeof e.entry !== "string" || !e.entry) continue;
-        const source = normalizeSource(e.source, e.roleId, e.taskId);
-        const vis = normalizeShareVisibility(e.visibility);
-        const pv = typeof e.passcodeVersion === "number" && Number.isInteger(e.passcodeVersion) && e.passcodeVersion >= 0
-          ? e.passcodeVersion
-          : (typeof e.passcodeHash === "string" && e.passcodeHash ? 1 : 0);
-        const revision = normalizeShareRevision(e.revision);
-        const revisions = normalizeRevisionSnapshots(e.revisions);
-        items.push({
-          token: e.token,
-          title: typeof e.title === "string" && e.title.trim() ? e.title.trim() : e.slug ? String(e.slug) : "未命名分享",
-          slug: typeof e.slug === "string" ? e.slug : "report",
-          relDir: e.relDir,
-          entry: e.entry,
-          visibility: vis,
-          ...(typeof e.isDir === "boolean" ? { isDir: e.isDir } : {}),
-          ...(typeof e.summary === "string" && e.summary.trim() ? { summary: e.summary.trim() } : {}),
-          ...(typeof e.passcodeHash === "string" && e.passcodeHash ? { passcodeHash: e.passcodeHash } : {}),
-          ...(typeof e.passcodeCipher === "string" && e.passcodeCipher ? { passcodeCipher: e.passcodeCipher } : {}),
-          passcodeVersion: pv,
-          ...(source ? { source } : {}),
-          ...(source?.roleId ? { roleId: source.roleId } : {}),
-          ...(source?.taskId ? { taskId: source.taskId } : {}),
-          createdAt: typeof e.createdAt === "string" && e.createdAt ? e.createdAt : new Date(0).toISOString(),
-          ...(typeof e.updatedAt === "string" && e.updatedAt ? { updatedAt: e.updatedAt } : {}),
-          expiresAt: typeof e.expiresAt === "string" && e.expiresAt.trim() ? e.expiresAt.trim() : null,
-          bytes: typeof e.bytes === "number" && Number.isFinite(e.bytes) ? e.bytes : 0,
-          revision,
-          ...(typeof e.changeNote === "string" && e.changeNote.trim() ? { changeNote: e.changeNote.trim() } : {}),
-          ...(typeof e.restoredFromRevision === "number" && Number.isInteger(e.restoredFromRevision) && e.restoredFromRevision >= 1
-            ? { restoredFromRevision: e.restoredFromRevision }
-            : {}),
-          ...(revisions ? { revisions } : {}),
-        });
-      }
-    }
-    return { version: 1, items };
-  } catch {
-    return { version: 1, items: [] };
+    raw = JSON.parse(readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new Error(`分享索引文件损坏 (${file}): ${e instanceof Error ? e.message : String(e)}`);
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Array.isArray((raw as any).items)) {
+    throw new Error(`分享索引文件结构非法 (${file})`);
+  }
+  const items: ShareEntry[] = [];
+  for (const x of (raw as { items: unknown[] }).items) {
+    if (!x || typeof x !== "object") continue;
+    const e = x as Record<string, unknown>;
+    if (typeof e.token !== "string" || !SHARE_TOKEN_RE.test(e.token)) continue;
+    if (typeof e.relDir !== "string" || !e.relDir) continue;
+    if (typeof e.entry !== "string" || !e.entry) continue;
+    const source = normalizeSource(e.source, e.roleId, e.taskId);
+    const vis = normalizeShareVisibility(e.visibility);
+    const pv = typeof e.passcodeVersion === "number" && Number.isInteger(e.passcodeVersion) && e.passcodeVersion >= 0
+      ? e.passcodeVersion
+      : (typeof e.passcodeHash === "string" && e.passcodeHash ? 1 : 0);
+    const revision = normalizeShareRevision(e.revision);
+    const revisions = normalizeRevisionSnapshots(e.revisions);
+    items.push({
+      token: e.token,
+      title: typeof e.title === "string" && e.title.trim() ? e.title.trim() : e.slug ? String(e.slug) : "未命名分享",
+      slug: typeof e.slug === "string" ? e.slug : "report",
+      relDir: e.relDir,
+      entry: e.entry,
+      visibility: vis,
+      ...(typeof e.isDir === "boolean" ? { isDir: e.isDir } : {}),
+      ...(typeof e.summary === "string" && e.summary.trim() ? { summary: e.summary.trim() } : {}),
+      ...(typeof e.passcodeHash === "string" && e.passcodeHash ? { passcodeHash: e.passcodeHash } : {}),
+      ...(typeof e.passcodeCipher === "string" && e.passcodeCipher ? { passcodeCipher: e.passcodeCipher } : {}),
+      passcodeVersion: pv,
+      ...(source ? { source } : {}),
+      ...(source?.roleId ? { roleId: source.roleId } : {}),
+      ...(source?.taskId ? { taskId: source.taskId } : {}),
+      createdAt: typeof e.createdAt === "string" && e.createdAt ? e.createdAt : new Date(0).toISOString(),
+      ...(typeof e.updatedAt === "string" && e.updatedAt ? { updatedAt: e.updatedAt } : {}),
+      expiresAt: typeof e.expiresAt === "string" && e.expiresAt.trim() ? e.expiresAt.trim() : null,
+      bytes: typeof e.bytes === "number" && Number.isFinite(e.bytes) ? e.bytes : 0,
+      revision,
+      ...(typeof e.changeNote === "string" && e.changeNote.trim() ? { changeNote: e.changeNote.trim() } : {}),
+      ...(typeof e.restoredFromRevision === "number" && Number.isInteger(e.restoredFromRevision) && e.restoredFromRevision >= 1
+        ? { restoredFromRevision: e.restoredFromRevision }
+        : {}),
+      ...(revisions ? { revisions } : {}),
+    });
+  }
+  return { version: 1, items };
 }
 
 function writeIndex(root: string, data: ShareIndexFile): void {
@@ -726,7 +728,7 @@ function writeIndex(root: string, data: ShareIndexFile): void {
 }
 
 export function sanitizeShareSlug(raw: string): string {
-  const cleaned = String(raw || "")
+  const cleaned = raw
     .normalize("NFKD")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -1003,10 +1005,12 @@ function nextVersionLocation(
 
 function assertShareUpdateOwnership(
   existing: ShareEntry,
-  opts: { callerSource?: ShareSource; callerIsOrgMain?: boolean; allowedTaskIds?: readonly string[] },
+  opts: { callerSource?: ShareSource; callerIsOrgMain?: boolean; allowedTaskIds?: readonly string[]; allowedShareIds?: readonly string[] },
 ): void {
   const callerSrc = opts.callerSource;
   if (!callerSrc) return;
+  const allowedShares = new Set(opts.allowedShareIds ?? []);
+  if (allowedShares.has(existing.token)) return;
   const target = existing.source;
   if (!target) {
     throw new Error(`无权原地更新分享「${existing.token}」：该分享缺少归属来源记录，不能被当前会话覆盖。请核对 share_id，或省略 share_id 新建分享。`);
@@ -1069,6 +1073,7 @@ export function publishShare(
       callerSource: input.callerSource,
       callerIsOrgMain: input.callerIsOrgMain,
       allowedTaskIds: input.allowedTaskIds,
+      allowedShareIds: input.allowedShareIds,
     });
 
     const title = typeof input.title === "string" && input.title.trim()
@@ -1250,6 +1255,9 @@ export function publishShare(
   const containerRel = `${ym}/${ymd}-${slug}-${shortId}`;
   const relDir = `${containerRel}/r1`;
 
+  // 先校验现有索引可读，避免索引文件损坏时先写出孤儿分享目录再报错
+  const index = readIndex(root);
+
   let staged: ReturnType<typeof stageShareContent>;
   try {
     staged = stageShareContent(join(root, containerRel), "r1", input, title);
@@ -1297,7 +1305,6 @@ export function publishShare(
     ...(changeNote ? { changeNote } : {}),
   };
 
-  const index = readIndex(root);
   index.items.unshift(entry);
   try {
     writeIndex(root, index);
@@ -1407,21 +1414,24 @@ export function listSharesForContext(opts: {
   threadId?: string;
   sessionId?: string;
   roleId?: string;
+  shareIds?: readonly string[];
   root?: string;
   now?: number;
   baseUrl?: string;
   limit?: number;
 } = {}): ShareContextBrief[] {
   const taskSet = new Set((opts.taskIds ?? []).map((x) => x.trim()).filter(Boolean));
+  const shareSet = new Set((opts.shareIds ?? []).map((x) => x.trim()).filter(Boolean));
   const threadId = opts.threadId?.trim() || "";
   const sessionId = opts.sessionId?.trim() || "";
   const roleId = opts.roleId?.trim() || "";
-  if (!taskSet.size && !threadId && !sessionId) return [];
+  if (!taskSet.size && !shareSet.size && !threadId && !sessionId) return [];
   const root = shareRoot(opts.root);
   if (!existsSync(indexFilePath(root))) return [];
   const limit = Math.max(1, Math.min(20, opts.limit ?? 8));
   const all = listShares({ root, includeExpired: false, now: opts.now, baseUrl: opts.baseUrl });
   const matched = all.filter((item) => {
+    if (shareSet.size && shareSet.has(item.token)) return true;
     const src = item.source;
     const itemTaskId = src?.taskId || item.taskId || "";
     const itemThreadId = src?.threadId || "";
@@ -1509,7 +1519,12 @@ export function updateShare(
   if (!SHARE_TOKEN_RE.test(token)) return { ok: false, status: 400, msg: "无效的分享 ID" };
   const root = shareRoot(opts.root);
   const now = opts.now ?? Date.now();
-  const index = readIndex(root);
+  let index: ShareIndexFile;
+  try {
+    index = readIndex(root);
+  } catch (e) {
+    return { ok: false, status: 500, msg: e instanceof Error ? e.message : String(e) };
+  }
   const idx = index.items.findIndex((x) => x.token === token);
   if (idx < 0) return { ok: false, status: 404, msg: "分享不存在" };
 
@@ -1611,7 +1626,12 @@ export function rollbackShare(
   const root = shareRoot(opts.root);
   const now = opts.now ?? Date.now();
   const nowIso = new Date(now).toISOString();
-  const index = readIndex(root);
+  let index: ShareIndexFile;
+  try {
+    index = readIndex(root);
+  } catch (e) {
+    return { ok: false, status: 500, msg: e instanceof Error ? e.message : String(e) };
+  }
   const idx = index.items.findIndex((x) => x.token === token);
   if (idx < 0) return { ok: false, status: 404, msg: "分享不存在" };
 
@@ -1743,7 +1763,7 @@ export function deleteShares(tokens: readonly string[], opts: { root?: string } 
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of tokens) {
-    const tok = String(raw || "").trim();
+    const tok = raw.trim();
     if (!tok || seen.has(tok)) continue;
     seen.add(tok);
     unique.push(tok);
@@ -2142,9 +2162,10 @@ export function resolveShareRequest(
   }
 }
 
-async function captureCallerContext(caller: ToolCaller): Promise<{ source?: ShareSource; isOrgMain: boolean; allowedTaskIds: string[] }> {
+async function captureCallerContext(caller: ToolCaller): Promise<{ source?: ShareSource; isOrgMain: boolean; allowedTaskIds: string[]; allowedShareIds: string[] }> {
   const source: ShareSource = {};
   const allowedTaskIds = new Set<string>();
+  const allowedShareIds = new Set<string>();
   if (caller.sessionId) source.sessionId = caller.sessionId;
   const isOrgMain = caller.kind === "org-main" || caller.mainTask?.kind === "org-main";
   if (isOrgMain) {
@@ -2159,6 +2180,7 @@ async function captureCallerContext(caller: ToolCaller): Promise<{ source?: Shar
       if (user) {
         const rawTid = user.threadId || user.id;
         source.threadId = resolveCurrentThreadRoot(all, rawTid, user.id) || rawTid;
+        for (const sid of extractShareTokensFromText(user.text)) allowedShareIds.add(sid);
       } else if (caller.mainTask?.orgCardKey?.startsWith("card:")) {
         source.threadId = caller.mainTask.orgCardKey.slice("card:".length).split("|")[0];
       }
@@ -2192,8 +2214,12 @@ async function captureCallerContext(caller: ToolCaller): Promise<{ source?: Shar
     if (source.taskId) {
       try {
         const ledger = readLedger();
-        const hit = ledger.find((r) => (r.taskId === source.taskId || (caller.mainTask?.mainRequestId && r.id === caller.mainTask.mainRequestId)) && r.threadId);
-        if (hit?.threadId) source.threadId = hit.threadId;
+        const hits = ledger.filter((r) => r.taskId === source.taskId || (caller.mainTask?.mainRequestId && r.id === caller.mainTask.mainRequestId));
+        const hitWithThread = hits.find((r) => r.threadId);
+        if (hitWithThread?.threadId) source.threadId = hitWithThread.threadId;
+        for (const r of hits) {
+          for (const sid of r.shareIds ?? []) allowedShareIds.add(sid);
+        }
       } catch { /* best-effort */ }
     }
   }
@@ -2201,13 +2227,14 @@ async function captureCallerContext(caller: ToolCaller): Promise<{ source?: Shar
     source: Object.keys(source).length > 0 ? source : undefined,
     isOrgMain,
     allowedTaskIds: [...allowedTaskIds],
+    allowedShareIds: [...allowedShareIds],
   };
 }
 
 export function registerShareTools(): void {
   registerAgentTool({
     name: "publish_share",
-    kinds: ["task", "topic-master", "org-main"],
+    kinds: ["task", "org-main"],
     description: [
       "将非项目类产出（调研报告、数据对比、专题分析、复盘简报、可视化展示等）以自包含 HTML 发布到 Ownward share 目录，返回按权限档位区分的分享链接：",
       "- passcode（默认）：凭码访问（/share/code/<token>），自动生成 6 位访问码、单页隔离，不暴露 Ownward 主令牌；",
@@ -2264,6 +2291,7 @@ export function registerShareTools(): void {
           ...(ctx.source ? { source: ctx.source, callerSource: ctx.source } : {}),
           callerIsOrgMain: ctx.isOrgMain,
           allowedTaskIds: ctx.allowedTaskIds,
+          allowedShareIds: ctx.allowedShareIds,
         });
         const expText = res.entry.expiresAt ? `有效期至 ${res.entry.expiresAt.slice(0, 10)}` : "永久有效";
         const codePart = res.passcode ? `（访问码：${res.passcode}，${expText}）` : `（${expText}）`;
@@ -2301,7 +2329,7 @@ export function registerShareTools(): void {
 
   registerAgentTool({
     name: "list_shares",
-    kinds: ["task", "topic-master", "org-main"],
+    kinds: ["task", "org-main"],
     annotations: { readOnlyHint: true },
     description: "列出近期发布到 Ownward share 目录的 HTML 分享页（share_id、标题、版本号、链接、权限档位「凭码/免登/私密」、来源、更新时间与有效期）。传 scope=\"current\" 可仅查看当前任务/当前对话卡片已发布的分享，便于获取 share_id 原地更新。",
     inputSchema: {
@@ -2337,7 +2365,10 @@ export function registerShareTools(): void {
 
         if (scope === "current" && ctx) {
           const allowedSet = new Set(ctx.allowedTaskIds);
-          if (ctx.isOrgMain) {
+          const allowedShareSet = new Set(ctx.allowedShareIds);
+          if (allowedShareSet.has(x.token)) {
+            // 用户原话显式贴出的分享页，允许在 scope=current 下查到并原地更新
+          } else if (ctx.isOrgMain) {
             const byThread = Boolean(ctx.source?.threadId && itemThreadId === ctx.source.threadId);
             const byTask = Boolean(itemTaskId && allowedSet.has(itemTaskId));
             const bySession = Boolean(!ctx.source?.threadId && !itemThreadId && !itemTaskId && ctx.source?.sessionId && src?.sessionId === ctx.source.sessionId);

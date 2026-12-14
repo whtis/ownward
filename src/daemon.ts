@@ -2,7 +2,6 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { openAction, sweepActions } from "./actions.ts";
-import { TASK_FAIL, optionsOf } from "./choice-options.ts";
 import { applyTaskOutcome, taskInterruptLabel } from "./task-outcome.ts";
 import { loadTasks, reapExited, updateTask } from "./dispatch.ts";
 import { harvestTask } from "./harvest.ts";
@@ -15,10 +14,8 @@ import { DATA, cfg, ensureDir, log, rotateLogFile, startConfigWatch, taskLink, u
 import { roomRoute, taskRoute } from "./notify-target.ts";
 import { ensureCompatibleSchema } from "./storage/schema.ts";
 import { recoverClaims } from "./spool.ts";
-import { reconcileLegacySessionsLogged } from "./sessions/reconcile-log.ts";
 import { recoverDispatchingRuns } from "./runs/repository.ts";
-import { effectiveSessionMigrationMode, parseSessionMigrationMode } from "./kernel/sessions/contracts.ts";
-import { closeLegacyRunningAtStartup } from "./kernel/sessions/legacy-startup-close.ts";
+import { recoverStartupLaunches } from "./kernel/sessions/startup-launch-recovery.ts";
 
 const PID_FILE = join(DATA, "daemon.pid");
 
@@ -117,11 +114,10 @@ export interface RunnerStartupGate {
 }
 
 export async function requireRunnerStartupGate(
-  sessionMode: "off" | "runner",
   dataRoot = DATA,
   options: { attempts?: number; delayMs?: number; expectedBuild?: string; requiredProviders?: readonly string[] } = {},
 ): Promise<RunnerStartupGate> {
-  if (sessionMode !== "runner" || process.env.OWNWARD_TEST) return { ok: true, required: false };
+  if (process.env.OWNWARD_TEST) return { ok: true, required: false };
   const [{ RunnerClient }, { parseRunnerHealth }] = await Promise.all([import("./runner/client.ts"), import("./runner/health-contract.ts")]);
   const attempts = options.attempts ?? 4, delayMs = options.delayMs ?? 250;
   let detail = "Runner unavailable";
@@ -147,14 +143,6 @@ export async function requireRunnerStartupGate(
 }
 
 async function main() {
-  let sessionMode: "off" | "runner";
-  try {
-    sessionMode = parseSessionMigrationMode(cfg.architecture?.sessionRunnerMode);
-    effectiveSessionMigrationMode(sessionMode, "__startup_validation__", cfg.architecture?.sessionRunnerTaskIds);
-  } catch (e) {
-    console.error(`Ownward config gate: ${e instanceof Error ? e.message : String(e)}`);
-    process.exit(78);
-  }
   try {
     ensureCompatibleSchema(DATA);
   } catch (e) {
@@ -164,7 +152,6 @@ async function main() {
   startConfigWatch();
 
   if (process.env.OWNWARD_TEST) {
-    reconcileLegacySessionsLogged(DATA, "[startup]");
     try { recoverClaims(DATA); } catch (e) { log(`spool recovery failed: ${e}`); }
     const port = parseInt(process.env.OWNWARD_TEST_PORT || "", 10) || 4519;
     cfg.dashboard = { ...cfg.dashboard, port };
@@ -177,12 +164,10 @@ async function main() {
     .filter(([, value]: any) => value?.enabled !== false)
     .map(([id]) => id === "claude-code" ? "claude" : id)
     .filter((id) => id === "claude" || id === "codex");
-  const runnerGate = await requireRunnerStartupGate(sessionMode, DATA, { requiredProviders });
-  if (sessionMode === "runner") {
-    void import("./kernel/sessions/service.ts")
-      .then(({ KernelSessionService }) => new KernelSessionService(DATA, { mode: "runner", roots: cfg.architecture?.allowedRoots ?? [], taskIds: cfg.architecture?.sessionRunnerTaskIds ?? [] }).resumePending())
-      .catch((error) => log(`session runner bridge recovery unavailable (fail-closed): ${error instanceof Error ? error.message : error}`));
-  }
+  const runnerGate = await requireRunnerStartupGate(DATA, { requiredProviders });
+  void import("./kernel/sessions/service.ts")
+    .then(({ KernelSessionService }) => new KernelSessionService(DATA, { roots: cfg.architecture?.allowedRoots ?? [] }).resumePending())
+    .catch((error) => log(`session runner bridge recovery unavailable (fail-closed): ${error instanceof Error ? error.message : error}`));
 
   acquireLock();
   updateState((state) => {
@@ -205,12 +190,11 @@ async function main() {
     });
   }
 
-  reconcileLegacySessionsLogged(DATA, "[startup]");
   try {
-    const result = closeLegacyRunningAtStartup(DATA, new Date().toISOString(), (entry) => log(`legacy startup close audit: ${JSON.stringify(entry)}`));
-    if (result.closed) log(`legacy startup close: ${result.closed} running task(s) → exited(130)`);
+    const result = recoverStartupLaunches(DATA, new Date().toISOString(), (entry) => log(`startup launch recovery audit: ${JSON.stringify(entry)}`));
+    if (result.closed) log(`startup launch recovery: ${result.closed} running task(s) → exited(130)`);
   } catch (e) {
-    log(`legacy startup close unavailable (fail-closed): ${e instanceof Error ? e.message : String(e)}`);
+    log(`startup launch recovery unavailable (fail-closed): ${e instanceof Error ? e.message : String(e)}`);
   }
   try {
     const recovered = recoverDispatchingRuns(DATA, "daemon_restarted_during_dispatch");
@@ -266,17 +250,10 @@ async function main() {
   const triageMs = (cfg.triage.intervalMin || 20) * 60_000;
   if (!staging) setInterval(() => runTriage().catch((e) => log(`triage: ${e}`)), triageMs);
 
-  if (sessionMode === "off") {
-    void import("./session-service.ts").then(async (m) => {
-      if (await m.sweepLegacyApprovalsIfPresent()) setInterval(() => m.sweepLegacyApprovalsIfPresent(), 60_000);
-    }).catch((e) => log(`legacy approval sweep disabled: ${e instanceof Error ? e.name : "unknown"}`));
-  }
-  if (sessionMode !== "off") {
-    void import("./kernel/sessions/approval-sweep.ts").then(async (m) => {
-      setInterval(() => void m.sweepRunnerApprovals().catch((e) => log(`approval sweep: ${e instanceof Error ? e.name : "unknown"}`)), 60_000);
-      (await import("./kernel/sessions/service.ts")).onRunnerApprovalRequested((root) => { if (root === DATA) m.kickRunnerApprovalSweep(root); });
-    }).catch((e) => log(`approval sweep disabled: ${e instanceof Error ? e.name : "unknown"}`));
-  }
+  void import("./kernel/sessions/approval-sweep.ts").then(async (m) => {
+    setInterval(() => void m.sweepRunnerApprovals().catch((e) => log(`approval sweep: ${e instanceof Error ? e.name : "unknown"}`)), 60_000);
+    (await import("./kernel/sessions/service.ts")).onRunnerApprovalRequested((root) => { if (root === DATA) m.kickRunnerApprovalSweep(root); });
+  }).catch((e) => log(`approval sweep disabled: ${e instanceof Error ? e.name : "unknown"}`));
   // 终态即时收尾（单飞串行，避免终态事件与定时 watchSec 竞态，消除 shift_history 已 ok 但 tasks.json 滞留 running 的 60s 窗口）
   let reapKickRunning = false, reapKickDirty = false;
   const kickReap = () => {
@@ -326,7 +303,7 @@ async function main() {
     })();
   };
 
-  if (sessionMode !== "off") {
+  {
     // 任务 turn 到达终态立即保序唤醒：同步收敛 tasks.json，并让 sweepAgentLedger 把 outcome 落进台账，再让 sweepAssistantReports 投影回主对话；
     // 10s / watchSec 定时巡检照常保留作重启/遗漏兜底。
     let reportKickRunning = false, reportKickDirty = false;
@@ -382,18 +359,18 @@ async function main() {
       if (n) log(`assistant: ${n} 句飞书来的没处理完，已回话请重发`);
     }).catch((e) => log(`assistant recover: ${e}`));
   }
-  if (sessionMode !== "off" && !staging) {
+  if (!staging) {
     void import("./shift/service.ts").then((m) => {
       m.shiftService().setOnSettled(() => kickReap());
       m.shiftService().start();
     }).catch((e) => log(`shift service start failed: ${e}`));
   }
-  if (sessionMode !== "off") setInterval(() => { import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`)); }, 10_000);
-  if (sessionMode !== "off") setInterval(() => { import("./pr-watch-runner.ts").then((m) => m.sweepPrWatch()).catch((e) => log(`pr watch sweep: ${e}`)); }, 180_000);
-  if (sessionMode !== "off") setInterval(() => { import("./watchdog.ts").then((m) => m.sweepWatchdog()).catch((e) => log(`watchdog sweep: ${e}`)); }, 60_000);
-  if (sessionMode !== "off") setInterval(() => { import("./session-compact.ts").then((m) => m.sweepCompaction()).catch((e) => log(`compact sweep: ${e}`)); }, 120_000);
+  setInterval(() => { import("./agent-mcp.ts").then((m) => m.sweepAgentLedger()).catch((e) => log(`agent ledger sweep: ${e}`)); }, 10_000);
+  setInterval(() => { import("./pr-watch-runner.ts").then((m) => m.sweepPrWatch()).catch((e) => log(`pr watch sweep: ${e}`)); }, 180_000);
+  setInterval(() => { import("./watchdog.ts").then((m) => m.sweepWatchdog()).catch((e) => log(`watchdog sweep: ${e}`)); }, 60_000);
+  setInterval(() => { import("./session-compact.ts").then((m) => m.sweepCompaction()).catch((e) => log(`compact sweep: ${e}`)); }, 120_000);
 
-  if (sessionMode !== "off") {
+  {
     const archive = () => void import("./runner/journals.ts").then((m) => {
       const r = m.archiveRunnerEvents(DATA);
       if (r.archived) log(`event archive: 归档 ${r.archived} 条${r.droppedDeltas ? `（裁冗余 delta ${r.droppedDeltas} 条）` : ""} / ${r.sessions.length} 个会话，热 journal 余 ${r.kept} 条`);
@@ -460,6 +437,7 @@ async function main() {
   if (!staging) {
     setInterval(() => { import("./calendar.ts").then((m) => m.sweepMeetingReminders()).catch((e) => log(`meeting reminders: ${e}`)); }, 60_000);
     setInterval(() => { import("./git-hygiene.ts").then((m) => m.sweepGitHygieneSchedule()).catch((e) => log(`git-hygiene: ${e}`)); }, 60_000);
+    setInterval(() => { import("./memory.ts").then((m) => m.sweepDailyMemoryExtract()).catch((e) => log(`daily memory extract: ${e}`)); }, 60_000);
     setTimeout(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 90_000);
     setInterval(() => { import("./share.ts").then((m) => { const n = m.pruneExpiredShares(); if (n) log(`share prune: 清理 ${n} 个过期分享目录`); }).catch((e) => log(`share prune: ${e}`)); }, 86_400_000);
     setTimeout(() => {
@@ -469,7 +447,7 @@ async function main() {
   }
 
   startServer();
-  if (sessionMode === "runner") {
+  {
     const wakeQueue = () => void import("./breaker-actions.ts").then((m) => m.resumeBackgroundAIQueue())
       .catch((e) => log(`breaker queue wake: ${e instanceof Error ? e.name : "unknown"}`));
     setInterval(wakeQueue, 10_000);

@@ -1,35 +1,15 @@
 // 会话内交付 / 拍板回执卡 DOM 冒烟（happy-dom）：
 // 覆盖全部状态（运行中 / 等待 Runner 空闲升级生产 / 已上线生产 / 仅预发布 / 已开 PR / 失败 / 暂不发布 / 搁置带理由 /
 // 非交付拍板）、历史会话 /compact 后不丢且过程入口排在尾随回执卡之前、以及 hasActiveDeliveryReceipt 轮询判定。
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { expect, test } from "bun:test";
+import { useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=20261207-wt4n&view=chat" });
-const g = globalThis as any;
-const KEYS = [
-  "window", "document", "navigator", "location", "history", "localStorage", "sessionStorage",
-  "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent",
-  "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame",
-  "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement",
-];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-
-beforeAll(async () => {
-  for (const k of KEYS) {
-    saved[k] = g[k];
-    const v = (win as any)[k];
-    g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v;
-  }
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  (await import("../time.ts")).configureTime({ timeZone: "Asia/Shanghai", locale: "zh-CN" });
-});
-
-afterAll(() => {
-  for (const k of Object.keys(saved)) g[k] = saved[k];
-  win.close();
+const { h, render, act } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=20261207-wt4n&view=chat",
+  resetRouter: false,
+  setup: async () => {
+    (await import("../time.ts")).configureTime({ timeZone: "Asia/Shanghai", locale: "zh-CN" });
+  },
 });
 
 async function mountChat(messages: any[]) {

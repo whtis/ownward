@@ -22,6 +22,7 @@ export const SHORTCUTS: [keys: string, what: string][] = [
   ["⌘G / Ctrl+G", "侧栏切换分组视角（默认分组 / 按项目）"],
   ["⌘1 / Ctrl+1", "收起或展开左侧导航栏"],
   ["⌘J / Ctrl+J", "开关面板"],
+  ["⌘\\ / Ctrl+\\", "展开或收起右侧标签分栏"],
   ["N", "新建"],
   ["c", "新建（同 N）"],
   ["g w", "去「工作」"],
@@ -40,7 +41,7 @@ export const SHORTCUTS: [keys: string, what: string][] = [
 
 export type KeyAction =
   | { kind: "help" } | { kind: "next" } | { kind: "prev" } | { kind: "back" } | { kind: "search" } | { kind: "new" }
-  | { kind: "peek" } | { kind: "group" } | { kind: "list" }
+  | { kind: "peek" } | { kind: "group" } | { kind: "list" } | { kind: "sidePane" }
   | { kind: "approve" } | { kind: "deny" } | { kind: "go"; tab: Tab } | { kind: "calendar" } | { kind: "prefix" } | { kind: "jump"; to: "end" | "top" };
 
 const GO: Record<string, Tab> = { w: "work", t: "today", r: "roles", n: "notes", l: "notes", p: "plugins", o: "plugins", s: "settings" };
@@ -53,6 +54,7 @@ export function resolveKey(e: { key: string; metaKey?: boolean; ctrlKey?: boolea
     if (e.shiftKey || c.overlay) return null;
     if (e.key === "g" || e.key === "G") return { kind: "group" };
     if (e.key === "1") return { kind: "list" };
+    if (e.key === "\\") return { kind: "sidePane" };
     return null;
   }
   if (e.key === "Escape") return c.overlay || c.inField ? null : { kind: "back" };
@@ -96,6 +98,7 @@ export type ShortcutHooks = {
   peek?: (rowId: string | undefined, sidebar: boolean) => boolean | void;
   toggleGroup?: () => void;
   toggleList?: () => void;
+  toggleSidePane?: () => boolean | void;
 };
 
 let bound = false;
@@ -122,6 +125,7 @@ export function bindShortcuts(h: ShortcutHooks, doc: Document = document) {
     if (a.kind === "back") { if (h.back()) e.preventDefault(); return; }
     if (a.kind === "group") { if (!h.toggleGroup) return; e.preventDefault(); h.toggleGroup(); return; }
     if (a.kind === "list") { if (!h.toggleList) return; e.preventDefault(); h.toggleList(); return; }
+    if (a.kind === "sidePane") { if (h.toggleSidePane?.() !== false) e.preventDefault(); return; }
     if (a.kind === "peek") {
       if (h.peek && h.peek(row?.dataset.id || undefined, !!el?.closest("[data-work-sidebar]")) !== false) e.preventDefault();
       return;

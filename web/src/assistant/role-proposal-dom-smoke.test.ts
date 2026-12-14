@@ -1,20 +1,14 @@
 // 独立 happy-dom 进程：确认是专用 POST、范围不暗选、状态转换和失败仍留在卡上。
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { AssistantRoleProposal, AssistantState } from "../types.ts";
+import { jsonRes as json, useDomHarness } from "../../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/?tab=work&item=assistant" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "HTMLElement", "HTMLTextAreaElement", "HTMLInputElement", "HTMLSelectElement", "HTMLDialogElement",
-  "Element", "Node", "Text", "Event", "KeyboardEvent", "MouseEvent", "CustomEvent", "matchMedia", "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame", "addEventListener", "removeEventListener", "dispatchEvent", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any, Card: any, View: any, root: HTMLDivElement;
+let Card: any, View: any, root: HTMLDivElement;
 let store: typeof import("./store.ts");
 let CUR: AssistantState;
 let postReply: (body: any) => Promise<Response>;
 let assistantReply: (() => Promise<Response>) | undefined;
 const posts: { url: string; body: any }[] = [], gets: string[] = [], opened: string[] = [];
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const proposal = (overrides: Partial<AssistantRoleProposal> = {}): AssistantRoleProposal => ({
   id: "proposal-1", kind: "domain", name: "素材整理", description: "整理每周发布素材", scopes: ["work", "private"], dispatch: true, status: "pending", ...overrides,
@@ -26,46 +20,44 @@ const state = (p: AssistantRoleProposal): AssistantState => ({ messages: [
 function Host() { return h(Card, { proposal: store.assistant.value!.messages[1].roleProposal, go: (id: string) => opened.push(id) }); }
 const button = (action: string) => root.querySelector<HTMLButtonElement>(`[data-act="${action}"]`)!;
 const field = (name: string) => root.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[name="${name}"]`)!;
+
+const { win, h, render, act, until } = useDomHarness({
+  url: "http://127.0.0.1:4517/?tab=work&item=assistant",
+  fetch: ({ path, method, body }) => {
+    if (method === "POST") {
+      posts.push({ url: path, body: body ?? {} });
+      if (path === "/api/assistant/role-proposal") return postReply(body ?? {});
+      throw new Error(`Unexpected model/send request: ${path}`);
+    }
+    gets.push(path);
+    if (path === "/api/assistant") return assistantReply ? assistantReply() : json(CUR);
+    if (path === "/api/work/items") return { items: [], columns: {}, generatedAt: "" };
+    return { ok: true };
+  },
+  setup: async () => {
+    win.localStorage.setItem("ownward-lang", "zh");
+    store = await import("./store.ts");
+    ({ RoleProposalCard: Card } = await import("./RoleProposalCard.tsx"));
+    ({ AssistantView: View } = await import("./AssistantView.tsx"));
+  },
+});
+
 async function mount(p: AssistantRoleProposal, view = false) {
   CUR = state(p);
   await act(() => { store.assistant.value = CUR; render(h(view ? View : Host, { itemId: "assistant" }), root); });
-  for (let i = 0; i < 50 && !root.querySelector(".nx-as-proposal"); i++) await act(tick);
+  await until(() => root.querySelector(".nx-as-proposal"));
 }
 async function input(name: string, value: string) {
   await act(() => { const el = field(name); el.value = value; el.dispatchEvent(new Event(name === "scope" ? "change" : "input", { bubbles: true })); });
 }
 async function click(action: string) { await act(async () => { button(action).click(); await tick(); }); }
 
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  win.localStorage.setItem("ownward-lang", "zh");
-  saved.fetch = g.fetch;
-  g.fetch = async (url: string, init?: RequestInit) => {
-    const path = String(url).split("?")[0];
-    if (init?.method === "POST") {
-      const body = JSON.parse(String(init.body || "{}")); posts.push({ url: path, body });
-      if (path === "/api/assistant/role-proposal") return postReply(body);
-      throw new Error(`Unexpected model/send request: ${path}`);
-    }
-    gets.push(path);
-    if (path === "/api/assistant") return assistantReply ? assistantReply() : json(CUR);
-    if (path === "/api/work/items") return json({ items: [], columns: {}, generatedAt: "" });
-    return json({ ok: true });
-  };
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  store = await import("./store.ts");
-  ({ RoleProposalCard: Card } = await import("./RoleProposalCard.tsx"));
-  ({ AssistantView: View } = await import("./AssistantView.tsx"));
-  (await import("../router.ts")).resetRouteForTests();
-});
 beforeEach(() => {
   root = document.createElement("div"); document.body.appendChild(root);
   posts.length = 0; gets.length = 0; opened.length = 0; assistantReply = undefined;
   postReply = async () => json({ ok: false, msg: "未配置测试结果" });
 });
 afterEach(() => { render(null, root); root.remove(); });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 test("message card replaces fallback, requires explicit scope, posts edits once and refreshes shared state", async () => {
   await mount(proposal(), true);

@@ -221,7 +221,7 @@ fun collabQuickNodes(view: CollaborationView, selectedTaskId: String): List<Coll
 
 fun isSafeGithubPrUrl(url: String): Boolean = url.startsWith("https://github.com/")
 
-/* ---------------- V4 移动端「事项」合一页规则（与 web/src/work/mobile-model.ts、ios UI/WorkModel.swift 同一张表） ---------------- */
+/* ---------------- V4 移动端「事项」合一页规则（与 iOS WorkModel.swift 对齐） ---------------- */
 
 enum class WorkSourceFilter(val raw: String) {
     HAND("hand"), AUTO("auto"), ALL("all");
@@ -538,16 +538,6 @@ fun isMobilePlainUnread(
     return sig.kind == MobileSignalKind.UNREAD && passMobileSourceForUnread(it, source)
 }
 
-fun isMobileUnreadOrAction(
-    it: WorkItem,
-    delegatedParents: Set<String> = emptySet(),
-    pendingSet: Set<String> = emptySet(),
-    rootsWithKids: Set<String> = emptySet(),
-    source: WorkSourceFilter = WorkSourceFilter.HAND,
-): Boolean =
-    isMobilePendingAction(it, delegatedParents, pendingSet, rootsWithKids) ||
-        isMobilePlainUnread(it, delegatedParents, pendingSet, rootsWithKids, source)
-
 /** 移动端顶部「待处理 N」计数（与「未读 M」正交，跨来源覆盖所有 ACTION 待处理项，不含 PR） */
 fun countMobilePendingAttention(
     items: List<WorkItem>,
@@ -853,28 +843,6 @@ fun v4WorkSections(
     pendingRequestedAt = pendingRequestedAt,
     attentionFilter = if (unreadOnly) WorkAttentionFilter.UNREAD else WorkAttentionFilter.ALL,
 )
-
-data class RoutineReportEntry(val key: String, val item: WorkItem, val count: Int)
-
-fun routineReports(items: List<WorkItem>): List<RoutineReportEntry> {
-    val autoItems = items
-        .filter { it.automated && it.column != "needs-you" }
-        .sortedByDescending { it.lastAt }
-    val order = mutableListOf<String>()
-    val byKey = mutableMapOf<String, RoutineReportEntry>()
-    for (it in autoItems) {
-        val title = it.title.ifEmpty { it.id }
-        val k = "${it.who.roleId.orEmpty()}::$title"
-        val existing = byKey[k]
-        if (existing != null) {
-            byKey[k] = existing.copy(count = existing.count + 1)
-        } else {
-            order += k
-            byKey[k] = RoutineReportEntry(k, it, 1)
-        }
-    }
-    return order.mapNotNull { byKey[it] }
-}
 
 fun noteNameMatches(files: List<ai.ownward.app.data.VaultNoteFile>, query: String): List<ai.ownward.app.data.VaultNoteFile> {
     val terms = query.lowercase().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }

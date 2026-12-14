@@ -5,14 +5,8 @@ import Testing
 @testable import Ownward
 
 private func A(id: String = "x", kind: String = "reply", source: String = "lark", title: String = "t", reason: String = "r", state: String = "open",
-               ref: ActionRef = ActionRef(), stage: ActionStage? = nil) -> ActionItem {
-    ActionItem(id: id, kind: kind, source: source, title: title, reason: reason, state: state, createdAt: "", updatedAt: "", ref: ref, stage: stage)
-}
-private func ref(chat: String? = nil, mail: String? = nil, vet: String? = nil) -> ActionRef {
-    var r = ActionRef(); r.chat_id = chat; r.mail_id = mail; r.vet_id = vet; return r
-}
-private func stage(_ status: String, kind: String = "reply_draft", error: String? = nil, preview: String? = nil) -> ActionStage {
-    ActionStage(status: status, kind: kind, error: error, preview: preview, outcome: nil)
+               ref: ActionRef = ActionRef()) -> ActionItem {
+    ActionItem(id: id, kind: kind, source: source, title: title, reason: reason, state: state, createdAt: "", updatedAt: "", ref: ref)
 }
 private func S(id: String = "s", presence: String = "normal", running: Int = 0, open: Int = 0, gitDirty: Bool = false, changes: Int? = nil,
                days: Int? = nil, staleLog: Bool = false) -> StewardInfo {
@@ -53,39 +47,6 @@ struct TodayModelTests {
         let acts = [A(id: "deliver:t1", kind: "decide"), A(id: "watchdog:t2", kind: "decide"), A(id: "deliver:t3", kind: "decide"), A(id: "lark:1")]
         #expect(todayActions(acts, excluding: ids).map(\.id) == ["deliver:t3", "lark:1"])
         #expect(todayPendingCount(actions: acts, attention: [], excluding: ids) == 2)
-    }
-
-    // MARK: 预制草稿
-
-    @Test func 草稿徽标() {
-        #expect(stageBadge(A(stage: stage("ready")))?.toggle == true)
-        #expect(stageBadge(A(stage: stage("ready")))?.tone == "accent")
-        #expect(stageBadge(A(stage: stage("stale")))?.toggle == true)
-        #expect(stageBadge(A(stage: stage("stale")))?.tone == "warn")
-        #expect(stageBadge(A(stage: stage("failed", error: "budget")))?.title == "预制失败：今日预制额度已用完")
-        #expect(stageBadge(A(stage: stage("running")))?.toggle == false)
-        #expect(stageBadge(A()) == nil)
-    }
-
-    @Test func 草稿预览只给就绪与已更新() {
-        #expect(stagePreview(A(stage: stage("ready", preview: "好的，明天给你"))) == "好的，明天给你")
-        #expect(stagePreview(A(stage: stage("stale", preview: "p"))) == "p")
-        #expect(stagePreview(A(stage: stage("running", preview: "p"))) == "")
-        #expect(stagePreview(A()) == "")
-    }
-
-    @Test func 怎么发() {
-        #expect(stageSendPlan(A(stage: stage("ready", kind: "review_brief"))) == .copy)
-        #expect(stageSendPlan(A(source: "gmail", ref: ref(mail: "me@x.com:abc"))) == .mail(id: "abc", account: "me@x.com"))
-        #expect(stageSendPlan(A(source: "gmail")) == .none(why: "缺邮件 id，无法直接发送"))
-        #expect(stageSendPlan(A(id: "lark:oc1", ref: ref(chat: "oc1"))) == .lark(chatId: "oc1", resolveAfter: false))
-        #expect(stageSendPlan(A(id: "other:1", ref: ref(chat: "oc1"))) == .lark(chatId: "oc1", resolveAfter: true))
-        #expect(mailRef(A(ref: ref(mail: "abc")))! == ("abc", nil))
-    }
-
-    @Test func 原样采用与改过() {
-        #expect(stageOutcome(" 好的 \n", body: "好的") == "sent_as_is")
-        #expect(stageOutcome("好的，明天", body: "好的") == "edited")
     }
 
     // MARK: 本周目标
@@ -163,12 +124,12 @@ struct TodayModelTests {
         #expect(todayHeadline(hour: 20, count: 0, failed: true) == "晚上好 · 有来源没加载出来")
     }
 
-    @Test func 行动项带stage能解() throws {
-        let a = try JSONDecoder().decode(ActionItem.self, from: Data(#"{"id":"lark:oc_1","kind":"reply","source":"lark","title":"回复张三","reason":"他问周报","state":"open","createdAt":"","updatedAt":"","ref":{"chat_id":"oc_1"},"stage":{"status":"ready","kind":"reply_draft","attempt":1,"updatedAt":"x","preview":"好的"}}"#.utf8))
-        #expect(a.stage?.status == "ready")
-        #expect(stagePreview(a) == "好的")
+    @Test func 行动项解码兼容缺省与历史未知字段() throws {
+        let a = try JSONDecoder().decode(ActionItem.self, from: Data(#"{"id":"lark:oc_1","kind":"reply","source":"lark","title":"回复张三","reason":"他问周报","state":"open","createdAt":"","updatedAt":"","ref":{"chat_id":"oc_1"},"stage":{"status":"ready"}}"#.utf8))
+        #expect(a.id == "lark:oc_1")
+        #expect(a.ref.chat_id == "oc_1")
         #expect(a.options.isEmpty)
         let old = try JSONDecoder().decode(ActionItem.self, from: Data(#"{"id":"x"}"#.utf8))
-        #expect(old.stage == nil)
+        #expect(old.id == "x" && old.options.isEmpty)
     }
 }

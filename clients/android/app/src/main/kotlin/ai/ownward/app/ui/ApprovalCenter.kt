@@ -13,14 +13,10 @@ import kotlinx.coroutines.CancellationException
 /**
  * 全局「等你审批」胶囊条的数据：GET /api/decisions?state=pending 打底（20s / 有待批 5s），SSE `decision` 增量
  * （pending 新增进条并提醒一次；decided / expired 出条）。不再读 /api/inbox 的 approvals（规则 13：都从 Decision 投影）。
- * rememberLimit 现在 Decision 自己带（服务端 srv3）：卡片直接用 Decision 拼；只有字段缺失（老 daemon）时才按任务读一次
- * /api/dev/messages?tail=0 补（只要元数据），读不到按高危处理。
+ * rememberLimit 由 Decision 自带，缺失时按高危处理（不可一键批）。
  */
 class ApprovalCenter(val client: OwnwardClient) {
     var items by mutableStateOf<List<Decision>>(emptyList())
-        private set
-    /** decisionId → 会话里那条 pending（带 rememberLimit） */
-    var perms by mutableStateOf<Map<String, PendingPerm>>(emptyMap())
         private set
     var inflight by mutableStateOf(setOf<String>())
         private set
@@ -33,37 +29,23 @@ class ApprovalCenter(val client: OwnwardClient) {
 
     val pending: List<Decision> get() = items.filter { it.id !in inflight }
 
-    fun permOf(d: Decision): PendingPerm = perms[d.id] ?: decisionToPerm(d)
+    fun permOf(d: Decision): PendingPerm = decisionToPerm(d)
 
-    fun canQuickApprove(d: Decision): Boolean = quickApprovable(d, effectiveRememberLimit(d, perms[d.id]?.rememberLimit))
-
-    /** 要不要为这条去读会话 DTO 补字段：只在 Decision 没带 rememberLimit（老 daemon）、非拍板、且还没补过时 */
-    internal fun needsSessionPerm(d: Decision): Boolean = d.kind != "signoff" && d.rememberLimit == null && d.id !in perms
+    fun canQuickApprove(d: Decision): Boolean = quickApprovable(d, d.rememberLimit)
 
     internal fun ingest(list: List<Decision>) {
         // 服务端新→旧；条上先露最早等的那条
         items = list.filter { it.state == "pending" }.sortedBy { it.requestedAt }
         val ids = items.map { it.id }.toSet()
         inflight = inflight.intersect(ids)
-        perms = perms.filterKeys { it in ids }
         // 轮询拉到的不提醒（打开 App 时已经在等的，条上看得见），只提醒 SSE 新来的
         notified = notified + ids
-    }
-
-    private suspend fun loadPerms(taskIds: Collection<String>) {
-        for (t in taskIds.distinct().filter { it.isNotEmpty() }) {
-            val st = runCatching { client.devMessages(t, tail = 0) }.getOrNull() ?: continue
-            val byReq = st.pending.associateBy { it.requestId }
-            val add = items.filter { it.taskId == t || it.sessionId == t }.mapNotNull { d -> byReq[d.requestId]?.let { d.id to it } }
-            if (add.isNotEmpty()) perms = perms + add
-        }
     }
 
     suspend fun tick(): Long {
         if (disabled) return 300_000L
         try {
             ingest(client.decisions("pending"))
-            loadPerms(items.filter(::needsSessionPerm).map { it.taskId.ifEmpty { it.sessionId } })
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             // 老 daemon 没有 /api/decisions：停掉，不每 5s 撞一次 404
@@ -72,19 +54,17 @@ class ApprovalCenter(val client: OwnwardClient) {
         return if (pending.isEmpty()) 20_000L else 5_000L
     }
 
-    /** SSE `decision` 的一帧。返回 true = 新来的待批，调用方提醒一次（震动 / 提示） */
+    /** SSE `decision` 的一帧。返回非空 = 新来的待批，调用方提醒一次（震动 / 提示） */
     suspend fun onDecisionEvent(data: String): Decision? {
         val d = runCatching { AppJson.decodeFromString<Decision>(data) }.getOrNull() ?: return null
         return when (val c = barChange(items, notified, d)) {
             is BarChange.Added -> {
                 items = (items + c.d).sortedBy { it.requestedAt }
                 notified = notified + c.d.id
-                if (needsSessionPerm(c.d)) loadPerms(listOf(c.d.taskId.ifEmpty { c.d.sessionId }))
                 if (c.notify) c.d else null
             }
             is BarChange.Removed -> {
                 items = items.filter { it.id != c.id }
-                perms = perms - c.id
                 null
             }
             BarChange.None -> null
@@ -109,7 +89,6 @@ class ApprovalCenter(val client: OwnwardClient) {
     /** 会话页直接完成作答后同步移除（不等下一次轮询/SSE） */
     fun markSettled(id: String) {
         items = items.filter { it.id != id }
-        perms = perms - id
         inflight = inflight - id
     }
 

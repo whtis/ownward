@@ -43,7 +43,7 @@ TEST_FILES=()
 WEB_DOM_TEST_FILES=()
 while IFS= read -r -d '' f; do
   [ -f "$f" ] || continue
-  case "$f" in web/*dom-smoke.test.ts|web/*.test.tsx|web/src/assistant/topic-card.test.ts) WEB_DOM_TEST_FILES+=("$PWD/$f"); continue;; esac
+  case "$f" in web/*dom-smoke.test.ts|web/*.test.tsx) WEB_DOM_TEST_FILES+=("$PWD/$f"); continue;; esac
   TEST_FILES+=("$PWD/$f")
 done \
   < <(git ls-files -zco --exclude-standard -- 'src/**/*.test.ts' 'src/*.test.ts' 'scripts/*.test.ts' 'web/src/**/*.test.ts' 'web/src/*.test.ts' 'web/src/**/*.test.tsx' 2>/dev/null)

@@ -17,8 +17,7 @@ export interface StagingOptions {
   prodRoot: string;          // 生产检出（含 config.json 与 data/）
   devRoot: string;           // dev 检出
   vaultCopy: string;         // dev 用的 vault 拷贝目录（每次预发布从生产 vault 同步一份）
-  allowPlugins?: string[];   // 显式要在 dev 里打开的插件/扩展（默认全关，避免抢端口或写共享状态）
-  allowVerticals?: string[]; // 兼容旧参数名，与 allowPlugins 合并
+  allowPlugins?: string[];   // 显式要在 dev 里打开的插件（默认全关，避免抢端口或写共享状态）
 }
 
 const plain = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -54,19 +53,13 @@ export function stagingConfig(prod: Record<string, any>, opts: StagingOptions): 
   set("vault.autoSync", false);
   set("share.root", join(opts.devRoot, "data", "staging-share"));
   set("gitHygiene.enabled", false);
-  for (const group of ["sources", "connectors"]) {               // 生产的事件源两处都有开关（sources + connectors）
-    for (const [id, v] of Object.entries(plain(c[group]) ? c[group] : {})) {
-      if (plain(v) && "enabled" in v) set(`${group}.${id}.enabled`, false);
-    }
+  set("memory.dailyExtract.enabled", false);
+  for (const [id, v] of Object.entries(plain(c.connectors) ? c.connectors : {})) {
+    if (plain(v) && "enabled" in v) set(`connectors.${id}.enabled`, false);
   }
-  const allow = new Set([...(opts.allowPlugins ?? []), ...(opts.allowVerticals ?? [])]);
-  for (const group of ["plugins", "verticals"]) {
-    for (const [id, v] of Object.entries(plain(c[group]) ? c[group] : {})) {
-      if (plain(v) && "enabled" in v && !allow.has(id)) set(`${group}.${id}.enabled`, false);
-    }
-  }
-  for (const topKey of ["proactive", "support", "strategy"]) {
-    if (plain(c[topKey]) && "enabled" in c[topKey]) set(`${topKey}.enabled`, false);
+  const allow = new Set(opts.allowPlugins ?? []);
+  for (const [id, v] of Object.entries(plain(c.plugins) ? c.plugins : {})) {
+    if (plain(v) && "enabled" in v && !allow.has(id)) set(`plugins.${id}.enabled`, false);
   }
   // 飞书私聊 → 主助手：回话会发到真飞书。事件源在 dev 里本来就关着收不到，但老对话记录里的回话照样会往外发，所以一并关
   if (plain(c.assistant?.lark) && "enabled" in c.assistant.lark) set("assistant.lark.enabled", false);

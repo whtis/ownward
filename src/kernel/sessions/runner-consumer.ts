@@ -11,7 +11,6 @@ import { RunRepository, type RunEvent } from "../../runs/repository.ts";
 import { SessionRepository, type SessionRecord, type SessionProviderId } from "../../sessions/repository.ts";
 import type { KernelGrantedAccess, SessionCapability, SessionInput } from "./contracts.ts";
 import { bridgeCommandDisposition, SessionRunnerBridgeStore, type BridgeCommand } from "./bridge-store.ts";
-import { readInitialHistory } from "./initial-history.ts";
 import { assertProviderOptions } from "../../session-options.ts";
 import { isRiskyPattern, patternFor } from "../../approval.ts";
 import { classifyVerifyCommand, verifyOutcome } from "../../verify-commands.ts";
@@ -291,7 +290,7 @@ function formatCompletedStderrWarning(detail: string): string {
 }
 
 export class RunnerAgentStateProjector {
-  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly turnStderr = new Map<string, { msg: DevMsg; detail: string }[]>(); private readonly seenAskToolIds = new Set<string>(); private readonly compactOutcomes = new Map<string, "running" | "ok" | "failed">(); private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
+  private readonly messages: DevMsg[] = []; private readonly explained = new Set<string>(); private readonly warned = new Set<string>(); private readonly progressed = new Set<string>(); private readonly turnStderr = new Map<string, { msg: DevMsg; detail: string }[]>(); private readonly seenAskToolIds = new Set<string>(); private readonly compactOutcomes = new Map<string, "running" | "ok" | "failed">(); private lastNotice: { msg: DevMsg; commandId?: string } | null = null; private pendingAskEcho: { commandId: string; rawInput: unknown } | null = null; private partial = ""; private turn = "idle"; private turnStartedAt = 0; private turnCommandId: string | undefined; private pending: unknown[] = []; private tokens: Record<string, unknown> = {}; private lastActivityAt = 0; private awaitingBackground = false;
   private turnEnds: TurnEnd[] = []; private plan: unknown[] = []; private commands: string[] | undefined; private model: string | undefined; private lastNativeRef: string | undefined; private ctxTokens = 0; private ctxWindow = 0; private cumInput = 0; private cumOutput = 0;
   constructor(private readonly session: SessionRecord, private readonly payload: (event: RunnerEventRecord) => unknown, private readonly command: (commandId: string) => (Pick<RunnerCommandRecord, "kind" | "approvalRequestId"> & { autoCompact?: boolean }) | undefined = () => ({ kind: "start-run" }), initial: DevMsg[] = [], private readonly messageTextLimit = DEFAULT_MESSAGE_TEXT_LIMIT) {
     this.messages.push(...structuredClone(initial));
@@ -355,11 +354,13 @@ export class RunnerAgentStateProjector {
     // 挂着等后台子代理汇报（adapter 发过 background_waiting）：主线程这一轮已答完，没有新事件是正常的。
     // 看门狗据此不按 8 分钟判卡住；任何真正的进展（正文、新一轮、收尾）都把标记清掉，后台任务的 notice / usage 不算
     if (!["provider-notice", "usage", "session-updated"].includes(event.type)) this.awaitingBackground = false;
-    if (event.type === "started" && isTurn) {
+    if ((event.type === "dispatching" || event.type === "started") && isTurn) {
       this.turn = "running";
       const atMs = Date.parse(event.at) || 0;
       if (this.turnCommandId !== event.commandId || !this.turnStartedAt) {
         this.turnCommandId = event.commandId;
+        this.turnStartedAt = atMs;
+      } else if (event.type === "started" && atMs > 0) {
         this.turnStartedAt = atMs;
       }
     }
@@ -693,7 +694,11 @@ export class RunnerAgentStateProjector {
     const informational = ["compacting", "compact_ok", "background_waiting", "fork_waiting"].includes(body.category);
     if (commandId && !informational && !warning && !bgCurrent) this.explained.add(commandId);
     const last = this.messages[this.messages.length - 1];
-    if (last && last.role === "system") {
+    // 仅在同一轮（同一 commandId）内对连续重复/包含的系统提示去重：
+    // 用户消息是在投影完事件后才按时间戳合并进 messages 的，若跨 commandId 去重，后续轮次再次撞上同一错误
+    // （如 worktree 已清理的 cwd 报错、重复限流）会被静默吞掉，用户消息下面一片空白（2026-12-14 实撞）。
+    const sameCommand = !!this.lastNotice && this.lastNotice.msg === last && this.lastNotice.commandId === commandId;
+    if (last && last.role === "system" && sameCommand) {
       const cleanPrev = last.text.replace(/^[⚠️⏳✅]\s*/, "");
       const cleanCur = text.replace(/^[⚠️⏳✅]\s*/, "");
       if (cleanPrev === cleanCur || (detail && (cleanPrev.includes(detail) || detail.includes(cleanPrev)))) {
@@ -702,6 +707,7 @@ export class RunnerAgentStateProjector {
     }
     const msg: DevMsg = { role: "system", ...(informational ? {} : { name: bgCurrent ? "background" : warning ? "warning" : "error" }), text, ts: at };
     this.messages.push(msg);
+    this.lastNotice = { msg, commandId };
     if (body.category === "stderr" && commandId) {
       const list = this.turnStderr.get(commandId) ?? [];
       list.push({ msg, detail: rawDetail.slice(0, 4000) });

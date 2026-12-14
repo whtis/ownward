@@ -298,7 +298,7 @@ describe("role proposal durable launch evidence", () => {
   test.each(["RUNNER_DRAINING", "RUNNER_PROVIDER_UNAVAILABLE", "RUNNER_BREAKER_PAUSED"])("%s does not turn the Kernel reservation into an accepted Runner receipt", async (code) => {
     const { root, t } = receiptFixture();
     const client: any = { request: async () => { throw Object.assign(new Error(code), { code }); }, close() {} };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, new RunnerSessionConsumer(root, () => client));
+    const service = new KernelSessionService(root, { roots: [root] }, new RunnerSessionConsumer(root, () => client));
     await expect(service.send(t.id, { text: t.task, clientMutationId: `dispatch:${t.id}` })).rejects.toMatchObject({ code, outcomeUnknown: false });
     expect(readRunJournalStrict(root).some((r) => r.type === "command-accepted")).toBe(false);
     expect(new SessionRunnerBridgeStore(root).list()).toMatchObject([{ clientMutationId: `dispatch:${t.id}`, terminal: true, errorCode: code }]);
@@ -309,7 +309,7 @@ describe("role proposal durable launch evidence", () => {
   test("uncertain IPC outcome retains its bridge and cannot be resubmitted", async () => {
     const { root, t } = receiptFixture();
     const client: any = { request: async () => { throw Object.assign(new Error("connection reset"), { code: "RUNNER_REQUEST_OUTCOME_UNKNOWN" }); }, close() {} };
-    const service = new KernelSessionService(root, { mode: "runner", roots: [root] }, new RunnerSessionConsumer(root, () => client));
+    const service = new KernelSessionService(root, { roots: [root] }, new RunnerSessionConsumer(root, () => client));
     await expect(service.send(t.id, { text: t.task, clientMutationId: `dispatch:${t.id}` })).rejects.toMatchObject({ outcomeUnknown: true });
     expect(await inspectRoleProposalLaunch(root, t.mainRequestId!)).toEqual({ kind: "unknown", taskId: t.id });
   });

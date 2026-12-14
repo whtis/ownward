@@ -84,4 +84,26 @@ describe("PR 动静怎么进任务", () => {
     await watchOne(h.get(), KEY, h.x);
     expect(h.get().subscriptions).toEqual([]);
   });
+  test("POST /api/tasks/unsubscribe 不被 GET /api/tasks/:id 正则遮蔽", async () => {
+    const { handleWorkbench } = await import("./workbench.ts");
+    const unsubUrl = new URL("http://127.0.0.1:4517/api/tasks/unsubscribe");
+    const unsubRes = await handleWorkbench(new Request(unsubUrl.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "__no_such_task__", key: KEY }),
+    }), unsubUrl);
+    expect(unsubRes).not.toBeNull();
+    expect(unsubRes!.status).toBe(404);
+    const unsubBody = await unsubRes!.json() as { ok: boolean; msg: string };
+    expect(unsubBody.msg).not.toBe("任务不存在");
+    expect(unsubBody).toEqual({ ok: false, msg: "没有这条订阅" });
+
+    const getUrl = new URL("http://127.0.0.1:4517/api/tasks/__no_such_task__");
+    const getRes = await handleWorkbench(new Request(getUrl.toString(), { method: "GET" }), getUrl);
+    expect(getRes!.status).toBe(404);
+    expect(await getRes!.json()).toEqual({ ok: false, msg: "任务不存在" });
+
+    const logUrl = new URL("http://127.0.0.1:4517/api/tasks/__no_such_task__/log");
+    expect(await handleWorkbench(new Request(logUrl.toString(), { method: "POST" }), logUrl)).toBeNull();
+  });
 });

@@ -1,9 +1,19 @@
-// 内联双脑论证工具（V4 Phase 3：替代 V3 沉重的 1,200 行独立 vets 抽屉）：
-// 在 Topic 或主会话内由 Proposer 提交方案，Critic（默认异构引擎视角）在 1 轮有界质询中找出盲点、风险与改进建议，
+// 内联双脑论证工具（V4：替代 V3 沉重的 1,200 行独立 vets 抽屉）：
+// 在主会话内由 Proposer 提交方案，Critic（默认异构引擎视角）在 1 轮有界质询中找出盲点、风险与改进建议，
 // 直接产出内联 Markdown 论证摘要卡。
 import { probeInstalledClis } from "../config/cli-probe.ts";
 import { cfg } from "../util.ts";
-import type { DebateSummary } from "./topics.ts";
+
+export interface DebateSummary {
+  id: string;
+  question: string;
+  verdict: "proceed" | "revise" | "hold";
+  criticEngine: string;
+  risks: string[];
+  improvements: string[];
+  finalPlan: string;
+  at: string;
+}
 
 export interface DebateInput {
   question: string;

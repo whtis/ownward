@@ -14,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -22,6 +23,7 @@ import {
 import { homedir } from "os";
 import { basename, join, resolve } from "path";
 import { pathToFileURL } from "url";
+import { isStrictlyWithin } from "../path-within.ts";
 import { AGENT_SESSION_KINDS, registerAgentTool, type AgentSessionKind, type AgentToolDef } from "../agent-tool-registry.ts";
 import { BRAND_FAVICON_LINK_TAG } from "../brand-icon.ts";
 import { buildNoticeCard, sendCardToChat, sendMarkdownToChat, sendTextToChat } from "../lark-cards.ts";
@@ -181,7 +183,16 @@ const notifyRateBuckets = new Map<string, number[]>();
 const monitorLastRunAt = new Map<string, number>();
 
 function shortHome(p: string, home = homedir()): string {
-  return p === home ? "~" : p.startsWith(home + "/") ? "~" + p.slice(home.length) : p;
+  return p === home ? "~" : (p.startsWith(home + "/") || p.startsWith(home + "\\")) ? "~" + p.slice(home.length) : p;
+}
+
+function removeDirLinkSafe(linkPath: string): void {
+  try {
+    unlinkSync(linkPath);
+  } catch {
+    // Windows NTFS 目录 Junction 不能走 DeleteFileW（unlinkSync），需用 RemoveDirectoryW（rmdirSync，绝不递归删目标内容）
+    rmdirSync(linkPath);
+  }
 }
 
 export function defaultPluginsRoot(home?: string): string {
@@ -554,7 +565,6 @@ export function resetPluginsForTest(): void {
 
 function registerStdioToolsForPlugin(
   manifest: PluginManifest,
-  serverKey: string,
   tools: readonly McpToolSchema[],
   callFn: (toolName: string, args: Record<string, unknown>) => Promise<unknown>,
 ): string[] {
@@ -679,17 +689,17 @@ export async function loadPlugins(opts: { root?: string; force?: boolean; discov
           // 后台异步探测并写入缓存，绝不阻塞 daemon <3s 冷启动预算
           void client.listTools().then((discovered) => {
             writeMcpToolsCache(root, cacheKey, discovered);
-            registerStdioToolsForPlugin(manifest, clientKey, discovered, (n, a) => client.callTool(n, a));
+            registerStdioToolsForPlugin(manifest, discovered, (n, a) => client.callTool(n, a));
           }).catch((err) => log(`plugin [${entryName}] stdio toolswarmup skipped: ${err instanceof Error ? err.message : err}`));
         }
         if (declared?.length) {
-          toolNames.push(...registerStdioToolsForPlugin(manifest, clientKey, declared, (n, a) => client.callTool(n, a)));
+          toolNames.push(...registerStdioToolsForPlugin(manifest, declared, (n, a) => client.callTool(n, a)));
         }
       }
 
       // 2) 加载可选的本地 JS/TS 入口（`index.ts` / `index.js`）
       const entryPath = resolve(realDir, manifest.entry || "index.ts");
-      if (!entryPath.startsWith(realDir + "/")) {
+      if (!isStrictlyWithin(realDir, entryPath)) {
         throw new Error("entry 路径越界");
       }
       if (existsSync(entryPath)) {
@@ -1083,14 +1093,14 @@ export async function linkPlugin(
   if (existsSync(linkPath)) {
     const st = lstatSync(linkPath);
     if (st.isSymbolicLink()) {
-      unlinkSync(linkPath);
+      removeDirLinkSafe(linkPath);
     } else if (opts.replace) {
       rmSync(linkPath, { recursive: true, force: true });
     } else {
       throw new Error(`目标位置已存在非符号链接目录 ${linkPath}（如需替换请传 --replace）`);
     }
   }
-  symlinkSync(targetDir, linkPath, "dir");
+  symlinkSync(targetDir, linkPath, process.platform === "win32" ? "junction" : "dir");
   await loadPlugins({ root, force: true, discoverStdio: true });
   return { id: inferredId, linkPath, targetDir };
 }
@@ -1102,7 +1112,7 @@ export async function unlinkPlugin(id: string, opts: { root?: string; force?: bo
   if (!existsSync(linkPath)) return false;
   const st = lstatSync(linkPath);
   if (st.isSymbolicLink()) {
-    unlinkSync(linkPath);
+    removeDirLinkSafe(linkPath);
   } else if (opts.force) {
     rmSync(linkPath, { recursive: true, force: true });
   } else {

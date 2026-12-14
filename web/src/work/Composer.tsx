@@ -14,9 +14,10 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { mutationId } from "../api.ts";
 import { splitUserText } from "../conversation/md.ts";
 import { t } from "../i18n.ts";
+import { JUMP_EVENT } from "../shortcuts.ts";
 import { daemonState } from "../state.ts";
 import { toast } from "../state/toast.ts";
-import type { DevMessages, WorkItem, WorkItemDetail } from "../types.ts";
+import type { DevMessages, WorkItem } from "../types.ts";
 import { ENGINE_SHORT } from "../ActiveEnginePill.tsx";
 import { hasUnansweredSessionAsk } from "../conversation/split.ts";
 import { EngineTuplePicker, type EngineTuple } from "../EngineTuplePicker.tsx";
@@ -35,6 +36,7 @@ import { assistantName } from "../state/assistant-name.ts";
 
 /** 屏幕上现在挂着的那个输入框（一次只有一个一件事在看）：汇报卡「追问」聚焦它、改动页「评论这一行」往里塞引用 */
 let active: { el: HTMLTextAreaElement; key: string; grow: () => void } | null = null;
+export function hasActiveComposer(): boolean { return active !== null; }
 export function focusComposer() { active?.el.focus(); }
 /** 把一段文字插到光标处（没有光标就追加），存草稿、聚焦。输入框禁用（坞里有东西 / 只旁观）时照样写进草稿，解禁就看见 */
 export function insertIntoComposer(text: string) {
@@ -94,10 +96,11 @@ function takeStranded(key: string): ComposerImage[] { const v = stranded.get(key
  *  返回 true = 发出去了（清草稿、记历史），false = 没发出去（原样放回）。不给就按 target 走原来的路。
  *  above：输入框上方的附加行（角色工作区的「当前上下文快捷切换」/ 已归档说明），跟着同一列宽走。 */
 export type ComposerSend = (text: string, images: ComposerImage[], clientMutationId: string, engine?: EngineTuple, uploadScope?: string) => Promise<boolean>;
-export function Composer({ item, target, dev, task, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession }: {
-  item: WorkItem; target: ComposeTarget; dev: DevMessages | null; task: WorkItemDetail | null;
+export function Composer({ item, target, dev, onSend, placeholder: ph, busy, above, notices, breaker = dev?.breaker, onBreakerReset = refreshSession, defaultEngine, emptyEngineLabel }: {
+  item: WorkItem; target: ComposeTarget; dev: DevMessages | null;
   onSend?: ComposerSend; placeholder?: string; busy?: boolean;
   above?: ComponentChildren; notices?: ComponentChildren; breaker?: BreakerIncident; onBreakerReset?: () => void;
+  defaultEngine?: EngineTuple; emptyEngineLabel?: string;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [images, setImages] = useState<ComposerImage[]>([]);
@@ -224,7 +227,11 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
             el.value = snapshot; setDraft(key, snapshot); grow(); return;
           }
           ok = await reconfigure(target.sessionId, { [local[1]]: local[2] });
-        } else ok = (await sendToSession(target.sessionId, text, pics, cmid, uploadScope)).ok;
+        } else {
+          // 归档/已结束会话默认停在最后一条答复开头（atBottom=false）：发送前显式滚到底部，确保刚发出的话立即可见
+          el.closest(".nx-item")?.querySelector("[data-follow]")?.dispatchEvent(new CustomEvent(JUMP_EVENT, { detail: "bottom" }));
+          ok = (await sendToSession(target.sessionId, text, pics, cmid, uploadScope)).ok;
+        }
       }
     } finally { setSending(false); }
     if (ok) { if (uploadScope) clearUploads(upTarget); if (choice) setChoice((current) => current === choice ? null : current); if (retryIds.get(key)?.cmid === cmid) retryIds.delete(key); historyPush(histKey, text); hist.current = { i: -1, stash: "", mute: false }; return; }
@@ -399,16 +406,16 @@ export function Composer({ item, target, dev, task, onSend, placeholder: ph, bus
             </>;
           })()}
           {target.kind === "assistant" && (() => {
-            const ae = engine || (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
+            const ae = engine || defaultEngine || (daemonState.value?.activeEngine || {}) as { provider?: string; model?: string; effort?: string };
             const p = ae.provider || "";
             const c = caps.value;
-            const mName = p && ae.model ? modelDisplayName(c, p, ae.model) : "";
+            const mName = p && ae.model ? modelDisplayName(c, p, ae.model) : (ae.model || "");
             const label = p
               ? [ENGINE_SHORT[p] || p, mName, ae.effort].filter(Boolean).join(" · ")
-              : t("跟随角色");
+              : (mName || emptyEngineLabel || t("跟随角色"));
             return (
               <span class="nx-pop-anchor">
-                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" disabled={sending} title={t("选择本次发送的模型与思考深度")} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
+                <button ref={chipRef} type="button" class="nx-chip nx-eng-chip nx-etp-trigger" data-override={engine ? "true" : undefined} disabled={sending} title={t("选择本次发送的模型与思考深度")} onClick={() => setPop(pop === "draft" ? "" : "draft")}>
                   <span>{label}</span>
                   <span class="nx-eng-chev" aria-hidden="true">▾</span>
                 </button>

@@ -1,6 +1,6 @@
 // md.ts（旧 web/app.js mdHtml 的移植）：先转义再组装——安全性那几条是硬要求，排版那几条防移植走样。
 import { describe, expect, test } from "bun:test";
-import { esc, mdHtml, safeTaskImageUrl, safeUrl, splitUserText } from "./md.ts";
+import { esc, mdHtml, parseLocalFileUri, safeTaskImageUrl, safeUrl, splitUserText } from "./md.ts";
 
 describe("mdHtml", () => {
   test("先转义：模型输出里的 HTML 原样显示，不执行", () => {
@@ -10,13 +10,49 @@ describe("mdHtml", () => {
     expect(h).toContain("&lt;img src=x onerror=alert(1)&gt;");
     expect(h).toContain("<strong>粗</strong>");
   });
-  test("链接只认 http(s)：javascript: 不变成 <a>；file:// 收成带路径提示的行内代码标签", () => {
+  test("链接只认 http(s)：javascript: 不变成 <a>；file:// 转为可交互的本地文件按钮且不裸露 file:///", () => {
     expect(mdHtml("[点我](javascript:alert(1))")).not.toContain("<a");
     expect(mdHtml("[文档](https://example.com/a)")).toContain(`<a href="https://example.com/a" target="_blank" rel="noopener">文档</a>`);
     const f = mdHtml("[architecture-overview.svg](file:///Users/dev/docs/architecture-overview.svg#L10)");
     expect(f).not.toContain("<a");
     expect(f).not.toContain("file:///");
-    expect(f).toContain(`<code title="/Users/dev/docs/architecture-overview.svg#L10">architecture-overview.svg</code>`);
+    expect(f).toContain(`class="nx-local-file"`);
+    expect(f).toContain(`data-local-file="/Users/dev/docs/architecture-overview.svg"`);
+    expect(f).toContain(`data-local-line="10"`);
+    expect(f).toContain(`title="/Users/dev/docs/architecture-overview.svg#L10"`);
+    expect(f).toContain(`<span class="nx-lf-name">architecture-overview.svg</span>`);
+    expect(f).toContain(`<span class="nx-lf-line mono">L10</span>`);
+  });
+  test("本地 file:// 支持裸链接、中文百分号编码、括号文件名、localhost 与 XSS 属性转义，拒绝远程主机", () => {
+    const bare = mdHtml("已打包：file:///Users/dev/dist/release-v1.tar.gz。详情见 file://localhost/tmp/%E6%8A%A5%E5%91%8A.md#L3-L8，完成。");
+    expect(bare).not.toContain("file:///");
+    expect(bare).toContain(`data-local-file="/Users/dev/dist/release-v1.tar.gz"`);
+    expect(bare).toContain(`data-file-kind="archive"`);
+    expect(bare).toContain(`data-local-file="/tmp/报告.md"`);
+    expect(bare).toContain(`data-local-line="3-8"`);
+    expect(bare).toContain("。详情见 ");
+
+    const parens = mdHtml("[归档 (终版).zip](file:///tmp/backup_(1).zip)");
+    expect(parens).toContain(`data-local-file="/tmp/backup_(1).zip"`);
+
+    const remote = mdHtml("[远程](file://evil.example/share/a.txt)");
+    expect(remote).not.toContain("nx-local-file");
+    expect(remote).toContain("<code>远程</code>");
+
+    const xss = mdHtml(`[x](file:///tmp/a"onclick="alert(1))`);
+    expect(xss).not.toContain(`onclick="alert`);
+    expect(xss).toContain(`data-local-file="/tmp/a&quot;onclick=&quot;alert(1)"`);
+  });
+  test("parseLocalFileUri：规范化本地路径、解码百分号与行号范围，拒绝远程主机", () => {
+    expect(parseLocalFileUri("file://evil.example/a.txt")).toBeNull();
+    expect(parseLocalFileUri("file:///Users/dev/a%20b.tar.gz")).toEqual({ path: "/Users/dev/a b.tar.gz", name: "a b.tar.gz" });
+    expect(parseLocalFileUri("file://localhost/tmp/report.md#L10-L25")).toEqual({
+      path: "/tmp/report.md",
+      name: "report.md",
+      lineStart: 10,
+      lineEnd: 25,
+      lineLabel: "L10-L25",
+    });
   });
   test("裸链接遇到全角标点截断，句尾半角标点不算进去", () => {
     const h = mdHtml("见 https://example.com/x。然后 https://a.b/c).");

@@ -5,35 +5,32 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { closeModalDialog, DialogCloseButton, openModalDialog, useBackdropClose } from "../dialog.tsx";
 import { t } from "../i18n.ts";
-import { daemonState } from "../state.ts";
-import { navigate } from "../router.ts";
+import { navigate, route } from "../router.ts";
 import { formatTime } from "../time.ts";
-import { capOf, caps, providerEfforts, refreshCatalog } from "../new/catalog.ts";
+import { caps, refreshCatalog } from "../new/catalog.ts";
 import { Panel } from "./bits.tsx";
 import { BLOCKS, placeOf } from "./placement.ts";
 import type { SettingsSection } from "./sections.ts";
-import { addChips, confirmationLabel, diffValue, fieldLabel, fieldsUnder, groupFields, groupLabel, isChipField, MULTI_OPTIONS, parseInput, pointerParts, SELECT_OPTIONS, shownValue, splitChips, toggleMulti, TZ_LIST, withRemove, withoutPointer, type Field } from "./control-model.ts";
+import { addChips, confirmationLabel, diffValue, fieldLabel, fieldsUnder, groupFields, groupLabel, isChipField, MULTI_OPTIONS, parseInput, pointerParts, SELECT_OPTIONS, shownValue, splitChips, toggleMulti, TZ_LIST, withoutPointer, type Field } from "./control-model.ts";
 import {
-  approveAndApply, bannerVisible, closeReview, discardDraft, draft, fields, footer, frozen, loadControl, loadErr, openReview, operation, review,
+  approveAndApply, bannerVisible, closeReview, discardDraft, draft, fields, footer, frozen, loadControl, loadErr, openReview, operation, resetField, review,
   schema, setDraft, setField, shownAt, snap, toggleConfirmation, validation,
 } from "./control-store.ts";
+import { modelOptionsFor, visibleLlmField, type OptionItem, type SelectSpec } from "./model-options.ts";
 
-function optionsFor(f: Field): { options: [string, string][]; raw?: boolean; disabled?: boolean } | null {
-  if (f.pointer === "/dispatch/defaults/model") {
-    const p = String(shownAt("/dispatch/defaults/provider") || "claude");
-    return { options: [["", "跟随引擎默认"], ...capOf(caps.value, p).models.map((m) => [m, m] as [string, string])] };
+function optionsFor(f: Field, currentValue: string): SelectSpec | null {
+  const modelSpec = modelOptionsFor(f.pointer, currentValue, caps.value, shownAt, t);
+  if (modelSpec) return modelSpec;
+  if (f.pointer === "/timezone") {
+    return {
+      options: [
+        { value: "auto", label: "跟随系统默认" },
+        ...TZ_LIST.map((z) => ({ value: z, label: z, raw: true })),
+      ],
+    };
   }
-  if (f.pointer === "/dispatch/defaults/effort") {
-    const p = String(shownAt("/dispatch/defaults/provider") || ""), m = String(shownAt("/dispatch/defaults/model") || "");
-    if (!p) return { options: [], raw: true, disabled: true };
-    const efforts = providerEfforts(caps.value, p, m);
-    return { options: efforts.map((e) => [e, e] as [string, string]), raw: true, disabled: !efforts.length };
-  }
-  if (f.pointer === "/timezone") return { options: [["auto", "跟随系统默认"], ...TZ_LIST.map((z) => [z, z] as [string, string])] };
-  // 审批预审引擎：服务端校验只认 codex（src/settings/service.ts），别借末段 engine 的四选项下拉让人选出一个必被拒的值
-  if (f.pointer === "/approval/precheck/engine") return { options: [["codex", "Codex"]] };
   const base = SELECT_OPTIONS[pointerParts(f.pointer).pop()!];
-  return base ? { options: base } : null;
+  return base ? { options: base.map(([value, label]) => ({ value, label })) } : null;
 }
 
 /** 输入解析不了的错（还没到服务端校验那一步）：只在本页记着，改对了就清 */
@@ -46,17 +43,27 @@ function Control({ f, id }: { f: Field; id: string }) {
   if (f.type === "boolean") {
     return <label class="nx-set-switch"><input id={id} type="checkbox" checked={!!v} disabled={off} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLInputElement).checked)} /><span>{v ? t("已开启") : t("已关闭")}</span></label>;
   }
-  const spec = f.type !== "number" ? optionsFor(f) : null;
+  const cur = String(v ?? "");
+  const spec = f.type !== "number" ? optionsFor(f, cur) : null;
   if (spec) {
-    const opts = spec.options;
-    const cur = String(v ?? ""), known = opts.some(([o]) => o === cur);
+    const allItems: OptionItem[] = [...spec.options, ...(spec.groups || []).flatMap((g) => g.items)];
+    const known = allItems.some((o) => o.value === cur);
     const disabled = off || !!spec.disabled;
+    const renderOpt = (o: OptionItem) => <option key={o.value} value={o.value} disabled={o.disabled}>{o.raw ? o.label : t(o.label)}</option>;
+    const fallback = !known && cur !== ""
+      ? (spec.unknownLabel ? spec.unknownLabel(cur) : { text: t("{0}（当前引擎不支持）", cur), raw: true })
+      : null;
     return (
       <select id={id} class="nx-select" disabled={disabled} value={cur} onChange={(e) => put(f.pointer, (e.currentTarget as HTMLSelectElement).value)}>
         {!known && (cur === ""
-          ? <option value="" disabled>{t(spec.disabled && f.pointer === "/dispatch/defaults/effort" && !!shownAt("/dispatch/defaults/provider") ? "无档位" : "未指定")}</option>
-          : <option value={cur}>{t("{0}（当前引擎不支持）", cur)}</option>)}
-        {opts.map(([o, l]) => <option key={o} value={o}>{spec.raw ? l : t(l)}</option>)}
+          ? <option value="" disabled>{t(spec.emptyDisabledLabel || "未指定")}</option>
+          : <option value={cur}>{fallback!.raw ? fallback!.text : t(fallback!.text)}</option>)}
+        {spec.options.map(renderOpt)}
+        {(spec.groups || []).map((g) => (
+          <optgroup key={g.label} label={g.raw ? g.label : t(g.label)}>
+            {g.items.map(renderOpt)}
+          </optgroup>
+        ))}
       </select>
     );
   }
@@ -111,13 +118,6 @@ function ArrayInput({ f, id, value }: { f: Field; id: string; value: unknown }) 
 const fid = (p: string) => `nx-set-f-${p.replace(/[^A-Za-z0-9]/g, "_")}`;
 
 function FieldRow({ f }: { f: Field }) {
-  if (f.pointer.startsWith("/activeEngine/")) {
-    const active = daemonState.value?.activeEngine;
-    const key = pointerParts(f.pointer).at(-1) as "provider" | "model" | "effort";
-    const value = active?.[key] ?? shownAt(f.pointer);
-    const emptyLabel = key === "provider" ? t("自动") : t("未指定");
-    return <div class="nx-set-field" data-field={f.pointer}><span>{fieldLabel(f.pointer, t)}</span><span class={key === "effort" && value ? "mono" : undefined}>{String(value || emptyLabel)}</span></div>;
-  }
   const dirty = draft.value.has(f.pointer), overridden = snap.value?.provenance?.[f.pointer] === "override";
   const issue = localIssues.get(f.pointer) || validation.value?.issues?.find((x) => x.path === f.pointer)?.message;
   return (
@@ -134,7 +134,7 @@ function FieldRow({ f }: { f: Field }) {
       <div class="nx-set-field-r">
         <Control f={f} id={fid(f.pointer)} />
         <span class="nx-set-field-acts">
-          {overridden && !dirty && <button type="button" class="nx-btn sm ghost" disabled={frozen.value} onClick={() => setDraft(withRemove(draft.value, f.pointer))}>{t("沿用默认值")}</button>}
+          {overridden && !dirty && <button type="button" class="nx-btn sm ghost" disabled={frozen.value} onClick={() => resetField(f.pointer)}>{t("沿用默认值")}</button>}
           {dirty && <button type="button" class="nx-btn sm ghost" onClick={() => { localIssues.delete(f.pointer); setDraft(withoutPointer(draft.value, f.pointer)); }}>{t("撤销")}</button>}
         </span>
         {issue && <div class="nx-set-issue" role="alert">{t(issue)}</div>}
@@ -163,7 +163,16 @@ export function ControlFields({ place, roots, filter, empty }: { place?: readonl
   if (!schema.value || !snap.value) return <div class="nx-state" data-state="loading">{t("正在读取设置…")}</div>;
   const base = place ? fields.value.filter((f) => { const at = f.metadata?.editable && placeOf(f.pointer); return !!at && at[0] === place[0] && at[1] === place[1]; })
     : roots ? fieldsUnder(fields.value, roots) : fields.value.filter((f) => f.metadata?.editable);
-  const list = base.filter((f) => !filter || filter(f));
+  const keepVisible = place?.[0] === "models" && place?.[1] === "llm"
+    ? new Set<string>([
+      ...draft.value.keys(),
+      ...localIssues.keys(),
+      ...(validation.value?.issues || []).map((x) => x.path),
+      ...(route.value.field ? [route.value.field] : []),
+    ])
+    : null;
+  const llmEngine = keepVisible ? String(shownAt("/llm/engine") || "claude") : "";
+  const list = base.filter((f) => (!keepVisible || visibleLlmField(f.pointer, llmEngine, keepVisible)) && (!filter || filter(f)));
   if (!list.length) return <div class="nx-dim nx-set-pad">{t(empty || "这一类没有可在界面上改的字段")}</div>;
   return <div class="nx-set-groups">{groupFields(list).map(([k, xs]) => <Group key={k} k={k} list={xs} />)}</div>;
 }
@@ -176,7 +185,7 @@ export function ModelRef({ pointers, names, what = "用的模型" }: { pointers:
   const val = (p: string) => {
     const v = shownAt(p);
     if (v !== undefined && v !== null && v !== "") return String(v);
-    return /(?:\/effort|codexEffort)$/.test(p) ? t("未指定") : t("跟随默认");
+    return /\/effort$/.test(p) ? t("未指定") : t("跟随默认");
   };
   const text = pointers.map((p, i) => (names?.[i] ? `${t(names[i]!)} ${val(p)}` : val(p))).join(" · ");
   return (

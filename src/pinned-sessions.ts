@@ -1,7 +1,7 @@
 // 会话置顶：长期要用的对话 pin 在任务列顶部，daemon 重启不丢。
 // 存的是引用（kind+ref）+ 一份元信息快照（项目/标题/目录），这样即使被 pin 的旁观会话
 // 已滑出最近窗口、或任务被清，置顶行仍能显示、导航、取消。
-import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { fsyncSync } from "./fs-durable.ts";
 import { join } from "path";
 import { DATA, ensureDir } from "./util.ts";
@@ -25,9 +25,20 @@ function load(root = DATA): PinnedSession[] {
   const file = fileOf(root);
   let cache = caches.get(file);
   if (!cache) {
-    try { cache = JSON.parse(readFileSync(file, "utf8")); } catch { cache = []; }
-    if (!Array.isArray(cache)) cache = [];
-    cache=cache.filter((raw:any)=>raw&&typeof raw.ref==="string"&&raw.ref);
+    if (!existsSync(file)) {
+      cache = [];
+    } else {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(file, "utf8"));
+      } catch (e) {
+        throw new Error(`pinned-sessions.json 损坏 (${file}): ${e instanceof Error ? e.message : String(e)}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error(`pinned-sessions.json 结构非法 (${file}): 顶层必须是数组`);
+      }
+      cache = parsed.filter((raw: any) => raw && typeof raw.ref === "string" && raw.ref);
+    }
     caches.set(file, cache);
   }
   return cache;

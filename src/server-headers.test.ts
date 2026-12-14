@@ -9,10 +9,19 @@ describe("secureResponse 安全响应头", () => {
       const h = secureResponse(html(), p).headers;
       expect(h.get("X-Frame-Options")).toBe("DENY");
       expect(h.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+      expect(h.get("Content-Security-Policy")).toContain("frame-src 'self' http://127.0.0.1:* http://localhost:*");
     }
     const json = secureResponse(new Response("{}", { headers: { "Content-Type": "application/json" } }), "/api/state").headers;
     expect(json.get("X-Frame-Options")).toBe("DENY");
     expect(json.has("Content-Security-Policy")).toBe(false);
+  });
+
+  test("workbenchPublicOrigin 只提取合法 http(s) 源，忽略路径与非法协议", async () => {
+    const { workbenchPublicOrigin } = await import("./server.ts");
+    expect(workbenchPublicOrigin("https://own.example.com/sub?a=1")).toBe("https://own.example.com");
+    expect(workbenchPublicOrigin("http://127.0.0.1:4517/")).toBe("http://127.0.0.1:4517");
+    expect(workbenchPublicOrigin("javascript:alert(1)")).toBeUndefined();
+    expect(workbenchPublicOrigin("")).toBeUndefined();
   });
 
   test("响应自带的安全头不被覆盖", async () => {

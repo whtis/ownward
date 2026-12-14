@@ -28,7 +28,7 @@ function* tsx(dir: string): Generator<string> {
 test("href={…} 只用 safeUrl / 站内模板串 / 登记过的已净化变量", () => {
   const bad: string[] = [];
   for (const f of tsx(ROOT)) {
-    const rel = relative(ROOT, f), src = readFileSync(f, "utf8");
+    const rel = relative(ROOT, f).replace(/\\/g, "/"), src = readFileSync(f, "utf8");
     for (const m of src.matchAll(/href=\{((?:[^{}]|\{[^{}]*\})*)\}/g)) {
       const e = m[1].trim();
       if (/^safeUrl\(/.test(e) || /^`[?/]/.test(e) || /^"[?/#]/.test(e)) continue;

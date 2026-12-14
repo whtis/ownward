@@ -5,8 +5,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { llmJson } from "./llm.ts";
-import { ALL_SCOPES, memoryDir, projectDir, WORK_SCOPE } from "./paths.ts";
-import { fmt, loadState, log, updateState } from "./util.ts";
+import { ALL_SCOPES, inboxDir, memoryDir, projectDir, WORK_SCOPE } from "./paths.ts";
+import { cfg, fmt, loadState, log, updateState } from "./util.ts";
 
 const MEM = memoryDir();
 
@@ -126,14 +126,31 @@ export function evidenceInOwnWork(evidence: string, ownWork: string): boolean {
   return found >= Math.ceil(frags.length / 2);
 }
 
-/** 日报后跑：从当天工作记录提取候选记忆。
+const isNonFirstPersonTask = (t: { modelInput?: boolean; shiftJobId?: string; automation?: unknown; kind?: string }) =>
+  !!(t.modelInput || t.shiftJobId || t.automation || t.kind === "routine" || t.kind === "role-main" || t.kind === "org-main");
+
+/** 项目决策自动记入的证据（红线 4 的例外）：只能是人自己开发时留下的第一人称记录。
+ *  收到过模型输入（主会话代派/追加）或定时自动发起（Shift/routine）的任务，t.task 与对应 inbox 收割条目一律排除 */
+export function ownWorkEvidence(
+  inbox: string,
+  tasks: { project: string; task: string; modelInput?: boolean; shiftJobId?: string; automation?: unknown; kind?: string }[],
+  all: { id: string; modelInput?: boolean; shiftJobId?: string; automation?: unknown; kind?: string }[],
+): string {
+  const excluded = all.filter(isNonFirstPersonTask).map((t) => `\`${t.id}\``);
+  const kept = !excluded.length
+    ? inbox
+    : inbox.split(/(?=^## )/m).filter((entry) => !(/来源: Ownward 任务/.test(entry) && excluded.some((id) => entry.includes(id)))).join("");
+  return [kept, ...tasks.filter((t) => !isNonFirstPersonTask(t)).map((t) => `[${t.project}] ${t.task}`)].join("\n");
+}
+
+/** 从当日工作记录提取候选记忆。
  *  有负责角色的项目的决策：证据出自我自己的开发记录（ownWork）就直接记入 decisions.md（自动、去重、可撤销），
  *  否则进项目候选；角色判断准则/协作约定/跨项目角色决策进对应角色候选（roles/<id>/_candidates/，永不自动写正式文件）；
  *  其余（人物/承诺/目标/说不清归属的）进当日 _candidates 等人合。
  *  返回当日候选文件（没有就 null）、分进项目候选的条数、自动记入的条数、分进角色候选的条数 */
-export async function extractCandidates(material: string, ownWork = ""): Promise<{ file: string | null; routed: number; recorded: number; roleRouted: number }> {
+export async function extractCandidates(material: string, ownWork = "", dateOverride?: string): Promise<{ file: string | null; routed: number; recorded: number; roleRouted: number }> {
   ensureSeed();
-  const today = fmt(new Date(), "date");
+  const today = dateOverride || fmt(new Date(), "date");
   const file = join(MEM, "_candidates", `${today}.md`);
   // 每天只提一次：当日文件在、或者当天已经提过（全部分给了项目/角色、一份当日文件都没写）都算。
   // 只认文件的话，全分出去的那天每次手动重跑日报都会再分一遍，项目/角色候选里攒出一模一样的重复条目
@@ -218,6 +235,144 @@ export async function extractCandidates(material: string, ownWork = ""): Promise
   return { file, routed, recorded, roleRouted };
 }
 
+export const DAILY_EXTRACT_MAX_ATTEMPTS = 6;
+export interface DailyExtractRetry { date: string; attempts: number; lastAt: string; gaveUp?: boolean }
+export interface DailyMemoryExtractResult {
+  status: "extracted" | "no_evidence" | "already_ran" | "retry_later" | "busy";
+  date: string;
+  file: string | null;
+  routed: number;
+  recorded: number;
+  roleRouted: number;
+}
+
+export function normalizeDailyExtractTime(raw?: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : "00:05";
+}
+
+/** 凌晨时点（< 12:00，如默认 00:05）提取刚结束的前一自然日；傍晚/夜间时点（>= 12:00，如 23:00）提取当天 */
+export function dailyExtractTargetDate(now: Date, scheduleHm: string): string {
+  return scheduleHm < "12:00"
+    ? fmt(new Date(now.getTime() - 24 * 3600_000), "date")
+    : fmt(now, "date");
+}
+
+let dailyExtractInFlight = false;
+
+/** 轻量每日记忆提取（不生成日报）：收集指定日第一人称开发证据（会话收割 + 非自动例行任务），
+ *  调用 extractCandidates：自己的开发决策自动记入 projects/<slug>/decisions.md（带 <!-- auto:id -->、去重、可撤销），
+ *  他人消息 / 模型转述任务只进 _candidates/ 与角色页待审。同一目标日落盘标记只跑一次，无证据时不调模型。 */
+export async function runDailyMemoryExtract(opts: { date?: string; now?: Date; force?: boolean } = {}): Promise<DailyMemoryExtractResult> {
+  const now = opts.now ?? new Date();
+  const at = normalizeDailyExtractTime(cfg.memory?.dailyExtract?.time);
+  const targetDate = opts.date || dailyExtractTargetDate(now, at);
+  const empty = (status: DailyMemoryExtractResult["status"]): DailyMemoryExtractResult =>
+    ({ status, date: targetDate, file: null, routed: 0, recorded: 0, roleRouted: 0 });
+
+  if (dailyExtractInFlight) return empty("busy");
+  const st = loadState();
+  if (!opts.force && (st.dailyMemoryExtractDay === targetDate || st.memoryCandidatesDay === targetDate)) {
+    return empty("already_ran");
+  }
+  if (!opts.force && st.dailyMemoryExtractRetry?.date === targetDate) {
+    const r = st.dailyMemoryExtractRetry as DailyExtractRetry;
+    if (r.gaveUp) return empty("already_ran");
+    if (now.getTime() - Date.parse(r.lastAt) < 55 * 60_000) return empty("retry_later");
+  }
+
+  dailyExtractInFlight = true;
+  try {
+    const markDone = () => updateState((s) => {
+      s.dailyMemoryExtractDay = targetDate;
+      delete s.dailyMemoryExtractRetry;
+    });
+    const inboxFile = join(inboxDir(WORK_SCOPE), `${targetDate}.md`);
+    const inbox = existsSync(inboxFile) ? readFileSync(inboxFile, "utf8").slice(0, 20_000) : "";
+    const { loadTasks } = await import("./dispatch.ts");
+    const allTasks = loadTasks();
+    const { personal } = projectScope();
+    const isPersonal = (s: string) => personal.some((p) => p && s.toLowerCase().includes(p.toLowerCase()));
+    const tasks = allTasks.filter((t) =>
+      t.kind !== "role-main"
+      && t.kind !== "org-main"
+      && t.kind !== "routine"
+      && !t.shiftJobId
+      && !t.automation
+      && (fmt(new Date(t.startedAt), "date") === targetDate || (t.endedAt ? fmt(new Date(t.endedAt), "date") === targetDate : false))
+      && !isPersonal(t.project),
+    );
+
+    const hasInboxEntries = /^## /m.test(inbox) || (!inbox.startsWith("---") && inbox.trim().length > 0);
+    if (!hasInboxEntries && tasks.length === 0) {
+      log(`memory: ${targetDate} 没有开发与任务记录，跳过每日记忆提取`);
+      if (!opts.force) markDone();
+      return empty("no_evidence");
+    }
+
+    const { configuredRoutes, routesGuide } = await import("./project-routes.ts");
+    const material = [
+      ...(personal.length ? [`【红线】只提取公司/工作相关记忆；以下私人项目即使出现在素材里也忽略：${personal.join("、")}。`] : []),
+      routesGuide(configuredRoutes(WORK_SCOPE)),
+      "=== 当日会话收割 ===",
+      inbox || "(无)",
+      `=== 当日任务（${tasks.length}）===`,
+      ...(tasks.length
+        ? tasks.map((t) => `- [${t.project}]${t.modelInput ? "（外部/主会话触发）" : ""} ${String(t.task || "").slice(0, 300)} → ${t.status}${t.exitCode !== undefined ? ` (exit ${t.exitCode})` : ""}`)
+        : ["(无)"]),
+    ].filter(Boolean).join("\n");
+
+    const ownWork = ownWorkEvidence(inbox, tasks, allTasks);
+    const res = await extractCandidates(material, ownWork, targetDate);
+
+    // extractCandidates 成功拿到模型数组后会写 memoryCandidatesDay = targetDate；未写入说明模型调用失败
+    if (loadState().memoryCandidatesDay !== targetDate && !existsSync(join(MEM, "_candidates", `${targetDate}.md`))) {
+      if (!opts.force) {
+        updateState((s) => {
+          const prev = s.dailyMemoryExtractRetry?.date === targetDate ? (s.dailyMemoryExtractRetry as DailyExtractRetry) : undefined;
+          const attempts = (prev?.attempts || 0) + 1;
+          if (attempts >= DAILY_EXTRACT_MAX_ATTEMPTS) {
+            s.dailyMemoryExtractDay = targetDate;
+            s.dailyMemoryExtractRetry = { date: targetDate, attempts, lastAt: now.toISOString(), gaveUp: true };
+            log(`memory: ${targetDate} 每日记忆提取重试已达上限（${attempts} 次），今日跳过`);
+          } else {
+            s.dailyMemoryExtractRetry = { date: targetDate, attempts, lastAt: now.toISOString() };
+          }
+        });
+      }
+      return empty("retry_later");
+    }
+
+    if (!opts.force) markDone();
+    const where = [
+      res.file ? "笔记 tab → memory/_candidates" : "",
+      res.routed ? `角色页（${res.routed} 条决策待确认）` : "",
+      res.roleRouted ? `角色页（${res.roleRouted} 条角色候选待确认）` : "",
+    ].filter(Boolean).join("；");
+    if (where) {
+      const { notify } = await import("./notify.ts");
+      await notify(`🧠 今日记忆候选已生成，去确认：${where}${res.recorded ? `（另有 ${res.recorded} 条自己的决策已自动记入）` : ""}`, {
+        source: "heartbeat",
+        level: "fyi",
+        key: "memory-candidates",
+      });
+    } else if (res.recorded) {
+      log(`memory: ${res.recorded} 条自己的决策已自动记入项目记忆`);
+    }
+    return { status: "extracted", date: targetDate, ...res };
+  } finally {
+    dailyExtractInFlight = false;
+  }
+}
+
+/** daemon 每分钟巡检：开启 memory.dailyExtract.enabled 且到达设定时点后，对目标日执行一次记忆提取 */
+export async function sweepDailyMemoryExtract(now = new Date()): Promise<DailyMemoryExtractResult | null> {
+  if (cfg.memory?.dailyExtract?.enabled === false) return null;
+  const at = normalizeDailyExtractTime(cfg.memory?.dailyExtract?.time);
+  if (fmt(now, "time") < at) return null;
+  return runDailyMemoryExtract({ now });
+}
+
 /** 工作/私人项目范围：公司文档（站会/周会/owner 周报/日报）绝不能出现私人项目。
  *  真相在 memory/scope.md（人可改）；返回私人项目名列表用于确定性过滤 + prompt 禁令。 */
 export function projectScope(): { work: string[]; personal: string[] } {
@@ -228,17 +383,6 @@ export function projectScope(): { work: string[]; personal: string[] } {
       .split("\n").map((l) => l.replace(/^-\s*/, "").split(/[（(]/)[0].trim())
       .filter((l) => l && !l.startsWith(">") && !l.startsWith("#"));
   return { work: section("工作"), personal: section("私人") };
-}
-
-/** 从素材文本里剔除私人项目的段落（staging 的 `## HH:MM | 项目 |` 结构） */
-export function stripPersonal(material: string): string {
-  const { personal } = projectScope();
-  if (!personal.length) return material;
-  const isPersonal = (s: string) => personal.some((p) => p && s.toLowerCase().includes(p.toLowerCase()));
-  return material
-    .split(/\n(?=## )/)
-    .filter((sec) => !isPersonal(sec.split("\n")[0]))
-    .join("\n");
 }
 
 function ensureScope() {
@@ -262,7 +406,7 @@ function ensureScope() {
 export async function sweepMemoryChores() {
   ensureSeed();
   const { openAction, resolveAction, resolveActionExact } = await import("./actions.ts");
-  const { readdirSync, statSync } = await import("fs");
+  const { readdirSync } = await import("fs");
 
   // 1) 候选记忆待确认（按 scope 扫描：work 沿用原 id 兼容既有状态，private 独立开卡供今日页直达）
   for (const scope of ALL_SCOPES) {

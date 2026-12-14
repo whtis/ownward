@@ -95,7 +95,7 @@ fun MoreScreen(
                 MoreEntryRow(
                     icon = Icons.Outlined.Description,
                     title = tr("资料库", "Library"),
-                    sub = tr("浏览 Vault 笔记与管理 HTML 分享", "Browse Vault notes & manage HTML shares"),
+                    sub = tr("笔记、分享与个人文件传输", "Notes, shares and personal file transfers"),
                     onClick = onOpenNotes,
                 )
             }

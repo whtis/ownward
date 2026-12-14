@@ -12,7 +12,7 @@ import { join } from "path";
 import { isRiskyPattern, patternFor, type DecisionAudit } from "../approval.ts";
 import type { Decision } from "../kernel/approval/decision.ts";
 import { splitEnvelopes } from "../role-context.ts";
-import { resolveRunnerBlobPath, runnerBlobPath } from "../runner/journals.ts";
+import { readRunnerPayloadJson } from "../runner/journals.ts";
 import { loadShifts } from "../shift/store.ts";
 import { DATA, fmt, log } from "../util.ts";
 import { askText } from "../work-items.ts";
@@ -32,7 +32,6 @@ import {
 export const INSIGHTS_SWEEP_MAX_AGE_MS = 30_000;
 const SEEN_KEEP_DAYS = 10;
 const BATCH = 500;
-const PAYLOAD_REF = /^payloads\/([a-f0-9]{64})\.blob$/;
 const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export interface InsightsSweepReport {
@@ -285,19 +284,8 @@ function sweepSessionFriction(root: string, store: InsightsStore): number {
 }
 
 function readRunnerPayload(root: string, ref: string, sha256: string): unknown {
-  const m = PAYLOAD_REF.exec(ref);
-  if (!m || m[1] !== sha256) return null;
-  const target = resolveRunnerBlobPath(root, "payloads", sha256);
-  let content: string;
-  try {
-    content = readFileSync(target, "utf8");
-  } catch (e: any) {
-    if (e?.code === "ENOENT") {
-      try { content = readFileSync(runnerBlobPath(root, "payloads", sha256), "utf8"); }
-      catch { return null; }
-    } else return null;
-  }
-  try { return JSON.parse(content); } catch { return null; }
+  try { return readRunnerPayloadJson(root, ref, sha256, { verifySha256: false }); }
+  catch { return null; }
 }
 
 async function sweepRunnerJournal(root: string, store: InsightsStore): Promise<number> {

@@ -44,7 +44,8 @@
 | `dismissed-projects.json` | `dismissed-projects.ts` | 用户偏好索引；无版本集合 | 用户恢复项目前永久 | 从备份恢复；丢失只会让已隐藏项目重现 |
 | `pr-ignored.json` | `github-pr.ts` | 用户偏好索引；无版本集合 | 用户恢复前永久 | 从备份恢复；丢失会重新显示已忽略 PR |
 | `lark-chats.json` | `lark-state.ts` | Connector 本地映射/状态；无版本 | 永久覆盖 | 从飞书重新观察或备份恢复；重建前避免错误关联聊天 |
-| `lark-digest.json` | `lark-digest.ts` | 可重建聚合状态；无版本 | 永久覆盖 | 从源事件/文档状态核验后重建 |
+| `lark-digest.json` | 已移除（阶段 A 下线 `lark-digest.ts`）；存量遗留文件 | 旧飞书日报候选聚合状态 | 不再读写 | 无需恢复；确认无外部引用后可清理 |
+| `stages/*` | 已移除（阶段 A 下线 `ActionStage` / `StageArtifact`）；存量遗留文件 | 旧行动项预制草稿产物 | 不再读写 | 无需恢复；确认无外部引用后可清理 |
 | `routines.json` | `routines.ts` | 用户配置资产；无版本 JSON 数组 | 用户修改前永久 | 必须备份；不能由执行结果可靠反推 |
 | `routines/`、`routines-work/` | `routines.ts` | 执行状态及工作目录，重要性依具体 routine | 代码按任务使用 | 先恢复配置，再按目标文档与任务记录核验，禁止自动重复外部写入 |
 | `strategy/` | `strategy/engine.ts` | 领域关键状态与扫描缓存混存；无统一版本 | 代码无统一清理 | positions/thesis 需与券商/Vault 事实核验；扫描缓存可重建。迁移前需由 strategy Vertical 再细分 |

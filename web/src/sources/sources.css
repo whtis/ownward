@@ -60,18 +60,6 @@ html[data-wp] .nx-src-list { background: transparent; }
 .nx-src-draft { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
 .nx-src-err { color: var(--danger); font-size: 12px; }
 
-.nx-src-digest { display: flex; flex-direction: column; gap: 10px; }
-.nx-src-digest-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.nx-src-digest-grp { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-row); }
-.nx-src-digest-h { height: auto; gap: 8px; }
-.nx-src-digest-msg { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0 4px 18px; font-size: 13px; cursor: pointer; }
-.nx-src-digest-msg input { margin-top: 3px; }
-.nx-src-digest-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
-
-.nx-src-mailmeta { grid-template-columns: 56px minmax(0, 1fr); }
-.nx-src-mailbody { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 13.5px; line-height: 1.65; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
-.nx-src .nx-form { display: flex; flex-direction: column; gap: 10px; }
-
 /* 通知流 */
 .nx-feed { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .nx-feed-filters { padding: 10px 24px; align-items: center; border-bottom: 1px solid var(--border-subtle); flex: none; }

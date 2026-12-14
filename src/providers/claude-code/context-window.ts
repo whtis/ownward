@@ -15,9 +15,3 @@ export function contextWindowOf(modelUsage: unknown, preferModels: readonly (str
   for (const bucket of Object.values(buckets)) { const w = windowOf(bucket); if (w > max) max = w; }
   return max;
 }
-
-/** CLI 没报窗口时按模型名估：2026 起 claude 主力型号（fable / opus / sonnet 4.6+）默认 1M，只有 haiku 还是 200k。
- *  与 web/src/work/meters.tsx ctxInfo 的兜底口径一致——daemon 自动压缩的判据和界面显示的 ctx% 不能各算各的。 */
-export function estimateContextWindow(model: string | undefined): number {
-  return /haiku/i.test(model || "") ? 200_000 : 1_000_000;
-}

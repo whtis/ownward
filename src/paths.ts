@@ -10,7 +10,6 @@
 //   <root>/<scope>/memory/                Memory 层（文件即真相）
 //   <root>/<scope>/roles/<role-id>/       Role 层（role.json + 人类可编辑的 markdown + _candidates/）
 //   <root>/research/  <root>/staging/  <root>/investing/thesis/
-import { isStrictlyWithin } from "./path-within.ts";
 import { join } from "path";
 import { cfg, ensureDir, expandHome } from "./util.ts";
 
@@ -52,12 +51,8 @@ export function scopeDir(scope: Scope = WORK_SCOPE, root: string = VAULT_ROOT): 
 
 export const OWNWARD_DIR = join(VAULT_ROOT, "ownward");
 export const RESEARCH_DIR = join(VAULT_ROOT, "research");
-export const STAGING_DIR = join(VAULT_ROOT, "staging");
-export const THESIS_DIR = join(VAULT_ROOT, "investing", "thesis");
 
 export const inboxDir = (scope: Scope = WORK_SCOPE) => join(scopeDir(scope), "inbox");
-export const dailyDir = (scope: Scope = WORK_SCOPE) => join(scopeDir(scope), "daily");
-export const meetingSourcesDir = (scope: Scope = WORK_SCOPE, root: string = VAULT_ROOT) => join(scopeDir(scope, root), "meetings");
 export const flightsDir = (scope: Scope = WORK_SCOPE) => join(scopeDir(scope), "flights");
 export const memoryDir = (scope: Scope = WORK_SCOPE) => join(scopeDir(scope), "memory");
 export const projectsDir = (scope: Scope = WORK_SCOPE, root: string = VAULT_ROOT) => join(scopeDir(scope, root), "projects");
@@ -66,12 +61,6 @@ export const projectDir = (slug: string, scope: Scope = WORK_SCOPE, root: string
 /** Role 层：角色跟随 scope 物理隔离（work 角色的目录永远不在 private 下，反之亦然） */
 export const rolesDir = (scope: Scope = WORK_SCOPE, root: string = VAULT_ROOT) => join(scopeDir(scope, root), "roles");
 export const roleDir = (id: string, scope: Scope = WORK_SCOPE, root: string = VAULT_ROOT) => join(rolesDir(scope, root), id);
-
-/** vault 相对路径（客户端展示 + 写入越界校验都用它，别各自算） */
-export function vaultRelative(abs: string): string | null {
-  if (abs === VAULT_ROOT) return "";
-  return isStrictlyWithin(VAULT_ROOT, abs) ? abs.slice(VAULT_ROOT.length + 1) : null;
-}
 
 /** daemon 启动时建一次目录骨架：新用户第一次跑不会因为目录不存在而静默写失败 */
 export function ensureVault() {

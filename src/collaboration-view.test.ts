@@ -89,3 +89,14 @@ test("循环和过量磁盘数据有界，不影响其他事项", () => {
   expect(view.nodes).toHaveLength(33); expect(view.truncated).toBe(true);
   expect(collaborationView("unrelated", [...many, task("unrelated")], [])).toBeNull();
 });
+
+test("org-main 主会话不误拼全天派发台账为伪协作树", () => {
+  const orgMain: WorkTask = { ...task("org-20261213"), kind: "org-main" };
+  const t1 = task("t-1"), t2 = task("t-2");
+  const ledger: MainRequest[] = [
+    { id: "mreq-1", roleId: "owner-a", mainTaskId: "org-20261213", kind: "start", text: "任务 1", at: "2026-12-13T10:00:00Z", taskId: "t-1" },
+    { id: "mreq-2", roleId: "owner-b", mainTaskId: "org-20261213", kind: "start", text: "任务 2", at: "2026-12-13T10:01:00Z", taskId: "t-2" },
+  ];
+  expect(collaborationView("org-20261213", [orgMain, t1, t2], ledger)).toBeNull();
+  expect(collaborationView("t-1", [orgMain, t1, t2], ledger)).toBeNull();
+});

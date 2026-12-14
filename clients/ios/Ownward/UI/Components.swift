@@ -53,15 +53,6 @@ struct InfoRow: View {
     }
 }
 
-// MARK: - 搜索与列表行（侧边栏、任务页、对话页共用，三处口径/样式不会各走各的）
-
-/// 搜索命中：空查询全放行；任一字段包含即命中（忽略大小写）
-func searchHit(_ query: String, _ fields: String?...) -> Bool {
-    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    if q.isEmpty { return true }
-    return fields.contains { $0?.localizedCaseInsensitiveContains(q) == true }
-}
-
 /// 会话引擎标签：RecentSession.mode 形如 codex-bg / claude-bg
 /// 新 daemon 给真实 provider（接力后 mode 不再可信）；老 daemon 回退到 mode（android ui/Components.kt 同款）
 func engineLabel(_ mode: String, backend: String? = nil, providerId: String? = nil) -> String {
@@ -72,76 +63,6 @@ func engineLabel(_ mode: String, backend: String? = nil, providerId: String? = n
     if mode.hasPrefix("agy") { return "agy" }
     if mode.hasPrefix("pi") { return "pi" }
     return "claude"
-}
-
-/// 列表行副标题：「项目 · 引擎 · 时间」，空段自动省略
-func sessionSub(_ parts: String?...) -> String {
-    parts.compactMap { $0 }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.joined(separator: " · ")
-}
-
-/// 列表行：状态点 + 标题一行 + 「项目 · 引擎 · 时间」一行。
-/// 紧凑（两行）是刻意的——任务/会话动辄上百条，卡片式三行的列表滚不到底。
-struct EntityRow<Trailing: View>: View {
-    let title: String
-    let sub: String
-    var dot: Color?
-    var selected = false
-    let action: () -> Void
-    @ViewBuilder var trailing: () -> Trailing
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Button(action: action) {
-                HStack(spacing: 10) {
-                    if let dot { StatusDot(color: dot) }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title).listBody().foregroundStyle(OW.text).lineLimit(1)
-                        if !sub.isEmpty { Text(sub).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(1) }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            trailing()
-        }
-        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 8)
-        .background(selected ? OW.surface2 : Color.clear, in: RoundedRectangle(cornerRadius: OWRadius.m))
-        .padding(.horizontal, 8).padding(.vertical, 1)
-    }
-}
-
-extension EntityRow where Trailing == EmptyView {
-    init(title: String, sub: String, dot: Color? = nil, selected: Bool = false, action: @escaping () -> Void) {
-        self.init(title: title, sub: sub, dot: dot, selected: selected, action: action, trailing: { EmptyView() })
-    }
-}
-
-/// 药丸搜索框（侧边栏用；列表页走 iOS 原生 .searchable，过滤口径同为 searchHit）。
-/// 展开即抢焦点弹键盘，X 关闭并清空。
-struct SearchField: View {
-    @Binding var text: String
-    var placeholder = "搜索任务、会话、对话"
-    let onClose: () -> Void
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").font(.system(size: 15)).foregroundStyle(OW.textDim)
-            TextField(placeholder, text: $text)
-                .font(.owBody).tint(OW.accent).focused($focused)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
-            Button { Haptics.tap(); onClose() } label: {
-                Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(OW.textDim)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(tr("关闭搜索", "Close search"))
-        }
-        .padding(.leading, 14).padding(.trailing, 10)
-        .frame(height: 44)
-        .background(OW.surface2, in: Capsule())
-        .onAppear { focused = true }
-    }
 }
 
 // MARK: - 长按复制

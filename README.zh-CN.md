@@ -8,13 +8,15 @@
 > **版本兼容说明：Ownward 4.0 不兼容 `1.x` 版本。**
 > V4 重构了底层数据存储（`data/`）、配置文件结构（`config.json`）与四端通信协议，不支持从 `1.x` 原地热升级。若你正在运行 `1.x`，请先备份原有 `data/` 与笔记目录，全新拉取仓库执行 `./install.sh`，并同步更新 `4.0.0` 手机客户端；如需继续使用旧版，请检出 [`v1.8.1`](https://github.com/whtis/ownward/releases/tag/v1.8.1)。
 
-![Ownward V4 工作台：主对话、Topic 多角色协同与三元组引擎实时切换](docs/assets/screenshot-workbench.png)
+![Ownward V4 工作台：主对话、多角色协作室与三元组引擎实时切换](docs/assets/screenshot-workbench.png)
 
 ---
 
 ## 3 分钟跑起来
 
 **macOS 14 及以上 · Apple Silicon**　[下载 Ownward 桌面端（DMG）](https://github.com/whtis/ownward/releases/latest/download/Ownward-macOS-arm64.dmg)。将 Ownward 拖进「应用程序」并打开，窗口会显示本机服务的初始化进度，随后进入首次引导。如 macOS 拦截未经公证的安装包，请先核对发行页的 SHA-256，再到「系统设置 → 隐私与安全性」中点「仍要打开」。
+
+**Windows 10 / 11（x64）**　[下载 Ownward 桌面端（Setup.exe）](https://github.com/whtis/ownward/releases/latest/download/Ownward-Windows-x64-Setup.exe)。免管理员权限安装到当前用户目录，内置运行时自动拉起本机服务与托盘阿柴（也可切到远程客户端模式连接远端主机）。如 SmartScreen 提示未签名安装包，核对发行页 SHA-256 后点「更多信息 → 仍要运行」即可。
 
 **真正开箱即用**：
 - **不绑定单一引擎**：本机只需登录 **Antigravity (`agy`)**、**Claude Code (`claude`)**、**Codex (`codex`)** 或 **CodeBuddy** 中的**任意一个**即可直接运行（运行时自动探测可用 CLI；即使暂未安装 CLI 也能先启动工作台）。
@@ -27,7 +29,7 @@ cd ownward
 ```
 
 <details>
-<summary>Linux / 前台模式与多端可选入口（macOS 原生壳 · iOS · Android · CLI）</summary>
+<summary>Linux / 前台模式与多端可选入口（macOS / Windows 原生壳 · iOS · Android · CLI）</summary>
 
 - **Linux / 前台模式（跳过 `launchd`）**：执行 `./install.sh --no-launchd && bun run daemon`，并在另一终端启动独立执行器 `bun src/runner/entry.ts`。
 - **macOS 源码安装**：`./install.sh` 启动服务后会打开 Ownward.app。使用 `./install.sh --browser` 可打开浏览器版。
@@ -44,10 +46,10 @@ cd ownward
 
 ## 核心体验一览
 
-### 1. 活跃引擎秒切、跨引擎接力与 Topic 多角色协同
+### 1. 活跃引擎秒切、跨引擎接力与多角色协同
 
 - **三元组实时热切换**：在侧栏或会话头随时切换 **引擎 · 模型 · 思考深度**（`<5ms` 热重载）；同引擎切模型不丢上下文，遇到限流可一键带近期摘要与 Git 状态跨引擎接力。
-- **Topic × Master 专题闭环**：面对跨服务复杂任务，主控角色先发起双脑反方推演（Debate），再拆解并行子工单并在收尾时自动执行 Git / 单测只读核验（见首屏截图）。
+- **双脑方案推演与协作室闭环**：面对跨服务复杂任务，总管可发起双脑反方推演（`debate_plan`）、拆解并行角色任务，或在协作室（Room）串联需求对齐、研发接力与独立只读验收（见首屏截图）。
 - **外部会话旁观与接管**：你在终端直接打开的 `claude` / `agy` / `codex` 会话会自动出现在「来源」，支持实时旁观并在空闲时一键接管到网页或手机继续聊。
 
 ### 2. 隔离执行与高危命令人工把关
@@ -70,7 +72,7 @@ cd ownward
 | --- | :---: | :---: | :---: | :---: | :---: |
 | 工作台派发、流式续聊、审批与收尾 | ✓ | ✓ | ✓ | ✓ | ✓\* |
 | 会话内切换模型 / 思考深度 & 跨引擎接力 | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 统一 MCP 工具注入（Topic / Shift / 插件） | ✓ | ✓ | ✓ | ✓ | — |
+| 统一 MCP 工具注入（Room / Shift / 插件） | ✓ | ✓ | ✓ | ✓ | — |
 | 外部终端会话自动发现、旁观与接管 | ✓ | ✓ | ✓ | — | — |
 
 \* `pi` 没有沙箱、人工审批、额外目录与图片入参协议，`add-dir` / `set-access` / `images` / 审批请求会显式返回 `PROVIDER_CAPABILITY_UNSUPPORTED`；`pi` 默认关闭（`providers.pi.enabled: false`），开启后由 `pi --list-models` 实时拉取模型列表。
@@ -90,5 +92,5 @@ bun install --frozen-lockfile && ./verify.sh
 - **架构与代码地图**：[ARCHITECTURE.md](ARCHITECTURE.md) · [SELF.md](SELF.md)
 - **配置与飞书 / GitHub / Gmail 连接器**：[配置手册](docs/configuration.md) · [远程访问指南](docs/remote-access.md)
 - **零样板插件开发示例**：[examples/plugins/oncall-triage](examples/plugins/oncall-triage)
-- **原生客户端构建**：[macOS](clients/macos/README.md) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
+- **原生客户端构建**：[macOS](clients/macos/README.md) · [Windows](clients/windows) · [iOS](clients/ios/README.md) · [Android](clients/android/README.md)
 - **变更记录与贡献指南**：[CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)

@@ -1,32 +1,21 @@
 // 评审 M4：拆出去的 chunk 载失败（daemon 升级后旧 chunk 被删）时只给「重新载入页面」——失败的动态 import 被浏览器缓存，
 // 再调一次 import() 拿到的是同一个失败，「重试」按钮永远不会好。
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Window } from "happy-dom";
+import { useDomHarness } from "../test/dom-harness.ts";
 
-const win = new Window({ url: "http://127.0.0.1:4517/next/?tab=sources" });
-const g = globalThis as any;
-const KEYS = ["window", "document", "navigator", "location", "history", "localStorage", "HTMLElement", "Element", "Node", "Text", "Event", "MouseEvent", "KeyboardEvent", "addEventListener", "removeEventListener", "DocumentFragment", "SVGElement"];
-const saved: Record<string, unknown> = {};
-let h: any, render: any, act: any;
-beforeAll(async () => {
-  for (const k of KEYS) { saved[k] = g[k]; const v = (win as any)[k]; g[k] = typeof v === "function" && /^[a-z]/.test(k) ? v.bind(win) : v; }
-  ({ h, render } = await import("preact"));
-  ({ act } = await import("preact/test-utils"));
-  // 整目录合跑时 router.ts 是上一个文件加载的：按这个文件的 location 重来一遍（评审 L1）
-  (await import("./router.ts")).resetRouteForTests();
+const { h, render, act, mount, until, sleep } = useDomHarness({
+  url: "http://127.0.0.1:4517/next/?tab=sources",
 });
-afterAll(() => { for (const k of Object.keys(saved)) g[k] = saved[k]; win.close(); });
 
 test("评审 M4：lazyPage 载失败 → 摆原因 + 「重新载入页面」（调 location.reload），没有「重试」", async () => {
   const { lazyPage, chunkReload } = await import("./lazy.tsx");
   let tries = 0, reloads = 0;
   chunkReload.run = () => { reloads++; };
   const Page = lazyPage(() => { tries++; return Promise.reject(new TypeError("Failed to fetch dynamically imported module: /next/chunk-old.js")); });
-  const root = document.createElement("div"); document.body.appendChild(root);
-  await act(async () => { render(h(Page, {}), root); await new Promise((r) => setTimeout(r, 20)); });
-  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-  expect(root.querySelector('.nx-state[data-state="error"]')?.textContent).toContain("chunk-old.js");
+  const root = await mount(h(Page, {}));
+  const errEl = await until(() => root.querySelector('.nx-state[data-state="error"]'));
+  expect(errEl.textContent).toContain("chunk-old.js");
   expect(root.textContent).not.toContain("重试");
   await act(() => (root.querySelector('[data-act="reload"]') as HTMLElement).click());
   expect(reloads).toBe(1);
@@ -68,10 +57,9 @@ test("lazyPage dialog：载失败 → 弹层摆原因 + 「重新载入页面」
   const { lazyPage } = await import("./lazy.tsx");
   let closed = 0;
   const D = lazyPage(() => Promise.reject(new TypeError("Failed to fetch dynamically imported module: /chunk-gone.js")), { quiet: true, dialog: () => { closed++; } });
-  const root = document.createElement("div"); document.body.appendChild(root);
-  await act(async () => { render(h(D, {}), root); await new Promise((r) => setTimeout(r, 20)); });
-  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-  expect(root.querySelector('[aria-modal="true"] .nx-state[data-state="error"]')?.textContent).toContain("chunk-gone.js");
+  const root = await mount(h(D, {}));
+  const errEl = await until(() => root.querySelector('[aria-modal="true"] .nx-state[data-state="error"]'));
+  expect(errEl.textContent).toContain("chunk-gone.js");
   expect(root.querySelector('[data-act="reload"]')).not.toBeNull();
   await act(() => { window.dispatchEvent(new (window as any).KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
   expect(closed).toBe(1);

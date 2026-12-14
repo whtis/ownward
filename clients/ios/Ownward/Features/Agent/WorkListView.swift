@@ -211,7 +211,6 @@ final class WorkListStore {
         await refresh()
     }
 }
-
 extension Color {
     /// "#rrggbb" → Color；格式不对给灰色（itemColor 已经校验过一次）
     init(hexString: String) {
@@ -600,32 +599,6 @@ private struct WorkRow: View {
                 .padding(.horizontal, 2)
         case .read:
             EmptyView()
-        }
-    }
-}
-
-/// 一句状态：等你铺暖底、失败标红、在跑带绿点；已完成只展示有效结论摘录（无结论时留白，不再画灰点或「有结论」）
-struct WorkStatusLine: View {
-    let st: ItemStatus
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    var body: some View {
-        let text = st.text + (st.count.map { " ×\(String($0))" } ?? "")
-        if !text.isEmpty {
-            switch st.tone {
-            case "wait", "bad":
-                let c = st.tone == "wait" ? OW.warn : OW.danger
-                Text(text).font(.owLabelS).foregroundStyle(c).lineLimit(typeSize.isAccessibilitySize ? 4 : 1)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(c.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-            case "run":
-                HStack(spacing: 6) {
-                    StatusDot(color: OW.success)
-                    Text(text).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 4 : 1)
-                }
-            default:
-                Text(text).font(.owLabelS).foregroundStyle(OW.textDim).lineLimit(typeSize.isAccessibilitySize ? 4 : 1)
-            }
         }
     }
 }

@@ -34,7 +34,8 @@ export function acquireRunnerInstanceLock(dataRoot: string): RunnerInstanceLock 
       const token = found?.token, stale = `${lock}.stale.${process.pid}.${crypto.randomUUID()}`;
       if (token) { const recheck = JSON.parse(readFileSync(ownerPath, "utf8")); if (recheck.token !== token) continue; }
       try { renameSync(lock, stale); } catch (claim: any) { if (claim?.code === "ENOENT") continue; throw claim; }
-      try { unlinkSync(join(stale, "owner.json")); } catch {} try { for (const name of [`.owner`]) void name; rmdirSync(stale); } catch {}
+      try { unlinkSync(join(stale, "owner.json")); } catch {}
+      try { rmdirSync(stale); } catch {}
     }
   }
   throw new Error("Runner instance lock 竞争失败");

@@ -1,8 +1,9 @@
-// 项目「删除」= 隐藏项目组，不动磁盘会话/transcript：记下每个被隐藏项目的隐藏时刻，
+// 隐藏项目组时只记下隐藏时刻，不动磁盘会话/transcript，
 // 客户端据此过滤——该项目再有比隐藏时刻更新的活动（新任务/新会话）就自动重新出现。
 // 同 lark hideReadChats「来新消息会自动回来」的模型。
-import { readFileSync, statSync, writeFileSync } from "fs";
+import { readFileSync, statSync } from "fs";
 import { join } from "path";
+import { writeFileAtomic } from "./fs-durable.ts";
 import { DATA, ensureDir } from "./util.ts";
 
 const FILE = join(DATA, "dismissed-projects.json");
@@ -21,9 +22,10 @@ function load(): Record<string, number> {
   return cache!;
 }
 
-function save() {
+function save(next: Record<string, number>) {
   ensureDir(DATA);
-  writeFileSync(FILE, JSON.stringify(cache, null, 2));
+  writeFileAtomic(FILE, JSON.stringify(next, null, 2));
+  cache = next;
   try { cacheMtime = statSync(FILE).mtimeMs; } catch { cacheMtime = -1; }
 }
 
@@ -35,13 +37,13 @@ export function dismissedProjects(): Record<string, number> {
 /** 隐藏一个项目（记当前时刻）。 */
 export function dismissProject(project: string): void {
   if (!project) return;
-  const store = load();
-  store[project] = Date.now();
-  save();
+  save({ ...load(), [project]: Date.now() });
 }
 
 /** 取消隐藏（用户主动恢复）。 */
 export function restoreProject(project: string): void {
-  const store = load();
-  if (project in store) { delete store[project]; save(); }
+  const store = dismissedProjects();
+  if (!Object.hasOwn(store, project)) return;
+  delete store[project];
+  save(store);
 }

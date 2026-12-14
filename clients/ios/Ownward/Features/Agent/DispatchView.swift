@@ -1,7 +1,7 @@
 // 派新任务（web「派任务」弹窗的手机版，对齐 android ui/DispatchScreen.kt）。
 // 固定 bg=true：手机上没有 terminal 通道（terminal 模式会在 daemon 那台机器上弹终端）。
 // 默认值由服务端下发（state.dispatchDefaults），候选目录来自 /api/projects，
-// 型号表复用 /api/chat/providers（同一台机器能用的模型是同一批，不另维护）。
+// 型号表由服务端 /api/providers/catalog 实时下发（同一台机器能用的模型是同一批，不另维护）。
 // 派发成功直接进会话（onDispatched），不停在表单。
 //
 // 谁来接（src/role-auto.ts）：缺省「自动」——按目录匹配这个仓库的项目 Owner，没有就在派发时建；
@@ -18,7 +18,7 @@ let workEngines: [(key: String, label: String)] = [
     ("claude", "Claude"), ("codex", "Codex"), ("codebuddy", "CodeBuddy"), ("agy", "Antigravity"), ("pi", "pi"),
 ]
 
-/// 服务端 chat.providers 没配该引擎时的兜底型号表（与 web/app.js 同一份）
+/// 服务端 /api/providers/catalog 暂不可用时的离线兜底型号表
 private let fallbackModels: [String: [String]] = [
     "claude": ["fable", "opus", "sonnet", "haiku"],
     "codex": ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex-spark"],

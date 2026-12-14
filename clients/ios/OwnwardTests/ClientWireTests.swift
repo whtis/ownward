@@ -45,6 +45,8 @@ struct ClientWireTests {
                 == #"{"answers":{"askId":"ask-1","picks":[{"id":"q1","labels":["只改网页"]},{"id":"q2","labels":["预发布","先不上"]}]},"clientMutationId":"m-ios-3","text":"我的选择：\n1. 范围？ → 只改网页"}"#)
         // POST /api/assistant/dispatch-role → 成功 {ok,msg,taskId}；失败 409 {"ok":false,"msg":"这个角色现在不可用（可能已归档）"}
         #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "手机端联调")) == #"{"roleId":"voice-bot","text":"手机端联调"}"#)
+        #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "指定模型", engine: engine)) == #"{"engine":{"effort":"high","model":"m1","provider":"codex"},"roleId":"voice-bot","text":"指定模型"}"#)
+        #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "默认回落", engine: ActiveEngineSpec(provider: "", model: "", effort: ""))) == #"{"roleId":"voice-bot","text":"默认回落"}"#)
         #expect(try wire(OwnwardClient.dispatchRoleBody(roleId: "voice-bot", text: "看附件", images: [OutImage(media_type: "image/png", data: "AA==")], uploadScope: "draft-11111111-2222-3333-4444-555555555555"))
                 == #"{"images":[{"data":"AA==","media_type":"image/png"}],"roleId":"voice-bot","text":"看附件","uploadScope":"draft-11111111-2222-3333-4444-555555555555"}"#)
         #expect(try wire(OwnwardClient.dispatchBody(dir: "/w/a", task: "按文件修", provider: "claude", worktree: true, model: nil, effort: nil, permission: "safe", images: [], role: nil, extraDirs: [], uploadScope: "draft-22222222-2222-3333-4444-555555555555"))
@@ -70,39 +72,6 @@ struct ClientWireTests {
         #expect(decoded.images.count == 1 && decoded.images[0].file == "u-1-0.png")
         #expect(decoded.uploadScope == "sent-11111111-2222-3333-4444-555555555555")
         #expect(decoded.uploads == [AssistantUpload(name: "spec.pdf", bytes: 2048)])
-    }
-
-    @Test func 今日页的接口() throws {
-        // GET /api/actions/stage?id=lark%3Aoc_1 → StageArtifact{body,caveats,basis…}；没有产物 404 {ok:false,msg}
-        #expect(OwnwardClient.actionStagePath("lark:oc_1") == "/api/actions/stage?id=lark:oc_1")
-        #expect(OwnwardClient.actionStagePath("routine:weekly:2026-11-03#x") == "/api/actions/stage?id=routine:weekly:2026-11-03%23x")
-    }
-
-    @Test func 预制草稿发送走web今日页同一组接口() throws {
-        var r = ActionRef(); r.chat_id = "oc_1"
-        let a = ActionItem(id: "lark:oc_1", kind: "reply", source: "lark", title: "t", reason: "", state: "open", createdAt: "", updatedAt: "", ref: r)
-        // 飞书：POST /api/lark/send {chat_id,text}；id 就是 lark:<chat_id> 时服务端自己收掉行动项，不补 resolved
-        let lark = try #require(stageSendRequests(a, plan: stageSendPlan(a), text: " 好的，明天给你 \n", original: "好的，明天给你"))
-        #expect(lark.send.path == "/api/lark/send")
-        #expect(try wire(lark.send.body) == #"{"chat_id":"oc_1","text":"好的，明天给你"}"#)
-        #expect(try wire(lark.feedback) == #"{"id":"lark:oc_1","outcome":"sent_as_is"}"#)   // POST /api/actions/stage/feedback
-        #expect(lark.resolve == nil)
-        // 别的 id 形态：发完补一刀 POST /api/actions/state {id,state:"resolved"}
-        let other = ActionItem(id: "follow:1", kind: "reply", source: "lark", title: "t", reason: "", state: "open", createdAt: "", updatedAt: "", ref: r)
-        let o = try #require(stageSendRequests(other, plan: stageSendPlan(other), text: "改过了", original: "原稿"))
-        #expect(try wire(o.feedback) == #"{"id":"follow:1","outcome":"edited"}"#)
-        #expect(try wire(try #require(o.resolve)) == #"{"id":"follow:1","state":"resolved"}"#)
-        // Gmail：POST /api/gmail/reply {id,text,account?}，发完 resolved
-        var mr = ActionRef(); mr.mail_id = "me@x.com:abc"
-        let mail = ActionItem(id: "gmail:abc", kind: "reply", source: "gmail", title: "t", reason: "", state: "open", createdAt: "", updatedAt: "", ref: mr)
-        let g = try #require(stageSendRequests(mail, plan: stageSendPlan(mail), text: "收到", original: "收到"))
-        #expect(g.send.path == "/api/gmail/reply")
-        #expect(try wire(g.send.body) == #"{"account":"me@x.com","id":"abc","text":"收到"}"#)
-        #expect(try wire(try #require(g.resolve)) == #"{"id":"gmail:abc","state":"resolved"}"#)
-        // 空文本 / 只能复制的 / 缺 id 的：不发请求
-        #expect(stageSendRequests(a, plan: stageSendPlan(a), text: "  ", original: "x") == nil)
-        #expect(stageSendRequests(a, plan: .copy, text: "x", original: "x") == nil)
-        #expect(stageSendRequests(a, plan: .none(why: "缺会话 id，无法直接发送"), text: "x", original: "x") == nil)
     }
 
     @Test func 来源页的接口() {

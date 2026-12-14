@@ -8,6 +8,8 @@ import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { MODEL_ID_RE } from "./pi-catalog.ts";
+import { killProcessByTimeout } from "./process-tree.ts";
+import { resolveSpawnCommand } from "./spawn-command.ts";
 
 export interface CliHelpProbe { ok: boolean; efforts: string[]; models: string[]; aliases: string[]; reason?: string; at: number }
 const HELP_TTL_MS = 6 * 60 * 60 * 1000;
@@ -58,8 +60,9 @@ export function probeCliHelp(command: readonly string[], options: { now?: number
     let probe: CliHelpProbe;
     try {
       if (!command.length || !command[0]) throw new Error("命令为空");
-      const proc = Bun.spawn([...command, "--help"], { env: { ...(options.env ?? process.env), DISABLE_OMC: "1" }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-      const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, HELP_TIMEOUT_MS);
+      const spawnEnv = { ...(options.env ?? process.env), DISABLE_OMC: "1" };
+      const proc = Bun.spawn(resolveSpawnCommand([...command, "--help"], { env: spawnEnv }), { env: spawnEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      const timer = setTimeout(() => { killProcessByTimeout(proc); }, HELP_TIMEOUT_MS);
       const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout as ReadableStream<Uint8Array>).text(), new Response(proc.stderr as ReadableStream<Uint8Array>).text(), proc.exited]).finally(() => clearTimeout(timer));
       const text = `${stdout}\n${stderr}`;
       if (code !== 0 && !text.includes("--help")) throw new Error(`退出码 ${code}`);

@@ -40,7 +40,20 @@ export async function remoteWorktreeBase(dir: string, deadlineMs = DEADLINE_MS):
   return { ref: null, note: `拉不到 ${ref}（${why}），这次从本地当前分支开` };
 }
 
-/** --no-track：从 origin/x 开分支默认会跟踪 origin/x，之后 ahead/behind 全算错，push 还会被 push.default=simple 拒绝 */
-export function worktreeAddArgs(dir: string, cwd: string, branch: string, ref: string | null): string[] {
-  return ["git", "-C", dir, "worktree", "add", ...(ref ? ["--no-track"] : []), "-b", branch, cwd, ...(ref ? [ref] : [])];
+/** --no-track：从 origin/x 开分支默认会跟踪 origin/x，之后 ahead/behind 全算错，push 还会被 push.default=simple 拒绝；
+ *  Windows 额外加 `-c core.longpaths=true` 防止深层 worktree 路径触发 260 字符 MAX_PATH 失败。 */
+export function worktreeAddArgs(dir: string, cwd: string, branch: string, ref: string | null, platform: NodeJS.Platform = process.platform): string[] {
+  return [
+    "git",
+    ...(platform === "win32" ? ["-c", "core.longpaths=true"] : []),
+    "-C",
+    dir,
+    "worktree",
+    "add",
+    ...(ref ? ["--no-track"] : []),
+    "-b",
+    branch,
+    cwd,
+    ...(ref ? [ref] : []),
+  ];
 }

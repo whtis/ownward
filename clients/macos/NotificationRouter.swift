@@ -379,6 +379,13 @@ final class DesktopNotificationManager: NSObject, UNUserNotificationCenterDelega
         onOpenTarget?(target)
     }
 
+    /// 切换连接设备时清理旧主机的去重窗口与待跳转目标，避免跨主机 feed id 冲突或误跳
+    func resetForConnectionChange() {
+        deliveredSet.removeAll()
+        deliveredOrder.removeAll()
+        pendingTarget = nil
+    }
+
     private func setAuthorized(_ value: Bool) {
         isAuthorized = value
         syncEffectiveAuthorization(force: value)

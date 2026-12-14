@@ -102,9 +102,11 @@ export function ObserveView({ itemId }: { itemId: string }) {
   const adopt = async () => {
     setAdopting(true);
     try {
+      if (!meta && ccSessions.value === null) await refreshCcSessions();
+      const roleId = (meta ?? ccSessions.value?.find((x) => x.id === id))?.roleId;
       const cap = await postResult<{ adoptToken?: string; msg?: string }>("/api/cc/adopt-capability", { id });
       if (!cap.ok || !cap.adoptToken) { toast(t(cap.ok ? "无法签发接管凭证" : cap.msg || "无法签发接管凭证"), "bad"); return; }
-      const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/cc/adopt", { id, adoptToken: cap.adoptToken, roleId: meta?.roleId });
+      const r = await postResult<{ msg?: string; task?: { id: string } }>("/api/cc/adopt", { id, adoptToken: cap.adoptToken, roleId });
       if (!r.ok || !r.task?.id) { toast(t(r.msg && !r.ok ? r.msg : "接管失败"), "bad"); return; }
       toast(t(r.msg || "已接管"), "info");
       if ((route.value.tab === "work" && route.value.item === itemId) || route.value.tab === "plugins") {

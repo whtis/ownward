@@ -22,8 +22,8 @@ android {
         applicationId = "ai.ownward.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 202612101
-        versionName = "4.9.0"
+        versionCode = 202612151
+        versionName = "4.10.0"
     }
 
     signingConfigs {

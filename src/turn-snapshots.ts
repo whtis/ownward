@@ -89,7 +89,7 @@ function taskAt(dataRoot: string, taskId: string): { cwd: string; projectDir?: s
   try {
     const list = JSON.parse(readFileSync(join(dataRoot, "tasks.json"), "utf8"));
     const t = Array.isArray(list) ? list.find((x: any) => x?.id === taskId) : null;
-    return t && typeof t.cwd === "string" ? { cwd: t.cwd, scratch: t.workspaceKind === "scratch" || t.mainWorkspace === "isolated", roleSkillSource: Boolean(t.roleSkillScope), ...(typeof t.projectDir === "string" ? { projectDir: t.projectDir } : {}) } : null;
+    return t && typeof t.cwd === "string" ? { cwd: t.cwd, scratch: t.workspaceKind === "scratch", roleSkillSource: Boolean(t.roleSkillScope), ...(typeof t.projectDir === "string" ? { projectDir: t.projectDir } : {}) } : null;
   } catch { return null; }
 }
 
