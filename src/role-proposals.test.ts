@@ -208,7 +208,7 @@ test("a Git-backed vault and repositories inside it cannot become project roles"
     mkdirSync(dir, { recursive: true });
     expect(Bun.spawnSync(["git", "init", "-q", dir]).exitCode).toBe(0);
   }
-  symlinkSync(vault, alias);
+  symlinkSync(vault, alias, process.platform === "win32" ? "junction" : "dir");
   const allowedRoots = cfg.architecture.allowedRoots;
   try {
     cfg.architecture.allowedRoots = [root];

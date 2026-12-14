@@ -56,16 +56,25 @@ describe("first-party ConnectorContext adapters", () => {
   test("GitHub real gh fixture observes a GET instead of -f's implicit POST", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ownward-gh-argv-")), capture = join(dir, "argv"), oldPath = process.env.PATH;
     try {
-      const gh = join(dir, "gh");
-      writeFileSync(gh, `#!/bin/sh\nprintf '%s\\n' "$@" > '${capture}'\ncase " $* " in *" --method GET "*) printf '[]';; *) printf 'wrong method' >&2; exit 64;; esac\n`);
-      chmodSync(gh, 0o755);
-      process.env.PATH = `${dir}:${oldPath || ""}`;
+      const pathDelim = (require("path") as typeof import("path")).delimiter;
+      if (process.platform === "win32") {
+        writeFileSync(
+          join(dir, "gh.js"),
+          `const fs = require("fs"); const args = process.argv.slice(2); fs.writeFileSync(${JSON.stringify(capture)}, args.join("\\n") + "\\n"); const m = args.indexOf("--method"); if (m >= 0 && args[m + 1] === "GET") { process.stdout.write("[]"); } else { process.stderr.write("wrong method"); process.exit(64); }\n`,
+        );
+        writeFileSync(join(dir, "gh.cmd"), `@"%dp0%\\gh.js" %*\r\n`);
+      } else {
+        const gh = join(dir, "gh");
+        writeFileSync(gh, `#!/bin/sh\nprintf '%s\\n' "$@" > '${capture}'\ncase " $* " in *" --method GET "*) printf '[]';; *) printf 'wrong method' >&2; exit 64;; esac\n`);
+        chmodSync(gh, 0o755);
+      }
+      process.env.PATH = `${dir}${pathDelim}${oldPath || ""}`;
       const f = fixture("github");
       await collectGithub(f.ctx);
-      expect(readFileSync(capture, "utf8").trim().split("\n")).toEqual(["api", "notifications", "--method", "GET", "--paginate", "--slurp", "-f", "per_page=100"]);
+      expect(readFileSync(capture, "utf8").trim().split(/\r?\n/)).toEqual(["api", "notifications", "--method", "GET", "--paginate", "--slurp", "-f", "per_page=100"]);
       expect(f.published[0]!.events[0]?.type).toBe("snapshot");
     } finally {
-      process.env.PATH = oldPath;
+      if (oldPath !== undefined) process.env.PATH = oldPath;
       rmSync(dir, { recursive: true, force: true });
     }
   });

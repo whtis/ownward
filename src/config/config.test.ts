@@ -125,9 +125,13 @@ describe("V4 hot-reload config & CLI probe", () => {
   test("probeInstalledClis 自动识别 PATH 中可执行 CLI 并给出推荐引擎", () => {
     const binDir = mkdtempSync(join(tmpdir(), "ownward-v4-bins-"));
     try {
-      const fakeAgy = join(binDir, "agy");
-      writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
-      chmodSync(fakeAgy, 0o755);
+      if (process.platform === "win32") {
+        writeFileSync(join(binDir, "agy.cmd"), "@echo off\r\nexit /b 0\r\n");
+      } else {
+        const fakeAgy = join(binDir, "agy");
+        writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
+        chmodSync(fakeAgy, 0o755);
+      }
       const probe = probeInstalledClis({ force: true, config: {}, pathEnv: binDir, extraDirs: [] });
       expect(probe.agy.installed).toBe(true);
       expect(probe.claude.installed).toBe(false);
@@ -136,9 +140,13 @@ describe("V4 hot-reload config & CLI probe", () => {
       expect(probe.recommendedProvider).toBe("agy");
 
       // pi 属显式 opt-in：即使 PATH 中存在 pi，未开 providers.pi.enabled=true 时不进 installedProviders
-      const fakePi = join(binDir, "pi");
-      writeFileSync(fakePi, "#!/bin/sh\nexit 0\n");
-      chmodSync(fakePi, 0o755);
+      if (process.platform === "win32") {
+        writeFileSync(join(binDir, "pi.cmd"), "@echo off\r\nexit /b 0\r\n");
+      } else {
+        const fakePi = join(binDir, "pi");
+        writeFileSync(fakePi, "#!/bin/sh\nexit 0\n");
+        chmodSync(fakePi, 0o755);
+      }
       const probeOptOut = probeInstalledClis({ force: true, config: {}, pathEnv: binDir, extraDirs: [] });
       expect(probeOptOut.pi.installed).toBe(true);
       expect(probeOptOut.installedProviders).toEqual(["agy"]);

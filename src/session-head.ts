@@ -7,7 +7,7 @@
 //   ② Codex 把 AGENTS.md 说明和 <environment_context> 当 user 消息注入，被当成了人话。
 // 这里统一：剥掉开头的 <tag>…</tag> 块、[Image #n] 占位，注入说明整条不算；真没有人话才退回「<项目> 的会话」。
 import { existsSync } from "fs";
-import { join } from "path";
+import { posix, win32 } from "path";
 import { stripRoleContext } from "./role-context.ts";
 import { clipSmart, firstClauseOf } from "./headline-clip.ts";
 
@@ -71,20 +71,32 @@ export function projectFromHashDir(hashDir: string, exists: (p: string) => boole
 }
 function decodeHashDir(hashDir: string, exists: (p: string) => boolean): string {
   const segs = String(hashDir || "").split("-");
-  if (segs[0] !== "" || segs.length < 2) return "目录未知";
-  const parts: string[] = [];
   let at = "/";
-  for (let i = 1; i < segs.length;) {
+  let startIdx = 1;
+  let joinPath: typeof posix.join = posix.join;
+  if (segs[0] === "" && segs.length >= 2) {
+    at = "/";
+    startIdx = 1;
+    joinPath = posix.join;
+  } else if (/^[A-Za-z]$/.test(segs[0] || "") && segs[1] === "" && segs.length >= 3) {
+    at = `${segs[0]}:\\`;
+    startIdx = 2;
+    joinPath = win32.join;
+  } else {
+    return "目录未知";
+  }
+  const parts: string[] = [];
+  for (let i = startIdx; i < segs.length;) {
     let hit = 0;
     // 最长优先：「private-ownward」不存在、「private」存在 → 认「private」；名字里带 - / . 的靠更长的组合认
     for (let j = segs.length; j > i && !hit; j--) {
       for (const name of [segs.slice(i, j).join("-"), segs.slice(i, j).join(".")]) {
-        if (name && exists(join(at, name))) { parts.push(name); at = join(at, name); hit = j; break; }
+        if (name && exists(joinPath(at, name))) { parts.push(name); at = joinPath(at, name); hit = j; break; }
       }
       // 隐藏目录：「-.worktrees」编码成 「--worktrees」，空段后面接名字
       if (!hit && segs[i] === "" && j > i + 1) {
         const name = `.${segs.slice(i + 1, j).join("-")}`;
-        if (exists(join(at, name))) { parts.push(name); at = join(at, name); hit = j; }
+        if (exists(joinPath(at, name))) { parts.push(name); at = joinPath(at, name); hit = j; }
       }
     }
     if (!hit) return "目录未知";

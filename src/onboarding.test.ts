@@ -1,7 +1,7 @@
 // 新用户 Onboarding 单元测试：
 // 验证历史会话按项目聚合、CLI 白名单安装与回退、allowedRoots 自动放行、三档沉淀深度（roles-only / distill / full）及 HUMAN_ONLY 门禁。
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import { isolatedEnv, prepareRoot } from "../test/daemon-fixture.ts";
@@ -298,14 +298,14 @@ describe("V4 Onboarding backend", () => {
       llmDistill: async () => {
         llmCalls++;
         rmSync(logDir, { recursive: true });
-        symlinkSync(sb.root, logDir);
+        symlinkSync(sb.root, logDir, process.platform === "win32" ? "junction" : "dir");
         return { overview: "原项目概况", logs: [{ title: "导入", solution: "原始日志" }] };
       },
     });
     const input = { dirs: [sb.repoA], depth: "full" };
     importOnboardingProjects(input, { files: sb.files });
     expect((await waitImport()).status).toBe("error");
-    unlinkSync(logDir);
+    if (process.platform === "win32") rmdirSync(logDir); else unlinkSync(logDir);
     mkdirSync(logDir);
     const outside = join(sb.root, "outside.md");
     writeFileSync(outside, "untouched");
@@ -378,11 +378,18 @@ describe("V4 Onboarding backend", () => {
 
     const failFlag = join(dirs.home, "git-transient-fail");
     writeFileSync(failFlag, "1");
-    writeFileSync(
-      join(dirs.bin, "git"),
-      `#!/bin/sh\nif [ -f "$HOME/git-transient-fail" ]; then\n  kill -TERM $$\nfi\nexec "${realGit}" "$@"\n`,
-      { mode: 0o755 },
-    );
+    if (process.platform === "win32") {
+      writeFileSync(
+        join(dirs.bin, "git.cmd"),
+        `@echo off\r\nif exist "%HOME%\\git-transient-fail" exit /b 1\r\n"${realGit}" %*\r\n`,
+      );
+    } else {
+      writeFileSync(
+        join(dirs.bin, "git"),
+        `#!/bin/sh\nif [ -f "$HOME/git-transient-fail" ]; then\n  kill -TERM $$\nfi\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+    }
 
     const routesPath = resolve(import.meta.dir, "./config/routes.ts");
     const idPath = resolve(import.meta.dir, "./project-identity.ts");

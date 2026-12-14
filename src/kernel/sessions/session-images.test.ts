@@ -42,9 +42,11 @@ describe("session-scoped Runner upload images", () => {
     expect(readSessionImage(root, "session-one", one.blob.sha256)).toMatchObject({ mime: "image/png", bin: PNG });
     expect(readSessionImage(root, "session-two", one.blob.sha256)).toBeNull();
 
-    chmodSync(file, 0o644);
-    expect(readSessionImage(root, "session-one", one.blob.sha256)).toBeNull();
-    chmodSync(file, 0o600);
+    if (process.platform !== "win32") {
+      chmodSync(file, 0o644);
+      expect(readSessionImage(root, "session-one", one.blob.sha256)).toBeNull();
+      chmodSync(file, 0o600);
+    }
     writeFileSync(file, readFileSync(file, "utf8") + "A");
     expect(readSessionImage(root, "session-one", one.blob.sha256)).toBeNull();
 

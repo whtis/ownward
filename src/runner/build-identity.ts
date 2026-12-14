@@ -32,7 +32,7 @@ export async function runnerClosureFiles(root = process.cwd()): Promise<string[]
       const dir = resolve(srcRoot, sub);
       if (!existsSync(dir)) continue;
       for await (const file of new Bun.Glob("**/*.ts").scan({ cwd: dir, absolute: true })) {
-        if (!isExcludedTs(file)) fallback.push(relative(root, file));
+        if (!isExcludedTs(file)) fallback.push(relative(root, file).replace(/\\/g, "/"));
       }
     }
     return fallback.sort();
@@ -59,7 +59,7 @@ export async function runnerClosureFiles(root = process.cwd()): Promise<string[]
       }
     }
   }
-  return [...visited].map((f) => relative(root, f)).sort();
+  return [...visited].map((f) => relative(root, f).replace(/\\/g, "/")).sort();
 }
 
 async function hashFilesAndProviders(root: string, relFiles: string[], domainTag?: string): Promise<string> {
@@ -94,19 +94,19 @@ export async function daemonBuildIdentity(root = process.cwd()): Promise<string>
   const srcRoot = resolve(root, "src");
   if (existsSync(srcRoot)) {
     for await (const file of new Bun.Glob("**/*.ts").scan({ cwd: srcRoot, absolute: true })) {
-      if (!isExcludedTs(file)) files.push(relative(root, file));
+      if (!isExcludedTs(file)) files.push(relative(root, file).replace(/\\/g, "/"));
     }
   }
   const webRoot = resolve(root, "web");
   if (existsSync(webRoot)) {
     const indexHtml = resolve(webRoot, "index.html");
-    if (existsSync(indexHtml)) files.push(relative(root, indexHtml));
+    if (existsSync(indexHtml)) files.push(relative(root, indexHtml).replace(/\\/g, "/"));
     for (const sub of ["src", "public"]) {
       const dir = resolve(webRoot, sub);
       if (!existsSync(dir)) continue;
       for await (const file of new Bun.Glob("**/*").scan({ cwd: dir, absolute: true })) {
         if (isExcludedTs(file)) continue;
-        files.push(relative(root, file));
+        files.push(relative(root, file).replace(/\\/g, "/"));
       }
     }
   }
@@ -125,7 +125,7 @@ export async function macosBuildIdentity(root = process.cwd()): Promise<string> 
       const rel = relative(macDir, file).replace(/\\/g, "/");
       if (rel.startsWith("build/") || rel.endsWith(".md") || rel.endsWith(".test.ts")) continue;
       if (/\.(swift|png|json|sh|entitlements)$/.test(rel)) {
-        files.push(relative(root, file));
+        files.push(relative(root, file).replace(/\\/g, "/"));
       }
     }
   }

@@ -102,7 +102,8 @@ describe("parseLocalFileInput", () => {
     const a = parseLocalFileInput(`file://${encodeURI(mdFile)}#L3-L4`, fakeHome);
     expect(a).toEqual({ ok: true, parsed: { path: mdFile, lineStart: 3, lineEnd: 4 } });
 
-    const b = parseLocalFileInput(`file://localhost${encodeURI(jsonFile)}#L12`, fakeHome);
+    const jsonPathUri = encodeURI(jsonFile.replace(/\\/g, "/"));
+    const b = parseLocalFileInput(`file://localhost${jsonPathUri.startsWith("/") ? "" : "/"}${jsonPathUri}#L12`, fakeHome);
     expect(b).toEqual({ ok: true, parsed: { path: jsonFile, lineStart: 12, lineEnd: 12 } });
 
     const c = parseLocalFileInput("~/workspace/demo/a.md#L5", fakeHome);
@@ -222,7 +223,7 @@ describe("resolveAllowedLocalRoots & resolveLocalFile 安全边界", () => {
   });
 
   test("可执行体（.command / 无后缀可执行二进制）禁止系统直接 open，但允许下载与访达/资源管理器定位", () => {
-    for (const f of [cmdFile, execBin]) {
+    for (const f of process.platform === "win32" ? [cmdFile] : [cmdFile, execBin]) {
       const rMac = resolveLocalFile(f, { ...baseResolveOpts, platform: "darwin" });
       expect(rMac.ok).toBe(true);
       if (rMac.ok) {
@@ -496,8 +497,8 @@ test("资料库即使位于允许根下也必须经专用鉴权入口", () => {
   const file = join(dir, "content");
   writeFileSync(file, "private");
   const alias = join(workspace, "alias");
-  symlinkSync(fakeData, alias);
+  symlinkSync(fakeData, alias, process.platform === "win32" ? "junction" : "dir");
   const opts = { ...baseResolveOpts, dataRoot: alias, allowedRoots: [sandbox] };
-  for (const path of [realpathSync(file), join(alias, "library-files", "content")])
+  for (const path of [(realpathSync.native ?? realpathSync)(file), join(alias, "library-files", "content")])
     expect(resolveLocalFile(path, opts).ok).toBe(false);
 });

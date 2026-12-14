@@ -151,7 +151,7 @@ describe("SessionRepository dual read", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
     expect(statSync(file).mtimeMs).toBe(mtime);
     repo.bind({ taskId: "task", providerId: "codex", nativeRef: "00000000-0000-4000-8000-000000000005", providerHome: "codex-alt", cwd: "/two", control: "ownward" });
-    expect(repo.getByTaskId("task")).toMatchObject({ cwd: "/two", control: "ownward", providerHome: join(process.env.HOME!,".codex-alt") });
+    expect(repo.getByTaskId("task")).toMatchObject({ cwd: "/two", control: "ownward", providerHome: join(process.env.HOME || (require("os") as typeof import("os")).homedir(), ".codex-alt") });
   });
 
   test("control lease is persisted by stable Session identity", () => {

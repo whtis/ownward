@@ -1087,11 +1087,13 @@ try {
       }
 
       if (sub === "update") {
-        const parsed = parseCliArgs(subRest, {
+        const knownUpdateFlags = new Set(["--json", "--title", "--note", "--entry", "--help", "-h"]);
+        const hasLeadingHyphenToken = subRest.length >= 2 && subRest[0]!.startsWith("-") && !knownUpdateFlags.has(subRest[0]!.split("=")[0]!);
+        const parsed = parseCliArgs(hasLeadingHyphenToken ? subRest.slice(1) : subRest, {
           boolFlags: ["--json"],
           valueFlags: ["--title", "--note", "--entry"],
         });
-        const [token, rawPath] = parsed.positionals;
+        const [token, rawPath] = hasLeadingHyphenToken ? [subRest[0], parsed.positionals[0]] : parsed.positionals;
         if (!token || !rawPath) { console.error(formatHelp("shares")); process.exit(1); }
         const sourcePath = resolve(process.cwd(), rawPath);
         const r = publishShare({

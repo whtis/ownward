@@ -14,8 +14,8 @@ mkdirSync(join(root, "proj-b", ".git"), { recursive: true });
 mkdirSync(join(root, ".hidden"), { recursive: true });
 mkdirSync(outside, { recursive: true });
 writeFileSync(join(root, "a-file.txt"), "x");
-symlinkSync(outside, join(root, "escape-link"));
-const realRoot = realpathSync(root);  // macOS 的 /var → /private/var，返回值都是归一化后的
+symlinkSync(outside, join(root, "escape-link"), process.platform === "win32" ? "junction" : "dir");
+const realRoot = (realpathSync.native ?? realpathSync)(root);  // macOS 的 /var → /private/var，返回值都是归一化后的
 
 describe("listDirs", () => {
   test("无 path 返回授权根列表", () => {

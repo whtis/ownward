@@ -8,7 +8,7 @@ import { dispatchEngine, dispatchTask, durableLaunchReceipt, loadTasks, type Wor
 import { writeFileAtomic } from "./fs-durable.ts";
 import { SessionRunnerBridgeStore } from "./kernel/sessions/bridge-store.ts";
 import { SessionInputQueueStore } from "./kernel/sessions/input-queue.ts";
-import { isWithin } from "./path-within.ts";
+import { canonicalRealpathSync, isWithin } from "./path-within.ts";
 import type { Scope } from "./paths.ts";
 import { projectIdentity, type ProjectIdentity } from "./project-identity.ts";
 import { ensureDomainRole, ensureProjectOwner, findProjectOwner, isWithinRoleVault } from "./role-auto.ts";
@@ -80,7 +80,7 @@ function field(value: unknown, max: number, label: string): string {
 }
 function canonicalDir(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim() || raw.length > 4096) return;
-  try { const dir = realpathSync(resolve(expandHome(raw.trim()))); return statSync(dir).isDirectory() ? dir : undefined; }
+  try { const dir = canonicalRealpathSync(resolve(expandHome(raw.trim()))); return statSync(dir).isDirectory() ? dir : undefined; }
   catch { return; }
 }
 function grantedDir(raw: unknown): string | undefined {

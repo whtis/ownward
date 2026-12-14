@@ -21,7 +21,7 @@ async function makeHeic(): Promise<Buffer> {
 }
 
 describe("convertHeicToJpeg", () => {
-  test("真 HEIC 转出 JPEG（SOI 魔数 0xFFD8）", async () => {
+  test.skipIf(process.platform !== "darwin")("真 HEIC 转出 JPEG（SOI 魔数 0xFFD8）", async () => {
     const r = await convertHeicToJpeg(await makeHeic());
     expect(r.ok).toBe(true);
     expect(r.jpeg![0]).toBe(0xff);
@@ -34,7 +34,7 @@ describe("convertHeicToJpeg", () => {
     expect(r.msg).toContain("不是有效的 HEIC");
   });
 
-  test("ftyp 魔数对但内容坏：sips 失败要报错而不是假成功", async () => {
+  test.skipIf(process.platform !== "darwin")("ftyp 魔数对但内容坏：sips 失败要报错而不是假成功", async () => {
     const fake = Buffer.alloc(64);
     fake.write("ftyp", 4, "latin1");
     const r = await convertHeicToJpeg(fake);

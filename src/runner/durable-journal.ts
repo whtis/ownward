@@ -14,8 +14,28 @@ export class RunnerJournalBusyError extends Error {
   readonly code = "RUNNER_JOURNAL_BUSY";
   constructor(message = "Runner journal 正由其他进程写入，请稍后重试") { super(message); this.name = "RunnerJournalBusyError"; }
 }
-type JournalCache = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; records: unknown[]; identities: Map<string, unknown> };
+const ANCHOR_SAMPLE_BYTES = 256;
+type JournalCache = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; headSample: Buffer; tailSample: Buffer; records: unknown[]; identities: Map<string, unknown> };
 const journalCaches = new Map<string, JournalCache>();
+
+function sampleAnchors(rawBuf: Buffer): { headSample: Buffer; tailSample: Buffer } {
+  const headLen = Math.min(ANCHOR_SAMPLE_BYTES, rawBuf.length);
+  const tailLen = Math.min(ANCHOR_SAMPLE_BYTES, rawBuf.length);
+  return {
+    headSample: Buffer.from(rawBuf.subarray(0, headLen)),
+    tailSample: Buffer.from(rawBuf.subarray(rawBuf.length - tailLen)),
+  };
+}
+function extendAnchors(headSample: Buffer, tailSample: Buffer, appendedBuf: Buffer): { headSample: Buffer; tailSample: Buffer } {
+  const nextHead = headSample.length >= ANCHOR_SAMPLE_BYTES
+    ? headSample
+    : Buffer.concat([headSample, appendedBuf.subarray(0, ANCHOR_SAMPLE_BYTES - headSample.length)]);
+  const combinedTail = appendedBuf.length >= ANCHOR_SAMPLE_BYTES
+    ? appendedBuf.subarray(appendedBuf.length - ANCHOR_SAMPLE_BYTES)
+    : Buffer.concat([tailSample, appendedBuf]);
+  const nextTail = Buffer.from(combinedTail.subarray(Math.max(0, combinedTail.length - ANCHOR_SAMPLE_BYTES)));
+  return { headSample: nextHead, tailSample: nextTail };
+}
 
 const fingerprint = (line: string) => new Bun.CryptoHasher("sha256").update(line).digest("hex").slice(0, 16);
 /** 进缓存的记录一律深冻结：readStrict 共享它们给所有调用方，隐藏的变更者会在严格模式下
@@ -177,22 +197,57 @@ export class DurableJsonlJournal<T> {
     const found = journalCaches.get(this.file)?.identities.get(identity) as T | undefined;
     return found ? structuredClone(found) : undefined;
   }
+  private matchesCachedAnchors(cached: JournalCache): boolean {
+    if (cached.size === 0n) return cached.headSample.length === 0 && cached.tailSample.length === 0;
+    let fd: number | undefined;
+    try {
+      fd = openSync(this.file, "r");
+      if (cached.headSample.length > 0) {
+        const buf = Buffer.allocUnsafe(cached.headSample.length);
+        let got = 0;
+        while (got < buf.length) {
+          const n = readSync(fd, buf, got, buf.length - got, got);
+          if (n <= 0) return false;
+          got += n;
+        }
+        if (Buffer.compare(buf, cached.headSample) !== 0) return false;
+      }
+      if (cached.tailSample.length > 0) {
+        const start = Number(cached.size) - cached.tailSample.length;
+        if (start < 0) return false;
+        const buf = Buffer.allocUnsafe(cached.tailSample.length);
+        let got = 0;
+        while (got < buf.length) {
+          const n = readSync(fd, buf, got, buf.length - got, start + got);
+          if (n <= 0) return false;
+          got += n;
+        }
+        if (Buffer.compare(buf, cached.tailSample) !== 0) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
   private readCached(): JournalRead<T> {
     if (!existsSync(this.file)) return { records: [], diagnostics: [] };
     const st = statSync(this.file, { bigint: true }), cached = journalCaches.get(this.file);
-    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size === cached.size && st.mtimeNs === cached.mtimeNs && st.ctimeNs === cached.ctimeNs)
+    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size === cached.size && st.mtimeNs === cached.mtimeNs && st.ctimeNs === cached.ctimeNs && (st.ino !== 0n || this.matchesCachedAnchors(cached)))
       return { records: cached.records as T[], diagnostics: [] };
     // 增量尾读：journal 是 append-only（改写一律 tmp+rename 换 inode），同 dev/ino 且只增长时
     // 只读新增字节、只解析新行——跨进程读者（daemon 对着 runner 在写的 events.jsonl 50ms 轮询）
-    // 不再每次全文件重读重解析。新块必须以 \n 收尾且全部可解析才采纳；任何异常回退全量路径，
-    // 半行/损坏的 diagnostics（行号、unterminated）保持与全量完全一致的可观测语义。
-    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size > cached.size) {
+    // 不再每次全文件重读重解析。Windows 上 Bun stat.ino 恒为 0n，额外校验首尾锚点防同 tick 重写。
+    if (cached && st.dev === cached.dev && st.ino === cached.ino && st.size > cached.size && (st.ino !== 0n || this.matchesCachedAnchors(cached))) {
       const appended = this.readRange(Number(cached.size), Number(st.size));
       if (appended !== null && appended.endsWith("\n")) {
         const tail = this.parseSnapshot(appended);
         // 尾巴里出现已缓存的记录：size 和缓存内容对不上了，不采纳，退回全量（不让重复记录进缓存）
         if (!tail.diagnostics.length && !tail.records.some((r) => cached.identities.has(this.identity(r)))) {
           for (const r of tail.records) { cached.records.push(r); cached.identities.set(this.identity(r), r); }
+          const anchors = extendAnchors(cached.headSample, cached.tailSample, Buffer.from(appended, "utf8"));
+          cached.headSample = anchors.headSample; cached.tailSample = anchors.tailSample;
           cached.size = st.size; cached.mtimeNs = st.mtimeNs; cached.ctimeNs = st.ctimeNs;
           return { records: cached.records as T[], diagnostics: [] };
         }
@@ -202,8 +257,11 @@ export class DurableJsonlJournal<T> {
     // **实际读到的字节数**，不能用 stat 的 size——否则缓存里已经有了那几行、size 却停在它们前面，
     // 下一次增量尾读会把它们再读一遍，缓存里出现重复记录，交叉校验一直报「sequence 非连续」直到重启。
     journalTestHooks.afterFullStat?.(this.file);
-    const raw = readFileSync(this.file, "utf8"), parsed = this.parseSnapshot(raw);
-    if (!parsed.diagnostics.length) journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: BigInt(Buffer.byteLength(raw)), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, records: parsed.records, identities: new Map(parsed.records.map((r) => [this.identity(r), r])) });
+    const rawBuf = readFileSync(this.file), raw = rawBuf.toString("utf8"), parsed = this.parseSnapshot(raw);
+    if (!parsed.diagnostics.length) {
+      const anchors = sampleAnchors(rawBuf);
+      journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: BigInt(rawBuf.byteLength), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, headSample: anchors.headSample, tailSample: anchors.tailSample, records: parsed.records, identities: new Map(parsed.records.map((r) => [this.identity(r), r])) });
+    }
     return parsed;
   }
   /** 读 [start, end) 字节区间；start 必在行首（缓存只在整行边界推进），end 截半个多字节字符时
@@ -298,11 +356,16 @@ export class DurableJsonlJournal<T> {
         throw new Error(`Runner journal id 内容冲突: ${this.identity(next)}`);
       }
       this.validate?.(current.records, next);
-      recheck(); durableWrite(this.file, JSON.stringify(next) + "\n");
+      const lineStr = JSON.stringify(next) + "\n";
+      recheck(); durableWrite(this.file, lineStr);
       const st = statSync(this.file, { bigint: true });
       current.records.push(next);
       const identities = currentCache?.identities ?? new Map(current.records.slice(0, -1).map((r) => [this.identity(r), r])); identities.set(this.identity(next), next);
-      journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, records: current.records, identities });
+      const lineBuf = Buffer.from(lineStr, "utf8");
+      const anchors = currentCache
+        ? extendAnchors(currentCache.headSample, currentCache.tailSample, lineBuf)
+        : sampleAnchors(lineBuf);
+      journalCaches.set(this.file, { dev: st.dev, ino: st.ino, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, headSample: anchors.headSample, tailSample: anchors.tailSample, records: current.records, identities });
       this.onAppended?.(current.records, next);
       return { appended: true, record: next };
     });

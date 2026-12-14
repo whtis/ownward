@@ -18,10 +18,10 @@ afterEach(() => {
   }
 });
 
-function git(cwd: string, cmd: string): string {
-  const res = Bun.spawnSync(["/bin/bash", "-c", cmd], { cwd, stdout: "pipe", stderr: "pipe" });
+function git(cwd: string, ...args: string[]): string {
+  const res = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
   if (res.exitCode !== 0) {
-    throw new Error(`git failed (${cmd}): ${Buffer.from(res.stderr).toString("utf8")}`);
+    throw new Error(`git failed (${args.join(" ")}): ${Buffer.from(res.stderr).toString("utf8")}`);
   }
   return Buffer.from(res.stdout).toString("utf8").trim();
 }
@@ -133,23 +133,27 @@ describe("merge-structured（第一层确定性无损 3-way 合流）", () => {
   test("真实 git merge 冲突现场：纯词典冲突全自动解决并 stage；混入代码冲突时全量回退不留脏状态", () => {
     const dir = mkdtempSync(join(tmpdir(), "ownward-merge-struct-"));
     tempDirs.push(dir);
-    git(dir, "git init -b master");
-    git(dir, "git config user.email test@ownward.local");
-    git(dir, "git config user.name test");
+    git(dir, "init", "-b", "master");
+    git(dir, "config", "user.email", "test@ownward.local");
+    git(dir, "config", "user.name", "test");
+    git(dir, "config", "core.autocrlf", "false");
 
     writeFileSync(join(dir, "i18n-en.js"), `window.I18N_EN = {\n"基础":"Base",\n};\n`);
     writeFileSync(join(dir, "code.ts"), "export const x = 1;\n");
-    git(dir, "git add . && git commit -m 'init'");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
 
     // 分支 A：只改 i18n-en.js 末尾
-    git(dir, "git checkout -b feat/a master");
+    git(dir, "checkout", "-b", "feat/a", "master");
     writeFileSync(join(dir, "i18n-en.js"), `window.I18N_EN = {\n"基础":"Base",\n"分支A":"Branch A",\n};\n`);
-    git(dir, "git add i18n-en.js && git commit -m 'feat a'");
+    git(dir, "add", "i18n-en.js");
+    git(dir, "commit", "-m", "feat a");
 
     // master 也改 i18n-en.js 末尾
-    git(dir, "git checkout master");
+    git(dir, "checkout", "master");
     writeFileSync(join(dir, "i18n-en.js"), `window.I18N_EN = {\n"基础":"Base",\n"主干":"Master",\n};\n`);
-    git(dir, "git add i18n-en.js && git commit -m 'master i18n'");
+    git(dir, "add", "i18n-en.js");
+    git(dir, "commit", "-m", "master i18n");
 
     // 真实 merge 必然冲突，随后调用 tryAutoResolveStructuredConflicts 应 100% 解决
     const m1 = Bun.spawnSync(["git", "-C", dir, "merge", "--no-edit", "feat/a"], { stdout: "pipe", stderr: "pipe" });
@@ -157,20 +161,22 @@ describe("merge-structured（第一层确定性无损 3-way 合流）", () => {
     const r1 = tryAutoResolveStructuredConflicts(dir);
     expect(r1.ok).toBe(true);
     expect(r1.resolved).toEqual(["i18n-en.js"]);
-    git(dir, "git commit --no-edit");
+    git(dir, "commit", "--no-edit");
     const win: { I18N_EN?: Record<string, string> } = {};
     new Function("window", readFileSync(join(dir, "i18n-en.js"), "utf8"))(win);
     expect(win.I18N_EN).toEqual({ "基础": "Base", "主干": "Master", "分支A": "Branch A" });
 
     // 分支 B 同时冲突 i18n-en.js + code.ts：必须整体返回 ok=false，不擅自修改或 stage i18n-en.js
-    git(dir, "git checkout -b feat/b HEAD~1");
+    git(dir, "checkout", "-b", "feat/b", "HEAD~1");
     writeFileSync(join(dir, "i18n-en.js"), `window.I18N_EN = {\n"基础":"Base",\n"分支B":"Branch B",\n};\n`);
     writeFileSync(join(dir, "code.ts"), "export const x = 2;\n");
-    git(dir, "git add . && git commit -m 'feat b'");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "feat b");
 
-    git(dir, "git checkout master");
+    git(dir, "checkout", "master");
     writeFileSync(join(dir, "code.ts"), "export const x = 3;\n");
-    git(dir, "git add code.ts && git commit -m 'master code'");
+    git(dir, "add", "code.ts");
+    git(dir, "commit", "-m", "master code");
 
     const m2 = Bun.spawnSync(["git", "-C", dir, "merge", "--no-edit", "feat/b"], { stdout: "pipe", stderr: "pipe" });
     expect(m2.exitCode).not.toBe(0);
@@ -178,8 +184,8 @@ describe("merge-structured（第一层确定性无损 3-way 合流）", () => {
     expect(r2.ok).toBe(false);
     expect(r2.unresolved).toEqual(["code.ts"]);
     // 工作区 i18n-en.js 保持原冲突状态未误 stage，可干净 abort
-    const unmerged = git(dir, "git diff --name-only --diff-filter=U").split("\n").sort();
+    const unmerged = git(dir, "diff", "--name-only", "--diff-filter=U").split(/\r?\n/).sort();
     expect(unmerged).toEqual(["code.ts", "i18n-en.js"]);
-    git(dir, "git merge --abort");
+    git(dir, "merge", "--abort");
   });
 });

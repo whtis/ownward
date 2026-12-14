@@ -140,7 +140,9 @@ describe("跨进程读写竞态（2026-11-08 生产实撞）", () => {
   test("全量重读时文件在 stat 之后又长了：缓存的 size 按实际读到的字节记，下一次增量读不会把那几行再读一遍", () => {
     const r = root(), file = join(r, "ev.jsonl"); writeFileSync(file, line("a") + line("b"));
     const j = mk(file); expect(j.readShared().records.map((x: any) => x.id)).toEqual(["a", "b"]);
-    chmodSync(file, 0o644); chmodSync(file, 0o600);   // 只改 ctime、size 不变：下一次读走全量路径
+    chmodSync(file, 0o644); chmodSync(file, 0o600);   // 只改 ctime/mtime、size 不变：下一次读走全量路径
+    const bumped = new Date(Date.now() + 2_000);
+    (require("fs") as typeof import("fs")).utimesSync(file, bumped, bumped);
     journalTestHooks.afterFullStat = () => { journalTestHooks.afterFullStat = undefined; appendFileSync(file, line("c")); };
     try { expect(j.readShared().records.map((x: any) => x.id)).toEqual(["a", "b", "c"]); } finally { journalTestHooks.afterFullStat = undefined; }
     expect(j.cacheToken().split(":")[2]).toBe(String(statSync(file).size));

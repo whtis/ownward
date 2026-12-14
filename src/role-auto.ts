@@ -19,7 +19,7 @@
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
-import { isWithin } from "./path-within.ts";
+import { canonicalRealpathSync, isWithin } from "./path-within.ts";
 import { projectsDir, type Scope } from "./paths.ts";
 import { projectIdentity, type ProjectIdentity } from "./project-identity.ts";
 import { domainReadme, isDomainReadme, recentLogTitles } from "./project-knowledge.ts";
@@ -60,11 +60,17 @@ export function useRoleAutoForTest(opts: { identity?: (dir: string) => ProjectId
   matchQueue.length = 0;
 }
 
-/** vault 及其中的目录不能作为角色项目或工作目录。路径可能经过软链（例如 macOS 的 /var）。 */
+/** vault 及其中的目录不能作为角色项目或工作目录。路径可能经过软链（例如 macOS 的 /var）或 Windows 8.3 短路径。 */
 export function isWithinRoleVault(dir: string): boolean {
   const raw = activeVault().root;
   if (isWithin(raw, dir)) return true;
-  try { return isWithin(realpathSync(raw), dir); } catch { return false; }
+  let realDir = dir;
+  try { realDir = canonicalRealpathSync(dir); } catch {}
+  if (isWithin(raw, realDir)) return true;
+  try {
+    const realVault = canonicalRealpathSync(raw);
+    return isWithin(realVault, dir) || isWithin(realVault, realDir);
+  } catch { return false; }
 }
 
 function projectOf(dir: string): ProjectIdentity | null {

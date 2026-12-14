@@ -11,7 +11,7 @@ test("project ownership respects canonical directory boundaries, nested reposito
   const root = mkdtempSync(join(tmpdir(), "observed-project-"));
   try {
     const repo = join(root, "project"), link = join(root, "linked");
-    mkdirSync(join(repo, "sub"), { recursive: true }); symlinkSync(repo, link);
+    mkdirSync(join(repo, "sub"), { recursive: true }); symlinkSync(repo, link, process.platform === "win32" ? "junction" : "dir");
     const role = (id: string, dir: string): Role => ({ id, dirs: [dir], type: "project", status: "active" }) as Role;
     const outer = role("outer", repo), inner = role("inner", join(repo, "sub"));
     const match = observedProjectMatcher([outer, inner, { ...outer, id: "old", status: "archived" }]);

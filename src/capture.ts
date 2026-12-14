@@ -75,16 +75,17 @@ const PATH_KEYS = ["file_path", "path", "notebook_path", "cwd", "directory", "di
 /** 纯函数：从一次 tool_use 的 input 里抽出绝对路径（路径键 + 命令文本里的 /Users/... 字面量） */
 export function pathsInToolUse(input: unknown): string[] {
   if (!input || typeof input !== "object") return [];
+  const home = process.env.HOME || homedir() || "~";
   const out: string[] = [];
   const obj = input as Record<string, unknown>;
   for (const k of PATH_KEYS) {
     const v = obj[k];
-    if (typeof v === "string" && (isAbsolute(v) || v.startsWith("~/"))) out.push(v.replace(/^~/, process.env.HOME || "~"));
+    if (typeof v === "string" && (isAbsolute(v) || v.startsWith("~/"))) out.push(v.replace(/^~/, home));
   }
   for (const k of ["command", "cmd", "script"]) {
     const v = obj[k];
     if (typeof v !== "string") continue;
-    for (const m of v.matchAll(ABS_PATH_RE)) out.push(m[1].replace(/^~/, process.env.HOME || "~"));
+    for (const m of v.matchAll(ABS_PATH_RE)) out.push(m[1].replace(/^~/, home));
   }
   return out;
 }
@@ -101,7 +102,9 @@ export function repoRootOf(p: string): string | null {
     if (hit !== undefined) { for (const d of seen) rootCache.set(d, hit); return hit; }
     seen.push(dir);
     if (existsSync(join(dir, ".git"))) { for (const d of seen) rootCache.set(d, dir); return dir; }
-    dir = dirname(dir);
+    const next = dirname(dir);
+    if (next === dir) break;
+    dir = next;
   }
   for (const d of seen) rootCache.set(d, null);
   rootCache.set(start, null);

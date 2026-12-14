@@ -11,14 +11,29 @@ import { CodexRunnerProvider } from "../providers/codex/adapter.ts";
 
 const roots: string[] = [], children: Bun.Subprocess[] = [];
 const root = () => { const value = mkdtempSync(join(tmpdir(), "ownward-runner-ipc-")); roots.push(value); return value; };
-afterEach(async () => { for (const child of children.splice(0)) { try { child.kill("SIGKILL"); } catch {} await child.exited.catch(() => -1); } for (const value of roots.splice(0)) rmSync(value, { recursive: true, force: true }); });
+afterEach(async () => {
+  for (const child of children.splice(0)) {
+    try { if (process.platform === "win32") child.kill(); else child.kill("SIGKILL"); } catch {}
+    await child.exited.catch(() => -1);
+  }
+  for (const value of roots.splice(0)) rmSync(value, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
 
 async function spawnRunner(dataRoot: string) {
   const paths = runnerPaths(dataRoot), tokenPath = paths.token;
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "testing", "entry-test.ts")], { env: { ...process.env, NODE_ENV: "test", OWNWARD_RUNNER_ALLOW_FAKE: "1", OWNWARD_RUNNER_TEST_ROOT: "1", OWNWARD_DATA_ROOT: dataRoot }, stdout: "ignore", stderr: "pipe" }); children.push(child);
-  for (let i = 0; i < 100; i++) {
-    if ((process.platform === "win32" || existsSync(paths.socket)) && existsSync(tokenPath)) { try { const probe = new RunnerClient(dataRoot, 50); const pong = await probe.request("ping", {}, 50); probe.close(); if (pong.body.pid === child.pid) return child; } catch {} }
-    if (child.exitCode !== null) throw new Error(`Runner 启动失败: ${await new Response(child.stderr).text()}`); await Bun.sleep(10);
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    if ((process.platform === "win32" || existsSync(paths.socket)) && existsSync(tokenPath)) {
+      try {
+        const probe = new RunnerClient(dataRoot, 250);
+        const pong = await probe.request("ping", {}, 250);
+        probe.close();
+        if (pong.body.pid === child.pid) return child;
+      } catch {}
+    }
+    if (child.exitCode !== null) throw new Error(`Runner 启动失败: ${await new Response(child.stderr).text()}`);
+    await Bun.sleep(15);
   }
   throw new Error("Runner socket 启动超时");
 }
@@ -259,7 +274,7 @@ describe("Runner Unix IPC", () => {
 
   test("Runner SIGKILL/restart 不 replay accepted command；同 token/同 client 可重连 query", async () => {
     const r = root(); const first = await spawnRunner(r); const client = new RunnerClient(r);
-    const token = readFileSync(runnerPaths(r).token, "utf8"); await client.request("submit", submit("killed", { fakePlan: { delayMs: 2_000 } })); first.kill("SIGKILL"); await first.exited; children.splice(children.indexOf(first), 1); await Bun.sleep(RUNNER_INSTANCE_LOCK_GRACE_MS + 20);
+    const token = readFileSync(runnerPaths(r).token, "utf8"); await client.request("submit", submit("killed", { fakePlan: { delayMs: 2_000 } })); if (process.platform === "win32") first.kill(); else first.kill("SIGKILL"); await first.exited; children.splice(children.indexOf(first), 1); await Bun.sleep(RUNNER_INSTANCE_LOCK_GRACE_MS + 20);
     await spawnRunner(r); expect(readFileSync(runnerPaths(r).token, "utf8")).toBe(token); const status = await client.queryCommand("killed");
     expect(status.body.found).toBe(true); expect((status.body.events as any[]).map((event) => event.type)).toEqual(["dispatching", "unknown-outcome"]); client.close();
   });

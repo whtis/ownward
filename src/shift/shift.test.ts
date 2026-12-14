@@ -500,7 +500,7 @@ describe("V4 统一 Shift 定时调度引擎（Phase 4）", () => {
     mkdirSync(workSubDir, { recursive: true });
     mkdirSync(privateDir, { recursive: true });
     const escapeLink = join(workDir, "link-to-private");
-    symlinkSync(privateDir, escapeLink);
+    symlinkSync(privateDir, escapeLink, process.platform === "win32" ? "junction" : "dir");
 
     const makeRole = (overrides: Partial<Role> & Pick<Role, "id" | "name" | "scope">): Role => ({
       description: "",

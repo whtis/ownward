@@ -1,32 +1,39 @@
-import { realpathSync, statSync } from "fs";
+import { statSync } from "fs";
 import { homedir } from "os";
 import { dirname, join, parse, resolve } from "path";
+import { canonicalRealpathSync } from "./path-within.ts";
 
 export type TaskRootSource = { projectDir?: unknown; cwd?: unknown };
 
 export const STANDARD_HOME_WORKSPACE_DIRS = ["workspace", "projects", "code", "Developer", "repos"] as const;
+
+function isFilesystemRoot(p: string): boolean {
+  const root = parse(p).root;
+  return (!!root && root.toLowerCase() === p.toLowerCase()) || dirname(p) === p;
+}
 
 export function computeSafeAllowedRoots(
   repoRoot: string,
   tasks: readonly TaskRootSource[] = [],
   homeDir: string = homedir(),
 ): string[] {
-  const repo = realpathSync(resolve(repoRoot)), parent = dirname(repo);
-  const home = realpathSync(resolve(homeDir));
-  const unsafe = new Set([home, parse(repo).root]);
+  const repo = canonicalRealpathSync(resolve(repoRoot)), parent = dirname(repo);
+  const home = canonicalRealpathSync(resolve(homeDir));
+  const isHome = (p: string) => (process.platform === "win32" ? p.toLowerCase() === home.toLowerCase() : p === home);
+  const isUnsafe = (p: string) => isFilesystemRoot(p) || isHome(p);
   const roots: string[] = [];
   const add = (candidate: unknown) => {
     if (typeof candidate !== "string" || !candidate.trim()) return;
     try {
-      const actual = realpathSync(resolve(candidate));
-      if (!unsafe.has(actual) && statSync(actual).isDirectory() && !roots.includes(actual)) roots.push(actual);
+      const actual = canonicalRealpathSync(resolve(candidate));
+      if (!isUnsafe(actual) && statSync(actual).isDirectory() && !roots.includes(actual)) roots.push(actual);
     } catch {}
   };
-  if (!unsafe.has(parent)) {
+  if (!isUnsafe(parent)) {
     add(parent);
   } else {
     add(repo);
-    if (parent === home) {
+    if (isHome(parent)) {
       for (const sub of STANDARD_HOME_WORKSPACE_DIRS) {
         add(join(home, sub));
       }

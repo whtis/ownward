@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { delimiter, dirname, join } from "path";
 
 export const PAYLOAD_NOW = Date.parse("2026-11-04T09:00:00.000Z");
 const PR_AGE_MS = 9 * 3_600_000;
@@ -7,6 +7,9 @@ const PR_AGE_MS = 9 * 3_600_000;
 function stub(binDir: string, name: string, script: string) {
   const file = join(binDir, name);
   writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  if (process.platform === "win32" && script.trim() === "exit 1") {
+    writeFileSync(join(binDir, `${name}.cmd`), "@echo off\r\nexit /b 1\r\n");
+  }
 }
 
 export function prepareRoot(root: string, now = Date.now()) {
@@ -49,6 +52,36 @@ esac`);
 }
 
 export function isolatedEnv(dirs: ReturnType<typeof prepareRoot>, extra: Record<string, string> = {}): Record<string, string> {
+  if (process.platform === "win32") {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+    const realGit = Bun.which("git");
+    const winPaths = [
+      dirs.bin,
+      dirname(process.execPath),
+      ...(realGit ? [dirname(realGit)] : []),
+      join(sysRoot, "System32"),
+      sysRoot,
+      join(sysRoot, "System32", "Wbem"),
+      join(sysRoot, "System32", "WindowsPowerShell", "v1.0"),
+    ];
+    return {
+      PATH: winPaths.join(delimiter),
+      HOME: dirs.home,
+      USERPROFILE: dirs.home,
+      TMPDIR: dirs.tmp,
+      TEMP: dirs.tmp,
+      TMP: dirs.tmp,
+      SystemRoot: sysRoot,
+      WINDIR: sysRoot,
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.PATHEXT ? { PATHEXT: process.env.PATHEXT } : {}),
+      LANG: "en_US.UTF-8",
+      TZ: "Asia/Shanghai",
+      OWNWARD_DATA_ROOT: dirs.data,
+      OWNWARD_CONFIG_ROOT: dirs.config,
+      ...extra,
+    };
+  }
   return {
     PATH: [dirs.bin, dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
     HOME: dirs.home,

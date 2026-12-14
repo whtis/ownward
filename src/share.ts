@@ -1250,7 +1250,8 @@ export function publishShare(
   const ym = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
   const ymd = `${dt.getFullYear()}${String(dt.getMonth() + 1).padStart(2, "0")}${String(dt.getDate()).padStart(2, "0")}`;
   const slug = sanitizeShareSlug(input.slug || title);
-  const token = randomBytes(16).toString("base64url"); // 22 chars, 128-bit entropy
+  let token = randomBytes(16).toString("base64url"); // 22 chars, 128-bit entropy
+  while (token.startsWith("-")) token = randomBytes(16).toString("base64url");
   const shortId = randomBytes(4).toString("hex");
   const containerRel = `${ym}/${ymd}-${slug}-${shortId}`;
   const relDir = `${containerRel}/r1`;

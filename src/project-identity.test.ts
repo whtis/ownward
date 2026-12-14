@@ -2,7 +2,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { clearProjectIdentityCache, projectIdentity, remoteRepoName, slugForName } from "./project-identity.ts";
 
 const roots: string[] = [];
@@ -15,7 +15,7 @@ function git(cwd: string, ...args: string[]) {
 
 /** 一个带首个提交的仓库（worktree add 要求至少一个提交） */
 function repo(name: string): { base: string; root: string } {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "ownward-identity-")));
+  const base = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), "ownward-identity-")));
   roots.push(base);
   const root = join(base, name);
   mkdirSync(root);
@@ -51,7 +51,7 @@ describe("projectIdentity", () => {
   });
 
   test("不是 git 仓库 / 目录不存在 → null（~/workspace 这种目录不配有 Owner）", () => {
-    const plain = realpathSync(mkdtempSync(join(tmpdir(), "ownward-identity-plain-")));
+    const plain = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), "ownward-identity-plain-")));
     roots.push(plain);
     expect(projectIdentity(plain, { scopeFor: fixedScope })).toBeNull();
     expect(projectIdentity(join(plain, "missing"), { scopeFor: fixedScope })).toBeNull();
@@ -77,35 +77,47 @@ describe("projectIdentity", () => {
     clearProjectIdentityCache();
     try {
       // 1. sleep 超过 timeoutMs：超时返回 null，但不写负缓存
-      writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nexec /bin/sleep 1\n", { mode: 0o755 });
-      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      if (process.platform === "win32") {
+        writeFileSync(join(fakeBin, "git.cmd"), `@echo off\r\n"${process.execPath}" -e "setTimeout(()=>{}, 1000)"\r\n`);
+      } else {
+        writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nexec /bin/sleep 1\n", { mode: 0o755 });
+      }
+      process.env.PATH = `${fakeBin}${delimiter}${savedPath ?? ""}`;
       expect(projectIdentity(timeoutRepo, { timeoutMs: 80 })).toBeNull();
 
       // 恢复真 git 后不传 fresh 也能成功识别
-      process.env.PATH = savedPath;
+      if (savedPath !== undefined) process.env.PATH = savedPath;
       expect(projectIdentity(timeoutRepo)).toMatchObject({ root: timeoutRepo, slug: "transient-timeout" });
 
-      // 2. 子进程被信号终止：返回 null，但不写负缓存
-      writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nkill -TERM $$\n", { mode: 0o755 });
-      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      // 2. 子进程被信号终止 / 异常退出：返回 null，但不写负缓存
+      if (process.platform === "win32") {
+        writeFileSync(join(fakeBin, "git.cmd"), "@echo off\r\nexit /b 1\r\n");
+      } else {
+        writeFileSync(join(fakeBin, "git"), "#!/bin/sh\nkill -TERM $$\n", { mode: 0o755 });
+      }
+      process.env.PATH = `${fakeBin}${delimiter}${savedPath ?? ""}`;
       expect(projectIdentity(signalRepo)).toBeNull();
 
-      process.env.PATH = savedPath;
+      if (savedPath !== undefined) process.env.PATH = savedPath;
       expect(projectIdentity(signalRepo)).toMatchObject({ root: signalRepo, slug: "transient-signal" });
 
       // 3. 确定性「not a git repository」仍写负缓存，二次查询不再拉起 git
       const countFile = join(base, "git-calls.txt");
-      writeFileSync(
-        join(fakeBin, "git"),
-        `#!/bin/sh\necho 1 >> "${countFile}"\nexec "${realGit}" "$@"\n`,
-        { mode: 0o755 },
-      );
-      process.env.PATH = `${fakeBin}:${savedPath ?? ""}`;
+      if (process.platform === "win32") {
+        writeFileSync(join(fakeBin, "git.cmd"), `@echo off\r\necho 1>>"${countFile}"\r\n"${realGit}" %*\r\n`);
+      } else {
+        writeFileSync(
+          join(fakeBin, "git"),
+          `#!/bin/sh\necho 1 >> "${countFile}"\nexec "${realGit}" "$@"\n`,
+          { mode: 0o755 },
+        );
+      }
+      process.env.PATH = `${fakeBin}${delimiter}${savedPath ?? ""}`;
       expect(projectIdentity(plain)).toBeNull();
       expect(projectIdentity(plain)).toBeNull();
-      expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+      expect(readFileSync(countFile, "utf8").trim().split(/\r?\n/)).toHaveLength(1);
     } finally {
-      process.env.PATH = savedPath;
+      if (savedPath !== undefined) process.env.PATH = savedPath;
       clearProjectIdentityCache();
     }
   });

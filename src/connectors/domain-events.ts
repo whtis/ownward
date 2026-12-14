@@ -12,7 +12,7 @@ import {
 } from "fs";
 import { fsyncSync, writeFileAtomic } from "../fs-durable.ts";
 import { createHash } from "crypto";
-import { dirname, join } from "path";
+import { basename, dirname, join } from "path";
 import { listActions, openAction, resolveAction } from "../actions.ts";
 import { isPrIgnored } from "../github-pr.ts";
 import { subscribedKeys } from "../pr-watch-runner.ts";
@@ -165,7 +165,7 @@ function quarantineLegacyInbox(root: string, path: string, reason: string) {
   const dir = join(root, "connectors", "domain-inbox-quarantine");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  const target = join(dir, `${path.split("/").at(-1)}.${reason}.${Date.now()}`);
+  const target = join(dir, `${basename(path)}.${reason}.${Date.now()}`);
   renameSync(path, target);
   chmodSync(target, 0o600);
   for (const folder of [dirname(path), dir]) {

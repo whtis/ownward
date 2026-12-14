@@ -298,7 +298,7 @@ async function runSweep(root: string): Promise<UsageSweepReport> {
     const st = fstatSync(fd), ident = `${st.dev}:${st.ino}`;
     let offset = Number(store.getMeta("offset") ?? 0) || 0;
     const lastStart = Number(store.getMeta("lastStart") ?? 0) || 0, lastEnd = Number(store.getMeta("lastEnd") ?? offset) || offset, lastEventId = store.getMeta("lastEventId") ?? "";
-    if (offset === st.size && store.getMeta("ident") === ident && store.getMeta("mtime") === String(st.mtimeMs)) { report.ms = Date.now() - started; return report; }
+    if (offset === st.size && store.getMeta("ident") === ident && store.getMeta("mtime") === String(st.mtimeMs) && (offset === 0 || (lastEnd <= offset && lineEventId(fd, lastStart, lastEnd) === lastEventId))) { report.ms = Date.now() - started; return report; }
     if (offset > 0 && !(offset <= st.size && store.getMeta("ident") === ident && lastEnd <= offset && lineEventId(fd, lastStart, lastEnd) === lastEventId)) { offset = 0; report.full = true; store.pruneSeen(new Date(Date.now() - SEEN_KEEP_DAYS * 86_400_000).toISOString()); }
     const length = st.size - offset, buf = Buffer.alloc(Math.max(0, length));
     let got = 0; while (got < length) { const n = readSync(fd, buf, got, length - got, offset + got); if (n <= 0) break; got += n; }

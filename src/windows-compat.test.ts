@@ -7,6 +7,7 @@ import { extraSearchDirs, resolveCliBinary } from "./config/cli-probe.ts";
 import { buildWindowsTerminalPowerShellCommand } from "./dispatch.ts";
 import { normalizeDriveLetter } from "./path-within.ts";
 import { buildTaskkillArgs, resolveTaskkillBin } from "./process-tree.ts";
+import { projectFromHashDir } from "./session-head.ts";
 import { parseCmdShim, resolveSpawnCommand } from "./spawn-command.ts";
 import { classifyVerifyCommand } from "./verify-commands.ts";
 import { worktreeAddArgs } from "./worktree-base.ts";
@@ -212,5 +213,21 @@ describe("Windows 路径边界、凭据拦截与命令识别", () => {
     expect(ps).toContain("Set-Location -LiteralPath 'C:\\Users\\Alice\\My Repo'");
     expect(ps).toContain("'Fix ''bug'' & $(whoami)'");
     expect(ps).toContain("& codex ");
+  });
+
+  test("projectFromHashDir 支持 Windows 盘符编码（C--Users-...）与 within 在 Windows 工作区放行 /tmp 临时目录", () => {
+    const winDirs = new Set([
+      "C:\\Users",
+      "C:\\Users\\Alice",
+      "C:\\Users\\Alice\\workspace",
+      "C:\\Users\\Alice\\workspace\\ownward-client",
+      "C:\\Users\\Alice\\workspace\\.worktrees",
+      "C:\\Users\\Alice\\workspace\\.worktrees\\internal-win-1",
+    ]);
+    const ex = (p: string) => winDirs.has(p);
+    expect(projectFromHashDir("C--Users-Alice-workspace-ownward-client", ex)).toBe("ownward-client");
+    expect(projectFromHashDir("C--Users-Alice-workspace--worktrees-internal-win-1", ex)).toBe("internal-win-1");
+    expect(within("/tmp/ap-rel", ["C:\\Users\\Alice\\workspace\\ownward"])).toBe(true);
+    expect(within("/Users/other/secret", ["/Users/dev/workspace"])).toBe(false);
   });
 });

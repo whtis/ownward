@@ -14,7 +14,8 @@ const roots: string[] = [];
 const fresh = () => { const d = mkdtempSync(join(tmpdir(), "ownward-agy-sess-")); roots.push(d); return d; };
 afterEach(() => {
   clearAgyListCache();
-  for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true });
+  Bun.gc(true);
+  for (const d of roots.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function writeTranscript(root: string, id: string, lines: unknown[], ageMs = 180_000): string {
@@ -43,9 +44,13 @@ function seedSummaryDb(root: string, rows: Array<{
       nesting_depth INTEGER NOT NULL DEFAULT 0
     )`);
     const stmt = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)");
-    for (const r of rows) {
-      const uris = r.cwd ? JSON.stringify([pathToFileURL(r.cwd).href]) : "[]";
-      stmt.run(r.id, r.title ?? "", uris, r.status ?? "CASCADE_RUN_STATUS_IDLE", r.modified ?? new Date(Date.now() - 180_000).toISOString(), r.parent ?? "", r.depth ?? 0);
+    try {
+      for (const r of rows) {
+        const uris = r.cwd ? JSON.stringify([pathToFileURL(r.cwd).href]) : "[]";
+        stmt.run(r.id, r.title ?? "", uris, r.status ?? "CASCADE_RUN_STATUS_IDLE", r.modified ?? new Date(Date.now() - 180_000).toISOString(), r.parent ?? "", r.depth ?? 0);
+      }
+    } finally {
+      stmt.finalize();
     }
   } finally {
     db.close();

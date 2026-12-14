@@ -1,12 +1,12 @@
-import { existsSync, realpathSync, statSync } from "fs";
+import { existsSync, statSync } from "fs";
 import { dirname, isAbsolute, join, resolve } from "path";
-import { isWithin } from "./path-within.ts";
+import { canonicalRealpathSync, isWithin } from "./path-within.ts";
 import { projectIdentity } from "./project-identity.ts";
 import type { Role } from "./roles.ts";
 
 function canonical(dir: string) {
   if (!dir || !isAbsolute(dir)) return "";
-  try { return realpathSync(dir); } catch { return resolve(dir); } // Historical checkout may no longer exist.
+  try { return canonicalRealpathSync(dir); } catch { return resolve(dir); } // Historical checkout may no longer exist.
 }
 
 /** The most specific project directory wins. Equal claims are ambiguous and stay unassigned. */

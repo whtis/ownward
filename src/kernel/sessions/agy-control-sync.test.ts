@@ -12,7 +12,7 @@ import type { DevMsg } from "./types.ts";
 const ORIGINAL_HOME = process.env.HOME;
 const roots: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
-const fresh = (prefix: string) => { const d = realpathSync(mkdtempSync(join(tmpdir(), prefix))); roots.push(d); return d; };
+const fresh = (prefix: string) => { const d = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), prefix))); roots.push(d); return d; };
 
 afterEach(async () => {
   process.env.HOME = ORIGINAL_HOME;
@@ -88,7 +88,8 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
     })).toBe(true);
 
     const state1 = await service.state("task-agy");
-    expect(state1.resume?.cmd).toContain(`agy --conversation '${nativeId}'`);
+    expect(state1.resume?.cmd).toContain("agy --conversation");
+    expect(state1.resume?.cmd).toContain(nativeId);
     const pid1 = /pid:(\d+)/.exec(state1.messages.find((m) => m.role === "assistant")!.text)?.[1];
     expect(pid1).toBeTruthy();
 

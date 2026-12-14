@@ -152,10 +152,12 @@ function readSummaryMap(root: string): Map<string, AgySummaryRow> {
   const out = new Map<string, AgySummaryRow>();
   const db = openSummaryDb(root);
   if (!db) return out;
+  let stmt: ReturnType<Database["query"]> | null = null;
   try {
-    const rows = db.query(
+    stmt = db.query(
       "SELECT conversation_id, title, workspace_uris, status, last_modified_time, parent_conversation_id, nesting_depth FROM conversation_summaries",
-    ).all() as Array<Record<string, unknown>>;
+    );
+    const rows = stmt.all() as Array<Record<string, unknown>>;
     for (const row of rows) {
       const id = typeof row.conversation_id === "string" ? row.conversation_id : "";
       if (!id) continue;
@@ -172,6 +174,7 @@ function readSummaryMap(root: string): Map<string, AgySummaryRow> {
   } catch {
     /* DB 版本不兼容/临时锁竞争时降级到 history.jsonl + transcript */
   } finally {
+    try { stmt?.finalize(); } catch { /* ignore */ }
     try { db.close(); } catch { /* ignore */ }
   }
   return out;
@@ -180,10 +183,12 @@ function readSummaryMap(root: string): Map<string, AgySummaryRow> {
 function readSummaryOne(root: string, conversationId: string): AgySummaryRow | null {
   const db = openSummaryDb(root);
   if (!db) return null;
+  let stmt: ReturnType<Database["query"]> | null = null;
   try {
-    const row = db.query(
+    stmt = db.query(
       "SELECT conversation_id, title, workspace_uris, status, last_modified_time, parent_conversation_id, nesting_depth FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
-    ).get(conversationId) as Record<string, unknown> | null;
+    );
+    const row = stmt.get(conversationId) as Record<string, unknown> | null;
     if (!row) return null;
     const parent = typeof row.parent_conversation_id === "string" ? row.parent_conversation_id.trim() : "";
     const depth = typeof row.nesting_depth === "number" ? row.nesting_depth : Number(row.nesting_depth || 0);
@@ -197,6 +202,7 @@ function readSummaryOne(root: string, conversationId: string): AgySummaryRow | n
   } catch {
     return null;
   } finally {
+    try { stmt?.finalize(); } catch { /* ignore */ }
     try { db.close(); } catch { /* ignore */ }
   }
 }
@@ -452,7 +458,7 @@ function transcriptPathFor(root: string, conversationId: string): string {
 
 function buildMeta(conversationId: string, path: string, st: Stats, summary: AgySummaryRow | null, historyCwd: string, root: string): AgyMeta {
   const cwd = summary?.cwd || historyCwd || "";
-  const project = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : "agy";
+  const project = cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() || cwd : "agy";
   const firstUser = headFirstUser(path, st);
   const title = firstUser
     ? sessionTitle(firstUser, project)

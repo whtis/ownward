@@ -14,7 +14,7 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { basename, dirname, extname, isAbsolute, join, normalize, parse, resolve, sep } from "path";
-import { isWithin } from "./path-within.ts";
+import { canonicalRealpathSync, isWithin } from "./path-within.ts";
 import { cfg, CONFIG_ROOT, DATA, expandHome, SOURCE_ROOT } from "./util.ts";
 
 export const LOCAL_FILE_PREVIEW_MAX_BYTES = 512 * 1024;          // 文本/MD/JSON 预览上限 512 KB
@@ -188,11 +188,13 @@ export function parseLocalFileInput(raw: unknown, homeDir = homedir()): { ok: tr
     const qIdx = rest.indexOf("?");
     if (qIdx >= 0) rest = rest.slice(0, qIdx);
 
-    // 仅放行空主机（file:///abs）或 localhost（file://localhost/abs），拒绝远程主机 SMB/UNC
+    // 仅放行空主机（file:///abs）、localhost（file://localhost/abs）或本机 Windows 盘符（file://C:/abs），拒绝远程主机 SMB/UNC
     if (rest.startsWith("/")) {
       pathPart = rest.replace(/^\/+/, "/");
     } else if (/^localhost\//i.test(rest)) {
       pathPart = rest.slice("localhost".length).replace(/^\/+/, "/");
+    } else if (/^[A-Za-z]:(?:[\\/]|%5[Cc]|%2[Ff])/.test(rest)) {
+      pathPart = rest;
     } else {
       return { ok: false, msg: "仅支持本机 file:/// 路径，不支持远程主机文件链接" };
     }
@@ -200,6 +202,9 @@ export function parseLocalFileInput(raw: unknown, homeDir = homedir()): { ok: tr
       pathPart = decodeURIComponent(pathPart);
     } catch {
       return { ok: false, msg: "file:// 链接包含无效的百分号编码" };
+    }
+    if (/^\/[A-Za-z]:(?:[\\/]|$)/.test(pathPart)) {
+      pathPart = pathPart.slice(1);
     }
   } else {
     const hashMatch = /#(L\d+(?:-L?\d+)?)$/i.exec(pathPart);
@@ -209,7 +214,7 @@ export function parseLocalFileInput(raw: unknown, homeDir = homedir()): { ok: tr
       lineEnd = range.lineEnd;
       pathPart = pathPart.slice(0, hashMatch.index);
     }
-    if (pathPart.startsWith("~/") || pathPart === "~") {
+    if (pathPart.startsWith("~/") || pathPart.startsWith("~\\") || pathPart === "~") {
       pathPart = pathPart === "~" ? homeDir : join(homeDir, pathPart.slice(2));
     }
   }
@@ -232,21 +237,29 @@ export function parseLocalFileInput(raw: unknown, homeDir = homedir()): { ok: tr
 
 function tryRealpath(p: string): string | null {
   try {
-    return realpathSync(resolve(p));
+    return canonicalRealpathSync(resolve(p));
   } catch {
     return null;
   }
 }
 
-/** 计算允许访问的规范化目录白名单（跳过不存在的目录，并强制排除 /、$HOME 与 DATA 根）。 */
+function isAnyFilesystemRoot(p: string): boolean {
+  const root = parse(p).root;
+  return (!!root && root.toLowerCase() === p.toLowerCase()) || dirname(p) === p;
+}
+
+/** 计算允许访问的规范化目录白名单（跳过不存在的目录，并强制排除 /、任意盘符根、$HOME 与 DATA 根）。 */
 export function resolveAllowedLocalRoots(opts: LocalFileResolveOptions = {}): string[] {
   const home = tryRealpath(opts.homeDir ?? homedir()) ?? resolve(opts.homeDir ?? homedir());
   const dataRoot = opts.dataRoot ?? DATA;
   const realData = tryRealpath(dataRoot);
-  const fsRoot = parse(home).root;
 
-  const unsafeRoots = new Set<string>([fsRoot, home]);
+  const unsafeRoots = new Set<string>([home]);
   if (realData) unsafeRoots.add(realData);
+  const isUnsafe = (p: string) =>
+    isAnyFilesystemRoot(p)
+    || unsafeRoots.has(p)
+    || (process.platform === "win32" && [...unsafeRoots].some((u) => u.toLowerCase() === p.toLowerCase()));
 
   const candidates: string[] = [];
   if (opts.allowedRoots) {
@@ -282,7 +295,7 @@ export function resolveAllowedLocalRoots(opts: LocalFileResolveOptions = {}): st
     if (typeof raw !== "string" || !raw.trim()) continue;
     const expanded = raw.startsWith("~") ? join(home, raw.slice(1)) : expandHome(raw);
     const actual = tryRealpath(expanded);
-    if (!actual || unsafeRoots.has(actual)) continue;
+    if (!actual || isUnsafe(actual)) continue;
     try {
       if (!statSync(actual).isDirectory()) continue;
     } catch {
@@ -433,9 +446,9 @@ function openBlockedReason(
 export function shortenHomePath(p: string, homeDir = homedir()): string {
   const realHome = tryRealpath(homeDir) ?? resolve(homeDir);
   if (p === realHome) return "~";
-  if (p.startsWith(realHome + sep)) return "~" + p.slice(realHome.length);
+  if (p.startsWith(realHome + sep)) return "~/" + p.slice(realHome.length + sep.length).replace(/\\/g, "/");
   if (p === homeDir) return "~";
-  if (p.startsWith(homeDir + sep)) return "~" + p.slice(homeDir.length);
+  if (p.startsWith(homeDir + sep)) return "~/" + p.slice(homeDir.length + sep.length).replace(/\\/g, "/");
   return p;
 }
 
@@ -456,7 +469,7 @@ export function resolveLocalFile(raw: unknown, opts: LocalFileResolveOptions = {
 
   let realPath: string;
   try {
-    realPath = realpathSync(lexicalPath);
+    realPath = canonicalRealpathSync(lexicalPath);
   } catch (e: unknown) {
     const code = (e as { code?: string })?.code;
     if (code === "EACCES" || code === "EPERM") {

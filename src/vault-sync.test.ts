@@ -6,10 +6,18 @@ import { join } from "node:path";
 import { syncRepo } from "./vault-sync.ts";
 
 let root = "";
-const savedEnv = { ...process.env };
+const ENV_KEYS = [
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+] as const;
+const savedEnvValues = new Map<string, string | undefined>();
 
 function git(dir: string, ...args: string[]): string {
-  const r = Bun.spawnSync(["git", "-C", dir, ...args]);
+  const r = Bun.spawnSync(["git", "-C", dir, ...args], { env: process.env });
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
   return r.stdout.toString().trim();
 }
@@ -32,15 +40,22 @@ function setup(name: string) {
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "vault-sync-test-"));
   const emptyGitConfig = join(root, "empty.gitconfig");
-  writeFileSync(emptyGitConfig, "");
-  // 隔离本机 ~/.gitconfig（pull.rebase / 签名之类会改变行为）
+  writeFileSync(
+    emptyGitConfig,
+    "[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n[user]\n\tname = t\n\temail = t@t\n",
+  );
+  // 隔离本机 ~/.gitconfig（pull.rebase / 签名 / Windows autocrlf 之类会改变行为）
+  for (const k of ENV_KEYS) savedEnvValues.set(k, process.env[k]);
   Object.assign(process.env, {
     GIT_CONFIG_GLOBAL: emptyGitConfig, GIT_CONFIG_NOSYSTEM: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
   });
 });
 afterAll(() => {
-  process.env = savedEnv;
+  for (const [k, v] of savedEnvValues.entries()) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -62,7 +77,7 @@ describe("vault 同步", () => {
     writeFileSync(join(a, "today.md"), "log\n");  // 待提交的自动写入
 
     // 确认这个现场确实能把旧逻辑（拆平重放）卡住
-    expect(Bun.spawnSync(["git", "-C", a, "rebase", "@{upstream}"]).exitCode).not.toBe(0);
+    expect(Bun.spawnSync(["git", "-C", a, "rebase", "@{upstream}"], { env: process.env }).exitCode).not.toBe(0);
     git(a, "rebase", "--abort");
 
     await syncRepo(a, "test");

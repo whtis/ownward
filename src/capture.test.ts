@@ -90,7 +90,7 @@ describe("pathsInToolUse", () => {
     expect(pathsInToolUse({ file_path: "/Users/dev/go/src/acme/voice-bot/app/agent/x.go" }))
       .toEqual(["/Users/dev/go/src/acme/voice-bot/app/agent/x.go"]);
     expect(pathsInToolUse({ command: "cd /Users/dev/go/src/acme/voice-bot && go test ./... && cat ~/.codebuddy/settings.json" }))
-      .toEqual(["/Users/dev/go/src/acme/voice-bot", `${process.env.HOME}/.codebuddy/settings.json`]);
+      .toEqual(["/Users/dev/go/src/acme/voice-bot", `${process.env.HOME || (require("os") as typeof import("os")).homedir()}/.codebuddy/settings.json`]);
     expect(pathsInToolUse({ command: "ls -la && git status" })).toEqual([]);
     expect(pathsInToolUse("not an object")).toEqual([]);
     expect(pathsInToolUse({ pattern: "foo", path: "relative/dir" })).toEqual([]);

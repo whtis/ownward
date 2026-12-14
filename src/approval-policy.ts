@@ -45,8 +45,9 @@ function isWinPathLike(p: string): boolean {
 /** 路径在不在任务能动的目录里（含临时目录）。相对路径按 cwd 算，cwd 就是 roots[0] */
 export function within(path: string, roots: readonly string[], cwd = roots[0]): boolean {
   const home = homedir();
-  const winMode = process.platform === "win32" || isWinPathLike(path) || (cwd ? isWinPathLike(cwd) : false) || roots.some(isWinPathLike);
+  const winMode = isWinPathLike(path) || (cwd ? isWinPathLike(cwd) : false) || roots.some(isWinPathLike);
   if (winMode) {
+    if (path === "/tmp" || path.startsWith("/tmp/")) return true;
     const winHome = isWinPathLike(home) ? home : (cwd && isWinPathLike(cwd) ? cwd.slice(0, 3) + "Users\\Default" : home);
     let p = path.replace(/^~(?=[\\/]|$)/, winHome);
     if (!win32.isAbsolute(p)) {

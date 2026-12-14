@@ -8,7 +8,7 @@ import { hasEntries, isSkeletonReadme, parseLogEntries, projectMemoryDigest, pro
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
 function base(): string {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "ownward-pk-")));
+  const root = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), "ownward-pk-")));
   roots.push(root);
   const b = join(root, "projects");
   mkdirSync(b);
@@ -78,10 +78,10 @@ describe("projectMemoryDigest", () => {
 
   test("项目目录是指到外面的软链：一个字都不读", () => {
     const b = base();
-    const outside = realpathSync(mkdtempSync(join(tmpdir(), "ownward-pk-outside-")));
+    const outside = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), "ownward-pk-outside-")));
     roots.push(outside);
     writeFileSync(join(outside, "README.md"), "OUTSIDE_SECRET");
-    symlinkSync(outside, join(b, "evil"));
+    symlinkSync(outside, join(b, "evil"), process.platform === "win32" ? "junction" : "dir");
     expect(projectMemoryDigest(b, "evil", { budget: 1000, label: "项目记忆" })).toBe("");
     expect(projectMemoryDigest(b, "../x", { budget: 1000, label: "项目记忆" })).toBe("");
   });

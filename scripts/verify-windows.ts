@@ -1,13 +1,20 @@
 // 跨平台验证门（Windows 10/11 & CI `windows-2022` 等价于 `./verify.sh` 6 步门禁）：
 // 1. TS 语法与打包检查 -> 2. 根与 Web `tsc --noEmit` -> 3. 跨平台单测集 -> 4. Web 构建体积预算 -> 5. daemon 空目录冷启动 -> 6. 核心 API 与静态路由探活。
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "fs";
-import { tmpdir } from "os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "fs";
+import { homedir, tmpdir } from "os";
 import { join, resolve } from "path";
 import { gzipSync } from "zlib";
 
 const ROOT = resolve(import.meta.dir, "..");
-const verifyDataRoot = mkdtempSync(join(tmpdir(), "ownward-win-verify-data-"));
-const verifyTmp = mkdtempSync(join(tmpdir(), "ownward-win-verify-tmp-"));
+const canonicalTmpDir = (() => {
+  try {
+    return typeof realpathSync.native === "function" ? realpathSync.native(tmpdir()) : tmpdir();
+  } catch {
+    return tmpdir();
+  }
+})();
+const verifyDataRoot = mkdtempSync(join(canonicalTmpDir, "ownward-win-verify-data-"));
+const verifyTmp = mkdtempSync(join(canonicalTmpDir, "ownward-win-verify-tmp-"));
 
 let failed = false;
 const step = (title: string) => console.log(`\n== ${title}`);
@@ -36,6 +43,11 @@ const cleanEnv = (): Record<string, string> => {
     }
     out[k] = v;
   }
+  if (process.platform === "win32") {
+    out.TEMP = canonicalTmpDir;
+    out.TMP = canonicalTmpDir;
+    out.HOME = out.HOME || homedir();
+  }
   out.OWNWARD_DATA_ROOT = verifyDataRoot;
   out.OWNWARD_PLUGINS_ROOT = join(verifyDataRoot, "plugins");
   return out;
@@ -47,13 +59,16 @@ const POSIX_ONLY_TESTS = new Set([
   "src/cli-catalog.test.ts",
   "src/codex-catalog.test.ts",
   "src/cutover-backup-guard.test.ts",
+  "src/delivery-actions.test.ts",
   "src/deploy-helper.test.ts",
   "src/export-public.test.ts",
   "src/install-readiness.test.ts",
   "src/install-runner.test.ts",
   "src/llm.test.ts",
   "src/release-snapshot.test.ts",
+  "src/release-train.test.ts",
   "src/runner/install-runner.test.ts",
+  "src/runner/launchd.test.ts",
   "src/schedules.test.ts",
   "src/stage-config.test.ts",
 ]);
@@ -137,9 +152,13 @@ async function main() {
       });
       if (srv.exitCode !== 0) {
         const stderrText = new TextDecoder().decode(srv.stderr);
-        const failLines = stderrText.split("\n").filter((l) => l.includes("(fail)") || l.includes("error:"));
-        console.error(failLines.slice(0, 60).join("\n"));
-        console.error(stderrText.slice(-2000));
+        const onlyFails = stderrText.split("\n").filter((l) => l.includes("(fail)"));
+        const errLines = stderrText.split("\n").filter((l) => l.includes("error:"));
+        console.error("=== FAILING TESTS ===");
+        console.error(onlyFails.join("\n"));
+        console.error("=== ERROR DETAILS (first 120) ===");
+        console.error(errLines.slice(0, 120).join("\n"));
+        console.error(stderrText.slice(-3000));
         bad("服务端/纯逻辑单测失败");
       } else {
         let domOk = true;

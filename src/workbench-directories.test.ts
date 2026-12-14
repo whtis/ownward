@@ -9,7 +9,7 @@ describe("workbench multi-directory APIs", () => {
     const legacy = join(root, "legacy"), canonical = join(root, "canonical"), taskExtra = join(root, "task-extra"), sessionExtra = join(root, "session-extra"), unauthorized = mkdtempSync(join(tmpdir(), "ownward-unauthorized-dir-")), drift = join(root, "drift-link");
     try {
       for (const dir of [data, legacy, canonical, taskExtra, sessionExtra]) mkdirSync(dir);
-      symlinkSync(unauthorized, drift);
+      symlinkSync(unauthorized, drift, process.platform === "win32" ? "junction" : "dir");
       writeFileSync(join(data, "tasks.json"), JSON.stringify([{ id: "task", project: "legacy", cwd: legacy, projectDir: legacy, extraDirs: [taskExtra, unauthorized, drift], task: "x", mode: "codex-bg", engine: true, startedAt: new Date().toISOString(), status: "running" }]));
       const script = `
         import {SessionRepository} from ${JSON.stringify(join(import.meta.dir, "sessions/repository.ts"))};

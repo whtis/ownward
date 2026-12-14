@@ -210,7 +210,7 @@ describe("人工晋升门", () => {
 });
 
 describe("写正式文件的失败与越界", () => {
-  test("目标文件是只读时：明确失败、候选留着、正式文件一个字没变、不留 .tmp", () => {
+  test.skipIf(process.platform === "win32")("目标文件是只读时：明确失败、候选留着、正式文件一个字没变、不留 .tmp", () => {
     const root = freshVault();
     const dir = seedProject(root, "", "ownward");
     writeFileSync(join(dir, "decisions.md"), "ORIGINAL");
@@ -251,7 +251,7 @@ describe("写正式文件的失败与越界", () => {
     const outside = mkdtempSync(join(tmpdir(), "ownward-outside-"));
     roots.push(outside);
     writeFileSync(join(outside, "README.md"), "OUTSIDE_README");
-    symlinkSync(outside, join(root, "projects", "evil"));
+    symlinkSync(outside, join(root, "projects", "evil"), process.platform === "win32" ? "junction" : "dir");
 
     for (const r of [
       createProjectCandidate("evil", "", { text: "x" }),
@@ -271,7 +271,7 @@ describe("写正式文件的失败与越界", () => {
     roots.push(real);
     const link = join(mkdtempSync(join(tmpdir(), "ownward-linkvault-")), "vault");
     roots.push(link);
-    symlinkSync(real, link);
+    symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
     useVaultForTest(link, [""]);
     mkdirSync(join(real, "projects", "ownward"), { recursive: true });
     writeFileSync(join(real, "projects", "ownward", "README.md"), "# ownward");

@@ -8,10 +8,10 @@
 //   2. linked worktree 归到主检出（git-common-dir 的上一级）：任务 worktree 和主目录是同一个项目；
 //   3. slug = 主检出目录名小写——与 harvest 给派发任务记日志用的 slug 同源（t.project = basename(派发目录)），
 //      记忆写在哪、角色就读哪；远程仓库名不同时作为别名（capture 按触达仓库记日志时用的是远程名）。
-import { realpathSync, statSync } from "fs";
+import { statSync } from "fs";
 import { homedir } from "os";
 import { basename, dirname, isAbsolute, normalize, resolve } from "path";
-import { normalizeDriveLetter } from "./path-within.ts";
+import { canonicalRealpathSync, normalizeDriveLetter } from "./path-within.ts";
 import { scopeForRemote, type Scope } from "./paths.ts";
 import { expandHome } from "./util.ts";
 
@@ -45,7 +45,7 @@ export function remoteRepoName(remoteText: string): string {
 /** 先认 HOME 环境变量（launchd 注入、测试改写都走它；Bun 的 homedir() 不跟着 HOME 变），没有才问系统 */
 function realHome(): string {
   const home = process.env.HOME || homedir();
-  try { return normalizeDriveLetter(realpathSync(home)); } catch { return normalizeDriveLetter(home); }
+  try { return canonicalRealpathSync(home); } catch { return normalizeDriveLetter(home); }
 }
 
 const GIT_TIMEOUT_MS = 15_000;
@@ -85,7 +85,7 @@ export function projectIdentity(
   if (!raw) return null;
   let real: string;
   try {
-    real = normalizeDriveLetter(realpathSync(resolve(expandHome(raw))));
+    real = canonicalRealpathSync(resolve(expandHome(raw)));
     if (!statSync(real).isDirectory()) return null;
   } catch { return null; }
   const cacheable = !opts.scopeFor;
@@ -110,7 +110,7 @@ function compute(
   if (!top || !isAbsolute(top)) return { value: null, transient: false };
   // linked worktree 的 common dir 是主检出的 .git；submodule / 自定义 GIT_DIR 不以 .git 结尾，按本仓库根算
   let root = common && isAbsolute(common) && basename(common) === ".git" ? dirname(common) : top;
-  try { root = normalizeDriveLetter(realpathSync(root)); } catch { root = top; }
+  try { root = canonicalRealpathSync(root); } catch { root = top; }
   // home 目录本身是仓库（有人这么管 dotfiles）时，~ 下每个普通目录都会被认成同一个项目——
   // 一个「home Owner」吞掉所有不相干的任务比没有 Owner 更糟，直接当没有项目身份
   if (root === dirname(root) || root === realHome()) return { value: null, transient: false };

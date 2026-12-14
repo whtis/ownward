@@ -296,7 +296,7 @@ test("sweepMemoryChores：work 与 private 两侧 memory/_candidates 各自独�
     expect(out.openBoth.map((x: any) => x.id).sort()).toEqual(["memory:candidates", "memory:candidates:private"]);
     const priv = out.openBoth.find((x: any) => x.id === "memory:candidates:private");
     expect(priv.title).toBe("个人记忆候选待确认（1 份）");
-    expect(priv.note).toEndWith("/private/memory/_candidates/2026-12-02.md");
+    expect(priv.note.replace(/\\/g, "/")).toEndWith("/private/memory/_candidates/2026-12-02.md");
     expect(out.afterDelPriv).toEqual(["memory:candidates"]);
   });
 });
