@@ -149,7 +149,7 @@ describe("agy 会话释放 → 终端续聊 → 重新接管全链路", () => {
         const fd = openSync(${JSON.stringify(lockFile)}, "r+");
         if (lib.symbols.flock(fd, 2 | 4) !== 0) process.exit(2);
         console.log("LOCKED");
-        await new Promise(() => {});
+        setInterval(() => {}, 60_000); // Keep the lock holder alive until SIGTERM, including on Bun 1.5+.
       `;
       const holder = Bun.spawn([process.execPath, "--eval", holderScript], { stdout: "pipe", stderr: "pipe" });
       try {
